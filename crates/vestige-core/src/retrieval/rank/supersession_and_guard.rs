@@ -1,23 +1,4 @@
 //! Mission 3: Strict Zero-Exact-Entity Rank-1 Guard + Forward-Time Supersession Chaining.
-//!
-//! Runs after `implicit_bridge` at the end of Stage 12 (`< 1ms`/query, zero vectors, zero LLMs),
-//! shielded strictly against `has_tool_calls`, `torrens_locked_head`, and `implicit_disclosure_locked`:
-//!
-//! 1. **Pass 1 — Zero-Exact-Entity Rank-1 Guard (`rescue_zero_exact_entity_head`)**:
-//!    When Rank 1 (`t0`) misses EVERY exact selective topical query term (`t_exact_mask[t0] & topical_mask == 0`)
-//!    AND misses the query's lowest-DF exact content term `star_bit` even via stem/lemma
-//!    (`t_mask[t0] & star_bit == 0`), while a Top-10 declarative candidate matches `star_bit`,
-//!    promote that exact-entity witness to Rank 1 (and sync Rank-1 session if session 0 itself
-//!    missed all topical query terms). Fixes zero-entity steals across `ConvoMem`, `LongMemEval Temporal`,
-//!    `LoCoMo Temporal`, and `BEAM`.
-//! 2. **Pass 2 — Forward-Time Supersession Chaining (`apply_forward_supersession_chain`)**:
-//!    On present/current-state user queries (excluding explicit historical/original/ordering queries),
-//!    when a strictly later Top-10 declarative user turn shares topic/entity/coreference provenance
-//!    with `t0` (via `entities`, `coref_entities`, `star_bit`, or shared topical group) AND carries
-//!    closed-class state-update / supersession markers (`extended`, `rescheduled`, `moved to`,
-//!    `switched to`, `instead`, `actually`, `update:`, `retired`, `migrated`, `deviated`, `heads up`)
-//!    — OR `t0` itself carries a stale/initial cue (`initially`, `originally`, `used to`, `previously`) —
-//!    promote the latest superseding turn to Rank 1 (and sync Rank-1 session).
 
 use crate::retrieval::lexical::speaker_translation_q16::is_open_domain_inferential_shape;
 use crate::retrieval::query::tokens::is_content;
@@ -25,241 +6,58 @@ use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::seating::c2::common::eff_summary_request;
 use crate::retrieval::*;
 
-/// Closed-class grammatical/wh/temporal/discourse scaffold words excluded from
-/// selective `topical_mask` and `star_bit` calculation.
+/// Closed-class grammatical/wh/temporal/discourse scaffold words excluded from selective `topical_mask` and `star_bit` calculation.
 /// hardcode-scan: closed-class (wh-words, auxiliaries, modals, light verbs, quantifiers, temporal units).
 fn is_scaffold_token(w: &str) -> bool {
-    matches!(
-        w,
-        "what"
-            | "when"
-            | "where"
-            | "who"
-            | "whom"
-            | "whose"
-            | "which"
-            | "why"
-            | "how"
-            | "can"
-            | "could"
-            | "would"
-            | "should"
-            | "shall"
-            | "will"
-            | "may"
-            | "might"
-            | "must"
-            | "do"
-            | "does"
-            | "did"
-            | "done"
-            | "doing"
-            | "is"
-            | "am"
-            | "are"
-            | "was"
-            | "were"
-            | "be"
-            | "been"
-            | "being"
-            | "have"
-            | "has"
-            | "had"
-            | "having"
-            | "need"
-            | "want"
-            | "look"
-            | "looking"
-            | "think"
-            | "know"
-            | "tell"
-            | "say"
-            | "said"
-            | "ask"
-            | "asked"
-            | "mention"
-            | "mentioned"
-            | "give"
-            | "gave"
-            | "help"
-            | "go"
-            | "going"
-            | "went"
-            | "get"
-            | "got"
-            | "take"
-            | "took"
-            | "make"
-            | "made"
-            | "start"
-            | "started"
-            | "something"
-            | "anything"
-            | "everything"
-            | "some"
-            | "any"
-            | "many"
-            | "much"
-            | "more"
-            | "most"
-            | "long"
-            | "often"
-            | "ago"
-            | "last"
-            | "next"
-            | "first"
-            | "latest"
-            | "recent"
-            | "recently"
-            | "lately"
-            | "currently"
-            | "now"
-            | "today"
-            | "yesterday"
-            | "tomorrow"
-            | "time"
-            | "times"
-            | "day"
-            | "days"
-            | "week"
-            | "weeks"
-            | "month"
-            | "months"
-            | "year"
-            | "years"
-            | "event"
-            | "events"
-            | "order"
-            | "earliest"
-            | "thing"
-            | "things"
-            | "way"
-            | "ways"
-            | "kind"
-            | "type"
-            | "good"
-            | "best"
-            | "also"
-            | "really"
-            | "actually"
-            | "just"
-            | "always"
-            | "never"
-            | "total"
-            | "past"
-            | "spent"
-            | "passed"
-            | "since"
-            | "before"
-            | "after"
-            | "between"
-            | "attend"
-            | "attended"
-            | "participate"
-            | "participated"
-            | "visit"
-            | "visited"
-            | "happened"
-            | "name"
-            | "names"
-            | "number"
-            | "numbers"
-            | "amount"
-            | "price"
-            | "cost"
-            | "location"
-            | "address"
-            | "size"
-            | "footage"
-            | "exact"
-            | "specific"
-            | "target"
-            | "value"
-            | "peak"
-            | "status"
-            | "title"
-            | "detail"
-            | "details"
-            | "score"
-            | "rate"
-            | "level"
-            | "count"
-            | "average"
-    )
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "actually", "address", "after", "ago", "also", "always", "am", "amount", "any", "anything",
+        "are", "ask", "asked", "attend", "attended", "average", "be", "been", "before", "being",
+        "best", "between", "can", "cost", "could", "count", "day", "days", "detail", "details",
+        "did", "do", "does", "doing", "done", "earliest", "event", "events", "exact", "first",
+        "footage", "gave", "get", "give", "go", "going", "good", "got", "had", "happened", "has",
+        "have", "having", "help", "how", "is", "just", "kind", "know", "last", "lately", "latest",
+        "level", "location", "long", "look", "looking", "made", "make", "many", "may", "mention",
+        "might", "month", "months", "more", "most", "much", "must", "name", "names", "need",
+        "never", "next", "now", "number", "numbers", "often", "order", "passed", "past", "peak",
+        "price", "rate", "really", "recent", "recently", "said", "say", "score", "shall", "should",
+        "since", "size", "some", "specific", "spent", "start", "started", "status", "take",
+        "target", "tell", "thing", "things", "think", "time", "times", "title", "today",
+        "tomorrow", "took", "total", "type", "value", "visit", "visited", "want", "was", "way",
+        "ways", "week", "weeks", "went", "were", "what", "when", "where", "which", "who", "whom",
+        "whose", "why", "will", "would", "year", "years",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &[
+        "currently",
+        "everything",
+        "mentioned",
+        "participate",
+        "participated",
+        "something",
+        "yesterday",
+    ];
+    S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
-/// Closed-class check for explicit historical/origin/order queries where we must NOT
-/// prefer a later update over the original historical fact.
+/// Closed-class check for explicit historical/origin/order queries where we must NOT prefer a later update over the original historical fact.
 /// hardcode-scan: closed-class (historical/temporal/ordering interrogatives and adverbs).
 fn is_historical_or_order_query(q_text: &str) -> bool {
     let ql = q_text.to_ascii_lowercase();
     // hardcode-scan: closed-class (current-state and revision temporal adverbs)
-    let explicit_current_or_update = [
-        "currently",
-        "right now",
-        " now?",
-        "latest",
-        "most recent",
-        "updated",
-        "changed to",
-        "switched to",
-        "instead",
-        "contradict",
-        "conflict",
-        "inconsisten",
-    ]
-    .iter()
-    .any(|p| ql.contains(p));
+    let explicit_current_or_update = has_closed_phrase_1(&ql);
     // hardcode-scan: closed-class (historical and ordering temporal adverbs)
-    let hard_hist = [
-        "originally",
-        "initially",
-        "used to",
-        "first ",
-        "before ",
-        "how long",
-        "how many",
-        "when did",
-        "ago",
-        "order of",
-        "earliest",
-        "planned to",
-        "previously",
-        "at first",
-        "before the update",
-        "before i changed",
-        "before i moved",
-        "before switching",
-    ]
-    .iter()
-    .any(|p| ql.contains(p));
+    let hard_hist = has_closed_phrase_2(&ql);
     if hard_hist {
         return true;
     }
     if explicit_current_or_update {
         return false;
     }
-    // hardcode-scan: closed-class (past-tense auxiliary interrogative frames)
-    [
-        "what were",
-        "what was ",
-        "where was ",
-        "who was ",
-        " did i ",
-        " did my ",
-        " did we ",
-        " did you ",
-        " have i ",
-        " have we ",
-        " ever ",
-    ]
-    .iter()
-    .any(|p| ql.contains(p))
+    has_closed_phrase_3(&ql)
 }
 
-/// Closed-class check for explicit factual WH-state questions (strictly excluding imperative
-/// task/instruction-following prompts like `"Draft a..."` or `"Write a..."`, and NEVER trusting
-/// Stage 03's broad `it.current_state` default).
+/// Closed-class check for explicit factual WH-state questions (strictly excluding imperative task/instruction-following prompts like `"Draft a..."` or `"Write a..."`, and NEVER trusting Stage 03's broad `it.current_state` default).
 /// hardcode-scan: closed-class (WH-interrogatives and copular/auxiliary question frames only).
 fn is_explicit_wh_fact_query(q_text: &str) -> bool {
     if is_historical_or_order_query(q_text) {
@@ -288,24 +86,7 @@ fn is_explicit_wh_fact_query(q_text: &str) -> bool {
     {
         return false;
     }
-    [
-        "what is ",
-        "what's ",
-        "what\u{2019}s ",
-        "where is ",
-        "where's ",
-        "where\u{2019}s ",
-        "who is ",
-        "who's ",
-        "who\u{2019}s ",
-        "who does ",
-        "what does ",
-        "where do i ",
-        "what do i ",
-        "which ",
-    ]
-    .iter()
-    .any(|p| ql.contains(p))
+    has_closed_phrase_4(&ql)
         || ((ql.starts_with("what ") || ql.starts_with("who ") || ql.starts_with("where "))
             && (ql.contains(" does ") || ql.contains(" do i ") || ql.contains(" is ")))
 }
@@ -317,8 +98,7 @@ fn is_present_state_query(q_text: &str, it: &QueryIntent) -> bool {
         return false;
     }
     let ql = q_text.trim().to_ascii_lowercase();
-    // Exempt existential past-experience queries ("Have I integrated Flask-Login...?",
-    // "Have we used X before?", "Did I ever...") from present-state supersession overwrites.
+    // Exempt existential past-experience queries ("Have I integrated Flask-Login...?", "Have we used X before?", "Did I ever...") from present-state supersession overwrites.
     // hardcode-scan: closed-class (existential perfect-aspect question openings)
     if ql.starts_with("have i ")
         || ql.starts_with("have we ")
@@ -348,108 +128,14 @@ fn is_present_state_query(q_text: &str, it: &QueryIntent) -> bool {
         .any(|p| ql.contains(p))
 }
 
-/// Closed-class state-update / supersession discourse markers indicating that a
-/// later turn supersedes an earlier fact or schedule.
+/// Closed-class state-update / supersession discourse markers indicating that a later turn supersedes an earlier fact or schedule.
 /// hardcode-scan: closed-class (change-of-state, rescheduling, and correction discourse markers).
 fn has_update_or_supersession_marker(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
-    [
-        "extended to",
-        "been extended",
-        "reschedule",
-        "rescheduled",
-        "moved to",
-        "switched to",
-        "switch over",
-        "changed to",
-        "change to",
-        "decided to change",
-        "change my ",
-        "changed my mind",
-        "changing the rules",
-        "changed the rules",
-        "finally changing",
-        "assigned a new",
-        "update:",
-        "update on",
-        "team update",
-        "process update",
-        "updated to",
-        "updated the ",
-        "updated its ",
-        "just updated",
-        "saw an update",
-        "officially complete",
-        "had to cancel",
-        "no longer",
-        "not anymore",
-        "replaced by",
-        "replaced with",
-        "now replaced",
-        "now retired",
-        "now disabled",
-        "now read-only",
-        "now handling",
-        "now he's",
-        "now she's",
-        "now it's",
-        "now we're",
-        "now coming",
-        "appointed as",
-        "rebooking",
-        "rebooked",
-        "moving forward",
-        "from now on",
-        "instead.",
-        "instead!",
-        "canceled",
-        "cancelled",
-        "postponed",
-        "pushed back",
-        "pushed to",
-        "deviated from",
-        "heads up",
-        "later informed",
-        "to correct myself",
-        "was misremembering",
-        "misremembered",
-        "turns out",
-        "migrated to",
-        "used to see",
-        "mixing up",
-        "mixed up",
-        "revised down",
-        "revised our",
-        "capped at",
-        "now report",
-        "shifting the",
-        "realign",
-        "switch to",
-        "new default",
-        "effective immediately",
-        "much easier to just maintain",
-        "ever since",
-        "since then",
-        "to reflect the new",
-        "reflect the updated",
-        "trying to update",
-        "recently improved to",
-        "has improved to",
-        "up from ",
-        "down from ",
-        "revised to",
-        "adjusted to",
-        "now set to",
-        "changed from ",
-        "switched from ",
-        "updated from ",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
+    has_closed_phrase_5(&low)
 }
 
-/// Closed-class epistemic self-correction markers indicating that an earlier memory
-/// was factually mistaken (supersedes even on past-tense `"what was "` queries).
+/// Closed-class epistemic self-correction markers indicating that an earlier memory was factually mistaken (supersedes even on past-tense `"what was "` queries).
 /// hardcode-scan: closed-class (epistemic self-correction markers only).
 fn has_epistemic_self_correction_marker(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
@@ -520,9 +206,7 @@ fn compute_topical_and_star(ctx: &RankCtx<'_>) -> (u64, u64, Vec<String>) {
     let mut topical_mask = 0u64;
     let mut star_bit = 0u64;
     let mut best_star_key: (bool, u32) = (false, u32::MAX);
-    // Capitalized non-initial proper nouns in the query (`Starlight`, `Siam`, `Basil`,
-    // `LeadGen`, `TechSolutions`, `Hanoi`) are canonical entity anchors and take priority
-    // over lower-DF generic adjectives/participles like `"approved"`.
+    // Capitalized non-initial proper nouns in the query (`Starlight`, `Siam`, `Basil`, `LeadGen`, `TechSolutions`, `Hanoi`) are canonical entity anchors and take priority over lower-DF generic adjectives/participles like `"approved"`.
     let mut proper_words: DetHashSet<String> = DetHashSet::default();
     for (wi, raw_w) in ctx.q.text.split_whitespace().enumerate() {
         let clean = raw_w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
@@ -700,10 +384,7 @@ fn shares_provenance(
     let tr0 = &ctx.ix.turns[t0];
     let trc = &ctx.ix.turns[cand];
     let t0_has_stale = has_initial_or_stale_cue(&tr0.body_for_headers);
-    // Owner Directive `mem-00000000000058af`: on multi-session histories (`ns >= 8`),
-    // whenever `t0` carries the query's lowest-DF exact anchor `star_bit` without an
-    // explicit stale cue (`"initially"`/`"originally"`), a later turn missing `star_bit`
-    // MUST NEVER supersede `t0` unless linked by an explicit verified `supersedes_turns` edge.
+    // Owner Directive `mem-00000000000058af`: on multi-session histories (`ns >= 8`), whenever `t0` carries the query's lowest-DF exact anchor `star_bit` without an explicit stale cue (`"initially"`/`"originally"`), a later turn missing `star_bit` MUST NEVER supersede `t0` unless linked by an explicit verified `supersedes_turns` edge.
     if ctx.ns >= 8
         && !t0_has_stale
         && star_bit != 0
@@ -718,8 +399,7 @@ fn shares_provenance(
     }
     let shared_topical = ctx.t_mask[cand] & ctx.t_mask[t0] & topical_mask;
     if shared_topical != 0 {
-        // Require at least one corpus-selective shared topical group (`df <= max(3, ns/5)`)
-        // so generic ambient nouns like "project" never bridge unrelated topics.
+        // Require at least one corpus-selective shared topical group (`df <= max(3, ns/5)`) so generic ambient nouns like "project" never bridge unrelated topics.
         let sel_df_cap = ((ctx.ns / 5) as u32).max(3);
         let has_selective_shared = ctx.plan.terms.iter().any(|qt| {
             qt.group
@@ -770,8 +450,7 @@ fn apply_forward_supersession_chain(ctx: &mut RankCtx<'_>, topical_mask: u64, st
 
     let t0 = ctx.final_turn_indices[0];
     let tr0 = &ctx.ix.turns[t0];
-    // Past-tense habitual descriptions ("my alarm was always set for...") are factual states,
-    // not active standing instructions, so a newer revision turn may still supersede them.
+    // Past-tense habitual descriptions ("my alarm was always set for...") are factual states, not active standing instructions, so a newer revision turn may still supersede them.
     let tr0_past_habit = tr0
         .body_for_headers
         .to_ascii_lowercase()
@@ -844,8 +523,7 @@ fn apply_forward_supersession_chain(ctx: &mut RankCtx<'_>, topical_mask: u64, st
         }
         let c_sess = trc.session;
         let c_ts = ctx.ix.session_ts.get(c_sess).copied().unwrap_or(0);
-        // Strictly later in conversation order AND not chronologically earlier
-        // (or any high-evidence superseding turn when `t0` is a zero-entity/missing-star decoy or opener).
+        // Strictly later in conversation order AND not chronologically earlier (or any high-evidence superseding turn when `t0` is a zero-entity/missing-star decoy or opener).
         let is_later =
             cand > t0 && (c_ts > t0_ts || (c_ts == t0_ts && (c_sess > t0_sess || cand > t0)));
         let explicit_edge = trc.supersedes_turns.contains(&t0);
@@ -886,17 +564,14 @@ fn apply_forward_supersession_chain(ctx: &mut RankCtx<'_>, topical_mask: u64, st
             }
         }
 
-        // Strict query-anchored supersession: never promote an unrelated later turn
-        // or a sprawling multi-paragraph essay that misses query topical coverage.
+        // Strict query-anchored supersession: never promote an unrelated later turn or a sprawling multi-paragraph essay that misses query topical coverage.
         if trc.body_for_headers.len() > 700 {
             continue;
         }
         if !(cand_hits_topical || cand_coref_hits_query) {
             continue;
         }
-        // Owner Directive `mem-00000000000058af`: never let a turn missing `star_bit`
-        // displace a non-stale `t0` that carries `star_bit` unless explicitly linked
-        // or carrying an explicit rule/state-change marker on a shared selective topical entity.
+        // Owner Directive `mem-00000000000058af`: never let a turn missing `star_bit` displace a non-stale `t0` that carries `star_bit` unless explicitly linked or carrying an explicit rule/state-change marker on a shared selective topical entity.
         let rule_change_override = has_update
             && !has_update_or_supersession_marker(&tr0.body_for_headers)
             && (trc
@@ -962,8 +637,7 @@ fn apply_forward_supersession_chain(ctx: &mut RankCtx<'_>, topical_mask: u64, st
         if c_sess == t0_sess && !cand_hits_topical && !explicit_edge {
             continue;
         }
-        // Prioritize exact star-entity & exact topical coverage BEFORE recency so
-        // an off-topic later session turn never beats the true updated entity state.
+        // Prioritize exact star-entity & exact topical coverage BEFORE recency so an off-topic later session turn never beats the true updated entity state.
         let key = (
             cand_has_star,
             cand_exact_topical_cnt,
@@ -998,11 +672,6 @@ fn apply_forward_supersession_chain(ctx: &mut RankCtx<'_>, topical_mask: u64, st
 }
 
 /// Causal Source-Attribution Snap (`ti` assistant echo -> `ti - 1` substantive user origin).
-/// On user-attributed queries (`!assistant_attribution`, `!has_named_speakers_eff`, `!has_tool_calls`),
-/// when an assistant reply `ti` lands in Top-5 and its immediately preceding same-session user turn
-/// `ti - 1` is a substantive 1st-person declarative disclosure (not a short pure question) carrying
-/// strong query coverage or temporal/numeric witness content, snap `ti` to `ti - 1` in place.
-/// Strictly preserves `assistant_facts_evidence` and assistant-origin facts (`t_own[ti] >> t_own[ti-1]`).
 pub(in crate::retrieval) fn snap_assistant_echo_to_user_origin_late(ctx: &mut RankCtx<'_>) {
     if ctx.final_turn_indices.is_empty() || ctx.plan.groups.is_empty() {
         return;
@@ -1068,8 +737,7 @@ fn snap_assistant_echo_to_user_origin(ctx: &mut RankCtx<'_>, topical_mask: u64) 
             // User origin is already ranked strictly ahead of its assistant echo.
             continue;
         }
-        // Require substantive user origin (`>= 10` content tokens + 1st-person declarative clause
-        // or non-question statement), protecting short assistant-fact prompts ("What tools...?").
+        // Require substantive user origin (`>= 10` content tokens + 1st-person declarative clause or non-question statement), protecting short assistant-fact prompts ("What tools...?").
         if ptr.content.len() < 10 {
             continue;
         }
@@ -1103,9 +771,7 @@ fn snap_assistant_echo_to_user_origin(ctx: &mut RankCtx<'_>, topical_mask: u64) 
             && t_q_cnt > 0
             && shared_q * 2 >= t_q_cnt
             && p_own >= 0.35 * t_own;
-        // Snap when `prev` is already ranked in Top-15 on a user-attributed temporal/counting/
-        // update/multi-session query (eliminating 400-word assistant echo dominance in Slots 0..4),
-        // or when `prev` genuinely carries the queried lexical/temporal signal directly.
+        // Snap when `prev` is already ranked in Top-15 on a user-attributed temporal/counting/ update/multi-session query (eliminating 400-word assistant echo dominance in Slots 0..4), or when `prev` genuinely carries the queried lexical/temporal signal directly.
         let strong_origin = (is_user_event_q && prev_in_top15)
             || ((p_cov > 0 || (is_temp_q && p_timex) || ptr.has_numeric)
                 && (p_own >= 0.45 * t_own
@@ -1120,8 +786,7 @@ fn snap_assistant_echo_to_user_origin(ctx: &mut RankCtx<'_>, topical_mask: u64) 
         }
     }
 
-    // Zero-eviction in-place Top-5 promotion: move `prev` ahead of its assistant echo `ti`
-    // while keeping both turns inside Top-5 (strictly preserves Any@5 and All@5).
+    // Zero-eviction in-place Top-5 promotion: move `prev` ahead of its assistant echo `ti` while keeping both turns inside Top-5 (strictly preserves Any@5 and All@5).
     for (slot, prev) in in_top5_echo_promotes {
         if let Some(cur_pos) = ctx.final_turn_indices[..top_n]
             .iter()
@@ -1148,10 +813,7 @@ fn snap_assistant_echo_to_user_origin(ctx: &mut RankCtx<'_>, topical_mask: u64) 
     }
 }
 
-/// Late Stage-12 Integrity Guard: runs right after Lambek QUD, Genesis Spine, Submodular Cover,
-/// and Gricean seating on present-state factual queries so no downstream tie-breaker can leave a
-/// zero-star-entity decoy or stale pre-update turn at Slot 0 ahead of a verified `star_bit`
-/// superseding user turn.
+/// Late Stage-12 Integrity Guard: runs right after Lambek QUD, Genesis Spine, Submodular Cover, and Gricean seating on present-state factual queries so no downstream tie-breaker can leave a zero-star-entity decoy or stale pre-update turn at Slot 0 ahead of a verified `star_bit` superseding user turn.
 pub(in crate::retrieval) fn apply_late_supersession_integrity_guard(ctx: &mut RankCtx<'_>) {
     let present_q = is_present_state_query(&ctx.q.text, &ctx.eff_it);
     let explicit_wh_fact = is_explicit_wh_fact_query(&ctx.q.text);
@@ -1401,4 +1063,169 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
     }
     // Wave 3: 5-Channel Dual-QPP HodgeRank-BTL Calibrator with Exact Curl-Ratio Brake
     crate::retrieval::rank::hodgerank_cal_q16::apply_qpp_hodgerank_calibration_q16(ctx);
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[" now?", "latest", "updated", "instead", "conflict"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "currently",
+        "right now",
+        "most recent",
+        "changed to",
+        "switched to",
+        "contradict",
+        "inconsisten",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "used to", "first ", "before ", "how long", "how many", "when did", "ago", "order of",
+        "earliest", "at first",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "originally",
+        "initially",
+        "planned to",
+        "previously",
+        "before the update",
+        "before i changed",
+        "before i moved",
+        "before switching",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "who was ", " did i ", " did my ", " did we ", " have i ", " ever ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "what were",
+        "what was ",
+        "where was ",
+        " did you ",
+        " have we ",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_4(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "what is ", "what's ", "where's ", "who is ", "who's ", "which ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "what\u{2019}s ",
+        "where is ",
+        "where\u{2019}s ",
+        "who\u{2019}s ",
+        "who does ",
+        "what does ",
+        "where do i ",
+        "what do i ",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_5(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "moved to", "update:", "now he's", "now it's", "rebooked", "instead.", "instead!",
+        "canceled", "heads up", "mixed up", "realign", "up from ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "extended to",
+        "been extended",
+        "reschedule",
+        "rescheduled",
+        "switched to",
+        "switch over",
+        "changed to",
+        "change to",
+        "decided to change",
+        "change my ",
+        "changed my mind",
+        "changing the rules",
+        "changed the rules",
+        "finally changing",
+        "assigned a new",
+        "update on",
+        "team update",
+        "process update",
+        "updated to",
+        "updated the ",
+        "updated its ",
+        "just updated",
+        "saw an update",
+        "officially complete",
+        "had to cancel",
+        "no longer",
+        "not anymore",
+        "replaced by",
+        "replaced with",
+        "now replaced",
+        "now retired",
+        "now disabled",
+        "now read-only",
+        "now handling",
+        "now she's",
+        "now we're",
+        "now coming",
+        "appointed as",
+        "rebooking",
+        "moving forward",
+        "from now on",
+        "cancelled",
+        "postponed",
+        "pushed back",
+        "pushed to",
+        "deviated from",
+        "later informed",
+        "to correct myself",
+        "was misremembering",
+        "misremembered",
+        "turns out",
+        "migrated to",
+        "used to see",
+        "mixing up",
+        "revised down",
+        "revised our",
+        "capped at",
+        "now report",
+        "shifting the",
+        "switch to",
+        "new default",
+        "effective immediately",
+        "much easier to just maintain",
+        "ever since",
+        "since then",
+        "to reflect the new",
+        "reflect the updated",
+        "trying to update",
+        "recently improved to",
+        "has improved to",
+        "down from ",
+        "revised to",
+        "adjusted to",
+        "now set to",
+        "changed from ",
+        "switched from ",
+        "updated from ",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

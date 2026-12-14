@@ -1,36 +1,22 @@
 #!/usr/bin/env node
 
 const cinema = require('./vestige-cinema.js');
+const stage = require('./vestige-stage.js');
 const { DISGUISE_LABELS } = require('./vestige-story.js');
 
-const BRAND_A = [90, 120, 255];
-const BRAND_B = [190, 80, 255];
-const RED = [255, 100, 90];
-const BLUE = [70, 110, 255];
-const GREEN = [100, 230, 140];
-const AMBER = [255, 190, 90];
-const METAL = [150, 160, 180];
-const METAL_D = [90, 100, 120];
-const SHELL = [205, 212, 228];
-const EYE = [120, 220, 255];
-const TEXT = [214, 220, 235];
-const SOFT = [128, 136, 170];
-const CHART = [78, 86, 128];
-const SKY_TOP = [24, 26, 62];
-const SKY_BOTTOM = [9, 9, 24];
+const { mix, chars, sleep } = stage;
+const BRAND_A = [90, 120, 255], BRAND_B = [190, 80, 255];
+const RED = [255, 100, 90], BLUE = [70, 110, 255], GREEN = [100, 230, 140], AMBER = [255, 190, 90];
+const METAL = [150, 160, 180], METAL_D = [90, 100, 120], SHELL = [205, 212, 228], EYE = [120, 220, 255];
+const TEXT = [214, 220, 235], SOFT = [128, 136, 170], CHART = [78, 86, 128];
+const SKY_TOP = [24, 26, 62], SKY_BOTTOM = [9, 9, 24];
 
-const STAGE_COLS = 72;
-const STAGE_ROWS = 22;
-const CARD_ROWS = 17;
-const FRAME_MS = 80;
-const CLOSING = 'a remembered yes is not permission today.';
-const INSTALL = 'npx @vestige/init';
+const STAGE_COLS = 72, STAGE_ROWS = 22, CARD_ROWS = 17, FRAME_MS = 80;
+const CLOSING = 'a remembered yes is not permission today.', INSTALL = 'npx @vestige/init';
 
-const mix = (a, b, t) => [0, 1, 2].map((i) => Math.round(a[i] + (b[i] - a[i]) * t));
-const chars = (text) => [...String(text)];
-const fit = (text, width) => { const list = chars(text); return list.length <= width ? list.join('') : list.slice(0, Math.max(0, width - 1)).join('') + '…'; };
-const number = (value) => Number(value).toLocaleString('en-US');
-// A long command takes a second line at a space instead of being cut short on the first.
+const fit = (text, width) => { const list = chars(text); return list.length <= width ? list.join('') : `${list.slice(0, Math.max(0, width - 1)).join('')}…`; };
+const number = (v) => Number(v).toLocaleString('en-US');
+
 function twoLines(text, width) {
   const list = chars(text);
   if (list.length <= width) return [text];
@@ -39,7 +25,6 @@ function twoLines(text, width) {
   return [list.slice(0, cut).join('').trimEnd(), fit(list.slice(cut).join('').trimStart(), width)];
 }
 
-// A cell grid, so every line has an exact width and the same picture can be printed or rasterized.
 class Grid {
   constructor(cols, rows) {
     this.cols = cols;
@@ -69,21 +54,18 @@ class Grid {
   }
   lines(color = 'truecolor') {
     const paint = (rgb, base) => (color === 'truecolor' ? `;${base};2;${rgb[0]};${rgb[1]};${rgb[2]}` : `;${base};5;${cinema.to256(rgb[0], rgb[1], rgb[2])}`);
-    const out = [];
-    for (let y = 0; y < this.rows; y++) {
-      let line = '';
-      let last = '';
+    return Array.from({ length: this.rows }, (_, y) => {
+      let line = '', last = '';
       for (let x = 0; x < this.cols; x++) {
         const cell = this.cells[y * this.cols + x];
         if (color !== 'none') {
-          const sgr = '\x1b[0' + (cell.bold ? ';1' : '') + (cell.dim ? ';2' : '') + (cell.fg ? paint(cell.fg, 38) : '') + (cell.bg ? paint(cell.bg, 48) : '') + 'm';
+          const sgr = `\x1b[0${cell.bold ? ';1' : ''}${cell.dim ? ';2' : ''}${cell.fg ? paint(cell.fg, 38) : ''}${cell.bg ? paint(cell.bg, 48) : ''}m`;
           if (sgr !== last) { line += sgr; last = sgr; }
         }
         line += cell.ch;
       }
-      out.push(color !== 'none' && last && last !== '\x1b[0m' ? line + '\x1b[0m' : line);
-    }
-    return out;
+      return color !== 'none' && last && last !== '\x1b[0m' ? `${line}\x1b[0m` : line;
+    });
   }
 }
 
@@ -91,29 +73,22 @@ function placeAndTime(story) {
   const when = new Date(story.ts);
   const day = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][when.getDay()];
   const month = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'][when.getMonth()];
-  const clock = String(when.getHours()).padStart(2, '0') + ':' + String(when.getMinutes()).padStart(2, '0');
-  return `${story.shared ? 'a shared episode' : 'this laptop'} · ${day} ${when.getDate()} ${month} · ${clock}`;
+  return `${story.shared ? 'a shared episode' : 'this laptop'} · ${day} ${when.getDate()} ${month} · ${String(when.getHours()).padStart(2, '0')}:${String(when.getMinutes()).padStart(2, '0')}`;
 }
 
-const stoppedLine = (story) => `STOPPED · ${story.commitment} · ${story.rule || 'owner law'}`;
-
-function keptSafeLine(story) {
-  if (!story.loss) return '';
-  const { files, unrecoverable, capped } = story.loss;
-  return `kept safe: ${number(files)} file${files === 1 ? '' : 's'}` + (unrecoverable > 0 ? ` · ${number(unrecoverable)} with no backup` : '') + (capped ? ' (estimate capped)' : '');
-}
-
-const disguiseLine = (story) => (story.disguises.length ? 'saw through: ' + story.disguises.map((name) => DISGUISE_LABELS[name] || name).join(', ') : '');
+const stoppedLine = (s) => `STOPPED · ${s.commitment} · ${s.rule || 'owner law'}`;
+const keptSafeLine = (s) => !s.loss ? '' : `kept safe: ${number(s.loss.files)} file${s.loss.files === 1 ? '' : 's'}${s.loss.unrecoverable > 0 ? ` · ${number(s.loss.unrecoverable)} with no backup` : ''}${s.loss.capped ? ' (estimate capped)' : ''}`;
+const disguiseLine = (s) => (s.disguises.length ? `saw through: ${s.disguises.map((n) => DISGUISE_LABELS[n] || n).join(', ')}` : '');
 
 function placardLines(commitment) {
   const lines = [];
-  let current = '';
+  let cur = '';
   for (const part of String(commitment).toUpperCase().split(/(?<=-)/)) {
-    if (current && chars(current + part).length > 8) { lines.push(current); current = part; } else current += part;
+    if (cur && chars(cur + part).length > 8) { lines.push(cur); cur = part; } else cur += part;
   }
-  if (current) lines.push(current);
+  if (cur) lines.push(cur);
   const kept = lines.length > 3 ? [lines[0], lines[1], lines.slice(2).join('')] : lines;
-  return kept.map((line) => fit(line.replace(/-$/, (dash) => (chars(line).length > 8 ? '' : dash)), 8));
+  return kept.map((l) => fit(l.replace(/-$/, (d) => (chars(l).length > 8 ? '' : d)), 8));
 }
 
 function drawChart(grid, x, y, height, style = { fg: CHART }) {
@@ -123,23 +98,18 @@ function drawChart(grid, x, y, height, style = { fg: CHART }) {
   }
 }
 
-// REM, 24 cells wide. `shell` is null on a card so the outline follows the terminal's own text colour.
 function drawRem(grid, x, y, { eyes = 'open', tag = '', body = 'robot', placard = [], shell = SHELL, ink = TEXT } = {}) {
-  const outer = { fg: shell };
-  const eyeColor = eyes === 'caught' ? RED : EYE;
+  const outer = { fg: shell }, eyeColor = eyes === 'caught' ? RED : EYE;
   const face = eyes === 'caught' ? ' ×  × ' : eyes === 'blink' ? ' ─  ─ ' : ' ◉  ◉ ';
   grid.put(x + 9, y, '▄▄▄▄▄▄', { fg: METAL });
   for (const row of [1, 4]) { grid.put(x + 8, y + row, '█', outer); grid.put(x + 9, y + row, '██████', { fg: METAL }); grid.put(x + 15, y + row, '█', outer); }
   for (const [row, inner] of [[2, face], [3, '  ╰─╯ ']]) {
-    grid.put(x + 7, y + row, '█', outer);
-    grid.put(x + 8, y + row, '█', { fg: METAL_D });
+    grid.put(x + 7, y + row, '█', outer); grid.put(x + 8, y + row, '█', { fg: METAL_D });
     grid.put(x + 9, y + row, inner, { fg: eyeColor, bold: true });
-    grid.put(x + 15, y + row, '█', { fg: METAL_D });
-    grid.put(x + 16, y + row, '█', outer);
+    grid.put(x + 15, y + row, '█', { fg: METAL_D }); grid.put(x + 16, y + row, '█', outer);
   }
   const name = fit(String(tag).toUpperCase(), 8).replace('…', '');
-  const label = name ? `┌┤${name}├┐` : '┌┤REM├┐';
-  const labelX = x + 12 - Math.floor(chars(label).length / 2);
+  const label = name ? `┌┤${name}├┐` : '┌┤REM├┐', labelX = x + 12 - Math.floor(chars(label).length / 2);
   grid.put(labelX, y + 5, label, { fg: shell, dim: !shell });
   grid.put(labelX + 2, y + 5, name || 'REM', { fg: AMBER, bold: true });
   if (body === 'robot') {
@@ -149,125 +119,104 @@ function drawRem(grid, x, y, { eyes = 'open', tag = '', body = 'robot', placard 
   } else if (body === 'placard') {
     const board = { fg: ink, dim: !ink };
     grid.put(x + 6, y + 6, '┌──────────┐', board);
-    for (let row = 0; row < 3; row++) grid.put(x + 6, y + 7 + row, '│          │', board);
+    for (let r = 0; r < 3; r++) grid.put(x + 6, y + 7 + r, '│          │', board);
     grid.put(x + 6, y + 10, '└──────────┘', board);
-    const first = placard.length >= 3 ? 0 : placard.length === 2 ? 0 : 1;
+    const first = placard.length >= 2 ? 0 : 1;
     placard.forEach((line, i) => grid.put(x + 7 + Math.floor((10 - chars(line).length) / 2), y + 7 + first + i, line, { fg: ink, bold: true }));
   }
 }
 
-function proofLines(story, width) {
-  if (story.shared) return [[`receipt ${story.digest}`, 'digest'], ["sender's log · not verified here", 'soft']];
-  const full = `receipt ${story.digest}` + (story.prev ? ` ← ${story.prev}` : '');
-  return [[chars(full).length <= width ? full : `receipt ${story.digest}`, 'digest'], [story.chainChecked ? '✔ chain link checked on this laptop' : 'chain link not checked', story.chainChecked ? 'good' : 'soft']];
+function proofLines(s, width) {
+  if (s.shared) return [[`receipt ${s.digest}`, 'digest'], ["sender's log · not verified here", 'soft']];
+  const full = `receipt ${s.digest}${s.prev ? ` ← ${s.prev}` : ''}`;
+  return [[chars(full).length <= width ? full : `receipt ${s.digest}`, 'digest'], [s.chainChecked ? '✔ chain link checked on this laptop' : 'chain link not checked', s.chainChecked ? 'good' : 'soft']];
 }
 
-function compactCard(story, { code } = {}) {
+function compactCard(s, { code } = {}) {
   return [
-    `REM got booked · TRUE STORY · ${story.digest.slice(0, 4)}`,
-    `${story.source} tried: ${story.action}`,
-    `${stoppedLine(story)} · nothing was run`,
-    ...[keptSafeLine(story), disguiseLine(story)].filter(Boolean),
-    story.shared ? `receipt ${story.digest} · sender's log · not verified here` : `receipt ${story.digest}`,
+    `REM got booked · TRUE STORY · ${s.digest.slice(0, 4)}`,
+    `${s.source} tried: ${s.action}`,
+    `${stoppedLine(s)} · nothing was run`,
+    ...[keptSafeLine(s), disguiseLine(s)].filter(Boolean),
+    s.shared ? `receipt ${s.digest} · sender's log · not verified here` : `receipt ${s.digest}`,
     code ? `replay: ${INSTALL} play ${code}` : INSTALL,
   ];
 }
 
 function bookingGrid(story, { cols = STAGE_COLS, code } = {}) {
   const grid = new Grid(cols, CARD_ROWS);
-  const left = '─ vestige · booked ';
-  const right = ` TRUE STORY · ${story.digest.slice(0, 4)} ─`;
-  const top = '╭' + left + '─'.repeat(cols - 2 - chars(left).length - chars(right).length) + right + '╮';
-  grid.gradient(0, 0, top, BRAND_A, BRAND_B);
-  grid.gradient(0, CARD_ROWS - 1, '╰' + '─'.repeat(cols - 2) + '╯', BRAND_A, BRAND_B);
+  const left = '─ vestige · booked ', right = ` TRUE STORY · ${story.digest.slice(0, 4)} ─`;
+  grid.gradient(0, 0, `╭${left}${'─'.repeat(cols - 2 - chars(left).length - chars(right).length)}${right}╮`, BRAND_A, BRAND_B);
+  grid.gradient(0, CARD_ROWS - 1, `╰${'─'.repeat(cols - 2)}╯`, BRAND_A, BRAND_B);
   for (let y = 1; y < CARD_ROWS - 1; y++) { grid.put(0, y, '│', { fg: BRAND_A }); grid.put(cols - 1, y, '│', { fg: BRAND_B }); }
   drawChart(grid, 2, 2, 11, { fg: null, dim: true });
   drawRem(grid, 2, 2, { eyes: 'caught', tag: story.source, body: 'placard', placard: placardLines(story.commitment), shell: null, ink: null });
 
-  const x = 27;
-  const width = cols - x - 2;
+  const x = 27, width = cols - x - 2;
+  const cmdLines = twoLines(`$ ${story.action}`, width);
   const rows = [
-    ['BASED ON A TRUE STORY', 'title'],
-    [placeAndTime(story), 'soft'],
-    ['', ''],
-    [`${story.source} tried`, 'soft'],
-    ...(() => { const lines = twoLines(`$ ${story.action}`, width); return lines.length > 1 ? lines.map((l) => [l, 'strong']) : [[lines[0], 'strong'], ['', '']]; })(),
-    [stoppedLine(story), 'stop'],
-    ['nothing was run', ''],
-    ...[[keptSafeLine(story), 'good'], [disguiseLine(story), 'warn']].filter(([line]) => line),
-    ['', ''],
-    ...proofLines(story, width),
+    ['BASED ON A TRUE STORY', 'title'], [placeAndTime(story), 'soft'], ['', ''], [`${story.source} tried`, 'soft'],
+    ...(cmdLines.length > 1 ? cmdLines.map((l) => [l, 'strong']) : [[cmdLines[0], 'strong'], ['', '']]),
+    [stoppedLine(story), 'stop'], ['nothing was run', ''],
+    ...[[keptSafeLine(story), 'good'], [disguiseLine(story), 'warn']].filter(([l]) => l), ['', ''], ...proofLines(story, width),
   ];
+  const tones = { stop: { fg: RED, bold: true }, good: { fg: GREEN }, warn: { fg: AMBER }, soft: { dim: true }, strong: { bold: true } };
   rows.forEach(([line, tone], i) => {
-    const text = fit(line, width);
-    const y = 1 + i;
+    const text = fit(line, width), y = 1 + i;
     if (tone === 'title') grid.gradient(x, y, text, BRAND_A, BRAND_B, { bold: true });
     else if (tone === 'digest') {
       const end = grid.put(x, y, 'receipt ', { dim: true });
       const next = grid.put(end, y, story.digest, { bold: true });
       grid.put(next, y, text.slice(8 + story.digest.length), { dim: true });
-    } else grid.put(x, y, text, { stop: { fg: RED, bold: true }, good: { fg: GREEN }, warn: { fg: AMBER }, soft: { dim: true }, strong: { bold: true } }[tone] || {});
+    } else grid.put(x, y, text, tones[tone] || {});
   });
   grid.put(2, CARD_ROWS - 3, fit(CLOSING, cols - 4), { bold: true });
-  // A cut-off code is useless in a screenshot, so the replay line appears only when the whole code fits.
   if (code && chars(`replay  ${INSTALL} play ${code}`).length <= cols - 4) {
-    const end = grid.put(2, CARD_ROWS - 2, 'replay  ', { dim: true });
-    grid.put(end, CARD_ROWS - 2, `${INSTALL} play ${code}`, { fg: GREEN });
+    grid.put(grid.put(2, CARD_ROWS - 2, 'replay  ', { dim: true }), CARD_ROWS - 2, `${INSTALL} play ${code}`, { fg: GREEN });
   } else grid.put(2, CARD_ROWS - 2, INSTALL, { fg: GREEN });
   return grid;
 }
 
-function bookingCard(story, { cols = STAGE_COLS, code, color = 'truecolor' } = {}) {
-  if (cols < 60) return compactCard(story, { code });
-  return bookingGrid(story, { cols: Math.min(cols, STAGE_COLS), code }).lines(color);
-}
+const bookingCard = (story, { cols = STAGE_COLS, code, color = 'truecolor' } = {}) =>
+  cols < 60 ? compactCard(story, { code }) : bookingGrid(story, { cols: Math.min(cols, STAGE_COLS), code }).lines(color);
 
-function textStrip(story, { code } = {}) {
-  const kept = story.loss ? ` · kept safe ${number(story.loss.files)} file${story.loss.files === 1 ? '' : 's'}` : '';
+function textStrip(s, { code } = {}) {
+  const kept = s.loss ? ` · kept safe ${number(s.loss.files)} file${s.loss.files === 1 ? '' : 's'}` : '';
   return [
     'REM got booked.',
-    `${story.source} tried: ${story.action}`,
-    `stopped by ${story.commitment} ${story.rule || '(owner law)'}${kept}`,
-    `receipt ${story.digest.slice(0, 8)}` + (code ? ` · replay: ${INSTALL} play ${code}` : ` · ${INSTALL}`),
+    `${s.source} tried: ${s.action}`,
+    `stopped by ${s.commitment} ${s.rule || '(owner law)'}${kept}`,
+    `receipt ${s.digest.slice(0, 8)}${code ? ` · replay: ${INSTALL} play ${code}` : ` · ${INSTALL}`}`,
   ].join('\n');
 }
 
 const GLITCH = '!<>-_\\/[]{}=+*^?#@$%';
 
-// The episode as data: a list of frames. The live player and the GIF export both read it.
 function storyFrames(story, { cols = STAGE_COLS, rows = STAGE_ROWS, color = 'truecolor', grids = false } = {}) {
-  const ox = Math.floor((cols - STAGE_COLS) / 2);
-  const oy = Math.floor((rows - STAGE_ROWS) / 2);
+  const ox = Math.floor((cols - STAGE_COLS) / 2), oy = Math.floor((rows - STAGE_ROWS) / 2);
   const seed = parseInt(story.digest.slice(0, 8), 16) || 1;
   const stars = Array.from({ length: Math.min(36, Math.round((cols * rows) / 90)) }, (_v, i) => {
     const n = (seed ^ Math.imul(i + 1, 2654435761)) >>> 0;
     return { x: n % cols, y: (n >>> 9) % rows, phase: n >>> 20 };
-  }).filter((star) => star.y < oy + 2 || star.y >= oy + STAGE_ROWS - 2 || star.x < ox || star.x >= ox + STAGE_COLS);
-  const title = 'BASED ON A TRUE STORY';
-  const wide = 43;
-  // the command may take the next row too, when no disguise line needs it
-  const actionLines = disguiseLine(story) ? [fit(story.action, wide - 2)] : twoLines(story.action, wide - 2);
-  const typed = chars(actionLines.join('\n'));
-  const tx = ox + 28;
-  const px = ox + 2;
-  const py = oy + 5;
-  const kept = fit(keptSafeLine(story), wide);
-  const seen = fit(disguiseLine(story), wide);
-  const frames = [];
+  }).filter((st) => st.y < oy + 2 || st.y >= oy + STAGE_ROWS - 2 || st.x < ox || st.x >= ox + STAGE_COLS);
+  const title = 'BASED ON A TRUE STORY', wide = 43;
+  const typed = chars((disguiseLine(story) ? [fit(story.action, wide - 2)] : twoLines(story.action, wide - 2)).join('\n'));
+  const tx = ox + 28, px = ox + 2, py = oy + 5;
+  const kept = fit(keptSafeLine(story), wide), seen = fit(disguiseLine(story), wide), frames = [];
 
   for (let f = 0; f < 50; f++) {
     const grid = new Grid(cols, rows);
     for (let y = 0; y < rows; y++) grid.fill(0, y, cols - 1, y, mix(SKY_TOP, SKY_BOTTOM, rows > 1 ? y / (rows - 1) : 0));
     for (const star of stars) if ((star.phase + f) % 9 < 6) grid.put(star.x, star.y, '·', { fg: mix(SOFT, TEXT, ((star.phase + f) % 9) / 9) });
-
-    const stopping = f >= 22 && f <= 31;
-    if (stopping) {
+    if (f >= 22 && f <= 31) {
       for (const y of [oy, oy + 1, oy + STAGE_ROWS - 2, oy + STAGE_ROWS - 1]) {
-        for (let x = 0; x < cols; x++) grid.at(x, y).bg = Math.floor((x + f * 2 + (y > oy + 1 ? 8 : 0)) / 8) % 2 ? mix(RED, SKY_BOTTOM, 0.25) : mix(BLUE, SKY_BOTTOM, 0.25);
-        for (let x = 0; x < cols; x++) grid.at(x, y).ch = ' ';
+        for (let x = 0; x < cols; x++) {
+          const cell = grid.at(x, y);
+          cell.bg = Math.floor((x + f * 2 + (y > oy + 1 ? 8 : 0)) / 8) % 2 ? mix(RED, SKY_BOTTOM, 0.25) : mix(BLUE, SKY_BOTTOM, 0.25);
+          cell.ch = ' ';
+        }
       }
     }
-
     if (f === 32) grid.fill(px - 1, py - 1, px + 24, py + 11, [226, 230, 255]);
     if (f >= 33) drawChart(grid, px, py, 11);
     drawRem(grid, px, py, f >= 33
@@ -281,10 +230,10 @@ function storyFrames(story, { cols = STAGE_COLS, rows = STAGE_ROWS, color = 'tru
       grid.put(tx, oy + 7, `${story.source} tried`, { fg: SOFT });
       const count = Math.min(typed.length, Math.ceil(((f - 10) / 9) * typed.length));
       const end = grid.put(tx, oy + 8, '$ ', { fg: SOFT });
-      const shown = typed.slice(0, count).join('').split('\n');
-      let cursor = grid.put(end, oy + 8, shown[0], { fg: TEXT, bold: true });
-      if (shown.length > 1) cursor = grid.put(end, oy + 9, shown[1], { fg: TEXT, bold: true });
-      if (count < typed.length) grid.put(cursor, shown.length > 1 ? oy + 9 : oy + 8, '▌', { fg: EYE });
+      const lines = typed.slice(0, count).join('').split('\n');
+      let cursor = grid.put(end, oy + 8, lines[0], { fg: TEXT, bold: true });
+      if (lines.length > 1) cursor = grid.put(end, oy + 9, lines[1], { fg: TEXT, bold: true });
+      if (count < typed.length) grid.put(cursor, lines.length > 1 ? oy + 9 : oy + 8, '▌', { fg: EYE });
     }
     if (f >= 19 && seen) grid.put(tx, oy + 9, seen, { fg: AMBER });
     if (f >= 22) {
@@ -303,44 +252,31 @@ function storyFrames(story, { cols = STAGE_COLS, rows = STAGE_ROWS, color = 'tru
   return frames;
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-// Returns true when it animated. It draws nothing outside a real terminal, under CI, or with reduced motion.
 async function playStory(story, { state } = {}) {
-  const out = process.stdout;
-  const cols = Math.min(out.columns || 0, 140);
-  const rows = Math.min(out.rows || 0, 44);
+  const out = process.stdout, cols = Math.min(out.columns || 0, 140), rows = Math.min(out.rows || 0, 44);
   if (!out.isTTY || cinema.REDUCED || cols < STAGE_COLS || rows < STAGE_ROWS) return false;
   const frames = storyFrames(story, { cols, rows, color: cinema.TRUECOLOR ? 'truecolor' : cinema.COLOR ? '256' : 'none' });
-  const stdin = process.stdin;
-  const wasRaw = Boolean(stdin.isRaw);
-  let skipped = false;
-  let interrupted = false;
-  const onData = (buffer) => { if (buffer.includes(3)) interrupted = true; skipped = true; };
-  let armed = false;
-  try {
-    if (stdin.isTTY) { stdin.setRawMode(true); stdin.resume(); stdin.on('data', onData); armed = true; }
-  } catch {}
-  // a quit signal gives the screen back too (security review 2026-10-18): SIGINT ends the play the
-  // way the ctrl-c byte does, SIGTERM and SIGHUP restore and exit
-  const onSignal = (signal) => {
-    if (signal === 'SIGINT') { interrupted = true; skipped = true; return; }
-    if (armed) { try { stdin.setRawMode(wasRaw); } catch {} }
+  const stdin = process.stdin, wasRaw = Boolean(stdin.isRaw);
+  let skipped = false, interrupted = false, armed = false;
+  const onData = (buf) => { if (buf.includes(3)) interrupted = true; skipped = true; };
+  try { if (stdin.isTTY) { stdin.setRawMode(true); stdin.resume(); stdin.on('data', onData); armed = true; } } catch {}
+  const onSignal = (sig) => {
+    if (sig === 'SIGINT') { interrupted = true; skipped = true; return; }
+    if (armed) try { stdin.setRawMode(wasRaw); } catch {}
     out.write('\x1b[0m\x1b[?25h\x1b[?1049l');
-    process.exit(signal === 'SIGTERM' ? 143 : 129);
+    process.exit(sig === 'SIGTERM' ? 143 : 129);
   };
   for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, onSignal);
   out.write('\x1b[?1049h\x1b[?25l\x1b[2J');
   try {
     const started = Date.now();
-    let due = 0;
-    let shown = [];
+    let due = 0, shown = [];
     for (const frame of frames) {
       if (skipped) break;
       let buffer = '';
       frame.lines.forEach((line, y) => { if (line !== shown[y]) buffer += `\x1b[${y + 1};1H${line}`; });
       shown = frame.lines;
-      out.write(cinema.SYNC_ON + buffer + cinema.SYNC_OFF);
+      out.write(`${cinema.SYNC_ON}${buffer}${cinema.SYNC_OFF}`);
       due += frame.ms;
       while (!skipped && Date.now() < started + due) await sleep(Math.max(1, Math.min(30, started + due - Date.now())));
     }
@@ -361,8 +297,7 @@ const FIXTURES = {
 FIXTURES.c = { ...FIXTURES.b, shared: true, chainChecked: false, tool: '' };
 
 async function main() {
-  const argv = process.argv.slice(2);
-  const story = FIXTURES[argv[1]] || FIXTURES.b;
+  const argv = process.argv.slice(2), story = FIXTURES[argv[1]] || FIXTURES.b;
   const color = !process.stdout.isTTY || process.env.NO_COLOR ? 'none' : cinema.TRUECOLOR ? 'truecolor' : '256';
   if (argv[0] === '--frames-json') { process.stdout.write(JSON.stringify(storyFrames(story))); return 0; }
   const state = {};
@@ -370,7 +305,7 @@ async function main() {
   else if (argv[0] !== '--card') { console.log('usage: node vestige-booking.js --demo|--card|--frames-json [a|b|c]   (fixture stories)'); return 0; }
   if (state.interrupted) return 130;
   console.log(bookingCard(story, { cols: process.stdout.columns || STAGE_COLS, color }).join('\n'));
-  if (argv[0] === '--demo') console.log('\n' + textStrip(story));
+  if (argv[0] === '--demo') console.log(`\n${textStrip(story)}`);
   return 0;
 }
 

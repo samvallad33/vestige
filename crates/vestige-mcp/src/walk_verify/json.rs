@@ -1,23 +1,18 @@
-//! Python's JSON forms, byte for byte, and the two hashes built on them.
-//!
-//! The probe chain and the frozen protocol are hashed over the text Python's
-//! `json.dumps(value, sort_keys=True, separators=(",", ":"))` writes: keys
-//! sorted, no spaces, every character outside printable ASCII escaped as
-//! `\uXXXX` (UTF-16 surrogate pairs above the BMP), floats as `repr(float)`.
-//! [`canonical_json`] is that form, so a chain written here verifies in the
-//! reference tool and the other way round.
+//! Python-compatible canonical/pretty JSON serialization and chain/protocol SHA-256 hashing.
 
 use std::fmt::Write as _;
 
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 
-/// One probe-log entry, as it is hashed and as the report stores it.
 pub(super) type Entry = Map<String, Value>;
 
-/// The `prev` of the first entry of a chain.
 pub(super) const ZERO_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn is_ieee_zero(v: f64) -> bool {
+    (v.to_bits() & !(1u64 << 63)) == 0
+}
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -28,7 +23,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// `json.dumps(value, sort_keys=True, separators=(",", ":"))`, byte for byte.
 pub(super) fn canonical_json(value: &Value) -> String {
     let mut out = String::new();
     write_canonical(value, &mut out);
@@ -61,7 +55,6 @@ fn sorted_keys<'a>(map: &'a Map<String, Value>, skip: &[&str]) -> Vec<&'a String
         .keys()
         .filter(|key| !skip.contains(&key.as_str()))
         .collect();
-    // Byte order of UTF-8 is code point order, which is how Python sorts.
     keys.sort();
     keys
 }
@@ -81,8 +74,6 @@ fn write_object(map: &Map<String, Value>, skip: &[&str], out: &mut String) {
     out.push('}');
 }
 
-/// Python's `ensure_ascii` string form: printable ASCII as is, the short
-/// escapes, and `\uXXXX` (lowercase hex, surrogate pairs) for the rest.
 fn write_string(text: &str, out: &mut String) {
     out.push('"');
     for c in text.chars() {
@@ -108,9 +99,9 @@ fn write_string(text: &str, out: &mut String) {
 
 fn write_number(number: &Number, out: &mut String) {
     if let Some(value) = number.as_i64() {
-        out.push_str(&value.to_string());
+        let _ = write!(out, "{value}");
     } else if let Some(value) = number.as_u64() {
-        out.push_str(&value.to_string());
+        let _ = write!(out, "{value}");
     } else if let Some(value) = number.as_f64() {
         out.push_str(&float_repr(value));
     } else {
@@ -118,10 +109,6 @@ fn write_number(number: &Number, out: &mut String) {
     }
 }
 
-/// `repr(float)`: the shortest digits that round-trip, as a plain decimal
-/// with at least one fractional digit, or with a signed two-digit exponent
-/// below 1e-4 and from 1e16 up. A value that is not finite prints the way
-/// `json.dumps` prints it; a JSON number never holds one.
 pub(super) fn float_repr(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_string();
@@ -129,7 +116,7 @@ pub(super) fn float_repr(value: f64) -> String {
     if value.is_infinite() {
         return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
     }
-    if value == 0.0 {
+    if is_ieee_zero(value) {
         return if value.is_sign_negative() {
             "-0.0"
         } else {
@@ -140,10 +127,9 @@ pub(super) fn float_repr(value: f64) -> String {
     let scientific = format!("{value:e}");
     let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);
-    let (sign, mantissa) = match mantissa.strip_prefix('-') {
-        Some(rest) => ("-", rest),
-        None => ("", mantissa),
-    };
+    let (sign, mantissa) = mantissa
+        .strip_prefix('-')
+        .map_or(("", mantissa), |r| ("-", r));
     let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return scientific;
@@ -179,7 +165,6 @@ pub(super) fn float_repr(value: f64) -> String {
     }
 }
 
-/// `json.dumps(value, indent=1, sort_keys=True)`: the layout of the report.
 pub(super) fn pretty_json(value: &Value) -> String {
     let mut out = String::new();
     write_pretty(value, 0, &mut out);
@@ -187,9 +172,9 @@ pub(super) fn pretty_json(value: &Value) -> String {
 }
 
 fn write_pretty(value: &Value, depth: usize, out: &mut String) {
-    let line = |depth: usize, out: &mut String| {
+    let line = |d: usize, out: &mut String| {
         out.push('\n');
-        out.push_str(&" ".repeat(depth));
+        out.push_str(&" ".repeat(d));
     };
     match value {
         Value::Array(items) if !items.is_empty() => {
@@ -224,16 +209,12 @@ fn write_pretty(value: &Value, depth: usize, out: &mut String) {
     }
 }
 
-/// The hash of one entry: `sha256(prev + canonical JSON of the entry without
-/// its "hash" field)`, hex.
 pub(super) fn chain_hash(prev: &str, entry: &Entry) -> String {
     let mut body = String::from(prev);
     write_object(entry, &["hash"], &mut body);
     sha256_hex(body.as_bytes())
 }
 
-/// The hash of a frozen protocol: sha256 over the canonical JSON of its
-/// fields, without the `sha256` and `memory` the report adds afterwards.
 pub(super) fn protocol_hash(protocol: &Map<String, Value>) -> String {
     let mut body = String::new();
     write_object(protocol, &["sha256", "memory"], &mut body);

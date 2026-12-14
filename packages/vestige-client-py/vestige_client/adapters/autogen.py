@@ -4,19 +4,13 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from ..client import ProofReceipt, VestigeClient
+from ..client import ProofReceipt, VestigeClient, extract_recall_rows
 
 
 class VestigeCausalMemory:
     """Drop-in causal memory provider for AutoGen multi-agent swarms."""
 
-    def __init__(
-        self,
-        client: Optional[VestigeClient] = None,
-        *,
-        swarm_name: str = "autogen-swarm",
-        scope: str = "user",
-    ) -> None:
+    def __init__(self, client: Optional[VestigeClient] = None, *, swarm_name: str = "autogen-swarm", scope: str = "user") -> None:
         self.client = client or VestigeClient()
         self.swarm_name = swarm_name
         self.scope = scope
@@ -33,24 +27,21 @@ class VestigeCausalMemory:
         implication: Optional[str] = None,
         decision_why: Optional[dict[str, Any]] = None,
     ) -> ProofReceipt:
-        tags = [f"swarm:{self.swarm_name}"]
-        if sender:
-            tags.append(f"sender:{sender}")
+        actor = sender or self.swarm_name
         return self.client.remember(
             content,
             node_type=node_type,
-            tags=tags,
+            tags=[f"swarm:{self.swarm_name}", *([f"sender:{sender}"] if sender else [])],
             links=links,
-            source=source or f"autogen:{sender or self.swarm_name}",
-            evidence=evidence or f"AutoGen swarm message recorded by {sender or self.swarm_name}",
+            source=source or f"autogen:{actor}",
+            evidence=evidence or f"AutoGen swarm message recorded by {actor}",
             implication=implication or "Retained for causal coordination across AutoGen agents",
             decision_why=decision_why,
             scope=self.scope,
         )
 
     def query(self, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
-        res = self.client.recall(query=query, limit=limit, scope=self.scope)
-        return list(res.get("nodes") or res.get("results") or res.get("memories") or [])
+        return extract_recall_rows(self.client.recall(query=query, limit=limit, scope=self.scope), exclude_tombstones=False)
 
     def trace_cause(self, handle: str, *, depth: int = 5) -> dict[str, Any]:
         return self.client.causal_walk(handle, direction="backward", depth=depth)

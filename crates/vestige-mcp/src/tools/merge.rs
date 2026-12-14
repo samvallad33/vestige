@@ -1,35 +1,12 @@
-//! Merge / Supersede control tools (Phase 3 — v2.1.25)
-//!
-//! Diff-previewed, confidence-gated, reversible, self-explaining
-//! combine/dedupe/supersede on a never-delete (bitemporal) store. The default
-//! is always preview/review — these tools never silently mutate memory.
-//!
-//! Tool surface (each registered as its own MCP tool name, all routed here):
-//!
-//! - `merge_candidates` — surface likely duplicate clusters with confidence +
-//!   the signals behind each (Fellegi-Sunter match / possible / non-match).
-//! - `plan_merge` — previewable merge PLAN (a diff) without applying it.
-//! - `plan_supersede` — preview superseding A with B (bitemporal invalidation,
-//!   audit-preserving) without applying.
-//! - `apply_plan` — execute a previously-generated plan id; recorded as a
-//!   reversible operation.
-//! - `merge_undo` — reverse a prior merge/supersede operation (the reflog).
-//! - `protect` — pin a memory so it can never be auto-merged/superseded/forgotten.
-//! - `merge_policy` — get/set the two confidence thresholds + auto_apply.
-//!
-//! The actual logic lives in `vestige_core` (`storage::Storage` +
-//! `advanced::merge_supersede`); this layer only validates arguments and shapes
-//! JSON.
+//! Merge / Supersede control tools (`merge_candidates`, `plan_merge`, `plan_supersede`, `apply_plan`, `merge_undo`, `protect`, `merge_policy`).
+
+use std::sync::Arc;
 
 use serde_json::{Value, json};
-use std::sync::Arc;
 use vestige_core::Storage;
 
-// ============================================================================
-// SCHEMAS
-// ============================================================================
+const MERGE_PLANNING_UNAVAILABLE: &str = "embeddings_unavailable: merge planning needs the embedding runtime, which this build does not ship. dedup action='scan' lists exact duplicates (duplicateClusters).";
 
-/// `merge_candidates` input schema.
 pub fn merge_candidates_schema() -> Value {
     json!({
         "type": "object",
@@ -41,21 +18,20 @@ pub fn merge_candidates_schema() -> Value {
             },
             "tags": {
                 "type": "array",
-                "items": { "type": "string" },
+                "items": {"type": "string"},
                 "description": "Optional: only consider memories with these tags (ANY match)."
             }
         }
     })
 }
 
-/// `plan_merge` input schema.
 pub fn plan_merge_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "member_ids": {
                 "type": "array",
-                "items": { "type": "string" },
+                "items": {"type": "string"},
                 "description": "IDs of the memories to merge (>= 2). The survivor is kept; the rest are bitemporally invalidated (kept for audit)."
             },
             "survivor_id": {
@@ -67,24 +43,22 @@ pub fn plan_merge_schema() -> Value {
     })
 }
 
-/// `plan_supersede` input schema.
 pub fn plan_supersede_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "old_id": { "type": "string", "description": "Memory being superseded (kept, marked invalid)." },
-            "new_id": { "type": "string", "description": "Memory that supersedes the old one." }
+            "old_id": {"type": "string", "description": "Memory being superseded (kept, marked invalid)."},
+            "new_id": {"type": "string", "description": "Memory that supersedes the old one."}
         },
         "required": ["old_id", "new_id"]
     })
 }
 
-/// `apply_plan` input schema.
 pub fn apply_plan_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "plan_id": { "type": "string", "description": "ID of a plan produced by plan_merge / plan_supersede." },
+            "plan_id": {"type": "string", "description": "ID of a plan produced by plan_merge / plan_supersede."},
             "confirm": {
                 "type": "boolean",
                 "description": "Required true for 'possible'/'non_match' plans. 'match' plans apply only if the policy has auto_apply=true, else confirm is required too.",
@@ -95,7 +69,6 @@ pub fn apply_plan_schema() -> Value {
     })
 }
 
-/// `merge_undo` input schema.
 pub fn merge_undo_schema() -> Value {
     json!({
         "type": "object",
@@ -113,12 +86,11 @@ pub fn merge_undo_schema() -> Value {
     })
 }
 
-/// `protect` input schema.
 pub fn protect_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "id": { "type": "string", "description": "Memory id to protect/unprotect." },
+            "id": {"type": "string", "description": "Memory id to protect/unprotect."},
             "protected": {
                 "type": "boolean",
                 "description": "true to pin (block auto-merge/supersede/forget), false to unpin. Default true.",
@@ -129,7 +101,6 @@ pub fn protect_schema() -> Value {
     })
 }
 
-/// `merge_policy` input schema.
 pub fn merge_policy_schema() -> Value {
     json!({
         "type": "object",
@@ -152,11 +123,6 @@ pub fn merge_policy_schema() -> Value {
     })
 }
 
-// ============================================================================
-// DISPATCH
-// ============================================================================
-
-/// Route a merge/supersede tool call by tool name.
 #[allow(
     clippy::unused_async,
     reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
@@ -168,10 +134,11 @@ pub async fn execute(
 ) -> Result<Value, String> {
     let args_ref = args.as_ref();
     match tool {
-        "merge_candidates" => Ok(merge_candidates(storage, args_ref)),
-        "plan_merge" => plan_merge(storage, args),
-        "plan_supersede" => plan_supersede(storage, args),
-        "apply_plan" => apply_plan(storage, args),
+        "merge_candidates" => Ok(super::unavailable::part(
+            super::unavailable::EMBEDDINGS_UNAVAILABLE,
+            "merge candidates are scored by similarity, which this build does not ship; exact duplicates are listed under duplicateClusters",
+        )),
+        "plan_merge" | "plan_supersede" | "apply_plan" => Err(MERGE_PLANNING_UNAVAILABLE.into()),
         "merge_undo" => merge_undo(storage, args_ref),
         "protect" => protect(storage, args_ref),
         "merge_policy" => merge_policy(storage, args_ref),
@@ -184,59 +151,9 @@ fn obj(args: Option<&Value>) -> serde_json::Map<String, Value> {
         .unwrap_or_default()
 }
 
-// ============================================================================
-// merge_candidates
-// ============================================================================
-
-fn merge_candidates(storage: &Arc<Storage>, args: Option<&Value>) -> Value {
-    let _ = (storage, args);
-    // Not `{"candidates": []}`: an empty list reads as "looked and found none".
-    super::unavailable::part(
-        super::unavailable::EMBEDDINGS_UNAVAILABLE,
-        "merge candidates are scored by similarity, which this build does not ship; exact duplicates are listed under duplicateClusters",
-    )
-}
-
-// ============================================================================
-// plan_merge
-// ============================================================================
-
-fn plan_merge(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    {
-        let _ = (storage, args);
-        Err("embeddings_unavailable: merge planning needs the embedding runtime, which this build does not ship. dedup action='scan' lists exact duplicates (duplicateClusters).".into())
-    }
-}
-
-// ============================================================================
-// plan_supersede
-// ============================================================================
-
-fn plan_supersede(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    {
-        let _ = (storage, args);
-        Err("embeddings_unavailable: merge planning needs the embedding runtime, which this build does not ship. dedup action='scan' lists exact duplicates (duplicateClusters).".into())
-    }
-}
-
-// ============================================================================
-// apply_plan
-// ============================================================================
-
-fn apply_plan(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    {
-        let _ = (storage, args);
-        Err("embeddings_unavailable: merge planning needs the embedding runtime, which this build does not ship. dedup action='scan' lists exact duplicates (duplicateClusters).".into())
-    }
-}
-
-// ============================================================================
-// merge_undo (also lists the reflog when no id given)
-// ============================================================================
-
 fn merge_undo(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, String> {
     let a = obj(args);
-    if let Some(op_id) = a.get("operation_id").and_then(|v| v.as_str()) {
+    if let Some(op_id) = a.get("operation_id").and_then(Value::as_str) {
         let original = storage
             .get_merge_operation(op_id)
             .map_err(|e| e.to_string())?
@@ -255,15 +172,8 @@ fn merge_undo(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, Str
             }));
         }
 
-        // Strata has no embedding runtime. Undo appends a compensating
-        // UpsertNode; it does not take the SQLite merge_undo path.
         if crate::strata_memory::is_strata_backend(storage.as_ref()) {
-            // An undo changes which version of a memory reads return and
-            // cannot itself be undone, so it applies only when confirmed.
-            let confirm = a
-                .get("confirm")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
+            let confirm = a.get("confirm").and_then(Value::as_bool).unwrap_or(false);
             if !confirm {
                 return Err(format!(
                     "Undoing {op_id} changes which version of {} reads return, and an undo cannot itself be undone. Nothing was changed. Re-run with confirm=true to apply it.",
@@ -281,13 +191,8 @@ fn merge_undo(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, Str
             }));
         }
 
-        {
-            Err("Undoing merge/supersede operations requires embeddings and vector-search features; tag operation undo is available in this build.".into())
-        }
+        Err("Undoing merge/supersede operations requires embeddings and vector-search features; tag operation undo is available in this build.".into())
     } else {
-        // No id => return the mixed reflog plus a dedicated tag-operation
-        // window. Tag audits are queried directly so a busy merge/supersede
-        // log cannot bury the operation an agent needs to undo.
         const TAG_UNDO_LIST_WINDOW: usize = 50;
         let ops = storage
             .list_merge_operations(20)
@@ -308,10 +213,6 @@ fn merge_undo(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, Str
     }
 }
 
-// ============================================================================
-// protect
-// ============================================================================
-
 fn operation_log_entry(op: &vestige_core::advanced::MergeOperation) -> Value {
     let signals = op.signals.as_ref();
     json!({
@@ -324,13 +225,10 @@ fn operation_log_entry(op: &vestige_core::advanced::MergeOperation) -> Value {
         "reason": op.reason,
         "createdAt": op.created_at,
         "revertedAt": op.reverted_at,
-        "sourceTags": signals.and_then(|value| value.get("sourceTags")),
-        "targetTag": signals.and_then(|value| value.get("targetTag")),
-        "scope": signals.and_then(|value| value.get("scope")),
-        "allScopes": signals
-            .and_then(|value| value.get("allScopes"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        "sourceTags": signals.and_then(|v| v.get("sourceTags")),
+        "targetTag": signals.and_then(|v| v.get("targetTag")),
+        "scope": signals.and_then(|v| v.get("scope")),
+        "allScopes": signals.and_then(|v| v.get("allScopes")).and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -338,12 +236,9 @@ fn protect(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, String
     let a = obj(args);
     let id = a
         .get("id")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .ok_or("id is required")?;
-    let protected = a
-        .get("protected")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
+    let protected = a.get("protected").and_then(Value::as_bool).unwrap_or(true);
     storage
         .set_protected(id, protected)
         .map_err(|e| e.to_string())?;
@@ -358,10 +253,6 @@ fn protect(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, String
     }))
 }
 
-// ============================================================================
-// merge_policy (get when no args, set otherwise)
-// ============================================================================
-
 #[allow(
     clippy::cast_possible_truncation,
     reason = "policy similarity thresholds are bounded f32-precision parameters"
@@ -373,23 +264,21 @@ fn f64_to_f32(v: f64) -> f32 {
 fn merge_policy(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, String> {
     let a = obj(args);
     let current = storage.get_merge_policy().map_err(|e| e.to_string())?;
-
-    let has_update = a.contains_key("match_threshold")
+    if a.contains_key("match_threshold")
         || a.contains_key("possible_threshold")
-        || a.contains_key("auto_apply");
-
-    if has_update {
+        || a.contains_key("auto_apply")
+    {
         let match_t = a
             .get("match_threshold")
-            .and_then(serde_json::Value::as_f64)
+            .and_then(Value::as_f64)
             .map_or(current.match_threshold, f64_to_f32);
         let possible_t = a
             .get("possible_threshold")
-            .and_then(serde_json::Value::as_f64)
+            .and_then(Value::as_f64)
             .map_or(current.possible_threshold, f64_to_f32);
         let auto = a
             .get("auto_apply")
-            .and_then(serde_json::Value::as_bool)
+            .and_then(Value::as_bool)
             .unwrap_or(current.auto_apply);
         let policy = vestige_core::MergePolicy::new(match_t, possible_t, auto);
         storage
@@ -411,7 +300,3 @@ fn merge_policy(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, S
         }))
     }
 }
-
-// ============================================================================
-// TESTS — see tests/merge_supersede_test.rs for full integration coverage.
-// ============================================================================

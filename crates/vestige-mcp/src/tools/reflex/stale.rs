@@ -1,16 +1,13 @@
-//! Stale-belief push. Every retirement any agent makes on this store is
-//! recorded in order: an edit that admits a successor, a memory superseded at
-//! ingest, a demotion, a suppression. Before an agent's next action, each
-//! retirement of a memory it already held is told to it once, with the old id,
-//! the successor, who changed it and the receipt. The retired id then leaves
-//! the agent's context, so only current versions come back after compaction.
+//! Stale-belief push: tracks memory retirements (edits, supersessions, demotions,
+//! suppressions) in sequence order and notifies other sessions or sibling subagents
+//! holding retired versions once before removing them from context.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
-/// Retirements kept, newest last.
 pub(super) const RETIRED_KEEP: usize = 500;
 
-/// One memory that stopped being the current belief.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub(super) struct Retirement {
     pub seq: u64,
@@ -22,7 +19,6 @@ pub(super) struct Retirement {
     #[serde(default)]
     pub agent: String,
     pub receipt: Option<String>,
-    /// The successor's first sentence, when the change carried its text.
     pub first: String,
 }
 
@@ -34,43 +30,33 @@ fn first_sentence(text: &str) -> String {
         .or_else(|| t.find('\n'))
         .unwrap_or(t.len())
         .min(160);
-    t[..t.floor_char_boundary(end)].to_string()
+    t.get(..t.floor_char_boundary(end)).unwrap_or(t).to_string()
 }
 
-/// The retirements one successful tool result records, read from its JSON keys.
+fn mem_id_field(v: &Value, keys: &[&str]) -> Option<String> {
+    v_str(v, keys)
+        .filter(|s| is_memory_id(s))
+        .map(str::to_string)
+}
+
 pub(super) fn retirements_of(tool: &str, result: &Value) -> Vec<Retirement> {
-    let id = |k: &str| {
-        result
-            .get(k)
-            .and_then(Value::as_str)
-            .filter(|s| is_memory_id(s))
-            .map(str::to_string)
-    };
-    let receipt = result
-        .get("receiptId")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let receipt = v_str(result, &["receiptId"]).map(str::to_string);
     let mut out = Vec::new();
-    match (tool, result.get("action").and_then(Value::as_str)) {
+    match (tool, v_str(result, &["action"])) {
         ("memory", Some("edit")) | ("curate", Some("edit" | "supersede")) => {
-            if let Some(old) = id("supersedes") {
+            if let Some(old) = mem_id_field(result, &["supersedes"]) {
                 out.push(Retirement {
                     old,
-                    new: id("nodeId"),
+                    new: mem_id_field(result, &["nodeId"]),
                     how: "edited into a successor".into(),
                     receipt,
-                    first: first_sentence(
-                        result
-                            .get("newContentPreview")
-                            .and_then(Value::as_str)
-                            .unwrap_or(""),
-                    ),
+                    first: first_sentence(v_str(result, &["newContentPreview"]).unwrap_or("")),
                     ..Retirement::default()
                 });
             }
         }
         ("memory", Some("demoted")) | ("curate", Some("demote" | "demoted")) => {
-            if let Some(old) = id("nodeId").or_else(|| id("id")) {
+            if let Some(old) = mem_id_field(result, &["nodeId", "id"]) {
                 out.push(Retirement {
                     old,
                     how: "demoted as wrong or unhelpful".into(),
@@ -80,7 +66,7 @@ pub(super) fn retirements_of(tool: &str, result: &Value) -> Vec<Retirement> {
             }
         }
         ("suppress", Some("suppress")) | ("curate", Some("suppress" | "suppressed")) => {
-            if let Some(old) = id("id").or_else(|| id("nodeId")) {
+            if let Some(old) = mem_id_field(result, &["id", "nodeId"]) {
                 out.push(Retirement {
                     old,
                     how: "suppressed".into(),
@@ -88,20 +74,17 @@ pub(super) fn retirements_of(tool: &str, result: &Value) -> Vec<Retirement> {
                     ..Retirement::default()
                 });
             }
-            let targets = result
+            for t in result
                 .pointer("/cascadeDerivedFrom/targets")
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for t in targets {
-                if t.get("outcome").and_then(Value::as_str) == Some("suppressed")
-                    && let Some(old) = t
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| is_memory_id(s))
+                .into_iter()
+                .flatten()
+            {
+                if v_str(t, &["outcome"]) == Some("suppressed")
+                    && let Some(old) = mem_id_field(t, &["id"])
                 {
                     out.push(Retirement {
-                        old: old.to_string(),
+                        old,
                         how: "suppressed with what it was derived from".into(),
                         receipt: receipt.clone(),
                         ..Retirement::default()
@@ -110,60 +93,34 @@ pub(super) fn retirements_of(tool: &str, result: &Value) -> Vec<Retirement> {
             }
         }
         ("smart_ingest" | "remember", _) => {
-            let mut links: Vec<Value> = result
+            let mut links: Vec<&Value> = result
                 .get("links")
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for r in result
-                .get("results")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-            {
-                links.extend(
-                    r.get("links")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                );
+                .map_or_default(|a| a.iter().collect());
+            if let Some(rows) = result.get("results").and_then(Value::as_array) {
+                for r in rows {
+                    if let Some(sub) = r.get("links").and_then(Value::as_array) {
+                        links.extend(sub.iter());
+                    }
+                }
             }
             for l in links {
-                let kind = l
-                    .get("edge")
-                    .or_else(|| l.get("kind"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if kind != "supersedes" {
-                    continue;
-                }
-                let end = |k: &str| {
-                    l.get(k)
-                        .and_then(Value::as_str)
-                        .filter(|s| is_memory_id(s))
-                        .map(str::to_string)
-                };
-                if let Some(old) = end("target") {
+                if v_str(l, &["edge", "kind"]) == Some("supersedes")
+                    && let Some(old) = mem_id_field(l, &["target"])
+                {
                     out.push(Retirement {
                         old,
-                        new: end("source"),
+                        new: mem_id_field(l, &["source"]),
                         how: "superseded by a newer memory".into(),
-                        receipt: l
-                            .get("receiptId")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
+                        receipt: v_str(l, &["receiptId"]).map(str::to_string),
                         ..Retirement::default()
                     });
                 }
             }
             if let Some(sup_ids) = result.get("superseded_ids").and_then(Value::as_array) {
-                let new_id = id("nodeId");
+                let new_id = mem_id_field(result, &["nodeId"]);
                 let preview = first_sentence(
-                    result
-                        .get("contentPreview")
-                        .or_else(|| result.get("newContentPreview"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
+                    v_str(result, &["contentPreview", "newContentPreview"]).unwrap_or(""),
                 );
                 for raw_old in sup_ids.iter().filter_map(Value::as_str) {
                     if is_memory_id(raw_old) && !out.iter().any(|r| r.old == raw_old) {
@@ -184,7 +141,6 @@ pub(super) fn retirements_of(tool: &str, result: &Value) -> Vec<Retirement> {
     out
 }
 
-/// Record what a successful Vestige call retired, whichever connection made it.
 pub fn record(
     conn: &ConnectionState,
     storage: &Arc<Storage>,
@@ -196,51 +152,35 @@ pub fn record(
     if found.is_empty() {
         return;
     }
-    let conn_session = conn.lock().ok().and_then(|c| c.session.clone());
     let global = global_for(storage);
     let Ok(mut g) = global.lock() else {
         return;
     };
-    let (session, agent) = if let Some(call_id) = call.filter(|c| !c.is_empty()) {
-        conn_session
-            .as_deref()
-            .and_then(|sess| {
-                g.sessions
-                    .get(sess)
-                    .and_then(|s| s.snapshots.iter().rev().find(|x| x.call == call_id))
-                    .map(|x| (sess.to_string(), x.agent.clone()))
+    let (session, agent) = call
+        .filter(|c| !c.is_empty())
+        .and_then(|c| find_call_snapshot(&g, conn, c))
+        .unwrap_or_else(|| {
+            let cs = conn
+                .lock()
+                .ok()
+                .and_then(|c| c.session.clone())
+                .unwrap_or_default();
+            (cs, String::new())
+        });
+    let ts = now_rfc3339_secs();
+    let manifests: BTreeMap<String, BTreeSet<String>> = g
+        .sessions
+        .iter()
+        .flat_map(|(sid, sess)| {
+            sess.contexts.iter().map(move |(aid, ctx)| {
+                (
+                    format!("{sid}:{aid}"),
+                    ctx.held.iter().map(|(id, _)| id.clone()).collect(),
+                )
             })
-            .or_else(|| {
-                g.sessions.iter().find_map(|(sid, s)| {
-                    s.snapshots
-                        .iter()
-                        .rev()
-                        .find(|x| x.call == call_id)
-                        .map(|x| (sid.clone(), x.agent.clone()))
-                })
-            })
-            .unwrap_or_else(|| (conn_session.unwrap_or_default(), String::new()))
-    } else {
-        (conn_session.unwrap_or_default(), String::new())
-    };
-    if !session.is_empty()
-        && let Ok(mut c) = conn.lock()
-        && c.session.as_deref() != Some(session.as_str())
-    {
-        c.session = Some(session.clone());
-    }
-    let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut manifests: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
-        std::collections::BTreeMap::new();
-    for (sid, sess) in &g.sessions {
-        for (aid, ctx) in &sess.contexts {
-            let key = format!("{sid}:{aid}");
-            let held: std::collections::BTreeSet<String> =
-                ctx.held.iter().map(|(id, _)| id.clone()).collect();
-            manifests.insert(key, held);
-        }
-    }
-    let mut retired_ids = Vec::new();
+        })
+        .collect();
+    let mut retired_ids = Vec::with_capacity(found.len());
     for mut r in found {
         g.p.retire_seq += 1;
         r.seq = g.p.retire_seq;
@@ -258,10 +198,7 @@ pub fn record(
         retired_ids.push(r.old.clone());
         g.p.retired.push(r);
     }
-    if g.p.retired.len() > RETIRED_KEEP {
-        let drop = g.p.retired.len() - RETIRED_KEEP;
-        g.p.retired.drain(..drop);
-    }
+    cap_vec_tail(&mut g.p.retired, RETIRED_KEEP);
     g.dirty = true;
     drop(g);
     for id in retired_ids {
@@ -269,16 +206,12 @@ pub fn record(
     }
 }
 
-/// One line for each retirement of a memory this context held before it was
-/// retired, made by any other session or sibling subagent. Returns the line and the old id.
 pub(super) fn lines(
     retired: &[Retirement],
     session: &str,
     agent: &str,
     ctx: &Context,
 ) -> Vec<(String, String)> {
-    use std::fmt::Write as _;
-
     retired
         .iter()
         .filter(|r| {
@@ -304,11 +237,11 @@ pub(super) fn lines(
             if !r.first.is_empty() {
                 let _ = write!(line, " It now reads: {}", r.first);
             }
-            if r.new.is_some() {
-                line.push_str(" Read the new one before acting on the old.");
+            line.push_str(if r.new.is_some() {
+                " Read the new one before acting on the old."
             } else {
-                line.push_str(" Do not act on it as current.");
-            }
+                " Do not act on it as current."
+            });
             (line, r.old.clone())
         })
         .collect()

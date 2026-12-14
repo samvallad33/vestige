@@ -1,8 +1,4 @@
 //! Query-Anchored Session-Summary Silhouette (#5) & Multi-Episode Milestone Lattice (#4).
-//!
-//! Used by `stage12_session_sync_and_fusion` to pick substantive aspect-broad user initiative
-//! turns per session on `summarization` queries and spread `event_ordering` Top-K across
-//! chronological conversation phases (early / middle / late).
 
 use crate::retrieval::{DetHashSet, Index, raw_tokens, turn_pos};
 
@@ -17,10 +13,7 @@ pub(in crate::retrieval) fn is_chronological_progression_query(q_text: &str) -> 
         || low.contains("timeline")
 }
 
-/// Score a turn for `summarization` / `event_ordering` representative selection:
-/// rewards substantive user initiative turns (`field == 0`, opening/declarative, broad unique
-/// high-IC vocabulary + exact query group coverage) and penalizes short ack/clarification turns
-/// (`"ok cool, do i need..."`).
+/// Score a turn for `summarization` / `event_ordering` representative selection: rewards substantive user initiative turns (`field == 0`, opening/declarative, broad unique high-IC vocabulary + exact query group coverage) and penalizes short ack/clarification turns (`"ok cool, do i need..."`).
 pub(in crate::retrieval) fn summary_turn_silhouette_score(
     ix: &Index,
     ti: usize,
@@ -45,9 +38,7 @@ pub(in crate::retrieval) fn summary_turn_silhouette_score(
     (is_substantive, exact_bits, breadth, sc_q16)
 }
 
-/// Spread `sessions` across chronological conversation thirds (`early`, `mid`, `late`) when
-/// the query asks for a multi-episode progression/order, keeping the #1 anchor at index 0
-/// and interleaving unseen chronological phases in slots `1..target_k`.
+/// Spread `sessions` across chronological conversation thirds (`early`, `mid`, `late`) when the query asks for a multi-episode progression/order, keeping the #1 anchor at index 0 and interleaving unseen chronological phases in slots `1..target_k`.
 pub(in crate::retrieval) fn interleave_chronological_milestones(
     ix: &Index,
     sessions: &[usize],
@@ -102,9 +93,7 @@ pub(in crate::retrieval) fn interleave_chronological_milestones(
     out
 }
 
-/// Check if a turn is a short conversational acknowledgement/clarification question
-/// (`"ok cool..."`, `"sounds good..."`, `"do i need..."`) that should not steal Rank 1
-/// from a substantive declarative turn.
+/// Check if a turn is a short conversational acknowledgement/clarification question (`"ok cool..."`, `"sounds good..."`, `"do i need..."`) that should not steal Rank 1 from a substantive declarative turn.
 pub(in crate::retrieval) fn is_short_ack_question(ix: &Index, ti: usize) -> bool {
     let t = &ix.turns[ti];
     if !t.is_question || t.content.len() > 14 {
@@ -120,10 +109,7 @@ pub(in crate::retrieval) fn is_short_ack_question(ix: &Index, ti: usize) -> bool
     }) || (t.is_question && t.content.len() <= 9)
 }
 
-/// GeoRAG Multi-Clause Facility Location (`2606.29328`) for `summarization` and `event_ordering`:
-/// Extracts comma/`and`/`including` topic sub-clauses, scores candidate sessions per sub-clause
-/// via exact + stem + KITE upward-cone concept intersection, and greedily seats Top-`k` sessions
-/// maximizing marginal sub-clause coverage + chronological phase spread while locking Slot 0.
+/// GeoRAG Multi-Clause Facility Location (`2606.29328`) for `summarization` and `event_ordering`: Extracts comma/`and`/`including` topic sub-clauses, scores candidate sessions per sub-clause via exact + stem + KITE upward-cone concept intersection, and greedily seats Top-`k` sessions maximizing marginal sub-clause coverage + chronological phase spread while locking Slot 0.
 pub(in crate::retrieval) fn select_multiclause_facility_sessions_q16(
     ix: &Index,
     q_text: &str,
@@ -233,8 +219,7 @@ pub(in crate::retrieval) fn select_multiclause_facility_sessions_q16(
     let mut chosen = vec![false; n_cands];
     let mut out = Vec::with_capacity(sessions.len());
 
-    // Unlock Slot 0 for summarization head-clause anchors when a strong top-5 candidate covers
-    // clause[0] strictly better (or equally well earlier in the conversation) within sight margin.
+    // Unlock Slot 0 for summarization head-clause anchors when a strong top-5 candidate covers clause[0] strictly better (or equally well earlier in the conversation) within sight margin.
     let mut slot0_i = 0usize;
     if unlock_slot0_head_clause && n_cands >= 2 {
         let s0_sc = s_score.get(sessions[0]).copied().unwrap_or(0.0).max(0.0);

@@ -1,15 +1,4 @@
-//! #823: Lv & Zhai (2011) BM25L length-shift + #825: Amati & Van Rijsbergen (2002)
-//! DFR `InL2` Laplace `1 / (tf + 1)` after-effect in pure Q16.16 fixed-point integer arithmetic.
-//! Zero floats, zero open-class word lists.
-//!
-//! 1. BM25L shifts length-normalized term frequency `c(q, D)` by `delta = 0.5` (`128` in Q8)
-//!    so long multi-topic sessions are not over-penalized when `c(q, D) > 0`:
-//!      `c_q8 = (tf_q8 * 256) / (256 - b_q8 + (b_q8 * dl_q8) / avdl_q8)`
-//!      `c_plus_q8 = c_q8 + 128`
-//!      `tf_bm25l_q16 = ((k1_q8 + 256) * c_plus_q8 * 65536) / (k1_q8 + c_plus_q8)`
-//! 2. Amati DFR Laplace after-effect (`L` normalization: `1 / (tfn + 1)`) weights randomness
-//!    divergence by diminishing marginal return on repeated bursty mentions:
-//!      `dfr_ae_q16 = (c_q8 << 16) / (c_q8 + 256)`
+//! #823: Lv & Zhai (2011) BM25L length-shift + #825: Amati & Van Rijsbergen (2002) DFR `InL2` Laplace `1 / (tf + 1)` after-effect in pure Q16.16 fixed-point integer arithmetic.
 
 use crate::retrieval::lexical::dph::{Q16, log2_q16};
 use crate::retrieval::lexical::qld::{QldBagInput, QldTermInput};

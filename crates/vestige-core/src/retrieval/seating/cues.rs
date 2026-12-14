@@ -2,16 +2,12 @@
 
 use crate::retrieval::*;
 
-// =========================================================================
 // RECALL-CUE SLOT-1 RULES (position, session, role field, token identity only)
-// =========================================================================
 
-/// BoundaryPrimacy window: the session opener must already sit inside the top 5 the kernel
-/// selected. Fixed before any run; the top-5 membership never changes.
+/// BoundaryPrimacy window: the session opener must already sit inside the top 5 the kernel selected.
 pub(in crate::retrieval) const PRIMACY_WINDOW: usize = 5;
 
-/// Query cues: distinct kernel tokens of the query that occur somewhere in the haystack, minus
-/// any token that occurs in a turn's role/speaker field (structural metadata, no word list).
+/// Query cues: distinct kernel tokens of the query that occur somewhere in the haystack, minus any token that occurs in a turn's role/speaker field (structural metadata, no word list).
 pub(in crate::retrieval) fn query_cues(ix: &Index, text: &str) -> Vec<u32> {
     let mut ids: Vec<u32> = cue_tokens(text)
         .into_iter()
@@ -78,9 +74,7 @@ pub(in crate::retrieval) struct RecallCueGuard<'a> {
     pub(in crate::retrieval) t_scene: &'a [f32],
 }
 
-/// Score-dominance and state-polarity guard for `boundary_primacy`, `given_new`,
-/// and `session_opener_lift_with_plan`. When `guard` is `None` (direct unit tests),
-/// preserves baseline structural behavior.
+/// Score-dominance and state-polarity guard for `boundary_primacy`, `given_new`, and `session_opener_lift_with_plan`.
 pub(in crate::retrieval) fn recall_cue_promotion_allowed(
     ix: &Index,
     guard: Option<&RecallCueGuard<'_>>,
@@ -131,9 +125,7 @@ pub(in crate::retrieval) fn recall_cue_promotion_allowed(
     {
         return false;
     }
-    // Score-dominance guard (>1.45x): block overriding a clearly dominant `top` unless
-    // `cand` is a richer candidate against an interrogative `top` (`cand_ic > top_ic`) or
-    // a high-information session opener (`cand_ic >= 1.5 * top_ic` or `top_ic < 15.0`).
+    // Score-dominance guard (>1.45x): block overriding a clearly dominant `top` unless `cand` is a richer candidate against an interrogative `top` (`cand_ic > top_ic`) or a high-information session opener (`cand_ic >= 1.5 * top_ic` or `top_ic < 15.0`).
     if sc_top > 1.45 * sc_cand {
         if g.it.assistant_attribution && t_top.speaker == "assistant" {
             return false;

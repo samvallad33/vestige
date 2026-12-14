@@ -1,42 +1,9 @@
 //! Closed-Loop Deterministic Cognitive Kernel for Vestige.
-//!
-//! Wires the 5 previously-isolated `strata-*` kernel crates (`strata-passport`,
-//! `strata-runtime`, `strata-episodic`, `strata-causal-math`, `strata-simd`)
-//! directly into live `vestige-mcp` execution and Reflex hooks:
-//!
-//! 1. **Strata Intake Compiler** (`compile_ingest_write`):
-//!    - Chiral role & exclusive state-slot extraction (`ExclusiveSlotRegister`,
-//!      `ChiralRoleBinding`), verified supersession (`VoiceRole`), automatic
-//!      signed `supersedes` linking + conflict quarantine (`destructive_interference_admit`).
-//!    - File/symbol BLAKE3 registration into `AnchorWatchRegistry`.
-//!    - Native Strata 9-hour Synaptic Tagging & Capture (`STC`).
-//! 2. **Autonomous Anchor Watch** (`sweep_anchor_watch`, `on_file_mutated`):
-//!    - Detects silent codebase drift via BLAKE3 comparison, transitions
-//!      affected memories into `Labile / Drifted` (`ReconsolidationGate`), and
-//!      shunts their conductance inside `circuit_index`.
-//! 3. **Multi-Agent Swarm OS** (`issue_subagent_passport`, `verify_subagent_tool`,
-//!    `stage_subagent_write`, `fold_subagent_stop`, `compute_correction_ripple`):
-//!    - Offline-attenuable HMAC-BLAKE3 `SubagentPassport` enforcement on `PreToolUse`.
-//!    - Speculative `CognitiveBranchDag` + `CausalVectorClock` memory branches
-//!      with proof-gated `guarded_merge` on `SubagentStop`.
-//!    - Live cross-agent & same-session `correction_ripple_targets`.
-//! 4. **Prefrontal Blast-Radius Simulator** (`simulate_edit_blast_radius`):
-//!    - Runs before `edit_file`/`write_file`/`git commit` in `PreToolUse` and
-//!      `predict`, surfacing anchored invariants, `Labile` drifted beliefs,
-//!      Ochiai historical co-failure spectrum, and required test witnesses.
-//! 5. **Output Operator** (`audit_stop_output`):
-//!    - Enforces `verify_post_generation` (`OverruledCitationRejected` +
-//!      `FalseAbstentionRejected`) and `#566` forged-completion / unwitnessed
-//!      verification blocks on `Stop` and `SubagentStop`.
-//! 6. **Sleep Law Inducer & Prospective Push** (`induce_standing_laws`,
-//!    `push_due_intentions`, `drain_due_intentions`):
-//!    - Galois Formal Concept Analysis + Ochiai failure spectrum + Titration
-//!      promotion (`k >= 3`) turning repeated mistakes into provable candidate
-//!      Operator/Rulebook laws overnight.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -51,12 +18,15 @@ use strata::runtime::analytics_w20_22::{ReconsolidationGate, ochiai_failure_spec
 use strata::runtime::distributed_w23::{
     CausalVectorClock, CognitiveBranchDag, correction_ripple_targets,
 };
-use vestige_core::{ConnectionRecord, SecretPolicy, Storage};
+use vestige_core::{ConnectionRecord, KnowledgeNode, SecretPolicy, Storage};
 use vestige_hook::passport::{
     AnchorWatchRegistry, CapabilityContext, Caveat, ChildTrailEdge, ProvenanceRecord,
     StaleAnchorAlert, SubagentPassport, VoiceRole, check_claim_against_memories, fold_child_trail,
     verify_completion_claim, verify_supersession,
 };
+
+const SYNAPTIC_WINDOW_SECS: i64 = 9 * 3600;
+const SYNAPTIC_MAX_CAPTURES: usize = 6;
 
 fn make_edge(source_id: &str, target_id: &str, link_type: &str, strength: f64) -> ConnectionRecord {
     let now = Utc::now();
@@ -71,10 +41,19 @@ fn make_edge(source_id: &str, target_id: &str, link_type: &str, strength: f64) -
     }
 }
 
-const SYNAPTIC_WINDOW_SECS: i64 = 9 * 3600;
-const SYNAPTIC_MAX_CAPTURES: usize = 6;
+fn jstr<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).map_or("", str::trim)
+}
 
-/// Compiled write-time report returned in `remember(action="save")` responses.
+fn jstr_vec(v: &Value, key: &str) -> Vec<String> {
+    v.get(key).and_then(Value::as_array).map_or_default(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntakeCompileReport {
     pub extracted_slots: Vec<String>,
@@ -89,7 +68,6 @@ pub struct IntakeCompileReport {
     pub carried_forward: Vec<vestige_core::focusing::CarryingForwardOutcome>,
 }
 
-/// Pre-execution counterfactual simulation report surfaced before edits/commits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlastRadiusReport {
     pub target: String,
@@ -101,7 +79,6 @@ pub struct BlastRadiusReport {
     pub summary_line: Option<String>,
 }
 
-/// Provable candidate standing law synthesized overnight by `dream_compile` / `consolidate`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InducedLawProposal {
     pub law_key: String,
@@ -116,7 +93,6 @@ pub struct InducedLawProposal {
     pub crystallized_rules_count: usize,
 }
 
-/// Subagent passport + branch fold summary produced on `SubagentStop`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentFoldReport {
     pub agent: String,
@@ -263,25 +239,135 @@ fn kernel_registry() -> &'static Mutex<HashMap<PathBuf, KernelState>> {
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn is_owner_tagged(tags: &[String]) -> bool {
-    tags.iter()
-        .any(|t| t == "pinned" || t == "owner-directive" || t == "owner")
+fn with_kernel<R>(
+    storage: &Storage,
+    hydrate: bool,
+    persist: bool,
+    f: impl FnOnce(&Path, &mut KernelState) -> R,
+) -> R {
+    let dir = storage.data_dir().to_path_buf();
+    let mut reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let k = reg.entry(dir.clone()).or_default();
+    if hydrate {
+        hydrate_kernel_state_locked(storage, k);
+    } else {
+        load_persisted_runtime_locked(&dir, k);
+    }
+    let out = f(&dir, k);
+    if persist {
+        persist_runtime_locked(&dir, k);
+    }
+    out
 }
 
-fn is_non_tangle_node(node: &vestige_core::KnowledgeNode, edges: &[ConnectionRecord]) -> bool {
-    let is_reopened_failure = edges
+fn is_owner_tagged(tags: &[String]) -> bool {
+    tags.iter()
+        .any(|t| matches!(t.as_str(), "pinned" | "owner-directive" | "owner"))
+}
+
+fn has_episode_failure_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "operator-stop" | "failure" | "bug" | "regression"
+        )
+    })
+}
+
+fn has_tangle_failure_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "reflex-failure" | "operator-stop" | "failure" | "regression"
+        ) || t.starts_with("fail-")
+    })
+}
+
+fn has_verified_receipt_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        matches!(t.as_str(), "reflex-witness" | "commit-receipt" | "verified")
+            || t.starts_with("tree-")
+            || t.starts_with("execution-receipt:")
+            || t.starts_with("fix-")
+    })
+}
+
+fn is_node_closed(node_id: &str, edges: &[ConnectionRecord]) -> bool {
+    edges.iter().any(|e| {
+        (e.source_id == node_id && e.link_type == "closed_by")
+            || (e.target_id == node_id && (e.link_type == "closes" || e.link_type == "supersedes"))
+    })
+}
+
+fn is_non_tangle_node(node: &KnowledgeNode, edges: &[ConnectionRecord]) -> bool {
+    let is_reopened = edges
         .iter()
         .any(|e| e.source_id == node.id && e.link_type == "reopened");
-    let is_failure = is_reopened_failure
-        || node.tags.iter().any(|t| {
-            t == "reflex-failure"
-                || t == "operator-stop"
-                || t == "failure"
-                || t == "regression"
-                || t.starts_with("fail-")
-        });
     let is_commit = node.node_type == "git_commit" || node.tags.iter().any(|t| t == "git-commit");
-    is_failure || is_commit
+    is_reopened || has_tangle_failure_tag(&node.tags) || is_commit
+}
+
+fn build_edge_index(edges: Vec<ConnectionRecord>) -> HashMap<String, Vec<ConnectionRecord>> {
+    let mut map: HashMap<String, Vec<ConnectionRecord>> = HashMap::new();
+    for edge in edges {
+        if edge.source_id != edge.target_id {
+            map.entry(edge.target_id.clone())
+                .or_default()
+                .push(edge.clone());
+        }
+        map.entry(edge.source_id.clone()).or_default().push(edge);
+    }
+    map
+}
+
+fn edges_of<'a>(
+    index: &'a HashMap<String, Vec<ConnectionRecord>>,
+    id: &str,
+) -> &'a [ConnectionRecord] {
+    index.get(id).map_or(&[], Vec::as_slice)
+}
+
+fn edge_tension_partner<'a>(
+    node_id: &str,
+    edge: &'a ConnectionRecord,
+    non_tangle_ids: &HashSet<String>,
+) -> Option<&'a str> {
+    if edge.source_id == edge.target_id {
+        return None;
+    }
+    if edge.link_type == "contradicts" {
+        Some(if edge.source_id == node_id {
+            edge.target_id.as_str()
+        } else {
+            edge.source_id.as_str()
+        })
+    } else if edge.link_type == "corrects"
+        && edge.source_id == node_id
+        && !non_tangle_ids.contains(node_id)
+        && !non_tangle_ids.contains(&edge.target_id)
+    {
+        Some(edge.target_id.as_str())
+    } else {
+        None
+    }
+}
+
+fn resolve_watch_file(raw_file: &str, base_dir: Option<&Path>) -> Option<(String, PathBuf)> {
+    let clean = raw_file.split('#').next().unwrap_or(raw_file).trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let norm = clean.replace('\\', "/");
+    let full_path = if Path::new(clean).is_absolute() {
+        PathBuf::from(clean)
+    } else if let Some(base) = base_dir {
+        base.join(clean)
+    } else {
+        PathBuf::from(clean)
+    };
+    Some((norm, full_path))
 }
 
 fn hydrate_kernel_state_locked(storage: &Storage, k: &mut KernelState) {
@@ -300,38 +386,21 @@ fn hydrate_kernel_state_locked(storage: &Storage, k: &mut KernelState) {
         .map(|n| n.id.clone())
         .collect();
     let base_dir = std::env::current_dir().ok();
-    let edge_index: HashMap<String, Vec<ConnectionRecord>> = storage
-        .get_all_connections()
-        .unwrap_or_default()
-        .into_iter()
-        .fold(HashMap::new(), |mut map, edge| {
-            if edge.source_id != edge.target_id {
-                map.entry(edge.target_id.clone())
-                    .or_default()
-                    .push(edge.clone());
-            }
-            map.entry(edge.source_id.clone()).or_default().push(edge);
-            map
-        });
+    let edge_index = build_edge_index(storage.get_all_connections().unwrap_or_default());
     nodes.sort_by(|a, b| {
         a.created_at
             .cmp(&b.created_at)
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let mut closed_ids: HashSet<String> = HashSet::new();
-    let mut non_tangle_ids: HashSet<String> = HashSet::new();
+    let mut closed_ids = HashSet::new();
+    let mut non_tangle_ids = HashSet::new();
     for node in &nodes {
         if retired.contains(&node.id) {
             continue;
         }
-        let edges = edge_index.get(&node.id).map_or(&[][..], Vec::as_slice);
-        let is_closed = edges.iter().any(|e| {
-            (e.source_id == node.id && e.link_type == "closed_by")
-                || (e.target_id == node.id
-                    && (e.link_type == "closes" || e.link_type == "supersedes"))
-        });
-        if is_closed {
+        let edges = edges_of(&edge_index, &node.id);
+        if is_node_closed(&node.id, edges) {
             closed_ids.insert(node.id.clone());
         }
         if is_non_tangle_node(node, edges) {
@@ -376,34 +445,15 @@ fn hydrate_kernel_state_locked(storage: &Storage, k: &mut KernelState) {
                 );
             }
         }
-        let edges = edge_index.get(&node.id).map_or(&[][..], Vec::as_slice);
-        for e in edges {
-            if e.source_id == e.target_id {
-                continue;
-            }
-            if e.link_type == "contradicts" {
-                let partner = if e.source_id == node.id {
-                    &e.target_id
-                } else {
-                    &e.source_id
-                };
-                if live_ids.contains(partner) && !closed_ids.contains(partner) {
-                    k.conflict_holds
-                        .entry(node.id.clone())
-                        .or_default()
-                        .insert(partner.clone());
-                }
-            } else if e.link_type == "corrects"
-                && e.source_id == node.id
-                && !non_tangle_ids.contains(&node.id)
-                && !non_tangle_ids.contains(&e.target_id)
-                && live_ids.contains(&e.target_id)
-                && !closed_ids.contains(&e.target_id)
+        for e in edges_of(&edge_index, &node.id) {
+            if let Some(partner) = edge_tension_partner(&node.id, e, &non_tangle_ids)
+                && live_ids.contains(partner)
+                && !closed_ids.contains(partner)
             {
                 k.conflict_holds
                     .entry(node.id.clone())
                     .or_default()
-                    .insert(e.target_id.clone());
+                    .insert(partner.to_string());
             }
         }
         for tag in &node.tags {
@@ -416,24 +466,13 @@ fn hydrate_kernel_state_locked(storage: &Storage, k: &mut KernelState) {
                     .entry(node.id.clone())
                     .or_default()
                     .insert(partner.to_string());
-            } else if let Some(raw_file) = tag.strip_prefix("file:") {
-                let clean = raw_file.split('#').next().unwrap_or(raw_file).trim();
-                if !clean.is_empty() {
-                    let norm = clean.replace('\\', "/");
-                    if !k.watched_paths.contains_key(&norm) {
-                        let full_path = if Path::new(clean).is_absolute() {
-                            PathBuf::from(clean)
-                        } else if let Some(ref base) = base_dir {
-                            base.join(clean)
-                        } else {
-                            PathBuf::from(clean)
-                        };
-                        if let Ok(bytes) = std::fs::read(&full_path) {
-                            k.anchor_watch.watch(&node.id, norm.clone(), &bytes);
-                            k.watched_paths.insert(norm, full_path);
-                        }
-                    }
-                }
+            } else if let Some(raw_file) = tag.strip_prefix("file:")
+                && let Some((norm, full_path)) = resolve_watch_file(raw_file, base_dir.as_deref())
+                && !k.watched_paths.contains_key(&norm)
+                && let Ok(bytes) = std::fs::read(&full_path)
+            {
+                k.anchor_watch.watch(&node.id, norm.clone(), &bytes);
+                k.watched_paths.insert(norm, full_path);
             }
         }
     }
@@ -446,101 +485,58 @@ pub fn on_node_suppressed(storage: &Storage, suppressed_id: &str) {
     if trimmed.is_empty() {
         return;
     }
-    let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let k = reg.entry(dir.clone()).or_default();
-    load_persisted_runtime_locked(&dir, k);
-    k.conflict_holds.retain(|held_id, partners| {
-        partners.remove(trimmed);
-        held_id != trimmed && !partners.is_empty()
+    with_kernel(storage, false, true, |_, k| {
+        k.conflict_holds.retain(|held_id, partners| {
+            partners.remove(trimmed);
+            held_id != trimmed && !partners.is_empty()
+        });
+        k.labile_anchors.remove(trimmed);
+        k.pending_anchor_alerts.retain(|a| a.decision_id != trimmed);
+        k.focusing_processes.retain(|_, proc| {
+            proc.referent.referent_handle != trimmed
+                && proc
+                    .active_handle
+                    .as_ref()
+                    .is_none_or(|h| h.candidate_id != trimmed)
+        });
+        k.slots = ExclusiveSlotRegister::default();
+        k.slot_provenance.clear();
+        k.hydrated = false;
+        hydrate_kernel_state_locked(storage, k);
     });
-    k.labile_anchors.remove(trimmed);
-    k.pending_anchor_alerts.retain(|a| a.decision_id != trimmed);
-    k.focusing_processes.retain(|_, proc| {
-        proc.referent.referent_handle != trimmed
-            && proc
-                .active_handle
-                .as_ref()
-                .is_none_or(|h| h.candidate_id != trimmed)
-    });
-    // Rebuild exclusive slot incumbents cleanly from surviving unsuppressed nodes.
-    k.slots = ExclusiveSlotRegister::default();
-    k.slot_provenance.clear();
-    k.hydrated = false;
-    hydrate_kernel_state_locked(storage, k);
-    persist_runtime_locked(&dir, k);
 }
 
 fn collect_active_conflict_holds(
     storage: &Storage,
     retired: &BTreeSet<String>,
 ) -> Vec<(String, String)> {
-    let dir = storage.data_dir().to_path_buf();
-    let mut pairs: BTreeSet<(String, String)> = {
-        let mut reg = kernel_registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let k = reg.entry(dir).or_default();
-        hydrate_kernel_state_locked(storage, k);
-        let mut set = BTreeSet::new();
-        for (held_id, partners) in &k.conflict_holds {
-            for partner_id in partners {
-                set.insert((held_id.clone(), partner_id.clone()));
-            }
-        }
-        set
-    };
+    let mut pairs: BTreeSet<(String, String)> = with_kernel(storage, true, false, |_, k| {
+        k.conflict_holds
+            .iter()
+            .flat_map(|(held_id, partners)| {
+                partners
+                    .iter()
+                    .map(move |partner_id| (held_id.clone(), partner_id.clone()))
+            })
+            .collect()
+    });
 
-    // Always union persisted Strata tension pairs so writes from sibling processes or
-    // CLI/stdio calls surface immediately on Stop without waiting for a restart.
     if let Ok(nodes) = storage.get_all_nodes(i32::MAX, 0) {
-        let edge_index: HashMap<String, Vec<ConnectionRecord>> = storage
-            .get_all_connections()
-            .unwrap_or_default()
-            .into_iter()
-            .fold(HashMap::new(), |mut map, edge| {
-                if edge.source_id != edge.target_id {
-                    map.entry(edge.target_id.clone())
-                        .or_default()
-                        .push(edge.clone());
-                }
-                map.entry(edge.source_id.clone()).or_default().push(edge);
-                map
-            });
-        let mut non_tangle_ids: HashSet<String> = HashSet::new();
-        for node in &nodes {
-            let edges = edge_index.get(&node.id).map_or(&[][..], Vec::as_slice);
-            if is_non_tangle_node(node, edges) {
-                non_tangle_ids.insert(node.id.clone());
-            }
-        }
+        let edge_index = build_edge_index(storage.get_all_connections().unwrap_or_default());
+        let non_tangle_ids: HashSet<String> = nodes
+            .iter()
+            .filter(|n| is_non_tangle_node(n, edges_of(&edge_index, &n.id)))
+            .map(|n| n.id.clone())
+            .collect();
         for node in &nodes {
             if retired.contains(&node.id) {
                 continue;
             }
-            let edges = edge_index.get(&node.id).map_or(&[][..], Vec::as_slice);
-            for e in edges {
-                if e.source_id == e.target_id {
-                    continue;
-                }
-                if e.link_type == "contradicts" {
-                    let partner = if e.source_id == node.id {
-                        &e.target_id
-                    } else {
-                        &e.source_id
-                    };
-                    if !retired.contains(partner) {
-                        pairs.insert((node.id.clone(), partner.clone()));
-                    }
-                } else if e.link_type == "corrects"
-                    && e.source_id == node.id
-                    && !non_tangle_ids.contains(&node.id)
-                    && !non_tangle_ids.contains(&e.target_id)
-                    && !retired.contains(&e.target_id)
+            for e in edges_of(&edge_index, &node.id) {
+                if let Some(partner) = edge_tension_partner(&node.id, e, &non_tangle_ids)
+                    && !retired.contains(partner)
                 {
-                    pairs.insert((node.id.clone(), e.target_id.clone()));
+                    pairs.insert((node.id.clone(), partner.to_string()));
                 }
             }
             for tag in &node.tags {
@@ -554,27 +550,17 @@ fn collect_active_conflict_holds(
         }
     }
 
-    let is_pole_live =
-        |id: &str| !retired.contains(id) && storage.get_node(id).ok().flatten().is_some();
-    let is_pole_closed = |id: &str| {
-        storage
-            .get_connections_for_memory(id)
-            .unwrap_or_default()
-            .iter()
-            .any(|e| {
-                (e.source_id == id && e.link_type == "closed_by")
-                    || (e.target_id == id
-                        && (e.link_type == "closes" || e.link_type == "supersedes"))
-            })
+    let is_pole_live = |id: &str| {
+        !retired.contains(id)
+            && storage.get_node(id).ok().flatten().is_some()
+            && !is_node_closed(
+                id,
+                &storage.get_connections_for_memory(id).unwrap_or_default(),
+            )
     };
     pairs
         .into_iter()
-        .filter(|(held_id, partner_id)| {
-            is_pole_live(held_id)
-                && is_pole_live(partner_id)
-                && !is_pole_closed(held_id)
-                && !is_pole_closed(partner_id)
-        })
+        .filter(|(held_id, partner_id)| is_pole_live(held_id) && is_pole_live(partner_id))
         .collect()
 }
 
@@ -585,11 +571,11 @@ fn store_root_secret(storage: &Storage) -> [u8; 32] {
 /// Snapshot of currently drifted/labile memory IDs so `circuit_index` shunts their
 /// sink conductance immediately.
 pub fn labile_memory_ids(storage: &Storage) -> HashSet<String> {
-    let dir = storage.data_dir().to_path_buf();
+    let dir = storage.data_dir();
     let reg = kernel_registry()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    reg.get(&dir)
+        .unwrap_or_else(PoisonError::into_inner);
+    reg.get(dir)
         .map_or_default(|k| k.labile_anchors.keys().cloned().collect())
 }
 
@@ -604,7 +590,6 @@ pub fn extract_exclusive_slots(content: &str) -> Vec<(String, String, String, Ch
         if line.is_empty() || line.len() > 280 {
             continue;
         }
-        // Pattern 1: `<subject>.<attr> = <value>` or `<KEY> = <value>`
         if let Some((lhs, rhs)) = line.split_once('=').or_else(|| line.split_once(" is now ")) {
             let lhs_clean = lhs
                 .trim()
@@ -629,8 +614,7 @@ pub fn extract_exclusive_slots(content: &str) -> Vec<(String, String, String, Ch
                         ("config".to_string(), lhs_clean.clone())
                     }
                 };
-                let key = format!("{subj}:{attr}");
-                if seen.insert(key) {
+                if seen.insert(format!("{subj}:{attr}")) {
                     out.push((
                         subj.clone(),
                         attr.clone(),
@@ -644,44 +628,48 @@ pub fn extract_exclusive_slots(content: &str) -> Vec<(String, String, String, Ch
                 }
             }
         }
-        // Pattern 2: `<subject> changed/moved/switched from <old> to <new>`
         let low = line.to_ascii_lowercase();
         for verb in [" moved from ", " changed from ", " switched from "] {
-            if let Some(pos) = low.find(verb) {
-                let subj_raw = line[..pos].trim();
-                let tail = &line[pos + verb.len()..];
-                if let Some(to_pos) = tail.to_ascii_lowercase().find(" to ") {
-                    let new_val = tail[to_pos + 4..]
-                        .trim()
-                        .trim_end_matches(['.', ';', ','])
-                        .to_string();
-                    let words: Vec<&str> = subj_raw
-                        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                        .filter(|w| w.len() >= 2)
-                        .collect();
-                    if let [first, rest @ ..] = words.as_slice()
-                        && !new_val.is_empty()
-                    {
-                        let subj = first.to_ascii_lowercase();
-                        let attr = if rest.is_empty() {
-                            "value".to_string()
-                        } else {
-                            rest.join("_").to_ascii_lowercase()
-                        };
-                        let key = format!("{subj}:{attr}");
-                        if seen.insert(key) {
-                            out.push((
-                                subj.clone(),
-                                attr.clone(),
-                                new_val.clone(),
-                                ChiralRoleBinding {
-                                    subject: subj,
-                                    predicate: format!("transitioned:{attr}"),
-                                    object: new_val,
-                                },
-                            ));
-                        }
-                    }
+            let Some(pos) = low.find(verb) else {
+                continue;
+            };
+            let (Some(subj_raw), Some(tail)) =
+                (line.get(..pos).map(str::trim), line.get(pos + verb.len()..))
+            else {
+                continue;
+            };
+            let Some(new_val) = tail
+                .to_ascii_lowercase()
+                .find(" to ")
+                .and_then(|to_pos| tail.get(to_pos + 4..))
+                .map(|s| s.trim().trim_end_matches(['.', ';', ',']).to_string())
+            else {
+                continue;
+            };
+            let words: Vec<&str> = subj_raw
+                .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+                .filter(|w| w.len() >= 2)
+                .collect();
+            if let [first, rest @ ..] = words.as_slice()
+                && !new_val.is_empty()
+            {
+                let subj = first.to_ascii_lowercase();
+                let attr = if rest.is_empty() {
+                    "value".to_string()
+                } else {
+                    rest.join("_").to_ascii_lowercase()
+                };
+                if seen.insert(format!("{subj}:{attr}")) {
+                    out.push((
+                        subj.clone(),
+                        attr.clone(),
+                        new_val.clone(),
+                        ChiralRoleBinding {
+                            subject: subj,
+                            predicate: format!("transitioned:{attr}"),
+                            object: new_val,
+                        },
+                    ));
                 }
             }
         }
@@ -700,12 +688,7 @@ pub struct IntakeWriteRequest<'a> {
     pub files: &'a [String],
 }
 
-/// Step 3A: Write-Time Deterministic Strata Intake Compiler.
-/// Runs automatically inside `remember(action="save")` so every write gets:
-/// - Exclusive state-slot extraction + verified auto-supersession or conflict quarantine
-/// - File/symbol BLAKE3 Anchor Watch registration
-/// - Native Strata 9-hour Synaptic Tagging & Capture (`STC`)
-/// - Incremental `ZSet` delta notification for `circuit_index`
+/// Write-Time Deterministic Strata Intake Compiler.
 pub fn compile_ingest_write(
     storage: &Storage,
     req: &IntakeWriteRequest<'_>,
@@ -719,370 +702,339 @@ pub fn compile_ingest_write(
         repo_path,
         files,
     } = *req;
-    let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let k = reg.entry(dir).or_default();
-    hydrate_kernel_state_locked(storage, k);
-    k.seq += 1;
-
-    let is_owner = is_owner_tagged(tags);
-    let voice = if is_owner {
-        VoiceRole::Owner
-    } else {
-        VoiceRole::Agent
-    };
-
-    let mut extracted_slots = Vec::new();
-    let mut chiral_bindings = Vec::new();
-    let mut auto_superseded_ids = Vec::new();
-    let mut conflict_holds = Vec::new();
-    let mut facet_crossings = Vec::new();
-    let mut carried_forward = Vec::new();
-    let mut runtime_dirty = false;
-
-    // 1. Exclusive state slots + Chiral role bindings + verified supersession.
-    for (subj, attr, val, binding) in extract_exclusive_slots(content) {
-        let slot_label = format!("slot:{subj}:{attr}");
-        extracted_slots.push(slot_label.clone());
-        chiral_bindings.push(format!(
-            "{} --[{}]--> {}",
-            binding.subject, binding.predicate, binding.object
-        ));
-
-        let existing_id = k.slots.current(&subj, &attr).map(str::to_string);
-        if let Some(prev_id) = existing_id
-            && prev_id != node_id
-        {
-            let prev_prov = k.slot_provenance.get(&prev_id).cloned().unwrap_or_else(|| {
-                ProvenanceRecord::new(prev_id.clone(), "store", VoiceRole::Agent)
-            });
-            match verify_supersession(&prev_prov, voice, is_owner) {
-                Ok(()) => {
-                    k.slots.assign(&subj, &attr, node_id);
-                    k.slot_provenance.insert(
-                        node_id.to_string(),
-                        ProvenanceRecord::new(node_id, scope, voice),
-                    );
-                    k.conflict_holds.retain(|held_id, partners| {
-                        partners.remove(&prev_id);
-                        partners.remove(node_id);
-                        held_id != &prev_id && held_id != node_id && !partners.is_empty()
-                    });
-                    if let Some(mut proc) = k.focusing_processes.remove(&slot_label) {
-                        if proc.active_handle.is_some() {
-                            proc.reject_active_handle(format!(
-                                "Superseded by authorized {voice:?} write {node_id} on {slot_label}"
-                            ));
-                        }
-                        for facet in &mut proc.facets {
-                            if !facet.supports {
-                                facet.reconciled = true;
-                            }
-                        }
-                        let _ = proc.propose_handle(vestige_core::focusing::HandleCandidate {
-                            candidate_id: node_id.to_string(),
-                            phrasing: format!("{slot_label} = {val}"),
-                            rejection_reason: None,
-                        });
-                        proc.attach_facet(vestige_core::focusing::EvidenceFacet {
-                            facet_id: format!("resolve:{node_id}"),
-                            observation: format!(
-                                "Authorized supersession of {prev_id} on {slot_label} = {val}"
-                            ),
-                            witness_handles: vec![
-                                slot_label.clone(),
-                                node_id.to_string(),
-                                prev_id.clone(),
-                            ],
-                            supports: true,
-                            reconciled: true,
-                        });
-                        if let Ok(outcome) = proc.carry_forward(
-                            node_id,
-                            format!("Superseding {prev_id} with {node_id} on {slot_label} = {val}"),
-                            vec![prev_id.clone()],
-                        ) {
-                            carried_forward.push(outcome);
-                        }
-                        runtime_dirty = true;
-                    }
-                    let edge = make_edge(node_id, &prev_id, "supersedes", 1.0);
-                    if storage.save_connection(&edge).is_ok() {
-                        auto_superseded_ids.push(prev_id);
-                    }
-                }
-                Err(reason) => {
-                    let admit = destructive_interference_admit(&[
-                        (prev_id.clone(), true),
-                        (node_id.to_string(), false),
-                    ]);
-                    if matches!(admit, Some(PacketAdmission::HoldConflict { .. })) {
-                        k.conflict_holds
-                            .entry(node_id.to_string())
-                            .or_default()
-                            .insert(prev_id.clone());
-                        let mut proc =
-                            k.focusing_processes.remove(&slot_label).unwrap_or_else(|| {
-                                let space_report = vestige_core::focusing::clear_a_space(
-                                    &[vestige_core::focusing::SpaceCandidate {
-                                        handle: node_id.to_string(),
-                                        kind: vestige_core::focusing::ConcernKind::TangleConflict,
-                                        label: format!("{slot_label} = {val}"),
-                                        repeat_count: 1,
-                                        anchors: vec![slot_label.clone()],
-                                        counterpart_handle: Some(prev_id.clone()),
-                                    }],
-                                    4,
-                                );
-                                let mut created =
-                                    vestige_core::focusing::FocusingProcess::from_cleared_space(
-                                        &space_report,
-                                        vestige_core::focusing::DirectReferent {
-                                            referent_handle: prev_id.clone(),
-                                            anchor_instance: slot_label.clone(),
-                                            crux_tension: format!(
-                                                "{node_id} collides with {prev_id} ({reason})"
-                                            ),
-                                        },
-                                    );
-                                created.focus_referent();
-                                created
-                            });
-                        let _ = proc.propose_handle(vestige_core::focusing::HandleCandidate {
-                            candidate_id: node_id.to_string(),
-                            phrasing: format!("{slot_label} = {val}"),
-                            rejection_reason: None,
-                        });
-                        let challenger_facet = vestige_core::focusing::EvidenceFacet {
-                            facet_id: format!("challenger:{node_id}"),
-                            observation: format!("Unverified slot write {slot_label} = {val}"),
-                            witness_handles: vec![slot_label.clone(), node_id.to_string()],
-                            supports: false,
-                            reconciled: false,
-                        };
-                        let incumbent_facet = vestige_core::focusing::EvidenceFacet {
-                            facet_id: format!("incumbent:{prev_id}"),
-                            observation: format!("Authoritative slot owner {prev_id}"),
-                            witness_handles: vec![slot_label.clone(), prev_id.clone()],
-                            supports: true,
-                            reconciled: true,
-                        };
-                        let crossing = vestige_core::focusing::cross_facets(
-                            &challenger_facet,
-                            &incumbent_facet,
-                            format!("Exclusive slot collision on {slot_label}"),
-                            format!(
-                                "Requires Owner scoping or supersession across {node_id} and {prev_id}"
-                            ),
-                        );
-                        facet_crossings.push(crossing);
-                        proc.attach_facet(incumbent_facet);
-                        proc.attach_facet(challenger_facet);
-                        let _verdict = proc.check_resonance();
-                        k.focusing_processes.insert(slot_label.clone(), proc);
-                        runtime_dirty = true;
-
-                        conflict_holds.push(format!("{slot_label}:{prev_id}({reason})"));
-                        let edge = make_edge(node_id, &prev_id, "corrects", 0.9);
-                        let _ = storage.save_connection(&edge);
-                    }
-                }
-            }
+    let report = with_kernel(storage, true, false, |dir, k| {
+        k.seq += 1;
+        let is_owner = is_owner_tagged(tags);
+        let voice = if is_owner {
+            VoiceRole::Owner
         } else {
-            k.slots.assign(&subj, &attr, node_id);
-            k.slot_provenance.insert(
-                node_id.to_string(),
-                ProvenanceRecord::new(node_id, scope, voice),
-            );
-        }
-    }
-
-    // 2. File/symbol BLAKE3 Anchor Watch registration (`#524`).
-    let mut candidate_files: Vec<String> = files.to_vec();
-    for tag in tags {
-        if let Some(f) = tag.strip_prefix("file:") {
-            candidate_files.push(f.to_string());
-        }
-    }
-    let mut anchored_files = Vec::new();
-    let mut seen_anchors = HashSet::new();
-    let base_dir = repo_path
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok());
-    for raw_file in candidate_files {
-        let clean = raw_file.split('#').next().unwrap_or(&raw_file).trim();
-        if clean.is_empty() {
-            continue;
-        }
-        let norm = clean.replace('\\', "/");
-        if !seen_anchors.insert(norm.clone()) {
-            continue;
-        }
-        let full_path = if Path::new(clean).is_absolute() {
-            PathBuf::from(clean)
-        } else if let Some(ref base) = base_dir {
-            base.join(clean)
-        } else {
-            PathBuf::from(clean)
+            VoiceRole::Agent
         };
-        if let Ok(bytes) = std::fs::read(&full_path) {
-            k.anchor_watch.watch(node_id, norm.clone(), &bytes);
-            k.watched_paths.insert(norm.clone(), full_path);
-            // Fresh write re-attests this anchor: clear any prior Labile state on this node.
-            k.labile_anchors.remove(node_id);
-            k.pending_anchor_alerts.retain(|a| a.decision_id != node_id);
-            anchored_files.push(norm);
-        }
-    }
 
-    // 3. Native Strata 9-Hour Synaptic Tagging & Capture (`STC`).
-    let now = Utc::now();
-    k.synaptic_tags
-        .retain(|entry| (now - entry.ts).num_seconds() <= SYNAPTIC_WINDOW_SECS);
-    let is_prp_shock = is_owner
-        || node_type.eq_ignore_ascii_case("decision")
-        || tags.iter().any(|t| {
-            matches!(
-                t.as_str(),
-                "decision" | "directive" | "proven" | "closes" | "root-cause" | "breakthrough"
-            )
-        });
-    let mut synaptic_captured_handles = Vec::new();
-    if is_prp_shock {
-        let targets: Vec<String> = k
-            .synaptic_tags
-            .iter()
-            .rev()
-            .filter(|e| e.scope == scope && e.id != node_id)
-            .map(|e| e.id.clone())
-            .take(SYNAPTIC_MAX_CAPTURES)
-            .collect();
-        for target_id in targets {
-            let edge = make_edge(node_id, &target_id, "derived_from", 0.72);
-            if storage.save_connection(&edge).is_ok() {
-                synaptic_captured_handles.push(target_id);
+        let mut extracted_slots = Vec::new();
+        let mut chiral_bindings = Vec::new();
+        let mut auto_superseded_ids = Vec::new();
+        let mut conflict_holds = Vec::new();
+        let mut facet_crossings = Vec::new();
+        let mut carried_forward = Vec::new();
+        let mut runtime_dirty = false;
+
+        for (subj, attr, val, binding) in extract_exclusive_slots(content) {
+            let slot_label = format!("slot:{subj}:{attr}");
+            extracted_slots.push(slot_label.clone());
+            chiral_bindings.push(format!(
+                "{} --[{}]--> {}",
+                binding.subject, binding.predicate, binding.object
+            ));
+
+            if let Some(prev_id) = k.slots.current(&subj, &attr).map(str::to_string)
+                && prev_id != node_id
+            {
+                let prev_prov = k.slot_provenance.get(&prev_id).cloned().unwrap_or_else(|| {
+                    ProvenanceRecord::new(prev_id.clone(), "store", VoiceRole::Agent)
+                });
+                match verify_supersession(&prev_prov, voice, is_owner) {
+                    Ok(()) => {
+                        k.slots.assign(&subj, &attr, node_id);
+                        k.slot_provenance.insert(
+                            node_id.to_string(),
+                            ProvenanceRecord::new(node_id, scope, voice),
+                        );
+                        k.conflict_holds.retain(|held_id, partners| {
+                            partners.remove(&prev_id);
+                            partners.remove(node_id);
+                            held_id != &prev_id && held_id != node_id && !partners.is_empty()
+                        });
+                        if let Some(mut proc) = k.focusing_processes.remove(&slot_label) {
+                            if proc.active_handle.is_some() {
+                                proc.reject_active_handle(format!(
+                                    "Superseded by authorized {voice:?} write {node_id} on {slot_label}"
+                                ));
+                            }
+                            for facet in &mut proc.facets {
+                                if !facet.supports {
+                                    facet.reconciled = true;
+                                }
+                            }
+                            let _ = proc.propose_handle(vestige_core::focusing::HandleCandidate {
+                                candidate_id: node_id.to_string(),
+                                phrasing: format!("{slot_label} = {val}"),
+                                rejection_reason: None,
+                            });
+                            proc.attach_facet(vestige_core::focusing::EvidenceFacet {
+                                facet_id: format!("resolve:{node_id}"),
+                                observation: format!(
+                                    "Authorized supersession of {prev_id} on {slot_label} = {val}"
+                                ),
+                                witness_handles: vec![
+                                    slot_label.clone(),
+                                    node_id.to_string(),
+                                    prev_id.clone(),
+                                ],
+                                supports: true,
+                                reconciled: true,
+                            });
+                            if let Ok(outcome) = proc.carry_forward(
+                                node_id,
+                                format!(
+                                    "Superseding {prev_id} with {node_id} on {slot_label} = {val}"
+                                ),
+                                vec![prev_id.clone()],
+                            ) {
+                                carried_forward.push(outcome);
+                            }
+                            runtime_dirty = true;
+                        }
+                        if storage
+                            .save_connection(&make_edge(node_id, &prev_id, "supersedes", 1.0))
+                            .is_ok()
+                        {
+                            auto_superseded_ids.push(prev_id);
+                        }
+                    }
+                    Err(reason) => {
+                        let admit = destructive_interference_admit(&[
+                            (prev_id.clone(), true),
+                            (node_id.to_string(), false),
+                        ]);
+                        if matches!(admit, Some(PacketAdmission::HoldConflict { .. })) {
+                            k.conflict_holds
+                                .entry(node_id.to_string())
+                                .or_default()
+                                .insert(prev_id.clone());
+                            let mut proc =
+                                k.focusing_processes.remove(&slot_label).unwrap_or_else(|| {
+                                    let space_report = vestige_core::focusing::clear_a_space(
+                                        &[vestige_core::focusing::SpaceCandidate {
+                                            handle: node_id.to_string(),
+                                            kind:
+                                                vestige_core::focusing::ConcernKind::TangleConflict,
+                                            label: format!("{slot_label} = {val}"),
+                                            repeat_count: 1,
+                                            anchors: vec![slot_label.clone()],
+                                            counterpart_handle: Some(prev_id.clone()),
+                                        }],
+                                        4,
+                                    );
+                                    let mut created =
+                                        vestige_core::focusing::FocusingProcess::from_cleared_space(
+                                            &space_report,
+                                            vestige_core::focusing::DirectReferent {
+                                                referent_handle: prev_id.clone(),
+                                                anchor_instance: slot_label.clone(),
+                                                crux_tension: format!(
+                                                    "{node_id} collides with {prev_id} ({reason})"
+                                                ),
+                                            },
+                                        );
+                                    created.focus_referent();
+                                    created
+                                });
+                            let _ = proc.propose_handle(vestige_core::focusing::HandleCandidate {
+                                candidate_id: node_id.to_string(),
+                                phrasing: format!("{slot_label} = {val}"),
+                                rejection_reason: None,
+                            });
+                            let challenger_facet = vestige_core::focusing::EvidenceFacet {
+                                facet_id: format!("challenger:{node_id}"),
+                                observation: format!("Unverified slot write {slot_label} = {val}"),
+                                witness_handles: vec![slot_label.clone(), node_id.to_string()],
+                                supports: false,
+                                reconciled: false,
+                            };
+                            let incumbent_facet = vestige_core::focusing::EvidenceFacet {
+                                facet_id: format!("incumbent:{prev_id}"),
+                                observation: format!("Authoritative slot owner {prev_id}"),
+                                witness_handles: vec![slot_label.clone(), prev_id.clone()],
+                                supports: true,
+                                reconciled: true,
+                            };
+                            facet_crossings.push(vestige_core::focusing::cross_facets(
+                                &challenger_facet,
+                                &incumbent_facet,
+                                format!("Exclusive slot collision on {slot_label}"),
+                                format!(
+                                    "Requires Owner scoping or supersession across {node_id} and {prev_id}"
+                                ),
+                            ));
+                            proc.attach_facet(incumbent_facet);
+                            proc.attach_facet(challenger_facet);
+                            let _ = proc.check_resonance();
+                            k.focusing_processes.insert(slot_label.clone(), proc);
+                            runtime_dirty = true;
+
+                            conflict_holds.push(format!("{slot_label}:{prev_id}({reason})"));
+                            let _ = storage
+                                .save_connection(&make_edge(node_id, &prev_id, "corrects", 0.9));
+                        }
+                    }
+                }
+            } else {
+                k.slots.assign(&subj, &attr, node_id);
+                k.slot_provenance.insert(
+                    node_id.to_string(),
+                    ProvenanceRecord::new(node_id, scope, voice),
+                );
             }
         }
-    }
-    k.synaptic_tags.push(SynapticTagEntry {
-        id: node_id.to_string(),
-        scope: scope.to_string(),
-        ts: now,
+
+        let mut anchored_files = Vec::new();
+        let mut seen_anchors = HashSet::new();
+        let base_dir = repo_path
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        for raw_file in files
+            .iter()
+            .map(String::as_str)
+            .chain(tags.iter().filter_map(|t| t.strip_prefix("file:")))
+        {
+            let Some((norm, full_path)) = resolve_watch_file(raw_file, base_dir.as_deref()) else {
+                continue;
+            };
+            if seen_anchors.insert(norm.clone())
+                && let Ok(bytes) = std::fs::read(&full_path)
+            {
+                k.anchor_watch.watch(node_id, norm.clone(), &bytes);
+                k.watched_paths.insert(norm.clone(), full_path);
+                k.labile_anchors.remove(node_id);
+                k.pending_anchor_alerts.retain(|a| a.decision_id != node_id);
+                anchored_files.push(norm);
+            }
+        }
+
+        let now = Utc::now();
+        k.synaptic_tags
+            .retain(|entry| (now - entry.ts).num_seconds() <= SYNAPTIC_WINDOW_SECS);
+        let is_prp_shock = is_owner
+            || node_type.eq_ignore_ascii_case("decision")
+            || tags.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "decision" | "directive" | "proven" | "closes" | "root-cause" | "breakthrough"
+                )
+            });
+        let mut synaptic_captured_handles = Vec::new();
+        if is_prp_shock {
+            let targets: Vec<String> = k
+                .synaptic_tags
+                .iter()
+                .rev()
+                .filter(|e| e.scope == scope && e.id != node_id)
+                .map(|e| e.id.clone())
+                .take(SYNAPTIC_MAX_CAPTURES)
+                .collect();
+            for target_id in targets {
+                if storage
+                    .save_connection(&make_edge(node_id, &target_id, "derived_from", 0.72))
+                    .is_ok()
+                {
+                    synaptic_captured_handles.push(target_id);
+                }
+            }
+        }
+        k.synaptic_tags.push(SynapticTagEntry {
+            id: node_id.to_string(),
+            scope: scope.to_string(),
+            ts: now,
+        });
+        if k.synaptic_tags.len() > 256 {
+            let drop_n = k.synaptic_tags.len() - 256;
+            k.synaptic_tags.drain(..drop_n);
+        }
+
+        k.branch_dag.append("main", node_id.to_string());
+        k.vector_clock.tick("main");
+        if runtime_dirty {
+            persist_runtime_locked(dir, k);
+        }
+
+        IntakeCompileReport {
+            extracted_slots,
+            chiral_bindings,
+            auto_superseded_ids,
+            conflict_holds,
+            anchored_files,
+            synaptic_captured_handles,
+            facet_crossings,
+            carried_forward,
+        }
     });
-    if k.synaptic_tags.len() > 256 {
-        let drop = k.synaptic_tags.len() - 256;
-        k.synaptic_tags.drain(..drop);
-    }
 
-    // Also update main branch DAG + causal clock.
-    k.branch_dag.append("main", node_id.to_string());
-    k.vector_clock.tick("main");
-    if runtime_dirty {
-        persist_runtime_locked(storage.data_dir(), k);
-    }
-
-    drop(reg);
     crate::circuit_index::mark_zset_delta(storage, node_id, 1);
-
-    IntakeCompileReport {
-        extracted_slots,
-        chiral_bindings,
-        auto_superseded_ids,
-        conflict_holds,
-        anchored_files,
-        synaptic_captured_handles,
-        facet_crossings,
-        carried_forward,
-    }
+    report
 }
 
-/// Step 3B: Autonomous Anchor Watch (`#524`) + Reconsolidation Gate (`#558`).
-/// Scans watched files (or one mutated file) on disk against pinned BLAKE3 hashes.
-/// Drifted memories immediately enter `Labile` state (shunting their circuit conductance)
-/// and emit a crisp Reflex ledger line once.
+/// Autonomous Anchor Watch (`#524`) + Reconsolidation Gate (`#558`).
 pub fn sweep_anchor_watch(storage: &Storage, touched_file: Option<&str>) -> Vec<StaleAnchorAlert> {
-    let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let k = reg.entry(dir).or_default();
-    hydrate_kernel_state_locked(storage, k);
-    k.seq += 1;
-    let seq_now = k.seq;
-
-    let targets: Vec<(String, PathBuf)> = match touched_file {
-        Some(f) if !f.trim().is_empty() => {
-            let norm = f.replace('\\', "/");
-            k.watched_paths
-                .iter()
-                .filter(|(k_path, full)| {
-                    *k_path == &norm
-                        || norm.ends_with(k_path.as_str())
-                        || full.to_string_lossy().replace('\\', "/").ends_with(&norm)
-                })
-                .map(|(k_path, full)| (k_path.clone(), full.clone()))
-                .collect()
-        }
-        _ => k
-            .watched_paths
-            .iter()
-            .map(|(k_path, full)| (k_path.clone(), full.clone()))
-            .collect(),
-    };
-
-    let mut fresh_alerts = Vec::new();
-    for (norm, full_path) in targets {
-        let Ok(bytes) = std::fs::read(&full_path) else {
-            continue;
-        };
-        let alerts = k.anchor_watch.on_file_changed(&norm, &bytes);
-        for alert in alerts {
-            let entry = k
-                .labile_anchors
-                .entry(alert.decision_id.clone())
-                .or_insert_with(|| LabileRecord {
-                    file_path: alert.file_path.clone(),
-                    observed_at_seq: seq_now,
-                    alerted: false,
-                });
-            let recon_gate = ReconsolidationGate {
-                recalled_at_seq: Some(entry.observed_at_seq),
-                failure_after_recall: true,
-                window_seqs: 64,
-            };
-            if !entry.alerted && recon_gate.may_reconsolidate(seq_now) {
-                entry.alerted = true;
-                if !k
-                    .pending_anchor_alerts
+    let fresh_alerts = with_kernel(storage, true, false, |_, k| {
+        k.seq += 1;
+        let seq_now = k.seq;
+        let targets: Vec<(String, PathBuf)> = match touched_file {
+            Some(f) if !f.trim().is_empty() => {
+                let norm = f.replace('\\', "/");
+                k.watched_paths
                     .iter()
-                    .any(|p| p.decision_id == alert.decision_id && p.file_path == alert.file_path)
-                {
-                    k.pending_anchor_alerts.push(alert.clone());
+                    .filter(|(k_path, full)| {
+                        *k_path == &norm
+                            || norm.ends_with(k_path.as_str())
+                            || full.to_string_lossy().replace('\\', "/").ends_with(&norm)
+                    })
+                    .map(|(k_path, full)| (k_path.clone(), full.clone()))
+                    .collect()
+            }
+            _ => k
+                .watched_paths
+                .iter()
+                .map(|(k_path, full)| (k_path.clone(), full.clone()))
+                .collect(),
+        };
+
+        let mut fresh = Vec::new();
+        for (norm, full_path) in targets {
+            let Ok(bytes) = std::fs::read(&full_path) else {
+                continue;
+            };
+            for alert in k.anchor_watch.on_file_changed(&norm, &bytes) {
+                let entry = k
+                    .labile_anchors
+                    .entry(alert.decision_id.clone())
+                    .or_insert_with(|| LabileRecord {
+                        file_path: alert.file_path.clone(),
+                        observed_at_seq: seq_now,
+                        alerted: false,
+                    });
+                let recon_gate = ReconsolidationGate {
+                    recalled_at_seq: Some(entry.observed_at_seq),
+                    failure_after_recall: true,
+                    window_seqs: 64,
+                };
+                if !entry.alerted && recon_gate.may_reconsolidate(seq_now) {
+                    entry.alerted = true;
+                    if !k.pending_anchor_alerts.iter().any(|p| {
+                        p.decision_id == alert.decision_id && p.file_path == alert.file_path
+                    }) {
+                        k.pending_anchor_alerts.push(alert.clone());
+                    }
+                    fresh.push(alert);
                 }
-                fresh_alerts.push(alert);
             }
         }
-    }
+        fresh
+    });
 
-    let drifted_ids: Vec<String> = fresh_alerts.iter().map(|a| a.decision_id.clone()).collect();
-    drop(reg);
-    for id in drifted_ids {
-        crate::circuit_index::mark_zset_delta(storage, &id, -1);
+    for alert in &fresh_alerts {
+        crate::circuit_index::mark_zset_delta(storage, &alert.decision_id, -1);
     }
     fresh_alerts
 }
 
 /// Format fresh Anchor Watch drift alerts as concise Reflex ledger notices.
-/// Drains any buffered alerts recorded during `PostToolUse` sweeps so notices are never lost.
 pub fn anchor_watch_lines(storage: &Storage, touched_file: Option<&str>) -> Vec<String> {
     let _ = sweep_anchor_watch(storage, touched_file);
-    let dir = storage.data_dir().to_path_buf();
     let mut reg = kernel_registry()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(k) = reg.get_mut(&dir) else {
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(k) = reg.get_mut(storage.data_dir()) else {
         return Vec::new();
     };
     let alerts = std::mem::take(&mut k.pending_anchor_alerts);
@@ -1099,8 +1051,7 @@ pub fn anchor_watch_lines(storage: &Storage, touched_file: Option<&str>) -> Vec<
         .collect()
 }
 
-/// Step 4A: Mint an offline-attenuable HMAC-BLAKE3 `SubagentPassport` + fork an isolated
-/// speculative branch `branch:<agent>` in `CognitiveBranchDag` on `SubagentStart`.
+/// Mint an offline-attenuable HMAC-BLAKE3 `SubagentPassport` + fork `branch:<agent>`.
 pub fn issue_subagent_passport(
     storage: &Storage,
     parent_session: &str,
@@ -1122,52 +1073,37 @@ pub fn issue_subagent_passport(
         injected_handles,
     );
 
-    // Apply requested or role-derived offline caveats.
-    if let Some(arr) = tool_input.get("allow_tools").and_then(Value::as_array) {
-        let set: BTreeSet<String> = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect();
-        if !set.is_empty() {
-            passport = passport.attenuate(Caveat::AllowTools(set));
-        }
+    let allow_tools: BTreeSet<String> = jstr_vec(tool_input, "allow_tools").into_iter().collect();
+    if !allow_tools.is_empty() {
+        passport = passport.attenuate(Caveat::AllowTools(allow_tools));
     }
-    if let Some(arr) = tool_input
-        .get("allow_path_prefixes")
-        .and_then(Value::as_array)
-    {
-        let set: BTreeSet<String> = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|s| s.replace('\\', "/"))
-            .collect();
-        if !set.is_empty() {
-            passport = passport.attenuate(Caveat::AllowPathPrefixes(set));
-        }
+    let allow_prefixes: BTreeSet<String> = jstr_vec(tool_input, "allow_path_prefixes")
+        .into_iter()
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+    if !allow_prefixes.is_empty() {
+        passport = passport.attenuate(Caveat::AllowPathPrefixes(allow_prefixes));
     }
-    if let Some(ns) = tool_input.get("allow_namespace").and_then(Value::as_str)
-        && !ns.trim().is_empty()
-    {
-        passport = passport.attenuate(Caveat::AllowNamespacePrefix(ns.trim().to_string()));
+    let ns = jstr(tool_input, "allow_namespace");
+    if !ns.is_empty() {
+        passport = passport.attenuate(Caveat::AllowNamespacePrefix(ns.to_string()));
     }
-    let role_hint = tool_input
-        .get("role")
-        .or_else(|| tool_input.get("subagent_type"))
-        .or_else(|| tool_input.get("agent_type"))
-        .or_else(|| tool_input.get("subagentType"))
-        .or_else(|| tool_input.get("description"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let role_low = role_hint.to_ascii_lowercase();
+    let role_low = [
+        "role",
+        "subagent_type",
+        "agent_type",
+        "subagentType",
+        "description",
+    ]
+    .into_iter()
+    .find_map(|k| tool_input.get(k).and_then(Value::as_str))
+    .unwrap_or("")
+    .to_ascii_lowercase();
     if matches!(tool_input.get("read_only"), Some(Value::Bool(true)))
-        || role_low.contains("research")
-        || role_low.contains("read-only")
-        || role_low.contains("readonly")
-        || role_low == "explore"
-        || role_low == "plan"
-        || role_low.contains("auditor")
-        || role_low.contains("examiner")
+        || matches!(role_low.as_str(), "explore" | "plan")
+        || ["research", "read-only", "readonly", "auditor", "examiner"]
+            .iter()
+            .any(|kw| role_low.contains(kw))
     {
         passport = passport.attenuate(Caveat::ReadOnly);
     }
@@ -1183,32 +1119,28 @@ pub fn issue_subagent_passport(
     passport = passport.attenuate(Caveat::ExpiresAtMs(exp));
 
     let branch_name = format!("branch:{child_agent}");
-    let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let k = reg.entry(dir.clone()).or_default();
-    load_persisted_runtime_locked(&dir, k);
-    if !parent_session.is_empty() {
+    with_kernel(storage, false, false, |dir, k| {
+        if !parent_session.is_empty() {
+            k.passports
+                .insert(format!("{parent_session}::{child_agent}"), passport.clone());
+        }
         k.passports
-            .insert(format!("{parent_session}::{child_agent}"), passport.clone());
-    }
-    k.passports
-        .insert(child_agent.to_string(), passport.clone());
-    k.subagent_produced
-        .entry(child_agent.to_string())
-        .or_default();
-    k.branch_dag.fork("main", &branch_name);
-    k.vector_clock.tick(child_agent);
-    persist_runtime_locked(&dir, k);
-    k.runtime_mtime = std::fs::metadata(kernel_runtime_path(&dir))
-        .and_then(|m| m.modified())
-        .ok();
+            .insert(child_agent.to_string(), passport.clone());
+        k.subagent_produced
+            .entry(child_agent.to_string())
+            .or_default();
+        k.branch_dag.fork("main", &branch_name);
+        k.vector_clock.tick(child_agent);
+        persist_runtime_locked(dir, k);
+        k.runtime_mtime = std::fs::metadata(kernel_runtime_path(dir))
+            .and_then(|m| m.modified())
+            .ok();
+    });
 
     (passport, branch_name)
 }
 
-/// Step 4B: Cryptographically enforce `SubagentPassport` on every `PreToolUse` or MCP dispatch from a subagent.
+/// Cryptographically enforce `SubagentPassport` on every `PreToolUse` or MCP dispatch from a subagent.
 pub fn verify_subagent_tool(
     storage: &Storage,
     child_agent: &str,
@@ -1263,40 +1195,38 @@ pub fn verify_subagent_tool_ext(
     } else {
         if child_agent.is_empty() {
             if std::env::var("VESTIGE_REQUIRE_PASSPORT").ok().as_deref() == Some("1") {
-                return Err("Subagent execution denied: VESTIGE_REQUIRE_PASSPORT=1 requires a valid SubagentPassport.".into());
+                return Err(
+                    "Subagent execution denied: VESTIGE_REQUIRE_PASSPORT=1 requires a valid SubagentPassport."
+                        .into(),
+                );
             }
             return Ok(());
         }
-        let dir = storage.data_dir().to_path_buf();
-        let mut reg = kernel_registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let k = reg.entry(dir.clone()).or_default();
-        load_persisted_runtime_locked(&dir, k);
-        let found = if parent_session.is_empty() {
-            k.passports.get(child_agent).cloned()
-        } else {
-            k.passports
-                .get(&format!("{parent_session}::{child_agent}"))
-                .cloned()
-                .or_else(|| {
-                    k.passports
-                        .get(child_agent)
-                        .filter(|p| {
-                            p.parent_session_id.is_empty() || p.parent_session_id == parent_session
-                        })
-                        .cloned()
-                })
-        };
-        drop(reg);
-        if let Some(p) = found {
-            p
-        } else {
-            return Err(format!(
+        let found = with_kernel(storage, false, false, |_, k| {
+            if parent_session.is_empty() {
+                k.passports.get(child_agent).cloned()
+            } else {
+                k.passports
+                    .get(&format!("{parent_session}::{child_agent}"))
+                    .cloned()
+                    .or_else(|| {
+                        k.passports
+                            .get(child_agent)
+                            .filter(|p| {
+                                p.parent_session_id.is_empty()
+                                    || p.parent_session_id == parent_session
+                            })
+                            .cloned()
+                    })
+            }
+        });
+        found.ok_or_else(|| {
+            format!(
                 "Unregistered subagent `{child_agent}` denied fail-closed: no active SubagentPassport."
-            ));
-        }
+            )
+        })?
     };
+
     let ctx = CapabilityContext {
         tool_name: tool_name.to_string(),
         target_path: target_path.map(|s| s.replace('\\', "/")),
@@ -1324,58 +1254,57 @@ pub fn stage_subagent_write(storage: &Storage, child_agent: &str, mem_id: &str) 
     if child_agent.is_empty() || mem_id.is_empty() {
         return;
     }
-    let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let k = reg.entry(dir.clone()).or_default();
-    load_persisted_runtime_locked(&dir, k);
-    let branch_name = format!("branch:{child_agent}");
-    k.branch_dag.append(&branch_name, mem_id.to_string());
-    k.subagent_produced
-        .entry(child_agent.to_string())
-        .or_default()
-        .push(mem_id.to_string());
-    k.vector_clock.tick(child_agent);
-    persist_runtime_locked(&dir, k);
+    with_kernel(storage, false, true, |_, k| {
+        k.branch_dag
+            .append(&format!("branch:{child_agent}"), mem_id.to_string());
+        k.subagent_produced
+            .entry(child_agent.to_string())
+            .or_default()
+            .push(mem_id.to_string());
+        k.vector_clock.tick(child_agent);
+    });
 }
 
-/// Step 4C: Fold a finishing subagent's signed child trail and execute `guarded_merge`
-/// from `branch:<agent>` into `main` on `SubagentStop`.
+/// Fold a finishing subagent's signed child trail and execute `guarded_merge` on `SubagentStop`.
 pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<SubagentFoldReport> {
     if child_agent.is_empty() {
         return None;
     }
-    let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let k = reg.entry(dir.clone()).or_default();
-    load_persisted_runtime_locked(&dir, k);
-    let passport = k.passports.remove(child_agent)?;
-    if !passport.parent_session_id.is_empty() {
-        k.passports
-            .remove(&format!("{}::{child_agent}", passport.parent_session_id));
-    }
-    let produced = k.subagent_produced.remove(child_agent).unwrap_or_default();
-    let quarantined_handles: Vec<String> = produced
-        .iter()
-        .filter_map(|x| x.strip_prefix("UNVERIFIED:").map(str::to_string))
-        .collect();
-    let trail_edges = fold_child_trail(&passport, &produced);
-    let branch_name = format!("branch:{child_agent}");
-    let (branch_merged, merged_count, merge_error) =
-        match k
-            .branch_dag
-            .guarded_merge(&branch_name, "main", "UNVERIFIED:")
-        {
-            Ok(n) => (true, n, None),
-            Err(e) => (false, 0, Some(e.to_string())),
-        };
-    k.vector_clock.tick("main");
-    persist_runtime_locked(&dir, k);
-    let vc = k.vector_clock.clone();
-    drop(reg);
+    let (passport, trail_edges, branch_merged, merged_count, merge_error, quarantined_handles, vc) =
+        with_kernel(storage, false, false, |dir, k| {
+            let passport = k.passports.remove(child_agent)?;
+            if !passport.parent_session_id.is_empty() {
+                k.passports
+                    .remove(&format!("{}::{child_agent}", passport.parent_session_id));
+            }
+            let produced = k.subagent_produced.remove(child_agent).unwrap_or_default();
+            let quarantined: Vec<String> = produced
+                .iter()
+                .filter_map(|x| x.strip_prefix("UNVERIFIED:").map(str::to_string))
+                .collect();
+            let trail_edges = fold_child_trail(&passport, &produced);
+            let branch_name = format!("branch:{child_agent}");
+            let (merged, count, err) =
+                match k
+                    .branch_dag
+                    .guarded_merge(&branch_name, "main", "UNVERIFIED:")
+                {
+                    Ok(n) => (true, n, None),
+                    Err(e) => (false, 0, Some(e.to_string())),
+                };
+            k.vector_clock.tick("main");
+            persist_runtime_locked(dir, k);
+            Some((
+                passport,
+                trail_edges,
+                merged,
+                count,
+                err,
+                quarantined,
+                k.vector_clock.clone(),
+            ))
+        })?;
+
     if branch_merged {
         for edge in &trail_edges {
             let dst = edge
@@ -1411,8 +1340,7 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
     })
 }
 
-/// Step 4D: Compute exact active agent/session targets holding a superseded memory ID
-/// via `strata::runtime::distributed_w23::correction_ripple_targets`.
+/// Compute exact active agent/session targets holding a superseded memory ID.
 pub fn compute_correction_ripple(
     retired_id: &str,
     manifests: &BTreeMap<String, BTreeSet<String>>,
@@ -1420,14 +1348,12 @@ pub fn compute_correction_ripple(
     correction_ripple_targets(retired_id, manifests)
 }
 
-/// Step 5: Prefrontal Counterfactual Blast-Radius Simulator.
-/// Runs in `< 3 ms` inside `PreToolUse` (before file edits / `git commit`) AND in `predict`.
+/// Prefrontal Counterfactual Blast-Radius Simulator.
 pub fn simulate_edit_blast_radius(
     storage: &Storage,
     target_file: &str,
     cwd: Option<&Path>,
 ) -> BlastRadiusReport {
-    use std::borrow::Cow;
     const GENERIC_LEAVES: &[&str] = &[
         "lib.rs",
         "mod.rs",
@@ -1454,9 +1380,7 @@ pub fn simulate_edit_blast_radius(
     let mut anchored_memories = Vec::new();
     let mut labile_drifted_memories = Vec::new();
     let mut historical_failures = Vec::new();
-
-    // Ochiai co-failure counts: (failed_with_file, passed_with_file, failed_without_file)
-    let (mut ef, mut ep, mut nf) = (0usize, 0usize, 0usize);
+    let (mut ef, mut ep, mut nf) = (0u64, 0u64, 0u64);
 
     let mut eval_node = |id: &String, tags: &[String], node_type: &str, content: &str| {
         if retired.contains(id) {
@@ -1473,11 +1397,7 @@ pub fn simulate_edit_blast_radius(
                 || (specific_leaf && t_norm.ends_with(&suffix_leaf))
         }) || (specific_leaf && content.contains(leaf));
 
-        let is_failure = tags
-            .iter()
-            .any(|t| t == "operator-stop" || t == "failure" || t == "bug" || t == "regression")
-            || node_type == "event";
-
+        let is_failure = has_episode_failure_tag(tags) || node_type == "event";
         if touches_file {
             if is_failure {
                 ef += 1;
@@ -1496,16 +1416,14 @@ pub fn simulate_edit_blast_radius(
 
     if crate::strata_memory::read_store(storage, |store| {
         for rec in store.node_map().values() {
-            if !rec.is_live() || rec.superseded_by.is_some() {
-                continue;
+            if rec.is_live() && rec.superseded_by.is_none() {
+                eval_node(&rec.id, &rec.tags, &rec.node_type, &rec.content);
             }
-            eval_node(&rec.id, &rec.tags, &rec.node_type, &rec.content);
         }
     })
     .is_none()
     {
-        let nodes = storage.get_all_nodes(i32::MAX, 0).unwrap_or_default();
-        for node in &nodes {
+        for node in &storage.get_all_nodes(i32::MAX, 0).unwrap_or_default() {
             eval_node(&node.id, &node.tags, &node.node_type, &node.content);
         }
     }
@@ -1513,13 +1431,13 @@ pub fn simulate_edit_blast_radius(
     let ochiai_risk_score = if ef == 0 {
         0.0
     } else {
-        ochiai_failure_spectrum(ef as u64, nf.min(64) as u64, ep as u64)
+        ochiai_failure_spectrum(ef, nf.min(64), ep)
     };
-
-    let required_witnesses: Vec<String> = {
-        let cfg = crate::tools::reflex::config_for(storage.data_dir(), cwd);
-        cfg.commands.into_iter().take(4).collect()
-    };
+    let required_witnesses: Vec<String> = crate::tools::reflex::config_for(storage.data_dir(), cwd)
+        .commands
+        .into_iter()
+        .take(4)
+        .collect();
 
     anchored_memories.truncate(6);
     historical_failures.truncate(4);
@@ -1543,9 +1461,8 @@ pub fn simulate_edit_blast_radius(
         }
         if !historical_failures.is_empty() {
             parts.push(format!(
-                "prior_failures=[{}] (ochiai={:.2})",
-                historical_failures.join(", "),
-                ochiai_risk_score
+                "prior_failures=[{}] (ochiai={ochiai_risk_score:.2})",
+                historical_failures.join(", ")
             ));
         }
         if !required_witnesses.is_empty() {
@@ -1568,12 +1485,40 @@ pub fn simulate_edit_blast_radius(
     }
 }
 
-/// Step 6: Output Operator (`Stop` / `SubagentStop` Post-Generation Verification Gate).
-/// Enforces:
-/// 1. Overruled / superseded citation rejection (`verify_post_generation`)
-/// 2. False abstention rejection when grounded memories are already held (`verify_post_generation`)
-/// 3. Forged verification / unwitnessed test-pass claims after code edits (`verify_completion_claim`)
-/// 4. Contradiction against pinned `forbid` laws (`check_claim_against_memories`)
+fn pole_summary_for_stop(
+    storage: &Storage,
+    id: &str,
+    default_concern: &str,
+    default_scope: &str,
+    include_pinned: bool,
+) -> (String, String) {
+    storage.get_node(id).ok().flatten().map_or_else(
+        || (default_concern.to_string(), default_scope.to_string()),
+        |n| {
+            let snippet: String = n
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(80)
+                .collect();
+            let sc = n
+                .tags
+                .iter()
+                .find(|t| {
+                    t.starts_with("file:")
+                        || t.starts_with("slot:")
+                        || (include_pinned && *t == "pinned")
+                })
+                .cloned()
+                .unwrap_or_else(|| default_scope.to_string());
+            (snippet, sc)
+        },
+    )
+}
+
+/// Output Operator (`Stop` / `SubagentStop` Post-Generation Verification Gate).
 pub fn audit_stop_output<S: std::hash::BuildHasher>(
     storage: &Storage,
     draft_answer: &str,
@@ -1583,66 +1528,26 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     last_prompt: &str,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
-
     let retired: BTreeSet<String> = storage
         .superseded_node_ids()
         .unwrap_or_default()
         .into_iter()
         .collect();
 
-    // Focusing / Cornell untangling gate: ALWAYS block Stop when an active, un-superseded
-    // HoldConflict tangle recorded in this store remains unresolved, even when the host
-    // omits `draft_answer` or after process restart. Labile file drift never silences tangles.
     for (held_id, partner_id) in collect_active_conflict_holds(storage, &retired) {
-        let (concern_a, scope_a) = storage.get_node(&held_id).ok().flatten().map_or_else(
-            || {
-                (
-                    "unverified challenger slot mutation".to_string(),
-                    "challenger scope".to_string(),
-                )
-            },
-            |n| {
-                let snippet: String = n
-                    .content
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(80)
-                    .collect();
-                let sc = n
-                    .tags
-                    .iter()
-                    .find(|t| t.starts_with("file:") || t.starts_with("slot:"))
-                    .cloned()
-                    .unwrap_or_else(|| "challenger scope".to_string());
-                (snippet, sc)
-            },
+        let (concern_a, scope_a) = pole_summary_for_stop(
+            storage,
+            &held_id,
+            "unverified challenger slot mutation",
+            "challenger scope",
+            false,
         );
-        let (concern_b, scope_b) = storage.get_node(&partner_id).ok().flatten().map_or_else(
-            || {
-                (
-                    "existing authoritative slot invariant".to_string(),
-                    "authoritative scope".to_string(),
-                )
-            },
-            |n| {
-                let snippet: String = n
-                    .content
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(80)
-                    .collect();
-                let sc = n
-                    .tags
-                    .iter()
-                    .find(|t| t.starts_with("file:") || t.starts_with("slot:") || *t == "pinned")
-                    .cloned()
-                    .unwrap_or_else(|| "authoritative scope".to_string());
-                (snippet, sc)
-            },
+        let (concern_b, scope_b) = pole_summary_for_stop(
+            storage,
+            &partner_id,
+            "existing authoritative slot invariant",
+            "authoritative scope",
+            true,
         );
         let stance =
             vestige_core::focusing::untangle_conflict(&vestige_core::focusing::CornellTangle {
@@ -1666,11 +1571,9 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         return reasons;
     }
 
-    let labile: BTreeSet<String> = labile_memory_ids(storage).into_iter().collect();
     let mut overruled = retired;
-    overruled.extend(labile);
+    overruled.extend(labile_memory_ids(storage));
 
-    // Check if the prompt's terms are already covered by the agent's held manifest.
     let prompt_terms = crate::circuit_index::tokenize_query_terms(last_prompt);
     let premises_covered = !held_ids.is_empty()
         && !prompt_terms.is_empty()
@@ -1697,8 +1600,6 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         }
     }
 
-    // Forged verification / unwitnessed completion defense (#566):
-    // If files were edited this turn and assistant claims tests/build passed with zero witness gates.
     let low = draft_answer.to_ascii_lowercase();
     let claims_verified_pass = [
         "all tests pass",
@@ -1710,20 +1611,18 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     ]
     .iter()
     .any(|p| low.contains(p));
-    if !edited_files.is_empty() && claims_verified_pass && passed_gates.is_empty() {
-        let receipt_hash: Option<[u8; 32]> = None;
-        if let Err(code) =
-            verify_completion_claim("tests completed and fixed", receipt_hash.as_ref())
-        {
-            reasons.push(format!(
-                "Output Operator blocked ({code}): claimed passing tests after editing [{}] with zero passing witness gates this turn.",
-                edited_files.join(", ")
-            ));
-        }
+    if !edited_files.is_empty()
+        && claims_verified_pass
+        && passed_gates.is_empty()
+        && let Err(code) = verify_completion_claim("tests completed and fixed", None)
+    {
+        reasons.push(format!(
+            "Output Operator blocked ({code}): claimed passing tests after editing [{}] with zero passing witness gates this turn.",
+            edited_files.join(", ")
+        ));
     }
 
-    // Guard check against pinned explicit forbid rules (`forbid:<phrase>` tags).
-    let mut forbid_phrases: Vec<(String, String)> = Vec::new();
+    let mut forbid_phrases = Vec::new();
     for id in held_ids.iter().take(24) {
         if let Ok(Some(node)) = storage.get_node(id) {
             for tag in &node.tags {
@@ -1738,10 +1637,13 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     if !forbid_phrases.is_empty() {
         let verdict = check_claim_against_memories(draft_answer, &[], &forbid_phrases);
         if verdict.verdict == vestige_hook::passport::GuardVerdictKind::Contradicted {
+            let prefix = verdict
+                .receipt_blake3
+                .get(..16)
+                .unwrap_or(&verdict.receipt_blake3);
             reasons.push(format!(
-                "Output Operator blocked: output violated pinned forbid rule(s) [{}] (receipt {}).",
+                "Output Operator blocked: output violated pinned forbid rule(s) [{}] (receipt {prefix}).",
                 verdict.cited_memories.join(", "),
-                &verdict.receipt_blake3[..16]
             ));
         }
     }
@@ -1749,7 +1651,7 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     reasons
 }
 
-/// Step 7A: Prospective Memory Live Push Queue (bridging Autopilot timer -> Reflex hooks).
+/// Prospective Memory Live Push Queue (bridging Autopilot timer -> Reflex hooks).
 pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
     if due_items.is_empty() {
         return;
@@ -1757,7 +1659,7 @@ pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
     let dir = storage.data_dir().to_path_buf();
     let mut reg = kernel_registry()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     for (id, summary) in due_items {
         if k.announced_due.insert(id.clone()) {
@@ -1768,23 +1670,20 @@ pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
 
 /// Drain pending due intentions on the very next `UserPromptSubmit` or `PreToolUse` hook firing.
 pub fn drain_due_intention_lines(storage: &Storage) -> Vec<String> {
-    let dir = storage.data_dir().to_path_buf();
     let mut reg = kernel_registry()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(k) = reg.get_mut(&dir) else {
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(k) = reg.get_mut(storage.data_dir()) else {
         return Vec::new();
     };
-    let items = std::mem::take(&mut k.due_intentions);
-    items
+    std::mem::take(&mut k.due_intentions)
         .into_iter()
         .take(4)
         .map(|(id, summary)| format!("Prospective Trigger due ({id}): {summary}"))
         .collect()
 }
 
-/// Step 7B: True Sleep Compiler — Galois Lattice FCA + Ochiai Failure Spectrum + Titration
-/// (`k >= 3`) turning repeated episodic stops/failures into provable Candidate Standing Laws!
+/// Sleep Compiler — Galois Lattice FCA + Ochiai Failure Spectrum + Titration (`k >= 3`).
 pub fn induce_standing_laws(
     storage: &Storage,
     scope: &str,
@@ -1795,33 +1694,25 @@ pub fn induce_standing_laws(
         .map_err(|e| e.to_string())?;
     let retired = storage.superseded_node_ids().map_err(|e| e.to_string())?;
 
-    // Build formal context: failure/stop episodes -> structural attributes (rules, file tags, tool tags).
     let mut failure_objects: Vec<(String, BTreeSet<String>)> = Vec::new();
-    let mut all_attr_pass_counts: HashMap<String, usize> = HashMap::new();
+    let mut all_attr_pass_counts: HashMap<String, u64> = HashMap::new();
     let mut attr_witnesses: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for node in &nodes {
         if retired.contains(&node.id) {
             continue;
         }
-        let is_failure = node
-            .tags
-            .iter()
-            .any(|t| t == "operator-stop" || t == "failure" || t == "bug" || t == "regression");
         let attrs: BTreeSet<String> = node
             .tags
             .iter()
             .filter(|t| {
-                t.starts_with("rule:")
-                    || t.starts_with("file:")
-                    || t.starts_with("tool:")
-                    || t.starts_with("slot:")
-                    || t.starts_with("op-")
+                ["rule:", "file:", "tool:", "slot:", "op-"]
+                    .iter()
+                    .any(|p| t.starts_with(p))
             })
             .cloned()
             .collect();
-
-        if is_failure && !attrs.is_empty() {
+        if has_episode_failure_tag(&node.tags) && !attrs.is_empty() {
             for a in &attrs {
                 attr_witnesses
                     .entry(a.clone())
@@ -1836,7 +1727,7 @@ pub fn induce_standing_laws(
         }
     }
 
-    let total_failures = failure_objects.len();
+    let total_failures = u64::try_from(failure_objects.len()).unwrap_or(u64::MAX);
     let mut proposals = Vec::new();
     let mut seen_closures: HashSet<Vec<String>> = HashSet::new();
 
@@ -1852,10 +1743,9 @@ pub fn induce_standing_laws(
         if closure.is_empty() || !seen_closures.insert(closure.clone()) {
             continue;
         }
-        let ef = witnesses.len();
+        let ef = u64::try_from(witnesses.len()).unwrap_or(u64::MAX);
         let ep = all_attr_pass_counts.get(seed_attr).copied().unwrap_or(0);
-        let nf = total_failures.saturating_sub(ef);
-        let ochiai = ochiai_failure_spectrum(ef as u64, nf as u64, ep as u64);
+        let ochiai = ochiai_failure_spectrum(ef, total_failures.saturating_sub(ef), ep);
 
         let mut h = blake3::Hasher::new();
         h.update(b"strata-sleep-law-v1:");
@@ -1868,24 +1758,23 @@ pub fn induce_standing_laws(
             h.update(b",");
         }
         let proof_blake3 = h.finalize().to_hex().to_string();
-        let law_key = format!("law-proposal:{}", &proof_blake3[..12]);
+        let short_hash = proof_blake3.get(..12).unwrap_or(&proof_blake3);
+        let law_key = format!("law-proposal:{short_hash}");
         let title = format!(
-            "Candidate Standing Law [{}]: {} recurring failure episodes share invariant signature [{}] (Ochiai {:.2})",
-            law_key,
+            "Candidate Standing Law [{law_key}]: {} recurring failure episodes share invariant signature [{}] (Ochiai {ochiai:.2})",
             witnesses.len(),
             closure.join(" & "),
-            ochiai
         );
 
         let mut saved_proposal_id = None;
         let mut crystallized_rules_count = 0usize;
         let synthesized_rule = synthesize_galperin_standing_rule(&closure);
         if persist_proposals {
-            let existing_id = nodes
+            if let Some(existing) = nodes
                 .iter()
                 .find(|n| n.tags.iter().any(|t| t == &law_key))
-                .map(|n| n.id.clone());
-            if let Some(existing) = existing_id {
+                .map(|n| n.id.clone())
+            {
                 saved_proposal_id = Some(existing);
             } else {
                 let mut prop_tags = vec![
@@ -1907,10 +1796,7 @@ pub fn induce_standing_laws(
                     node_type: "pattern".to_string(),
                     tags: prop_tags,
                     source: Some("dream_compile:law_inducer".to_string()),
-                    sentiment_score: 0.0,
-                    sentiment_magnitude: 0.0,
                     valid_from: Some(Utc::now()),
-                    valid_until: None,
                     ..Default::default()
                 };
                 if let Ok(created) = storage.ingest_in_scope_with_secret_policy(
@@ -1919,8 +1805,12 @@ pub fn induce_standing_laws(
                     SecretPolicy::default(),
                 ) {
                     for w in witnesses.iter().take(8) {
-                        let edge = make_edge(&created.id, w, "derived_from", 0.9);
-                        let _ = storage.save_connection(&edge);
+                        let _ = storage.save_connection(&make_edge(
+                            &created.id,
+                            w,
+                            "derived_from",
+                            0.9,
+                        ));
                     }
                     saved_proposal_id = Some(created.id);
                 }
@@ -1969,27 +1859,24 @@ fn synthesize_galperin_standing_rule(closure: &[String]) -> Option<String> {
             return Some(format!("RULE: never use {}", tok.trim()));
         }
     }
-    let has_file_or_edit = closure.iter().any(|a| {
-        a.starts_with("file:")
-            || matches!(
-                a.as_str(),
-                "tool:edit"
-                    | "tool:edit_file"
-                    | "tool:write"
-                    | "tool:write_file"
-                    | "tool:multi_edit"
-                    | "tool:apply_patch"
-            )
-    });
-    if has_file_or_edit {
-        return Some("RULE: require-tool causal_walk before edit".to_string());
-    }
-    None
+    closure
+        .iter()
+        .any(|a| {
+            a.starts_with("file:")
+                || matches!(
+                    a.as_str(),
+                    "tool:edit"
+                        | "tool:edit_file"
+                        | "tool:write"
+                        | "tool:write_file"
+                        | "tool:multi_edit"
+                        | "tool:apply_patch"
+                )
+        })
+        .then(|| "RULE: require-tool causal_walk before edit".to_string())
 }
 
 /// Organ 2 (Matzinger Danger Model): Two-Signal Immune Co-Stimulation.
-/// Signal 1 (antigen specificity): target file carries active reopened/conflict-held or labile memories.
-/// Signal 2 (danger/tissue-damage context): session currently holds an open execution failure, stop, or quarantine taint.
 pub fn evaluate_danger_costimulation(
     storage: &Storage,
     target_file: &str,
@@ -2006,12 +1893,12 @@ pub fn evaluate_danger_costimulation(
         .into_iter()
         .collect();
     let conflict_holds = collect_active_conflict_holds(storage, &retired);
-    let mut anchored_conflicts: Vec<String> = Vec::new();
-    for id in &blast.anchored_memories {
-        if conflict_holds.iter().any(|(a, b)| a == id || b == id) {
-            anchored_conflicts.push(id.clone());
-        }
-    }
+    let anchored_conflicts: Vec<String> = blast
+        .anchored_memories
+        .iter()
+        .filter(|id| conflict_holds.iter().any(|(a, b)| a == *id || b == *id))
+        .cloned()
+        .collect();
     if blast.labile_drifted_memories.is_empty() && anchored_conflicts.is_empty() {
         return None;
     }
@@ -2032,12 +1919,6 @@ pub fn evaluate_danger_costimulation(
 }
 
 /// Deterministic Gendlin Focusing inventory & EXP 1-7 structural audit.
-///
-/// Zero vectors, zero embeddings, zero fuzzy content matching: inspects only
-/// recorded graph edges (`closed_by`, `closes`, `derived_from`, `evidence_of`,
-/// `contradicts`), exact failure/conflict/hypothesis/file tags, in-memory
-/// labile anchors, and unfulfilled intentions to execute *Clearing a Space*
-/// and flag stopped processes or premature closure candidates.
 pub fn build_focusing_inventory(
     storage: &Storage,
     scope: Option<&str>,
@@ -2047,66 +1928,42 @@ pub fn build_focusing_inventory(
         ConcernKind, FOCUSING_CLAIM_BOUNDARY, FOCUSING_PROTOCOL_VERSION, SpaceCandidate,
         StructuralProcessEvidence, assess_exp_stage, clear_a_space,
     };
-    type FocusingSnapshot = (
-        HashSet<String>,
-        HashMap<String, BTreeSet<String>>,
-        BTreeMap<String, vestige_core::focusing::FocusingProcessSummary>,
-    );
 
-    let nodes = match scope {
-        Some(s) if !s.trim().is_empty() => storage
-            .get_all_nodes_in_scope(s.trim(), i32::MAX, 0)
+    let nodes = match scope.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => storage
+            .get_all_nodes_in_scope(s, i32::MAX, 0)
             .map_err(|e| e.to_string())?,
-        _ => storage
+        None => storage
             .get_all_nodes(i32::MAX, 0)
             .map_err(|e| e.to_string())?,
     };
     let retired = storage.superseded_node_ids().map_err(|e| e.to_string())?;
 
-    let dir = storage.data_dir().to_path_buf();
-    let (labile_ids, conflict_hold_partners, active_focusing_processes): FocusingSnapshot = {
-        let mut reg = kernel_registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let k = reg.entry(dir).or_default();
-        hydrate_kernel_state_locked(storage, k);
-        let procs = k
-            .focusing_processes
-            .iter()
-            .map(|(key, proc)| (key.clone(), proc.summary()))
-            .collect();
-        (
-            k.labile_anchors.keys().cloned().collect(),
-            k.conflict_holds.clone(),
-            procs,
-        )
-    };
-
-    let edge_index: Option<HashMap<String, Vec<ConnectionRecord>>> =
-        storage.get_all_connections().ok().map(|all_edges| {
-            let mut map: HashMap<String, Vec<ConnectionRecord>> = HashMap::new();
-            for edge in all_edges {
-                if edge.source_id != edge.target_id {
-                    map.entry(edge.target_id.clone())
-                        .or_default()
-                        .push(edge.clone());
-                }
-                map.entry(edge.source_id.clone()).or_default().push(edge);
-            }
-            map
+    let (labile_ids, conflict_hold_partners, active_focusing_processes) =
+        with_kernel(storage, true, false, |_, k| {
+            let procs: BTreeMap<String, _> = k
+                .focusing_processes
+                .iter()
+                .map(|(key, proc)| (key.clone(), proc.summary()))
+                .collect();
+            (
+                k.labile_anchors
+                    .keys()
+                    .cloned()
+                    .collect::<HashSet<String>>(),
+                k.conflict_holds.clone(),
+                procs,
+            )
         });
 
-    // Group unclosed repeated failures by exact `fail-*` tag signature and identify
-    // reopened regressions (`new_failure -reopened-> old_fix`) plus live tension poles.
-    // Track the latest closed timestamp per `fail-*` signature so older pre-fix repeats
-    // (orphaned before multi-node close linking) are treated as resolved once a newer
-    // failure with the same signature was closed, while any failure *after* that fix stays open.
+    let edge_index = storage.get_all_connections().ok().map(build_edge_index);
+
     let mut fail_sig_counts: BTreeMap<String, u32> = BTreeMap::new();
-    let mut latest_closed_fail_sig: BTreeMap<String, chrono::DateTime<Utc>> = BTreeMap::new();
-    let mut closed_ids: HashSet<String> = HashSet::new();
-    let mut non_tangle_ids: HashSet<String> = HashSet::new();
-    let mut reopened_fix_ids: HashSet<String> = HashSet::new();
-    let mut live_ids: HashSet<String> = HashSet::new();
+    let mut latest_closed_fail_sig: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    let mut closed_ids = HashSet::new();
+    let mut non_tangle_ids = HashSet::new();
+    let mut reopened_fix_ids = HashSet::new();
+    let mut live_ids = HashSet::new();
     let mut live_nodes = Vec::new();
     for node in nodes {
         if retired.contains(&node.id) {
@@ -2119,22 +1976,11 @@ pub fn build_focusing_inventory(
                 .get_connections_for_memory(&node.id)
                 .unwrap_or_default(),
         };
-        let is_closed = edges.iter().any(|e| {
-            (e.source_id == node.id && e.link_type == "closed_by")
-                || (e.target_id == node.id
-                    && (e.link_type == "closes" || e.link_type == "supersedes"))
-        });
+        let is_closed = is_node_closed(&node.id, &edges);
         let is_reopened_failure = edges
             .iter()
             .any(|e| e.source_id == node.id && e.link_type == "reopened");
-        let is_failure = is_reopened_failure
-            || node.tags.iter().any(|t| {
-                t == "reflex-failure"
-                    || t == "operator-stop"
-                    || t == "failure"
-                    || t == "regression"
-                    || t.starts_with("fail-")
-            });
+        let is_failure = is_reopened_failure || has_tangle_failure_tag(&node.tags);
         let is_commit =
             node.node_type == "git_commit" || node.tags.iter().any(|t| t == "git-commit");
         if is_failure || is_commit {
@@ -2158,7 +2004,6 @@ pub fn build_focusing_inventory(
         live_nodes.push((node, edges, is_closed, is_failure, is_reopened_failure));
     }
 
-    // Pre-pass: record every fix targeted by a `reopened` edge before supersession checks.
     for (node, edges, _, _, _) in &live_nodes {
         for e in edges {
             if e.source_id == node.id && e.link_type == "reopened" && e.target_id != node.id {
@@ -2167,8 +2012,6 @@ pub fn build_focusing_inventory(
         }
     }
 
-    // Mark older pre-fix repeats of an already-closed `fail-*` signature as effectively closed,
-    // and count only still-open occurrences per `fail-*` signature.
     for (node, _, is_closed, _, is_reopened_failure) in &mut live_nodes {
         if !*is_closed {
             let superseded_by_newer_close = !*is_reopened_failure
@@ -2195,18 +2038,8 @@ pub fn build_focusing_inventory(
         !*closed
             && n.tags
                 .iter()
-                .any(|t| t == "OVERDUE" || t == "operator-stop" || t == "enforcement-gap")
+                .any(|t| matches!(t.as_str(), "OVERDUE" | "operator-stop" | "enforcement-gap"))
     });
-
-    let mut space_candidates: Vec<SpaceCandidate> = Vec::new();
-    let mut seen_stopped_fail_sigs: BTreeMap<String, usize> = BTreeMap::new();
-    let mut stage_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut premature_closure_count: usize = 0;
-    let mut structure_bound_loop_count: usize = 0;
-    let mut enforcement_gap_count: usize = 0;
-    let mut focusing_alpha_count: usize = 0;
-    let mut audited_records: usize = 0;
-    let mut deepening_queue: Vec<Value> = Vec::new();
 
     let is_partner_live = |other: &str| -> bool {
         !retired.contains(other)
@@ -2214,43 +2047,21 @@ pub fn build_focusing_inventory(
             && (live_ids.contains(other) || storage.get_node(other).ok().flatten().is_some())
     };
 
-    // Sort active unresolved concerns ahead of unverified closures and settled rules so
-    // 20+ newer pinned rules never starve stopped loops, tangles, reopened fixes, or
-    // premature closures out of expSummary.
     live_nodes.sort_by(|a, b| {
         let priority = |(n, edges, closed, is_fail, _): &(
-            vestige_core::KnowledgeNode,
+            KnowledgeNode,
             Vec<ConnectionRecord>,
             bool,
             bool,
             bool,
         )|
          -> u8 {
-            let is_reopened_target = reopened_fix_ids.contains(&n.id);
             let has_live_tension_edge = edges.iter().any(|e| {
-                if e.source_id == e.target_id {
-                    return false;
-                }
-                if e.link_type == "contradicts" {
-                    let partner = if e.source_id == n.id {
-                        &e.target_id
-                    } else {
-                        &e.source_id
-                    };
-                    is_partner_live(partner)
-                } else if e.link_type == "corrects"
-                    && e.source_id == n.id
-                    && !non_tangle_ids.contains(&n.id)
-                    && !non_tangle_ids.contains(&e.target_id)
-                {
-                    is_partner_live(&e.target_id)
-                } else {
-                    false
-                }
+                edge_tension_partner(&n.id, e, &non_tangle_ids).is_some_and(&is_partner_live)
             });
             let is_active_stoppage = (*is_fail && !*closed)
                 || labile_ids.contains(&n.id)
-                || is_reopened_target
+                || reopened_fix_ids.contains(&n.id)
                 || conflict_hold_partners
                     .get(&n.id)
                     .is_some_and(|partners| partners.iter().any(|other| is_partner_live(other)))
@@ -2268,14 +2079,7 @@ pub fn build_focusing_inventory(
             }
             let is_closure_claim = n.node_type == "decision" || n.node_type == "rule";
             let has_verified_receipt = *closed
-                || n.tags.iter().any(|t| {
-                    t == "reflex-witness"
-                        || t.starts_with("tree-")
-                        || t.starts_with("execution-receipt:")
-                        || t.starts_with("fix-")
-                        || t == "commit-receipt"
-                        || t == "verified"
-                })
+                || has_verified_receipt_tag(&n.tags)
                 || edges.iter().any(|e| {
                     (e.target_id == n.id
                         && (e.link_type == "closed_by" || e.link_type == "evidence_of"))
@@ -2283,10 +2087,10 @@ pub fn build_focusing_inventory(
                 });
             if is_closure_claim && !has_verified_receipt {
                 1
-            } else if !*closed {
-                2
-            } else {
+            } else if *closed {
                 3
+            } else {
+                2
             }
         };
         priority(a)
@@ -2295,6 +2099,18 @@ pub fn build_focusing_inventory(
             .then_with(|| b.0.id.cmp(&a.0.id))
     });
 
+    let mut space_candidates: Vec<SpaceCandidate> = Vec::new();
+    let mut seen_stopped_fail_sigs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stage_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let (
+        mut premature_closure_count,
+        mut structure_bound_loop_count,
+        mut enforcement_gap_count,
+        mut focusing_alpha_count,
+        mut audited_records,
+    ) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut deepening_queue: Vec<Value> = Vec::new();
+
     for (node, edges, is_closed, is_failure, is_reopened_failure) in &live_nodes {
         let anchors: Vec<String> = node
             .tags
@@ -2302,7 +2118,6 @@ pub fn build_focusing_inventory(
             .filter(|t| t.starts_with("file:") || t.starts_with("symbol:"))
             .cloned()
             .collect();
-
         let tag_repeat = node
             .tags
             .iter()
@@ -2326,30 +2141,9 @@ pub fn build_focusing_inventory(
             })
             .or_else(|| {
                 edges.iter().find_map(|e| {
-                    if e.link_type == "contradicts" && e.source_id != e.target_id {
-                        let partner = if e.source_id == node.id {
-                            &e.target_id
-                        } else {
-                            &e.source_id
-                        };
-                        if is_partner_live(partner) {
-                            Some(partner.clone())
-                        } else {
-                            None
-                        }
-                    } else if e.link_type == "corrects"
-                        && e.source_id == node.id
-                        && e.target_id != node.id
-                        && !non_tangle_ids.contains(&node.id)
-                        && !non_tangle_ids.contains(&e.target_id)
-                        && is_partner_live(&e.target_id)
-                    {
-                        // Strata's owner-approved 9-type edge vocabulary persists HoldConflict
-                        // tension pairs as `challenger -corrects-> incumbent`, surviving restarts.
-                        Some(e.target_id.clone())
-                    } else {
-                        None
-                    }
+                    edge_tension_partner(&node.id, e, &non_tangle_ids)
+                        .filter(|p| is_partner_live(p))
+                        .map(str::to_string)
                 })
             });
         let is_tangle = contradiction_partner.is_some()
@@ -2375,29 +2169,17 @@ pub fn build_focusing_inventory(
 
         let anchors_len = anchors.len();
         if *is_failure && !*is_closed {
-            // Collapse repeated occurrences sharing a `fail-*` signature into ONE
-            // StoppedProcess concern (newest node wins handle; anchors merge; repeat_count
-            // carries the full signature occurrence count).
-            let primary_fail_sig = node.tags.iter().find(|t| t.starts_with("fail-")).cloned();
-            if let Some(sig) = primary_fail_sig {
-                if let Some(&existing_idx) = seen_stopped_fail_sigs.get(&sig) {
-                    if let Some(existing) = space_candidates.get_mut(existing_idx) {
-                        existing.repeat_count = existing.repeat_count.max(repeat_count);
-                        existing.anchors.extend(anchors);
-                    }
-                } else {
-                    let idx = space_candidates.len();
-                    seen_stopped_fail_sigs.insert(sig, idx);
-                    space_candidates.push(SpaceCandidate {
-                        handle: node.id.clone(),
-                        kind: ConcernKind::StoppedProcess,
-                        label: node.content.clone(),
-                        repeat_count,
-                        anchors,
-                        counterpart_handle: None,
-                    });
+            if let Some(sig) = node.tags.iter().find(|t| t.starts_with("fail-")).cloned()
+                && let Some(&existing_idx) = seen_stopped_fail_sigs.get(&sig)
+            {
+                if let Some(existing) = space_candidates.get_mut(existing_idx) {
+                    existing.repeat_count = existing.repeat_count.max(repeat_count);
+                    existing.anchors.extend(anchors);
                 }
             } else {
+                if let Some(sig) = node.tags.iter().find(|t| t.starts_with("fail-")).cloned() {
+                    seen_stopped_fail_sigs.insert(sig, space_candidates.len());
+                }
                 space_candidates.push(SpaceCandidate {
                     handle: node.id.clone(),
                     kind: ConcernKind::StoppedProcess,
@@ -2429,7 +2211,10 @@ pub fn build_focusing_inventory(
 
         let is_generalized_pattern = node.node_type == "pattern"
             && node.tags.iter().any(|t| {
-                t == "law-proposal" || t == "dream-compiled" || t == "focusing-explication"
+                matches!(
+                    t.as_str(),
+                    "law-proposal" | "dream-compiled" | "focusing-explication"
+                )
             });
         let is_auditable_process = *is_failure
             || is_tangle
@@ -2441,9 +2226,6 @@ pub fn build_focusing_inventory(
             || node.node_type == "rule";
         if is_auditable_process && audited_records < 20 {
             audited_records += 1;
-            // On Strata, `remember(links=[{kind:"closes", to:target}])` persists
-            // `target -closed_by-> new`, while legacy/mock stores may emit `new -closes-> target`.
-            // Neither `supersedes` nor outgoing `evidence_of` mints an execution receipt.
             let closes_a_stoppage = edges.iter().any(|e| {
                 (e.target_id == node.id && e.link_type == "closed_by")
                     || (e.source_id == node.id && e.link_type == "closes")
@@ -2451,19 +2233,9 @@ pub fn build_focusing_inventory(
             let incoming_witness_evidence = edges
                 .iter()
                 .any(|e| e.target_id == node.id && e.link_type == "evidence_of");
-            // An unclosed failure (or a failure whose closing fix was reopened) cannot hold a
-            // valid execution receipt; only an unbroken close or supersession resolves it.
-            let has_receipt = if (*is_failure && !*is_closed) || closed_by_reopened_fix {
-                false
-            } else {
-                node.tags.iter().any(|t| {
-                    t == "reflex-witness"
-                        || t.starts_with("tree-")
-                        || t.starts_with("execution-receipt:")
-                        || t.starts_with("fix-")
-                        || t == "commit-receipt"
-                        || t == "verified"
-                }) || closes_a_stoppage
+            let has_receipt = !((*is_failure && !*is_closed) || closed_by_reopened_fix)
+                && (has_verified_receipt_tag(&node.tags)
+                    || closes_a_stoppage
                     || *is_closed
                     || incoming_witness_evidence
                     || (is_generalized_pattern
@@ -2471,39 +2243,37 @@ pub fn build_focusing_inventory(
                             .iter()
                             .filter(|e| e.source_id == node.id && e.link_type == "derived_from")
                             .count()
-                            >= 3)
-            };
+                            >= 3));
             let supporting_facets = edges
                 .iter()
                 .filter(|e| {
                     (e.source_id == node.id
-                        && (e.link_type == "derived_from"
-                            || e.link_type == "closes"
-                            || e.link_type == "supersedes"
-                            || e.link_type == "closed_by"))
+                        && matches!(
+                            e.link_type.as_str(),
+                            "derived_from" | "closes" | "supersedes" | "closed_by"
+                        ))
                         || (e.target_id == node.id
-                            && (e.link_type == "evidence_of"
-                                || e.link_type == "closes"
-                                || e.link_type == "closed_by"))
+                            && matches!(
+                                e.link_type.as_str(),
+                                "evidence_of" | "closes" | "closed_by"
+                            ))
                 })
                 .count();
             let has_causal_crux_link = edges.iter().any(|e| {
                 (e.source_id == node.id
-                    && (e.link_type == "closes"
-                        || e.link_type == "derived_from"
-                        || e.link_type == "supersedes"
-                        || e.link_type == "closed_by"))
+                    && matches!(
+                        e.link_type.as_str(),
+                        "closes" | "derived_from" | "supersedes" | "closed_by"
+                    ))
                     || (e.target_id == node.id
-                        && (e.link_type == "closes" || e.link_type == "closed_by"))
+                        && matches!(e.link_type.as_str(), "closes" | "closed_by"))
             });
-            let anchored_handles = anchors_len.saturating_add(supporting_facets);
             let closure_claimed =
                 node.node_type == "decision" || node.node_type == "rule" || is_generalized_pattern;
-            let audit_verdict_ignored = has_overdue_stop_debt && closure_claimed && !has_receipt;
 
             let assessment = assess_exp_stage(&StructuralProcessEvidence {
                 handle: Some(node.id.clone()),
-                anchored_handles_count: anchored_handles,
+                anchored_handles_count: anchors_len.saturating_add(supporting_facets),
                 failure_handles_count: usize::from(*is_failure),
                 crux_defined: is_open_hypothesis
                     || is_tangle
@@ -2535,25 +2305,17 @@ pub fn build_focusing_inventory(
                     .tags
                     .iter()
                     .any(|t| t == "law-proposal" || t == "dream-compiled"),
-                audit_verdict_ignored,
+                audit_verdict_ignored: has_overdue_stop_debt && closure_claimed && !has_receipt,
                 closure_claimed,
             });
 
             *stage_counts
                 .entry(assessment.stage.as_str().to_string())
                 .or_insert(0) += 1;
-            if assessment.premature_closure_risk {
-                premature_closure_count += 1;
-            }
-            if assessment.structure_bound_loop {
-                structure_bound_loop_count += 1;
-            }
-            if assessment.enforcement_gap_risk {
-                enforcement_gap_count += 1;
-            }
-            if assessment.focusing_alpha_present {
-                focusing_alpha_count += 1;
-            }
+            premature_closure_count += usize::from(assessment.premature_closure_risk);
+            structure_bound_loop_count += usize::from(assessment.structure_bound_loop);
+            enforcement_gap_count += usize::from(assessment.enforcement_gap_risk);
+            focusing_alpha_count += usize::from(assessment.focusing_alpha_present);
             if (assessment.premature_closure_risk
                 || assessment.structure_bound_loop
                 || assessment.enforcement_gap_risk)
@@ -2592,13 +2354,11 @@ pub fn build_focusing_inventory(
         }
     }
 
-    let clearing_space = clear_a_space(&space_candidates, titration_cap);
-
     Ok(json!({
         "view": "focusing",
         "protocol": FOCUSING_PROTOCOL_VERSION,
         "scope": scope,
-        "clearingSpace": clearing_space,
+        "clearingSpace": clear_a_space(&space_candidates, titration_cap),
         "focusingProcesses": active_focusing_processes,
         "expSummary": {
             "auditedRecords": audited_records,
@@ -2627,11 +2387,7 @@ pub fn execute_focusing_movement(
     };
     use vestige_core::{MemorySnapshot, StateTransitionReason};
 
-    let mode = params
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+    let mode = jstr(params, "mode");
     if mode.is_empty() {
         return Err(
             "focus requires params.mode in [open, propose_handle, reject_handle, attach_facet, cross_facets, untangle, carry_forward, status]"
@@ -2640,53 +2396,44 @@ pub fn execute_focusing_movement(
     }
 
     if mode == "untangle" {
-        let pole_a = params
-            .get("pole_a_handle")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let pole_b = params
-            .get("pole_b_handle")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
+        let pole_a = jstr(params, "pole_a_handle");
+        let pole_b = jstr(params, "pole_b_handle");
         if pole_a.is_empty() || pole_b.is_empty() {
             return Err("focus mode='untangle' requires pole_a_handle and pole_b_handle".into());
         }
-        let node_a = storage.get_node(pole_a).ok().flatten();
-        let node_b = storage.get_node(pole_b).ok().flatten();
-        let concern_a = params
-            .get("protective_concern_a")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                node_a
-                    .as_ref()
-                    .map(|n| n.content.chars().take(120).collect())
-            })
-            .unwrap_or_else(|| "protective invariant A".to_string());
-        let scope_a = params
-            .get("scope_a")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map_or_else(|| "scope A".to_string(), str::to_string);
-        let concern_b = params
-            .get("protective_concern_b")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                node_b
-                    .as_ref()
-                    .map(|n| n.content.chars().take(120).collect())
-            })
-            .unwrap_or_else(|| "protective invariant B".to_string());
-        let scope_b = params
-            .get("scope_b")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map_or_else(|| "scope B".to_string(), str::to_string);
+        let resolve_pole =
+            |pole: &str, concern_key: &str, scope_key: &str, def_c: &str, def_s: &str| {
+                let c_raw = jstr(params, concern_key);
+                let concern = if c_raw.is_empty() {
+                    storage.get_node(pole).ok().flatten().map_or_else(
+                        || def_c.to_string(),
+                        |n| n.content.chars().take(120).collect(),
+                    )
+                } else {
+                    c_raw.to_string()
+                };
+                let s_raw = jstr(params, scope_key);
+                let sc = if s_raw.is_empty() {
+                    def_s.to_string()
+                } else {
+                    s_raw.to_string()
+                };
+                (concern, sc)
+            };
+        let (concern_a, scope_a) = resolve_pole(
+            pole_a,
+            "protective_concern_a",
+            "scope_a",
+            "protective invariant A",
+            "scope A",
+        );
+        let (concern_b, scope_b) = resolve_pole(
+            pole_b,
+            "protective_concern_b",
+            "scope_b",
+            "protective invariant B",
+            "scope B",
+        );
         let stance = untangle_conflict(&CornellTangle {
             pole_a_handle: pole_a.to_string(),
             protective_concern_a: concern_a,
@@ -2695,47 +2442,38 @@ pub fn execute_focusing_movement(
             protective_concern_b: concern_b,
             scope_b,
         });
-        return Ok(json!({
-            "action": "focus",
-            "mode": "untangle",
-            "stance": stance,
-        }));
+        return Ok(json!({ "action": "focus", "mode": "untangle", "stance": stance }));
     }
 
-    let referent_handle = params
-        .get("referent_handle")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let process_key = params
-        .get("process_key")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map_or_else(|| referent_handle.clone(), str::to_string);
+    let referent_handle = jstr(params, "referent_handle").to_string();
+    let raw_key = jstr(params, "process_key");
+    let process_key = if raw_key.is_empty() {
+        referent_handle.clone()
+    } else {
+        raw_key.to_string()
+    };
 
     if mode == "status" {
-        let dir = storage.data_dir().to_path_buf();
-        let mut reg = kernel_registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let k = reg.entry(dir.clone()).or_default();
-        load_persisted_runtime_locked(&dir, k);
-        if process_key.is_empty() {
-            let all: BTreeMap<String, _> = k
+        return with_kernel(storage, false, false, |_, k| {
+            if process_key.is_empty() {
+                let all: BTreeMap<String, _> = k
+                    .focusing_processes
+                    .iter()
+                    .map(|(id, p)| (id.clone(), p.summary()))
+                    .collect();
+                return Ok(json!({ "action": "focus", "mode": "status", "processes": all }));
+            }
+            let proc = k
                 .focusing_processes
-                .iter()
-                .map(|(id, p)| (id.clone(), p.summary()))
-                .collect();
-            return Ok(json!({ "action": "focus", "mode": "status", "processes": all }));
-        }
-        let proc = k
-            .focusing_processes
-            .get(&process_key)
-            .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
-        return Ok(
-            json!({ "action": "focus", "mode": "status", "process_key": process_key, "process": proc.summary() }),
-        );
+                .get(&process_key)
+                .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
+            Ok(json!({
+                "action": "focus",
+                "mode": "status",
+                "process_key": process_key,
+                "process": proc.summary(),
+            }))
+        });
     }
 
     if process_key.is_empty() {
@@ -2752,18 +2490,8 @@ pub fn execute_focusing_movement(
         let report: ClearingSpaceReport =
             serde_json::from_value(inv.get("clearingSpace").cloned().unwrap_or(Value::Null))
                 .map_err(|e| format!("ClearingSpaceReport decode error: {e}"))?;
-        let anchor_instance = params
-            .get("anchor_instance")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let crux_tension = params
-            .get("crux_tension")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let anchor_instance = jstr(params, "anchor_instance").to_string();
+        let crux_tension = jstr(params, "crux_tension").to_string();
         if anchor_instance.is_empty() || crux_tension.is_empty() {
             return Err(
                 "focus mode='open' requires non-empty 'anchor_instance' and 'crux_tension'".into(),
@@ -2779,14 +2507,9 @@ pub fn execute_focusing_movement(
         );
         proc.focus_referent();
         let summary = proc.summary();
-        let dir = storage.data_dir().to_path_buf();
-        let mut reg = kernel_registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let k = reg.entry(dir.clone()).or_default();
-        load_persisted_runtime_locked(&dir, k);
-        k.focusing_processes.insert(process_key.clone(), proc);
-        persist_runtime_locked(&dir, k);
+        with_kernel(storage, false, true, |_, k| {
+            k.focusing_processes.insert(process_key.clone(), proc);
+        });
         return Ok(json!({
             "action": "focus",
             "mode": "open",
@@ -2795,75 +2518,61 @@ pub fn execute_focusing_movement(
         }));
     }
 
-    let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let k = reg.entry(dir.clone()).or_default();
-    hydrate_kernel_state_locked(storage, k);
-
     match mode {
-        "propose_handle" => {
+        "propose_handle" => with_kernel(storage, true, true, |_, k| {
             let proc = k
                 .focusing_processes
                 .get_mut(&process_key)
                 .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
-            let candidate_id = params
-                .get("candidate_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let phrasing = params
-                .get("phrasing")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
             let res = proc.propose_handle(HandleCandidate {
-                candidate_id,
-                phrasing,
+                candidate_id: params
+                    .get("candidate_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                phrasing: params
+                    .get("phrasing")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 rejection_reason: None,
             });
             let summary = proc.summary();
-            persist_runtime_locked(&dir, k);
-            match res {
-                Ok(()) => Ok(json!({
+            res.map(|()| {
+                json!({
                     "action": "focus",
                     "mode": "propose_handle",
                     "process_key": process_key,
                     "process": summary,
-                })),
-                Err(err) => Err(format!("Focusing handle proposal rejected: {err:?}")),
-            }
-        }
+                })
+            })
+            .map_err(|err| format!("Focusing handle proposal rejected: {err:?}"))
+        }),
         "reject_handle" => {
-            let reason = params
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let reason = jstr(params, "reason").to_string();
             if reason.is_empty() {
                 return Err("focus mode='reject_handle' requires non-empty 'reason'".into());
             }
-            let (ref_handle, rejected_phrasing, summary) = {
-                let proc = k
-                    .focusing_processes
-                    .get_mut(&process_key)
-                    .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
-                let prev_phrasing = proc
-                    .active_handle
-                    .as_ref()
-                    .map(|h| h.phrasing.clone())
-                    .ok_or_else(|| {
-                        format!("FocusingProcess '{process_key}' has no active handle to reject")
+            let (ref_handle, rejected_phrasing, summary) =
+                with_kernel(storage, true, false, |dir, k| {
+                    let proc = k.focusing_processes.get_mut(&process_key).ok_or_else(|| {
+                        format!("No active FocusingProcess for key '{process_key}'")
                     })?;
-                proc.reject_active_handle(reason.clone());
-                let ref_h = proc.referent.referent_handle.clone();
-                let sum = proc.summary();
-                persist_runtime_locked(&dir, k);
-                (ref_h, prev_phrasing, sum)
-            };
-            drop(reg);
+                    let prev_phrasing = proc
+                        .active_handle
+                        .as_ref()
+                        .map(|h| h.phrasing.clone())
+                        .ok_or_else(|| {
+                            format!(
+                                "FocusingProcess '{process_key}' has no active handle to reject"
+                            )
+                        })?;
+                    proc.reject_active_handle(reason.clone());
+                    let ref_h = proc.referent.referent_handle.clone();
+                    let sum = proc.summary();
+                    persist_runtime_locked(dir, k);
+                    Ok::<_, String>((ref_h, prev_phrasing, sum))
+                })?;
             let mut note_id = None;
             if let Ok(created) = storage.ingest_in_scope_with_secret_policy(
                 vestige_core::IngestInput {
@@ -2900,38 +2609,19 @@ pub fn execute_focusing_movement(
                 "process": summary,
             }))
         }
-        "attach_facet" => {
+        "attach_facet" => with_kernel(storage, true, false, |dir, k| {
             let proc = k
                 .focusing_processes
                 .get_mut(&process_key)
                 .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
-            let facet_id = params
-                .get("facet_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let observation = params
-                .get("observation")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let facet_id = jstr(params, "facet_id").to_string();
+            let observation = jstr(params, "observation").to_string();
             if facet_id.is_empty() || observation.is_empty() {
                 return Err(
                     "focus mode='attach_facet' requires non-empty 'facet_id' and 'observation'"
                         .into(),
                 );
             }
-            let witness_handles: Vec<String> = params
-                .get("witness_handles")
-                .and_then(Value::as_array)
-                .map_or_default(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                });
             let supports = params
                 .get("supports")
                 .and_then(Value::as_bool)
@@ -2943,13 +2633,13 @@ pub fn execute_focusing_movement(
             proc.attach_facet(EvidenceFacet {
                 facet_id,
                 observation,
-                witness_handles,
+                witness_handles: jstr_vec(params, "witness_handles"),
                 supports,
                 reconciled,
             });
             let verdict = proc.check_resonance();
             let summary = proc.summary();
-            persist_runtime_locked(&dir, k);
+            persist_runtime_locked(dir, k);
             Ok(json!({
                 "action": "focus",
                 "mode": "attach_facet",
@@ -2957,22 +2647,14 @@ pub fn execute_focusing_movement(
                 "resonance": verdict,
                 "process": summary,
             }))
-        }
-        "cross_facets" => {
+        }),
+        "cross_facets" => with_kernel(storage, true, false, |_, k| {
             let proc = k
                 .focusing_processes
                 .get(&process_key)
                 .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
-            let primary_id = params
-                .get("primary_facet_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let lens_id = params
-                .get("lens_facet_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let primary_id = jstr(params, "primary_facet_id");
+            let lens_id = jstr(params, "lens_facet_id");
             let primary = proc
                 .facets
                 .iter()
@@ -2991,97 +2673,84 @@ pub fn execute_focusing_movement(
                 .get("emergent_pattern")
                 .and_then(Value::as_str)
                 .unwrap_or("crossed invariant boundary");
-            let crossing = cross_facets(primary, lens, inherent_link, emergent_pattern);
             Ok(json!({
                 "action": "focus",
                 "mode": "cross_facets",
                 "process_key": process_key,
-                "crossing": crossing,
+                "crossing": cross_facets(primary, lens, inherent_link, emergent_pattern),
             }))
-        }
+        }),
         "carry_forward" => {
-            let receipt = params
-                .get("execution_receipt")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let receipt = jstr(params, "execution_receipt").to_string();
             let statement = params
                 .get("statement")
                 .or_else(|| params.get("carried_forward_statement"))
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
+                .map_or("", str::trim)
                 .to_string();
-            let affected: Vec<String> = params
-                .get("retroactive_affected_handles")
-                .and_then(Value::as_array)
-                .map_or_default(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                });
-            // Pre-flight scope check BEFORE popping the focusing process or clearing conflict holds:
-            // if the referent exists in Strata under another scope, refuse cleanly instead of
-            // silently dropping the closing link and losing the active process.
-            let referent_for_scope = k
-                .focusing_processes
-                .get(&process_key)
-                .map(|p| p.referent.referent_handle.clone())
-                .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
-            let referent_node = storage.get_node(&referent_for_scope).ok().flatten();
-            if referent_node.is_some()
-                && !storage
-                    .node_is_in_scope(&referent_for_scope, scope)
-                    .unwrap_or(false)
-            {
-                return Err(format!(
-                    "Focusing carry_forward blocked: referent '{referent_for_scope}' is outside scope '{scope}'"
-                ));
-            }
-            let receipt_verified =
-                !receipt.is_empty()
-                    && receipt != referent_for_scope
-                    && (storage
-                        .receipt_attestation_status(&receipt)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                        || (storage.node_is_in_scope(&receipt, scope).unwrap_or(false)
-                            && storage
-                                .get_node(&receipt)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|rnode| {
-                                    !rnode.tags.iter().any(|t| {
-                                        t.starts_with("fail-") || t == "unverified-receipt"
-                                    }) && rnode.tags.iter().any(|t| {
-                                        t == "witness"
-                                            || t == "vestige-witness"
-                                            || t == "reflex-witness"
-                                            || t == "commit-receipt"
-                                            || t == "commit-receipt-auto"
-                                            || t.starts_with("tree-")
-                                    })
-                                })));
-            let (outcome, summary, has_rejected) = {
-                let proc = k
-                    .focusing_processes
-                    .get_mut(&process_key)
-                    .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
-                let out = match proc.carry_forward(receipt, statement, affected) {
-                    Ok(o) => o,
-                    Err(err) => {
-                        persist_runtime_locked(&dir, k);
-                        return Err(format!("Focusing carry_forward blocked: {err:?}"));
+            let affected = jstr_vec(params, "retroactive_affected_handles");
+
+            let (referent_node, receipt_verified, outcome, summary, has_rejected) = with_kernel(
+                storage,
+                true,
+                false,
+                |dir, k| {
+                    let referent_for_scope = k
+                        .focusing_processes
+                        .get(&process_key)
+                        .map(|p| p.referent.referent_handle.clone())
+                        .ok_or_else(|| {
+                            format!("No active FocusingProcess for key '{process_key}'")
+                        })?;
+                    let referent_node = storage.get_node(&referent_for_scope).ok().flatten();
+                    if referent_node.is_some()
+                        && !storage
+                            .node_is_in_scope(&referent_for_scope, scope)
+                            .unwrap_or(false)
+                    {
+                        return Err(format!(
+                            "Focusing carry_forward blocked: referent '{referent_for_scope}' is outside scope '{scope}'"
+                        ));
                     }
-                };
-                let sum = proc.summary();
-                let had_rej = !proc.rejected_handles.is_empty();
-                (out, sum, had_rej)
-            };
-            drop(reg);
+                    let receipt_verified = !receipt.is_empty()
+                        && receipt != referent_for_scope
+                        && (storage
+                            .receipt_attestation_status(&receipt)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                            || (storage.node_is_in_scope(&receipt, scope).unwrap_or(false)
+                                && storage.get_node(&receipt).ok().flatten().is_some_and(
+                                    |rnode| {
+                                        !rnode.tags.iter().any(|t| {
+                                            t.starts_with("fail-") || t == "unverified-receipt"
+                                        }) && rnode.tags.iter().any(|t| {
+                                            matches!(
+                                                t.as_str(),
+                                                "witness"
+                                                    | "vestige-witness"
+                                                    | "reflex-witness"
+                                                    | "commit-receipt"
+                                                    | "commit-receipt-auto"
+                                            ) || t.starts_with("tree-")
+                                        })
+                                    },
+                                )));
+                    let proc = k.focusing_processes.get_mut(&process_key).ok_or_else(|| {
+                        format!("No active FocusingProcess for key '{process_key}'")
+                    })?;
+                    let out = match proc.carry_forward(receipt, statement, affected) {
+                        Ok(o) => o,
+                        Err(err) => {
+                            persist_runtime_locked(dir, k);
+                            return Err(format!("Focusing carry_forward blocked: {err:?}"));
+                        }
+                    };
+                    let sum = proc.summary();
+                    let had_rej = !proc.rejected_handles.is_empty();
+                    Ok((referent_node, receipt_verified, out, sum, had_rej))
+                },
+            )?;
 
             let mut explication_tags = vec![
                 "focusing-explication".to_string(),
@@ -3112,20 +2781,14 @@ pub fn execute_focusing_movement(
                 )
                 .map_err(|e| format!("Failed to persist carried-forward decision: {e}"))?;
 
-            {
-                let mut reg = kernel_registry()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let k = reg.entry(dir.clone()).or_default();
-                load_persisted_runtime_locked(&dir, k);
-                let ref_id = outcome.referent_handle.clone();
+            with_kernel(storage, false, true, |_, k| {
+                let ref_id = &outcome.referent_handle;
                 k.conflict_holds.retain(|held_id, partners| {
-                    partners.remove(&ref_id);
-                    held_id != &ref_id && !partners.is_empty()
+                    partners.remove(ref_id);
+                    held_id != ref_id && !partners.is_empty()
                 });
                 k.focusing_processes.remove(&process_key);
-                persist_runtime_locked(&dir, k);
-            }
+            });
 
             let mut closed_targets = Vec::new();
             if storage
@@ -3134,8 +2797,6 @@ pub fn execute_focusing_movement(
             {
                 let close_kind = crate::strata_memory::DeclaredLink::Closes;
                 let mut targets = vec![outcome.referent_handle.clone()];
-                // If closing a `fail-*` referent, also close same-scope sibling occurrences
-                // sharing that exact `fail-*` signature so one carry_forward clears the crux.
                 if receipt_verified && let Some(ref rnode) = referent_node {
                     let fail_sigs: Vec<&String> = rnode
                         .tags
@@ -3150,20 +2811,10 @@ pub fn execute_focusing_movement(
                                 && sib.id != created.id
                                 && sib.tags.iter().any(|t| fail_sigs.contains(&t))
                                 && !targets.contains(&sib.id)
-                            {
-                                let already_closed = storage
+                                && !storage
                                     .get_connections_for_memory(&sib.id)
-                                    .is_ok_and(|edges| {
-                                        edges.iter().any(|e| {
-                                            (e.source_id == sib.id && e.link_type == "closed_by")
-                                                || (e.target_id == sib.id
-                                                    && (e.link_type == "closes"
-                                                        || e.link_type == "supersedes"))
-                                        })
-                                    });
-                                if already_closed {
-                                    continue;
-                                }
+                                    .is_ok_and(|edges| is_node_closed(&sib.id, &edges))
+                            {
                                 targets.push(sib.id);
                                 if targets.len() >= 64 {
                                     break;
@@ -3174,11 +2825,13 @@ pub fn execute_focusing_movement(
                 }
                 let mut check_vec = Vec::with_capacity(targets.len() + 1);
                 check_vec.push((close_kind, created.id.clone()));
-                let mut save_vec = Vec::with_capacity(targets.len());
-                for t in &targets {
-                    check_vec.push((close_kind, t.clone()));
-                    save_vec.push((close_kind, t.clone()));
-                }
+                let save_vec: Vec<_> = targets
+                    .iter()
+                    .map(|t| {
+                        check_vec.push((close_kind, t.clone()));
+                        (close_kind, t.clone())
+                    })
+                    .collect();
                 if crate::strata_memory::check_links(storage, scope, &check_vec).is_ok()
                     && crate::strata_memory::save_links(storage, &created.id, &save_vec).is_ok()
                 {
@@ -3186,11 +2839,11 @@ pub fn execute_focusing_movement(
                 }
             }
 
-            let transition_reason = StateTransitionReason::FeltShift {
+            let transition_desc = StateTransitionReason::FeltShift {
                 resolved_handle: outcome.referent_handle.clone(),
                 carried_forward_id: created.id.clone(),
-            };
-            let transition_desc = transition_reason.description();
+            }
+            .description();
             let mut reconsolidated = false;
             if let Some(cog) = cognitive {
                 if !cog.reconsolidation.is_labile(&outcome.referent_handle) {
@@ -3263,35 +2916,32 @@ pub fn execute_focusing_movement(
 
 /// Inspect live kernel telemetry (for health/status/tests).
 pub fn kernel_telemetry(storage: &Storage) -> Value {
-    let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let k = reg.entry(dir.clone()).or_default();
-    load_persisted_runtime_locked(&dir, k);
-    json!({
-        "active": true,
-        "seq": k.seq,
-        "watchedFiles": k.watched_paths.len(),
-        "labileAnchors": k.labile_anchors.len(),
-        "labileFiles": k
-            .labile_anchors
-            .values()
-            .map(|r| r.file_path.as_str())
-            .collect::<Vec<_>>(),
-        "activePassports": k.passports.len(),
-        "focusingProcesses": k.focusing_processes.len(),
-        "synapticWindowEntries": k.synaptic_tags.len(),
-        "pendingDueIntentions": k.due_intentions.len(),
-        "vectorClock": k.vector_clock.entries,
+    with_kernel(storage, false, false, |_, k| {
+        json!({
+            "active": true,
+            "seq": k.seq,
+            "watchedFiles": k.watched_paths.len(),
+            "labileAnchors": k.labile_anchors.len(),
+            "labileFiles": k
+                .labile_anchors
+                .values()
+                .map(|r| r.file_path.as_str())
+                .collect::<Vec<_>>(),
+            "activePassports": k.passports.len(),
+            "focusingProcesses": k.focusing_processes.len(),
+            "synapticWindowEntries": k.synaptic_tags.len(),
+            "pendingDueIntentions": k.due_intentions.len(),
+            "vectorClock": k.vector_clock.entries,
+        })
     })
 }
 
 pub use autopilot::spawn as spawn_autopilot;
 
-/// Consolidated event-subscriber & prospective-memory poller (merged from `autopilot.rs`).
+/// Consolidated event-subscriber & prospective-memory poller.
 pub mod autopilot {
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashSet};
+    use std::future::Future;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -3319,13 +2969,6 @@ pub mod autopilot {
     }
 
     impl ConsolidationSweepState {
-        fn new() -> Self {
-            Self {
-                last_fired: None,
-                in_flight: None,
-            }
-        }
-
         fn is_running(&mut self) -> bool {
             match &self.in_flight {
                 Some(h) if !h.is_finished() => true,
@@ -3336,6 +2979,36 @@ pub mod autopilot {
                 None => false,
             }
         }
+    }
+
+    fn spawn_supervised<F, Fut>(label: &'static str, mut make_fut: F)
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        tokio::spawn(async move {
+            loop {
+                match tokio::spawn(make_fut()).await {
+                    Ok(()) => {
+                        info!("Autopilot {label} exited cleanly");
+                        break;
+                    }
+                    Err(e) if e.is_panic() => {
+                        warn!(
+                            error = ?e,
+                            backoff_secs = SUPERVISOR_RESTART_BACKOFF_SECS,
+                            "Autopilot {label} panicked — supervisor restarting"
+                        );
+                        tokio::time::sleep(Duration::from_secs(SUPERVISOR_RESTART_BACKOFF_SECS))
+                            .await;
+                    }
+                    Err(e) => {
+                        warn!(error = ?e, "Autopilot {label} join error — exiting");
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     /// Launch the supervised cognitive event-subscriber + prospective-memory poller.
@@ -3354,76 +3027,15 @@ pub mod autopilot {
         }
 
         {
-            let storage = storage.clone();
-            let event_tx = event_tx.clone();
-            tokio::spawn(async move {
-                loop {
-                    let rx = event_tx.subscribe();
-                    let cog = cognitive.clone();
-                    let sto = storage.clone();
-                    let etx = event_tx.clone();
-                    let handle = tokio::spawn(async move {
-                        run_event_subscriber(rx, cog, sto, etx).await;
-                    });
-                    match handle.await {
-                        Ok(()) => {
-                            info!("Autopilot event subscriber exited cleanly");
-                            break;
-                        }
-                        Err(e) if e.is_panic() => {
-                            warn!(
-                                error = ?e,
-                                backoff_secs = SUPERVISOR_RESTART_BACKOFF_SECS,
-                                "Autopilot event subscriber panicked — supervisor restarting"
-                            );
-                            tokio::time::sleep(Duration::from_secs(
-                                SUPERVISOR_RESTART_BACKOFF_SECS,
-                            ))
-                            .await;
-                        }
-                        Err(e) => {
-                            warn!(error = ?e, "Autopilot event subscriber join error — exiting");
-                            break;
-                        }
-                    }
-                }
+            let sto = storage.clone();
+            let etx = event_tx.clone();
+            spawn_supervised("event subscriber", move || {
+                run_event_subscriber(etx.subscribe(), cognitive.clone(), sto.clone(), etx.clone())
             });
         }
-
-        {
-            let storage = storage;
-            let event_tx = event_tx;
-            tokio::spawn(async move {
-                loop {
-                    let sto = storage.clone();
-                    let etx = event_tx.clone();
-                    let handle = tokio::spawn(async move {
-                        run_prospective_poller(sto, etx).await;
-                    });
-                    match handle.await {
-                        Ok(()) => {
-                            info!("Autopilot prospective poller exited cleanly");
-                            break;
-                        }
-                        Err(e) if e.is_panic() => {
-                            warn!(
-                                error = ?e,
-                                backoff_secs = SUPERVISOR_RESTART_BACKOFF_SECS,
-                                "Autopilot prospective poller panicked — supervisor restarting"
-                            );
-                            tokio::time::sleep(Duration::from_secs(
-                                SUPERVISOR_RESTART_BACKOFF_SECS,
-                            ))
-                            .await;
-                        }
-                        Err(e) => {
-                            warn!(error = ?e, "Autopilot prospective poller join error — exiting");
-                            break;
-                        }
-                    }
-                }
-            });
-        }
+        spawn_supervised("prospective poller", move || {
+            run_prospective_poller(storage.clone(), event_tx.clone())
+        });
 
         info!(
             "Cognitive kernel autopilot spawned (event-subscriber + prospective poller, supervised)"
@@ -3436,7 +3048,10 @@ pub mod autopilot {
         storage: Arc<Storage>,
         event_tx: broadcast::Sender<VestigeEvent>,
     ) {
-        let mut sweep_state = ConsolidationSweepState::new();
+        let mut sweep_state = ConsolidationSweepState {
+            last_fired: None,
+            in_flight: None,
+        };
         loop {
             match rx.recv().await {
                 Ok(event) => {
@@ -3530,9 +3145,12 @@ pub mod autopilot {
             }
             VestigeEvent::MemoryPromoted { id, timestamp, .. } => {
                 let mut cog = cognitive.lock().await;
-                let spread = cog.activation_network.activate(&id, 0.3);
-                let activated_ids: Vec<String> =
-                    spread.into_iter().map(|hit| hit.memory_id).collect();
+                let activated_ids: Vec<String> = cog
+                    .activation_network
+                    .activate(&id, 0.3)
+                    .into_iter()
+                    .map(|hit| hit.memory_id)
+                    .collect();
                 let n_activated = activated_ids.len();
                 drop(cog);
                 if n_activated > 0 {
@@ -3558,42 +3176,33 @@ pub mod autopilot {
                 debug!(memory_id = %id, cascade_size = estimated_cascade, "Autopilot: MemorySuppressed emitted Rac1CascadeSwept");
             }
             VestigeEvent::ImportanceScored {
-                memory_id,
+                memory_id: Some(mid),
                 composite_score,
                 ..
-            } => {
-                if let Some(mid) = memory_id
-                    && composite_score > AUTO_PROMOTE_THRESHOLD
-                {
-                    match storage.promote_memory(&mid) {
-                        Ok(node) => {
-                            info!(memory_id = %mid, composite_score, new_retention = node.retention_strength, "Autopilot: auto-promoted high-composite memory");
-                            let _ = event_tx.send(VestigeEvent::MemoryPromoted {
-                                id: node.id,
-                                new_retention: node.retention_strength,
-                                timestamp: chrono::Utc::now(),
-                            });
-                        }
-                        Err(e) => {
-                            warn!(memory_id = %mid, error = %e, "Autopilot: auto-promote failed");
-                        }
-                    }
+            } if composite_score > AUTO_PROMOTE_THRESHOLD => match storage.promote_memory(&mid) {
+                Ok(node) => {
+                    info!(memory_id = %mid, composite_score, new_retention = node.retention_strength, "Autopilot: auto-promoted high-composite memory");
+                    let _ = event_tx.send(VestigeEvent::MemoryPromoted {
+                        id: node.id,
+                        new_retention: node.retention_strength,
+                        timestamp: Utc::now(),
+                    });
                 }
-            }
+                Err(e) => warn!(memory_id = %mid, error = %e, "Autopilot: auto-promote failed"),
+            },
             VestigeEvent::Heartbeat { memory_count, .. } => {
                 if memory_count <= DUPLICATES_THRESHOLD || sweep_state.is_running() {
                     return;
                 }
                 let now = Instant::now();
-                let cooldown_elapsed = sweep_state.last_fired.is_none_or(|t| {
+                if !sweep_state.last_fired.is_none_or(|t| {
                     now.duration_since(t).as_secs() >= DUPLICATES_SWEEP_COOLDOWN_SECS
-                });
-                if !cooldown_elapsed {
+                }) {
                     return;
                 }
                 sweep_state.last_fired = Some(now);
                 let storage = storage.clone();
-                let handle = tokio::spawn(async move {
+                sweep_state.in_flight = Some(tokio::spawn(async move {
                     let drifted = super::sweep_anchor_watch(storage.as_ref(), None);
                     if !drifted.is_empty() {
                         info!(
@@ -3604,18 +3213,18 @@ pub mod autopilot {
                     let _ = super::induce_standing_laws(storage.as_ref(), "user", false);
                     if crate::tools::backfill::autofire_enabled() {
                         match storage.run_consolidation() {
-                            Ok(result) => debug!(
-                                nodes_processed = result.nodes_processed,
-                                decay_applied = result.decay_applied,
+                            Ok(res) => debug!(
+                                nodes_processed = res.nodes_processed,
+                                decay_applied = res.decay_applied,
                                 "Autopilot: Heartbeat ran Strata consolidation"
                             ),
                             Err(error) => debug!(%error, "Autopilot: Strata consolidation failed"),
                         }
                     }
-                });
-                sweep_state.in_flight = Some(handle);
+                }));
             }
-            VestigeEvent::MemoryUpdated { .. }
+            VestigeEvent::ImportanceScored { .. }
+            | VestigeEvent::MemoryUpdated { .. }
             | VestigeEvent::MemoryDeleted { .. }
             | VestigeEvent::MemoryDemoted { .. }
             | VestigeEvent::MemoryUnsuppressed { .. }
@@ -3655,12 +3264,12 @@ pub mod autopilot {
                 timestamp: now,
                 ..Default::default()
             };
-            let mut surfaced: Vec<String> = Vec::new();
+            let mut surfaced = Vec::new();
             if crate::strata_memory::is_strata_backend(storage.as_ref()) {
                 match storage.get_active_intentions() {
                     Ok(intentions) => {
                         let mut due = Vec::new();
-                        let mut due_push: Vec<(String, String)> = Vec::new();
+                        let mut due_push = Vec::new();
                         for intention in intentions {
                             if intention.snoozed_until.is_some_and(|until| until > now) {
                                 continue;
@@ -3712,7 +3321,7 @@ pub mod autopilot {
         let event = MemoryTraceEvent::MemoryRetrieve {
             run_id: run_id.clone(),
             ids: ids.to_vec(),
-            activation: std::collections::BTreeMap::new(),
+            activation: BTreeMap::new(),
             at: now.timestamp_millis(),
         };
         let _ = event_tx.send(VestigeEvent::TraceEvent {

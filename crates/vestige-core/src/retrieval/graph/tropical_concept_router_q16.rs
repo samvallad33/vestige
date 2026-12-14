@@ -1,23 +1,4 @@
 //! Maslov Tropical Min-Plus Semiring Concept Router + Banerjee-Pedersen Extended Gloss Overlap (`Q16.16`).
-//!
-//! Pure deterministic, zero-vector, zero-LLM `$0.00` semantic bridge built strictly over Vestige's
-//! pinned offline lexicons (Princeton WordNet 3.1, ConceptNet 5.7, Roget 1911):
-//!
-//! 1. **Tropical Min-Plus Semiring Routing** ($\oplus = \min, \otimes = +$):
-//!    Naive multi-hop graph summation suffers from hub explosion (generic words like `"thing"`,
-//!    `"person"`, `"make"` dominate every path). Instead, we compute shortest-path tropical distance
-//!    in `Q16.16` integer arithmetic with a degree-information toll:
-//!      $$c(u, v) = \lfloor (-\log_2 w_{uv} + \alpha \log_2(\text{deg}(v) + 1)) \cdot 2^{16} \rfloor$$
-//!      $$d_{\text{trop}}(u \to v) = \min_{u \to w \to v} \big( c(u, w) + c(w, v) \big)$$
-//!    High-degree hubs pay a steep logarithmic toll and are pruned automatically, while crisp
-//!    domain bridges (`autumn -> season`, `baking -> bakery`, `medical -> health`,
-//!    `vendor -> sales`, `courses -> literacy/skills`, `retries -> rate/limit`) survive with low
-//!    tropical distance (high `affinity_q16 = D_MAX - d_trop`).
-//! 2. **Banerjee-Pedersen Extended Gloss Overlap (`Q16.16`)**:
-//!    Computes shared rare WordNet gloss concepts between query content tokens and turn content
-//!    tokens, weighted by corpus IDF so definitional paraphrases (`"matching angle pairs and a
-//!    connecting segment"` -> `"congruence"`, `"overwhelming due to retries"` -> `"rate limit"`)
-//!    score cleanly without embeddings.
 
 use crate::retrieval::{DetHashMap, DetHashSet, Index, TurnIx, is_content, raw_tokens, stem};
 
@@ -47,12 +28,10 @@ pub(in crate::retrieval) fn log2_u32_q16(x: u32) -> u32 {
     (exp << 16).saturating_add(MANT_Q16[frac_idx])
 }
 
-/// Degree-penalized tropical edge cost `c(u -> v)` in `Q16.16`:
-/// `base_cost_q16 + alpha * log2(deg_v + 1)` where `alpha = 0.35` (`22_938 / 65_536`).
+/// Degree-penalized tropical edge cost `c(u -> v)` in `Q16.16`: `base_cost_q16 + alpha * log2(deg_v + 1)` where `alpha = 0.35` (`22_938 / 65_536`).
 #[inline]
 fn tropical_edge_cost_q16(norm_weight_pct: u16, target_deg: u32) -> u32 {
-    // Convert `weight` in `1..=100` to `-log2(weight / 100)` in Q16:
-    // `log2(100) - log2(weight)` (`log2(100) * 65536 = 435_410`, scaled by 0.50 -> max ~2.5 bits).
+    // Convert `weight` in `1..=100` to `-log2(weight / 100)` in Q16: `log2(100) - log2(weight)` (`log2(100) * 65536 = 435_410`, scaled by 0.50 -> max ~2.5 bits).
     let w = (norm_weight_pct as u32).clamp(10, 100);
     let neg_log_w = log2_u32_q16(100).saturating_sub(log2_u32_q16(w)) >> 1;
     // Hub penalty: `0.35 * log2(deg + 1)` in Q16.16.
@@ -69,8 +48,7 @@ pub(in crate::retrieval) struct TropicalQueryField {
     pub(in crate::retrieval) q_gloss_sig: DetHashMap<String, u32>,
 }
 
-/// Build the per-query Tropical Min-Plus potential field over WordNet 3.1, ConceptNet 5.7,
-/// and Roget 1911 for corpus-attested vocabulary items (`df <= max_df`).
+/// Build the per-query Tropical Min-Plus potential field over WordNet 3.1, ConceptNet 5.7, and Roget 1911 for corpus-attested vocabulary items (`df <= max_df`).
 pub(in crate::retrieval) fn build_tropical_query_field(
     ix: &Index,
     q_tokens: &[String],
@@ -195,8 +173,6 @@ pub(in crate::retrieval) fn build_tropical_query_field(
 }
 
 /// Score a candidate turn against a [`TropicalQueryField`] in pure `Q16.16`.
-///
-/// Returns `(tropical_affinity_q16, matched_concept_count, extended_gloss_overlap_q16)`.
 pub(in crate::retrieval) fn score_turn_tropical_q16(
     ix: &Index,
     tr: &TurnIx,
@@ -210,8 +186,7 @@ pub(in crate::retrieval) fn score_turn_tropical_q16(
             && dist_q16 < TROPICAL_MAX_DIST_Q16
         {
             let aff = TROPICAL_MAX_DIST_Q16 - dist_q16;
-            // IDF modulation: rare corpus tokens (`df = 1..3`) get full tropical affinity;
-            // frequent background tokens are smoothly attenuated via `log2(N / df)`.
+            // IDF modulation: rare corpus tokens (`df = 1..3`) get full tropical affinity; frequent background tokens are smoothly attenuated via `log2(N / df)`.
             let df = ix.t_own_stats.df.get(&vid).copied().unwrap_or(1).max(1);
             let idf_q16 = log2_u32_q16((nt / df).max(1)).min(Q16_ONE * 6);
             let weighted = (((aff as u64) * (idf_q16 as u64)) >> 18) as u32;
@@ -231,8 +206,7 @@ pub(in crate::retrieval) fn score_turn_tropical_q16(
         }
     }
 
-    // Banerjee-Pedersen Extended Gloss Overlap: check rare turn content tokens whose WordNet
-    // gloss intersects `field.q_gloss_sig` (bounded to first 14 rare content tokens for O(1) speed).
+    // Banerjee-Pedersen Extended Gloss Overlap: check rare turn content tokens whose WordNet gloss intersects `field.q_gloss_sig` (bounded to first 14 rare content tokens for O(1) speed).
     let mut gloss_overlap_q16: u32 = 0;
     if !field.q_gloss_sig.is_empty() {
         let mut checked = 0usize;

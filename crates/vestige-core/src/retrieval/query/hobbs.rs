@@ -1,10 +1,4 @@
 //! Issue #811: Hobbs Pronoun Walk in pure Q16.16 integer arithmetic.
-//! Zero floats, zero word lists.
-//!
-//! When a turn carries the structural anaphoric flag (`t.anaphoric` from closed-class
-//! pronouns/anaphors) and is not a backchannel or question, walks backward up to 3
-//! turns in the same session to bind the most salient non-framing antecedent entity
-//! (`dist = 1 > 2 > 3`, preferring question subjects and explicit entities).
 
 use crate::retrieval::QueryPlan;
 use crate::retrieval::index::Index;
@@ -20,8 +14,7 @@ pub(in crate::retrieval) struct HobbsResolution {
     pub(in crate::retrieval) bindings: Vec<(usize, u32)>,
 }
 
-/// Walk backward inside each session (`dist = 1..=3`) to bind anaphoric turns
-/// to preceding non-framing entities/rare nouns matching `plan.focal_ids`.
+/// Walk backward inside each session (`dist = 1..=3`) to bind anaphoric turns to preceding non-framing entities/rare nouns matching `plan.focal_ids`.
 pub(in crate::retrieval) fn resolve_hobbs_pronouns(
     ix: &Index,
     plan: &QueryPlan,

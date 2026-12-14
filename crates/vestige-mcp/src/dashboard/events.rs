@@ -1,16 +1,11 @@
 //! Real-time event system for the Vestige dashboard.
-//!
-//! Events are emitted by the CognitiveEngine and broadcast to all
-//! connected WebSocket clients via a tokio broadcast channel.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-/// Every cognitive operation emits one of these events.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data")]
 pub enum VestigeEvent {
-    // -- Memory lifecycle --
     MemoryCreated {
         id: String,
         content_preview: String,
@@ -33,12 +28,8 @@ pub enum VestigeEvent {
         new_retention: f64,
         timestamp: DateTime<Utc>,
     },
-    /// An agent read this memory to show it to its user (`memory` get with a
-    /// `reason`): every open dashboard goes inside the memory and shows the
-    /// agent's words beside it.
     MemoryShown {
         id: String,
-        /// The client that called (its `initialize` clientInfo name).
         by: String,
         reason: String,
         timestamp: DateTime<Utc>,
@@ -48,7 +39,6 @@ pub enum VestigeEvent {
         new_retention: f64,
         timestamp: DateTime<Utc>,
     },
-    // v2.0.5: Active forgetting — top-down suppression (Anderson 2025 + Davis Rac1)
     MemorySuppressed {
         id: String,
         suppression_count: i32,
@@ -66,8 +56,6 @@ pub enum VestigeEvent {
         neighbors_affected: usize,
         timestamp: DateTime<Utc>,
     },
-
-    // -- Search --
     SearchPerformed {
         query: String,
         result_count: usize,
@@ -75,12 +63,6 @@ pub enum VestigeEvent {
         duration_ms: u64,
         timestamp: DateTime<Utc>,
     },
-
-    // -- Reasoning (v2.0.4+ Reasoning Theater) --
-    // Emitted after a dashboard /api/deep_reference call completes. Carries
-    // the memory IDs the 3D graph should light up: primary evidence (camera
-    // glide target + brightest pulse), supporting evidence (softer pulses),
-    // and contradiction pairs (render geodesic arcs between these pairs).
     DeepReferenceCompleted {
         query: String,
         intent: String,
@@ -94,11 +76,6 @@ pub enum VestigeEvent {
         duration_ms: u64,
         timestamp: DateTime<Utc>,
     },
-
-    // -- Retroactive Salience Backfill --
-    // The exact proof artifact emitted only after the Backfill result has been
-    // persisted as a receipt. `path_ids` is deliberately explicit so a visual
-    // never replaces the returned candidate route with a prettier graph guess.
     BackfillFired {
         run_id: String,
         receipt_id: String,
@@ -109,8 +86,6 @@ pub enum VestigeEvent {
         promoted: bool,
         timestamp: DateTime<Utc>,
     },
-
-    // -- Hook verdicts --
     HookVerdictRecorded {
         hook: String,
         verdict: String,
@@ -119,8 +94,6 @@ pub enum VestigeEvent {
         receipt_id: Option<String>,
         timestamp: DateTime<Utc>,
     },
-
-    // -- Dream --
     DreamStarted {
         memory_count: usize,
         timestamp: DateTime<Utc>,
@@ -138,8 +111,6 @@ pub enum VestigeEvent {
         duration_ms: u64,
         timestamp: DateTime<Utc>,
     },
-
-    // -- Consolidation --
     ConsolidationStarted {
         timestamp: DateTime<Utc>,
     },
@@ -150,16 +121,12 @@ pub enum VestigeEvent {
         duration_ms: u64,
         timestamp: DateTime<Utc>,
     },
-
-    // -- FSRS --
     RetentionDecayed {
         id: String,
         old_retention: f64,
         new_retention: f64,
         timestamp: DateTime<Utc>,
     },
-
-    // -- Connections --
     ConnectionDiscovered {
         source_id: String,
         target_id: String,
@@ -167,20 +134,12 @@ pub enum VestigeEvent {
         weight: f64,
         timestamp: DateTime<Utc>,
     },
-
-    // -- Spreading activation --
     ActivationSpread {
         source_id: String,
         activated_ids: Vec<String>,
         timestamp: DateTime<Utc>,
     },
-
-    // -- Importance --
     ImportanceScored {
-        /// v2.0.9: memory the score refers to, if the score was computed for a
-        /// stored memory (None when scoring arbitrary content via importance tool).
-        /// Required so the Autopilot event-subscriber can auto-promote on
-        /// composite_score > 0.85 without having to re-query by content.
         #[serde(default)]
         memory_id: Option<String>,
         content_preview: String,
@@ -191,24 +150,12 @@ pub enum VestigeEvent {
         attention: f64,
         timestamp: DateTime<Utc>,
     },
-
-    // -- Agent Black Box (v2.2) --
-    // One replayable trace event from an agent run. The dashboard Black Box tab
-    // appends these to the live timeline and pulses the graph exactly as the
-    // agent experienced it. The inner event is the canonical
-    // `vestige_core::MemoryTraceEvent`, serialized with its own `type` tag, so
-    // the wire shape is `{ "type": "TraceEvent", "data": { "runId": ..., "event": { "type": "mcp.call", ... } } }`.
     TraceEvent {
         run_id: String,
         seq: i64,
         event: vestige_core::MemoryTraceEvent,
         timestamp: DateTime<Utc>,
     },
-
-    // -- Memory PRs (v2.2) — the cognitive immune system --
-    // A risky write opened a Memory PR. The dashboard raises the PR-queue badge
-    // and can surface a toast: "Vestige opened a Memory PR — the agent tried to
-    // rewrite its own brain."
     MemoryPrOpened {
         id: String,
         kind: String,
@@ -217,20 +164,16 @@ pub enum VestigeEvent {
         run_id: Option<String>,
         timestamp: DateTime<Utc>,
     },
-    // A Memory PR was decided (promote / merge / supersede / quarantine / forget).
     MemoryPrDecided {
         id: String,
         decision: String,
         status: String,
         timestamp: DateTime<Utc>,
     },
-
-    // -- System --
     Heartbeat {
         uptime_secs: u64,
         memory_count: usize,
         avg_retention: f64,
-        /// v2.0.5: memories with suppression_count > 0 (actively forgetting)
         #[serde(default)]
         suppressed_count: usize,
         timestamp: DateTime<Utc>,
@@ -238,7 +181,6 @@ pub enum VestigeEvent {
 }
 
 impl VestigeEvent {
-    /// Serialize to JSON string for WebSocket transmission.
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
     }

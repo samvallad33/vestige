@@ -11,8 +11,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     let mut excluded_ids: DetHashSet<u32> = DetHashSet::default();
     let mut rare_entity_ids: Vec<u32> = Vec::new();
 
-    // Strip trailing closed-class output-formatting constraints ("Mention ONLY and ONLY five items.")
-    // so constraint words/cardinalities never pollute lexical BM25 groups on ordering/summary queries.
+    // Strip trailing closed-class output-formatting constraints ("Mention ONLY and ONLY five items.") so constraint words/cardinalities never pollute lexical BM25 groups on ordering/summary queries.
     let plan_text: &str = {
         let low_full = q.text.to_ascii_lowercase();
         // hardcode-scan: closed-class (trailing output-formatting instruction clauses)
@@ -45,9 +44,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
             }
         })
         .collect();
-    // Closed-class exclusion prepositions ("other than <NP>", "besides <NP>", "apart from <NP>",
-    // "except for <NP>", "except <NP>"): capture the governed NP tokens up to comma/clause/aux/WH
-    // boundary so excluded items never receive positive exact/focal credit.
+    // Closed-class exclusion prepositions ("other than <NP>", "besides <NP>", "apart from <NP>", "except for <NP>", "except <NP>"): capture the governed NP tokens up to comma/clause/aux/WH boundary so excluded items never receive positive exact/focal credit.
     // hardcode-scan: closed-class (exclusion prepositions and clause/auxiliary boundaries)
     let mut excluded_words: DetHashSet<String> = DetHashSet::default();
     let q_is_wh_excl = wh_slots(plan_text) != 0
@@ -80,47 +77,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 .unwrap_or("");
             let mut captured = 0usize;
             for tok in raw_tokens(tail_clause) {
-                if matches!(
-                    tok.as_str(),
-                    "did"
-                        | "does"
-                        | "do"
-                        | "is"
-                        | "are"
-                        | "was"
-                        | "were"
-                        | "has"
-                        | "have"
-                        | "had"
-                        | "would"
-                        | "could"
-                        | "can"
-                        | "should"
-                        | "will"
-                        | "might"
-                        | "may"
-                        | "what"
-                        | "which"
-                        | "who"
-                        | "where"
-                        | "when"
-                        | "why"
-                        | "how"
-                        | "that"
-                        | "in"
-                        | "on"
-                        | "at"
-                        | "during"
-                        | "for"
-                        | "with"
-                        | "from"
-                        | "to"
-                        | "by"
-                        | "about"
-                        | "before"
-                        | "after"
-                        | "while"
-                ) {
+                if in_closed_set_1(tok.as_str()) {
                     break;
                 }
                 if matches!(
@@ -247,10 +204,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     let mut expandable: Vec<(String, usize)> = Vec::new();
     let corpus_df = |id: u32| ix.t_own_stats.df.get(&id).copied().unwrap_or(0);
 
-    // Porphyry Genus Discount (`porphyry_scene_discount`):
-    // Syntactic WH-determined head noun in `["what"|"which", <head>, <closed_aux_or_prep>, ...]`
-    // (or `[<prep>, "what"|"which", <head>, <closed_aux_or_prep>, ...]`) denotes the queried category
-    // rather than the instance value in the document. Pure closed-class syntax, zero open-class lists.
+    // Porphyry Genus Discount (`porphyry_scene_discount`): Syntactic WH-determined head noun in `["what"|"which", <head>, <closed_aux_or_prep>, ...]` (or `[<prep>, "what"|"which", <head>, <closed_aux_or_prep>, ...]`) denotes the queried category rather than the instance value in the document.
     // hardcode-scan: closed-class (WH-determiner + auxiliary/preposition syntactic slot)
     let wh_det_pos: Option<usize> =
         if matches!(raw_q.first().map(String::as_str), Some("what" | "which")) {
@@ -266,45 +220,13 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         } else {
             None
         };
-    // Support both 1-word (`["what"|"which", <head>, <aux_or_verb>]`) and 2-word
-    // (`["what"|"which", <mod>, <head>, <aux>]`, e.g. "What personality traits might...")
-    // WH-determined genus heads, plus epistemic hypothetical modal framing discount.
+    // Support both 1-word (`["what"|"which", <head>, <aux_or_verb>]`) and 2-word (`["what"|"which", <mod>, <head>, <aux>]`, e.g. "What personality traits might...") WH-determined genus heads, plus epistemic hypothetical modal framing discount.
     let has_later_cap_entity = q.text.split_whitespace().skip(2).any(|orig| {
         let clean = orig.trim_matches(|c: char| !c.is_alphanumeric());
         clean.len() >= 2 && clean.chars().next().is_some_and(char::is_uppercase)
     });
     // hardcode-scan: closed-class (WH-determiner auxiliary/preposition syntactic slot)
-    let is_closed_post_head = |tok: &str| -> bool {
-        matches!(
-            tok,
-            "is" | "are"
-                | "was"
-                | "were"
-                | "did"
-                | "does"
-                | "do"
-                | "has"
-                | "have"
-                | "had"
-                | "can"
-                | "could"
-                | "would"
-                | "should"
-                | "will"
-                | "might"
-                | "may"
-                | "of"
-                | "in"
-                | "from"
-                | "with"
-                | "that"
-                | "for"
-                | "to"
-                | "on"
-                | "at"
-                | "by"
-        )
-    };
+    let is_closed_post_head = |tok: &str| -> bool { in_closed_set_2(tok) };
     // Closed-class epistemic/hypothetical modal query framing (`"Would X likely..."`, `"What might X..."`):
     // hardcode-scan: closed-class (epistemic modal interrogative markers)
     let is_hypothetical_modal_q = matches!(raw_q.first().map(String::as_str), Some("would"))
@@ -331,9 +253,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         const PORPHYRY_RARE_DF_DIV: usize = 20;
         let rare_anchor_cap = ((n_docs / PORPHYRY_RARE_DF_DIV) as u32).max(PORPHYRY_RARE_DF_FLOOR);
         let cand_df = ix.vocab.get(cand).map(|id| corpus_df(id)).unwrap_or(0);
-        // Never discount a rare corpus-attested specific noun (`1 <= df <= rare_anchor_cap`, e.g. "workshop",
-        // "test", "degree") EXCEPT when the query is a hypothetical/modal trait query (`"What fields would X
-        // likely pursue..."`, `"What traits might X have..."`), where the WH-head noun is always a genus!
+        // Never discount a rare corpus-attested specific noun (`1 <= df <= rare_anchor_cap`, e.g. "workshop", "test", "degree") EXCEPT when the query is a hypothetical/modal trait query (`"What fields would X likely pursue..."`, `"What traits might X have..."`), where the WH-head noun is always a genus!
         if !is_hypothetical_modal_q && (1..=rare_anchor_cap).contains(&cand_df) {
             return false;
         }
@@ -383,8 +303,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 && is_discountable_genus_word(w2)
                 && (wi + 2) < 64
             {
-                // Discount ONLY the syntactic head noun (`wi + 2`, genus), never the restrictive
-                // pre-nominal modifier (`wi + 1`, differentia, e.g. "music" in "What music events").
+                // Discount ONLY the syntactic head noun (`wi + 2`, genus), never the restrictive pre-nominal modifier (`wi + 1`, differentia, e.g. "music" in "What music events").
                 porphyry_genus_mask |= 1u64 << (wi + 2);
             } else if is_closed_post_head(w2)
                 || (has_later_cap_entity && !crate::wordnet::senses(h1).is_empty())
@@ -468,32 +387,8 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
             || q_low_plan.contains("order in which")
             || q_low_plan.contains("walk me through");
         // hardcode-scan: closed-class (meta-task and ordering/enumeration scaffold operators)
-        let is_meta_task_framing = can_demote_framing
-            && is_order_or_sum_q
-            && matches!(
-                w.as_str(),
-                "summary"
-                    | "summarize"
-                    | "comprehensive"
-                    | "conversations"
-                    | "overview"
-                    | "progressed"
-                    | "aspects"
-                    | "timeline"
-                    | "walkthrough"
-                    | "walk"
-                    | "brought"
-                    | "different"
-                    | "items"
-                    | "order"
-                    | "including"
-                    | "related"
-                    | "various"
-                    | "throughout"
-                    | "across"
-                    | "provide"
-                    | "give"
-            );
+        let is_meta_task_framing =
+            can_demote_framing && is_order_or_sum_q && in_closed_set_3(w.as_str());
         let is_frame = (can_demote_framing && frame_token(w)) || is_meta_task_framing;
         if is_frame {
             let fw = if is_meta_task_framing { 0.12 } else { 0.30 };
@@ -529,8 +424,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
             g
         };
         if let Some(id) = ix.vocab.get(w) {
-            // Full name owns the person group. A vocative nick ("Mel") that also
-            // expands to "melanie" must not score 1.0 on top of that expansion.
+            // Full name owns the person group.
             let weight = if nick_bind
                 .get(w)
                 .is_some_and(|full| ix.vocab.get(full).is_some())
@@ -548,9 +442,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
             group_of.insert(id, g);
             focal_ids.insert(id);
         }
-        // Stage-01 Latinate & English Morphophonemic Derivation Bridge (`subscription -> subscribe`,
-        // `joint -> joinery`, `baking -> bakery`): emit WordNet-attested stem-changing morphophonemic
-        // cognates (`stem(w) != stem(deriv)`) that exist in the corpus under group `g`.
+        // Stage-01 Latinate & English Morphophonemic Derivation Bridge (`subscription -> subscribe`, `joint -> joinery`, `baking -> bakery`): emit WordNet-attested stem-changing morphophonemic cognates (`stem(w) != stem(deriv)`) that exist in the corpus under group `g`.
         if w.is_ascii() && w.len() >= 5 && w.bytes().all(|b| b.is_ascii_alphabetic()) {
             let w_df = ix.vocab.get(w).map(|id| corpus_df(id)).unwrap_or(0);
             let w_st = stem(w);
@@ -606,9 +498,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 }
             }
         }
-        // Stage-01 Vocab-Attested Compound Splitting (`len >= 6`, e.g. "roadtrip" -> "road" + "trip"):
-        // If `w` splits into two corpus-attested content words (`len >= 3` each), emit both under group `g`
-        // so BM25F, MRF, and `s_exact_mask` match at Stage 01 without waiting for downstream bridges.
+        // Stage-01 Vocab-Attested Compound Splitting (`len >= 6`, e.g. "roadtrip" -> "road" + "trip"): If `w` splits into two corpus-attested content words (`len >= 3` each), emit both under group `g` so BM25F, MRF, and `s_exact_mask` match at Stage 01 without waiting for downstream bridges.
         if w.is_ascii() && w.len() >= 6 && w.bytes().all(|b| b.is_ascii_alphabetic()) {
             let w_df = ix.vocab.get(w).map(|id| corpus_df(id)).unwrap_or(0);
             if w_df <= 2 {
@@ -760,12 +650,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         expandable.push((w.clone(), g));
     }
 
-    // WordNet query expansion (Voorhees 1994; Fang 2008; Gong 2006), three controls:
-    // (1) it runs only when the query's own terms have zero lexical overlap with
-    //     the indexed corpus (Ounis-style pre-retrieval gate, `zero_overlap.rs`);
-    // (2) an expansion term weighs `hypernym_weight` (0.5) of an original term;
-    // (3) only expansion lemmas whose corpus document frequency is > 0 are kept.
-    // Nothing is added to documents; a query with any overlap is untouched.
+    // WordNet query expansion (Voorhees 1994; Fang 2008; Gong 2006), three controls: (1) it runs only when the query's own terms have zero lexical overlap with the indexed corpus (Ounis-style pre-retrieval gate, `zero_overlap.rs`); (2) an expansion term weighs `hypernym_weight` (0.5) of an original term; (3) only expansion lemmas whose corpus document frequency is > 0 are kept.
     let has_domain_groups = terms.iter().any(|t| t.group.is_some());
     let gate_open = if has_domain_groups {
         crate::zero_overlap::ounis_zero_overlap_gate(
@@ -835,10 +720,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         }
     }
 
-    // Phase 3 Steps 7 & 8: Full Human-Knowledge Lexicon (Princeton WordNet 3.1 4-POS +
-    // Roget's 1911 Thesaurus + GeoNames Gazetteer + ConceptNet 5.7), strictly IC-weighted
-    // and STRICTLY gated to OOV / vocabulary-mismatch query groups (`!group_has_corpus_hit`),
-    // NEVER diluting in-corpus Single-Hop / Adversarial exact matches or modifying `t_own`/`t_raw`.
+    // Phase 3 Steps 7 & 8: Full Human-Knowledge Lexicon (Princeton WordNet 3.1 4-POS + Roget's 1911 Thesaurus + GeoNames Gazetteer + ConceptNet 5.7), strictly IC-weighted and STRICTLY gated to OOV / vocabulary-mismatch query groups (`!group_has_corpus_hit`), NEVER diluting in-corpus Single-Hop / Adversarial exact matches or modifying `t_own`/`t_raw`.
     let ns_plan = ix.session_turns.len();
     if p.enable_hypernyms && !gate_open && ns_plan >= 8 {
         use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
@@ -852,31 +734,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         for (idx, tok) in q_raw_words.iter().enumerate() {
             if matches!(tok.as_str(), "what" | "which") {
                 for nxt in q_raw_words.iter().skip(idx + 1).take(3) {
-                    if matches!(
-                        nxt.as_str(),
-                        "did"
-                            | "does"
-                            | "do"
-                            | "is"
-                            | "are"
-                            | "was"
-                            | "were"
-                            | "would"
-                            | "could"
-                            | "might"
-                            | "may"
-                            | "should"
-                            | "has"
-                            | "have"
-                            | "had"
-                            | "kind"
-                            | "type"
-                            | "sort"
-                            | "of"
-                            | "a"
-                            | "an"
-                            | "the"
-                    ) {
+                    if in_closed_set_4(nxt.as_str()) {
                         continue;
                     }
                     let is_sp = ix
@@ -905,9 +763,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
             let group_has_corpus_hit = terms
                 .iter()
                 .any(|t| t.group == Some(*g) && t.exact_hit && corpus_df(t.id) > 0);
-            // Compound split (`roadtrip` -> `road` + `trip`, `bookshelf` -> `book` + `shelf`):
-            // runs on OOV compounds (as group expansion) AND ultra-rare (`df <= 2`) closed compounds
-            // at low auxiliary weight (`exact_hit: false`, `group: None`) without diluting exact matches.
+            // Compound split (`roadtrip` -> `road` + `trip`, `bookshelf` -> `book` + `shelf`): runs on OOV compounds (as group expansion) AND ultra-rare (`df <= 2`) closed compounds at low auxiliary weight (`exact_hit: false`, `group: None`) without diluting exact matches.
             let raw_w_df = ix.vocab.get(w).map(|id| corpus_df(id)).unwrap_or(0);
             if (!group_has_corpus_hit || raw_w_df <= 2) && w.len() >= 6 && w.is_ascii() {
                 for split_at in 3..=(w.len() - 3) {
@@ -939,12 +795,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                     }
                 }
             }
-            // (c) T50 Wh-Class-Noun -> WordNet Instance-Hyponym + GeoNames Class Gazetteer + Wikidata:
-            // Runs for explicit `"what/which [adj] <class_noun>"` queries EVEN WHEN the class word itself
-            // appears in passing in the corpus (e.g. `"what state"` -> `Indiana`/`Florida`/`Minnesota`,
-            // `"which meat"` -> `chicken`, `"what pet"` -> `dog`/`cat`/`guinea pig`), strictly at low
-            // auxiliary weight (`exact_hit: false`, `group: None` when class is in-corpus so exact matches
-            // are never diluted).
+            // (c) T50 Wh-Class-Noun -> WordNet Instance-Hyponym + GeoNames Class Gazetteer + Wikidata: Runs for explicit `"what/which [adj] <class_noun>"` queries EVEN WHEN the class word itself appears in passing in the corpus (e.g.
             let is_wh_class = wh_class_words.iter().any(|cw| cw == w);
             if is_wh_class {
                 let mut inst_cands: Vec<(u64, u32)> = Vec::new();
@@ -999,8 +850,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 continue;
             }
 
-            // (b) Unified OOV Human-Knowledge Expansion: WordNet 3.1 (4-POS + derived `+` + instance_surnames
-            // + edit-dist-1 typo rescue) + Roget's 1911 Thesaurus + GeoNames + Wikidata CC0 + ConceptNet 5.7, IC-weighted.
+            // (b) Unified OOV Human-Knowledge Expansion: WordNet 3.1 (4-POS + derived `+` + instance_surnames + edit-dist-1 typo rescue) + Roget's 1911 Thesaurus + GeoNames + Wikidata CC0 + ConceptNet 5.7, IC-weighted.
             let mut best_by_id: std::collections::BTreeMap<u32, (u64, u16)> =
                 std::collections::BTreeMap::new();
             let mut consider_lemma = |lemma: &str, rel_w: u16| {
@@ -1076,9 +926,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         }
     }
 
-    // CamelCase & snake/hyphen reverse query expansion (`localStorage` -> `local`, `storage` at 0.55),
-    // PLUS exact hyphenated/underscored tech-compound focal preservation (`Flask-Login` -> `flasklogin`
-    // at 1.35 + `exact_hit: true` + `focal_ids` when corpus-rare so compound packages beat high-DF parts).
+    // CamelCase & snake/hyphen reverse query expansion (`localStorage` -> `local`, `storage` at 0.55), PLUS exact hyphenated/underscored tech-compound focal preservation (`Flask-Login` -> `flasklogin` at 1.35 + `exact_hit: true` + `focal_ids` when corpus-rare so compound packages beat high-DF parts).
     let compound_df_cap = ((n_docs / 4) as u32).max(4);
     for raw_word in q.text.split_whitespace() {
         let word = raw_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
@@ -1307,9 +1155,7 @@ pub(crate) fn damerau_lev_1(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-/// Step 9A: lowercase vocab word within Damerau-Levenshtein 1 of a zero-DF query
-/// word (len >= 6, same first byte). Supports adjacent transpositions universally plus
-/// bounded insert/delete/sub edits when the OOV token is not itself a standard WordNet noun.
+/// Step 9A: lowercase vocab word within Damerau-Levenshtein 1 of a zero-DF query word (len >= 6, same first byte).
 pub(crate) fn find_unique_typo_fallback(vocab_names: &[String], w: &str) -> Option<u32> {
     let wb = w.as_bytes();
     if wb.len() < 6 || !wb.iter().all(|b| b.is_ascii_lowercase()) {
@@ -1344,10 +1190,7 @@ pub(crate) fn find_unique_typo_fallback(vocab_names: &[String], w: &str) -> Opti
     if let Some((id, _)) = found {
         return Some(id);
     }
-    // Step 9B: Unique orthographic prefix-abbreviation fallback (`"educaton"`/`"education"` -> `"edu"`,
-    // `"psychology"` -> `"psych"`, `"department"` -> `"dept"`). Restricted strictly to non-WordNet
-    // 3..=5 char ASCII lowercase abbreviations that are an exact prefix of `w` (`len >= 6`), preventing
-    // false matches against ordinary English words (`"cat"` != `"category"`).
+    // Step 9B: Unique orthographic prefix-abbreviation fallback (`"educaton"`/`"education"` -> `"edu"`, `"psychology"` -> `"psych"`, `"department"` -> `"dept"`).
     let mut abbrev_found: Option<u32> = None;
     for (id, cand) in vocab_names.iter().enumerate() {
         let cb = cand.as_bytes();
@@ -1372,9 +1215,7 @@ pub(crate) fn find_unique_typo_fallback(vocab_names: &[String], w: &str) -> Opti
     abbrev_found
 }
 
-/// Step 9A wiring in plan_query: casing-stratified Damerau-Levenshtein-1 typo snap
-/// (`len >= 4` TitleCase speaker names like `"Andew" -> "Andrew"`, plus `len >= 6` lowercase
-/// OOV words / unique prefix-abbreviations / `>= 8x` DF-dominant neighbours at `weight: 0.85, exact_hit: true`).
+/// Step 9A wiring in plan_query: casing-stratified Damerau-Levenshtein-1 typo snap (`len >= 4` TitleCase speaker names like `"Andew" -> "Andrew"`, plus `len >= 6` lowercase OOV words / unique prefix-abbreviations / `>= 8x` DF-dominant neighbours at `weight: 0.85, exact_hit: true`).
 pub(in crate::retrieval) fn step9_push_typo_fallback(
     ix: &Index,
     tok_meta: (&str, &str, bool, bool, usize),
@@ -1487,4 +1328,58 @@ pub(in crate::retrieval) fn step9_push_typo_fallback(
             group_of.insert(cs_id, g);
         }
     }
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "about", "after", "are", "at", "before", "by", "can", "could", "did", "do", "does",
+        "during", "for", "from", "had", "has", "have", "how", "in", "is", "may", "might", "on",
+        "should", "that", "to", "was", "were", "what", "when", "where", "which", "while", "who",
+        "why", "will", "with", "would",
+    ];
+    S.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn in_closed_set_2(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "are", "at", "by", "can", "could", "did", "do", "does", "for", "from", "had", "has",
+        "have", "in", "is", "may", "might", "of", "on", "should", "that", "to", "was", "were",
+        "will", "with", "would",
+    ];
+    S.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn in_closed_set_3(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "across", "aspects", "brought", "give", "items", "order", "overview", "provide", "related",
+        "summary", "timeline", "various", "walk",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &[
+        "comprehensive",
+        "conversations",
+        "different",
+        "including",
+        "progressed",
+        "summarize",
+        "throughout",
+        "walkthrough",
+    ];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn in_closed_set_4(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "a", "an", "are", "could", "did", "do", "does", "had", "has", "have", "is", "kind", "may",
+        "might", "of", "should", "sort", "the", "type", "was", "were", "would",
+    ];
+    S.binary_search(&k.as_ref()).is_ok()
 }

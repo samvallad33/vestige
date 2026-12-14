@@ -1,21 +1,8 @@
 //! Unified Incremental Strata GhostCurrent Circuit Index.
-//!
-//! Single retrieval spine powering `recall(mode="lookup")`, `recall(mode="reason")`,
-//! and Reflex's live `memory_packet` hook — eliminating the 3-way split-brain and
-//! per-query `O(N)` full-store rebuilds.
-//!
-//! Pure deterministic math, zero vectors, zero LLMs:
-//! - Incremental `ZSet` view deltas (`strata::causal_math::wave16_algebra::ZSet`)
-//! - Hardware-accelerated integer posting scoring & sorted intersection (`strata_simd`)
-//! - Absorbing Kirchhoff GhostCurrent conductance solver with GhostLink hub damping
-//! - AC Temporal Phase & Belnap Polarity interference (`#853`, `strata_episodic`)
-//! - Self-Plasticizing Hebbian Retroactive Edge Plasticity (`#854`) from signed receipts
-//! - Open-Circuit Back-EMF epistemic abstention & missing-premise proof (`#855`, `strata_causal_math`)
-//! - Rissanen MDL marginal bit-gain packet sizing (`mdl_setup_turn_bits`)
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use chrono::{DateTime, Utc};
 use rapidhash::HashMapExt;
@@ -30,6 +17,7 @@ use vestige_core::{KnowledgeNode, Storage};
 
 const Q16_ONE: i64 = 65_536;
 const Q16_ONE_U32: u32 = 65_536;
+const ENGINE_ID: &str = "vestige-ghostcurrent-circuit-v1";
 
 #[allow(
     clippy::cast_possible_truncation,
@@ -104,7 +92,6 @@ fn is_stopword(tok: &str) -> bool {
     )
 }
 
-/// Proof receipt attached to every hit returned by the unified circuit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CircuitProof {
     pub current_q16: i64,
@@ -116,7 +103,6 @@ pub struct CircuitProof {
     pub labile_drifted: bool,
 }
 
-/// One ranked node returned by the GhostCurrent circuit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CircuitHit {
     pub id: String,
@@ -124,7 +110,6 @@ pub struct CircuitHit {
     pub proof: CircuitProof,
 }
 
-/// Explicit Belnap opposing-polarity conflict surfaced by AC interference (`#853`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CircuitConflict {
     pub source_id: String,
@@ -132,7 +117,6 @@ pub struct CircuitConflict {
     pub kind: String,
 }
 
-/// Epistemic boundary diagnostic emitted by Open-Circuit Back-EMF (`#855`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpistemicDiagnostic {
     pub status: String,
@@ -142,7 +126,6 @@ pub struct EpistemicDiagnostic {
     pub simd_isa: String,
 }
 
-/// Full result of querying the unified Strata GhostCurrent circuit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CircuitResponse {
     pub hits: Vec<CircuitHit>,
@@ -197,13 +180,12 @@ fn cache_registry() -> &'static Mutex<HashMap<PathBuf, StoreCircuitCache>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Fast O(1) structural fingerprint of `storage` without cloning any nodes/edges/receipts.
 pub(crate) fn fast_store_stamp(storage: &Storage) -> (usize, u64, u64) {
     if let Some((node_count, seq, edge_count)) = crate::strata_memory::read_store(storage, |s| {
         (
             s.total_node_count(),
             s.log().head().last_acked_seq,
-            s.edge_count() as u64,
+            u64::try_from(s.edge_count()).unwrap_or(u64::MAX),
         )
     }) {
         return (node_count, seq, edge_count);
@@ -228,14 +210,11 @@ pub(crate) fn fast_store_stamp(storage: &Storage) -> (usize, u64, u64) {
     (0, files, bytes)
 }
 
-/// Notify the incremental `ZSet` cache that a node or edge changed so the next
-/// query folds the delta immediately without waiting for count drift.
 pub fn mark_zset_delta(storage: &Storage, key: &str, weight: i64) {
     let dir = storage.data_dir().to_path_buf();
     if let Ok(mut reg) = cache_registry().lock() {
         let entry = reg.entry(dir).or_default();
         entry.zset.apply_delta(key.to_string(), weight);
-        // Bump generation salt to trigger exact sync on next read.
         entry.delta_seq = entry.delta_seq.wrapping_add(1);
         entry.generation = entry.generation.wrapping_add(1);
         entry.fingerprint.4 = entry.fingerprint.4.wrapping_add(1);
@@ -243,21 +222,25 @@ pub fn mark_zset_delta(storage: &Storage, key: &str, weight: i64) {
     }
 }
 
-/// Deterministic tokenizer shared across ingest, slots, and circuit postings.
-pub fn tokenize_query_terms(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+fn for_each_clean_token(text: &str, mut on_tok: impl FnMut(String)) {
     for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':') {
         let tok = raw
             .trim_matches(|c: char| c == '-' || c == ':')
             .to_ascii_lowercase();
-        if tok.len() < 2 || is_stopword(&tok) {
-            continue;
+        if tok.len() >= 2 && !is_stopword(&tok) {
+            on_tok(tok);
         }
+    }
+}
+
+pub fn tokenize_query_terms(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for_each_clean_token(text, |tok| {
         if seen.insert(tok.clone()) {
             out.push(tok);
         }
-    }
+    });
     out
 }
 
@@ -266,15 +249,7 @@ fn tokenize_counts(node: &KnowledgeNode) -> HashMap<String, i32> {
     for segment in
         std::iter::once(node.content.as_str()).chain(node.tags.iter().map(String::as_str))
     {
-        for raw in segment.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':')
-        {
-            let tok = raw
-                .trim_matches(|c: char| c == '-' || c == ':')
-                .to_ascii_lowercase();
-            if tok.len() < 2 || is_stopword(&tok) {
-                continue;
-            }
-            // Also index typed tag leaf (e.g. `file:src/auth.rs` -> `src/auth.rs`, `auth.rs`)
+        for_each_clean_token(segment, |tok| {
             if let Some((_, leaf)) = tok.split_once(':')
                 && leaf.len() >= 2
             {
@@ -283,7 +258,7 @@ fn tokenize_counts(node: &KnowledgeNode) -> HashMap<String, i32> {
             }
             let entry = counts.entry(tok).or_insert(0);
             *entry = entry.saturating_add(1);
-        }
+        });
     }
     counts
 }
@@ -301,23 +276,30 @@ fn edge_base_conductance(kind: &str) -> (i64, bool) {
     }
 }
 
-fn scope_ids_fast(storage: &Storage, scope: &str) -> HashSet<String> {
-    crate::strata_memory::read_store(storage, |store| {
+fn ensure_scope_cached(cache: &mut StoreCircuitCache, storage: &Storage, scope: Option<&str>) {
+    let Some(sc) = scope else {
+        return;
+    };
+    if cache.scope_ids.contains_key(sc) {
+        return;
+    }
+    let ids = crate::strata_memory::read_store(storage, |store| {
         store
             .node_map()
             .values()
-            .filter(|rec| rec.is_live() && rec.superseded_by.is_none() && rec.scope == scope)
+            .filter(|rec| rec.is_live() && rec.superseded_by.is_none() && rec.scope == sc)
             .map(|rec| rec.id.clone())
             .collect()
     })
     .unwrap_or_else(|| {
         storage
-            .get_all_nodes_in_scope(scope, i32::MAX, 0)
+            .get_all_nodes_in_scope(sc, i32::MAX, 0)
             .unwrap_or_default()
             .into_iter()
             .map(|n| n.id)
             .collect()
-    })
+    });
+    cache.scope_ids.insert(sc.to_string(), ids);
 }
 
 fn sync_cache<'a>(
@@ -326,14 +308,14 @@ fn sync_cache<'a>(
     labile_ids: &HashSet<String>,
     scope: Option<&str>,
 ) -> &'a StoreCircuitCache {
-    let mut labile_hash: u64 = labile_ids.len() as u64;
+    let mut labile_hash = u64::try_from(labile_ids.len()).unwrap_or(u64::MAX);
     for id in labile_ids {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in id.as_bytes() {
-            h ^= u64::from(*b);
+        for &b in id.as_bytes() {
+            h ^= u64::from(b);
             h = h.wrapping_mul(0x100_0000_01b3);
         }
-        labile_hash ^= h.rotate_left((h & 63) as u32);
+        labile_hash ^= h.rotate_left(u32::try_from(h & 63).unwrap_or(0));
     }
     let live_head = crate::strata_memory::head_seq(storage);
     let (fast_nodes, fast_files, fast_bytes) = fast_store_stamp(storage);
@@ -341,7 +323,7 @@ fn sync_cache<'a>(
         fast_nodes,
         fast_files,
         fast_bytes,
-        labile_hash ^ (cache.zset.weights.len() as u64),
+        labile_hash ^ u64::try_from(cache.zset.weights.len()).unwrap_or(u64::MAX),
         cache.generation,
     );
     if ((live_head.is_some()
@@ -351,13 +333,7 @@ fn sync_cache<'a>(
         || (fast_nodes > 0 && cache.fast_fp == fast_fp))
         && !cache.nodes.is_empty()
     {
-        if let Some(sc) = scope
-            && !cache.scope_ids.contains_key(sc)
-        {
-            cache
-                .scope_ids
-                .insert(sc.to_string(), scope_ids_fast(storage, sc));
-        }
+        ensure_scope_cached(cache, storage, scope);
         return cache;
     }
 
@@ -378,18 +354,11 @@ fn sync_cache<'a>(
         cache.last_labile_hash = labile_hash;
         cache.last_delta_seq = cache.delta_seq;
         cache.fast_fp = fast_fp;
-        if let Some(sc) = scope
-            && !cache.scope_ids.contains_key(sc)
-        {
-            cache
-                .scope_ids
-                .insert(sc.to_string(), scope_ids_fast(storage, sc));
-        }
+        ensure_scope_cached(cache, storage, scope);
         return cache;
     }
     cache.fast_fp = fast_fp;
 
-    // Recompute incremental ZSet view state and build sorted postings + conductance graph.
     cache.nodes.clear();
     cache.id_to_idx.clear();
     cache.postings.clear();
@@ -398,7 +367,6 @@ fn sync_cache<'a>(
     cache.zset.weights.clear();
     cache.scores = crate::tools::memory_packet::scores_from_receipts(&receipts);
 
-    // Hebbian retroactive edge/node plasticity (#854) from signed salience receipts.
     let mut hebbian_node_q: HashMap<String, i64> = HashMap::new();
     let mut hebbian_pair_q: HashMap<String, HashMap<String, i64>> = HashMap::new();
     let undone: HashSet<String> = receipts
@@ -411,12 +379,10 @@ fn sync_cache<'a>(
         })
         .collect();
     for r in &receipts {
-        if r.get("undo_of").is_some_and(|v| !v.is_null()) {
-            continue;
-        }
-        if r.get("receipt_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| undone.contains(id))
+        if r.get("undo_of").is_some_and(|v| !v.is_null())
+            || r.get("receipt_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| undone.contains(id))
         {
             continue;
         }
@@ -481,28 +447,18 @@ fn sync_cache<'a>(
     let n = cache.nodes.len();
     cache.adj = vec![Vec::new(); n];
 
-    // Build raw adjacency first so we can apply GhostLink hub-degree damping 1/sqrt(deg(u)*deg(v)).
     let mut raw_edges: Vec<(u32, u32, String, i64, bool)> = Vec::new();
     for e in &all_edges {
         if !e.source_id.is_empty() && !e.target_id.is_empty() && e.source_id != e.target_id {
-            cache
-                .links_by_id
-                .entry(e.source_id.clone())
-                .or_default()
-                .push(vestige_core::retrieval::TurnLink {
-                    kind: e.link_type.clone(),
-                    to: e.target_id.clone(),
-                    degree: 2,
-                });
-            cache
-                .links_by_id
-                .entry(e.target_id.clone())
-                .or_default()
-                .push(vestige_core::retrieval::TurnLink {
-                    kind: e.link_type.clone(),
-                    to: e.source_id.clone(),
-                    degree: 2,
-                });
+            for (from, to) in [(&e.source_id, &e.target_id), (&e.target_id, &e.source_id)] {
+                cache.links_by_id.entry(from.clone()).or_default().push(
+                    vestige_core::retrieval::TurnLink {
+                        kind: e.link_type.clone(),
+                        to: to.clone(),
+                        degree: 2,
+                    },
+                );
+            }
         }
         let (Some(&u), Some(&v)) = (
             cache.id_to_idx.get(&e.source_id),
@@ -529,7 +485,6 @@ fn sync_cache<'a>(
             })
             .copied()
             .unwrap_or(0);
-        // Positive Hebbian reinforcement widens wire conductance; negative pinches it.
         let heb_mult = (Q16_ONE + (heb_pair.clamp(-Q16_ONE / 2, Q16_ONE) / 2)).max(Q16_ONE / 4);
         let g = (base_g * strength_q / Q16_ONE) * heb_mult / Q16_ONE;
         raw_edges.push((u, v, e.link_type.clone(), g.max(1024), opposing));
@@ -548,7 +503,7 @@ fn sync_cache<'a>(
         }
     }
     for (tag, members) in tag_groups {
-        if members.len() < 2 || members.len() > 32 {
+        if !(2..=32).contains(&members.len()) {
             continue;
         }
         let kind = if tag.starts_with("slot:") {
@@ -585,21 +540,15 @@ fn sync_cache<'a>(
             512.0,
             f64::from(i32::MAX),
         );
-        if let Some(adj_u) = cache.adj.get_mut(u as usize) {
-            adj_u.push(CircuitEdge {
-                to: v,
-                kind: kind.clone(),
-                conductance_q16: damped_g,
-                opposing_polarity: opposing,
-            });
-        }
-        if let Some(adj_v) = cache.adj.get_mut(v as usize) {
-            adj_v.push(CircuitEdge {
-                to: u,
-                kind,
-                conductance_q16: damped_g,
-                opposing_polarity: opposing,
-            });
+        for (from, to) in [(u, v), (v, u)] {
+            if let Some(adj_slot) = cache.adj.get_mut(from as usize) {
+                adj_slot.push(CircuitEdge {
+                    to,
+                    kind: kind.clone(),
+                    conductance_q16: damped_g,
+                    opposing_polarity: opposing,
+                });
+            }
         }
     }
 
@@ -608,26 +557,20 @@ fn sync_cache<'a>(
     cache.last_labile_hash = labile_hash;
     cache.last_delta_seq = cache.delta_seq;
     cache.receipts = receipts;
-    if let Some(sc) = scope {
-        cache
-            .scope_ids
-            .insert(sc.to_string(), scope_ids_fast(storage, sc));
-    }
+    ensure_scope_cached(cache, storage, scope);
     cache
 }
 
-/// Prewarm the cached GhostCurrent circuit and store snapshot on daemon startup.
 pub fn prewarm(storage: &Storage, scope: &str) {
     let dir = storage.data_dir().to_path_buf();
     let empty_labile = HashSet::new();
     let mut reg = cache_registry()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(PoisonError::into_inner);
     let cache = reg.entry(dir).or_default();
     let _ = sync_cache(cache, storage, &empty_labile, Some(scope));
 }
 
-/// Query options for the unified GhostCurrent circuit.
 pub struct CircuitQuery<'a> {
     pub query: &'a str,
     pub scope: Option<&'a str>,
@@ -637,61 +580,56 @@ pub struct CircuitQuery<'a> {
     pub labile_ids: &'a HashSet<String>,
 }
 
-/// Execute the ONE unified Strata GhostCurrent + GhostLink + Stara retrieval circuit.
+fn empty_circuit_response(
+    status: &str,
+    missing_premises: Vec<String>,
+    simd_isa: String,
+    zset_delta_count: usize,
+) -> CircuitResponse {
+    CircuitResponse {
+        hits: Vec::new(),
+        conflicts: Vec::new(),
+        epistemic: EpistemicDiagnostic {
+            status: status.to_string(),
+            back_emf_q16: Q16_ONE,
+            covered_premises: Vec::new(),
+            missing_premises,
+            simd_isa,
+        },
+        total_indexed_nodes: 0,
+        zset_delta_count,
+        engine: ENGINE_ID.to_string(),
+    }
+}
+
 pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitResponse {
     let terms = tokenize_query_terms(req.query);
     let simd = active_simd_isa().to_string();
     if req.query.trim().is_empty() {
-        return CircuitResponse {
-            hits: Vec::new(),
-            conflicts: Vec::new(),
-            epistemic: EpistemicDiagnostic {
-                status: "empty_query".to_string(),
-                back_emf_q16: Q16_ONE,
-                covered_premises: Vec::new(),
-                missing_premises: Vec::new(),
-                simd_isa: simd,
-            },
-            total_indexed_nodes: 0,
-            zset_delta_count: 0,
-            engine: "vestige-ghostcurrent-circuit-v1".to_string(),
-        };
+        return empty_circuit_response("empty_query", Vec::new(), simd, 0);
     }
 
     let dir = storage.data_dir().to_path_buf();
     let mut reg = cache_registry()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(PoisonError::into_inner);
     let cache = reg.entry(dir).or_default();
     let cache = sync_cache(cache, storage, req.labile_ids, req.scope);
     let n = cache.nodes.len();
     if n == 0 {
-        return CircuitResponse {
-            hits: Vec::new(),
-            conflicts: Vec::new(),
-            epistemic: EpistemicDiagnostic {
-                status: "abstain_empty_store".to_string(),
-                back_emf_q16: Q16_ONE,
-                covered_premises: Vec::new(),
-                missing_premises: terms,
-                simd_isa: simd,
-            },
-            total_indexed_nodes: 0,
-            zset_delta_count: cache.zset.weights.len(),
-            engine: "vestige-ghostcurrent-circuit-v1".to_string(),
-        };
+        return empty_circuit_response(
+            "abstain_empty_store",
+            terms,
+            simd,
+            cache.zset.weights.len(),
+        );
     }
 
-    // Step 1: Scope & temporal admissibility mask (O(1) cached scope membership lookup).
     let now = req.valid_at.unwrap_or_else(Utc::now);
     let scope_set = req.scope.and_then(|sc| cache.scope_ids.get(sc));
     let mut allowed = vec![false; n];
     for node in &cache.nodes {
-        let in_scope = match scope_set {
-            Some(set) => set.contains(&node.id),
-            None => true,
-        };
-        if !in_scope {
+        if !scope_set.is_none_or(|set| set.contains(&node.id)) {
             continue;
         }
         if !req.include_superseded && node.retired {
@@ -708,8 +646,6 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         }
     }
 
-    // Step 2: Hardware-accelerated SIMD posting scoring (`strata::simd::dot_i32_postings`
-    // + `intersect_sorted_u32`) to inject current sources J_src into matching nodes.
     let mut idf_weights: Vec<i32> = Vec::with_capacity(terms.len());
     let mut term_postings: Vec<&[u32]> = Vec::with_capacity(terms.len());
     let mut matched_terms_global: BTreeSet<String> = BTreeSet::new();
@@ -731,8 +667,7 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
                 matched_terms_global.insert(t.clone());
             }
             for &idx in list {
-                let u = idx as usize;
-                if let Some(slot) = in_candidate.get_mut(u)
+                if let Some(slot) = in_candidate.get_mut(idx as usize)
                     && !*slot
                 {
                     *slot = true;
@@ -745,7 +680,6 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         }
     }
 
-    // Fast SIMD sorted intersection bonus when 2+ rare query terms co-occur in the same node.
     let mut conjunctive_bonus = vec![0i64; n];
     if term_postings.len() >= 2 {
         let mut non_empty: Vec<&[u32]> = term_postings
@@ -755,8 +689,7 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
             .collect();
         non_empty.sort_by_key(|p| p.len());
         if let (Some(p0), Some(p1)) = (non_empty.first(), non_empty.get(1)) {
-            let inter = intersect_sorted_u32(p0, p1);
-            for idx in inter {
+            for idx in intersect_sorted_u32(p0, p1) {
                 if let Some(slot) = conjunctive_bonus.get_mut(idx as usize) {
                     *slot = Q16_ONE / 2;
                 }
@@ -782,9 +715,6 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         }
     }
 
-    // Step 3: Blend with Stara (`vestige_core::retrieval::rank`) lexical/temporal anchors
-    // over a bounded top candidate neighborhood (full set when small, top candidates +
-    // 1-hop neighbors when store > 250 nodes) so latency stays sub-10ms on 10K+ stores.
     let stara_pool: Vec<KnowledgeNode> = if n <= 250 {
         cache
             .nodes
@@ -876,9 +806,6 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         }
     }
 
-    // Step 4: Absorbing Kirchhoff GhostCurrent Solver (`(L + diag(g_sink)) v = J_src`).
-    // Retired/superseded/labile nodes have shunted sink admittance (`g_sink` low/zero) so
-    // electrical current passes *through* historical ancestors into their live successors!
     let mut voltage = vec![0i64; n];
     let mut sink_admittance = vec![0i64; n];
     let mut parent_witness: Vec<Option<(u32, usize)>> = vec![None; n];
@@ -887,30 +814,25 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         let i = node.idx as usize;
         let currently_valid = node.node.valid_from.is_none_or(|t| t <= now)
             && node.node.valid_until.is_none_or(|t| t > now);
-        if !allowed.get(i).copied().unwrap_or(false) || node.retired || !currently_valid {
-            // Historical relay node: zero sink absorption (passes current forward to live leaf!).
-            if let Some(slot) = sink_admittance.get_mut(i) {
-                *slot = 0;
-            }
-        } else if node.labile {
-            // Anchor Watch marked this memory drifted/labile: heavy shunt until re-verified!
-            if let Some(slot) = sink_admittance.get_mut(i) {
-                *slot = Q16_ONE / 8;
-            }
-        } else {
-            let stab_q = round_clamped_i64(
-                node.node.retention_strength.clamp(0.25, 1.0) * f64::from(Q16_ONE_U32),
-                0.0,
-                f64::from(i32::MAX),
-            );
-            let heb_q = (node.hebbian_delta_q.clamp(-Q16_ONE / 4, Q16_ONE / 2)) / 2;
-            if let Some(slot) = sink_admittance.get_mut(i) {
-                *slot = (stab_q + heb_q).max(Q16_ONE / 4);
-            }
+        let g_sink =
+            if !allowed.get(i).copied().unwrap_or(false) || node.retired || !currently_valid {
+                0
+            } else if node.labile {
+                Q16_ONE / 8
+            } else {
+                let stab_q = round_clamped_i64(
+                    node.node.retention_strength.clamp(0.25, 1.0) * f64::from(Q16_ONE_U32),
+                    0.0,
+                    f64::from(i32::MAX),
+                );
+                let heb_q = node.hebbian_delta_q.clamp(-Q16_ONE / 4, Q16_ONE / 2) / 2;
+                (stab_q + heb_q).max(Q16_ONE / 4)
+            };
+        if let Some(slot) = sink_admittance.get_mut(i) {
+            *slot = g_sink;
         }
     }
 
-    // 10 Gauss-Seidel relaxation sweeps (provably converges on strictly diagonally dominant M-matrix).
     for _sweep in 0..10 {
         for i in 0..n {
             let mut num = source_current.get(i).copied().unwrap_or(0);
@@ -935,7 +857,7 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
                 }
             }
             let next_v = if diag > 0 {
-                (num.saturating_mul(Q16_ONE)) / diag
+                num.saturating_mul(Q16_ONE) / diag
             } else {
                 0
             };
@@ -951,20 +873,18 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         }
     }
 
-    // Step 5: Compute absorbed sink current J_sink(i) = g_sink(i) * V(i) + AC Conflict Detection (#853).
-    let mut scored: Vec<(usize, i64)> = Vec::new();
-    for i in 0..n {
-        let is_allowed = allowed.get(i).copied().unwrap_or(false);
-        let g_sink = sink_admittance.get(i).copied().unwrap_or(0);
-        let v_i = voltage.get(i).copied().unwrap_or(0);
-        if !is_allowed || g_sink <= 0 || v_i <= 0 {
-            continue;
-        }
-        let j_sink = (g_sink.saturating_mul(v_i)) / Q16_ONE;
-        if j_sink > 0 {
-            scored.push((i, j_sink));
-        }
-    }
+    let mut scored: Vec<(usize, i64)> = (0..n)
+        .filter_map(|i| {
+            let is_allowed = allowed.get(i).copied().unwrap_or(false);
+            let g_sink = sink_admittance.get(i).copied().unwrap_or(0);
+            let v_i = voltage.get(i).copied().unwrap_or(0);
+            if !is_allowed || g_sink <= 0 || v_i <= 0 {
+                return None;
+            }
+            let j_sink = g_sink.saturating_mul(v_i) / Q16_ONE;
+            (j_sink > 0).then_some((i, j_sink))
+        })
+        .collect();
     scored.sort_by(|a, b| {
         b.1.cmp(&a.1).then_with(|| {
             let id_a = cache.nodes.get(a.0).map_or("", |nd| nd.id.as_str());
@@ -973,7 +893,6 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         })
     });
 
-    // Belnap destructive interference check (#853) over top candidate neighborhood.
     let top_indices: HashSet<usize> = scored.iter().take(req.top_k * 2).map(|&(i, _)| i).collect();
     let mut conflicts = Vec::new();
     let mut seen_conflicts: HashSet<(String, String)> = HashSet::new();
@@ -1013,7 +932,6 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         Some(PacketAdmission::HoldConflict { .. })
     );
 
-    // Step 6: Rissanen MDL packet sizing + Open-Circuit Back-EMF Epistemic Diagnostic (#855).
     let max_j = scored.first().map_or(0, |&(_, j)| j).max(1);
     let mut hits = Vec::new();
     for (rank, (i, j_sink)) in scored.into_iter().take(req.top_k).enumerate() {
@@ -1027,21 +945,19 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         {
             witness.push(format!("{}:{}", edge.kind, nbr_node.id));
         }
-        // Marginal MDL bit gain using `mdl_setup_turn_bits` (smaller/negative = higher compression gain).
         let raw_overlap = terms
             .iter()
             .filter(|t| node.tokens.contains_key(*t))
             .count();
-        // Stop admitting pure noise tails once current drops below 2% of peak after slot 3.
         if rank >= 3 && j_sink * 50 < max_j && raw_overlap == 0 {
             break;
         }
-        let overlap_terms = raw_overlap.max(1);
-        let mdl_bits = -mdl_setup_turn_bits(
+        let mdl_bits = -i64::try_from(mdl_setup_turn_bits(
             node.tokens.len().max(4),
-            overlap_terms.saturating_mul(2),
+            raw_overlap.max(1).saturating_mul(2),
             12,
-        ) as i64;
+        ))
+        .unwrap_or(0);
         let phase = if conflicts
             .iter()
             .any(|c| c.source_id == node.id || c.target_id == node.id)
@@ -1057,13 +973,12 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
             reason = "normalized circuit score ratio j_sink/max_j only requires f32 precision"
         )]
         let norm_score = (j_sink as f32) / (max_j as f32);
-        let voltage_q16 = voltage.get(i).copied().unwrap_or(0);
         hits.push(CircuitHit {
             id: node.id.clone(),
             score: norm_score,
             proof: CircuitProof {
                 current_q16: j_sink,
-                voltage_q16,
+                voltage_q16: voltage.get(i).copied().unwrap_or(0),
                 hebbian_boost_q16: node.hebbian_delta_q,
                 mdl_gain_bits: mdl_bits,
                 polarity_phase: phase.to_string(),
@@ -1076,24 +991,21 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
     let premise_proof = prove_premise_coverage(&terms, &matched_terms_global);
     let back_emf_q16 = if terms.is_empty() {
         0
+    } else if hits.is_empty() {
+        Q16_ONE
     } else {
         let missing_len = i64::try_from(premise_proof.missing_premises.len()).unwrap_or(i64::MAX);
         let terms_len = i64::try_from(terms.len()).unwrap_or(i64::MAX).max(1);
-        let missing_ratio = missing_len.saturating_mul(Q16_ONE) / terms_len;
-        if hits.is_empty() {
-            Q16_ONE
-        } else {
-            missing_ratio
-        }
+        missing_len.saturating_mul(Q16_ONE) / terms_len
     };
     let status = if hits.is_empty() {
         "abstain_open_circuit"
     } else if has_destructive_conflict {
         "conflict_detected_hold"
-    } else if !premise_proof.all_covered {
-        "partial_open_circuit"
-    } else {
+    } else if premise_proof.all_covered {
         "grounded"
+    } else {
+        "partial_open_circuit"
     };
 
     CircuitResponse {
@@ -1108,11 +1020,10 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         },
         total_indexed_nodes: n,
         zset_delta_count: cache.zset.weights.len(),
-        engine: "vestige-ghostcurrent-circuit-v1".to_string(),
+        engine: ENGINE_ID.to_string(),
     }
 }
 
-/// Convert a [`CircuitResponse`] diagnostic block into structured JSON for MCP responses.
 pub fn epistemic_json(resp: &CircuitResponse) -> Value {
     json!({
         "engine": resp.engine,

@@ -2,25 +2,7 @@
 
 use crate::retrieval::*;
 
-/// Exchequer split tally (Step 31). A tally stick proved a payment only when
-/// the stock and the foil carried the same notches. For a question that asks
-/// what the assistant said, an assistant turn is scored on two halves: its
-/// own query-group coverage (the foil) and the coverage of the user turn it
-/// directly answers (the stock, `TurnIx.answers`). The halves combine as a
-/// geometric mean, so a turn that matches on only one half scores zero.
-///
-/// A zero tally cannot hold slot 1 over a split tally already inside the top
-/// 5 whose stock is also seated in the official list. A split means each half
-/// attests a query group the other half lacks (an echo of the same groups is
-/// not two halves). The pair's union must cover every query group the
-/// incumbent attests, so a thinner pair cannot displace a richer head. The
-/// highest geometric mean wins; equal means keep the higher scene score, then
-/// the earlier turn. Top-5 membership is unchanged. No new constant.
-///
-/// Skipped on preference (a "can you recommend" request is not a citation of
-/// a past answer), temporal questions, summary requests, WH-person questions,
-/// event sequences, and named-speaker dialogues. Runs after the gatekeeper,
-/// after #44.
+/// Exchequer split tally (Step 31).
 pub(in crate::retrieval) fn apply_c2_step31_exchequer_split(
     ix: &Index,
     plan: &QueryPlan,
@@ -104,19 +86,7 @@ pub(in crate::retrieval) fn apply_c2_step31_exchequer_split(
     true
 }
 
-/// Triangulation (Step 33). Two independent sightlines over the top 5: the
-/// turn's own lexical score (`t_own`, uncarried BM25) and its session score
-/// (`s_score + bridge_boost`, the official session rank score). A top-5 turn
-/// that is strictly best on both takes slot 1. A turn already best on both
-/// stays at slot 1. Ties on either sightline fix nothing.
-///
-/// The sitting head yields only when the agreed turn attests every query
-/// term the head attests and at least one term the head does not. A thinner
-/// mark cannot displace a richer one. Top-5 membership is unchanged.
-///
-/// Named-speaker dialogues only. User/assistant chats keep the seats that
-/// already chose the user source over an assistant echo. No new constant.
-/// Does not read turn bodies and does not touch `rsb_seat_behind`.
+/// Triangulation (Step 33).
 pub(in crate::retrieval) fn apply_c2_step33_triangulation(
     ix: &Index,
     plan: &QueryPlan,
@@ -169,33 +139,7 @@ pub(in crate::retrieval) fn apply_c2_step33_triangulation(
     true
 }
 
-/// Step 32 trial balance. Two postings of the same accounts.
-///
-/// Accounts are the plan's lexical content groups (anchor tokens). A group is
-/// posted only by its surface lexeme — the group label — in the turn's own
-/// content or features. A stem, hypernym, or typo fallback does not post it,
-/// multi-word entity phrases are not a second account, and `TurnIx.body` is
-/// never read.
-///
-/// Opener arm. The rarest surface lexeme (highest turn-own idf; the lowest
-/// group index wins an exact idf tie) is the account that must be posted.
-/// Slot 1 is unbalanced when it is a question that does not post that lexeme.
-/// A session opener already in the top 5, from a session that is not later
-/// than slot 1, takes slot 1 when it posts the rare lexeme and every surface
-/// lexeme slot 1 already posts. Among several such openers the most on-scene
-/// wins, and an exact scene tie goes to the earliest session.
-///
-/// Echo arm, only when the opener arm does not move. Slot 1 is the direct
-/// reply to a declarative turn already in the top 5 (the `answers` edge, and
-/// that turn is the immediately previous turn of the same session). The books
-/// balance on the pair: the answered turn together with this reply posts
-/// every surface lexeme, and slot 1 together with its own reply does not. The
-/// answered turn itself posts every surface lexeme rarer than the median
-/// surface idf, and slot 1 does not. That turn takes slot 1.
-///
-/// Top-5 membership does not change. A slot 1 that already posts the rare
-/// lexeme is left in place by the opener arm. Runs after every other C2 seat.
-/// Does not touch `rsb_seat_behind`.
+/// Step 32 trial balance.
 pub(in crate::retrieval) fn apply_c2_step32_trial_balance(
     ix: &Index,
     plan: &QueryPlan,
@@ -206,8 +150,7 @@ pub(in crate::retrieval) fn apply_c2_step32_trial_balance(
         return false;
     }
     let top = list[0];
-    // Surface id of each lexical group. Entity phrases and derived terms
-    // (stems, hypernyms) are not accounts.
+    // Surface id of each lexical group.
     let surface: Vec<(usize, u32)> = plan
         .groups
         .iter()
@@ -283,8 +226,7 @@ pub(in crate::retrieval) fn apply_c2_step32_trial_balance(
         }
     }
 
-    // Echo arm. The reply at slot 1 yields to the turn it answers when the
-    // pair posts every surface lexeme and the reply's own pair does not.
+    // Echo arm.
     if surface.len() < 2 {
         return false;
     }

@@ -1,10 +1,4 @@
-//! Issue #810: Stede Rhetorical Structure Theory (RST) Nucleus vs. Satellite
-//! classification in pure integer Q16.16 arithmetic. Zero floats, zero word lists.
-//!
-//! Distinguishes high-payload declarative nuclei (rare content assertions,
-//! entities, numbers, temporal/spatial/causal markers, standing policies) from
-//! conversational satellites (backchannels, short pleasantries/replies,
-//! bare framing/echo questions without novel assertions).
+//! Issue #810: Stede Rhetorical Structure Theory (RST) Nucleus vs. Satellite classification in pure integer Q16.16 arithmetic.
 
 use crate::retrieval::index::Index;
 
@@ -15,7 +9,6 @@ pub(in crate::retrieval) enum RstRole {
 }
 
 /// Structurally classify turn `ti` as an RST `Nucleus` or `Satellite`.
-/// Strictly list-free: reads only DF statistics and structural turn flags.
 pub(in crate::retrieval) fn classify_rst_role(ix: &Index, ti: usize) -> RstRole {
     let t = &ix.turns[ti];
     if t.has_numeric

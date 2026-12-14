@@ -4,10 +4,7 @@
 use crate::retrieval::graph::supersession::turn_is_superseded;
 use crate::retrieval::index::Index;
 
-/// #750 Talmudic `Machloket` Dormant-Branch Recovery:
-/// Checks whether an earlier superseded turn `ti` was superseded ONLY by a turn `killer_ti`
-/// that has itself subsequently been superseded (`turn_is_superseded(ix, killer_ti)`),
-/// reopening the dormant branch as an eligible tail candidate when its defeating constraint lifts.
+/// #750 Talmudic `Machloket` Dormant-Branch Recovery: Checks whether an earlier superseded turn `ti` was superseded ONLY by a turn `killer_ti` that has itself subsequently been superseded (`turn_is_superseded(ix, killer_ti)`), reopening the dormant branch as an eligible tail candidate when its defeating constraint lifts.
 pub(in crate::retrieval) fn recover_machloket_dormant_turns(
     ix: &Index,
     max_scan: usize,

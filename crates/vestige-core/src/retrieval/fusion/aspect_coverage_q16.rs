@@ -1,11 +1,4 @@
 //! Monotone submodular aspect-coverage selector for multi-session summarization.
-//!
-//! Grounded in Lin & Bilmes (ACL 2011) saturated coverage + diversity reward,
-//! Nemhauser-Wolsey-Fisher (1978) `(1 - 1/e)` greedy bound, Fisher-Nemhauser-Wolsey (1978)
-//! truncated partition matroid (one slot per session), and Barzilay & Elhadad (1997)
-//! lexical-chain aspect cohesion.
-//!
-//! Pure `Q16.16` integer arithmetic (`Q16_ONE = 65_536`). Zero floats, zero embeddings.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,8 +15,7 @@ pub(in crate::retrieval) struct AspectSessionCand {
     pub(in crate::retrieval) base_score_q16: u64,
     /// Session timestamp (seconds) for deterministic tie-breaking.
     pub(in crate::retrieval) session_ts: i64,
-    /// Distinct aspect IDs (rare entity IDs, high-IC terms, or WordNet chain IDs) ->
-    /// normalized per-session coverage contribution `c(a, s)` in `[0, Q16_ONE]`.
+    /// Distinct aspect IDs (rare entity IDs, high-IC terms, or WordNet chain IDs) -> normalized per-session coverage contribution `c(a, s)` in `[0, Q16_ONE]`.
     pub(in crate::retrieval) aspect_cov_q16: BTreeMap<u32, u64>,
 }
 
@@ -38,7 +30,6 @@ pub(in crate::retrieval) fn aspect_ic_q16(df: u32, n_docs: u32) -> u64 {
 }
 
 /// Exact integer square root for concave diversity reward `sqrt(x)` in `Q16.16`.
-/// Returns `floor(sqrt(x * Q16_ONE))` so `isqrt_q16(Q16_ONE) == Q16_ONE`.
 #[inline]
 pub(in crate::retrieval) fn isqrt_q16(x_q16: u64) -> u64 {
     let scaled: u128 = (x_q16 as u128).saturating_mul(Q16_ONE as u128);
@@ -58,13 +49,7 @@ pub(in crate::retrieval) fn isqrt_q16(x_q16: u64) -> u64 {
     lo.min(u64::MAX as u128) as u64
 }
 
-/// Explicit xQuAD / PM-2 multiplicative residual facet diversification in `Q16.16`
-/// (Santos, Macdonald & Ounis, WWW 2010):
-/// Maintains per-facet residual novelty `res[a]` initialized to `Q16_ONE`. At each slot:
-///   `score(s) = (1 - lambda_div) * rel_norm(s) + lambda_div * norm_div(s)`
-/// where `div(s) = sum_a w(a) * cov(s, a) * res[a]`. After seating `s*`:
-///   `res[a] <- res[a] * (1 - cov(s*, a))`
-/// so once Slot 1 covers facet 1, later slots hunt for missing sessions and events.
+/// Explicit xQuAD / PM-2 multiplicative residual facet diversification in `Q16.16` (Santos, Macdonald & Ounis, WWW 2010): Maintains per-facet residual novelty `res[a]` initialized to `Q16_ONE`.
 pub(in crate::retrieval) fn select_xquad_residual_sessions_q16(
     cands: &[AspectSessionCand],
     aspect_weights_q16: &BTreeMap<u32, u64>,

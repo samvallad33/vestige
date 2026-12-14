@@ -183,8 +183,7 @@ pub mod failpoints {
     pub fn take_sync_trace() -> Vec<SyncBarrier> {
         SYNC_TRACE
             .lock()
-            .map(|mut guard| std::mem::take(&mut *guard))
-            .unwrap_or_default()
+            .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard))
     }
 }
 

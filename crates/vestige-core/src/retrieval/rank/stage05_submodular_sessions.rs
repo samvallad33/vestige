@@ -28,9 +28,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             mask_limit,
         );
 
-    // `S8-006` Cadastral disjoint session admission:
-    // Admit at most 1 scored session outside Top-10 whose entity-id set is disjoint from Top-10
-    // and whose query mask covers a content group none of Top-10 covers.
+    // `S8-006` Cadastral disjoint session admission: Admit at most 1 scored session outside Top-10 whose entity-id set is disjoint from Top-10 and whose query mask covers a content group none of Top-10 covers.
     if ns > 10 && final_session_indices.len() >= 10 {
         let top10_len = final_session_indices.len().min(10);
         let mut top10_mask = 0u64;

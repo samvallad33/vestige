@@ -1,14 +1,4 @@
-//! Vestige MCP Server - the Causal Proof Engine and operating system for AI
-//! agents, served over the Model Context Protocol.
-//!
-//! The kernel is Strata, an append-only, hash-chained, signed log. Memories
-//! are found by exact handle (a full id or an exact tag) and every result
-//! carries its proof: a memory id, an edge path or a receipt. Zero vectors,
-//! zero RAG, no lookalike text.
-//!
-//! Also in the engine: FSRS-6 scheduling, typed causal edges, causal walks,
-//! GhostLink composition over recorded edges, and intentions with triggers.
-//! Builds with the legacy-sqlite feature keep the v3 engine.
+//! Vestige MCP Server — Strata-backed Causal Proof Engine served over MCP.
 
 #![allow(
     clippy::print_stdout,
@@ -16,22 +6,12 @@
     reason = "CLI/MCP binary entrypoint intentionally writes user-facing output to stdout/stderr"
 )]
 
-// Supplies the `__isoc23_*` and `__cxa_call_terminate` symbols that the
-// statically linked ONNX Runtime archive imports from glibc >= 2.38 and
-// libstdc++ >= GCC 13. Compiled into each binary root rather than into the
-// library so the definitions are always part of the final link instead of
-// being subject to archive member selection. See the module docs.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[path = "glibc_compat.rs"]
 mod glibc_compat;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-use vestige_mcp::attach;
-use vestige_mcp::cognitive;
-use vestige_mcp::protocol;
-use vestige_mcp::{server, store_registry};
 
 use directories::BaseDirs;
 use std::ffi::OsString;
@@ -43,16 +23,48 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{Level, debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
-
-// Use vestige-core for the cognitive science engine
-
-use protocol::stdio::StdioTransport;
-use server::McpServer;
+use vestige_mcp::protocol::stdio::StdioTransport;
+use vestige_mcp::server::McpServer;
+use vestige_mcp::{attach, cognitive, protocol, store_registry};
 
 const DATA_DIR_ENV: &str = "VESTIGE_DATA_DIR";
 const DATABASE_FILE: &str = "vestige.db";
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Parsed CLI configuration.
+const HELP_BODY: &str = "\
+The Causal Proof Engine and operating system for AI agents, served over the Model Context Protocol.
+Storage is Strata, an append-only, hash-chained, signed log in log/ inside the data directory.
+
+USAGE:
+    vestige-mcp [OPTIONS]
+
+OPTIONS:
+    -h, --help              Print help information
+    -V, --version           Print version information
+    --data-dir <PATH>       Custom data directory (overrides VESTIGE_DATA_DIR)
+    --http                  Enable Streamable HTTP transport
+    --no-http               Disable Streamable HTTP transport
+    --http-port <PORT>      HTTP transport port (also enables HTTP)
+
+ENVIRONMENT:
+    VESTIGE_DATA_DIR          Data directory fallback (the Strata log lives in log/ inside it)
+    RUST_LOG                  Log level filter (e.g., debug, info, warn, error)
+    VESTIGE_AUTH_TOKEN       Override the bearer token for HTTP transport
+    VESTIGE_HTTP_ENABLED     Enable HTTP transport (default: false)
+    VESTIGE_HTTP_PORT        HTTP transport port (default: 3928)
+    VESTIGE_HTTP_ALLOWED_ORIGINS  Comma-separated browser origins allowed for HTTP
+    VESTIGE_DASHBOARD_ENABLED Enable dashboard (default: disabled)
+    VESTIGE_DASHBOARD_PORT     Dashboard port (default: 3927)
+    VESTIGE_BACKFILL_AUTOFIRE  Backfill each new memory (default: on; 0/false/off/no disables)
+    VESTIGE_SYSTEM_PROMPT_MODE Inject the full composition mandate into every MCP session (minimal|full, default: minimal)
+
+EXAMPLES:
+    vestige-mcp
+    vestige-mcp --data-dir /custom/path
+    VESTIGE_DATA_DIR=~/.vestige vestige-mcp
+    vestige-mcp --http --http-port 8080
+    RUST_LOG=debug vestige-mcp";
+
 struct Config {
     data_dir: Option<PathBuf>,
     http_port: u16,
@@ -62,17 +74,24 @@ struct Config {
 }
 
 fn data_dir_from_env() -> Option<PathBuf> {
-    std::env::var_os(DATA_DIR_ENV).and_then(|value| {
-        if value.as_os_str().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(value))
-        }
-    })
+    std::env::var_os(DATA_DIR_ENV)
+        .filter(|v| !v.as_os_str().is_empty())
+        .map(PathBuf::from)
 }
 
-/// Parse command-line arguments into a `Config`.
-/// Exits the process if `--help` or `--version` is requested.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+}
+
+fn parse_port_or_exit(raw: &str) -> u16 {
+    if let Ok(p) = raw.parse() {
+        p
+    } else {
+        eprintln!("error: invalid port number '{raw}'");
+        std::process::exit(1);
+    }
+}
+
 fn parse_args() -> Config {
     parse_args_from(std::env::args_os().collect(), data_dir_from_env())
 }
@@ -87,10 +106,8 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(3928);
-    let mut http_enabled = std::env::var("VESTIGE_HTTP_ENABLED")
-        .is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-    let dashboard_enabled = std::env::var("VESTIGE_DASHBOARD_ENABLED")
-        .is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    let mut http_enabled = env_flag("VESTIGE_HTTP_ENABLED");
+    let dashboard_enabled = env_flag("VESTIGE_DASHBOARD_ENABLED");
     let mut control_plane = false;
     let mut i = 1;
 
@@ -98,58 +115,10 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
         let arg = raw_arg.to_string_lossy();
         match arg.as_ref() {
             "--help" | "-h" => {
-                println!("Vestige MCP Server v{}", env!("CARGO_PKG_VERSION"));
-                println!();
                 println!(
-                    "The Causal Proof Engine and operating system for AI agents, served over the Model Context Protocol."
+                    "Vestige MCP Server v{}\n\n{HELP_BODY}",
+                    env!("CARGO_PKG_VERSION")
                 );
-                println!(
-                    "Storage is Strata, an append-only, hash-chained, signed log in log/ inside the data directory."
-                );
-                println!();
-                println!("USAGE:");
-                println!("    vestige-mcp [OPTIONS]");
-                println!();
-                println!("OPTIONS:");
-                println!("    -h, --help              Print help information");
-                println!("    -V, --version           Print version information");
-                println!(
-                    "    --data-dir <PATH>       Custom data directory (overrides VESTIGE_DATA_DIR)"
-                );
-                println!("    --http                  Enable Streamable HTTP transport");
-                println!("    --no-http               Disable Streamable HTTP transport");
-                println!("    --http-port <PORT>      HTTP transport port (also enables HTTP)");
-                println!();
-                println!("ENVIRONMENT:");
-                println!(
-                    "    VESTIGE_DATA_DIR          Data directory fallback (the Strata log lives in log/ inside it)"
-                );
-                println!(
-                    "    RUST_LOG                  Log level filter (e.g., debug, info, warn, error)"
-                );
-                println!(
-                    "    VESTIGE_AUTH_TOKEN       Override the bearer token for HTTP transport"
-                );
-                println!("    VESTIGE_HTTP_ENABLED     Enable HTTP transport (default: false)");
-                println!("    VESTIGE_HTTP_PORT        HTTP transport port (default: 3928)");
-                println!(
-                    "    VESTIGE_HTTP_ALLOWED_ORIGINS  Comma-separated browser origins allowed for HTTP"
-                );
-                println!("    VESTIGE_DASHBOARD_ENABLED Enable dashboard (default: disabled)");
-                println!("    VESTIGE_DASHBOARD_PORT     Dashboard port (default: 3927)");
-                println!(
-                    "    VESTIGE_BACKFILL_AUTOFIRE  Backfill each new memory (default: on; 0/false/off/no disables)"
-                );
-                println!(
-                    "    VESTIGE_SYSTEM_PROMPT_MODE Inject the full composition mandate into every MCP session (minimal|full, default: minimal)"
-                );
-                println!();
-                println!("EXAMPLES:");
-                println!("    vestige-mcp");
-                println!("    vestige-mcp --data-dir /custom/path");
-                println!("    VESTIGE_DATA_DIR=~/.vestige vestige-mcp");
-                println!("    vestige-mcp --http --http-port 8080");
-                println!("    RUST_LOG=debug vestige-mcp");
                 std::process::exit(0);
             }
             "--version" | "-V" => {
@@ -159,66 +128,51 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
             "--data-dir" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    eprintln!("error: --data-dir requires a path argument");
-                    eprintln!("Usage: vestige-mcp --data-dir <PATH>");
+                    eprintln!(
+                        "error: --data-dir requires a path argument\nUsage: vestige-mcp --data-dir <PATH>"
+                    );
                     std::process::exit(1);
                 };
                 if val.as_os_str().is_empty() {
-                    eprintln!("error: --data-dir requires a non-empty path argument");
-                    eprintln!("Usage: vestige-mcp --data-dir <PATH>");
+                    eprintln!(
+                        "error: --data-dir requires a non-empty path argument\nUsage: vestige-mcp --data-dir <PATH>"
+                    );
                     std::process::exit(1);
                 }
                 data_dir = Some(PathBuf::from(val));
             }
-            arg if arg.starts_with("--data-dir=") => {
-                // Safe: we just verified the prefix exists with starts_with
-                let path = arg.strip_prefix("--data-dir=").unwrap_or("");
+            s if s.starts_with("--data-dir=") => {
+                let path = s.strip_prefix("--data-dir=").unwrap_or("");
                 if path.is_empty() {
-                    eprintln!("error: --data-dir requires a path argument");
-                    eprintln!("Usage: vestige-mcp --data-dir <PATH>");
+                    eprintln!(
+                        "error: --data-dir requires a path argument\nUsage: vestige-mcp --data-dir <PATH>"
+                    );
                     std::process::exit(1);
                 }
                 data_dir = Some(PathBuf::from(path));
             }
-            "--http" => {
-                http_enabled = true;
-            }
-            "--no-http" => {
-                http_enabled = false;
-            }
-            "--control-plane" => {
-                control_plane = true;
-            }
+            "--http" => http_enabled = true,
+            "--no-http" => http_enabled = false,
+            "--control-plane" => control_plane = true,
             "--http-port" => {
                 http_enabled = true;
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    eprintln!("error: --http-port requires a port number");
-                    eprintln!("Usage: vestige-mcp --http-port <PORT>");
+                    eprintln!(
+                        "error: --http-port requires a port number\nUsage: vestige-mcp --http-port <PORT>"
+                    );
                     std::process::exit(1);
                 };
-                let port = val.to_string_lossy();
-                http_port = if let Ok(p) = port.parse() {
-                    p
-                } else {
-                    eprintln!("error: invalid port number '{port}'");
-                    std::process::exit(1);
-                };
+                http_port = parse_port_or_exit(&val.to_string_lossy());
             }
-            arg if arg.starts_with("--http-port=") => {
+            s if s.starts_with("--http-port=") => {
                 http_enabled = true;
-                let val = arg.strip_prefix("--http-port=").unwrap_or("");
-                http_port = if let Ok(p) = val.parse() {
-                    p
-                } else {
-                    eprintln!("error: invalid port number '{val}'");
-                    std::process::exit(1);
-                };
+                http_port = parse_port_or_exit(s.strip_prefix("--http-port=").unwrap_or(""));
             }
-            arg => {
-                eprintln!("error: unknown argument '{arg}'");
-                eprintln!("Usage: vestige-mcp [OPTIONS]");
-                eprintln!("Try 'vestige-mcp --help' for more information.");
+            other => {
+                eprintln!(
+                    "error: unknown argument '{other}'\nUsage: vestige-mcp [OPTIONS]\nTry 'vestige-mcp --help' for more information."
+                );
                 std::process::exit(1);
             }
         }
@@ -244,7 +198,6 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
             _ => None,
         }
     };
-
     match rest {
         Some(rest) => BaseDirs::new()
             .map(|dirs| dirs.home_dir().join(rest))
@@ -254,17 +207,16 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
 }
 
 fn default_strata_dir() -> io::Result<PathBuf> {
-    if let Some(data_dir) = data_dir_from_env() {
-        let data_dir = expand_tilde(data_dir);
-        fs::create_dir_all(&data_dir)?;
-        return Ok(data_dir);
-    }
-    let dir = vestige_core::data_dir::default_data_dir().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "Could not determine project directories",
-        )
-    })?;
+    let dir = if let Some(data_dir) = data_dir_from_env() {
+        expand_tilde(data_dir)
+    } else {
+        vestige_core::data_dir::default_data_dir().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Could not determine project directories",
+            )
+        })?
+    };
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -273,10 +225,7 @@ fn prepare_storage_path(data_dir: Option<PathBuf>) -> io::Result<Option<PathBuf>
     let Some(data_dir) = data_dir else {
         return Ok(None);
     };
-
     let data_dir = expand_tilde(data_dir);
-
-    // Check if path exists and is a file (not a directory)
     if data_dir.exists() && !data_dir.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -286,47 +235,19 @@ fn prepare_storage_path(data_dir: Option<PathBuf>) -> io::Result<Option<PathBuf>
             ),
         ));
     }
-
-    // Only create if it doesn't exist (avoids "File exists" error on existing directories)
     let created = !data_dir.exists();
     if created {
         fs::create_dir_all(&data_dir)?;
     }
-
     #[cfg(unix)]
     if created {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700));
     }
-
     Ok(Some(data_dir.join(DATABASE_FILE)))
 }
 
-/// How long the runtime gets to stop its workers before the process leaves
-/// them where they are.
-const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// Stop the runtime, and report whether every runtime thread was joined.
-///
-/// Dropping a multi-thread runtime joins its worker threads, and a worker
-/// running a task that is parked in a blocking `std::sync::Mutex` never gets to
-/// the point where it can be joined. The stdio transport bounds its own EOF
-/// drain and then abandons whatever it could not cancel (see
-/// `protocol::stdio::run_io`), so a handler inside `vestige-core`'s
-/// `Mutex<Connection>` can still be running when the transport returns. With
-/// `#[tokio::main]`, which drops the runtime at the end of `main`, that drop is
-/// where the process stopped instead of exiting. Measured: with one task
-/// holding such a lock, a plain drop had not returned 10 s later, while this
-/// bounded call returns inside its timeout.
-///
-/// The drop runs on its own thread rather than through
-/// `Runtime::shutdown_timeout`, because that call does not report what it did.
-/// `BlockingPool::shutdown` puts every join behind
-/// `if self.shutdown_rx.wait(timeout)`, so one thread that misses the bound
-/// leaves every thread unjoined, including threads that finished long before,
-/// and the caller cannot tell that case from a clean stop. `false` here means
-/// at least one runtime thread is still running, and [`stop_runtime`] leaves
-/// the process without exit-time teardown on that verdict.
+/// Drop the runtime on a helper thread so blocked workers cannot stall exit indefinitely.
 fn join_runtime(runtime: tokio::runtime::Runtime, timeout: Duration) -> bool {
     let (joined_tx, joined_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -336,33 +257,10 @@ fn join_runtime(runtime: tokio::runtime::Runtime, timeout: Duration) -> bool {
     joined_rx.recv_timeout(timeout).is_ok()
 }
 
-/// Leave the process without running exit-time teardown.
-///
-/// Returning from `main` reaches libc `exit()`, and so does
-/// `std::process::exit`. Both run atexit handlers and the static destructors of
-/// everything linked in, including the statically linked ONNX Runtime's
-/// `onnx::OpSchemaRegistry` op-schema map from the era when `serve` warmed
-/// embeddings and the cross-encoder reranker on `spawn_blocking` threads, and
-/// each spent seconds inside `OrtApis::CreateSession`. When [`join_runtime`]
-/// reports the runtime threads unjoined, one of those threads can still be
-/// inside ONNX Runtime, and running its destructors underneath it reads freed
-/// memory.
-///
-/// Measured on this branch before this call existed: `cargo test -p vestige-mcp
-/// --test e2e_real_binary` raised `stdin EOF must be a clean shutdown, got
-/// signal: 11 (SIGSEGV)` in 7 of 15 runs, with the faulting thread in
-/// `onnx::OpSchemaRegistry::Schema` under `OrtApis::CreateSession` and the main
-/// thread in `__run_exit_handlers`. Deleting the call to this function brings
-/// that flaky SIGSEGV back and produces no compile error, which is why
-/// [`stop_runtime`] takes it as an argument and is tested through it.
-///
-/// `serve` uses it for the server-error exit as well. That path leaves with the
-/// whole runtime live, including any warm-up still inside ONNX Runtime, so it
-/// has the same teardown race and keeps its exit status of 1.
+/// Exit immediately via `_exit(2)` on Unix to avoid static-destructor teardown races
+/// when a background worker thread is still running inside native C++ libraries.
 fn leave_without_running_exit_handlers(code: i32) -> ! {
     use std::io::Write;
-
-    // `_exit` skips the flush that Rust's normal exit path performs.
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
 
@@ -371,31 +269,18 @@ fn leave_without_running_exit_handlers(code: i32) -> ! {
         unsafe_code,
         reason = "POSIX _exit(2) FFI avoids CRT teardown races on immediate process exit"
     )]
-    {
-        // SAFETY: `_exit` ends this process at once. It runs no user code and does
-        // not return, so there is nothing for a still-running thread to race.
-        unsafe {
-            unsafe extern "C" {
-                fn _exit(code: i32) -> !;
-            }
-            _exit(code)
+    // SAFETY: POSIX _exit(2) terminates immediately with an integer code and dereferences no pointers.
+    unsafe {
+        unsafe extern "C" {
+            fn _exit(code: i32) -> !;
         }
+        _exit(code)
     }
-    // Off unix there is no teardown-free exit here: `std::process::exit` still
-    // runs the CRT's atexit list and the DLL detach routines. That narrows the
-    // window rather than closing it, and no occurrence has been observed there.
+
     #[cfg(not(unix))]
     std::process::exit(code)
 }
 
-/// Stop the runtime, and leave the process when it cannot be stopped.
-///
-/// [`join_runtime`] produces the verdict and this function acts on it. The
-/// acting half is a single call that compiles cleanly when it is removed, and
-/// what it prevents showed up in 7 of 15 integration runs rather than in every
-/// one, so it sits here with `leave_without_teardown` as an argument and the
-/// tests below assert both directions: the call runs when a worker is parked,
-/// and it does not run when the runtime joins.
 fn stop_runtime(
     runtime: tokio::runtime::Runtime,
     timeout: Duration,
@@ -404,12 +289,130 @@ fn stop_runtime(
     if join_runtime(runtime, timeout) {
         return;
     }
-
     warn!(
         "A runtime thread was still running {timeout:?} after shutdown began, \
          so this process is leaving without exit-time teardown"
     );
     leave_without_teardown(0);
+}
+
+fn spawn_wal_checkpoint_loop(storage: Arc<vestige_core::Storage>) {
+    tokio::spawn(async move {
+        const WAL_WARN_FRAMES: i64 = 10_000;
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let s = Arc::clone(&storage);
+            let result = tokio::task::spawn_blocking(move || {
+                s.checkpoint_wal(vestige_core::storage::WalCheckpointMode::Passive)
+            })
+            .await;
+            match result {
+                Ok(Ok(status)) if status.log_frames > WAL_WARN_FRAMES => warn!(
+                    log_frames = status.log_frames,
+                    checkpointed_frames = status.checkpointed_frames,
+                    busy = status.busy,
+                    "WAL is large after a passive checkpoint; a long-running reader may be pinning it"
+                ),
+                Ok(Ok(status)) => debug!(
+                    log_frames = status.log_frames,
+                    checkpointed_frames = status.checkpointed_frames,
+                    "Periodic WAL checkpoint"
+                ),
+                Ok(Err(e)) => warn!("Periodic WAL checkpoint failed: {e}"),
+                Err(e) => warn!("Periodic WAL checkpoint task failed to run: {e}"),
+            }
+        }
+    });
+}
+
+fn spawn_consolidation_loop(storage: Arc<vestige_core::Storage>) {
+    tokio::spawn(async move {
+        let interval_hours: u64 = std::env::var("VESTIGE_CONSOLIDATION_INTERVAL_HOURS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        loop {
+            let should_run = match storage.get_last_consolidation() {
+                Ok(Some(last)) => {
+                    let stale = chrono::Utc::now() - last
+                        > chrono::Duration::hours(
+                            i64::try_from(interval_hours).unwrap_or(i64::MAX),
+                        );
+                    if !stale {
+                        info!(
+                            last_consolidation = %last,
+                            "Skipping auto-consolidation (last run was < {interval_hours} hours ago)"
+                        );
+                    }
+                    stale
+                }
+                Ok(None) => {
+                    info!("No previous consolidation found — running first auto-consolidation");
+                    true
+                }
+                Err(e) => {
+                    warn!("Could not read consolidation history: {e} — running anyway");
+                    true
+                }
+            };
+
+            if should_run {
+                match storage.run_consolidation() {
+                    Ok(result) => info!(
+                        nodes_processed = result.nodes_processed,
+                        decay_applied = result.decay_applied,
+                        embeddings_generated = result.embeddings_generated,
+                        duplicates_merged = result.duplicates_merged,
+                        activations_computed = result.activations_computed,
+                        duration_ms = result.duration_ms,
+                        "Periodic auto-consolidation complete"
+                    ),
+                    Err(e) => warn!("Periodic auto-consolidation failed: {e}"),
+                }
+
+                match storage.run_rac1_cascade_sweep() {
+                    Ok((seeds, affected)) if seeds > 0 || affected > 0 => info!(
+                        suppressed_seeds = seeds,
+                        neighbors_affected = affected,
+                        "Rac1 cascade sweep complete"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => warn!("Rac1 cascade sweep failed: {e}"),
+                }
+            }
+
+            if std::env::var("VESTIGE_DREAM_COMPILE_AUTOFIRE").is_ok_and(|v| {
+                let v = v.trim();
+                v.eq_ignore_ascii_case("1")
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("on")
+            }) {
+                let cfg = vestige_core::DreamCompileConfig::default();
+                match vestige_mcp::tools::dream_compile::run_strata_dream_compile(
+                    storage.as_ref(),
+                    &cfg,
+                ) {
+                    Ok(report) if report.status == "compiled" => info!(
+                        memories_replayed = report.memories_replayed,
+                        edges_strengthened = report.edges_strengthened,
+                        edges_downscaled = report.edges_downscaled,
+                        contradictions_found = report.contradictions_found,
+                        prs_filed = report.prs_filed.len(),
+                        "Auto dream compile complete (all changes held as review PRs)"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => warn!("Auto dream compile failed: {e}"),
+                }
+            }
+
+            tokio::time::sleep(Duration::from_secs(interval_hours * 3600)).await;
+        }
+    });
 }
 
 fn main() {
@@ -442,18 +445,13 @@ fn main() {
 }
 
 async fn serve() {
-    // Parse CLI arguments first (before logging init, so --help/--version work cleanly)
     let config = parse_args();
 
-    // Initialize logging to stderr (stdout is for JSON-RPC)
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive(Level::INFO.into()))
         .with_writer(io::stderr)
         .with_target(false)
         .with_ansi(false)
-        // MCP stdio clients can close stderr before stdin.  The formatter's
-        // default fallback tries `eprintln!` after a failed stderr write,
-        // which panics on that same closed descriptor during shutdown.
         .log_internal_errors(false)
         .init();
 
@@ -469,13 +467,11 @@ async fn serve() {
     let storage_path = match prepare_storage_path(config.data_dir) {
         Ok(path) => path,
         Err(e) => {
-            error!("Failed to prepare storage data directory: {}", e);
+            error!("Failed to prepare storage data directory: {e}");
             std::process::exit(1);
         }
     };
 
-    // The probed path is `<data-dir>/vestige.db`. The Strata log lives in the
-    // data directory (`log/`) and the open below never creates that sqlite file.
     let (strata_dir, db_path) = match storage_path.as_deref() {
         Some(db_path) => {
             let dir = db_path
@@ -489,18 +485,14 @@ async fn serve() {
                 (dir, db_path)
             }
             Err(e) => {
-                error!("Failed to resolve the Strata data directory: {}", e);
+                error!("Failed to resolve the Strata data directory: {e}");
                 std::process::exit(1);
             }
         },
     };
 
-    // Auto-register this Strata store in the global stores.json registry so hook
-    // bridges can discover isolated stores automatically without manual config edits.
     let _ = store_registry::register_store(&strata_dir);
 
-    // Presence of vestige.db is the whole v3 check. The file is not opened.
-    // `vestige-upgrade` does the import when it sits beside this binary or on PATH.
     if let Err(err) = vestige_mcp::v3_launch::upgrade_or_refuse(&db_path) {
         if !err.to_string().is_empty() {
             eprintln!("{err}");
@@ -509,10 +501,6 @@ async fn serve() {
         std::process::exit(err.code());
     }
 
-    // Two servers must not open the same log, and every agent on the machine
-    // must still get the store. `.serve.lock` elects one owner (the kernel
-    // drops it with its holder, SIGKILL included); every other process
-    // attaches to the owner and relays its stdio there. See `attach`.
     let wait = attach::election_wait();
     let (serve_lock, promoted) =
         match attach::elect_with_mode(&strata_dir, wait, config.control_plane).await {
@@ -543,246 +531,57 @@ async fn serve() {
                         (lock, Some(client))
                     }
                     Err(e) => {
-                        error!("Lost the Vestige server and could not elect another: {}", e);
+                        error!("Lost the Vestige server and could not elect another: {e}");
                         std::process::exit(1);
                     }
                 }
             }
             Err(e) => {
-                error!(
-                    "Could not serve or attach to {}: {}",
-                    strata_dir.display(),
-                    e
-                );
+                error!("Could not serve or attach to {}: {e}", strata_dir.display());
                 std::process::exit(1);
             }
         };
-    // Held for the life of `serve`. `log/strata.lock` is an OS lock the log
-    // holds while it is open, so a second opener of this directory is refused
-    // for as long as this process serves it; the file is left in place.
     let _serve_lock = serve_lock;
+
     let storage = match vestige_mcp::strata_memory::open(&strata_dir) {
         Ok(s) => {
             info!("Strata log initialized at {}", strata_dir.display());
             s
         }
         Err(e) => {
-            error!("Failed to initialize storage: {}", e);
+            error!("Failed to initialize storage: {e}");
             std::process::exit(1);
         }
     };
 
-    // Preserve the released Nomic default in the background so MCP clients can
-    // finish their stdio handshake before a first-run model download. Optional
-    // profiles reject this compatibility path: their artifact verification,
-    // evaluation, migration, and activation remain explicit local operations.
-    // The stdio transport and the notifier that lets background work tell the
-    // client what it is doing. Created before the warm-up tasks so a first-run
-    // model download can announce itself as MCP logging instead of dying on
-    // stderr, which stdio clients hide.
     let (transport, notifier) = StdioTransport::with_notifications();
     drop(notifier);
 
-    // Startup hygiene: sweep Black Box traces past VESTIGE_TRACE_RETENTION_DAYS
-    // now, not only when the consolidation cycle next runs. Best-effort.
     match storage.prune_agent_traces() {
         Ok(deleted) if deleted > 0 => {
             info!(deleted, "Pruned expired agent trace events at startup");
         }
         Ok(_) => {}
-        Err(e) => warn!("Startup trace retention sweep failed: {}", e),
+        Err(e) => warn!("Startup trace retention sweep failed: {e}"),
     }
 
-    // Periodic WAL checkpoint. `wal_autocheckpoint` already runs on commit, but
-    // a PASSIVE checkpoint every 60 s (never blocks readers or writers) folds
-    // the .wal back into the main file across long uptimes and reports a WAL
-    // that keeps growing instead of letting it reach gigabytes unnoticed.
-    {
-        let storage_clone = storage.clone();
-        tokio::spawn(async move {
-            // Roughly 40 MB at the 4 KiB default page size, 80 MB at 8 KiB.
-            const WAL_WARN_FRAMES: i64 = 10_000;
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await; // the first tick completes immediately; skip it
-            loop {
-                ticker.tick().await;
-                let storage = storage_clone.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    storage.checkpoint_wal(vestige_core::storage::WalCheckpointMode::Passive)
-                })
-                .await;
-                match result {
-                    Ok(Ok(status)) if status.log_frames > WAL_WARN_FRAMES => warn!(
-                        log_frames = status.log_frames,
-                        checkpointed_frames = status.checkpointed_frames,
-                        busy = status.busy,
-                        "WAL is large after a passive checkpoint; a long-running reader may be pinning it"
-                    ),
-                    Ok(Ok(status)) => debug!(
-                        log_frames = status.log_frames,
-                        checkpointed_frames = status.checkpointed_frames,
-                        "Periodic WAL checkpoint"
-                    ),
-                    Ok(Err(e)) => warn!("Periodic WAL checkpoint failed: {}", e),
-                    Err(e) => warn!("Periodic WAL checkpoint task failed to run: {}", e),
-                }
-            }
-        });
-    }
+    spawn_wal_checkpoint_loop(Arc::clone(&storage));
+    spawn_consolidation_loop(Arc::clone(&storage));
 
-    // Spawn periodic auto-consolidation so FSRS-6 decay scores stay fresh.
-    // Runs on startup (if needed) and then every N hours (default: 6).
-    // Configurable via VESTIGE_CONSOLIDATION_INTERVAL_HOURS env var.
-    {
-        let storage_clone = storage.clone();
-        tokio::spawn(async move {
-            let interval_hours: u64 = std::env::var("VESTIGE_CONSOLIDATION_INTERVAL_HOURS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(6);
-
-            // Small delay so we don't block server startup / stdio handshake
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
-            loop {
-                // Check whether consolidation is actually needed
-                let should_run = match storage_clone.get_last_consolidation() {
-                    Ok(Some(last)) => {
-                        let elapsed = chrono::Utc::now() - last;
-                        let stale = elapsed
-                            > chrono::Duration::hours(
-                                i64::try_from(interval_hours).unwrap_or(i64::MAX),
-                            );
-                        if !stale {
-                            info!(
-                                last_consolidation = %last,
-                                "Skipping auto-consolidation (last run was < {} hours ago)",
-                                interval_hours
-                            );
-                        }
-                        stale
-                    }
-                    Ok(None) => {
-                        info!("No previous consolidation found — running first auto-consolidation");
-                        true
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Could not read consolidation history: {} — running anyway",
-                            e
-                        );
-                        true
-                    }
-                };
-
-                if should_run {
-                    match storage_clone.run_consolidation() {
-                        Ok(result) => {
-                            info!(
-                                nodes_processed = result.nodes_processed,
-                                decay_applied = result.decay_applied,
-                                embeddings_generated = result.embeddings_generated,
-                                duplicates_merged = result.duplicates_merged,
-                                activations_computed = result.activations_computed,
-                                duration_ms = result.duration_ms,
-                                "Periodic auto-consolidation complete"
-                            );
-                        }
-                        Err(e) => {
-                            warn!("Periodic auto-consolidation failed: {}", e);
-                        }
-                    }
-
-                    // v2.0.5: Rac1 cascade sweep — walk recently-suppressed
-                    // memories and fade their co-activated neighbors
-                    // (Cervantes-Sandoval & Davis 2020, PMC7477079).
-                    match storage_clone.run_rac1_cascade_sweep() {
-                        Ok((seeds, affected)) if seeds > 0 || affected > 0 => {
-                            info!(
-                                suppressed_seeds = seeds,
-                                neighbors_affected = affected,
-                                "Rac1 cascade sweep complete"
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            warn!("Rac1 cascade sweep failed: {}", e);
-                        }
-                    }
-                }
-
-                // v2.3: optional review-gated dream compile riding the same
-                // loop. Off by default (VESTIGE_DREAM_COMPILE_AUTOFIRE=1 to
-                // enable) because it files Memory PRs and an unattended store
-                // should not accumulate an unread review queue. Every change
-                // it produces is a reviewable PR — it never mutates a memory
-                // row — so enabling it is safe, just not silent.
-                if std::env::var("VESTIGE_DREAM_COMPILE_AUTOFIRE").is_ok_and(|v| {
-                    let v = v.trim();
-                    v.eq_ignore_ascii_case("1")
-                        || v.eq_ignore_ascii_case("true")
-                        || v.eq_ignore_ascii_case("on")
-                }) {
-                    let config = vestige_core::DreamCompileConfig::default();
-                    match vestige_mcp::tools::dream_compile::run_strata_dream_compile(
-                        &*storage_clone,
-                        &config,
-                    ) {
-                        Ok(report) if report.status == "compiled" => {
-                            info!(
-                                memories_replayed = report.memories_replayed,
-                                edges_strengthened = report.edges_strengthened,
-                                edges_downscaled = report.edges_downscaled,
-                                contradictions_found = report.contradictions_found,
-                                prs_filed = report.prs_filed.len(),
-                                "Auto dream compile complete (all changes held as review PRs)"
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            warn!("Auto dream compile failed: {}", e);
-                        }
-                    }
-                }
-
-                // Sleep until next check
-                tokio::time::sleep(std::time::Duration::from_secs(interval_hours * 3600)).await;
-            }
-        });
-    }
-
-    // Create cognitive engine (stateful neuroscience modules)
     let cognitive = Arc::new(Mutex::new(cognitive::CognitiveEngine::new()));
-    // Hydrate cognitive modules from persisted connections
-    {
-        let mut cog = cognitive.lock().await;
-        cog.hydrate(&storage);
-    }
+    cognitive.lock().await.hydrate(&storage);
     info!("CognitiveEngine initialized and hydrated");
 
-    // Create shared event broadcast channel for dashboard <-> MCP tool events
     let (event_tx, _) = tokio::sync::broadcast::channel::<
         vestige_mcp::dashboard::events::VestigeEvent,
     >(vestige_mcp::dashboard::state::EVENT_CHANNEL_CAPACITY);
 
-    // v2.0.9 "Autopilot" — spawn the backend event-subscriber that routes
-    // every live WebSocket event into the cognitive modules that already
-    // have trigger methods implemented. Without this, the 20 event types
-    // terminate at the dashboard and the cognitive engine is a passive
-    // library that only responds to MCP tool queries.
-    //
-    // See `crates/vestige-mcp/src/cognitive_kernel.rs` (`mod autopilot`) for the routing table and
-    // `docs/VESTIGE_STATE_AND_PLAN.md` §15 for the architectural rationale.
     vestige_mcp::cognitive_kernel::spawn_autopilot(
         Arc::clone(&cognitive),
         Arc::clone(&storage),
         event_tx.clone(),
     );
 
-    // The dashboard starts here when VESTIGE_DASHBOARD_ENABLED is set, or
-    // later, when `vestige dashboard` asks this process through the attach
-    // endpoint (this process holds the store, so the CLI cannot open it).
     let dashboard = vestige_mcp::dashboard::DashboardOnDemand::new(
         Arc::clone(&storage),
         Arc::clone(&cognitive),
@@ -793,15 +592,13 @@ async fn serve() {
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(3927);
-        let dashboard = dashboard.clone();
+        let dash = dashboard.clone();
         tokio::spawn(async move {
-            match dashboard.ensure(dashboard_port).await {
+            match dash.ensure(dashboard_port).await {
                 Ok(_) => {
                     info!("Dashboard started with WebSocket + CognitiveEngine + shared event bus");
                 }
-                Err(e) => {
-                    warn!("Dashboard failed to start: {}", e);
-                }
+                Err(e) => warn!("Dashboard failed to start: {e}"),
             }
         });
     } else {
@@ -810,8 +607,6 @@ async fn serve() {
         );
     }
 
-    // Non-blocking boot prewarm: hydrate lexicons, GhostCurrent CircuitIndex, and GhostLink
-    // reflex caches in the background so Turn-1 hooks answer in milliseconds without stalling stdio.
     if std::env::var("VESTIGE_PREWARM").as_deref() != Ok("0") {
         let warm_storage = Arc::clone(&storage);
         tokio::task::spawn_blocking(move || {
@@ -819,17 +614,20 @@ async fn serve() {
             let _ = vestige_core::roget::conceptual_neighbors("init", 1);
             let _ = vestige_core::conceptnet::two_hop_neighbors("init", 1);
             let _ = vestige_core::wikidata::upward_containers("init", 1);
-            vestige_mcp::circuit_index::prewarm(&*warm_storage, vestige_core::DEFAULT_MEMORY_SCOPE);
+            vestige_mcp::circuit_index::prewarm(
+                warm_storage.as_ref(),
+                vestige_core::DEFAULT_MEMORY_SCOPE,
+            );
             let _ = vestige_mcp::strata_memory::ghostlink::reflex_line(
-                &*warm_storage,
+                warm_storage.as_ref(),
                 "UserPromptSubmit",
             );
-            let _ = vestige_mcp::strata_memory::ghostlink::reflex_line(&*warm_storage, "Stop");
+            let _ =
+                vestige_mcp::strata_memory::ghostlink::reflex_line(warm_storage.as_ref(), "Stop");
             info!("Background prewarm complete (lexicons, CircuitIndex, GhostLink reflex)");
         });
     }
 
-    // Start optional HTTP MCP transport for clients that need Streamable HTTP.
     if config.http_enabled {
         let http_storage = Arc::clone(&storage);
         let http_cognitive = Arc::clone(&cognitive);
@@ -854,23 +652,16 @@ async fn serve() {
                     )
                     .await
                     {
-                        warn!("HTTP transport failed to start: {}", e);
+                        warn!("HTTP transport failed to start: {e}");
                     }
                 });
             }
-            Err(e) => {
-                warn!(
-                    "Could not create auth token, HTTP transport disabled: {}",
-                    e
-                );
-            }
+            Err(e) => warn!("Could not create auth token, HTTP transport disabled: {e}"),
         }
     } else {
         info!("HTTP MCP transport disabled; set VESTIGE_HTTP_ENABLED=1 or pass --http to enable");
     }
 
-    // Other local clients attach here: one MCP session each, same storage,
-    // same cognitive engine, same event bus.
     let attach_point = {
         let storage = Arc::clone(&storage);
         let cognitive = Arc::clone(&cognitive);
@@ -891,38 +682,29 @@ async fn serve() {
             Ok(point) => Some(point),
             Err(e) => {
                 warn!(
-                    "Other Vestige clients cannot attach to this server ({}); they will wait for it to exit",
-                    e
+                    "Other Vestige clients cannot attach to this server ({e}); they will wait for it to exit"
                 );
                 None
             }
         }
     };
 
-    // Create MCP server with shared event channel for dashboard broadcasts
     let mut server = McpServer::new_with_events(storage, cognitive, event_tx);
     if config.control_plane {
         server = server.with_control_plane_authority();
     }
 
     info!("Starting MCP server on stdio...");
-
-    // Run the server: this process's own client, or the attached client this
-    // process took over when its owner went away.
     let result = match promoted {
         None => transport.run(server).await,
         Some(client) => client.serve(server).await,
     };
-    // Attached sessions outlive this process's own client: keep serving them,
-    // then stop accepting and retire the endpoint while still holding the lock.
+
     if let Some(point) = attach_point {
         point.close().await;
     }
     if let Err(e) = result {
-        error!("Server error: {}", e);
-        // Not `std::process::exit`: this runs on a runtime thread with the
-        // warm-up tasks possibly still inside ONNX Runtime, which is the state
-        // `leave_without_running_exit_handlers` documents. The status stays 1.
+        error!("Server error: {e}");
         leave_without_running_exit_handlers(1);
     }
 

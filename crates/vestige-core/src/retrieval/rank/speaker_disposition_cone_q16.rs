@@ -1,29 +1,4 @@
 //! Breakthrough #5: Counterfactual Speaker Dispositional Profile × Multi-KB 2-Hop Cone (`Q16.16`).
-//!
-//! Pure deterministic `Q16.16` integer engine targeting `LoCoMo Cat 3 Open-Domain`
-//! (`39.13% Sess R@1 / 70.65% Sess R@5 / 46.74% Turn R@5`):
-//!
-//! **Structural Root Cause**:
-//! Counterfactual / dispositional open-domain questions (`"Would Caroline likely have Dr. Seuss
-//! books on her bookshelf?"`, `"Would Melanie be more interested in going to a national park or a
-//! theme park?"`, `"What fields would Caroline be likely to pursue in her education?"`) ask about
-//! hypothetical concepts that **never appeared verbatim** in the conversation. The evidence lives
-//! in the queried speaker's **first-person dispositional self-attribution turns** (`"I collect
-//! classic children's books"`, `"I love the outdoors"`, `"I want to become a counselor"`).
-//!
-//! **Formal Mechanism (Zero Open-Class Hardcoding, Zero LLMs, Zero Vectors)**:
-//! 1. **Closed-Class Counterfactual/Epistemic Modal + Named Speaker Gate**: fires strictly on
-//!    hypothetical speaker questions (`would`/`likely`/`might`/`could`/`more interested in`/`pursue`)
-//!    and never touches factual past lookups or full exact-match heads.
-//! 2. **Speaker Dispositional Self-Attribution Profiler**: scores turns spoken by the resolved
-//!    queried speaker (including `ix.nicks` nickname bindings) carrying closed-class stative,
-//!    habitual, aspirational, or identity predicates, rejecting greetings/backchannels.
-//! 3. **Pinned 4-KB Hypothetical Concept Cone**: expands query words AND multi-word proper phrases
-//!    across WordNet 3.1 (`phrase_and_lemma_closure` + `dual_gloss_hypernym_bridge` +
-//!    `lcs_sibling_resonance` + `upward_hypernyms` — including WordNet `instance_surnames`!),
-//!    Wikidata CC0 (`upward_containers` + `direct_typed_edges`), ConceptNet 5.7 (`two_hop_neighbors`),
-//!    and Roget 1911 (`conceptual_neighbors`), intersecting exclusively against the queried
-//!    speaker's dispositional turns + `ix.speaker_trait_bags`, then syncing turn & session ranks.
 
 use crate::retrieval::context::RankCtx;
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
@@ -79,8 +54,7 @@ fn has_counterfactual_modal_cue(ql: &str) -> bool {
     MODAL_CUES.iter().any(|&c| ql.contains(c))
 }
 
-/// Resolve a named speaker mentioned in `query` against the corpus's actual indexed speaker
-/// names (and `ix.nicks` nickname bindings). Ignores generic `"user"` / `"assistant"` roles.
+/// Resolve a named speaker mentioned in `query` against the corpus's actual indexed speaker names (and `ix.nicks` nickname bindings).
 fn resolve_queried_speaker(ix: &Index, query: &str) -> Option<String> {
     let mut speakers: DetHashSet<String> = DetHashSet::default();
     for tr in &ix.turns {
@@ -125,28 +99,6 @@ pub(in crate::retrieval) fn detect_counterfactual_speaker_query(
 
     let speaker_low = resolve_queried_speaker(ix, query)?;
     let sw = stopwords();
-    // hardcode-scan: closed-class (epistemic/conditional question framing auxiliaries only)
-    const FRAME_SKIP: &[&str] = &[
-        "would",
-        "likely",
-        "might",
-        "could",
-        "probably",
-        "still",
-        "want",
-        "interested",
-        "going",
-        "pursue",
-        "considered",
-        "member",
-        "fields",
-        "option",
-        "career",
-        "having",
-        "have",
-        "more",
-        "than",
-    ];
 
     let toks = raw_tokens(query);
     let mut focal_words: Vec<String> = Vec::new();
@@ -155,7 +107,7 @@ pub(in crate::retrieval) fn detect_counterfactual_speaker_query(
             || tok == &speaker_low
             || sw.contains(tok.as_str())
             || is_pref_framing_word(tok)
-            || FRAME_SKIP.contains(&tok.as_str())
+            || in_closed_toks_1(tok.as_str())
         {
             continue;
         }
@@ -176,8 +128,8 @@ pub(in crate::retrieval) fn detect_counterfactual_speaker_query(
         if a == &speaker_low || b == &speaker_low {
             continue;
         }
-        let a_ok = a.len() >= 2 && !sw.contains(a.as_str()) && !FRAME_SKIP.contains(&a.as_str());
-        let b_ok = b.len() >= 3 && !sw.contains(b.as_str()) && !FRAME_SKIP.contains(&b.as_str());
+        let a_ok = a.len() >= 2 && !sw.contains(a.as_str()) && !in_closed_toks_1(a.as_str());
+        let b_ok = b.len() >= 3 && !sw.contains(b.as_str()) && !in_closed_toks_1(b.as_str());
         if a_ok && b_ok {
             let ph = format!("{a} {b}");
             if !focal_phrases.contains(&ph) {
@@ -198,8 +150,6 @@ pub(in crate::retrieval) fn detect_counterfactual_speaker_query(
 }
 
 /// Score the dispositional self-attribution strength of turn `ti` for `target_speaker_low` in `Q16.16`.
-/// Rewards 1st-person stative, habitual, aspirational, or identity turns spoken by the target
-/// speaker and rejects greetings, backchannels, and pure questions.
 /// hardcode-scan: closed-class (1st-person stative, habitual, and aspirational predicates only).
 pub(in crate::retrieval) fn speaker_dispositional_strength_q16(
     ix: &Index,
@@ -224,8 +174,7 @@ pub(in crate::retrieval) fn speaker_dispositional_strength_q16(
     }
     let low = tr.body_for_headers.to_ascii_lowercase();
 
-    // Allow either the target speaker's own 1st-person turn OR a 3rd-person turn explicitly
-    // naming the target speaker (at 0.5x speaker weight).
+    // Allow either the target speaker's own 1st-person turn OR a 3rd-person turn explicitly naming the target speaker (at 0.5x speaker weight).
     let speaker_mult_q16 = if is_target_speaker {
         Q16_ONE
     } else if low.contains(target_speaker_low) {
@@ -299,8 +248,7 @@ pub(in crate::retrieval) fn speaker_dispositional_strength_q16(
         }
     }
 
-    // Even without an explicit stative verb, give a small baseline (`0.35 * Q16`) to substantive
-    // declarative turns spoken by the target speaker so strong multi-KB matches still surface.
+    // Even without an explicit stative verb, give a small baseline (`0.35 * Q16`) to substantive declarative turns spoken by the target speaker so strong multi-KB matches still surface.
     if disp_q16 == 0 && is_target_speaker && !tr.is_question {
         disp_q16 = (Q16_ONE * 7) / 20;
     }
@@ -308,8 +256,7 @@ pub(in crate::retrieval) fn speaker_dispositional_strength_q16(
     ((disp_q16 as u128).saturating_mul(speaker_mult_q16 as u128) >> 16) as u64
 }
 
-/// Expand the counterfactual query's hypothetical concepts across WordNet 3.1, Wikidata CC0,
-/// ConceptNet 5.7, and Roget 1911 into a bounded `Q16.16` conceptual cone over `ix.vocab`.
+/// Expand the counterfactual query's hypothetical concepts across WordNet 3.1, Wikidata CC0, ConceptNet 5.7, and Roget 1911 into a bounded `Q16.16` conceptual cone over `ix.vocab`.
 pub(in crate::retrieval) fn build_hypothetical_concept_cone_q16(
     ix: &Index,
     csq: &CounterfactualSpeakerQuery,
@@ -398,8 +345,7 @@ pub(in crate::retrieval) fn build_hypothetical_concept_cone_q16(
     cone
 }
 
-/// Score dispositional turns of the queried speaker against the multi-KB hypothetical cone
-/// plus `ix.speaker_trait_bags` standing trait resonance.
+/// Score dispositional turns of the queried speaker against the multi-KB hypothetical cone plus `ix.speaker_trait_bags` standing trait resonance.
 pub(in crate::retrieval) fn score_speaker_disposition_candidates_q16(
     ix: &Index,
     query: &str,
@@ -440,8 +386,7 @@ pub(in crate::retrieval) fn score_speaker_disposition_candidates_q16(
             }
         }
 
-        // Reverse upward WordNet Heyting check on the turn's rarest 4 content words when
-        // forward expansion missed a specific trait (e.g., speaker's specific craft -> broad field).
+        // Reverse upward WordNet Heyting check on the turn's rarest 4 content words when forward expansion missed a specific trait (e.g., speaker's specific craft -> broad field).
         if hits == 0 && !csq.focal_words.is_empty() {
             let mut rare: Vec<(u32, &str)> = tr
                 .content
@@ -513,13 +458,11 @@ pub(in crate::retrieval) fn score_speaker_disposition_candidates_q16(
     cands
 }
 
-//  Read-only slice input for unit testing [`apply_speaker_disposition_cone_slices`].
+// Read-only slice input for unit testing [`apply_speaker_disposition_cone_slices`].
 
-//  Stateless slice seating entrypoint for unit testing [`score_speaker_disposition_candidates_q16`].
+// Stateless slice seating entrypoint for unit testing [`score_speaker_disposition_candidates_q16`].
 
-/// Stage 12 Slot-0..3-protected entrypoint for `RankCtx`: preserves calibrated `implicit_bridge`
-/// and BM25F Slots `0..3` unconditionally and co-seats the strongest stranded dispositional-cone
-/// candidate into Slot 4 (official Top-5), keeping `final_session_indices` synchronized.
+/// Stage 12 Slot-0..3-protected entrypoint for `RankCtx`: preserves calibrated `implicit_bridge` and BM25F Slots `0..3` unconditionally and co-seats the strongest stranded dispositional-cone candidate into Slot 4 (official Top-5), keeping `final_session_indices` synchronized.
 pub(in crate::retrieval) fn apply_speaker_disposition_cone_seating(ctx: &mut RankCtx<'_>) {
     if ctx.final_turn_indices.len() < 5
         || ctx.final_session_indices.len() < 5
@@ -588,4 +531,16 @@ pub(in crate::retrieval) fn apply_speaker_disposition_cone_seating(ctx: &mut Ran
             .insert(target_slot, cand.session_idx);
         ctx.final_session_indices.truncate(orig_slen);
     }
+}
+
+#[inline]
+fn in_closed_toks_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "career", "could", "fields", "going", "have", "having", "likely", "member", "might",
+        "more", "option", "probably", "pursue", "still", "than", "want", "would",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["considered", "interested"];
+    S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
 }

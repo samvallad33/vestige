@@ -1,14 +1,4 @@
-//! Deterministic Topic-Thread Retriever & Retroactive Salience Backfill (RSB)
-//! for chronological event-ordering queries.
-//!
-//! Grounded in:
-//! - Allen (1983) interval algebra & Pustejovsky et al. (2003) TimeML,
-//! - Barzilay & Lapata (2008) entity-grid local coherence,
-//! - Chambers & Jurafsky (2008) PPMI narrative event chains,
-//! - Josselyn & Frankland (2018) / Rashid et al. (2016) Retroactive Salience Backfill (RSB),
-//! - Lin & Bilmes (2011) concave day-bucket diversity & temporal-span facility location.
-//!
-//! Pure `Q16.16` integer arithmetic. Zero floats, zero embeddings, zero topic wordlists.
+//! Deterministic Topic-Thread Retriever & Retroactive Salience Backfill (RSB) for chronological event-ordering queries.
 
 use std::collections::BTreeMap;
 
@@ -34,8 +24,7 @@ pub(in crate::retrieval) struct ThreadSessionNode {
     pub(in crate::retrieval) rsb_antecedents: Vec<usize>,
 }
 
-/// Deterministic bipartite Entity <-> Session Personalized PageRank (8 power iterations)
-/// seeded strictly on the highest-IC query entities `seed_entities_q16`.
+/// Deterministic bipartite Entity <-> Session Personalized PageRank (8 power iterations) seeded strictly on the highest-IC query entities `seed_entities_q16`.
 pub(in crate::retrieval) fn bipartite_entity_session_ppr_q16(
     nodes: &[ThreadSessionNode],
     seed_entities_q16: &BTreeMap<u32, u64>,
@@ -161,9 +150,7 @@ pub(in crate::retrieval) fn bipartite_entity_session_ppr_q16(
     s_out
 }
 
-/// Retroactive Salience Backfill (Josselyn & Frankland 2018; Rashid et al. 2016):
-/// Propagates salience backward from later high-scoring sessions `s_j` (`t_j > t_i`)
-/// to earlier weak-lexical sessions `s_i` linked via shared rare entities or causal/RSB arcs.
+/// Retroactive Salience Backfill (Josselyn & Frankland 2018; Rashid et al. 2016): Propagates salience backward from later high-scoring sessions `s_j` (`t_j > t_i`) to earlier weak-lexical sessions `s_i` linked via shared rare entities or causal/RSB arcs.
 pub(in crate::retrieval) fn apply_rsb_retroactive_backfill_q16(
     nodes: &[ThreadSessionNode],
     scores_q16: &mut BTreeMap<usize, u64>,
@@ -233,9 +220,7 @@ pub(in crate::retrieval) fn apply_rsb_retroactive_backfill_q16(
     }
 }
 
-/// Select `k` sessions maximizing concave day-bucket diversity (`sqrt` per day bucket)
-/// so picks spread across distinct narrative epochs instead of clustering on one day,
-/// then sort the selected set chronologically by ascending `session_ts`.
+/// Select `k` sessions maximizing concave day-bucket diversity (`sqrt` per day bucket) so picks spread across distinct narrative epochs instead of clustering on one day, then sort the selected set chronologically by ascending `session_ts`.
 pub(in crate::retrieval) fn select_and_order_topic_thread_q16(
     nodes: &[ThreadSessionNode],
     seed_entities_q16: &BTreeMap<u32, u64>,

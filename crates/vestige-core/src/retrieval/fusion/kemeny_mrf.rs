@@ -1,9 +1,4 @@
-//! Zero-float `Q16.16` integer session consensus voter combining:
-//! - Shtok, Kurland & Carmel (ACM TOIS 2012) Normalized Query Commitment (`NQC`) dispersion gate,
-//! - Metzler & Croft (SIGIR 2005) Sequential Dependence Model (`#1` ordered + `#uw8` unordered cliques),
-//! - Lv & Zhai (SIGIR 2009) Positional Language Model (`PLM`) triangular proximity kernel,
-//! - Tao & Zhai (SIGIR 2007) IC-weighted Minimum-Cover Span (`MinCover`),
-//! - Dwork, Kumar, Naor & Sivakumar (WWW 2001) exact Kemeny-Young rank aggregation (`5! = 120`).
+//! Zero-float `Q16.16` integer session consensus voter combining: - Shtok, Kurland & Carmel (ACM TOIS 2012) Normalized Query Commitment (`NQC`) dispersion gate, - Metzler & Croft (SIGIR 2005) Sequential Dependence Model (`#1` ordered + `#uw8` unordered cliques), - Lv & Zhai (SIGIR 2009) Positional Language Model (`PLM`) triangular proximity kernel, - Tao & Zhai (SIGIR 2007) IC-weighted Minimum-Cover Span (`MinCover`), - Dwork, Kumar, Naor & Sivakumar (WWW 2001) exact Kemeny-Young rank aggregation (`5! = 120`).
 
 use crate::retrieval::*;
 
@@ -292,8 +287,7 @@ pub(in crate::retrieval) fn score_session_mrf_plm_mincover_q16(
         .saturating_add(best_span_score_q16)
 }
 
-/// Shtok et al. (2012) integer squared-NQC confidence lock: returns `true` when `#1` has a crisp
-/// high-dispersion peak AND dominates `#2` by `>= 4:3` with maximal exact query-IC coverage.
+/// Shtok et al. (2012) integer squared-NQC confidence lock: returns `true` when `#1` has a crisp high-dispersion peak AND dominates `#2` by `>= 4:3` with maximal exact query-IC coverage.
 pub fn nqc_locks_incumbent(sight_q16: &[u64], exact_ic_q16: &[u64]) -> bool {
     if sight_q16.len() < MIN_SESSIONS_FOR_CONSENSUS || sight_q16[0] == 0 {
         return false;

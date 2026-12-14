@@ -1,4 +1,4 @@
-//! Storage Module — backend-agnostic memory store contracts and types.
+//! Backend-agnostic memory store contracts and types.
 
 mod contracts;
 mod memory_store;
@@ -16,21 +16,19 @@ pub use contracts::{
     commit_sha_of, private_evidence_digest, replay_evidence_slot, replay_idempotency_key,
     replay_policy_digest,
 };
-pub use signing_seed::load_receipt_signing_seed;
-pub use types::*;
-
 pub use memory_store::{
     ClassificationResult, Domain, HealthStatus, LocalMemoryStore, MemoryEdge, MemoryRecord,
     MemoryStore, MemoryStoreError, MemoryStoreResult, MemoryStoreSend, ModelSignature,
     SchedulingState, SearchQuery, SearchResult, StoreStats,
 };
+pub use signing_seed::load_receipt_signing_seed;
+pub use types::*;
 
 #[derive(Debug, thiserror::Error)]
 #[error("built without legacy-sqlite; STRATA default lands in the next merge")]
 pub struct LegacySqliteDisabled;
 
 pub type Storage = dyn MemoryStore;
-
 pub const DEFAULT_MEMORY_SCOPE: &str = "user";
 pub const ACCESS_LOG_RETENTION_DAYS: i64 = 90;
 
@@ -49,8 +47,7 @@ pub fn install_open_storage_hook(hook: OpenStorageHook) {
 pub fn open_storage(
     path: Option<std::path::PathBuf>,
 ) -> std::result::Result<std::sync::Arc<dyn MemoryStore>, LegacySqliteDisabled> {
-    if let Some(hook) = OPEN_STORAGE_HOOK.get() {
-        return hook(path);
-    }
-    Err(LegacySqliteDisabled)
+    OPEN_STORAGE_HOOK
+        .get()
+        .map_or(Err(LegacySqliteDisabled), |hook| hook(path))
 }

@@ -1,36 +1,10 @@
-//! Redmine connector (#57).
-//!
-//! Indexes a Redmine project's issues + journals (comments and status/assignment
-//! history) into source-aware Vestige memories so an investigative agent can
-//! search and reason over years of ticket history **offline**, **semantically**,
-//! and **cited back to the canonical issue URL**. Redmine stays the system of
-//! record; Vestige indexes, connects, retrieves, and links back.
-//!
-//! ## Incremental sync (per the connector sync contract)
-//!
-//! Redmine's REST API has three traps this connector handles explicitly (all
-//! confirmed against the official wiki + canonical defects):
-//!
-//! - **`status_id=*` is mandatory.** The list endpoint returns *open issues
-//!   only* by default, so without it closing an issue looks like a deletion and
-//!   closed issues are never synced (Defect #19088). We pass it on both the
-//!   incremental pull and the reconcile enumeration.
-//! - **`include=journals` is silently ignored on the list endpoint.** Journals
-//!   come back only on the per-issue detail endpoint `GET /issues/{id}.json`
-//!   (Defect #35242), so each changed issue costs one extra round-trip.
-//! - **Filter operators must be hex-encoded** in the compact form
-//!   (`updated_on=>=…` → `updated_on=%3E%3D…`). We build the query with
-//!   `reqwest`'s `.query(&[…])` and pass the raw `>=…` value so it is encoded
-//!   exactly once (no double-encoding).
-//!
-//! `sort=updated_on:asc` pages forward in cursor order so a mid-run interruption
-//! resumes safely; the `since = cursor − overlap` window + the `content_hash`
-//! no-op make the re-scan free. Redmine has no deletion feed, so deletions are
-//! reconciled out-of-band via [`list_live_ids`](Connector::list_live_ids).
+//! Incremental Redmine Issues + Journals connector.
 
-use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{Deserialize, de::DeserializeOwned};
 use std::fmt::Write as _;
+use std::net::IpAddr;
+use std::time::Duration;
 
 use super::{
     Connector, ConnectorError, ConnectorResult, FetchPage, NormalizedRecord, content_hash,
@@ -43,21 +17,12 @@ const PAGE_LIMIT: u32 = 100;
 /// Configuration for a Redmine connector instance bound to one project.
 #[derive(Clone)]
 pub struct RedmineConfig {
-    /// Base URL of the Redmine instance, e.g. `https://redmine.example.com`.
     pub base_url: String,
-    /// Project identifier to scope the sync to. May be the numeric id or the
-    /// project identifier slug — used as `project_id` and stored as
-    /// `source_project`. (Note: Redmine's `project_id` list filter wants the
-    /// numeric id; the slug works as the human-readable scope label.)
     pub project: String,
-    /// API access key. Optional only if the instance allows anonymous REST.
     pub api_key: Option<String>,
-    /// Max journals to fold into one issue memory (defense against huge threads).
     pub max_journals: usize,
 }
 
-// Manual Debug that NEVER prints the api_key — a derived Debug would leak the
-// credential into any `{:?}` log line or panic message.
 impl std::fmt::Debug for RedmineConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedmineConfig")
@@ -84,13 +49,12 @@ impl RedmineConfig {
         self
     }
 
-    /// Base URL with any trailing slash removed.
     fn root(&self) -> String {
         self.base_url.trim_end_matches('/').to_string()
     }
 }
 
-/// A Redmine connector bound to one project.
+/// Redmine connector bound to one project.
 pub struct RedmineConnector {
     config: RedmineConfig,
     scope: String,
@@ -105,59 +69,46 @@ impl RedmineConnector {
         if config.project.trim().is_empty() {
             return Err(ConnectorError::Config("project is required".to_string()));
         }
-        // SSRF guard: require http(s) and reject internal/reserved hosts so a
-        // misconfigured/hostile base_url cannot point the authenticated client at
-        // localhost, link-local metadata endpoints (169.254.169.254), or private
-        // ranges. Gated off only when explicitly allowed (for local tests).
-        match reqwest::Url::parse(&config.root()) {
-            Ok(url) => {
-                let scheme = url.scheme();
-                if scheme != "http" && scheme != "https" {
+        let url = reqwest::Url::parse(&config.root()).map_err(|_| {
+            ConnectorError::Config(format!("base_url is not a valid URL: {}", config.base_url))
+        })?;
+        let scheme = url.scheme();
+        if scheme != "http" && scheme != "https" {
+            return Err(ConnectorError::Config(format!(
+                "base_url scheme must be http or https, got {scheme}"
+            )));
+        }
+        if std::env::var("VESTIGE_ALLOW_PRIVATE_CONNECTOR_HOSTS").is_err() {
+            let host = url
+                .host_str()
+                .ok_or_else(|| ConnectorError::Config("base_url has no host".to_string()))?;
+            let host_clean = host.trim_start_matches('[').trim_end_matches(']');
+            if host_clean.eq_ignore_ascii_case("localhost") {
+                return Err(ConnectorError::Config(
+                    "base_url host localhost is blocked (SSRF guard)".to_string(),
+                ));
+            }
+            if let Ok(ip) = host_clean.parse::<IpAddr>() {
+                let reserved = match ip {
+                    IpAddr::V4(v4) => {
+                        v4.is_loopback()
+                            || v4.is_private()
+                            || v4.is_link_local()
+                            || v4.is_unspecified()
+                    }
+                    IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+                };
+                if reserved {
                     return Err(ConnectorError::Config(format!(
-                        "base_url scheme must be http or https, got {scheme}"
+                        "base_url host {ip} is a reserved/internal address (SSRF guard)"
                     )));
                 }
-                if std::env::var("VESTIGE_ALLOW_PRIVATE_CONNECTOR_HOSTS").is_err() {
-                    let host = url.host_str().ok_or_else(|| {
-                        ConnectorError::Config("base_url has no host".to_string())
-                    })?;
-                    let host_clean = host.trim_start_matches('[').trim_end_matches(']');
-                    if host_clean.eq_ignore_ascii_case("localhost") {
-                        return Err(ConnectorError::Config(
-                            "base_url host localhost is blocked (SSRF guard)".to_string(),
-                        ));
-                    }
-                    if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
-                        let reserved = match ip {
-                            std::net::IpAddr::V4(v4) => {
-                                v4.is_loopback()
-                                    || v4.is_private()
-                                    || v4.is_link_local()
-                                    || v4.is_unspecified()
-                            }
-                            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-                        };
-                        if reserved {
-                            return Err(ConnectorError::Config(format!(
-                                "base_url host {ip} is a reserved/internal address (SSRF guard)"
-                            )));
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                return Err(ConnectorError::Config(format!(
-                    "base_url is not a valid URL: {}",
-                    config.base_url
-                )));
             }
         }
         let client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            // Bounded hangs: without explicit timeouts a stalled connection
-            // blocks the sync — and the MCP tool call — forever.
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| ConnectorError::Transport(e.to_string()))?;
         let scope = config.project.clone();
@@ -171,16 +122,30 @@ impl RedmineConnector {
     fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let req = req.header("Accept", "application/json");
         match &self.config.api_key {
-            // The key goes in the header (not the URL) so it stays out of proxy
-            // and access logs.
             Some(k) => req.header("X-Redmine-API-Key", k),
             None => req,
         }
     }
 
-    /// Map a non-success response into a connector error that names the exact
-    /// failing call (`GET {url}`) plus the status, so a user seeing "source
-    /// error (403)" knows WHICH request was denied and why.
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        params: &[(&str, String)],
+    ) -> ConnectorResult<T> {
+        let resp = self
+            .auth(self.client.get(url))
+            .query(params)
+            .send()
+            .await
+            .map_err(|e| ConnectorError::Transport(format!("GET {url}: {e}")))?;
+        if let Some(err) = Self::classify_status(&resp, url) {
+            return Err(err);
+        }
+        resp.json()
+            .await
+            .map_err(|e| ConnectorError::Transport(format!("GET {url}: decode failed: {e}")))
+    }
+
     fn classify_status(resp: &reqwest::Response, url: &str) -> Option<ConnectorError> {
         let status = resp.status();
         if status.is_success() {
@@ -192,12 +157,10 @@ impl RedmineConnector {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
-                .map(std::time::Duration::from_secs);
+                .map(Duration::from_secs);
             return Some(ConnectorError::RateLimited(retry));
         }
         let message = match status.as_u16() {
-            // A valid key against an instance with REST disabled 401/403s; make
-            // that distinguishable from "no results".
             401 | 403 => {
                 "unauthorized — check REDMINE_API_KEY and that the instance has the REST API enabled (Administration → Settings → API)"
                     .to_string()
@@ -213,34 +176,19 @@ impl RedmineConnector {
         })
     }
 
-    /// Fetch the journals + relations for one issue (the detail endpoint —
-    /// journals are not returned on the list endpoint).
     async fn fetch_detail(&self, issue_id: u64) -> ConnectorResult<RawIssue> {
-        let url = format!("{}/issues/{}.json", self.config.root(), issue_id);
-        let resp = self
-            .auth(self.client.get(&url))
-            .query(&[("include", "journals,relations")])
-            .send()
-            .await
-            .map_err(|e| ConnectorError::Transport(format!("GET {url}: {e}")))?;
-        if let Some(err) = Self::classify_status(&resp, &url) {
-            return Err(err);
-        }
-        let wrapper: IssueWrapper = resp
-            .json()
-            .await
-            .map_err(|e| ConnectorError::Transport(format!("GET {url}: decode failed: {e}")))?;
+        let url = format!("{}/issues/{issue_id}.json", self.config.root());
+        let wrapper: IssueWrapper = self
+            .get_json(&url, &[("include", "journals,relations".to_string())])
+            .await?;
         Ok(wrapper.issue)
     }
 
-    /// Fold a raw issue (with journals) into one normalized memory record.
     fn normalize(&self, issue: &RawIssue) -> NormalizedRecord {
         let status_name = issue.status.as_ref().map(|s| s.name.clone());
         let tracker_name = issue.tracker.as_ref().map(|t| t.name.clone());
         let author = issue.author.as_ref().map(|a| a.name.clone());
 
-        // Journals sorted by id for a stable order + stable hash. Keep notes
-        // and field changes so status/assignment history remains searchable.
         let mut journals: Vec<&RawJournal> = issue
             .journals
             .iter()
@@ -249,16 +197,10 @@ impl RedmineConnector {
             })
             .collect();
         journals.sort_by_key(|j| j.id);
-        // Keep the NEWEST max_journals, not the oldest: on a capped thread the
-        // latest activity is what signals the record changed. Truncating from the
-        // front (keeping oldest) meant new comments were dropped, the content_hash
-        // never moved, and the memory never re-indexed with fresh activity.
         if journals.len() > self.config.max_journals {
-            let drop = journals.len() - self.config.max_journals;
-            journals.drain(0..drop);
+            journals.drain(0..(journals.len() - self.config.max_journals));
         }
 
-        // Human-readable content.
         let mut content = format!("[{}#{}] {}\n", self.scope, issue.id, issue.subject);
         if let Some(s) = &status_name {
             let _ = writeln!(content, "Status: {s}");
@@ -290,16 +232,15 @@ impl RedmineConnector {
                 );
             }
         }
-        if !issue.relations.is_empty() {
+        let mut sorted_relations: Vec<&RawRelation> = issue.relations.iter().collect();
+        sorted_relations.sort_by_key(|r| r.id);
+        if !sorted_relations.is_empty() {
             content.push_str("\n\nRelations:");
-            let mut relations: Vec<&RawRelation> = issue.relations.iter().collect();
-            relations.sort_by_key(|r| r.id);
-            for relation in relations {
+            for relation in &sorted_relations {
                 let related = relation.related_issue_id(issue.id);
                 let _ = write!(
                     content,
-                    "\n- #{} ({})",
-                    related,
+                    "\n- #{related} ({})",
                     relation.relation_type.as_deref().unwrap_or("relates")
                 );
                 if let Some(delay) = relation.delay {
@@ -308,9 +249,6 @@ impl RedmineConnector {
             }
         }
 
-        // Stable content hash — meaning only, never the cursor (`updated_on`) or
-        // volatile counts. Journals and relations contribute stable fields in id
-        // order.
         let journals_blob = journals
             .iter()
             .map(|j| {
@@ -329,31 +267,27 @@ impl RedmineConnector {
                     .collect::<Vec<_>>()
                     .join("\u{1e}");
                 format!(
-                    "{}:{}:{}",
+                    "{}:{}:{details}",
                     j.id,
-                    j.notes.as_deref().unwrap_or("").trim(),
-                    details
+                    j.notes.as_deref().unwrap_or("").trim()
                 )
             })
             .collect::<Vec<_>>()
             .join("\u{1f}");
-        let relations_blob = {
-            let mut relations: Vec<&RawRelation> = issue.relations.iter().collect();
-            relations.sort_by_key(|r| r.id);
-            relations
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{}:{}:{}:{}",
-                        r.id,
-                        r.issue_id.unwrap_or_default(),
-                        r.issue_to_id.unwrap_or_default(),
-                        r.relation_type.as_deref().unwrap_or("")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\u{1f}")
-        };
+        let relations_blob = sorted_relations
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}:{}:{}:{}",
+                    r.id,
+                    r.issue_id.unwrap_or_default(),
+                    r.issue_to_id.unwrap_or_default(),
+                    r.relation_type.as_deref().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+
         let id_str = issue.id.to_string();
         let status_id_str = issue.status.as_ref().map_or_default(|s| s.id.to_string());
         let tracker_id_str = issue.tracker.as_ref().map_or_default(|t| t.id.to_string());
@@ -370,8 +304,6 @@ impl RedmineConnector {
             ("relations", &relations_blob),
         ]);
 
-        // Tags, lowercased — `tag_prefix` matching is case-sensitive, and
-        // Redmine status/tracker names are mixed-case.
         let mut tags = vec!["redmine".to_string(), "issue".to_string()];
         if let Some(s) = &status_name {
             tags.push(format!("status:{}", s.to_lowercase()));
@@ -425,53 +357,24 @@ impl Connector for RedmineConnector {
         since: Option<DateTime<Utc>>,
         cursor: Option<String>,
     ) -> ConnectorResult<FetchPage> {
-        // The cursor carries the next offset (Redmine pages by offset, not an
-        // opaque url). First page = offset 0.
         let offset: u32 = cursor.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0);
-
         let url = format!("{}/issues.json", self.config.root());
-        let limit_str = PAGE_LIMIT.to_string();
-        let offset_str = offset.to_string();
-        // Build params; reqwest percent-encodes each value exactly once, so we
-        // pass the RAW `>=…` operator (it becomes %3E%3D on the wire). Do not
-        // pre-encode here or it would be double-encoded.
-        let mut params: Vec<(&str, String)> = vec![
+        let mut params = vec![
             ("status_id", "*".to_string()),
             ("sort", "updated_on:asc".to_string()),
             ("project_id", self.config.project.clone()),
-            ("limit", limit_str),
-            ("offset", offset_str),
+            ("limit", PAGE_LIMIT.to_string()),
+            ("offset", offset.to_string()),
         ];
         if let Some(s) = since {
-            let since_z = s.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-            params.push(("updated_on", format!(">={since_z}")));
+            params.push((
+                "updated_on",
+                format!(">={}", s.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            ));
         }
 
-        let resp = self
-            .auth(self.client.get(&url))
-            .query(&params)
-            .send()
-            .await
-            .map_err(|e| ConnectorError::Transport(format!("GET {url}: {e}")))?;
-        if let Some(err) = Self::classify_status(&resp, &url) {
-            return Err(err);
-        }
-        let page: IssueListResponse = resp
-            .json()
-            .await
-            .map_err(|e| ConnectorError::Transport(format!("GET {url}: decode failed: {e}")))?;
-
-        // Per-issue detail fetch for journals (list endpoint omits them).
-        //
-        // A detail-fetch failure must NOT silently fall back to the journal-less
-        // list summary: that persists a record with incomplete content and the
-        // WRONG content_hash, and because the offset cursor still advances past
-        // it, the issue is never revisited — a permanent silent gap. Instead we
-        // abort the page with the transport error. The driver returns without
-        // advancing the persisted cursor (fetch_updated is called with `?`), so
-        // the next run re-fetches this same window; the idempotent upsert makes
-        // reprocessing safe once the detail endpoint recovers.
-        let mut records = Vec::new();
+        let page: IssueListResponse = self.get_json(&url, &params).await?;
+        let mut records = Vec::with_capacity(page.issues.len());
         for summary in &page.issues {
             let detailed = self.fetch_detail(summary.id).await.map_err(|e| {
                 ConnectorError::Transport(format!(
@@ -482,62 +385,41 @@ impl Connector for RedmineConnector {
             records.push(self.normalize(&detailed));
         }
 
-        // Advance the offset cursor until we've walked total_count.
         let next_offset =
             offset.saturating_add(u32::try_from(page.issues.len()).unwrap_or(u32::MAX));
-        let next_cursor = if u64::from(next_offset) < page.total_count && !page.issues.is_empty() {
-            Some(next_offset.to_string())
-        } else {
-            None
-        };
+        let next_cursor = (u64::from(next_offset) < page.total_count && !page.issues.is_empty())
+            .then(|| next_offset.to_string());
 
         Ok(FetchPage {
             records,
             next_cursor,
-            // The Redmine page aborts on a detail-fetch failure (a journal-less
-            // record would persist a wrong hash AND the offset cursor would
-            // advance past it), so nothing is ever soft-skipped here.
             skipped: Vec::new(),
         })
     }
 
     async fn list_live_ids(&self) -> ConnectorResult<Option<Vec<String>>> {
         const MAX_PAGES: u32 = 10_000;
-        // Enumerate all issue ids (open AND closed) for the reconcile pass.
-        // status_id=* is mandatory here too, or closed issues read as deleted.
+        let url = format!("{}/issues.json", self.config.root());
         let mut ids = Vec::new();
-        // u64 offset (a u32 could wrap on a huge/compromised total_count, turning
-        // the loop infinite + allocating unboundedly). Also hard-cap pages.
         let mut offset: u64 = 0;
         let mut pages = 0u32;
         loop {
-            let url = format!("{}/issues.json", self.config.root());
-            let resp = self
-                .auth(self.client.get(&url))
-                .query(&[
-                    ("status_id", "*".to_string()),
-                    ("project_id", self.config.project.clone()),
-                    ("limit", PAGE_LIMIT.to_string()),
-                    ("offset", offset.to_string()),
-                ])
-                .send()
-                .await
-                .map_err(|e| ConnectorError::Transport(format!("GET {url}: {e}")))?;
-            if let Some(err) = Self::classify_status(&resp, &url) {
-                return Err(err);
-            }
-            let page: IssueListResponse = resp
-                .json()
-                .await
-                .map_err(|e| ConnectorError::Transport(format!("GET {url}: decode failed: {e}")))?;
+            let page: IssueListResponse = self
+                .get_json(
+                    &url,
+                    &[
+                        ("status_id", "*".to_string()),
+                        ("project_id", self.config.project.clone()),
+                        ("limit", PAGE_LIMIT.to_string()),
+                        ("offset", offset.to_string()),
+                    ],
+                )
+                .await?;
             if page.issues.is_empty() {
                 break;
             }
-            for issue in &page.issues {
-                ids.push(issue.id.to_string());
-            }
-            let new_offset = offset + page.issues.len() as u64;
-            // Defensive: a non-advancing page would loop forever.
+            ids.extend(page.issues.iter().map(|i| i.id.to_string()));
+            let new_offset = offset + u64::try_from(page.issues.len()).unwrap_or(u64::MAX);
             if new_offset <= offset {
                 break;
             }
@@ -550,10 +432,6 @@ impl Connector for RedmineConnector {
         Ok(Some(ids))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Raw Redmine API shapes (only the fields we use)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct IssueListResponse {
@@ -593,7 +471,6 @@ struct RawIssue {
     relations: Vec<RawRelation>,
 }
 
-/// Redmine `{id, name}` reference (status, tracker, priority, user, …).
 #[derive(Debug, Clone, Deserialize)]
 struct NamedRef {
     #[serde(default)]

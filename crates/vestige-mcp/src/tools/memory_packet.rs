@@ -1,10 +1,6 @@
 //! Read-only packets for local lifecycle hooks.
-//!
-//! A prompt is ranked by exact-token BM25 over stored memory text. An empty
-//! prompt (session open, no words yet) still returns the highest-salience
-//! records. Full record text is packed into about 3_000 tokens. A prompt that
-//! names a recorded person does not pull in a different person's records.
-use chrono::{Datelike, Days, NaiveDate, Weekday};
+
+use chrono::{Datelike, Days, NaiveDate, Utc, Weekday};
 use daachorse::DoubleArrayAhoCorasick;
 use rapidhash::HashMapExt;
 use rapidhash::fast::RapidHashMap;
@@ -12,20 +8,31 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use vestige_core::{KnowledgeNode, RerankProvider, Storage};
+use vestige_core::retrieval::{Params, Query, RetrievalEngine, Session, Turn, TurnLink};
+use vestige_core::{KnowledgeNode, RerankCandidate, RerankProvider, RerankRequest, Storage};
 
 use super::lexical::{self, HOOK_CHAR_BUDGET};
 
-/// Stores with at most this many live nodes run the full cached `RetrievalEngine`
-/// directly; larger stores use the O(1) inverted posting index to pre-filter a
-/// sharp deterministic working set before running the exact frozen v7.1 engine.
 const FULL_ENGINE_NODE_CAP: usize = 256;
-/// Maximum candidate nodes passed into the frozen v7.1 engine for large stores.
 const PREFILTER_CANDIDATE_CAP: usize = 160;
-/// Cap individual turn text fed into the ranking engine for large stores so
-/// multi-KB auto-commit diff dumps never stall hook latency. Returned packets
-/// still carry full stored `node.content`.
 const LARGE_STORE_TURN_CHAR_CAP: usize = 1_600;
+const IDENTITY_PREFIXES: &[&str] = &["person:", "place:", "food:", "file:", "service:", "symbol:"];
+const MONTHS: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+type EntitySurface = (String, String, String, Option<String>, Option<String>);
 
 #[derive(Clone)]
 struct PacketSnapshot {
@@ -35,7 +42,7 @@ struct PacketSnapshot {
     receipts: Arc<Vec<Value>>,
     receipts_by_memory: Arc<RapidHashMap<String, Vec<usize>>>,
     has_temporal_bounds: bool,
-    links_by_source: Arc<HashMap<String, Vec<vestige_core::retrieval::TurnLink>>>,
+    links_by_source: Arc<HashMap<String, Vec<TurnLink>>>,
     entity_tags: Arc<Vec<String>>,
     person_tags: Arc<Vec<String>>,
     entity_ac: Option<Arc<DoubleArrayAhoCorasick<u32>>>,
@@ -47,7 +54,7 @@ struct PacketSnapshot {
     doc_len: Arc<Vec<u32>>,
     avg_dl: f32,
     standing_idx: Arc<Vec<usize>>,
-    full_retrieval: Option<Arc<vestige_core::retrieval::RetrievalEngine>>,
+    full_retrieval: Option<Arc<RetrievalEngine>>,
 }
 
 struct CachedPacketSnapshot {
@@ -71,9 +78,10 @@ fn is_standing_node(node: &KnowledgeNode) -> bool {
 
 fn truncate_turn_text(text: &str, max_chars: usize) -> String {
     if text.len() <= max_chars {
-        return text.to_string();
+        text.to_string()
+    } else {
+        text.chars().take(max_chars).collect()
     }
-    text.chars().take(max_chars).collect()
 }
 
 fn is_prefilter_stopword(tok: &str) -> bool {
@@ -279,9 +287,7 @@ fn tokenize_for_prefilter(text: &str) -> Vec<String> {
     let mut cur = String::new();
     for ch in text.chars() {
         if ch.is_alphanumeric() || ch == '_' {
-            for lc in ch.to_lowercase() {
-                cur.push(lc);
-            }
+            cur.extend(ch.to_lowercase());
         } else if !cur.is_empty() {
             if cur.len() >= 2 && !is_prefilter_stopword(&cur) {
                 out.push(std::mem::take(&mut cur));
@@ -323,10 +329,10 @@ fn u64_to_f32(v: u64) -> f32 {
 fn build_retrieval_engine_subset(
     nodes: &[KnowledgeNode],
     indices: &[usize],
-    links_by_source: &HashMap<String, Vec<vestige_core::retrieval::TurnLink>>,
+    links_by_source: &HashMap<String, Vec<TurnLink>>,
     char_cap: Option<usize>,
-) -> vestige_core::retrieval::RetrievalEngine {
-    let mut by_day: BTreeMap<String, (i64, Vec<vestige_core::retrieval::Turn>)> = BTreeMap::new();
+) -> RetrievalEngine {
+    let mut by_day: BTreeMap<String, (i64, Vec<Turn>)> = BTreeMap::new();
     for &idx in indices {
         let Some(node) = nodes.get(idx) else {
             continue;
@@ -336,30 +342,29 @@ fn build_retrieval_engine_subset(
         let role = if node.tags.iter().any(|t| {
             t.eq_ignore_ascii_case("assistant") || t.eq_ignore_ascii_case("role:assistant")
         }) {
-            "assistant".to_string()
+            "assistant"
         } else if node
             .tags
             .iter()
             .any(|t| t.eq_ignore_ascii_case("system") || t.eq_ignore_ascii_case("role:system"))
         {
-            "system".to_string()
+            "system"
         } else {
-            "user".to_string()
-        };
-        let base_text = match char_cap {
-            Some(cap) => truncate_turn_text(&node.content, cap),
-            None => node.content.clone(),
-        };
+            "user"
+        }
+        .to_string();
+        let base_text = char_cap.map_or_else(
+            || node.content.clone(),
+            |cap| truncate_turn_text(&node.content, cap),
+        );
         let content = if node.tags.is_empty() {
             base_text
         } else {
-            format!("{} [{}]", base_text, node.tags.join(" "))
+            format!("{base_text} [{}]", node.tags.join(" "))
         };
         let entry = by_day.entry(day).or_insert_with(|| (ts, Vec::new()));
-        if ts > entry.0 {
-            entry.0 = ts;
-        }
-        entry.1.push(vestige_core::retrieval::Turn {
+        entry.0 = entry.0.max(ts);
+        entry.1.push(Turn {
             id: node.id.clone(),
             role,
             content,
@@ -367,21 +372,16 @@ fn build_retrieval_engine_subset(
             stability: f64_to_f32(node.stability),
         });
     }
-    let sessions: Vec<vestige_core::retrieval::Session> = by_day
+    let sessions: Vec<Session> = by_day
         .into_iter()
-        .map(
-            |(day, (timestamp, turns))| vestige_core::retrieval::Session {
-                id: format!("day:{day}"),
-                date: day,
-                timestamp,
-                turns,
-            },
-        )
+        .map(|(day, (timestamp, turns))| Session {
+            id: format!("day:{day}"),
+            date: day,
+            timestamp,
+            turns,
+        })
         .collect();
-    vestige_core::retrieval::RetrievalEngine::new(
-        &sessions,
-        vestige_core::retrieval::Params::default(),
-    )
+    RetrievalEngine::new(&sessions, Params::default())
 }
 
 fn select_prefilter_candidates(
@@ -389,7 +389,7 @@ fn select_prefilter_candidates(
     prompt: &str,
     entities: &BTreeSet<String>,
     index_hits: &BTreeSet<String>,
-    has_day_hits: bool,
+    _has_day_hits: bool,
 ) -> Vec<usize> {
     let n = snapshot.nodes.len();
     let mut bm25: HashMap<usize, f32> = HashMap::new();
@@ -403,11 +403,11 @@ fn select_prefilter_candidates(
         let df = usize_to_f32(post.len());
         let idf = ((n_f - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
         for &(doc_u32, tf_u16) in post {
-            let idx = doc_u32 as usize;
+            let idx = usize::try_from(doc_u32).unwrap_or(usize::MAX);
             let tf = f32::from(tf_u16);
             let dl = u32_to_f32(snapshot.doc_len.get(idx).copied().unwrap_or(1));
-            let score = idf * (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * (dl / avg_dl)));
-            *bm25.entry(idx).or_insert(0.0) += score;
+            *bm25.entry(idx).or_insert(0.0) +=
+                idf * (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * (dl / avg_dl)));
         }
     }
 
@@ -439,7 +439,6 @@ fn select_prefilter_candidates(
         chosen.len() >= PREFILTER_CANDIDATE_CAP
     };
 
-    // 1. Exact entity tag matches (highest precision).
     for tag in entities {
         if let Some(idxs) = snapshot.nodes_by_entity.get(tag) {
             for &idx in idxs.iter().take(24) {
@@ -447,32 +446,27 @@ fn select_prefilter_candidates(
             }
         }
     }
-    // 2. Top exact-token BM25 matches.
     for (idx, _) in ranked_bm25 {
         push(idx);
     }
-    // 3. Date/avoid index-joined memories via O(1) tag postings (zero full-store scan).
     if !index_hits.is_empty() {
-        let mut idx_candidates: Vec<usize> = Vec::new();
-        for hit in index_hits {
-            if let Some(list) = snapshot.index_tag_postings.get(hit.as_str()) {
-                idx_candidates.extend_from_slice(list);
-            }
-        }
+        let mut idx_candidates: Vec<usize> = index_hits
+            .iter()
+            .filter_map(|hit| snapshot.index_tag_postings.get(hit.as_str()))
+            .flatten()
+            .copied()
+            .collect();
         idx_candidates.sort_unstable();
         idx_candidates.dedup();
-        let _ = has_day_hits;
         for idx in idx_candidates {
             if push(idx) {
                 break;
             }
         }
     }
-    // 4. Pinned / standing rules (most recent first; `nodes` is newest-first from `page_nodes`).
     for &idx in snapshot.standing_idx.iter().take(24) {
         push(idx);
     }
-    // 5. Most recent live memories for temporal grounding.
     for idx in 0..n.min(24) {
         push(idx);
     }
@@ -485,8 +479,6 @@ fn fast_bridges(
     seed_indexes: &[usize],
     limit: usize,
 ) -> Vec<lexical::TagBridge> {
-    const IDENTITY_PREFIXES: &[&str] =
-        &["person:", "place:", "food:", "file:", "service:", "symbol:"];
     if limit == 0 || seed_indexes.is_empty() {
         return Vec::new();
     }
@@ -494,11 +486,12 @@ fn fast_bridges(
     let mut start: BTreeSet<&str> = BTreeSet::new();
     for &idx in seed_indexes {
         if let Some(node) = nodes.get(idx) {
-            for tag in &node.tags {
-                if is_id_tag(tag) {
-                    start.insert(tag.as_str());
-                }
-            }
+            start.extend(
+                node.tags
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|t| is_id_tag(t)),
+            );
         }
     }
     if start.is_empty() {
@@ -531,12 +524,12 @@ fn fast_bridges(
             }
             if let Some(fars) = by_tag.get(onward.as_str()) {
                 for &far in fars {
-                    if far == middle || seed_set.contains(&far) || !found_seen.insert(far) {
-                        continue;
-                    }
-                    if nodes
-                        .get(far)
-                        .is_some_and(|n| n.tags.iter().any(|t| start.contains(t.as_str())))
+                    if far == middle
+                        || seed_set.contains(&far)
+                        || !found_seen.insert(far)
+                        || nodes
+                            .get(far)
+                            .is_some_and(|n| n.tags.iter().any(|t| start.contains(t.as_str())))
                     {
                         continue;
                     }
@@ -554,8 +547,20 @@ fn fast_bridges(
     found
 }
 
-type EntitySurface = (String, String, String, Option<String>, Option<String>);
-const IDENTITY_PREFIXES: &[&str] = &["person:", "place:", "food:", "file:", "service:", "symbol:"];
+fn for_each_day_key(text: &str, mut visit: impl FnMut(String)) {
+    for raw in text.split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '/')) {
+        if raw.len() == 10
+            && let Some(date) = parse_iso_or_slash_date(raw)
+        {
+            visit(format!(
+                "day:{:04}-{:02}-{:02}",
+                date.year(),
+                date.month(),
+                date.day()
+            ));
+        }
+    }
+}
 
 fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot, String> {
     let stamp = crate::circuit_index::fast_store_stamp(storage);
@@ -580,7 +585,7 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
     let mut receipts_by_memory: RapidHashMap<String, Vec<usize>> =
         RapidHashMap::with_capacity(receipts.len());
     for (ri, row) in receipts.iter().enumerate().rev() {
-        if let Some(id) = row["memory_id"].as_str() {
+        if let Some(id) = row.get("memory_id").and_then(Value::as_str) {
             receipts_by_memory
                 .entry(id.to_owned())
                 .or_default()
@@ -591,13 +596,12 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
         .iter()
         .any(|n| n.valid_from.is_some() || n.valid_until.is_some());
 
-    let mut links_by_source: HashMap<String, Vec<vestige_core::retrieval::TurnLink>> =
-        HashMap::new();
+    let mut links_by_source: HashMap<String, Vec<TurnLink>> = HashMap::new();
     for edge in storage.get_all_connections().unwrap_or_default() {
         links_by_source
-            .entry(edge.source_id.clone())
+            .entry(edge.source_id)
             .or_default()
-            .push(vestige_core::retrieval::TurnLink {
+            .push(TurnLink {
                 kind: edge.link_type,
                 to: edge.target_id,
                 degree: 0,
@@ -621,51 +625,22 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
         if is_standing_node(node) {
             standing_idx.push(idx);
         }
-        let mut push_idx_tag = |key: &str| {
-            let list = index_tag_postings.entry(key.to_owned()).or_default();
+        let mut push_idx_tag = |k: &str| {
+            let list = index_tag_postings.entry(k.to_owned()).or_default();
             if list.last().copied() != Some(idx) {
                 list.push(idx);
             }
         };
-        for raw in node
-            .content
-            .split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '/'))
-        {
-            if raw.len() == 10
-                && let Some(date) = parse_iso_or_slash_date(raw)
-            {
-                let key = format!(
-                    "day:{:04}-{:02}-{:02}",
-                    date.year(),
-                    date.month(),
-                    date.day()
-                );
-                push_idx_tag(&key);
-            }
-        }
+        for_each_day_key(&node.content, |k| push_idx_tag(&k));
         for tag in &node.tags {
-            if tag.starts_with("avoid:")
-                || tag.starts_with("yearly:")
-                || tag.starts_with("facts-of:")
-                || tag.starts_with("day:")
-                || tag.starts_with("date:")
+            if ["avoid:", "yearly:", "facts-of:", "day:", "date:"]
+                .iter()
+                .any(|p| tag.starts_with(p))
             {
                 push_idx_tag(tag);
             }
             if tag.starts_with("date:") || tag.starts_with("day:") {
-                for raw in tag.split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '/')) {
-                    if raw.len() == 10
-                        && let Some(date) = parse_iso_or_slash_date(raw)
-                    {
-                        let key = format!(
-                            "day:{:04}-{:02}-{:02}",
-                            date.year(),
-                            date.month(),
-                            date.day()
-                        );
-                        push_idx_tag(&key);
-                    }
-                }
+                for_each_day_key(tag, |k| push_idx_tag(&k));
             }
             if let Some(name) = tag.strip_prefix("person:")
                 && (name.is_empty() || is_bogus_person_name(&name.to_lowercase()))
@@ -682,8 +657,10 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
                         && let Some((_, leaf)) = lower.rsplit_once(':')
                         && !leaf.is_empty()
                     {
-                        let spaced = leaf.contains('~').then(|| leaf.replace('~', " "));
-                        (Some(leaf.to_string()), spaced)
+                        (
+                            Some(leaf.to_string()),
+                            leaf.contains('~').then(|| leaf.replace('~', " ")),
+                        )
                     } else {
                         (None, None)
                     };
@@ -704,17 +681,11 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
                 }
             }
         }
-        // Build compact inverted postings over node content (capped at 4 KiB per doc) + tags.
         let mut tf: HashMap<String, u16> = HashMap::new();
-        let slice = if node.content.len() > 4096 {
-            let mut end = 4096;
-            while end > 0 && !node.content.is_char_boundary(end) {
-                end -= 1;
-            }
-            &node.content[..end]
-        } else {
-            node.content.as_str()
-        };
+        let slice = node
+            .content
+            .get(..node.content.floor_char_boundary(4096))
+            .unwrap_or(&node.content);
         let mut dl = 0u32;
         for tok in tokenize_for_prefilter(slice) {
             dl = dl.saturating_add(1);
@@ -742,131 +713,77 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
     };
 
     let (entity_ac, surface_entities, surface_persons) = {
-        fn register_pat<'a>(
+        type PatState<'a> = (
+            RapidHashMap<&'a str, u32>,
+            Vec<(&'a str, u32)>,
+            Vec<Vec<usize>>,
+            Vec<Vec<usize>>,
+        );
+        fn add_pat<'a>(
             pat: &'a str,
             ent_idx: Option<usize>,
             per_idx: Option<usize>,
-            pat_to_id: &mut RapidHashMap<&'a str, u32>,
-            patterns: &mut Vec<(&'a str, u32)>,
-            se: &mut Vec<Vec<usize>>,
-            sp: &mut Vec<Vec<usize>>,
+            state: &mut PatState<'a>,
         ) {
             if pat.is_empty() {
                 return;
             }
-            let pid = if let Some(&id) = pat_to_id.get(pat) {
+            let pid = if let Some(&id) = state.0.get(pat) {
                 id
             } else {
-                let id = u32::try_from(patterns.len()).unwrap_or(u32::MAX);
-                pat_to_id.insert(pat, id);
-                patterns.push((pat, id));
-                se.push(Vec::new());
-                sp.push(Vec::new());
+                let id = u32::try_from(state.1.len()).unwrap_or(u32::MAX);
+                state.0.insert(pat, id);
+                state.1.push((pat, id));
+                state.2.push(Vec::new());
+                state.3.push(Vec::new());
                 id
             };
-            let pid_usize = pid as usize;
+            let pid_usize = usize::try_from(pid).unwrap_or(usize::MAX);
             if let Some(ei) = ent_idx
-                && let Some(slot) = se.get_mut(pid_usize)
+                && let Some(slot) = state.2.get_mut(pid_usize)
             {
                 slot.push(ei);
             }
             if let Some(pi) = per_idx
-                && let Some(slot) = sp.get_mut(pid_usize)
+                && let Some(slot) = state.3.get_mut(pid_usize)
             {
                 slot.push(pi);
             }
         }
-        let mut pat_to_id: RapidHashMap<&str, u32> = RapidHashMap::new();
-        let mut patterns: Vec<(&str, u32)> = Vec::new();
-        let mut se: Vec<Vec<usize>> = Vec::new();
-        let mut sp: Vec<Vec<usize>> = Vec::new();
+        let mut st: PatState<'_> = (RapidHashMap::new(), Vec::new(), Vec::new(), Vec::new());
         for (ei, (_, lower, surface_lower, leaf_lower, leaf_spaced_lower)) in
             entity_surfaces.iter().enumerate()
         {
-            register_pat(
-                lower,
-                Some(ei),
-                None,
-                &mut pat_to_id,
-                &mut patterns,
-                &mut se,
-                &mut sp,
-            );
-            register_pat(
-                surface_lower,
-                Some(ei),
-                None,
-                &mut pat_to_id,
-                &mut patterns,
-                &mut se,
-                &mut sp,
-            );
-            if let Some(ref leaf) = *leaf_lower {
-                register_pat(
-                    leaf,
-                    Some(ei),
-                    None,
-                    &mut pat_to_id,
-                    &mut patterns,
-                    &mut se,
-                    &mut sp,
-                );
+            add_pat(lower, Some(ei), None, &mut st);
+            add_pat(surface_lower, Some(ei), None, &mut st);
+            if let Some(leaf) = leaf_lower.as_deref() {
+                add_pat(leaf, Some(ei), None, &mut st);
             }
-            if let Some(ref spaced) = *leaf_spaced_lower {
-                register_pat(
-                    spaced,
-                    Some(ei),
-                    None,
-                    &mut pat_to_id,
-                    &mut patterns,
-                    &mut se,
-                    &mut sp,
-                );
+            if let Some(spaced) = leaf_spaced_lower.as_deref() {
+                add_pat(spaced, Some(ei), None, &mut st);
             }
         }
         for (pi, (_, lower, name_lower)) in person_surfaces.iter().enumerate() {
-            register_pat(
-                lower,
-                None,
-                Some(pi),
-                &mut pat_to_id,
-                &mut patterns,
-                &mut se,
-                &mut sp,
-            );
-            register_pat(
-                name_lower,
-                None,
-                Some(pi),
-                &mut pat_to_id,
-                &mut patterns,
-                &mut se,
-                &mut sp,
-            );
+            add_pat(lower, None, Some(pi), &mut st);
+            add_pat(name_lower, None, Some(pi), &mut st);
         }
-        let ac = if patterns.is_empty() {
-            None
-        } else {
-            DoubleArrayAhoCorasick::with_values(patterns)
-                .ok()
-                .map(Arc::new)
-        };
-        (ac, se, sp)
+        let ac = (!st.1.is_empty())
+            .then(|| DoubleArrayAhoCorasick::with_values(st.1).ok().map(Arc::new))
+            .flatten();
+        (ac, st.2, st.3)
     };
     let entity_tags: Vec<String> = entity_surfaces.into_iter().map(|(raw, ..)| raw).collect();
     let person_tags: Vec<String> = person_surfaces.into_iter().map(|(raw, ..)| raw).collect();
 
-    let full_retrieval = if live_nodes.len() <= FULL_ENGINE_NODE_CAP {
+    let full_retrieval = (live_nodes.len() <= FULL_ENGINE_NODE_CAP).then(|| {
         let all_idx: Vec<usize> = (0..live_nodes.len()).collect();
-        Some(Arc::new(build_retrieval_engine_subset(
+        Arc::new(build_retrieval_engine_subset(
             &live_nodes,
             &all_idx,
             &links_by_source,
             None,
-        )))
-    } else {
-        None
-    };
+        ))
+    });
 
     let snapshot = PacketSnapshot {
         nodes: Arc::new(live_nodes),
@@ -910,9 +827,9 @@ pub(crate) fn scores_from_receipts(receipts: &[Value]) -> RapidHashMap<String, i
     let mut scores = RapidHashMap::with_capacity(receipts.len());
     for row in receipts {
         if let (Some(id), Some(old), Some(new)) = (
-            row["memory_id"].as_str(),
-            row["old_stability_q"].as_i64(),
-            row["new_stability_q"].as_i64(),
+            row.get("memory_id").and_then(Value::as_str),
+            row.get("old_stability_q").and_then(Value::as_i64),
+            row.get("new_stability_q").and_then(Value::as_i64),
         ) {
             *scores.entry(id.to_owned()).or_default() += i128::from(new) - i128::from(old);
         }
@@ -921,8 +838,7 @@ pub(crate) fn scores_from_receipts(receipts: &[Value]) -> RapidHashMap<String, i
 }
 
 pub(crate) fn scores(storage: &Storage) -> RapidHashMap<String, i128> {
-    let receipts = storage.salience_receipts().unwrap_or_default();
-    scores_from_receipts(&receipts)
+    scores_from_receipts(&storage.salience_receipts().unwrap_or_default())
 }
 
 pub(crate) fn compare(
@@ -940,8 +856,6 @@ pub(crate) fn compare(
         .then_with(|| b.id.cmp(&a.id))
 }
 
-/// salience-pro 0.3.7 `thing_words`: lower case, each plural read as its
-/// singular, so "Hot Tubs" and "hot tub" meet as `hot-tub`.
 fn thing_words(raw: &str) -> Vec<String> {
     raw.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -969,7 +883,6 @@ fn thing_words(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every `avoid:` key a prompt phrase could meet: runs of one to three words.
 fn thing_keys(raw: &str) -> BTreeSet<String> {
     let words = thing_words(raw);
     let mut keys = BTreeSet::new();
@@ -984,22 +897,6 @@ fn thing_keys(raw: &str) -> BTreeSet<String> {
     keys
 }
 
-const MONTHS: [&str; 12] = [
-    "january",
-    "february",
-    "march",
-    "april",
-    "may",
-    "june",
-    "july",
-    "august",
-    "september",
-    "october",
-    "november",
-    "december",
-];
-
-/// Parse an exact `YYYY-MM-DD` or `YYYY/MM/DD` token into a [`NaiveDate`].
 fn parse_iso_or_slash_date(word: &str) -> Option<NaiveDate> {
     let sep = if word.contains('-') { '-' } else { '/' };
     let parts: Vec<&str> = word.split(sep).collect();
@@ -1015,20 +912,26 @@ fn parse_iso_or_slash_date(word: &str) -> Option<NaiveDate> {
     {
         return None;
     }
-    let year = y.parse::<i32>().ok()?;
-    let month = m.parse::<u32>().ok()?;
-    let day = d.parse::<u32>().ok()?;
-    NaiveDate::from_ymd_opt(year, month, day)
+    NaiveDate::from_ymd_opt(y.parse().ok()?, m.parse().ok()?, d.parse().ok()?)
 }
 
 fn insert_date_keys(tags: &mut BTreeSet<String>, date: NaiveDate) {
-    let y = date.year();
-    let m = date.month();
-    let d = date.day();
+    let (y, m, d) = (date.year(), date.month(), date.day());
     tags.insert(format!("day:{y:04}-{m:02}-{d:02}"));
     tags.insert(format!("date:{y:04}-{m:02}-{d:02}"));
     tags.insert(format!("date:{y:04}/{m:02}/{d:02}"));
     tags.insert(format!("yearly:{m:02}-{d:02}"));
+}
+
+fn insert_day_window(tags: &mut BTreeSet<String>, center: NaiveDate, tol: u64) {
+    for delta in 0..=tol {
+        if let Some(d) = center.checked_sub_days(Days::new(delta)) {
+            tags.insert(format!("day:{}", d.format("%Y-%m-%d")));
+        }
+        if let Some(d) = center.checked_add_days(Days::new(delta)) {
+            tags.insert(format!("day:{}", d.format("%Y-%m-%d")));
+        }
+    }
 }
 
 fn word_number(token: &str) -> Option<u64> {
@@ -1065,52 +968,30 @@ fn parse_weekday(token: &str) -> Option<Weekday> {
     }
 }
 
-/// Fast exact ISO/slash date extractor (skips `thing_keys` 1..3-gram allocation).
 fn content_matches_day_hit(content: &str, hits: &BTreeSet<String>) -> bool {
-    for raw in content.split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '/')) {
-        if raw.len() == 10
-            && let Some(date) = parse_iso_or_slash_date(raw)
-        {
-            let key = format!(
-                "day:{:04}-{:02}-{:02}",
-                date.year(),
-                date.month(),
-                date.day()
-            );
-            if hits.contains(&key) {
-                return true;
-            }
+    let mut matched = false;
+    for_each_day_key(content, |key| {
+        if hits.contains(&key) {
+            matched = true;
         }
-    }
-    false
-}
-
-/// A memory joins the prompt's index tags through its stored tags or, for a
-/// memory saved before index tags existed, through an exact ISO/slash day its
-/// own words or `date:` tags carry. Avoid and yearly keys only come from
-/// stored tags: a word in a memory is not a rule against it, and a one-off
-/// date does not recur.
-fn joins_index(node: &KnowledgeNode, hits: &BTreeSet<String>, has_day_hits: bool) -> bool {
-    if hits.is_empty() {
-        return false;
-    }
-    let tag_hit = node.tags.iter().any(|tag| {
-        hits.contains(tag)
-            || (has_day_hits
-                && (tag.starts_with("date:") || tag.starts_with("day:"))
-                && content_matches_day_hit(tag, hits))
     });
-    tag_hit || (has_day_hits && content_matches_day_hit(&node.content, hits))
+    matched
 }
 
-/// Index tags a prompt meets exactly: `avoid:<thing>`, `day:YYYY-MM-DD`,
-/// `date:YYYY-MM-DD` / `date:YYYY/MM/DD`, `yearly:MM-DD`, and relative date
-/// windows anchored to the prompt's date (or today). Deterministic; no model
-/// reads the prompt.
+fn joins_index(node: &KnowledgeNode, hits: &BTreeSet<String>, has_day_hits: bool) -> bool {
+    !hits.is_empty()
+        && (node.tags.iter().any(|tag| {
+            hits.contains(tag)
+                || (has_day_hits
+                    && (tag.starts_with("date:") || tag.starts_with("day:"))
+                    && content_matches_day_hit(tag, hits))
+        }) || (has_day_hits && content_matches_day_hit(&node.content, hits)))
+}
+
 pub(crate) fn index_tags(prompt: &str) -> BTreeSet<String> {
     let mut tags: BTreeSet<String> = thing_keys(prompt)
         .into_iter()
-        .map(|key| format!("avoid:{key}"))
+        .map(|k| format!("avoid:{k}"))
         .collect();
     let lower = prompt.to_lowercase();
     let words: Vec<&str> = lower
@@ -1123,36 +1004,33 @@ pub(crate) fn index_tags(prompt: &str) -> BTreeSet<String> {
             insert_date_keys(&mut tags, date);
             explicit_dates.push(date);
         }
-        if let Some(month) = MONTHS.iter().position(|name| name == word) {
-            let day = words.get(i + 1).map(|w| {
-                w.trim_end_matches(|c: char| c.is_alphabetic())
+        if let Some(month) = MONTHS.iter().position(|name| name == word)
+            && let Some(day @ 1..=31) = words.get(i + 1).map(|w| {
+                w.trim_end_matches(char::is_alphabetic)
                     .parse::<u32>()
                     .unwrap_or(0)
-            });
-            if let Some(day @ 1..=31) = day {
-                tags.insert(format!("yearly:{:02}-{day:02}", month + 1));
-            }
+            })
+        {
+            tags.insert(format!("yearly:{:02}-{day:02}", month + 1));
         }
     }
 
-    // Do not expand relative offsets when the question is asking "how many days/weeks/months ago"
     let asks_how_long_ago = words.windows(4).any(|w| {
-        let [w0, w1, w2, w3] = *w else {
-            return false;
-        };
-        w0 == "how"
-            && matches!(w1, "many" | "long")
-            && matches!(
-                w2,
-                "day" | "days" | "week" | "weeks" | "month" | "months" | "year" | "years"
-            )
-            && matches!(w3, "ago" | "passed" | "have" | "had")
+        matches!(
+            w,
+            [
+                "how",
+                "many" | "long",
+                "day" | "days" | "week" | "weeks" | "month" | "months" | "year" | "years",
+                "ago" | "passed" | "have" | "had"
+            ]
+        )
     });
     if !asks_how_long_ago {
         let anchor = explicit_dates
             .first()
             .copied()
-            .unwrap_or_else(|| chrono::Utc::now().date_naive());
+            .unwrap_or_else(|| Utc::now().date_naive());
         for (i, word) in words.iter().enumerate() {
             if *word == "yesterday"
                 && let Some(d) = anchor.checked_sub_days(Days::new(1))
@@ -1184,14 +1062,7 @@ pub(crate) fn index_tags(prompt: &str) -> BTreeSet<String> {
                     if let Some((days_back, tol)) = center_tol
                         && let Some(center) = anchor.checked_sub_days(Days::new(days_back))
                     {
-                        for delta in 0..=tol {
-                            if let Some(d) = center.checked_sub_days(Days::new(delta)) {
-                                tags.insert(format!("day:{}", d.format("%Y-%m-%d")));
-                            }
-                            if let Some(d) = center.checked_add_days(Days::new(delta)) {
-                                tags.insert(format!("day:{}", d.format("%Y-%m-%d")));
-                            }
-                        }
+                        insert_day_window(&mut tags, center, tol);
                     }
                 }
             }
@@ -1201,17 +1072,12 @@ pub(crate) fn index_tags(prompt: &str) -> BTreeSet<String> {
                 if let Some(target_wd) = parse_weekday(next) {
                     let cur = anchor.weekday().num_days_from_monday();
                     let tgt = target_wd.num_days_from_monday();
-                    let diff = (cur + 7 - tgt) % 7;
-                    let diff = if diff == 0 { 7 } else { diff };
+                    let diff = match (cur + 7 - tgt) % 7 {
+                        0 => 7,
+                        d => d,
+                    };
                     if let Some(center) = anchor.checked_sub_days(Days::new(u64::from(diff))) {
-                        for delta in 0..=1u64 {
-                            if let Some(d) = center.checked_sub_days(Days::new(delta)) {
-                                tags.insert(format!("day:{}", d.format("%Y-%m-%d")));
-                            }
-                            if let Some(d) = center.checked_add_days(Days::new(delta)) {
-                                tags.insert(format!("day:{}", d.format("%Y-%m-%d")));
-                            }
-                        }
+                        insert_day_window(&mut tags, center, 1);
                     }
                 } else if next == "weekend" {
                     for back in 1..=7u64 {
@@ -1229,11 +1095,13 @@ pub(crate) fn index_tags(prompt: &str) -> BTreeSet<String> {
 }
 
 pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Value, String> {
-    let prompt = args["prompt"].as_str().unwrap_or_default();
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if prompt.len() > 64 * 1024 {
         return Err("hook prompt exceeds 64 KiB".into());
     }
-    // Fast-path empty prompts (session open): zero retrieval build, zero full-store clone.
     if prompt.trim().is_empty() {
         let count = crate::strata_memory::read_store(storage, |s| {
             s.node_map()
@@ -1260,7 +1128,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         }));
     }
     let snapshot = load_cached_snapshot(storage, scope)?;
-    let now = chrono::Utc::now();
+    let now = Utc::now();
     let nodes: &[KnowledgeNode] = snapshot.nodes.as_ref();
     let is_valid_now = |n: &KnowledgeNode| {
         n.valid_from.is_none_or(|t| t <= now) && n.valid_until.is_none_or(|t| t > now)
@@ -1272,7 +1140,13 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     };
     let scores = snapshot.scores.as_ref();
     let tie = |node: &KnowledgeNode| scores.get(&node.id).copied().unwrap_or_default();
-    let requested = args["limit"].as_u64().unwrap_or(8).clamp(1, 24) as usize;
+    let requested = usize::try_from(
+        args.get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(8)
+            .clamp(1, 24),
+    )
+    .unwrap_or(8);
     let prompt_lower = prompt.to_lowercase();
     let mut named: BTreeSet<String> = BTreeSet::new();
     let mut entities: BTreeSet<String> = BTreeSet::new();
@@ -1281,18 +1155,18 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         let mut ent_matched = vec![false; snapshot.entity_tags.len()];
         let mut per_matched = vec![false; snapshot.person_tags.len()];
         for m in ac.find_overlapping_iter(&prompt_lower) {
-            let before_ok = prompt_lower[..m.start()]
-                .chars()
-                .next_back()
+            let before_ok = prompt_lower
+                .get(..m.start())
+                .and_then(|s| s.chars().next_back())
                 .is_none_or(|c| !word(c));
-            let after_ok = prompt_lower[m.end()..]
-                .chars()
-                .next()
+            let after_ok = prompt_lower
+                .get(m.end()..)
+                .and_then(|s| s.chars().next())
                 .is_none_or(|c| !word(c));
             if !(before_ok && after_ok) {
                 continue;
             }
-            let pid = m.value() as usize;
+            let pid = usize::try_from(m.value()).unwrap_or(usize::MAX);
             if let Some(ei_list) = snapshot.surface_entities.get(pid) {
                 for &ei in ei_list {
                     if let Some(seen_ent) = ent_matched.get_mut(ei)
@@ -1331,7 +1205,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
 
     let tr_pool = requested.saturating_mul(6).max(32);
     let today = now.format("%Y/%m/%d").to_string();
-    let query = vestige_core::retrieval::Query {
+    let query = Query {
         text: prompt.to_string(),
         date: today.clone(),
     };
@@ -1363,17 +1237,13 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             .map(|t| (t.id.clone(), f64::from(t.score)))
             .collect()
     } else {
-        let candidates: Vec<vestige_core::RerankCandidate> = rank_res
+        let candidates: Vec<RerankCandidate> = rank_res
             .turns
             .iter()
             .enumerate()
             .filter_map(|(rank, item)| {
-                let &idx = pos_by_id.get(item.id.as_str())?;
-                let node = nodes.get(idx)?;
-                if !is_valid_now(node) {
-                    return None;
-                }
-                Some(vestige_core::RerankCandidate {
+                let node = nodes.get(*pos_by_id.get(item.id.as_str())?)?;
+                is_valid_now(node).then(|| RerankCandidate {
                     id: item.id.clone(),
                     text: node.content.clone(),
                     session_id: None,
@@ -1383,7 +1253,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                 })
             })
             .collect();
-        let req = vestige_core::RerankRequest {
+        let req = RerankRequest {
             query: prompt.to_string(),
             query_date: Some(today),
             candidates,
@@ -1408,22 +1278,14 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         "rerank_latency_us": rerank_latency_us,
         "rerank_used_reasoning": rerank_used_reasoning,
     });
-    // Only promote standing rules that have positive lexical overlap with the prompt
-    // (prevents temporal words like "yesterday" from firing every unrelated owner directive).
     let q_content_terms: HashSet<String> = tokenize_for_prefilter(prompt).into_iter().collect();
     let has_topic_terms = !q_content_terms.is_empty();
     let node_has_lexical_overlap = |node: &KnowledgeNode| -> bool {
-        if q_content_terms.is_empty() {
-            return false;
-        }
-        tokenize_for_prefilter(&node.content)
-            .into_iter()
-            .any(|w| w.len() >= 3 && q_content_terms.contains(&w))
-            || node.tags.iter().any(|tg| {
-                tokenize_for_prefilter(tg)
-                    .into_iter()
-                    .any(|w| w.len() >= 3 && q_content_terms.contains(&w))
-            })
+        !q_content_terms.is_empty()
+            && (tokenize_for_prefilter(&node.content)
+                .into_iter()
+                .chain(node.tags.iter().flat_map(|tg| tokenize_for_prefilter(tg)))
+                .any(|w| w.len() >= 3 && q_content_terms.contains(&w)))
     };
     let standing_rule_indexes: HashSet<usize> = rank_res
         .standing_rules
@@ -1455,20 +1317,18 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         })
         .collect();
     let node_has_stem_overlap = |node: &KnowledgeNode| -> bool {
-        if q_stem4.is_empty() {
-            return false;
-        }
-        tokenize_for_prefilter(&node.content)
-            .into_iter()
-            .chain(node.tags.iter().flat_map(|tg| tokenize_for_prefilter(tg)))
-            .any(|w| {
-                w.len() >= 4
-                    && w.is_char_boundary(4)
-                    && w.as_bytes()
-                        .get(..4)
-                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-                        .is_some_and(|pref| q_stem4.contains(&pref))
-            })
+        !q_stem4.is_empty()
+            && tokenize_for_prefilter(&node.content)
+                .into_iter()
+                .chain(node.tags.iter().flat_map(|tg| tokenize_for_prefilter(tg)))
+                .any(|w| {
+                    w.len() >= 4
+                        && w.is_char_boundary(4)
+                        && w.as_bytes()
+                            .get(..4)
+                            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                            .is_some_and(|pref| q_stem4.contains(&pref))
+                })
     };
     for (rk, (id, raw_score)) in ranked_turns.iter().enumerate() {
         let Some(&index) = pos_by_id.get(id.as_str()) else {
@@ -1480,8 +1340,6 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         if !is_valid_now(node) || is_auto_hook_prose(node) || !seen_idx.insert(index) {
             continue;
         }
-        let is_standing = standing_rule_indexes.contains(&index);
-        // Synthesize monotonic rank-preserving score so Stages 8-12 seating & enforce_slot0_lock survive sorting.
         let mono_score = if *raw_score > 0.0 {
             top_raw / (1.0 + 0.05 * f64::from(u32::try_from(rk).unwrap_or(u32::MAX)))
         } else {
@@ -1496,7 +1354,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             || !entities.is_empty()
             || node_has_lexical_overlap(node)
             || node_has_stem_overlap(node);
-        if (score_micro > 0 && has_overlap) || is_standing {
+        if (score_micro > 0 && has_overlap) || standing_rule_indexes.contains(&index) {
             hits.push(lexical::LexicalHit {
                 index,
                 score_micro: score_micro.max(1),
@@ -1510,10 +1368,11 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         let Some(node) = nodes.get(index) else {
             continue;
         };
-        if !is_valid_now(node) || is_auto_hook_prose(node) || !seen_idx.insert(index) {
-            continue;
-        }
-        if standing_rule_indexes.contains(&index) {
+        if is_valid_now(node)
+            && !is_auto_hook_prose(node)
+            && seen_idx.insert(index)
+            && standing_rule_indexes.contains(&index)
+        {
             #[allow(
                 clippy::cast_possible_truncation,
                 reason = "score_micro is a bounded non-negative micro-score scaled by 1e6"
@@ -1526,8 +1385,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         }
     }
     hits.sort_by(|a, b| {
-        let node_b = nodes.get(b.index);
-        let node_a = nodes.get(a.index);
+        let (node_b, node_a) = (nodes.get(b.index), nodes.get(a.index));
         b.score_micro
             .cmp(&a.score_micro)
             .then_with(|| node_b.map_or(0, tie).cmp(&node_a.map_or(0, tie)))
@@ -1552,7 +1410,6 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         })
         .collect();
     let mut seen_out: HashSet<usize> = indexes.iter().copied().collect();
-    // Exact entity matches via O(1) `nodes_by_entity` map.
     for tag in &entities {
         if let Some(idxs) = snapshot.nodes_by_entity.get(tag) {
             for &index in idxs {
@@ -1567,32 +1424,24 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             }
         }
     }
-    // Date/avoid/facts-of index-joined memories: when the prompt also specifies a concrete topic
-    // (e.g. "we worked on this yesterday... hook system"), require topic overlap for pure day hits
-    // so unrelated memories mentioning yesterday's date in prose never hijack recall.
     let non_day_index_hits: BTreeSet<String> = index_hits
         .iter()
         .filter(|t| !t.starts_with("day:") && !t.starts_with("date:"))
         .cloned()
         .collect();
     if !index_hits.is_empty() {
-        let mut idx_candidates: Vec<usize> = Vec::new();
-        for hit in &index_hits {
-            if let Some(list) = snapshot.index_tag_postings.get(hit.as_str()) {
-                for &index in list {
-                    if !seen_out.contains(&index) {
-                        idx_candidates.push(index);
-                    }
-                }
-            }
-        }
+        let mut idx_candidates: Vec<usize> = index_hits
+            .iter()
+            .filter_map(|hit| snapshot.index_tag_postings.get(hit.as_str()))
+            .flatten()
+            .copied()
+            .filter(|index| !seen_out.contains(index))
+            .collect();
         idx_candidates.sort_unstable();
         idx_candidates.dedup();
         for index in idx_candidates {
-            let Some(node) = nodes.get(index) else {
-                continue;
-            };
-            if !seen_out.contains(&index)
+            if let Some(node) = nodes.get(index)
+                && !seen_out.contains(&index)
                 && is_valid_now(node)
                 && !is_auto_hook_prose(node)
                 && lexical::allows_person(node, &named)
@@ -1610,32 +1459,21 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         }
     }
     let top_score = hits.iter().map(|hit| hit.score_micro).max().unwrap_or(0);
-    let on_target = |index: &usize| {
-        let Some(node) = nodes.get(*index) else {
-            return false;
-        };
-        (!non_day_index_hits.is_empty() && joins_index(node, &non_day_index_hits, false))
-            || node.tags.iter().any(|tag| entities.contains(tag))
-            || (top_score > 0 && score_of(&node.id) * 2 >= top_score)
+    let on_target = |index: usize| {
+        nodes.get(index).is_some_and(|node| {
+            (!non_day_index_hits.is_empty() && joins_index(node, &non_day_index_hits, false))
+                || node.tags.iter().any(|tag| entities.contains(tag))
+                || (top_score > 0 && score_of(&node.id) * 2 >= top_score)
+        })
     };
-    let raised = |index: &usize| nodes.get(*index).is_some_and(|n| tie(n) > 0) && on_target(index);
-    let lowered = |index: &usize| nodes.get(*index).is_some_and(|n| tie(n) < 0);
-    let guarded = |index: &usize| {
-        nodes.get(*index).is_some_and(|n| {
+    let guarded = |index: usize| {
+        nodes.get(index).is_some_and(|n| {
             n.tags.iter().any(|tag| {
                 ["allergy:", "health:", "condition:", "medication:", "avoid:"]
                     .iter()
                     .any(|prefix| tag.starts_with(prefix))
             })
         })
-    };
-    let exact_entity_or_guarded = |index: &usize| -> bool {
-        let Some(node) = nodes.get(*index) else {
-            return false;
-        };
-        guarded(index)
-            || (!non_day_index_hits.is_empty() && joins_index(node, &non_day_index_hits, false))
-            || node.tags.iter().any(|tag| entities.contains(tag))
     };
     let ws_tokens: Vec<String> = {
         let mut toks = Vec::new();
@@ -1655,7 +1493,6 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                         | "repos"
                         | "src"
                 )
-                && !toks.contains(&low)
             {
                 toks.push(low);
             }
@@ -1672,34 +1509,39 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         }
         toks
     };
-    let workspace_match = |index: &usize| -> bool {
-        if ws_tokens.is_empty() {
-            return false;
-        }
-        let Some(node) = nodes.get(*index) else {
-            return false;
-        };
-        node.tags.iter().any(|t| {
-            let tl = t.to_ascii_lowercase();
-            ws_tokens.iter().any(|w| tl.contains(w))
-        })
-    };
-    // Relevance-first ranking: precompute sort predicates once per candidate (zero
-    // comparator string scans/allocations across O(K log K) comparisons).
     let mut keyed: Vec<_> = indexes
         .into_iter()
         .map(|idx| {
-            let id_str = nodes.get(idx).map_or("", |n| n.id.as_str());
-            let k = (
-                guarded(&idx),
-                exact_entity_or_guarded(&idx),
-                !lowered(&idx),
-                raised(&idx),
-                score_of(id_str) > 0,
-                score_of(id_str),
-                workspace_match(&idx),
-            );
-            (k, idx)
+            let node = nodes.get(idx);
+            let id_str = node.map_or("", |n| n.id.as_str());
+            let is_guarded = guarded(idx);
+            let exact_or_guarded = is_guarded
+                || node.is_some_and(|n| {
+                    (!non_day_index_hits.is_empty() && joins_index(n, &non_day_index_hits, false))
+                        || n.tags.iter().any(|tag| entities.contains(tag))
+                });
+            let lowered = node.is_some_and(|n| tie(n) < 0);
+            let raised = node.is_some_and(|n| tie(n) > 0) && on_target(idx);
+            let sc = score_of(id_str);
+            let ws_match = !ws_tokens.is_empty()
+                && node.is_some_and(|n| {
+                    n.tags.iter().any(|t| {
+                        let tl = t.to_ascii_lowercase();
+                        ws_tokens.iter().any(|w| tl.contains(w))
+                    })
+                });
+            (
+                (
+                    is_guarded,
+                    exact_or_guarded,
+                    !lowered,
+                    raised,
+                    sc > 0,
+                    sc,
+                    ws_match,
+                ),
+                idx,
+            )
         })
         .collect();
     keyed.sort_by(|(ka, ia), (kb, ib)| {
@@ -1726,25 +1568,19 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     } else {
         "stara_total_recall_v2"
     };
-    let ranking = vestige_core::retrieval::ENGINE;
     let seed_indexes: Vec<usize> = selected
         .iter()
         .filter_map(|node| pos_by_id.get(&node.id).copied())
         .collect();
-    let bridge_rows = fast_bridges(nodes, snapshot.nodes_by_entity.as_ref(), &seed_indexes, 4);
-    let bridges: Vec<Value> = bridge_rows
-        .iter()
-        .filter_map(|bridge| {
-            nodes.get(bridge.index).map(|node| {
-                json!({
-                    "id": node.id,
-                    "content": node.content,
-                    "tags": node.tags,
-                    "path": bridge.path,
-                })
+    let bridges: Vec<Value> =
+        fast_bridges(nodes, snapshot.nodes_by_entity.as_ref(), &seed_indexes, 4)
+            .iter()
+            .filter_map(|b| {
+                nodes.get(b.index).map(
+                    |n| json!({ "id": n.id, "content": n.content, "tags": n.tags, "path": b.path }),
+                )
             })
-        })
-        .collect();
+            .collect();
     let mut top_receipt_idx: Vec<usize> = Vec::with_capacity(selected.len().saturating_mul(2));
     for node in &selected {
         if let Some(list) = snapshot.receipts_by_memory.get(&node.id) {
@@ -1757,18 +1593,19 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     let receipts: Vec<Value> = top_receipt_idx
         .into_iter()
         .filter_map(|ri| {
-            snapshot.receipts.get(ri).map(|receipt| {
+            snapshot.receipts.get(ri).map(|r| {
+                let g = |k: &str| r.get(k).cloned().unwrap_or(Value::Null);
                 json!({
-                    "receipt_id": receipt["receipt_id"],
-                    "memory_id": receipt["memory_id"],
-                    "trigger_id": receipt["trigger_id"],
-                    "reason": receipt["reason"],
-                    "direction": raise_direction(receipt),
-                    "old_score": receipt["old_score"],
-                    "new_score": receipt["new_score"],
-                    "old_stability_q": receipt["old_stability_q"],
-                    "new_stability_q": receipt["new_stability_q"],
-                    "timestamp_ms": receipt["timestamp_ms"],
+                    "receipt_id": g("receipt_id"),
+                    "memory_id": g("memory_id"),
+                    "trigger_id": g("trigger_id"),
+                    "reason": g("reason"),
+                    "direction": raise_direction(r),
+                    "old_score": g("old_score"),
+                    "new_score": g("new_score"),
+                    "old_stability_q": g("old_stability_q"),
+                    "new_stability_q": g("new_stability_q"),
+                    "timestamp_ms": g("timestamp_ms"),
                 })
             })
         })
@@ -1788,18 +1625,21 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         "backfill_autofire": super::backfill::autofire_enabled(),
         "selection": selection,
         "token_budget": lexical::HOOK_TOKEN_BUDGET,
-        "ranking_signal": ranking,
+        "ranking_signal": vestige_core::retrieval::ENGINE,
         "circuit": circuit_diag,
     }))
 }
 
 fn raise_direction(receipt: &Value) -> &'static str {
     let raised = match (
-        receipt["new_stability_q"].as_i64(),
-        receipt["old_stability_q"].as_i64(),
+        receipt.get("new_stability_q").and_then(Value::as_i64),
+        receipt.get("old_stability_q").and_then(Value::as_i64),
     ) {
         (Some(new), Some(old)) => new > old,
-        _ => receipt["new_score"].as_f64() > receipt["old_score"].as_f64(),
+        _ => {
+            receipt.get("new_score").and_then(Value::as_f64)
+                > receipt.get("old_score").and_then(Value::as_f64)
+        }
     };
     if raised { "raise" } else { "lower" }
 }

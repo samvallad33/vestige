@@ -1,52 +1,37 @@
-//! Compaction survival. Compaction rewrites the conversation into a summary,
-//! and whatever the summary drops is gone for the rest of the session. Reflex
-//! makes that checkable and repairs it by handle:
-//!
-//! - PreCompact: the memories the main agent holds are saved as a checkpoint
-//!   memory with a receipt, listing their exact ids.
-//! - PostCompact: the summary is read for those exact ids. What it kept and
-//!   what it dropped are saved as an audit memory derived from the checkpoint.
-//! - After compaction: the dropped memories come back by handle, decisions
-//!   first, each as its current version, at the first firing that can add
-//!   context once SessionStart has marked the compaction. Claude Code sends
-//!   SessionStart before PostCompact, so waiting lets the audit's exact
-//!   dropped set be used. With no audit, every checkpointed memory comes back.
-//!
-//! The ids are read as exact tokens; a paraphrased or cut id counts as dropped.
+//! Compaction survival: checkpoints exact held memory ids on `PreCompact`,
+//! audits kept/dropped ids and Bartlett Anomaly Pins on `PostCompact`, and
+//! restores dropped memories by current handle after `SessionStart(source="compact")`.
 
 use super::*;
 
-/// Memories re-introduced after one compaction, at most.
 const BACK_MAX: usize = 12;
 
-/// What the main agent held when compaction started.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Checkpoint {
     pub ids: Vec<String>,
     pub turn: u32,
     pub node: Option<String>,
-    /// Set by the PostCompact audit: the ids the summary did not keep.
     pub dropped: Option<Vec<String>>,
     pub audit: Option<String>,
-    /// Set by SessionStart after compaction: give the memories back at the
-    /// next firing that can add context.
     #[serde(default)]
     pub ready: bool,
-    /// Finished edits and runs in this session, kept across the compaction
-    /// so the next session does not redo them.
     #[serde(default)]
     pub done: Vec<DoneEntry>,
-    /// Bartlett Anomaly Pins: rare schema-defying handles, error/rule codes, commit SHAs,
-    /// and `file:line` anchors pinned verbatim so LLM compaction schema-smoothing cannot drop them.
     #[serde(default)]
     pub anomaly_pins: Vec<String>,
-    /// Subset of `anomaly_pins` dropped by the PostCompact summary.
     #[serde(default)]
     pub dropped_anomalies: Option<Vec<String>>,
 }
 
-/// One finished tool effect. The receipt is the compaction checkpoint or
-/// audit memory that lists it.
+impl Checkpoint {
+    fn receipt(&self) -> &str {
+        self.audit
+            .as_deref()
+            .or(self.node.as_deref())
+            .unwrap_or("unreceipted")
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct DoneEntry {
     pub tool: String,
@@ -55,9 +40,8 @@ pub(super) struct DoneEntry {
     pub call: String,
 }
 
-/// Every exact memory id written in a text, in order, once each.
 pub(super) fn ids_in(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    let mut out = Vec::new();
     for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
         if is_memory_id(token) && !out.iter().any(|o| o == token) {
             out.push(token.to_string());
@@ -66,28 +50,22 @@ pub(super) fn ids_in(text: &str) -> Vec<String> {
     out
 }
 
-/// Extract Bartlett Anomaly Pins (rare exact handles, rule/compiler error codes, `file:line`
-/// anchors, and commit SHAs) that LLM compaction summaries tend to smooth away.
 pub(super) fn extract_bartlett_anomaly_pins(
     done: &[DoneEntry],
     extra_texts: &[&str],
 ) -> Vec<String> {
     let mut pins: Vec<String> = Vec::new();
-    let mut push_pin = |tok: &str| {
-        if pins.len() < 16 && !tok.is_empty() && !pins.iter().any(|p| p == tok) {
-            pins.push(tok.to_string());
-        }
-    };
     let mut scan_text = |text: &str| {
         for raw in text.split_whitespace() {
-            let clean = raw.trim_matches(|c: char| {
-                matches!(
-                    c,
-                    '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
-                )
-            });
-            let clean = clean.trim_end_matches('.');
-            if clean.is_empty() {
+            let clean = raw
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+                    )
+                })
+                .trim_end_matches('.');
+            if clean.is_empty() || pins.len() >= 16 || pins.iter().any(|p| p == clean) {
                 continue;
             }
             let is_handle = is_memory_id(clean)
@@ -95,9 +73,9 @@ pub(super) fn extract_bartlett_anomaly_pins(
                 || clean.starts_with("fail-")
                 || clean.starts_with("pass-");
             let is_rule_or_err = clean.starts_with("OP-")
-                || (clean.starts_with("E0")
-                    && clean.len() == 5
-                    && clean[2..].bytes().all(|b| b.is_ascii_digit()));
+                || clean.strip_prefix("E0").is_some_and(|rest| {
+                    rest.len() == 3 && rest.bytes().all(|b| b.is_ascii_digit())
+                });
             let is_file_line = clean.rsplit_once(':').is_some_and(|(lhs, rhs)| {
                 !lhs.is_empty()
                     && (lhs.contains('/') || lhs.contains('.'))
@@ -111,7 +89,7 @@ pub(super) fn extract_bartlett_anomaly_pins(
                 && clean.bytes().any(|b| b.is_ascii_digit())
                 && clean.bytes().any(|b| b.is_ascii_alphabetic());
             if is_handle || is_rule_or_err || is_file_line || is_hex_sha {
-                push_pin(clean);
+                pins.push(clean.to_string());
             }
         }
     };
@@ -126,6 +104,7 @@ pub(super) fn extract_bartlett_anomaly_pins(
 }
 
 fn checkpoint_item(inp: &Input, ids: &[String]) -> Value {
+    let short_sess = trim_chars(&inp.session, 8);
     json!({
         "node_type": "event",
         "scope": format!("session:{}", inp.session),
@@ -134,8 +113,8 @@ fn checkpoint_item(inp: &Input, ids: &[String]) -> Value {
         "content": format!(
             "COMPACTION CHECKPOINT, recorded by Reflex. When: {} UTC. Session {}, trigger {}. The agent held {} \
              memories when compaction started, by exact id: {}. Manifest {}.",
-            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            or_unknown(&inp.session.chars().take(8).collect::<String>()),
+            now_rfc3339_secs(),
+            or_unknown(&short_sess),
             or_unknown(&inp.trigger),
             ids.len(),
             ids.join(", "),
@@ -149,9 +128,15 @@ fn audit_item(inp: &Input, checkpoint: &str, kept: &[String], dropped: &[String]
         "reflex-compaction".to_string(),
         "compaction-audit".to_string(),
     ];
-    for id in dropped {
-        tags.push(format!("dropped:{id}"));
-    }
+    tags.extend(dropped.iter().map(|id| format!("dropped:{id}")));
+    let short_sess = trim_chars(&inp.session, 8);
+    let fmt_list = |items: &[String]| {
+        if items.is_empty() {
+            "none".to_string()
+        } else {
+            items.join(", ")
+        }
+    };
     json!({
         "node_type": "event",
         "scope": format!("session:{}", inp.session),
@@ -162,22 +147,20 @@ fn audit_item(inp: &Input, checkpoint: &str, kept: &[String], dropped: &[String]
             "COMPACTION AUDIT, recorded by Reflex. When: {} UTC. Session {}. Of the memories in checkpoint {checkpoint}, \
              the summary kept {} by exact id: {}. It dropped {}: {}. The dropped ones come back by handle when the \
              session starts again.",
-            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            or_unknown(&inp.session.chars().take(8).collect::<String>()),
+            now_rfc3339_secs(),
+            or_unknown(&short_sess),
             kept.len(),
-            if kept.is_empty() { "none".to_string() } else { kept.join(", ") },
+            fmt_list(kept),
             dropped.len(),
-            if dropped.is_empty() { "none".to_string() } else { dropped.join(", ") },
+            fmt_list(dropped),
         ),
     })
 }
 
-/// A memory's current version: follow recorded retirements to the successor.
 fn current(id: &str, retired: &[stale::Retirement]) -> Option<String> {
     let mut id = id.to_string();
     for _ in 0..8 {
         match retired.iter().rev().find(|r| r.old == id) {
-            // A retirement with no successor means the memory is gone.
             Some(r) => id = r.new.clone()?,
             None => return Some(id),
         }
@@ -185,7 +168,6 @@ fn current(id: &str, retired: &[stale::Retirement]) -> Option<String> {
     Some(id)
 }
 
-/// The type and opening of one memory, read by its exact id.
 async fn describe(ctx: &Ctx<'_>, id: &str) -> Option<(String, String)> {
     let out = super::super::recall::execute(
         ctx.storage,
@@ -195,15 +177,11 @@ async fn describe(ctx: &Ctx<'_>, id: &str) -> Option<(String, String)> {
     )
     .await
     .ok()?;
-    let node = out.get("nodes").and_then(Value::as_array)?.first()?.clone();
-    let kind = node
-        .get("type")
-        .or_else(|| node.get("nodeType"))
-        .and_then(Value::as_str)
+    let node = out.get("nodes").and_then(Value::as_array)?.first()?;
+    let kind = v_str(node, &["type", "nodeType"])
         .unwrap_or("memory")
         .to_string();
-    let content = node.get("content").and_then(Value::as_str).unwrap_or("");
-    let opening: String = content.chars().take(140).collect();
+    let opening = trim_chars(v_str(node, &["content"]).unwrap_or(""), 140);
     Some((kind, opening))
 }
 
@@ -216,13 +194,12 @@ fn rank(kind: &str) -> u8 {
     }
 }
 
-/// The lines that give back what compaction dropped, and how many memories.
 async fn restore_lines(
     ctx: &Ctx<'_>,
     cp: &Checkpoint,
     retired: &[stale::Retirement],
 ) -> (Vec<String>, usize, Vec<String>) {
-    let wanted = cp.dropped.clone().unwrap_or_else(|| cp.ids.clone());
+    let wanted = cp.dropped.as_ref().unwrap_or(&cp.ids);
     let mut back: Vec<(u8, String, String)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for id in wanted.iter().rev().take(64) {
@@ -239,11 +216,8 @@ async fn restore_lines(
             } else {
                 format!(" (current version of {id})")
             };
-            back.push((
-                rank(&kind),
-                cur,
-                format!("- {} [{kind}]{note}: {opening}", seen.last().unwrap_or(id)),
-            ));
+            let line = format!("- {cur} [{kind}]{note}: {opening}");
+            back.push((rank(&kind), cur, line));
         }
     }
     back.sort_by_key(|(r, _, _)| *r);
@@ -270,13 +244,12 @@ async fn restore_lines(
     (lines, told, remaining)
 }
 
-/// Compaction survival for one firing. Returns the ledger entries and the
-/// lines to tell the agent.
 fn note_done(global: &Arc<std::sync::Mutex<Global>>, inp: &Input) {
-    if inp.event != "PostToolUse" || inp.interrupt || !inp.error.is_empty() {
-        return;
-    }
-    if inp.file.is_empty() && inp.command.is_empty() {
+    if inp.event != "PostToolUse"
+        || inp.interrupt
+        || !inp.error.is_empty()
+        || (inp.file.is_empty() && inp.command.is_empty())
+    {
         return;
     }
     let entry = DoneEntry {
@@ -289,8 +262,10 @@ fn note_done(global: &Arc<std::sync::Mutex<Global>>, inp: &Input) {
         return;
     };
     let pushed = {
-        let session = g.session(&inp.session);
-        let checkpoint = session.checkpoint.get_or_insert_with(Checkpoint::default);
+        let checkpoint = g
+            .session(&inp.session)
+            .checkpoint
+            .get_or_insert_with(Checkpoint::default);
         let duplicate =
             !entry.call.is_empty() && checkpoint.done.iter().any(|done| done.call == entry.call);
         if duplicate || checkpoint.done.len() >= 32 {
@@ -311,16 +286,14 @@ fn redo_line(global: &Arc<std::sync::Mutex<Global>>, inp: &Input) -> Option<Stri
         return None;
     }
     let g = global.lock().ok()?;
-    let checkpoint = g.sessions.get(&inp.session)?.checkpoint.as_ref()?;
-    let hit = checkpoint.done.iter().find(|done| done.file == inp.file)?;
-    let receipt = checkpoint
-        .audit
-        .clone()
-        .or_else(|| checkpoint.node.clone())
-        .unwrap_or_else(|| "unreceipted".into());
+    let cp = g.sessions.get(&inp.session)?.checkpoint.as_ref()?;
+    let hit = cp.done.iter().find(|done| done.file == inp.file)?;
     Some(format!(
-        "Redo flagged: `{}` is already finished ({}, call {}). Receipt `{receipt}`.",
-        hit.file, hit.tool, hit.call
+        "Redo flagged: `{}` is already finished ({}, call {}). Receipt `{}`.",
+        hit.file,
+        hit.tool,
+        hit.call,
+        cp.receipt()
     ))
 }
 
@@ -336,15 +309,11 @@ fn ledger_lines(cp: &Checkpoint) -> Vec<String> {
     if cp.done.is_empty() {
         return lines;
     }
-    let receipt = cp
-        .audit
-        .clone()
-        .or_else(|| cp.node.clone())
-        .unwrap_or_else(|| "unreceipted".into());
     lines.push(format!(
-        "Done ledger: {} finished effect{} in this session. Do not redo them. Receipt `{receipt}`.",
+        "Done ledger: {} finished effect{} in this session. Do not redo them. Receipt `{}`.",
         cp.done.len(),
-        if cp.done.len() == 1 { "" } else { "s" }
+        if cp.done.len() == 1 { "" } else { "s" },
+        cp.receipt()
     ));
     for done in &cp.done {
         if done.file.is_empty() {
@@ -367,8 +336,7 @@ pub(super) async fn on_event(
     ctx: &Ctx<'_>,
     inp: &Input,
 ) -> (Vec<Value>, Vec<String>) {
-    let mut wrote = Vec::new();
-    let mut tell = Vec::new();
+    let (mut wrote, mut tell) = (Vec::new(), Vec::new());
     if inp.session.is_empty() {
         return (wrote, tell);
     }
@@ -412,9 +380,7 @@ pub(super) async fn on_event(
                 }
                 if ids.is_empty() && (!prior_done.is_empty() || !pins.is_empty()) {
                     s.checkpoint = Some(Checkpoint {
-                        ids: Vec::new(),
                         turn: s_turn,
-                        node: None,
                         done: prior_done.clone(),
                         anomaly_pins: pins.clone(),
                         ..Checkpoint::default()
@@ -443,18 +409,16 @@ pub(super) async fn on_event(
             }
         }
         "PostCompact" => {
-            let cp = {
-                let Ok(mut g) = global.lock() else {
-                    return (wrote, tell);
-                };
-                g.session(&inp.session).checkpoint.clone()
-            };
-            let Some(cp) = cp else {
-                return (wrote, tell);
-            };
             if inp.summary.is_empty() {
                 return (wrote, tell);
             }
+            let cp = global
+                .lock()
+                .ok()
+                .and_then(|mut g| g.session(&inp.session).checkpoint.clone());
+            let Some(cp) = cp else {
+                return (wrote, tell);
+            };
             let found = ids_in(&inp.summary);
             let (kept, dropped): (Vec<String>, Vec<String>) =
                 cp.ids.iter().cloned().partition(|id| found.contains(id));
@@ -513,10 +477,10 @@ pub(super) async fn on_event(
                     ids: remaining.clone(),
                     dropped: (!remaining.is_empty()).then_some(remaining.clone()),
                     ready: !remaining.is_empty(),
-                    done: cp.done.clone(),
-                    node: cp.node.clone(),
+                    done: cp.done,
+                    node: cp.node,
                     audit: cp.audit.clone(),
-                    anomaly_pins: cp.anomaly_pins.clone(),
+                    anomaly_pins: cp.anomaly_pins,
                     dropped_anomalies: cp.dropped_anomalies,
                     ..Checkpoint::default()
                 });

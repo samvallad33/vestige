@@ -1,8 +1,4 @@
-//! Session Context Tool — One-call session initialization (v1.8.0)
-//!
-//! Combines search, intentions, status, predictions, and codebase context
-//! into a single token-budgeted response. Replaces 5 separate calls at
-//! session start (~15K tokens → ~500-1000 tokens).
+//! Session Context Tool — One-call token-budgeted session initialization.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -10,23 +6,30 @@ use tokio::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::code_context;
 use crate::cognitive::CognitiveEngine;
-use vestige_core::{OutputConfig, Storage};
+use vestige_core::{KnowledgeNode, OutputConfig, Storage};
 
-/// Input schema for session_context tool
+const ELSEWHERE_NAMED: usize = 5;
+
 pub fn schema() -> Value {
-    serde_json::json!({
+    json!({
         "type": "object",
         "properties": {
-            "memory_hook": {"type":"object", "description":"Read-only hook packet: exact-token BM25 full records, about 3000 tokens.",
-                "properties":{"prompt":{"type":"string","maxLength":65536},"limit":{"type":"integer","minimum":1,"maximum":24},
-                    "trigger":{"type":"object"}}},
+            "memory_hook": {
+                "type": "object",
+                "description": "Read-only hook packet: exact-token BM25 full records, about 3000 tokens.",
+                "properties": {
+                    "prompt": {"type": "string", "maxLength": 65536},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 24},
+                    "trigger": {"type": "object"}
+                }
+            },
             "queries": {
                 "type": "array",
-                "items": { "type": "string" },
+                "items": {"type": "string"},
                 "maxItems": 16,
                 "description": "Legacy engine only: search queries to run (default [\"user preferences\"]). Strata ignores them with a notice; use recall with an exact handle."
             },
@@ -37,30 +40,19 @@ pub fn schema() -> Value {
                 "minimum": 100,
                 "maximum": 100_000
             },
-            "scope": {"type":"string", "description":"Memory namespace (default: user)"},
+            "scope": {"type": "string", "description": "Memory namespace (default: user)"},
             "context": {
                 "type": "object",
                 "description": "Current context for intention matching and code evidence",
                 "properties": {
-                    "codebase": { "type": "string" },
-                    "repoPath": {"type":"string", "description":"Explicit checkout for code evidence; unavailable when omitted"},
-                    "topics": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    },
-                    "file": { "type": "string" }
+                    "codebase": {"type": "string"},
+                    "repoPath": {"type": "string", "description": "Explicit checkout for code evidence; unavailable when omitted"},
+                    "topics": {"type": "array", "items": {"type": "string"}},
+                    "file": {"type": "string"}
                 }
             },
-            "include_status": {
-                "type": "boolean",
-                "description": "Include store status (default: true)",
-                "default": true
-            },
-            "include_intentions": {
-                "type": "boolean",
-                "description": "Include triggered intentions (default: true)",
-                "default": true
-            },
+            "include_status": {"type": "boolean", "description": "Include store status (default: true)", "default": true},
+            "include_intentions": {"type": "boolean", "description": "Include triggered intentions (default: true)", "default": true},
             "include_predictions": {
                 "type": "boolean",
                 "description": "Include predicted memories (default: true). On Strata, ghostlink predict ranks exact code anchors for context.file and changed_files. An explicit true with no anchor returns a notice.",
@@ -68,7 +60,7 @@ pub fn schema() -> Value {
             },
             "changed_files": {
                 "type": "array",
-                "items": { "type": "string" },
+                "items": {"type": "string"},
                 "maxItems": 200,
                 "description": "Repository-relative paths changed in this working tree. On Strata, memories with an exact file:<path> handle, an exact path tag, a code anchor on that path, or a git-commit files: entry equal to the path are listed (failure, bug, and decision memories first). When none match, the response carries a notice. Absent = section skipped."
             },
@@ -114,7 +106,6 @@ struct ContextSpec {
     file: Option<String>,
 }
 
-/// Extract the first sentence or first line from content, capped at 150 chars.
 fn first_sentence(content: &str) -> String {
     let content = content.trim();
     let end = content
@@ -123,12 +114,10 @@ fn first_sentence(content: &str) -> String {
         .or_else(|| content.find('\n'))
         .unwrap_or(content.len())
         .min(150);
-    // UTF-8 safe boundary
     let end = content.floor_char_boundary(end);
-    content[..end].to_string()
+    content.get(..end).unwrap_or(content).to_string()
 }
 
-/// Execute session_context tool — one-call session initialization.
 pub async fn execute(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -137,7 +126,7 @@ pub async fn execute(
 ) -> Result<Value, String> {
     if args
         .as_ref()
-        .and_then(|value| value.get("format"))
+        .and_then(|v| v.get("format"))
         .and_then(Value::as_str)
         == Some("capsule")
     {
@@ -161,23 +150,16 @@ pub async fn execute(
         .map_err(|e| format!("memory_hook worker failed: {e}"))?;
     }
 
-    // Per-query search width honors the active profile (e.g. `research` widens
-    // it, `lean` narrows it). No explicit MCP param exists here, so the config
-    // limit (or built-in default of 5) applies. Capped to keep the budgeted
-    // session response compact.
+    let _ = cognitive;
     let per_query_limit = output_config.resolve_limit(None, 5).clamp(1, 25);
-    // The `lean` profile suppresses the inline memory date to save tokens.
     let show_dates = output_config.show_timestamps;
-
     let token_budget =
         usize::try_from(args.token_budget.unwrap_or(1000).clamp(100, 100_000)).unwrap_or(1000);
     let budget_chars = token_budget * 4;
     let include_status = args.include_status.unwrap_or(true);
     let include_intentions = args.include_intentions.unwrap_or(true);
     let include_predictions = args.include_predictions.unwrap_or(true);
-    // Strata finds memories by exact handle only. A bare session_start opens
-    // without the default "user preferences" search, and explicit queries are
-    // dropped with a notice instead of failing the whole call.
+
     let is_strata = crate::strata_memory::is_strata_backend(storage.as_ref());
     let mut notices: Vec<String> = Vec::new();
     let queries = args.queries.clone().unwrap_or_else(|| {
@@ -187,7 +169,6 @@ pub async fn execute(
             vec!["user preferences".to_string()]
         }
     });
-
     if queries.len() > 16 {
         return Err("At most 16 startup queries are supported per call".into());
     }
@@ -200,53 +181,41 @@ pub async fn execute(
     } else {
         queries
     };
+
     let scope = args.scope.as_deref().unwrap_or("user").trim();
     if scope.is_empty() || scope.len() > 200 || scope.chars().any(char::is_control) {
         return Err("scope must be a non-empty identifier of at most 200 visible bytes".into());
     }
     let superseded = storage.superseded_node_ids().map_err(|e| e.to_string())?;
-    // `changed_files_and_requested_predictions_are_noted_as_unused` pins both
-    // notices on an empty log. Keep them when nothing resolves; replace them
-    // when an exact file handle or code anchor does.
     let cwd = context_cwd(args.context.as_ref());
-    let changed_hits = if is_strata && args.changed_files.is_some() {
-        let files = args.changed_files.as_deref().unwrap_or(&[]);
+
+    let changed_hits = if is_strata && let Some(files) = args.changed_files.as_deref() {
         let lines = strata_changed_file_lines(storage.as_ref(), scope, files, cwd, &superseded);
         if lines.is_empty() {
             notices.push(
                 "changed_files ignored: open-failure matching is not available on Strata."
                     .to_string(),
             );
-            Vec::new()
-        } else {
-            lines
         }
+        lines
     } else {
         Vec::new()
     };
+
     let prediction_hits = if is_strata && include_predictions {
         let lines = strata_prediction_lines(storage.as_ref(), &args, scope, cwd, &superseded);
-        if lines.is_empty() {
-            // Only an explicit request is told that nothing was anchored. The
-            // default `true` stays quiet so a bare session_start has no notice.
-            if args.include_predictions == Some(true) {
-                notices.push("predictions are not available on Strata.".to_string());
-            }
-            Vec::new()
-        } else {
-            lines
+        if lines.is_empty() && args.include_predictions == Some(true) {
+            notices.push("predictions are not available on Strata.".to_string());
         }
+        lines
     } else {
         Vec::new()
     };
+
     let mut code_items: Vec<Value> = Vec::new();
     let mut context_parts: Vec<String> = Vec::new();
     let mut expandable_ids: Vec<String> = Vec::new();
-    let mut char_count = 0;
-
-    // ====================================================================
-    // 1. Search queries — extract first sentence per result, dedup by ID
-    // ====================================================================
+    let mut char_count = 0usize;
     let mut seen_ids = HashSet::new();
     let mut memory_lines: Vec<String> = Vec::new();
 
@@ -254,7 +223,6 @@ pub async fn execute(
         let results = storage
             .hybrid_search(query, per_query_limit, 0.3, 0.7)
             .map_err(|e| e.to_string())?;
-
         for r in results {
             let now = Utc::now();
             if !storage
@@ -263,30 +231,33 @@ pub async fn execute(
                 || superseded.contains(&r.node.id)
                 || r.node.valid_from.is_some_and(|t| t > now)
                 || r.node.valid_until.is_some_and(|t| t <= now)
+                || seen_ids.contains(&r.node.id)
             {
-                continue;
-            }
-            if seen_ids.contains(&r.node.id) {
                 continue;
             }
             if code_context::is_code_memory(&r.node) {
                 let project = args.context.as_ref().and_then(|c| c.codebase.as_deref());
                 if project.is_none_or(|cb| r.node.tags.contains(&format!("codebase:{cb}"))) {
-                    code_items.push(serde_json::json!({"id":r.node.id,"kind":r.node.node_type,
-                        "summary":code_context::summary(&r.node.content)}));
+                    code_items.push(json!({
+                        "id": r.node.id,
+                        "kind": r.node.node_type,
+                        "summary": code_context::summary(&r.node.content)
+                    }));
                     seen_ids.insert(r.node.id);
                 }
                 continue;
             }
             let summary = first_sentence(&r.node.content);
             let line = if show_dates {
-                let date_str = r.node.updated_at.format("%b %d, %Y").to_string();
-                format!("- [{}] ({}) {}", r.node.id, date_str, summary)
+                format!(
+                    "- [{}] ({}) {summary}",
+                    r.node.id,
+                    r.node.updated_at.format("%b %d, %Y")
+                )
             } else {
-                format!("- [{}] {}", r.node.id, summary)
+                format!("- [{}] {summary}", r.node.id)
             };
-            let line_len = line.len() + 1; // +1 for newline
-
+            let line_len = line.len() + 1;
             if char_count + line_len > budget_chars {
                 expandable_ids.push(r.node.id.clone());
             } else {
@@ -300,49 +271,36 @@ pub async fn execute(
     if !memory_lines.is_empty() {
         context_parts.push(format!("**Memories:**\n{}", memory_lines.join("\n")));
     }
-    let changed_kept = budget_id_lines(
-        changed_hits,
-        &mut char_count,
-        budget_chars,
-        &mut expandable_ids,
-        &mut seen_ids,
-    );
-    if !changed_kept.is_empty() {
-        context_parts.push(format!("**Changed files:**\n{}", changed_kept.join("\n")));
-    }
-    let predicted_kept = budget_id_lines(
-        prediction_hits,
-        &mut char_count,
-        budget_chars,
-        &mut expandable_ids,
-        &mut seen_ids,
-    );
-    if !predicted_kept.is_empty() {
-        context_parts.push(format!("**Predicted:**\n{}", predicted_kept.join("\n")));
+    for (heading, hits) in [
+        ("**Changed files:**", changed_hits),
+        ("**Predicted:**", prediction_hits),
+    ] {
+        let kept = budget_id_lines(
+            hits,
+            &mut char_count,
+            budget_chars,
+            &mut expandable_ids,
+            &mut seen_ids,
+        );
+        if !kept.is_empty() {
+            context_parts.push(format!("{heading}\n{}", kept.join("\n")));
+        }
     }
 
-    // ====================================================================
-    // 2. Intentions — find triggered + pending high-priority
-    // ====================================================================
     if include_intentions {
         let intentions = storage
             .get_active_intentions_in_scope(scope)
             .map_err(|e| e.to_string())?;
         let now = Utc::now();
+        let empty_context = ContextSpec::default();
+        let ctx = args.context.as_ref().unwrap_or(&empty_context);
         let mut triggered_lines: Vec<String> = Vec::new();
-
         for intention in &intentions {
             let is_overdue = intention.deadline.is_some_and(|d| d < now);
-
-            // Check context-based triggers
-            let empty_context = ContextSpec::default();
-            let is_context_triggered = check_intention_triggered(
-                intention,
-                args.context.as_ref().unwrap_or(&empty_context),
-                now,
-            );
-
-            if is_overdue || is_context_triggered || intention.priority >= 3 {
+            if is_overdue
+                || check_intention_triggered(intention, ctx, now)
+                || intention.priority >= 3
+            {
                 let priority_str = match intention.priority {
                     4 => " (critical)",
                     3 => " (high)",
@@ -353,12 +311,9 @@ pub async fn execute(
                     .map_or_default(|d| format!(" [due {}]", d.format("%b %d, %Y")));
                 let overdue_str = if is_overdue { " OVERDUE" } else { "" };
                 let line = format!(
-                    "- [{}] {}{}{}{}",
+                    "- [{}] {}{priority_str}{deadline_str}{overdue_str}",
                     intention.id,
                     first_sentence(&intention.content),
-                    priority_str,
-                    deadline_str,
-                    overdue_str
                 );
                 let line_len = line.len() + 1;
                 if char_count + line_len <= budget_chars {
@@ -367,15 +322,11 @@ pub async fn execute(
                 }
             }
         }
-
         if !triggered_lines.is_empty() {
             context_parts.push(format!("**Triggered:**\n{}", triggered_lines.join("\n")));
         }
     }
 
-    // ====================================================================
-    // 3. System status — compact one-liner
-    // ====================================================================
     let stats = storage.get_stats().map_err(|e| e.to_string())?;
     let status = if stats.total_nodes == 0 {
         "empty"
@@ -387,30 +338,25 @@ pub async fn execute(
         "healthy"
     };
 
-    // Automation triggers
     let last_dream = storage.get_last_dream().ok().flatten();
-    let saves_since_last_dream = match &last_dream {
-        Some(dt) => storage.count_memories_since(*dt).unwrap_or(0),
-        None => stats.total_nodes,
-    };
-    let last_backup = storage.last_backup_timestamp();
+    let saves_since_last_dream = last_dream.map_or(stats.total_nodes, |dt| {
+        storage.count_memories_since(dt).unwrap_or(0)
+    });
     let now = Utc::now();
-
     let needs_dream =
         last_dream.is_none_or(|dt| now - dt > Duration::hours(24) || saves_since_last_dream > 50);
-    let needs_backup = last_backup.is_none_or(|dt| now - dt > Duration::days(7));
+    let needs_backup = storage
+        .last_backup_timestamp()
+        .is_none_or(|dt| now - dt > Duration::days(7));
     let needs_gc = status == "degraded" || status == "critical";
 
     if include_status {
-        let status_line = format!("**Status:** {} memories | {}", stats.total_nodes, status);
-        let status_len = status_line.len() + 1;
-        if char_count + status_len <= budget_chars {
+        let status_line = format!("**Status:** {} memories | {status}", stats.total_nodes);
+        if char_count + status_line.len() < budget_chars {
+            char_count += status_line.len() + 1;
             context_parts.push(status_line);
-            char_count += status_len;
         }
-
-        // Needs line (only if any automation needed)
-        let mut needs: Vec<&str> = Vec::new();
+        let mut needs = Vec::new();
         if needs_dream {
             needs.push("dream");
         }
@@ -422,31 +368,25 @@ pub async fn execute(
         }
         if !needs.is_empty() {
             let needs_line = format!("**Needs:** {}", needs.join(", "));
-            let needs_len = needs_line.len() + 1;
-            if char_count + needs_len <= budget_chars {
+            if char_count + needs_line.len() < budget_chars {
                 context_parts.push(needs_line);
             }
         }
     }
-    let _ = cognitive;
 
-    // Code advice uses the same current selection and live evidence evaluator
-    // as codebase.get_context, including items discovered by search.
     let mut code_elsewhere: Option<Value> = None;
-    if let Some(ctx) = &args.context
-        && let Some(codebase) = &ctx.codebase
-    {
+    if let Some(codebase) = args.context.as_ref().and_then(|c| c.codebase.as_deref()) {
         for kind in ["pattern", "decision"] {
             for node in code_context::current_nodes(storage, kind, Some(codebase), scope, 3)? {
                 if seen_ids.insert(node.id.clone()) {
-                    code_items.push(serde_json::json!({"id":node.id, "kind":kind,
-                        "summary":code_context::summary(&node.content)}));
+                    code_items.push(json!({
+                        "id": node.id,
+                        "kind": kind,
+                        "summary": code_context::summary(&node.content)
+                    }));
                 }
             }
         }
-        // Nothing for this codebase here is not nothing anywhere: name the
-        // other scopes that hold its code memories instead of staying silent.
-        // A backend that cannot list scopes leaves the section as it was.
         if code_items.is_empty()
             && let Ok(rows) = code_context::code_scopes(storage, Some(codebase))
         {
@@ -458,13 +398,14 @@ pub async fn execute(
             }
         }
     }
+
     let repo_path = args.context.as_ref().and_then(|c| c.repo_path.as_deref());
-    // session_start is annotated read-only: report live verdicts, write none.
     let verification =
         code_context::annotate_with(storage, &mut code_items, repo_path, true, false)?;
-    let header = format!("## Session ({} memories, {})", stats.total_nodes, status);
+    let header = format!("## Session ({} memories, {status})", stats.total_nodes);
     let initially_omitted = expandable_ids.len();
-    let mut result = serde_json::json!({
+    let codebase_label = args.context.as_ref().and_then(|c| c.codebase.as_deref());
+    let mut result = json!({
         "context": "",
         "profile": output_config.profile.as_str(),
         "tokensUsed": 0,
@@ -472,8 +413,8 @@ pub async fn execute(
         "budgetUnit": "utf8_bytes_div_4_ceiling",
         "expandable": expandable_ids,
         "omitted": initially_omitted,
-        "codeContext": {"scope":scope,"codebase":args.context.as_ref().and_then(|c| c.codebase.as_deref()),"verification":verification,"items":code_items},
-        "automationTriggers": {"needsDream":needs_dream,"needsBackup":needs_backup,"needsGc":needs_gc},
+        "codeContext": {"scope": scope, "codebase": codebase_label, "verification": verification, "items": code_items},
+        "automationTriggers": {"needsDream": needs_dream, "needsBackup": needs_backup, "needsGc": needs_gc},
     });
     if let Some(elsewhere) = code_elsewhere
         && let Some(code_ctx) = result.get_mut("codeContext").and_then(Value::as_object_mut)
@@ -483,17 +424,14 @@ pub async fn execute(
     if !notices.is_empty()
         && let Some(obj) = result.as_object_mut()
     {
-        obj.insert("notices".to_string(), serde_json::json!(notices));
+        obj.insert("notices".to_string(), json!(notices));
     }
-    // Reserve evidence as an atomic item: never retain a summary but trim off
-    // its warning. Drop other sections first, then whole code items. Expansion
-    // hints are bounded too. The final count includes the serialized envelope.
+
     loop {
-        let items = result
+        let code_lines: Vec<String> = result
             .get("codeContext")
             .and_then(|c| c.get("items"))
-            .and_then(Value::as_array);
-        let code_lines: Vec<String> = items
+            .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .map(|item| {
@@ -513,10 +451,7 @@ pub async fn execute(
         if !code_lines.is_empty() {
             sections.push(format!(
                 "**Code evidence ({}):**\n{}",
-                args.context
-                    .as_ref()
-                    .and_then(|c| c.codebase.as_deref())
-                    .unwrap_or("query"),
+                codebase_label.unwrap_or("query"),
                 code_lines.join("\n")
             ));
         }
@@ -527,11 +462,14 @@ pub async fn execute(
         if fits_budget(&mut result, budget_chars) {
             break;
         }
-        if context_parts.pop().is_some() {
-            let next_omitted = result.get("omitted").and_then(Value::as_u64).unwrap_or(0) + 1;
-            if let Some(obj) = result.as_object_mut() {
-                obj.insert("omitted".to_string(), serde_json::json!(next_omitted));
+        let bump_omitted = |res: &mut Value| {
+            let next = res.get("omitted").and_then(Value::as_u64).unwrap_or(0) + 1;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("omitted".to_string(), json!(next));
             }
+        };
+        if context_parts.pop().is_some() {
+            bump_omitted(&mut result);
             continue;
         }
         if let Some(item) = result
@@ -545,10 +483,7 @@ pub async fn execute(
             {
                 expandable.push(id_val);
             }
-            let next_omitted = result.get("omitted").and_then(Value::as_u64).unwrap_or(0) + 1;
-            if let Some(obj) = result.as_object_mut() {
-                obj.insert("omitted".to_string(), serde_json::json!(next_omitted));
-            }
+            bump_omitted(&mut result);
             continue;
         }
         if result
@@ -556,32 +491,25 @@ pub async fn execute(
             .and_then(Value::as_array_mut)
             .and_then(Vec::pop)
             .is_some()
+            || result
+                .as_object_mut()
+                .and_then(|obj| obj.remove("codeContext"))
+                .is_some()
         {
             continue;
         }
-        if result
-            .as_object_mut()
-            .and_then(|obj| obj.remove("codeContext"))
-            .is_some()
-        {
-            continue;
-        }
-        // Minimum budgets may omit all optional sections, but retain honest
-        // accounting and an explicit omission signal.
         if let Some(obj) = result.as_object_mut() {
             obj.insert(
                 "context".to_string(),
-                serde_json::json!("Context omitted to fit budget; increase token_budget."),
+                json!("Context omitted to fit budget; increase token_budget."),
             );
             obj.remove("automationTriggers");
         }
         fits_budget(&mut result, budget_chars);
         break;
     }
-    // Only final exposure is recorded; retrieval never promotes a memory.
+
     let rendered = result.get("context").and_then(Value::as_str).unwrap_or("");
-    // `seen_ids` is a hash set: put the ids in id order before they reach the
-    // store, so the same response records its exposures in the same order.
     let mut visible: Vec<&str> = seen_ids
         .iter()
         .filter(|id| rendered.contains(id.as_str()))
@@ -592,12 +520,6 @@ pub async fn execute(
     Ok(result)
 }
 
-/// Scopes a notice names before it summarizes the rest; `codeContext.elsewhere`
-/// lists them all.
-const ELSEWHERE_NAMED: usize = 5;
-
-/// The notice for a codebase whose code memories are all in other scopes.
-/// Bounded, since notices stay in the response whatever the token budget.
 fn code_elsewhere_notice(
     codebase: &str,
     scope: &str,
@@ -623,32 +545,21 @@ fn code_elsewhere_notice(
 }
 
 fn fits_budget(result: &mut Value, bytes: usize) -> bool {
-    // A fixed point accounts for the decimal digits of tokensUsed itself.
     for _ in 0..4 {
         let Ok(encoded) = serde_json::to_vec(result) else {
             return false;
         };
         let used = encoded.len().div_ceil(4);
-        if result.get("tokensUsed").and_then(Value::as_u64) == Some(used as u64) {
+        if u64::try_from(used).ok() == result.get("tokensUsed").and_then(Value::as_u64) {
             return used * 4 <= bytes;
         }
         if let Some(obj) = result.as_object_mut() {
-            obj.insert("tokensUsed".to_string(), serde_json::json!(used));
+            obj.insert("tokensUsed".to_string(), json!(used));
         }
     }
     serde_json::to_vec(result).is_ok_and(|encoded| encoded.len() <= bytes)
 }
 
-/// Check if an intention should be surfaced given the current context.
-///
-/// Uses the canonical prospective trigger matcher
-/// (`IntentionTrigger::is_triggered_at` via `stored_prospective_trigger`) —
-/// the same semantics `intention action=check` applies. The previous
-/// hand-rolled matcher here diverged from it: it ignored event, activity,
-/// recurring, and compound triggers entirely, treated multi-field context
-/// triggers as disjunctive where check treats them as conjunctive, and read
-/// the wall clock instead of a caller-supplied one — so session_start and
-/// check disagreed about whether the same intention had fired.
 fn check_intention_triggered(
     intention: &vestige_core::IntentionRecord,
     ctx: &ContextSpec,
@@ -673,7 +584,7 @@ fn check_intention_triggered(
 }
 
 fn context_cwd(spec: Option<&ContextSpec>) -> Option<&str> {
-    spec.and_then(|spec| spec.repo_path.as_deref())
+    spec.and_then(|s| s.repo_path.as_deref())
         .map(str::trim)
         .filter(|cwd| !cwd.is_empty())
 }
@@ -682,10 +593,8 @@ fn normalize_repo_path(raw: &str) -> String {
     raw.trim().replace('\\', "/")
 }
 
-/// Exact path spellings to try: the caller's text, slash-normalized, `./`
-/// stripped, and joined with `context.repoPath` when that checkout is known.
 fn push_unique(out: &mut Vec<String>, value: String) {
-    if !value.is_empty() && !out.iter().any(|kept| kept == &value) {
+    if !value.is_empty() && !out.contains(&value) {
         out.push(value);
     }
 }
@@ -715,98 +624,62 @@ fn path_variants(raw: &str, cwd: Option<&str>) -> Vec<String> {
     out
 }
 
-fn exact_handle_ids(storage: &Storage, query: &str) -> Vec<String> {
-    let resolved = storage.resolve_handle(query);
-    if resolved.exact {
-        resolved.ids
-    } else {
-        Vec::new()
-    }
-}
-
 fn tags_name_file(tags: &[String], variants: &[String]) -> bool {
     tags.iter().any(|tag| {
         variants
             .iter()
-            .any(|variant| tag == variant || tag == &format!("file:{variant}"))
+            .any(|v| tag == v || tag == &format!("file:{v}"))
     })
 }
 
 fn content_names_file(content: &str, variants: &[String]) -> bool {
-    for line in content.lines() {
+    content.lines().any(|line| {
         let Some(rest) = line.trim().strip_prefix("files:") else {
-            continue;
+            return false;
         };
         let rest = rest.split("(+").next().unwrap_or(rest);
-        for token in rest.split(',') {
-            let token = normalize_repo_path(token);
-            if token.is_empty() {
-                continue;
-            }
-            if variants
-                .iter()
-                .any(|variant| variant == &token || normalize_repo_path(variant) == token)
-            {
-                return true;
-            }
-        }
-    }
-    false
+        rest.split(',').any(|tok| {
+            let token = normalize_repo_path(tok);
+            !token.is_empty()
+                && variants
+                    .iter()
+                    .any(|v| v == &token || normalize_repo_path(v) == token)
+        })
+    })
 }
 
 fn anchor_names_file(file_path: &str, variants: &[String]) -> bool {
     let slash = normalize_repo_path(file_path);
-    variants.iter().any(|variant| {
-        file_path == variant || slash == *variant || slash == normalize_repo_path(variant)
-    })
+    variants
+        .iter()
+        .any(|v| file_path == v || slash == *v || slash == normalize_repo_path(v))
 }
 
 fn strata_node_selectable(
     storage: &Storage,
-    node: &vestige_core::KnowledgeNode,
+    node: &KnowledgeNode,
     scope: &str,
     superseded: &HashSet<String>,
     now: DateTime<Utc>,
 ) -> bool {
-    if superseded.contains(&node.id) {
-        return false;
-    }
-    if node.valid_from.is_some_and(|t| t > now) || node.valid_until.is_some_and(|t| t <= now) {
-        return false;
-    }
-    storage.node_is_in_scope(&node.id, scope).unwrap_or(false)
+    !superseded.contains(&node.id)
+        && node.valid_from.is_none_or(|t| t <= now)
+        && node.valid_until.is_none_or(|t| t > now)
+        && storage.node_is_in_scope(&node.id, scope).unwrap_or(false)
 }
 
-fn file_hit_rank(node: &vestige_core::KnowledgeNode) -> u8 {
-    if node.node_type == "bug"
-        || node.node_type == "failure"
-        || super::backfill::looks_like_failure(node)
-    {
-        0
-    } else if node.node_type == "decision" {
-        1
-    } else {
-        2
-    }
-}
-
-fn file_hit_label(node: &vestige_core::KnowledgeNode) -> String {
+fn file_hit_rank_and_label(node: &KnowledgeNode) -> (u8, String) {
     if node.node_type == "bug" {
-        "bug".to_string()
+        (0, "bug".to_string())
     } else if node.node_type == "failure" || super::backfill::looks_like_failure(node) {
-        "failure".to_string()
+        (0, "failure".to_string())
     } else if node.node_type == "decision" {
-        "decision".to_string()
+        (1, "decision".to_string())
     } else {
-        node.node_type.clone()
+        (2, node.node_type.clone())
     }
 }
 
-/// Live in-scope memories tied to `files` by an exact handle or anchor.
-///
-/// `Storage` has no `get_anchors_for_file`. Anchors are read with
-/// `code_anchors_for_nodes` and matched on `file_path`. Handles are
-/// `file:<path>` and the path itself (`resolve_handle`).
 fn strata_changed_file_lines(
     storage: &Storage,
     scope: &str,
@@ -814,28 +687,27 @@ fn strata_changed_file_lines(
     cwd: Option<&str>,
     superseded: &HashSet<String>,
 ) -> Vec<(String, String)> {
-    let variants: Vec<String> = files.iter().flat_map(|file| path_variants(file, cwd)).fold(
-        Vec::new(),
-        |mut acc, variant| {
-            if !acc.iter().any(|kept: &String| kept == &variant) {
-                acc.push(variant);
-            }
-            acc
-        },
-    );
+    let mut variants = Vec::new();
+    for file in files {
+        for v in path_variants(file, cwd) {
+            push_unique(&mut variants, v);
+        }
+    }
     if variants.is_empty() {
         return Vec::new();
     }
 
-    let mut nodes: HashMap<String, vestige_core::KnowledgeNode> = HashMap::new();
+    let mut nodes: HashMap<String, KnowledgeNode> = HashMap::new();
     for variant in &variants {
         for query in [format!("file:{variant}"), variant.clone()] {
-            for id in exact_handle_ids(storage, &query) {
-                if nodes.contains_key(&id) {
-                    continue;
-                }
-                if let Ok(Some(node)) = storage.get_node(&id) {
-                    nodes.insert(id, node);
+            let resolved = storage.resolve_handle(&query);
+            if resolved.exact {
+                for id in resolved.ids {
+                    if !nodes.contains_key(&id)
+                        && let Ok(Some(node)) = storage.get_node(&id)
+                    {
+                        nodes.insert(id, node);
+                    }
                 }
             }
         }
@@ -847,55 +719,50 @@ fn strata_changed_file_lines(
         if count == 0 {
             break;
         }
-        let ids: Vec<String> = batch.iter().map(|node| node.id.clone()).collect();
-        // No `get_anchors_for_file` on Storage. Anchors are per memory.
+        let ids: Vec<String> = batch.iter().map(|n| n.id.clone()).collect();
         let anchors = storage.code_anchors_for_nodes(&ids).unwrap_or_default();
         for node in batch {
-            let rows = anchors.get(&node.id);
             let touches = tags_name_file(&node.tags, &variants)
                 || content_names_file(&node.content, &variants)
-                || rows.is_some_and(|rows| {
+                || anchors.get(&node.id).is_some_and(|rows| {
                     rows.iter()
-                        .any(|anchor| anchor_names_file(&anchor.file_path, &variants))
+                        .any(|a| anchor_names_file(&a.file_path, &variants))
                 });
             if touches {
                 nodes.insert(node.id.clone(), node);
             }
         }
-        if count < 500 {
-            break;
-        }
         let next = offset.saturating_add(500);
-        if next == offset {
+        if count < 500 || next == offset {
             break;
         }
         offset = next;
     }
 
     let now = Utc::now();
-    let mut hits: Vec<vestige_core::KnowledgeNode> = nodes
+    let mut hits: Vec<KnowledgeNode> = nodes
         .into_values()
         .filter(|node| strata_node_selectable(storage, node, scope, superseded, now))
         .collect();
     hits.sort_by(|a, b| {
-        file_hit_rank(a)
-            .cmp(&file_hit_rank(b))
+        file_hit_rank_and_label(a)
+            .0
+            .cmp(&file_hit_rank_and_label(b).0)
             .then_with(|| a.id.cmp(&b.id))
     });
     hits.into_iter()
         .map(|node| {
-            let label = file_hit_label(&node);
-            let summary = first_sentence(&node.content);
-            let line = format!("- [{}] ({label}) {summary}", node.id);
+            let (_, label) = file_hit_rank_and_label(&node);
+            let line = format!(
+                "- [{}] ({label}) {}",
+                node.id,
+                first_sentence(&node.content)
+            );
             (node.id, line)
         })
         .collect()
 }
 
-/// `ghostlink::predict` context: `current_file` from `context.file` and each
-/// changed path, plus `codebase` and `cwd` (`context.repoPath`). `current_topics`
-/// is omitted — a non-empty topic list returns `similarity_disabled` and would
-/// drop the file anchors.
 fn strata_prediction_lines(
     storage: &Storage,
     args: &SessionContextArgs,
@@ -904,17 +771,15 @@ fn strata_prediction_lines(
     superseded: &HashSet<String>,
 ) -> Vec<(String, String)> {
     let mut targets = Vec::new();
-    if let Some(spec) = &args.context
-        && let Some(file) = &spec.file
-    {
-        targets.extend(path_variants(file, cwd));
+    if let Some(file) = args.context.as_ref().and_then(|s| s.file.as_deref()) {
+        for v in path_variants(file, cwd) {
+            push_unique(&mut targets, v);
+        }
     }
     if let Some(files) = &args.changed_files {
         for file in files {
-            for variant in path_variants(file, cwd) {
-                if !targets.iter().any(|kept: &String| kept == &variant) {
-                    targets.push(variant);
-                }
+            for v in path_variants(file, cwd) {
+                push_unique(&mut targets, v);
             }
         }
     }
@@ -925,38 +790,26 @@ fn strata_prediction_lines(
     let now = Utc::now();
     let mut seen = HashSet::new();
     let mut ranked: Vec<(f64, String, String)> = Vec::new();
+    let codebase = args.context.as_ref().and_then(|s| s.codebase.as_ref());
     for file in targets.into_iter().take(16) {
-        let mut context = serde_json::json!({ "current_file": file });
+        let mut context = json!({"current_file": file});
         if let Some(obj) = context.as_object_mut() {
-            if let Some(codebase) = args
-                .context
-                .as_ref()
-                .and_then(|spec| spec.codebase.as_ref())
-            {
-                obj.insert(
-                    "codebase".to_string(),
-                    serde_json::Value::String(codebase.clone()),
-                );
+            if let Some(cb) = codebase {
+                obj.insert("codebase".to_string(), Value::String(cb.clone()));
             }
             if let Some(cwd) = cwd {
-                obj.insert(
-                    "cwd".to_string(),
-                    serde_json::Value::String(cwd.to_string()),
-                );
+                obj.insert("cwd".to_string(), Value::String(cwd.to_string()));
             }
         }
         let Ok(predicted) = crate::strata_memory::ghostlink::predict(storage, Some(&context))
         else {
             continue;
         };
-        let Some(rows) = predicted
-            .get("predictions")
-            .and_then(|value| value.as_array())
-        else {
+        let Some(rows) = predicted.get("predictions").and_then(Value::as_array) else {
             continue;
         };
         for row in rows {
-            let Some(id) = row.get("memory_id").and_then(|value| value.as_str()) else {
+            let Some(id) = row.get("memory_id").and_then(Value::as_str) else {
                 continue;
             };
             if !seen.insert(id.to_string()) {
@@ -970,15 +823,11 @@ fn strata_prediction_lines(
             }
             let preview = row
                 .get("content_preview")
-                .and_then(|value| value.as_str())
-                .filter(|text| !text.is_empty())
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
                 .map_or_else(|| first_sentence(&node.content), str::to_string);
-            let confidence = row
-                .get("confidence")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.0);
-            let line = format!("- [{id}] {preview}");
-            ranked.push((confidence, id.to_string(), line));
+            let confidence = row.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
+            ranked.push((confidence, id.to_string(), format!("- [{id}] {preview}")));
         }
     }
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1005,7 +854,3 @@ fn budget_id_lines(
     }
     kept
 }
-
-// ============================================================================
-// TESTS
-// ============================================================================

@@ -1,15 +1,4 @@
-//! Gated Berger-Lafferty Statistical Translation LM + Speaker-Profile Aggregator
-//! for multi-turn conversational Open-Domain trait & world-knowledge queries.
-//!
-//! Grounded in:
-//! - Berger & Lafferty (SIGIR 1999) Statistical Translation IR `T(q | w)`,
-//! - Zhai & Lafferty (SIGIR 2001 / TOIS 2004) Dirichlet smoothing,
-//! - Miller (1995) WordNet & Banerjee & Pedersen (CICLing 2002) relational expansion,
-//! - Church & Hanks (1990) corpus PPMI.
-//!
-//! Strictly gated on closed-class English interrogative+modal or copular-predicative
-//! frames (`would/could/might/may/should` or sentence-initial `is/are/was/were/does`),
-//! leaving Single-Hop and Adversarial untouched and never modifying `t_own` / `t_raw`.
+//! Gated Berger-Lafferty Statistical Translation LM + Speaker-Profile Aggregator for multi-turn conversational Open-Domain trait & world-knowledge queries.
 
 use std::collections::BTreeMap;
 
@@ -21,8 +10,7 @@ fn norm_modal_token(w: &str) -> String {
     w.replace('\u{2019}', "'").to_ascii_lowercase()
 }
 
-/// Strict closed-class epistemic inferential query gate (`would/wouldn't/could/couldn't/
-/// might/mightn't/likely/potentially/probably`). High-precision Open-Domain signal.
+/// Strict closed-class epistemic inferential query gate (`would/wouldn't/could/couldn't/ might/mightn't/likely/potentially/probably`).
 /// hardcode-scan: closed-class (epistemic modals and likelihood adverbs only; zero topic words).
 pub(in crate::retrieval) fn is_strict_epistemic_inferential(tokens: &[&str]) -> bool {
     if tokens.len() < 3 {
@@ -89,12 +77,7 @@ pub(in crate::retrieval) fn is_open_domain_inferential_shape(tokens: &[&str]) ->
     false
 }
 
-/// Deterministic `Q16.16` Berger-Lafferty translation kernel `T(q | w)` built from
-/// corpus PPMI + WordNet relational edges (`synonym / hypernym / hyponym / meronym`),
-/// scored over a speaker's FSRS-6 & IC-weighted cross-session profile.
-///
-/// Returns a bounded per-session `Q16.16` translation lift (`<= cap_q16`) to feed into
-/// `bridge_boost` without ever touching `t_own` or `t_raw`.
+/// Deterministic `Q16.16` Berger-Lafferty translation kernel `T(q | w)` built from corpus PPMI + WordNet relational edges (`synonym / hypernym / hyponym / meronym`), scored over a speaker's FSRS-6 & IC-weighted cross-session profile.
 pub(in crate::retrieval) fn score_speaker_translation_lift_q16(
     query_pred_ic_q16: &BTreeMap<u32, u64>,
     // `trans_map[q_term]` = list of `(doc_term_w, T(q | w) in Q16.16)` from PPMI + WordNet.
@@ -142,8 +125,7 @@ pub(in crate::retrieval) fn score_speaker_translation_lift_q16(
             let mut trans_mass: u64 = 0;
             for &(wid, t_qw_q16) in nbrs {
                 if let Some(&w_tf) = sess_tf.get(&wid) {
-                    // Direct translation channel (BM25-saturated TF + length-smoothed P(w|d))
-                    // blended with speaker-profile reinforcement.
+                    // Direct translation channel (BM25-saturated TF + length-smoothed P(w|d)) blended with speaker-profile reinforcement.
                     let tf_sat = (((w_tf as u128) << 16)
                         / (w_tf.saturating_add(Q16_ONE * 2) as u128))
                         as u64;

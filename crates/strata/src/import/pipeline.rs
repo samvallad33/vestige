@@ -9,19 +9,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::import::connector::{
-    ConnectorFamily, ConnectorReadError, RawSourceRecord, SourceConnector,
+    ConnectorFamily, ConnectorReadError, PullPage, RawSourceRecord, SourceConnector,
 };
 
 /// Reason code for a quarantined / held record during import.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HoldReason {
-    /// Unanchored record held under Wave 14M (#774).
     MissingProvenanceReceipt,
-    /// Index-only record (FAISS/hnswlib/Annoy) without sidecar text payload.
     NoTextPayload,
-    /// Duplicate `source_id` encountered in source stream.
     DuplicateSourceId,
-    /// Oversized payload exceeding deterministic frame safety bound.
     OversizedPayload,
 }
 
@@ -92,20 +88,21 @@ impl ImportCheckpoint {
         staged_records: &[RawSourceRecord],
     ) -> String {
         let mut h = blake3::Hasher::new();
-        h.update(&(collection.len() as u64).to_le_bytes());
-        h.update(collection.as_bytes());
+        let push = |h: &mut blake3::Hasher, bytes: &[u8]| {
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        };
+        push(&mut h, collection.as_bytes());
         if let Some(c) = next_cursor {
             h.update(&[1]);
-            h.update(&(c.len() as u64).to_le_bytes());
-            h.update(c.as_bytes());
+            push(&mut h, c.as_bytes());
         } else {
             h.update(&[0]);
         }
         h.update(&(staged_records.len() as u64).to_le_bytes());
         for rec in staged_records {
             if let Ok(bytes) = serde_json::to_vec(rec) {
-                h.update(&(bytes.len() as u64).to_le_bytes());
-                h.update(&bytes);
+                push(&mut h, &bytes);
             }
         }
         h.finalize().to_hex().to_string()
@@ -127,12 +124,11 @@ impl ImportCheckpoint {
     }
 
     pub fn verify(&self) -> bool {
-        let expected = Self::compute_hash(
+        Self::compute_hash(
             &self.collection,
             self.next_cursor.as_deref(),
             &self.staged_records,
-        );
-        expected == self.checkpoint_blake3
+        ) == self.checkpoint_blake3
     }
 
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
@@ -141,8 +137,7 @@ impl ImportCheckpoint {
     }
 
     pub fn load_from_file(path: &Path) -> std::io::Result<Self> {
-        let bytes = fs::read(path)?;
-        let cp: Self = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+        let cp: Self = serde_json::from_slice(&fs::read(path)?).map_err(std::io::Error::other)?;
         if !cp.verify() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -156,7 +151,6 @@ impl ImportCheckpoint {
 /// Exact-match Git commit & tree path index (never links by time proximity).
 #[derive(Debug, Clone, Default)]
 pub struct GitExactIndex {
-    /// Map of full 40-hex commit SHA -> set of tracked relative file paths at that commit.
     pub commits: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -191,28 +185,36 @@ impl GitExactIndex {
     }
 }
 
-const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB safety bound
+const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
 fn scan_text_secrets(source_id: &str, text: &str) -> Vec<SecretFinding> {
-    let mut findings = Vec::new();
-    let patterns = [
+    [
         ("openai_api_key", "sk-proj-"),
         ("openai_legacy_key", "sk-"),
         ("github_pat", "ghp_"),
         ("aws_access_key", "AKIA"),
         ("private_key_pem", "-----BEGIN PRIVATE KEY-----"),
         ("rsa_private_key_pem", "-----BEGIN RSA PRIVATE KEY-----"),
-    ];
-    for (name, needle) in patterns {
-        if text.contains(needle) {
-            findings.push(SecretFinding {
-                source_id: source_id.to_string(),
-                pattern: name.to_string(),
-            });
-            break;
-        }
+    ]
+    .into_iter()
+    .find(|(_, needle)| text.contains(needle))
+    .map(|(name, _)| SecretFinding {
+        source_id: source_id.to_string(),
+        pattern: name.to_string(),
+    })
+    .into_iter()
+    .collect()
+}
+
+fn hash_f32_iter(dims: usize, iter: impl Iterator<Item = f32>) -> VectorAuditStub {
+    let mut h = blake3::Hasher::new();
+    for f in iter {
+        h.update(&f.to_le_bytes());
     }
-    findings
+    VectorAuditStub {
+        dims,
+        blake3_hex: h.finalize().to_hex().to_string(),
+    }
 }
 
 fn strip_vectors_from_metadata(meta: &Value) -> (Value, Option<VectorAuditStub>) {
@@ -223,19 +225,17 @@ fn strip_vectors_from_metadata(meta: &Value) -> (Value, Option<VectorAuditStub>)
             if let Some(val) = obj.remove(key)
                 && let Some(arr) = val.as_array()
             {
-                let mut h = blake3::Hasher::new();
-                for v in arr {
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        reason = "vector audit stub intentionally normalizes JSON f64 weights to IEEE-754 f32"
-                    )]
-                    let f = v.as_f64().unwrap_or(0.0) as f32;
-                    h.update(&f.to_le_bytes());
-                }
-                stub = Some(VectorAuditStub {
-                    dims: arr.len(),
-                    blake3_hex: h.finalize().to_hex().to_string(),
-                });
+                stub = Some(hash_f32_iter(
+                    arr.len(),
+                    arr.iter().map(|v| {
+                        #[allow(
+                            clippy::cast_possible_truncation,
+                            reason = "vector audit stub intentionally normalizes JSON f64 weights to IEEE-754 f32"
+                        )]
+                        let f = v.as_f64().unwrap_or(0.0) as f32;
+                        f
+                    }),
+                ));
             }
         }
     }
@@ -243,26 +243,23 @@ fn strip_vectors_from_metadata(meta: &Value) -> (Value, Option<VectorAuditStub>)
 }
 
 fn compute_vector_stub(vec: &[f32]) -> VectorAuditStub {
-    let mut h = blake3::Hasher::new();
-    for f in vec {
-        h.update(&f.to_le_bytes());
-    }
-    VectorAuditStub {
-        dims: vec.len(),
-        blake3_hex: h.finalize().to_hex().to_string(),
-    }
+    hash_f32_iter(vec.len(), vec.iter().copied())
 }
 
 fn deterministic_mem_id(slug: &str, collection: &str, source_id: &str) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"strata-import-v1:");
-    h.update(slug.as_bytes());
-    h.update(b":");
-    h.update(collection.as_bytes());
-    h.update(b":");
-    h.update(source_id.as_bytes());
+    for part in [
+        b"strata-import-v1:".as_slice(),
+        slug.as_bytes(),
+        b":",
+        collection.as_bytes(),
+        b":",
+        source_id.as_bytes(),
+    ] {
+        h.update(part);
+    }
     let hex = h.finalize().to_hex();
-    format!("mem-{}", &hex.as_str()[..16])
+    format!("mem-{}", hex.as_str().get(..16).unwrap_or(""))
 }
 
 /// Options controlling a single import execution.
@@ -368,7 +365,6 @@ pub fn run_import(
         reason_codes.insert("IncompleteExport".to_string());
     }
 
-    // Deterministic per-writer canonical sort by source_id (#404 / #775).
     raw_records.sort_by(|a, b| a.source_id.cmp(&b.source_id));
 
     let mut id_map = BTreeMap::new();
@@ -378,7 +374,6 @@ pub fn run_import(
             .or_insert_with(|| deterministic_mem_id(connector.slug(), collection, &rec.source_id));
     }
 
-    // Also track reverse citations so cited records count as causally linked.
     let mut cited_targets = BTreeSet::new();
     for rec in &raw_records {
         for c in &rec.cites {
@@ -436,7 +431,6 @@ pub fn run_import(
 
         secret_findings.extend(scan_text_secrets(&rec.source_id, &text));
 
-        // Exact-match commit & file binding
         let mut commit_anchor = None;
         let mut verified_files = Vec::new();
         if let Some(cref) = &rec.commit_ref {
@@ -452,9 +446,7 @@ pub fn run_import(
                         }
                         commit_anchor = Some(full_sha);
                     }
-                    Ok(None) => {
-                        unresolved_refs.push(format!("{}:{cref}", rec.source_id));
-                    }
+                    Ok(None) => unresolved_refs.push(format!("{}:{cref}", rec.source_id)),
                     Err("AmbiguousRef") => {
                         ambiguous_refs.push(format!("{}:{cref}", rec.source_id));
                         reason_codes.insert("AmbiguousRef".to_string());
@@ -477,7 +469,7 @@ pub fn run_import(
             if let Some(target_mem) = id_map.get(c) {
                 cited_mem_ids.push(target_mem.clone());
             } else {
-                unresolved_refs.push(format!("{}->{}", rec.source_id, c));
+                unresolved_refs.push(format!("{}->{c}", rec.source_id));
             }
         }
 
@@ -582,8 +574,18 @@ pub fn release_quarantined_frame(
     released
 }
 
-/// Family H / Universal JSONL & NDJSON Snapshot Connector (works for direct exports
-/// and recorded fixtures across all 8 protocol families).
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "accepts both &str/String and error values directly"
+)]
+fn read_err(code: &str, detail: impl ToString) -> ConnectorReadError {
+    ConnectorReadError {
+        code: code.to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+/// Family H / Universal JSONL & NDJSON Snapshot Connector.
 pub struct JsonlSnapshotConnector {
     pub store_slug: String,
     pub store_family: ConnectorFamily,
@@ -608,14 +610,8 @@ impl JsonlSnapshotConnector {
     }
 
     fn read_lines(&self) -> Result<Vec<String>, ConnectorReadError> {
-        let bytes = fs::read(&self.path).map_err(|e| ConnectorReadError {
-            code: "SourceReadIoError".to_string(),
-            detail: e.to_string(),
-        })?;
-        let text = String::from_utf8(bytes).map_err(|e| ConnectorReadError {
-            code: "InvalidUtf8Payload".to_string(),
-            detail: e.to_string(),
-        })?;
+        let bytes = fs::read(&self.path).map_err(|e| read_err("SourceReadIoError", e))?;
+        let text = String::from_utf8(bytes).map_err(|e| read_err("InvalidUtf8Payload", e))?;
         Ok(text
             .lines()
             .map(str::trim)
@@ -642,59 +638,42 @@ impl SourceConnector for JsonlSnapshotConnector {
         if let Some(ov) = self.reported_total_override {
             return Ok(Some(ov));
         }
-        let lines = self.read_lines()?;
-        Ok(Some(lines.len() as u64))
+        Ok(Some(self.read_lines()?.len() as u64))
     }
 
     fn pull_page(
         &self,
         _collection: &str,
         cursor: Option<&str>,
-    ) -> Result<crate::import::connector::PullPage, ConnectorReadError> {
+    ) -> Result<PullPage, ConnectorReadError> {
         let lines = self.read_lines()?;
-        let start: usize = cursor
-            .map(|c| {
-                c.parse::<usize>().map_err(|e| ConnectorReadError {
-                    code: "InvalidCursor".to_string(),
-                    detail: e.to_string(),
-                })
-            })
+        let start = cursor
+            .map(|c| c.parse::<usize>().map_err(|e| read_err("InvalidCursor", e)))
             .transpose()?
             .unwrap_or(0);
 
         if self.page_size == 0 {
-            return Err(ConnectorReadError {
-                code: "InvalidPageSize".to_string(),
-                detail: "page_size must be at least 1".to_string(),
-            });
+            return Err(read_err("InvalidPageSize", "page_size must be at least 1"));
         }
         let end = start.saturating_add(self.page_size).min(lines.len());
-        let page_lines = lines.get(start..end).unwrap_or(&[]);
-        let mut records = Vec::with_capacity(page_lines.len());
-        for line in page_lines {
-            let rec: RawSourceRecord =
-                serde_json::from_str(line).map_err(|e| ConnectorReadError {
-                    code: "MalformedRecordJson".to_string(),
-                    detail: e.to_string(),
-                })?;
-            records.push(rec);
-        }
-        let next_cursor = if end < lines.len() {
-            Some(end.to_string())
-        } else {
-            None
-        };
-        Ok(crate::import::connector::PullPage {
+        let records = lines
+            .get(start..end)
+            .unwrap_or(&[])
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<RawSourceRecord>(line)
+                    .map_err(|e| read_err("MalformedRecordJson", e))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_cursor = (end < lines.len()).then(|| end.to_string());
+        Ok(PullPage {
             records,
             next_cursor,
         })
     }
 
     fn snapshot_digest(&self, _collection: &str) -> Result<String, ConnectorReadError> {
-        let bytes = fs::read(&self.path).map_err(|e| ConnectorReadError {
-            code: "SourceReadIoError".to_string(),
-            detail: e.to_string(),
-        })?;
+        let bytes = fs::read(&self.path).map_err(|e| read_err("SourceReadIoError", e))?;
         Ok(blake3::hash(&bytes).to_hex().to_string())
     }
 }

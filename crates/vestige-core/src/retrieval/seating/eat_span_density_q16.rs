@@ -1,8 +1,4 @@
 //! Span-Anchored Expected Answer-Type (`EAT`) Slot-Density & Polarity Calibrator (`Q16.16`).
-//!
-//! Computes kernelized local answer-slot surprisal strictly anchored to each candidate's WSDM
-//! high-IC span `[anchor_lo, anchor_hi]` (radius `R_slot = 16`), with strict Answer-Novelty
-//! filtering (echoed query numbers/entities contribute 0) and Polarity/Negation witnessing.
 
 use crate::retrieval::lexical::scope_burst_mdl_q16::TurnSpanMdl;
 use crate::retrieval::*;

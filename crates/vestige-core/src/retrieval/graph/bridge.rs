@@ -3,9 +3,7 @@
 
 use crate::retrieval::*;
 
-/// Morphology-aware WordNet 1-hop expansion: checks exact word, singular `-s`/`-es` strip,
-/// and deterministic suffix `stem(&word)` so plural/inflected nouns ("macarons", "walnuts")
-/// resolve to their canonical WordNet synsets.
+/// Morphology-aware WordNet 1-hop expansion: checks exact word, singular `-s`/`-es` strip, and deterministic suffix `stem(&word)` so plural/inflected nouns ("macarons", "walnuts") resolve to their canonical WordNet synsets.
 pub(in crate::retrieval) fn wordnet_lemmas_with_morph(word: &str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = crate::wordnet::expansion_lemmas(word).to_vec();
     let mut push_all = |cand: &str| {
@@ -68,8 +66,6 @@ pub(in crate::retrieval) fn ochiai_divergence(a: &[u32], b: &[u32]) -> Option<f3
 }
 
 /// Isolated 2-hop Meet-in-the-Middle WordNet + Haystack PPMI channel (`t_bridge`).
-/// Moved verbatim out of `rank_one`. Reads only `&Index`, the query, params and plan; it never
-/// sees `t_own`, `t_raw`, `t_scene` or `s_score`.
 pub(in crate::retrieval) fn score_bridge(
     ix: &Index,
     q: &Query,
@@ -109,9 +105,7 @@ pub(in crate::retrieval) fn score_bridge(
 
         for (s_idx, (seed_df, w)) in seeds.iter().enumerate() {
             let bit = 1u8 << (s_idx.min(7));
-            // 0. Direct OOV Genus -> Instance lookup (`*seed_df == 0` zero-overlap gate!):
-            //    When a query genus word `w` ("activities", "career", "hobbies") never occurs verbatim
-            //    in the corpus (`df == 0`), match it directly against upward hypernyms in `ix.bridge_vocab`.
+            // 0. Direct OOV Genus -> Instance lookup (`*seed_df == 0` zero-overlap gate!): When a query genus word `w` ("activities", "career", "hobbies") never occurs verbatim in the corpus (`df == 0`), match it directly against upward hypernyms in `ix.bridge_vocab`.
             if *seed_df == 0 {
                 let mut genus_keys: Vec<String> = vec![w.clone()];
                 if let Some(sing) = w.strip_suffix("ies") {
@@ -238,7 +232,6 @@ pub(in crate::retrieval) fn score_bridge(
 }
 
 /// Post-Gatekeeper Sealed-Head Bridge Tail Admission, moved verbatim out of `rank_one`.
-/// Slots `0..5` stay sealed; only slot `k - 1` (or an unfilled tail) can take a bridge turn.
 pub(in crate::retrieval) fn admit_protected_tail(
     ix: &Index,
     p: &Params,

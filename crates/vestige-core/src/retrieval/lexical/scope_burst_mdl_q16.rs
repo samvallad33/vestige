@@ -1,12 +1,6 @@
 //! Scope-Burstiness SPL + BM25+ + WSDM Span-IC + Rissanen MDL Conditional Innovation (`Q16.16`).
-//!
-//! Pure integer `Q16.16` implementation over candidate turn pools (`<= 16` turns, `< 30 us/query`):
-//! 1. **Clinchant & Gaussier (SIGIR 2010) `SPL` + Lv & Zhai `BM25+`** with quadratic WSDM group
-//!    concentration (`w_g = I_g^2 / sum I^2`), disentangling scope vs verbosity on 100K+ chats.
-//! 2. **Axiomatic Minimum-Cover Span Information Density (`WSDM-Span-IC`)** exporting `[anchor_lo, anchor_hi]`
-//!    so downstream EAT slot density is strictly localized to the query's tightest high-IC span.
-//! 3. **Rissanen MDL Conditional Innovation** over `t_prev` + closed-class episodic voice prior.
 
+use crate::retrieval::rank::hawkes::isqrt_u64;
 use crate::retrieval::*;
 
 const Q16: u64 = 65_536;
@@ -45,21 +39,6 @@ fn exp2_neg_q16(x_q16: u64) -> u64 {
     let b = EXP2_NEG_LUT_Q16[idx + 1];
     let interp = a.saturating_sub(((a.saturating_sub(b)).saturating_mul(rem)) >> 12);
     (interp >> whole).max(1)
-}
-
-#[inline]
-fn isqrt_u64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let y = (x + n / x) >> 1;
-        if y >= x {
-            return x;
-        }
-        x = y;
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

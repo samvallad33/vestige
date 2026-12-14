@@ -1,25 +1,78 @@
-//! Deep reference / reason mode.
-//!
-//! A Strata answer is an exact handle (id, unique prefix, or exact tag) or an
-//! exact token, then the recorded neighborhood of those memories: one hop for
-//! a token, the depth budget for a handle. Trust is FSRS state. Tension is a
-//! recorded `corrects`, `supersedes`, `contradicts`, or `closed_by` edge.
-//! Free text that is neither a handle nor an exact token is
-//! `similarity_disabled` — the dashboard pins that refusal for a query such
-//! as `"x"`. Nothing here is an embedding.
+//! Deep reference / reason mode (`cross_reference`).
 
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
-use serde::Deserialize;
-use serde_json::Value;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::cognitive::CognitiveEngine;
-use vestige_core::{DEFAULT_MEMORY_SCOPE, Storage};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-/// Input schema for deep_reference / cross_reference tool
+use crate::cognitive::CognitiveEngine;
+use vestige_core::{DEFAULT_MEMORY_SCOPE, KnowledgeNode, Storage};
+
+const TENSION_KINDS: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
+
+const UNSUPPORTED_REASON_FIELDS: &[&str] = &[
+    "detail_level",
+    "detailLevel",
+    "context_topics",
+    "contextTopics",
+    "retrieval_mode",
+    "retrievalMode",
+    "concrete",
+    "rank_native_fusion",
+    "rankNativeFusion",
+    "topic",
+    "since",
+    "min_trust",
+    "minTrust",
+];
+
+const SUPPORTED_REASON_FIELDS: &[&str] = &[
+    "mode",
+    "query",
+    "depth",
+    "limit",
+    "min_retention",
+    "minRetention",
+    "min_similarity",
+    "minSimilarity",
+    "exclude_types",
+    "excludeTypes",
+    "include_types",
+    "includeTypes",
+    "token_budget",
+    "tokenBudget",
+    "tag_prefix",
+    "tagPrefix",
+    "scope",
+    "includeCrossScope",
+    "include_cross_scope",
+    "validAt",
+    "valid_at",
+    "source_system",
+    "sourceSystem",
+    "source_project",
+    "sourceProject",
+    "source_id",
+    "sourceId",
+    "source_type",
+    "sourceType",
+    "source_author",
+    "sourceAuthor",
+    "source_updated_after",
+    "sourceUpdatedAfter",
+    "source_updated_before",
+    "sourceUpdatedBefore",
+    "source_status",
+    "sourceStatus",
+    "runId",
+    "run_id",
+];
+
 pub fn schema() -> Value {
-    serde_json::json!({
+    json!({
         "type": "object",
         "properties": {
             "query": {
@@ -83,64 +136,6 @@ struct DeepRefArgs {
     source_status: Option<String>,
 }
 
-const UNSUPPORTED_REASON_FIELDS: &[&str] = &[
-    "detail_level",
-    "detailLevel",
-    "context_topics",
-    "contextTopics",
-    "retrieval_mode",
-    "retrievalMode",
-    "concrete",
-    "rank_native_fusion",
-    "rankNativeFusion",
-    "topic",
-    "since",
-    "min_trust",
-    "minTrust",
-];
-
-const SUPPORTED_REASON_FIELDS: &[&str] = &[
-    "mode",
-    "query",
-    "depth",
-    "limit",
-    "min_retention",
-    "minRetention",
-    "min_similarity",
-    "minSimilarity",
-    "exclude_types",
-    "excludeTypes",
-    "include_types",
-    "includeTypes",
-    "token_budget",
-    "tokenBudget",
-    "tag_prefix",
-    "tagPrefix",
-    "scope",
-    "includeCrossScope",
-    "include_cross_scope",
-    "validAt",
-    "valid_at",
-    "source_system",
-    "sourceSystem",
-    "source_project",
-    "sourceProject",
-    "source_id",
-    "sourceId",
-    "source_type",
-    "sourceType",
-    "source_author",
-    "sourceAuthor",
-    "source_updated_after",
-    "sourceUpdatedAfter",
-    "source_updated_before",
-    "sourceUpdatedBefore",
-    "source_status",
-    "sourceStatus",
-    "runId",
-    "run_id",
-];
-
 fn validate_reason_envelope(value: &Value) -> Result<(), String> {
     let object = value
         .as_object()
@@ -179,30 +174,10 @@ fn validate_reason_envelope(value: &Value) -> Result<(), String> {
             "cross_reference executes reason mode; received mode='{mode}'"
         ));
     }
-
-    Ok(())
-}
-
-fn validate_scope(raw_scope: Option<&str>) -> Result<(), String> {
-    let scope = raw_scope.unwrap_or(DEFAULT_MEMORY_SCOPE).trim();
-    if scope.is_empty() || scope.len() > 200 || scope.chars().any(char::is_control) {
-        return Err(
-            "Invalid scope: expected a non-empty identifier of at most 200 visible characters"
-                .to_string(),
-        );
-    }
     Ok(())
 }
 
 fn validate_source_args(args: &DeepRefArgs) -> Result<(), String> {
-    let parse_ts = |raw: &Option<String>, field: &str| -> Result<(), String> {
-        match raw {
-            None => Ok(()),
-            Some(value) => DateTime::parse_from_rfc3339(value)
-                .map(|_| ())
-                .map_err(|_| format!("Invalid {field}: '{value}' is not an RFC3339 timestamp")),
-        }
-    };
     match args.source_status.as_deref() {
         None | Some("any" | "valid" | "tombstoned") => {}
         Some(other) => {
@@ -211,40 +186,33 @@ fn validate_source_args(args: &DeepRefArgs) -> Result<(), String> {
             ));
         }
     }
-    parse_ts(&args.source_updated_after, "source_updated_after")?;
-    parse_ts(&args.source_updated_before, "source_updated_before")?;
+    for (raw, field) in [
+        (&args.source_updated_after, "source_updated_after"),
+        (&args.source_updated_before, "source_updated_before"),
+    ] {
+        if let Some(value) = raw {
+            DateTime::parse_from_rfc3339(value)
+                .map_err(|_| format!("Invalid {field}: '{value}' is not an RFC3339 timestamp"))?;
+        }
+    }
     Ok(())
 }
 
-fn parse_valid_at(raw: Option<&str>) -> Result<Option<DateTime<Utc>>, String> {
-    let Some(raw) = raw else { return Ok(None) };
-    if raw == "now" {
-        return Ok(Some(Utc::now()));
-    }
-    if raw.trim() != raw || raw.is_empty() {
-        return Err(
-            "Invalid validAt: expected 'now', RFC3339, or YYYY-MM-DD without surrounding whitespace"
-                .to_string(),
-        );
-    }
-    if let Ok(timestamp) = DateTime::parse_from_rfc3339(raw) {
-        return Ok(Some(timestamp.with_timezone(&Utc)));
-    }
-    if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        && let Some(dt) = date.and_hms_opt(0, 0, 0)
-    {
-        return Ok(Some(Utc.from_utc_datetime(&dt)));
-    }
-    Err("Invalid validAt: expected 'now', RFC3339, or YYYY-MM-DD".to_string())
-}
-
-/// Compute trust score from FSRS-6 memory state.
 pub(crate) fn compute_trust(retention: f64, stability: f64, reps: i32, lapses: i32) -> f64 {
     let retention_factor = retention * 0.4;
     let stability_factor = (stability / 30.0).min(1.0) * 0.2;
     let reps_factor = (f64::from(reps) / 10.0).min(1.0) * 0.2;
     let lapses_penalty = (1.0 - (f64::from(lapses) / 5.0)).max(0.0) * 0.2;
     (retention_factor + stability_factor + reps_factor + lapses_penalty).clamp(0.0, 1.0)
+}
+
+fn node_trust(node: &KnowledgeNode) -> f64 {
+    compute_trust(
+        node.retention_strength,
+        node.stability,
+        node.reps,
+        node.lapses,
+    )
 }
 
 pub(crate) fn appears_contradictory(a: &str, b: &str) -> bool {
@@ -254,8 +222,6 @@ pub(crate) fn appears_contradictory(a: &str, b: &str) -> bool {
         vestige_core::advanced::contradiction::SubjectIdentity::FromTextOverlap,
     )
 }
-
-const TENSION_KINDS: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
 
 #[allow(
     clippy::unused_async,
@@ -277,25 +243,25 @@ pub async fn execute(
 
     let depth = usize::try_from(args.depth.unwrap_or(20).clamp(5, 50)).unwrap_or(20);
     let limit = usize::try_from(args.limit.unwrap_or(10).clamp(1, 50)).unwrap_or(10);
-    validate_scope(args.scope.as_deref())?;
+    let scope = args.scope.as_deref().unwrap_or(DEFAULT_MEMORY_SCOPE).trim();
+    if scope.is_empty() || scope.len() > 200 || scope.chars().any(char::is_control) {
+        return Err(
+            "Invalid scope: expected a non-empty identifier of at most 200 visible characters"
+                .to_string(),
+        );
+    }
     validate_source_args(&args)?;
-    let valid_at = parse_valid_at(args.valid_at.as_deref())?;
+    let valid_at = super::search_unified::parse_valid_at(args.valid_at.as_deref())?;
     let superseded_ids = storage.superseded_node_ids().map_err(|e| e.to_string())?;
 
     if crate::strata_memory::is_strata_backend(storage.as_ref()) {
         let trimmed = args.query.trim();
-        let scope = args.scope.as_deref().unwrap_or(DEFAULT_MEMORY_SCOPE).trim();
         let cross_scope = args.include_cross_scope.unwrap_or(false);
         let resolution = storage.resolve_handle(trimmed);
         let mut circuit_diag = Value::Null;
-        let resolved_ids: Vec<String>;
-        let handle_kind: &str;
-        if !resolution.ids.is_empty() {
-            resolved_ids = resolution.ids;
-            handle_kind = resolution.kind.as_str();
+        let (resolved_ids, handle_kind) = if !resolution.ids.is_empty() {
+            (resolution.ids, resolution.kind.as_str())
         } else if trimmed.len() >= 2 {
-            // Single unified retrieval spine: multi-word reasoning queries resolve through
-            // the GhostCurrent circuit instead of dying on `similarity_disabled`.
             let labile = crate::cognitive_kernel::labile_memory_ids(storage.as_ref());
             let circuit = crate::circuit_index::query_circuit(
                 storage.as_ref(),
@@ -309,80 +275,56 @@ pub async fn execute(
                 },
             );
             circuit_diag = crate::circuit_index::epistemic_json(&circuit);
-            resolved_ids = circuit.hits.into_iter().map(|h| h.id).collect();
-            handle_kind = "ghostcurrent_circuit";
-            if resolved_ids.is_empty() {
+            let ids: Vec<String> = circuit.hits.into_iter().map(|h| h.id).collect();
+            if ids.is_empty() {
                 return Err(format!(
                     "{}: cross_reference found no circuit match for '{trimmed}'",
                     crate::tools::unavailable::SIMILARITY_DISABLED
                 ));
             }
+            (ids, "ghostcurrent_circuit")
         } else {
             return Err(format!(
                 "{}: cross_reference requires exact handles in 4.0",
                 crate::tools::unavailable::SIMILARITY_DISABLED
             ));
-        }
-        let check_ts = valid_at.unwrap_or_else(Utc::now);
-        let min_ret = args.min_retention.unwrap_or(0.0);
-
-        let node_allowed = |n: &vestige_core::KnowledgeNode| -> bool {
-            if superseded_ids.contains(&n.id) {
-                return false;
-            }
-            if !cross_scope && !storage.node_is_in_scope(&n.id, scope).unwrap_or(false) {
-                return false;
-            }
-            if n.valid_from.is_some_and(|t| t > check_ts)
-                || n.valid_until.is_some_and(|t| t <= check_ts)
-            {
-                return false;
-            }
-            if n.retention_strength < min_ret {
-                return false;
-            }
-            if let Some(inc) = args.include_types.as_ref()
-                && !inc.is_empty()
-                && !inc.iter().any(|t| t.eq_ignore_ascii_case(&n.node_type))
-            {
-                return false;
-            }
-            if let Some(exc) = args.exclude_types.as_ref()
-                && exc.iter().any(|t| t.eq_ignore_ascii_case(&n.node_type))
-            {
-                return false;
-            }
-            if let Some(pref) = args.tag_prefix.as_deref()
-                && !pref.is_empty()
-                && !n.tags.iter().any(|t| t.starts_with(pref))
-            {
-                return false;
-            }
-            true
         };
 
-        let mut seen = std::collections::HashSet::new();
-        let mut evidence_nodes: Vec<(vestige_core::KnowledgeNode, &'static str, f64)> = Vec::new();
+        let check_ts = valid_at.unwrap_or_else(Utc::now);
+        let min_ret = args.min_retention.unwrap_or(0.0);
+        let node_allowed = |n: &KnowledgeNode| -> bool {
+            !superseded_ids.contains(&n.id)
+                && (cross_scope || storage.node_is_in_scope(&n.id, scope).unwrap_or(false))
+                && n.valid_from.is_none_or(|t| t <= check_ts)
+                && n.valid_until.is_none_or(|t| t > check_ts)
+                && n.retention_strength >= min_ret
+                && args.include_types.as_ref().is_none_or(|inc| {
+                    inc.is_empty() || inc.iter().any(|t| t.eq_ignore_ascii_case(&n.node_type))
+                })
+                && args
+                    .exclude_types
+                    .as_ref()
+                    .is_none_or(|exc| !exc.iter().any(|t| t.eq_ignore_ascii_case(&n.node_type)))
+                && args.tag_prefix.as_deref().is_none_or(|pref| {
+                    pref.is_empty() || n.tags.iter().any(|t| t.starts_with(pref))
+                })
+        };
+
+        let mut seen = HashSet::new();
+        let mut evidence_nodes: Vec<(KnowledgeNode, &'static str, f64)> = Vec::new();
         let mut contradiction_pairs: Vec<Value> = Vec::new();
 
         for (idx, seed_id) in resolved_ids.iter().enumerate() {
             if evidence_nodes.len() >= depth {
                 break;
             }
-            let Some(seed) = storage.get_node(seed_id).map_err(|e| e.to_string())? else {
-                continue;
-            };
-            if !node_allowed(&seed) || !seen.insert(seed.id.clone()) {
-                continue;
+            if let Some(seed) = storage.get_node(seed_id).map_err(|e| e.to_string())?
+                && node_allowed(&seed)
+                && seen.insert(seed.id.clone())
+            {
+                let trust = node_trust(&seed);
+                evidence_nodes.push((seed, if idx == 0 { "primary" } else { "supporting" }, trust));
             }
-            let role = if idx == 0 { "primary" } else { "supporting" };
-            let trust = compute_trust(
-                seed.retention_strength,
-                seed.stability,
-                seed.reps,
-                seed.lapses,
-            );
-            evidence_nodes.push((seed, role, trust));
         }
 
         let seed_ids: Vec<String> = evidence_nodes
@@ -408,7 +350,7 @@ pub async fn execute(
                     }
                     let is_tension = TENSION_KINDS.contains(&edge.link_type.as_str());
                     if is_tension {
-                        contradiction_pairs.push(serde_json::json!({
+                        contradiction_pairs.push(json!({
                             "a_id": edge.source_id,
                             "b_id": edge.target_id,
                             "relation": edge.link_type,
@@ -416,26 +358,23 @@ pub async fn execute(
                         }));
                     }
                     if seen.insert(other.id.clone()) {
-                        let role = if is_tension {
-                            "contradicting"
-                        } else {
-                            "supporting"
-                        };
-                        let trust = compute_trust(
-                            other.retention_strength,
-                            other.stability,
-                            other.reps,
-                            other.lapses,
-                        );
-                        evidence_nodes.push((other, role, trust));
+                        let trust = node_trust(&other);
+                        evidence_nodes.push((
+                            other,
+                            if is_tension {
+                                "contradicting"
+                            } else {
+                                "supporting"
+                            },
+                            trust,
+                        ));
                     }
                 }
             }
         }
 
-        // Also walk active (non-undone) Retroactive Salience Backfill receipts connected to seeds
         if let Ok(receipts) = storage.salience_receipts() {
-            let undone: std::collections::HashSet<String> = receipts
+            let undone: HashSet<String> = receipts
                 .iter()
                 .filter_map(|r| {
                     r.get("undo_of")
@@ -444,19 +383,16 @@ pub async fn execute(
                         .map(str::to_string)
                 })
                 .collect();
-            let seed_set: std::collections::HashSet<&str> =
-                seed_ids.iter().map(String::as_str).collect();
+            let seed_set: HashSet<&str> = seed_ids.iter().map(String::as_str).collect();
             for row in receipts {
                 if evidence_nodes.len() >= depth {
                     break;
                 }
-                if row.get("undo_of").is_some_and(|v| !v.is_null()) {
-                    continue;
-                }
-                if row
-                    .get("receipt_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|rid| undone.contains(rid))
+                if row.get("undo_of").is_some_and(|v| !v.is_null())
+                    || row
+                        .get("receipt_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|rid| undone.contains(rid))
                 {
                     continue;
                 }
@@ -469,51 +405,43 @@ pub async fn execute(
                 } else {
                     continue;
                 };
-                if other_id.is_empty() {
-                    continue;
-                }
-                if let Ok(Some(other)) = storage.get_node(other_id)
+                if !other_id.is_empty()
+                    && let Ok(Some(other)) = storage.get_node(other_id)
                     && node_allowed(&other)
                     && seen.insert(other.id.clone())
                 {
-                    let trust = compute_trust(
-                        other.retention_strength,
-                        other.stability,
-                        other.reps,
-                        other.lapses,
-                    );
+                    let trust = node_trust(&other);
                     evidence_nodes.push((other, "supporting", trust));
                 }
             }
         }
 
         evidence_nodes.sort_by(|a, b| {
-            (a.1 == "primary")
-                .cmp(&(b.1 == "primary"))
-                .reverse()
-                .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+            (b.1 == "primary")
+                .cmp(&(a.1 == "primary"))
+                .then_with(|| b.2.total_cmp(&a.2))
                 .then_with(|| a.0.id.cmp(&b.0.id))
         });
         let total_analyzed = evidence_nodes.len();
         evidence_nodes.truncate(limit);
 
         let recommended = evidence_nodes.first().map(|(n, _, trust)| {
-            serde_json::json!({
+            json!({
                 "memory_id": n.id,
                 "trust": trust,
                 "content": n.content,
             })
         });
-        let evidence_count_f64 = f64::from(u32::try_from(evidence_nodes.len()).unwrap_or(u32::MAX));
         let avg_conf = if evidence_nodes.is_empty() {
             0.0
         } else {
-            evidence_nodes.iter().map(|(_, _, t)| *t).sum::<f64>() / evidence_count_f64
+            let count_f64 = f64::from(u32::try_from(evidence_nodes.len()).unwrap_or(u32::MAX));
+            evidence_nodes.iter().map(|(_, _, t)| *t).sum::<f64>() / count_f64
         };
         let evidence_json: Vec<Value> = evidence_nodes
             .into_iter()
             .map(|(n, role, trust)| {
-                serde_json::json!({
+                json!({
                     "id": n.id,
                     "memory_id": n.id,
                     "role": role,
@@ -528,7 +456,7 @@ pub async fn execute(
             })
             .collect();
 
-        return Ok(serde_json::json!({
+        return Ok(json!({
             "query": args.query,
             "handleKind": handle_kind,
             "intent": if handle_kind == "ghostcurrent_circuit" { "ghostcurrent_circuit_reason" } else { "exact_handle_reason" },

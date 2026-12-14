@@ -1,136 +1,65 @@
-//! # Multi-channel Importance Signaling System
-//!
-//! Inspired by how neuromodulators in the brain signal different types of importance:
-//!
-//! - **Dopamine (Novelty & Reward)**: Signals prediction errors and positive outcomes
-//! - **Norepinephrine (Arousal)**: Signals emotional intensity and urgency
-//! - **Acetylcholine (Attention)**: Signals focus states and active learning
-//! - **Serotonin**: Modulates overall system responsiveness
-//!
-//! ## The Four Importance Channels
-//!
-//! 1. **NoveltySignal**: Detects prediction errors - when something doesn't match expectations
-//! 2. **ArousalSignal**: Detects emotional intensity through sentiment and keywords
-//! 3. **RewardSignal**: Tracks which memories lead to positive outcomes
-//! 4. **AttentionSignal**: Detects when the user is actively focused/learning
-//!
-//! ## Why This Matters
-//!
-//! Different types of content deserve different treatment:
-//! - Novel information needs stronger initial encoding
-//! - Emotional content naturally sticks better (flashbulb memories)
-//! - Rewarding patterns should be reinforced
-//! - Focused learning sessions create stronger memories
-//!
-//! ## Example Usage
-//!
-//! ```rust,ignore
-//! let signals = ImportanceSignals::new();
-//!
-//! // Analyze content for importance
-//! let content = "CRITICAL: Production database migration failed with data loss!";
-//! let context = Context::current();
-//!
-//! let score = signals.compute_importance(content, &context);
-//!
-//! // Get transparent breakdown
-//! println!("Novelty:   {:.2} - {}", score.novelty, score.explain_novelty());
-//! println!("Arousal:   {:.2} - {}", score.arousal, score.explain_arousal());
-//! println!("Reward:    {:.2} - {}", score.reward, score.explain_reward());
-//! println!("Attention: {:.2} - {}", score.attention, score.explain_attention());
-//! println!("Composite: {:.2}", score.composite);
-//!
-//! // Use score for encoding decisions
-//! if score.encoding_boost > 1.0 {
-//!     println!("Boosting encoding strength by {:.0}%", (score.encoding_boost - 1.0) * 100.0);
-//! }
-//! ```
-//!
-//! ## Biological Inspiration
-//!
-//! In the brain, neuromodulator systems work together:
-//!
-//! | System | Neuromodulator | Memory Effect |
-//! |--------|---------------|---------------|
-//! | Novelty | Dopamine (VTA/SNc) | Enhances hippocampal plasticity |
-//! | Arousal | Norepinephrine (LC) | Strengthens amygdala-mediated encoding |
-//! | Reward | Dopamine (NAcc) | Reinforces successful patterns |
-//! | Attention | Acetylcholine (BF) | Gates learning in cortical circuits |
-//!
-//! This system translates these biological mechanisms into computational signals
-//! that determine memory encoding strength, consolidation priority, and retrieval ranking.
+//! Multi-channel importance signaling (novelty, arousal, reward, attention).
 
-use chrono::{DateTime, Duration, Utc};
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 
-// ============================================================================
-// CONFIGURATION CONSTANTS
-// ============================================================================
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 
-/// Default weight for novelty signal in composite score
 const DEFAULT_NOVELTY_WEIGHT: f64 = 0.25;
-
-/// Default weight for arousal signal in composite score
 const DEFAULT_AROUSAL_WEIGHT: f64 = 0.30;
-
-/// Default weight for reward signal in composite score
 const DEFAULT_REWARD_WEIGHT: f64 = 0.25;
-
-/// Default weight for attention signal in composite score
 const DEFAULT_ATTENTION_WEIGHT: f64 = 0.20;
-
-/// Minimum importance score (never drops to zero)
 const MIN_IMPORTANCE: f64 = 0.05;
-
-/// Maximum importance score
 const MAX_IMPORTANCE: f64 = 1.0;
-
-/// Default novelty threshold for prediction model
 const DEFAULT_NOVELTY_THRESHOLD: f64 = 0.3;
-
-/// Maximum patterns to track in prediction model
 const MAX_PREDICTION_PATTERNS: usize = 10_000;
-
-/// Decay rate for pattern frequencies
 const PATTERN_DECAY_RATE: f64 = 0.99;
-
-/// Maximum outcome history entries
 const MAX_OUTCOME_HISTORY: usize = 5_000;
-
-/// Session inactivity timeout for learning mode detection (minutes)
 const LEARNING_MODE_TIMEOUT_MINUTES: i64 = 30;
 
-// ============================================================================
-// CONTEXT
-// ============================================================================
+// hardcode-scan: closed-class (English negation words)
+const NEGATIONS: &[&str] = &[
+    "not",
+    "no",
+    "never",
+    "neither",
+    "nobody",
+    "nothing",
+    "nowhere",
+    "dont",
+    "doesn't",
+    "didn't",
+    "won't",
+    "wouldn't",
+    "couldn't",
+    "shouldn't",
+    "isn't",
+    "aren't",
+    "wasn't",
+    "weren't",
+    "cannot",
+    "can't",
+];
 
-/// Context for importance computation
-///
-/// Provides environmental information that affects importance scoring.
+fn usize_to_f64(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// Environmental context for importance computation.
 #[derive(Debug, Clone, Default)]
 pub struct Context {
-    /// Current session ID
     pub session_id: Option<String>,
-    /// Current project or domain
     pub project: Option<String>,
-    /// Recent queries made
     pub recent_queries: Vec<String>,
-    /// Current time (for temporal patterns)
     pub timestamp: Option<DateTime<Utc>>,
-    /// Whether user is in an active learning session
     pub learning_session_active: bool,
-    /// Current emotional context (e.g., "stressed", "focused", "casual")
     pub emotional_context: Option<String>,
-    /// Tags relevant to current context
     pub context_tags: Vec<String>,
-    /// Recent memory IDs accessed
     pub recent_memory_ids: Vec<String>,
 }
 
 impl Context {
-    /// Create a new context with current timestamp
     pub fn current() -> Self {
         Self {
             timestamp: Some(Utc::now()),
@@ -138,67 +67,41 @@ impl Context {
         }
     }
 
-    /// Set the session ID
     pub fn with_session(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = Some(session_id.into());
         self
     }
 
-    /// Set the project context
     pub fn with_project(mut self, project: impl Into<String>) -> Self {
         self.project = Some(project.into());
         self
     }
 
-    /// Add a recent query
     pub fn with_query(mut self, query: impl Into<String>) -> Self {
         self.recent_queries.push(query.into());
         self
     }
 
-    /// Set learning session status
     pub fn with_learning_session(mut self, active: bool) -> Self {
         self.learning_session_active = active;
         self
     }
 
-    /// Set emotional context
     pub fn with_emotional_context(mut self, context: impl Into<String>) -> Self {
         self.emotional_context = Some(context.into());
         self
     }
 
-    /// Add context tags
     pub fn with_tags(mut self, tags: Vec<String>) -> Self {
         self.context_tags = tags;
         self
     }
 }
 
-// ============================================================================
-// NOVELTY SIGNAL (Dopamine-like: Prediction Error)
-// ============================================================================
-
-/// Novelty signal inspired by dopamine's role in signaling prediction errors.
-///
-/// In the brain, dopamine neurons fire when outcomes differ from predictions.
-/// This "prediction error" signal drives learning and memory formation.
-///
-/// ## How It Works
-///
-/// 1. Maintains a simple n-gram based prediction model of content patterns
-/// 2. Computes how much new content deviates from learned patterns
-/// 3. High deviation = high novelty = stronger encoding signal
-///
-/// ## Adaptation
-///
-/// The model continuously learns from content it sees, so the same content
-/// becomes less novel over time - just like habituation in biological systems.
+/// Prediction-error novelty signal.
 #[derive(Debug)]
 pub struct NoveltySignal {
-    /// The prediction model that learns content patterns
     prediction_model: PredictionModel,
-    /// Threshold below which content is considered "expected"
     novelty_threshold: f64,
 }
 
@@ -209,7 +112,6 @@ impl Default for NoveltySignal {
 }
 
 impl NoveltySignal {
-    /// Create a new novelty signal detector
     pub fn new() -> Self {
         Self {
             prediction_model: PredictionModel::new(),
@@ -217,109 +119,81 @@ impl NoveltySignal {
         }
     }
 
-    /// Create with custom novelty threshold
     pub fn with_threshold(mut self, threshold: f64) -> Self {
         self.novelty_threshold = threshold.clamp(0.0, 1.0);
         self
     }
 
-    /// Compute novelty score for content
-    ///
-    /// Returns a score from 0.0 (completely expected) to 1.0 (completely novel).
     pub fn compute(&self, content: &str, context: &Context) -> f64 {
         let prediction_error = self.prediction_model.compute_prediction_error(content);
-
-        // Context-based adjustment
         let context_modifier = Self::compute_context_modifier(content, context);
-
-        // Combine prediction error with context
         let raw_novelty = (prediction_error * 0.7) + (context_modifier * 0.3);
-
-        // Apply threshold - content below threshold gets reduced novelty
-        if raw_novelty < self.novelty_threshold {
+        let adjusted = if raw_novelty < self.novelty_threshold {
             raw_novelty * 0.5
         } else {
             raw_novelty
-        }
-        .clamp(MIN_IMPORTANCE, MAX_IMPORTANCE)
+        };
+        adjusted.clamp(MIN_IMPORTANCE, MAX_IMPORTANCE)
     }
 
-    /// Update the prediction model with new content (learning)
     pub fn update_model(&mut self, content: &str) {
         self.prediction_model.learn(content);
     }
 
-    /// Check if content is considered novel (above threshold)
     pub fn is_novel(&self, content: &str, context: &Context) -> bool {
         self.compute(content, context) > self.novelty_threshold
     }
 
-    /// Get explanation for novelty score
     pub fn explain(&self, content: &str, context: &Context) -> NoveltyExplanation {
-        let score = self.compute(content, context);
-        let novel_patterns = self.prediction_model.find_novel_patterns(content);
-        let familiar_patterns = self.prediction_model.find_familiar_patterns(content);
-
         NoveltyExplanation {
-            score,
-            novel_patterns,
-            familiar_patterns,
+            score: self.compute(content, context),
+            novel_patterns: self.prediction_model.find_novel_patterns(content),
+            familiar_patterns: self.prediction_model.find_familiar_patterns(content),
             prediction_confidence: self.prediction_model.pattern_coverage(content),
         }
     }
 
     fn compute_context_modifier(content: &str, context: &Context) -> f64 {
-        let mut modifier: f64 = 0.5; // Neutral starting point
-
-        // New topics are more novel
+        let mut modifier: f64 = 0.5;
         if !context.recent_queries.is_empty() {
             let content_lower = content.to_lowercase();
-            let query_overlap = context
+            let has_overlap = context
                 .recent_queries
                 .iter()
-                .filter(|q| content_lower.contains(&q.to_lowercase()))
-                .count();
-
-            if query_overlap == 0 {
-                modifier += 0.3; // Content unrelated to recent queries = more novel
+                .any(|q| content_lower.contains(&q.to_lowercase()));
+            if !has_overlap {
+                modifier += 0.3;
             }
         }
-
-        // Content in new project context is more novel
         if context.project.is_some() {
             modifier += 0.1;
         }
-
         modifier.clamp(0.0, 1.0)
     }
 }
 
-/// Explanation of novelty score for transparency
+/// Transparency breakdown of novelty scoring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoveltyExplanation {
-    /// The computed novelty score
     pub score: f64,
-    /// Patterns in content that were novel (not seen before)
     pub novel_patterns: Vec<String>,
-    /// Patterns in content that were familiar (seen before)
     pub familiar_patterns: Vec<String>,
-    /// How much of the content the model can predict
     pub prediction_confidence: f64,
 }
 
 impl NoveltyExplanation {
-    /// Generate human-readable explanation
     pub fn explain(&self) -> String {
         if self.score > 0.7 {
+            let preview = self
+                .novel_patterns
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
             format!(
-                "Highly novel content ({:.0}% new). Novel patterns: {}",
-                self.score * 100.0,
-                self.novel_patterns
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "Highly novel content ({:.0}% new). Novel patterns: {preview}",
+                self.score * 100.0
             )
         } else if self.score > 0.4 {
             format!(
@@ -335,14 +209,10 @@ impl NoveltyExplanation {
     }
 }
 
-/// Simple n-gram based prediction model
 #[derive(Debug)]
 struct PredictionModel {
-    /// N-gram frequencies (pattern -> count)
     patterns: Arc<RwLock<HashMap<String, u32>>>,
-    /// Total patterns seen
     total_count: Arc<RwLock<u64>>,
-    /// N-gram size
     ngram_size: usize,
 }
 
@@ -357,7 +227,6 @@ impl PredictionModel {
 
     fn learn(&self, content: &str) {
         let ngrams = self.extract_ngrams(content);
-
         if let Ok(mut patterns) = self.patterns.write()
             && let Ok(mut total) = self.total_count.write()
         {
@@ -365,13 +234,9 @@ impl PredictionModel {
                 *patterns.entry(ngram).or_insert(0) += 1;
                 *total += 1;
             }
-
-            // Prune if too large, then reconcile total_count to the surviving
-            // sum. The old code left total_count inflated after pruning/decay,
-            // which drove computed novelty (count/total) toward zero over time.
             if patterns.len() > MAX_PREDICTION_PATTERNS {
                 Self::apply_decay(&mut patterns);
-                *total = patterns.values().map(|c| u64::from(*c)).sum();
+                *total = patterns.values().map(|&c| u64::from(c)).sum();
             }
         }
     }
@@ -379,44 +244,32 @@ impl PredictionModel {
     fn compute_prediction_error(&self, content: &str) -> f64 {
         let ngrams = self.extract_ngrams(content);
         if ngrams.is_empty() {
-            return 0.5; // Unknown content = moderate novelty
+            return 0.5;
         }
-
         let Ok(patterns) = self.patterns.read() else {
             return 0.5;
         };
-
         let Ok(total) = self.total_count.read().map(|t| *t) else {
             return 0.5;
         };
-
         if total == 0 || patterns.is_empty() {
-            return 1.0; // No training data = everything is novel
+            return 1.0;
         }
 
-        // Calculate what fraction of ngrams are "unexpected"
         let mut unexpected_count = 0usize;
         let mut total_surprise = 0.0;
         let total_f = f64::from(u32::try_from(total).unwrap_or(u32::MAX));
-
         for ngram in &ngrams {
             if let Some(&count) = patterns.get(ngram) {
-                // Lower frequency = more surprising
-                let probability = f64::from(count) / total_f;
-                total_surprise += 1.0 - probability.sqrt();
+                total_surprise += 1.0 - (f64::from(count) / total_f).sqrt();
             } else {
-                // Never seen = maximum surprise
                 unexpected_count += 1;
                 total_surprise += 1.0;
             }
         }
-
-        // Combine unexpected ratio with average surprise
-        let unexpected_f = f64::from(u32::try_from(unexpected_count).unwrap_or(u32::MAX));
-        let ngrams_f = f64::from(u32::try_from(ngrams.len()).unwrap_or(u32::MAX));
-        let unexpected_ratio = unexpected_f / ngrams_f;
+        let ngrams_f = usize_to_f64(ngrams.len());
+        let unexpected_ratio = usize_to_f64(unexpected_count) / ngrams_f;
         let avg_surprise = total_surprise / ngrams_f;
-
         (unexpected_ratio * 0.6 + avg_surprise * 0.4).clamp(0.0, 1.0)
     }
 
@@ -425,26 +278,21 @@ impl PredictionModel {
         if ngrams.is_empty() {
             return 0.0;
         }
-
         let Ok(patterns) = self.patterns.read() else {
             return 0.0;
         };
-
-        let known_count = ngrams
+        let known = ngrams
             .iter()
             .filter(|ng| patterns.contains_key(*ng))
             .count();
-
-        f64::from(u32::try_from(known_count).unwrap_or(u32::MAX))
-            / f64::from(u32::try_from(ngrams.len()).unwrap_or(u32::MAX))
+        usize_to_f64(known) / usize_to_f64(ngrams.len())
     }
 
     fn find_novel_patterns(&self, content: &str) -> Vec<String> {
         let ngrams = self.extract_ngrams(content);
         let Ok(patterns) = self.patterns.read() else {
-            return vec![];
+            return Vec::new();
         };
-
         ngrams
             .into_iter()
             .filter(|ng| !patterns.contains_key(ng))
@@ -455,14 +303,12 @@ impl PredictionModel {
     fn find_familiar_patterns(&self, content: &str) -> Vec<String> {
         let ngrams = self.extract_ngrams(content);
         let Ok(patterns) = self.patterns.read() else {
-            return vec![];
+            return Vec::new();
         };
-
         let mut familiar: Vec<_> = ngrams
             .into_iter()
             .filter_map(|ng| patterns.get(&ng).map(|&count| (ng, count)))
             .collect();
-
         familiar.sort_by_key(|b| std::cmp::Reverse(b.1));
         familiar.into_iter().take(5).map(|(ng, _)| ng).collect()
     }
@@ -474,11 +320,9 @@ impl PredictionModel {
             .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
             .filter(|w| !w.is_empty())
             .collect();
-
         if words.len() < self.ngram_size {
-            return words.iter().copied().map(ToString::to_string).collect();
+            return words.into_iter().map(str::to_string).collect();
         }
-
         words
             .windows(self.ngram_size)
             .map(|w| w.join(" "))
@@ -486,19 +330,14 @@ impl PredictionModel {
     }
 
     fn apply_decay(patterns: &mut HashMap<String, u32>) {
-        // Remove lowest frequency patterns
-        let mut entries: Vec<_> = patterns.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut entries: Vec<_> = patterns.iter().map(|(k, &v)| (k.clone(), v)).collect();
         entries.sort_by_key(|a| a.1);
-
-        // Remove bottom 20%
         let remove_count = patterns.len() / 5;
         for (key, _) in entries.into_iter().take(remove_count) {
             patterns.remove(&key);
         }
-
-        // Apply decay to remaining
         for count in patterns.values_mut() {
-            #[expect(
+            #[allow(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
                 reason = "f64::from(u32) * PATTERN_DECAY_RATE (0.0..=1.0) stays in 0..=u32::MAX"
@@ -509,27 +348,10 @@ impl PredictionModel {
     }
 }
 
-// ============================================================================
-// AROUSAL SIGNAL (Norepinephrine-like: Emotional Intensity)
-// ============================================================================
-
-/// Arousal signal inspired by norepinephrine's role in emotional processing.
-///
-/// In the brain, the locus coeruleus releases norepinephrine during emotionally
-/// charged events, which strengthens amygdala-mediated memory encoding.
-/// This creates "flashbulb memories" - vivid memories of emotionally intense events.
-///
-/// ## Detection Methods
-///
-/// 1. **Sentiment Analysis**: Detects emotional polarity and intensity
-/// 2. **Intensity Keywords**: Domain-specific vocabulary indicating urgency/importance
-/// 3. **Punctuation Patterns**: !!! and ??? indicate emotional emphasis
-/// 4. **Capitalization**: ALL CAPS suggests heightened emotional state
+/// Emotional intensity arousal signal.
 #[derive(Debug)]
 pub struct ArousalSignal {
-    /// Sentiment analyzer for emotional content detection
     sentiment_analyzer: SentimentAnalyzer,
-    /// Domain-specific keywords indicating high intensity
     intensity_keywords: HashSet<String>,
 }
 
@@ -540,15 +362,13 @@ impl Default for ArousalSignal {
 }
 
 impl ArousalSignal {
-    /// Create a new arousal signal detector
     pub fn new() -> Self {
         Self {
             sentiment_analyzer: SentimentAnalyzer::new(),
-            intensity_keywords: Self::default_intensity_keywords(),
+            intensity_keywords: HashSet::new(),
         }
     }
 
-    /// Add custom intensity keywords
     pub fn with_keywords(mut self, keywords: impl IntoIterator<Item = impl Into<String>>) -> Self {
         for kw in keywords {
             self.intensity_keywords.insert(kw.into().to_lowercase());
@@ -556,30 +376,18 @@ impl ArousalSignal {
         self
     }
 
-    /// Compute arousal score for content
-    ///
-    /// Returns a score from 0.0 (emotionally neutral) to 1.0 (highly arousing).
     pub fn compute(&self, content: &str) -> f64 {
         let sentiment = self.sentiment_analyzer.analyze(content);
-        let keyword_score = self.compute_keyword_intensity(content);
-        let punctuation_score = Self::compute_punctuation_intensity(content);
-        let capitalization_score = Self::compute_capitalization_intensity(content);
-
-        // Weighted combination
         let raw_arousal = sentiment.magnitude * 0.35
-            + keyword_score * 0.30
-            + punctuation_score * 0.20
-            + capitalization_score * 0.15;
-
+            + self.compute_keyword_intensity(content) * 0.30
+            + Self::compute_punctuation_intensity(content) * 0.20
+            + Self::compute_capitalization_intensity(content) * 0.15;
         raw_arousal.clamp(MIN_IMPORTANCE, MAX_IMPORTANCE)
     }
 
-    /// Detect emotional markers in content
     pub fn detect_emotional_markers(&self, content: &str) -> Vec<EmotionalMarker> {
         let mut markers = Vec::new();
         let content_lower = content.to_lowercase();
-
-        // Check for intensity keywords
         for keyword in &self.intensity_keywords {
             if content_lower.contains(keyword) {
                 markers.push(EmotionalMarker {
@@ -589,22 +397,19 @@ impl ArousalSignal {
                 });
             }
         }
-
-        // Check sentiment words
         let sentiment = self.sentiment_analyzer.analyze(content);
+        let sentiment_type = if sentiment.polarity >= 0.0 {
+            MarkerType::PositiveSentiment
+        } else {
+            MarkerType::NegativeSentiment
+        };
         for word in sentiment.contributing_words {
             markers.push(EmotionalMarker {
-                marker_type: if sentiment.polarity >= 0.0 {
-                    MarkerType::PositiveSentiment
-                } else {
-                    MarkerType::NegativeSentiment
-                },
+                marker_type: sentiment_type.clone(),
                 text: word,
                 intensity: sentiment.magnitude.abs(),
             });
         }
-
-        // Check punctuation patterns
         if content.contains("!!!") || content.contains("???") {
             markers.push(EmotionalMarker {
                 marker_type: MarkerType::PunctuationEmphasis,
@@ -612,8 +417,6 @@ impl ArousalSignal {
                 intensity: 0.7,
             });
         }
-
-        // Check capitalization
         let caps_ratio = Self::compute_capitalization_intensity(content);
         if caps_ratio > 0.3 {
             markers.push(EmotionalMarker {
@@ -622,79 +425,54 @@ impl ArousalSignal {
                 intensity: caps_ratio,
             });
         }
-
         markers
     }
 
-    /// Get explanation for arousal score
     pub fn explain(&self, content: &str) -> ArousalExplanation {
-        let score = self.compute(content);
-        let markers = self.detect_emotional_markers(content);
         let sentiment = self.sentiment_analyzer.analyze(content);
-
         ArousalExplanation {
-            score,
-            emotional_markers: markers,
+            score: self.compute(content),
+            emotional_markers: self.detect_emotional_markers(content),
             sentiment_polarity: sentiment.polarity,
             sentiment_magnitude: sentiment.magnitude,
         }
     }
 
-    /// No built-in keyword lexicon. Arousal from text is punctuation and
-    /// capitalization shape only; a caller may add its own keywords with
-    /// [`ArousalSignal::with_keywords`], but none ship in the engine.
-    fn default_intensity_keywords() -> HashSet<String> {
-        HashSet::new()
-    }
-
     fn compute_keyword_intensity(&self, content: &str) -> f64 {
         let content_lower = content.to_lowercase();
-        let word_count =
-            f64::from(u32::try_from(content.split_whitespace().count().max(1)).unwrap_or(u32::MAX));
-
-        let keyword_count = f64::from(
-            u32::try_from(
-                self.intensity_keywords
-                    .iter()
-                    .filter(|kw| content_lower.contains(kw.as_str()))
-                    .count(),
-            )
-            .unwrap_or(u32::MAX),
+        let word_count = usize_to_f64(content.split_whitespace().count().max(1));
+        let keyword_count = usize_to_f64(
+            self.intensity_keywords
+                .iter()
+                .filter(|kw| content_lower.contains(kw.as_str()))
+                .count(),
         );
-
-        // Normalize by content length but cap the intensity
         (keyword_count / word_count * 10.0).min(1.0)
     }
 
     fn compute_punctuation_intensity(content: &str) -> f64 {
-        let char_count =
-            f64::from(u32::try_from(content.chars().count().max(1)).unwrap_or(u32::MAX));
-
-        let exclamation_count =
-            f64::from(u32::try_from(content.matches('!').count()).unwrap_or(u32::MAX));
-        let question_count =
-            f64::from(u32::try_from(content.matches('?').count()).unwrap_or(u32::MAX));
-
-        // Multiple consecutive punctuation is more intense
-        let multi_punct =
-            f64::from(u32::try_from(content.matches("!!").count()).unwrap_or(u32::MAX)) * 2.0
-                + f64::from(u32::try_from(content.matches("??").count()).unwrap_or(u32::MAX)) * 2.0;
-
-        ((exclamation_count + question_count + multi_punct) / char_count * 20.0).min(1.0)
+        let char_count = usize_to_f64(content.chars().count().max(1));
+        let excl = usize_to_f64(content.matches('!').count());
+        let quest = usize_to_f64(content.matches('?').count());
+        let multi = (usize_to_f64(content.matches("!!").count())
+            + usize_to_f64(content.matches("??").count()))
+            * 2.0;
+        ((excl + quest + multi) / char_count * 20.0).min(1.0)
     }
 
     fn compute_capitalization_intensity(content: &str) -> f64 {
-        let letters: Vec<char> = content.chars().filter(|c| c.is_alphabetic()).collect();
-        if letters.is_empty() {
+        let mut total_alpha = 0usize;
+        let mut upper = 0usize;
+        for c in content.chars().filter(|c| c.is_alphabetic()) {
+            total_alpha += 1;
+            if c.is_uppercase() {
+                upper += 1;
+            }
+        }
+        if total_alpha == 0 {
             return 0.0;
         }
-
-        let uppercase_count = letters.iter().filter(|c| c.is_uppercase()).count();
-        let ratio = f64::from(u32::try_from(uppercase_count).unwrap_or(u32::MAX))
-            / f64::from(u32::try_from(letters.len()).unwrap_or(u32::MAX));
-
-        // Normal text has ~5-10% capitals (sentence starts, names)
-        // Anything above 30% suggests emphasis
+        let ratio = usize_to_f64(upper) / usize_to_f64(total_alpha);
         if ratio > 0.3 {
             ((ratio - 0.3) * 2.0).min(1.0)
         } else {
@@ -703,86 +481,66 @@ impl ArousalSignal {
     }
 }
 
-/// An emotional marker detected in content
+/// Emotional marker detected in content.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmotionalMarker {
-    /// Type of emotional marker
     pub marker_type: MarkerType,
-    /// The text that triggered this marker
     pub text: String,
-    /// Intensity of this marker (0.0 to 1.0)
     pub intensity: f64,
 }
 
-/// Types of emotional markers
+/// Categories of emotional markers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MarkerType {
-    /// Positive sentiment word
     PositiveSentiment,
-    /// Negative sentiment word
     NegativeSentiment,
-    /// Intensity/urgency keyword
     IntensityKeyword,
-    /// Emphatic punctuation (!!! ???)
     PunctuationEmphasis,
-    /// Excessive capitalization
     Capitalization,
 }
 
-/// Explanation of arousal score
+/// Transparency breakdown of arousal scoring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArousalExplanation {
-    /// The computed arousal score
     pub score: f64,
-    /// Emotional markers detected
     pub emotional_markers: Vec<EmotionalMarker>,
-    /// Overall sentiment polarity (-1.0 to 1.0)
     pub sentiment_polarity: f64,
-    /// Sentiment intensity (0.0 to 1.0)
     pub sentiment_magnitude: f64,
 }
 
 impl ArousalExplanation {
-    /// Generate human-readable explanation
     pub fn explain(&self) -> String {
-        let intensity_level = if self.score > 0.7 {
+        let level = if self.score > 0.7 {
             "Highly emotional"
         } else if self.score > 0.4 {
             "Moderately emotional"
         } else {
             "Emotionally neutral"
         };
-
-        let sentiment_desc = if self.sentiment_polarity > 0.3 {
+        let sentiment = if self.sentiment_polarity > 0.3 {
             "positive"
         } else if self.sentiment_polarity < -0.3 {
             "negative"
         } else {
             "neutral"
         };
-
         format!(
-            "{} content ({:.0}% arousal) with {} sentiment. {} markers detected.",
-            intensity_level,
+            "{level} content ({:.0}% arousal) with {sentiment} sentiment. {} markers detected.",
             self.score * 100.0,
-            sentiment_desc,
             self.emotional_markers.len()
         )
     }
 }
 
-/// Simple keyword-based sentiment analyzer
+/// Keyword-based sentiment analyzer (ships with empty open-class lexicons by default).
 #[derive(Debug)]
-#[expect(
+#[allow(
     clippy::struct_field_names,
     reason = "distinct positive/negative/negation sentiment word collections"
 )]
 pub struct SentimentAnalyzer {
-    /// Positive sentiment words with weights
     positive_words: HashMap<String, f64>,
-    /// Negative sentiment words with weights
     negative_words: HashMap<String, f64>,
-    /// Negation words that flip sentiment
     negation_words: HashSet<String>,
 }
 
@@ -793,16 +551,14 @@ impl Default for SentimentAnalyzer {
 }
 
 impl SentimentAnalyzer {
-    /// Create a new sentiment analyzer with default vocabulary
     pub fn new() -> Self {
         Self {
-            positive_words: Self::default_positive_words(),
-            negative_words: Self::default_negative_words(),
-            negation_words: Self::default_negation_words(),
+            positive_words: HashMap::new(),
+            negative_words: HashMap::new(),
+            negation_words: NEGATIONS.iter().copied().map(str::to_string).collect(),
         }
     }
 
-    /// Analyze sentiment of content
     pub fn analyze(&self, content: &str) -> SentimentResult {
         let lowercased = content.to_lowercase();
         let words: Vec<&str> = lowercased
@@ -810,131 +566,64 @@ impl SentimentAnalyzer {
             .filter(|w| !w.is_empty())
             .collect();
 
-        let mut positive_score = 0.0;
-        let mut negative_score = 0.0;
+        let (mut pos, mut neg) = (0.0, 0.0);
         let mut contributing_words = Vec::new();
         let mut negated = false;
 
-        for (i, word) in words.iter().enumerate() {
-            // Check for negation
-            if self.negation_words.contains(*word) {
+        for (i, &word) in words.iter().enumerate() {
+            if self.negation_words.contains(word) {
                 negated = true;
                 continue;
             }
-
-            // Check positive words
-            if let Some(&weight) = self.positive_words.get(*word) {
+            if let Some(&weight) = self.positive_words.get(word) {
                 if negated {
-                    negative_score += weight;
+                    neg += weight;
                     negated = false;
                 } else {
-                    positive_score += weight;
+                    pos += weight;
                 }
                 contributing_words.push(word.to_string());
             }
-
-            // Check negative words
-            if let Some(&weight) = self.negative_words.get(*word) {
+            if let Some(&weight) = self.negative_words.get(word) {
                 if negated {
-                    positive_score += weight;
+                    pos += weight;
                     negated = false;
                 } else {
-                    negative_score += weight;
+                    neg += weight;
                 }
                 contributing_words.push(word.to_string());
             }
-
-            // Reset negation after a few words
             if i > 0 && negated {
                 negated = false;
             }
         }
 
-        let word_count = f64::from(u32::try_from(words.len().max(1)).unwrap_or(u32::MAX));
-        let total = positive_score + negative_score;
-
+        let word_count = usize_to_f64(words.len().max(1));
+        let total = pos + neg;
         SentimentResult {
             polarity: if total > 0.0 {
-                (positive_score - negative_score) / total
+                (pos - neg) / total
             } else {
                 0.0
             },
-            magnitude: ((positive_score + negative_score) / word_count * 5.0).min(1.0),
+            magnitude: (total / word_count * 5.0).min(1.0),
             contributing_words,
         }
     }
-
-    /// No built-in sentiment lexicon ships in the engine.
-    fn default_positive_words() -> HashMap<String, f64> {
-        HashMap::new()
-    }
-
-    /// No built-in sentiment lexicon ships in the engine.
-    fn default_negative_words() -> HashMap<String, f64> {
-        HashMap::new()
-    }
-
-    fn default_negation_words() -> HashSet<String> {
-        [
-            "not",
-            "no",
-            "never",
-            "neither",
-            "nobody",
-            "nothing",
-            "nowhere",
-            "dont",
-            "doesn't",
-            "didn't",
-            "won't",
-            "wouldn't",
-            "couldn't",
-            "shouldn't",
-            "isn't",
-            "aren't",
-            "wasn't",
-            "weren't",
-            "cannot",
-            "can't",
-        ]
-        .iter()
-        .copied()
-        .map(ToString::to_string)
-        .collect()
-    }
 }
 
-/// Result of sentiment analysis
+/// Result of sentiment analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SentimentResult {
-    /// Polarity from -1.0 (negative) to 1.0 (positive)
     pub polarity: f64,
-    /// Intensity/magnitude of sentiment (0.0 to 1.0)
     pub magnitude: f64,
-    /// Words that contributed to the sentiment
     pub contributing_words: Vec<String>,
 }
 
-// ============================================================================
-// REWARD SIGNAL (Dopamine-like: Positive Outcomes)
-// ============================================================================
-
-/// Reward signal inspired by dopamine's role in reinforcement learning.
-///
-/// In the brain, dopamine release in the nucleus accumbens reinforces behaviors
-/// that lead to positive outcomes. This signal tracks which memories have been
-/// associated with successful outcomes and should be prioritized.
-///
-/// ## How It Works
-///
-/// 1. Records outcomes when memories are used (helpful, not helpful, etc.)
-/// 2. Learns patterns that predict positive outcomes
-/// 3. Gives higher importance to memories with track record of success
+/// Reinforcement-learning reward signal tracking memory outcome history.
 #[derive(Debug)]
 pub struct RewardSignal {
-    /// Outcome history: memory_id -> outcomes
     outcome_history: Arc<RwLock<HashMap<String, Outcome>>>,
-    /// Learned reward patterns
     reward_patterns: Arc<RwLock<Vec<RewardPattern>>>,
 }
 
@@ -945,7 +634,6 @@ impl Default for RewardSignal {
 }
 
 impl RewardSignal {
-    /// Create a new reward signal tracker
     pub fn new() -> Self {
         Self {
             outcome_history: Arc::new(RwLock::new(HashMap::new())),
@@ -953,82 +641,60 @@ impl RewardSignal {
         }
     }
 
-    /// Record an outcome for a memory
     pub fn record_outcome(&self, memory_id: &str, outcome_type: OutcomeType) {
         if let Ok(mut history) = self.outcome_history.write() {
-            let outcome = history
+            history
                 .entry(memory_id.to_string())
-                .or_insert_with(|| Outcome::new(memory_id));
-
-            outcome.record(outcome_type);
-
-            // Prune old entries if needed
+                .or_insert_with(|| Outcome::new(memory_id))
+                .record(outcome_type);
             if history.len() > MAX_OUTCOME_HISTORY {
                 Self::prune_old_outcomes(&mut history);
             }
         }
     }
 
-    /// Record outcome with context for pattern learning
     pub fn record_outcome_with_context(
         &self,
         memory_id: &str,
         outcome_type: OutcomeType,
         context_tags: &[String],
     ) {
-        let is_helpful = matches!(
-            outcome_type,
-            OutcomeType::Helpful | OutcomeType::VeryHelpful
-        );
-        let is_harmful = matches!(outcome_type, OutcomeType::NotHelpful | OutcomeType::Harmful);
-        self.record_outcome(memory_id, outcome_type);
-
-        // Learn pattern from this outcome
-        if is_helpful {
-            self.learn_pattern(context_tags, 1.0);
-        } else if is_harmful {
-            self.learn_pattern(context_tags, -0.5);
-        }
-    }
-
-    /// Compute reward score for a memory
-    pub fn compute(&self, memory_id: &str) -> f64 {
-        let Ok(history) = self.outcome_history.read() else {
-            return 0.5; // Default neutral
+        let delta = match outcome_type {
+            OutcomeType::Helpful | OutcomeType::VeryHelpful => Some(1.0),
+            OutcomeType::NotHelpful | OutcomeType::Harmful => Some(-0.5),
+            OutcomeType::Neutral => None,
         };
-
-        match history.get(memory_id) {
-            Some(outcome) => outcome.reward_score(),
-            None => 0.5, // No history = neutral
+        self.record_outcome(memory_id, outcome_type);
+        if let Some(reward) = delta {
+            self.learn_pattern(context_tags, reward);
         }
     }
 
-    /// Compute reward score with context-based prediction
+    pub fn compute(&self, memory_id: &str) -> f64 {
+        self.outcome_history
+            .read()
+            .ok()
+            .and_then(|h| h.get(memory_id).map(Outcome::reward_score))
+            .unwrap_or(0.5)
+    }
+
     pub fn compute_with_context(&self, memory_id: &str, context_tags: &[String]) -> f64 {
         let base_score = self.compute(memory_id);
         let pattern_score = self.compute_pattern_score(context_tags);
-
-        // Combine historical performance with pattern prediction
         (base_score * 0.7 + pattern_score * 0.3).clamp(MIN_IMPORTANCE, MAX_IMPORTANCE)
     }
 
-    /// Get explanation for reward score
     pub fn explain(&self, memory_id: &str) -> RewardExplanation {
         let score = self.compute(memory_id);
-        let history = self.outcome_history.read().ok();
-
-        let (helpful_count, total_count, last_outcome) = match &history {
-            Some(h) => match h.get(memory_id) {
-                Some(outcome) => (
-                    outcome.helpful_count,
-                    outcome.total_count,
-                    outcome.last_outcome.clone(),
-                ),
-                None => (0, 0, None),
-            },
-            None => (0, 0, None),
-        };
-
+        let (helpful_count, total_count, last_outcome) = self
+            .outcome_history
+            .read()
+            .ok()
+            .and_then(|h| {
+                h.get(memory_id)
+                    .map(|o| (o.helpful_count, o.total_count, o.last_outcome.clone()))
+            })
+            .unwrap_or((0, 0, None));
         RewardExplanation {
             score,
             helpful_count,
@@ -1042,42 +708,28 @@ impl RewardSignal {
         }
     }
 
-    /// Get top performing memories
     pub fn get_top_performers(&self, limit: usize) -> Vec<(String, f64)> {
         let Ok(history) = self.outcome_history.read() else {
-            return vec![];
+            return Vec::new();
         };
-
         let mut scores: Vec<_> = history
             .iter()
             .map(|(id, outcome)| (id.clone(), outcome.reward_score()))
             .collect();
-
-        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         scores.truncate(limit);
         scores
     }
 
     fn learn_pattern(&self, tags: &[String], reward: f64) {
         if let Ok(mut patterns) = self.reward_patterns.write() {
-            // Check for existing pattern
-            for pattern in patterns.iter_mut() {
-                if pattern.matches(tags) {
-                    pattern.update(reward);
-                    return;
-                }
+            if let Some(pattern) = patterns.iter_mut().find(|p| p.matches(tags)) {
+                pattern.update(reward);
+                return;
             }
-
-            // Create new pattern
             patterns.push(RewardPattern::new(tags, reward));
-
-            // Limit pattern count
             if patterns.len() > 1000 {
-                patterns.sort_by(|a, b| {
-                    b.strength
-                        .partial_cmp(&a.strength)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
+                patterns.sort_by(|a, b| b.strength.total_cmp(&a.strength));
                 patterns.truncate(500);
             }
         }
@@ -1087,72 +739,48 @@ impl RewardSignal {
         let Ok(patterns) = self.reward_patterns.read() else {
             return 0.5;
         };
-
         let matching: Vec<_> = patterns.iter().filter(|p| p.matches(tags)).collect();
-
         if matching.is_empty() {
             return 0.5;
         }
-
         let total_strength: f64 = matching.iter().map(|p| p.strength.abs()).sum();
-        if total_strength == 0.0 {
+        if total_strength <= f64::EPSILON {
             return 0.5;
         }
-
         let weighted_sum: f64 = matching
             .iter()
             .map(|p| p.strength * (0.5 + p.strength.signum() * 0.5))
             .sum();
-
         (weighted_sum / total_strength).clamp(0.0, 1.0)
     }
 
     fn prune_old_outcomes(history: &mut HashMap<String, Outcome>) {
-        // Remove outcomes with lowest scores and oldest access
         let mut entries: Vec<_> = history
             .iter()
             .map(|(k, v)| (k.clone(), v.reward_score(), v.last_accessed))
             .collect();
-
-        entries.sort_by(|a, b| {
-            // Sort by score, then by recency
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.2.cmp(&a.2))
-        });
-
-        // Keep top entries
+        entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
         let keep_count = MAX_OUTCOME_HISTORY * 4 / 5;
         let remove: HashSet<_> = entries
             .into_iter()
             .skip(keep_count)
             .map(|(id, _, _)| id)
             .collect();
-
         history.retain(|k, _| !remove.contains(k));
     }
 }
 
-/// Outcome tracking for a single memory
+/// Outcome tracking for a single memory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Outcome {
-    /// Memory ID
     pub memory_id: String,
-    /// Total number of times this memory was used
     pub total_count: u32,
-    /// Number of times marked as helpful
     pub helpful_count: u32,
-    /// Number of times marked as very helpful
     pub very_helpful_count: u32,
-    /// Number of times marked as not helpful
     pub not_helpful_count: u32,
-    /// Number of times marked as harmful
     pub harmful_count: u32,
-    /// Last outcome type
     pub last_outcome: Option<OutcomeType>,
-    /// Last time this memory was accessed
     pub last_accessed: DateTime<Utc>,
-    /// When tracking started
     pub created_at: DateTime<Utc>,
 }
 
@@ -1175,7 +803,6 @@ impl Outcome {
     fn record(&mut self, outcome: OutcomeType) {
         self.total_count += 1;
         self.last_accessed = Utc::now();
-
         match &outcome {
             OutcomeType::Helpful => self.helpful_count += 1,
             OutcomeType::VeryHelpful => {
@@ -1186,7 +813,6 @@ impl Outcome {
             OutcomeType::Harmful => self.harmful_count += 1,
             OutcomeType::Neutral => {}
         }
-
         self.last_outcome = Some(outcome);
     }
 
@@ -1194,44 +820,28 @@ impl Outcome {
         if self.total_count == 0 {
             return 0.5;
         }
-
-        // Weighted scoring
         let positive = f64::from(self.helpful_count) + f64::from(self.very_helpful_count) * 0.5;
         let negative = f64::from(self.not_helpful_count) + f64::from(self.harmful_count) * 2.0;
-
         let ratio = positive / (positive + negative + 1.0);
-
-        // Apply confidence based on sample size
         let confidence = 1.0 - (1.0 / (f64::from(self.total_count) + 1.0));
-
-        // Blend with neutral based on confidence
         (0.5 * (1.0 - confidence) + ratio * confidence).clamp(MIN_IMPORTANCE, MAX_IMPORTANCE)
     }
 }
 
-/// Types of outcomes that can be recorded
+/// Recorded outcome categories.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum OutcomeType {
-    /// Memory was very helpful
     VeryHelpful,
-    /// Memory was helpful
     Helpful,
-    /// Memory was neutral/neither helpful nor harmful
     Neutral,
-    /// Memory was not helpful
     NotHelpful,
-    /// Memory was harmful/misleading
     Harmful,
 }
 
-/// Learned pattern that predicts reward
 #[derive(Debug, Clone)]
 struct RewardPattern {
-    /// Tags that define this pattern
     tags: HashSet<String>,
-    /// Strength of this pattern (-1.0 to 1.0)
     strength: f64,
-    /// Number of times this pattern was observed
     observations: u32,
 }
 
@@ -1247,39 +857,28 @@ impl RewardPattern {
     fn matches(&self, tags: &[String]) -> bool {
         let tag_set: HashSet<_> = tags.iter().cloned().collect();
         let overlap = self.tags.intersection(&tag_set).count();
-        // Require at least one shared tag AND at least half of the smaller set to
-        // overlap. The previous integer-division threshold
-        // (`min(a,b).max(1) / 2`) evaluated to 0 for small sets, so `overlap >= 0`
-        // matched EVERY pattern — including disjoint or empty tag sets.
         let smaller = self.tags.len().min(tag_set.len());
         overlap >= 1 && overlap * 2 >= smaller
     }
 
     fn update(&mut self, reward: f64) {
         self.observations += 1;
-        // Exponential moving average
         let alpha = 2.0 / (f64::from(self.observations) + 1.0);
         self.strength = self.strength * (1.0 - alpha) + reward * alpha;
     }
 }
 
-/// Explanation of reward score
+/// Transparency breakdown of reward scoring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RewardExplanation {
-    /// The computed reward score
     pub score: f64,
-    /// Number of times marked helpful
     pub helpful_count: u32,
-    /// Total number of uses
     pub total_count: u32,
-    /// Ratio of helpful to total
     pub helpfulness_ratio: f64,
-    /// Most recent outcome
     pub last_outcome: Option<OutcomeType>,
 }
 
 impl RewardExplanation {
-    /// Generate human-readable explanation
     pub fn explain(&self) -> String {
         if self.total_count == 0 {
             "No usage history yet. Default neutral score.".to_string()
@@ -1295,28 +894,11 @@ impl RewardExplanation {
     }
 }
 
-// ============================================================================
-// ATTENTION SIGNAL (Acetylcholine-like: Focus & Learning Mode)
-// ============================================================================
-
-/// Attention signal inspired by acetylcholine's role in attention and learning.
-///
-/// In the brain, the basal forebrain releases acetylcholine during focused
-/// attention and active learning, which gates plasticity in cortical circuits.
-/// This signal detects when the user is in an active learning/focused state.
-///
-/// ## Detection Methods
-///
-/// 1. **Access Patterns**: Frequent, focused access suggests active learning
-/// 2. **Session Analysis**: Sustained engagement indicates focused state
-/// 3. **Query Patterns**: Exploratory queries suggest learning mode
+/// Focus and learning-mode attention signal.
 #[derive(Debug)]
 pub struct AttentionSignal {
-    /// Focus detector for analyzing access patterns
     focus_detector: FocusDetector,
-    /// Whether learning mode is currently active
     learning_mode_active: Arc<RwLock<bool>>,
-    /// Recent sessions for learning mode detection
     sessions: Arc<RwLock<VecDeque<Session>>>,
 }
 
@@ -1327,7 +909,6 @@ impl Default for AttentionSignal {
 }
 
 impl AttentionSignal {
-    /// Create a new attention signal detector
     pub fn new() -> Self {
         Self {
             focus_detector: FocusDetector::new(),
@@ -1336,54 +917,33 @@ impl AttentionSignal {
         }
     }
 
-    /// Compute attention score from access pattern
     pub fn compute(&self, access_pattern: &AccessPattern) -> f64 {
         let focus_score = self.focus_detector.compute_focus(access_pattern);
-        let learning_mode = self.is_learning_mode();
-
-        // Boost score if in learning mode
-        let base_score = focus_score;
-        let learning_boost = if learning_mode { 0.2 } else { 0.0 };
-
-        (base_score + learning_boost).clamp(MIN_IMPORTANCE, MAX_IMPORTANCE)
+        let boost = if self.is_learning_mode() { 0.2 } else { 0.0 };
+        (focus_score + boost).clamp(MIN_IMPORTANCE, MAX_IMPORTANCE)
     }
 
-    /// Record a session activity
     pub fn record_session_activity(&self, session: Session) {
         if let Ok(mut sessions) = self.sessions.write() {
             sessions.push_back(session);
-
-            // Keep only recent sessions
             while sessions.len() > 100 {
                 sessions.pop_front();
             }
         }
-
-        // Update learning mode based on sessions
         self.update_learning_mode();
     }
 
-    /// Check if user is in learning mode
     pub fn is_learning_mode(&self) -> bool {
         self.learning_mode_active.read().is_ok_and(|m| *m)
     }
 
-    /// Detect learning mode from a session
     pub fn detect_learning_mode(&self, session: &Session) -> bool {
-        // High query frequency suggests active exploration
         let high_query_rate =
             f64::from(session.query_count) / session.duration_minutes.max(1.0) > 2.0;
-
-        // Diverse access patterns suggest learning
         let diverse_access = session.unique_memories_accessed > 5;
-
-        // Low edit ratio (more reading than writing) suggests learning
         let reading_mode =
             (f64::from(session.edit_count) / f64::from(session.query_count.max(1))) < 0.3;
-
-        // Long session duration suggests engagement
         let sustained = session.duration_minutes > 15.0;
-
         (u8::from(high_query_rate)
             + u8::from(diverse_access)
             + u8::from(reading_mode)
@@ -1391,22 +951,18 @@ impl AttentionSignal {
             >= 2
     }
 
-    /// Get explanation for attention score
     pub fn explain(&self, access_pattern: &AccessPattern) -> AttentionExplanation {
-        let score = self.compute(access_pattern);
-        let learning_mode = self.is_learning_mode();
-        let focus_metrics = self.focus_detector.get_focus_metrics(access_pattern);
-
+        let (access_frequency, session_depth, query_diversity) =
+            self.focus_detector.get_focus_metrics(access_pattern);
         AttentionExplanation {
-            score,
-            learning_mode_active: learning_mode,
-            access_frequency: focus_metrics.access_frequency,
-            session_depth: focus_metrics.session_depth,
-            query_diversity: focus_metrics.query_diversity,
+            score: self.compute(access_pattern),
+            learning_mode_active: self.is_learning_mode(),
+            access_frequency,
+            session_depth,
+            query_diversity,
         }
     }
 
-    /// Set learning mode manually (for external triggers)
     pub fn set_learning_mode(&self, active: bool) {
         if let Ok(mut mode) = self.learning_mode_active.write() {
             *mode = active;
@@ -1417,53 +973,36 @@ impl AttentionSignal {
         let Ok(sessions) = self.sessions.read() else {
             return;
         };
-
-        let now = Utc::now();
-        let cutoff = now - Duration::minutes(LEARNING_MODE_TIMEOUT_MINUTES);
-
-        // Check recent sessions for learning indicators
-        let recent_sessions: Vec<_> = sessions.iter().filter(|s| s.start_time > cutoff).collect();
-
-        let learning_sessions = recent_sessions
+        let cutoff = Utc::now() - Duration::minutes(LEARNING_MODE_TIMEOUT_MINUTES);
+        let recent: Vec<_> = sessions.iter().filter(|s| s.start_time > cutoff).collect();
+        let learning_count = recent
             .iter()
             .filter(|s| self.detect_learning_mode(s))
             .count();
-
-        let is_learning = !recent_sessions.is_empty()
-            && f64::from(u32::try_from(learning_sessions).unwrap_or(u32::MAX))
-                / f64::from(u32::try_from(recent_sessions.len()).unwrap_or(u32::MAX))
-                > 0.5;
-
+        let is_learning =
+            !recent.is_empty() && usize_to_f64(learning_count) / usize_to_f64(recent.len()) > 0.5;
         if let Ok(mut mode) = self.learning_mode_active.write() {
             *mode = is_learning;
         }
     }
 }
 
-/// Access pattern data for attention analysis
+/// Access pattern data for attention analysis.
 #[derive(Debug, Clone, Default)]
 pub struct AccessPattern {
-    /// Memory IDs accessed in this pattern
     pub memory_ids: Vec<String>,
-    /// Time between accesses (seconds)
     pub inter_access_times: Vec<f64>,
-    /// Queries made
     pub queries: Vec<String>,
-    /// Total duration of this access pattern (seconds)
     pub duration_seconds: f64,
-    /// Whether accesses were sequential (related) or random
     pub sequential_access: bool,
-    /// Number of repeat accesses to same memories
     pub repeat_access_count: u32,
 }
 
 impl AccessPattern {
-    /// Create a new access pattern
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Add an access event
     pub fn add_access(&mut self, memory_id: impl Into<String>, time_since_last: f64) {
         self.memory_ids.push(memory_id.into());
         if time_since_last > 0.0 {
@@ -1471,50 +1010,38 @@ impl AccessPattern {
         }
     }
 
-    /// Add a query
     pub fn add_query(&mut self, query: impl Into<String>) {
         self.queries.push(query.into());
     }
 
-    /// Get unique memory count
     pub fn unique_memories(&self) -> usize {
-        let set: HashSet<_> = self.memory_ids.iter().collect();
-        set.len()
+        self.memory_ids.iter().collect::<HashSet<_>>().len()
     }
 
-    /// Get average inter-access time
     pub fn avg_inter_access_time(&self) -> f64 {
         if self.inter_access_times.is_empty() {
-            return 0.0;
+            0.0
+        } else {
+            self.inter_access_times.iter().sum::<f64>()
+                / usize_to_f64(self.inter_access_times.len())
         }
-        let len_f = f64::from(u32::try_from(self.inter_access_times.len()).unwrap_or(u32::MAX));
-        self.inter_access_times.iter().sum::<f64>() / len_f
     }
 }
 
-/// Session data for learning mode detection
+/// Session data for learning-mode detection.
 #[derive(Debug, Clone)]
 pub struct Session {
-    /// Session ID
     pub session_id: String,
-    /// When session started
     pub start_time: DateTime<Utc>,
-    /// Duration in minutes
     pub duration_minutes: f64,
-    /// Number of queries made
     pub query_count: u32,
-    /// Number of edits/actions made
     pub edit_count: u32,
-    /// Number of unique memories accessed
     pub unique_memories_accessed: u32,
-    /// Whether session includes documentation viewing
     pub viewed_docs: bool,
-    /// Query topics (for diversity analysis)
     pub query_topics: Vec<String>,
 }
 
 impl Session {
-    /// Create a new session
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
@@ -1529,10 +1056,8 @@ impl Session {
     }
 }
 
-/// Focus detector for analyzing attention patterns
 #[derive(Debug)]
 struct FocusDetector {
-    /// Baseline for "normal" inter-access time (seconds)
     baseline_inter_access: f64,
 }
 
@@ -1543,87 +1068,54 @@ impl Default for FocusDetector {
 }
 
 impl FocusDetector {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            baseline_inter_access: 60.0, // 1 minute
+            baseline_inter_access: 60.0,
         }
     }
 
     fn compute_focus(&self, pattern: &AccessPattern) -> f64 {
-        let metrics = self.get_focus_metrics(pattern);
-
-        // Combine metrics with weights
-        let frequency_score = (metrics.access_frequency * 0.5).min(1.0);
-        let depth_score = (metrics.session_depth / 10.0).min(1.0);
-        let diversity_score = metrics.query_diversity;
-
-        (frequency_score * 0.4 + depth_score * 0.35 + diversity_score * 0.25)
-            .clamp(MIN_IMPORTANCE, MAX_IMPORTANCE)
+        let (access_frequency, session_depth, query_diversity) = self.get_focus_metrics(pattern);
+        let freq = (access_frequency * 0.5).min(1.0);
+        let depth = (session_depth / 10.0).min(1.0);
+        (freq * 0.4 + depth * 0.35 + query_diversity * 0.25).clamp(MIN_IMPORTANCE, MAX_IMPORTANCE)
     }
 
-    fn get_focus_metrics(&self, pattern: &AccessPattern) -> FocusMetrics {
+    fn get_focus_metrics(&self, pattern: &AccessPattern) -> (f64, f64, f64) {
         let avg_time = pattern.avg_inter_access_time();
-
-        // Access frequency: faster access = more focused
         let access_frequency = if avg_time > 0.0 {
             (self.baseline_inter_access / avg_time).min(2.0)
         } else {
             1.0
         };
-
-        // Session depth: more unique memories = deeper exploration
-        let session_depth = f64::from(u32::try_from(pattern.unique_memories()).unwrap_or(u32::MAX));
-
-        // Query diversity: varied queries suggest active exploration
+        let session_depth = usize_to_f64(pattern.unique_memories());
         let unique_query_words: HashSet<String> = pattern
             .queries
             .iter()
             .flat_map(|q| {
                 q.to_lowercase()
                     .split_whitespace()
-                    .map(ToString::to_string)
+                    .filter(|w| w.len() > 2)
+                    .map(str::to_string)
                     .collect::<Vec<_>>()
             })
-            .filter(|w| w.len() > 2)
             .collect();
-
-        let query_diversity =
-            (f64::from(u32::try_from(unique_query_words.len()).unwrap_or(u32::MAX)) / 20.0)
-                .min(1.0);
-
-        FocusMetrics {
-            access_frequency,
-            session_depth,
-            query_diversity,
-        }
+        let query_diversity = (usize_to_f64(unique_query_words.len()) / 20.0).min(1.0);
+        (access_frequency, session_depth, query_diversity)
     }
 }
 
-/// Focus metrics for transparency
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct FocusMetrics {
-    access_frequency: f64,
-    session_depth: f64,
-    query_diversity: f64,
-}
-
-/// Explanation of attention score
+/// Transparency breakdown of attention scoring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttentionExplanation {
-    /// The computed attention score
     pub score: f64,
-    /// Whether learning mode is active
     pub learning_mode_active: bool,
-    /// Normalized access frequency
     pub access_frequency: f64,
-    /// Depth of session exploration
     pub session_depth: f64,
-    /// Diversity of queries
     pub query_diversity: f64,
 }
 
 impl AttentionExplanation {
-    /// Generate human-readable explanation
     pub fn explain(&self) -> String {
         let focus_level = if self.score > 0.7 {
             "Highly focused"
@@ -1632,17 +1124,13 @@ impl AttentionExplanation {
         } else {
             "Low focus"
         };
-
         let learning_str = if self.learning_mode_active {
             " (Learning mode active)"
         } else {
             ""
         };
-
         format!(
-            "{}{} - Score: {:.2}. Access freq: {:.1}x, Depth: {:.0}, Diversity: {:.0}%",
-            focus_level,
-            learning_str,
+            "{focus_level}{learning_str} - Score: {:.2}. Access freq: {:.1}x, Depth: {:.0}, Diversity: {:.0}%",
             self.score,
             self.access_frequency,
             self.session_depth,
@@ -1651,30 +1139,13 @@ impl AttentionExplanation {
     }
 }
 
-// ============================================================================
-// COMPOSITE IMPORTANCE SIGNALS
-// ============================================================================
-
-/// Multi-dimensional importance scoring inspired by neuromodulator systems.
-///
-/// Combines four independent importance signals into a composite score:
-/// - Novelty (Dopamine): How surprising/unexpected is this content?
-/// - Arousal (Norepinephrine): How emotionally intense is this content?
-/// - Reward (Dopamine): How often has this content been helpful?
-/// - Attention (Acetylcholine): Is the user actively focused/learning?
-///
-/// Each signal contributes to the final importance score with configurable weights.
+/// Composite multi-channel importance signaling system.
 #[derive(Debug)]
 pub struct ImportanceSignals {
-    /// Novelty signal (dopamine-like: prediction error, surprise)
     pub novelty: NoveltySignal,
-    /// Arousal signal (norepinephrine-like: emotional intensity)
     pub arousal: ArousalSignal,
-    /// Reward signal (dopamine-like: positive outcomes)
     pub reward: RewardSignal,
-    /// Attention signal (acetylcholine-like: focus, learning mode)
     pub attention: AttentionSignal,
-    /// Weights for composite calculation
     weights: CompositeWeights,
 }
 
@@ -1685,7 +1156,6 @@ impl Default for ImportanceSignals {
 }
 
 impl ImportanceSignals {
-    /// Create a new importance signals system
     pub fn new() -> Self {
         Self {
             novelty: NoveltySignal::new(),
@@ -1696,19 +1166,16 @@ impl ImportanceSignals {
         }
     }
 
-    /// Create with custom weights
     pub fn with_weights(mut self, weights: CompositeWeights) -> Self {
         self.weights = weights;
         self
     }
 
-    /// Compute composite importance for content.
     pub fn compute_importance(&self, content: &str, context: &Context) -> ImportanceScore {
         let _ = (content, context);
         ImportanceScore::not_scored(&self.weights)
     }
 
-    /// Compute composite importance with explicit values.
     pub fn compute_importance_explicit(
         &self,
         content: &str,
@@ -1720,42 +1187,33 @@ impl ImportanceSignals {
         ImportanceScore::not_scored(&self.weights)
     }
 
-    /// Update novelty model (learning). No word model is kept on Strata.
     pub fn learn_content(&mut self, content: &str) {
         let _ = content;
     }
 
-    /// Record outcome for reward learning
     pub fn record_outcome(&self, memory_id: &str, outcome: OutcomeType) {
         self.reward.record_outcome(memory_id, outcome);
     }
 
-    /// Record session for attention tracking
     pub fn record_session(&self, session: Session) {
         self.attention.record_session_activity(session);
     }
 
-    /// Get current weights
     pub fn weights(&self) -> &CompositeWeights {
         &self.weights
     }
 
-    /// Set weights
     pub fn set_weights(&mut self, weights: CompositeWeights) {
         self.weights = weights;
     }
 }
 
-/// Weights for composite importance calculation
+/// Weights for composite importance calculation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompositeWeights {
-    /// Weight for novelty signal
     pub novelty: f64,
-    /// Weight for arousal signal
     pub arousal: f64,
-    /// Weight for reward signal
     pub reward: f64,
-    /// Weight for attention signal
     pub attention: f64,
 }
 
@@ -1771,13 +1229,11 @@ impl Default for CompositeWeights {
 }
 
 impl CompositeWeights {
-    /// Create with custom weights (will be normalized)
     pub fn new(novelty: f64, arousal: f64, reward: f64, attention: f64) -> Self {
         let total = novelty + arousal + reward + attention;
-        if total == 0.0 {
+        if total.abs() <= f64::EPSILON {
             return Self::default();
         }
-
         Self {
             novelty: novelty / total,
             arousal: arousal / total,
@@ -1786,13 +1242,11 @@ impl CompositeWeights {
         }
     }
 
-    /// Validate that weights sum to approximately 1.0
     pub fn is_valid(&self) -> bool {
         let sum = self.novelty + self.arousal + self.reward + self.attention;
         (sum - 1.0).abs() < 0.01
     }
 
-    /// Normalize weights to sum to 1.0
     pub fn normalize(&mut self) {
         let total = self.novelty + self.arousal + self.reward + self.attention;
         if total > 0.0 {
@@ -1804,51 +1258,32 @@ impl CompositeWeights {
     }
 }
 
-/// Composite importance score with full breakdown
+/// Composite importance score with channel breakdown.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportanceScore {
-    /// Final composite importance score (0.0 to 1.0)
     pub composite: f64,
-    /// Novelty component score
     pub novelty: f64,
-    /// Arousal component score
     pub arousal: f64,
-    /// Reward component score
     pub reward: f64,
-    /// Attention component score
     pub attention: f64,
-    /// How much to boost encoding strength (typically 0.7 to 1.3)
     pub encoding_boost: f64,
-    /// Priority for memory consolidation
     pub consolidation_priority: ConsolidationPriority,
-    /// Weights used in calculation
     pub weights_used: CompositeWeights,
-    /// Detailed novelty explanation
     #[serde(skip_serializing_if = "Option::is_none")]
     pub novelty_explanation: Option<NoveltyExplanation>,
-    /// Detailed arousal explanation
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arousal_explanation: Option<ArousalExplanation>,
-    /// Detailed reward explanation
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reward_explanation: Option<RewardExplanation>,
-    /// Detailed attention explanation
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attention_explanation: Option<AttentionExplanation>,
-    /// When this score was computed
     pub computed_at: DateTime<Utc>,
 }
 
-/// Whether this build scores the words of a memory's content. True only for
-/// the legacy engine build (`legacy-sqlite`). The default build, which serves
-/// a Strata log, compiles the text scorer out: [`ImportanceSignals`] then
-/// returns [`ImportanceScore::not_scored`] and learns nothing from content.
+/// Whether this build scores memory content words directly (`false` on Strata).
 pub const TEXT_SCORING_COMPILED_IN: bool = false;
 
 impl ImportanceScore {
-    /// The score of a build that does not score text: every channel 0.0, a
-    /// neutral encoding boost of 1.0, normal priority, no explanation. No
-    /// content was read to produce it.
     pub fn not_scored(weights: &CompositeWeights) -> Self {
         Self {
             composite: 0.0,
@@ -1867,112 +1302,88 @@ impl ImportanceScore {
         }
     }
 
-    /// Get human-readable summary of the score
     pub fn summary(&self) -> String {
+        let prio = match self.consolidation_priority {
+            ConsolidationPriority::Critical => "CRITICAL",
+            ConsolidationPriority::High => "High",
+            ConsolidationPriority::Normal => "Normal",
+            ConsolidationPriority::Low => "Low",
+        };
         format!(
-            "Importance: {:.2} (N:{:.0}% A:{:.0}% R:{:.0}% At:{:.0}%) - {} priority",
+            "Importance: {:.2} (N:{:.0}% A:{:.0}% R:{:.0}% At:{:.0}%) - {prio} priority",
             self.composite,
             self.novelty * 100.0,
             self.arousal * 100.0,
             self.reward * 100.0,
             self.attention * 100.0,
-            match self.consolidation_priority {
-                ConsolidationPriority::Critical => "CRITICAL",
-                ConsolidationPriority::High => "High",
-                ConsolidationPriority::Normal => "Normal",
-                ConsolidationPriority::Low => "Low",
-            }
         )
     }
 
-    /// Get explanation for why this content is important
     pub fn explain(&self) -> String {
         let mut parts = Vec::new();
-
-        if let Some(ref novelty) = self.novelty_explanation {
-            parts.push(format!("Novelty: {}", novelty.explain()));
+        if let Some(ref n) = self.novelty_explanation {
+            parts.push(format!("Novelty: {}", n.explain()));
         }
-
-        if let Some(ref arousal) = self.arousal_explanation {
-            parts.push(format!("Arousal: {}", arousal.explain()));
+        if let Some(ref a) = self.arousal_explanation {
+            parts.push(format!("Arousal: {}", a.explain()));
         }
-
-        if let Some(ref reward) = self.reward_explanation {
-            parts.push(format!("Reward: {}", reward.explain()));
+        if let Some(ref r) = self.reward_explanation {
+            parts.push(format!("Reward: {}", r.explain()));
         }
-
-        if let Some(ref attention) = self.attention_explanation {
-            parts.push(format!("Attention: {}", attention.explain()));
+        if let Some(ref at) = self.attention_explanation {
+            parts.push(format!("Attention: {}", at.explain()));
         }
-
         parts.join("\n")
     }
 
-    /// Get the dominant signal (highest contributor)
     pub fn dominant_signal(&self) -> &'static str {
-        let weighted = [
+        [
             (self.novelty * self.weights_used.novelty, "Novelty"),
             (self.arousal * self.weights_used.arousal, "Arousal"),
             (self.reward * self.weights_used.reward, "Reward"),
             (self.attention * self.weights_used.attention, "Attention"),
-        ];
-
-        weighted
-            .iter()
-            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-            .map_or("Unknown", |x| x.1)
+        ]
+        .into_iter()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or("Unknown", |(_, name)| name)
     }
 }
 
-/// Priority levels for memory consolidation
+/// Priority levels for memory consolidation.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ConsolidationPriority {
-    /// Low priority - process last, may be pruned
     Low,
-    /// Normal priority - standard processing
     Normal,
-    /// High priority - process early, preserve longer
     High,
-    /// Critical priority - process immediately, never prune
     Critical,
 }
 
 impl ConsolidationPriority {
-    /// Get decay rate modifier (lower = slower decay)
-    pub fn decay_modifier(&self) -> f64 {
+    pub const fn decay_modifier(&self) -> f64 {
         match self {
-            ConsolidationPriority::Critical => 0.5, // 50% slower decay
-            ConsolidationPriority::High => 0.75,    // 25% slower decay
-            ConsolidationPriority::Normal => 1.0,   // Normal decay
-            ConsolidationPriority::Low => 1.25,     // 25% faster decay
+            Self::Critical => 0.5,
+            Self::High => 0.75,
+            Self::Normal => 1.0,
+            Self::Low => 1.25,
         }
     }
 
-    /// Get retrieval boost
-    pub fn retrieval_boost(&self) -> f64 {
+    pub const fn retrieval_boost(&self) -> f64 {
         match self {
-            ConsolidationPriority::Critical => 1.3,
-            ConsolidationPriority::High => 1.15,
-            ConsolidationPriority::Normal => 1.0,
-            ConsolidationPriority::Low => 0.9,
+            Self::Critical => 1.3,
+            Self::High => 1.15,
+            Self::Normal => 1.0,
+            Self::Low => 0.9,
         }
     }
 }
 
-// ============================================================================
-// INTEGRATION HELPERS
-// ============================================================================
-
-/// Configuration for importance-aware encoding
+/// Configuration for importance-aware encoding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportanceEncodingConfig {
-    /// Minimum importance for enhanced encoding
     pub enhanced_encoding_threshold: f64,
-    /// Maximum encoding boost factor
     pub max_encoding_boost: f64,
-    /// Whether to use importance for initial stability
     pub importance_affects_stability: bool,
-    /// Base stability modifier per importance point
     pub stability_modifier_per_importance: f64,
 }
 
@@ -1987,14 +1398,11 @@ impl Default for ImportanceEncodingConfig {
     }
 }
 
-/// Configuration for importance-aware consolidation
+/// Configuration for importance-aware consolidation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportanceConsolidationConfig {
-    /// Process high-importance memories first
     pub prioritize_high_importance: bool,
-    /// Minimum importance to avoid pruning
     pub pruning_protection_threshold: f64,
-    /// Boost replay frequency for high-importance memories
     pub replay_importance_scaling: bool,
 }
 
@@ -2008,14 +1416,11 @@ impl Default for ImportanceConsolidationConfig {
     }
 }
 
-/// Configuration for importance-aware retrieval
+/// Configuration for importance-aware retrieval.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportanceRetrievalConfig {
-    /// Weight of importance in ranking (0.0 to 1.0)
     pub importance_ranking_weight: f64,
-    /// Boost retrieval score based on consolidation priority
     pub apply_priority_boost: bool,
-    /// Include importance breakdown in results
     pub include_importance_breakdown: bool,
 }
 
@@ -2028,7 +1433,3 @@ impl Default for ImportanceRetrievalConfig {
         }
     }
 }
-
-// ============================================================================
-// TESTS
-// ============================================================================

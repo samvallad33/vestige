@@ -1,9 +1,4 @@
-//! Issue #813: Session-Scoped Tarjan Union-Find Coreference Classes in pure
-//! integer arithmetic (path compression + union by rank). Zero floats, zero word lists.
-//!
-//! Clusters attested speaker nicknames (`SpeakerNickIndex`: e.g. `mel` <-> `melanie`)
-//! and bound Hobbs antecedent mentions into equivalence classes over dense `TokenId`s
-//! (`0..vocab.names.len()`), then computes class-equivalence query coverage affinity.
+//! Issue #813: Session-Scoped Tarjan Union-Find Coreference Classes in pure integer arithmetic (path compression + union by rank).
 
 use crate::retrieval::QueryPlan;
 use crate::retrieval::index::Index;
@@ -60,9 +55,7 @@ impl UnionFindCoref {
     }
 }
 
-/// Build session-agnostic nickname + attested-alias equivalence classes from `Index`
-/// and score turns that match a query term's coreference class (`Q16 / 2` when the
-/// turn lacks direct surface equality but shares a Union-Find root with a query term).
+/// Build session-agnostic nickname + attested-alias equivalence classes from `Index` and score turns that match a query term's coreference class (`Q16 / 2` when the turn lacks direct surface equality but shares a Union-Find root with a query term).
 pub(in crate::retrieval) fn coref_class_affinity_q16(ix: &Index, plan: &QueryPlan) -> Vec<u64> {
     let nt = ix.turns.len();
     let mut scores = vec![0u64; nt];

@@ -1,20 +1,13 @@
 'use strict';
 // Vestige Shared Deterministic Hard-Gate Policy Engine.
-//
-// Consumed identically by both `agy-bridge.cjs` (Antigravity) and
-// `vestige-bridge.cjs` (23+ IDE/CLI runtimes) so there is zero behavioral drift,
-// zero fail-open blind-read bypasses, and zero passive nudges anywhere.
-
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
 const SENSITIVE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh(?:[\\/]|$)|\.aws(?:[\\/]|$)|\.kube(?:[\\/]|$)|\.gnupg(?:[\\/]|$)|\.config[\\/]gh(?:[\\/]|$)|id_rsa|id_ed25519|id_dsa|id_ecdsa|authorized_keys|known_hosts|\.npmrc|\.pypirc|\.netrc|\.git-credentials|strata\.key|credentials\.json|secrets?\.(?:json|ya?ml|toml|txt)|auth\.json|.*\.pem$|.*\.key$|.*\.p8$|.*\.p12$|.*\.pfx$|.*\.jks$)/i;
-const SENSITIVE_EDIT_RE = new RegExp(
-  `${SENSITIVE_READ_RE.source}|(?:^|[\\\\/])[^\\\\/]*(?:auth|token|secret|credential|password|passwd|oauth|jwt|crypto|signing|apikey|api_key|private[_-]?key|keychain|cipher|vault)[^\\\\/]*$`,
-  'i'
-);
+const SENSITIVE_EDIT_RE = new RegExp(`${SENSITIVE_READ_RE.source}|(?:^|[\\\\/])[^\\\\/]*(?:auth|token|secret|credential|password|passwd|oauth|jwt|crypto|signing|apikey|api_key|private[_-]?key|keychain|cipher|vault)[^\\\\/]*$`, 'i');
+const TEST_FIXTURE_PATH_RE = /(?:^|[\\/])(?:test|tests|spec|fixtures?)(?:[\\/]|$)|\.(?:test|spec)\./i;
 const BLOAT_READ_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|composer\.lock|[^\\/]+\.min\.(?:js|css)|[^\\/]+\.js\.map)$|(?:^|[\\/])(?:node_modules|target[\\/](?:debug|release))[\\/]/i;
 const PROTECTED_SUPPLY_CHAIN_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock)$|(?:^|[\\/])\.github[\\/]workflows[\\/]/i;
 const VERIFY_CMD_RE = /\b(?:cargo\s+(?:check|clippy|test|nextest)|node\s+(?:scripts\/ci-node-test\.mjs|--test)|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|check|build|lint))|pytest|vitest|jest|go\s+test|tsc\s+--noemit|svelte-check)\b/i;
@@ -27,25 +20,37 @@ const SHELL_SEARCH_VERB_RE = /^(?:rg|ripgrep|grep|egrep|fgrep|select-string|find
 const MIN_RULES_SCHEMA_VERSION = 3;
 const SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
 
-function sleepMsSync(ms) {
-  const wait = Number(ms);
-  if (!Number.isFinite(wait) || wait <= 0) return;
-  if (SLEEP_BUF) {
-    try {
-      Atomics.wait(SLEEP_BUF, 0, 0, wait);
-      return;
-    } catch (err) {
-      logDiag('sleepMsSync', err);
-    }
-  }
-  const until = Date.now() + wait;
-  while (Date.now() < until) {}
-}
-
 function logDiag(scope, err) {
   if (process.env.VESTIGE_DEBUG_HOOK === '1' && err) {
     process.stderr.write(`[vestige-hard-gates:${scope}] ${err.message || err}\n`);
   }
+}
+
+function resolveHome(p) {
+  return typeof p === 'string' ? p.replace(/^~(?=$|[\\/])/, os.homedir()) : p;
+}
+
+function parseMaybeJsonObj(raw) {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch (err) {
+      logDiag('parseMaybeJsonObj', err);
+    }
+  }
+  return {};
+}
+
+function sleepMsSync(ms) {
+  const wait = Number(ms);
+  if (!Number.isFinite(wait) || wait <= 0) return;
+  if (SLEEP_BUF) {
+    try { Atomics.wait(SLEEP_BUF, 0, 0, wait); return; } catch (err) { logDiag('sleepMsSync', err); }
+  }
+  const until = Date.now() + wait;
+  while (Date.now() < until) {}
 }
 
 function writeJsonAtomic(file, obj) {
@@ -69,31 +74,21 @@ function writeJsonAtomic(file, obj) {
 
 function deepEqualJson(a, b) {
   if (a === b) return true;
-  try {
-    return JSON.stringify(a) === JSON.stringify(b);
-  } catch (err) {
-    logDiag('deepEqualJson', err);
-    return false;
-  }
+  try { return JSON.stringify(a) === JSON.stringify(b); } catch (err) { logDiag('deepEqualJson', err); return false; }
 }
 
 function safeReadJsonFile(file) {
   if (!fs.existsSync(file)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (err) {
-    logDiag('safeReadJsonFile', err);
-    return null;
-  }
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) { logDiag('safeReadJsonFile', err); return null; }
 }
 
+const MERGE_SETS = [
+  'fencedFiles', 'editedFiles', 'turnEditedFiles', 'unanchoredResearch',
+  'readFiles', 'shownMemoryIds', 'unresolvedContradictions', 'completedToolsThisTurn',
+];
+
 function createTurnState(stateRootDir, session) {
-  const safeSession = session || 'default';
-  const file = path.join(
-    stateRootDir,
-    'turns',
-    crypto.createHash('sha256').update(safeSession).digest('hex').slice(0, 24) + '.json'
-  );
+  const file = path.join(stateRootDir, 'turns', crypto.createHash('sha256').update(session || 'default').digest('hex').slice(0, 24) + '.json');
   const lockFile = `${file}.lock`;
   const s = safeReadJsonFile(file) || {};
   const orig = JSON.parse(JSON.stringify(s));
@@ -104,8 +99,7 @@ function createTurnState(stateRootDir, session) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       for (let i = 0; i < 80; i += 1) {
         try {
-          const fd = fs.openSync(lockFile, 'wx');
-          fs.closeSync(fd);
+          fs.closeSync(fs.openSync(lockFile, 'wx'));
           locked = true;
           break;
         } catch (lockErr) {
@@ -122,22 +116,9 @@ function createTurnState(stateRootDir, session) {
       }
       return fn();
     } finally {
-      if (locked && fs.existsSync(lockFile)) {
-        fs.rmSync(lockFile, { force: true });
-      }
+      if (locked && fs.existsSync(lockFile)) fs.rmSync(lockFile, { force: true });
     }
   }
-
-  const MERGE_SETS = [
-    'fencedFiles',
-    'editedFiles',
-    'turnEditedFiles',
-    'unanchoredResearch',
-    'readFiles',
-    'shownMemoryIds',
-    'unresolvedContradictions',
-    'completedToolsThisTurn',
-  ];
 
   return {
     file,
@@ -146,9 +127,7 @@ function createTurnState(stateRootDir, session) {
       const latest = safeReadJsonFile(file) || {};
       const before = JSON.parse(JSON.stringify(latest));
       const res = mutator(latest);
-      if (res && res.write !== false) {
-        writeJsonAtomic(file, latest);
-      }
+      if (res && res.write !== false) writeJsonAtomic(file, latest);
       for (const k of new Set([...Object.keys(before), ...Object.keys(latest)])) {
         if (!deepEqualJson(before[k], latest[k])) {
           if (Object.prototype.hasOwnProperty.call(latest, k)) {
@@ -168,8 +147,7 @@ function createTurnState(stateRootDir, session) {
         const merged = latest && typeof latest === 'object' ? { ...latest } : { ...v };
         if (latest && typeof latest === 'object') {
           const sameTurn = Boolean(latest.promptKey && v.promptKey && latest.promptKey === v.promptKey && v.turnCompleted !== true);
-          const allKeys = new Set([...Object.keys(orig), ...Object.keys(v)]);
-          for (const k of allKeys) {
+          for (const k of new Set([...Object.keys(orig), ...Object.keys(v)])) {
             if (!Object.prototype.hasOwnProperty.call(v, k)) {
               if (Object.prototype.hasOwnProperty.call(orig, k)) delete merged[k];
               continue;
@@ -179,42 +157,26 @@ function createTurnState(stateRootDir, session) {
               const origN = Number(orig.blindReadsThisTurn || 0);
               const nextN = Number(v.blindReadsThisTurn || 0);
               const latestN = Number(latest.blindReadsThisTurn || 0);
-              if (nextN === 0) {
-                merged.blindReadsThisTurn = 0;
-              } else if (latest.causalWalkedThisTurn && !v.causalWalkedThisTurn) {
-                merged.causalWalkedThisTurn = true;
-                merged.blindReadsThisTurn = 0;
-              } else if (nextN > origN) {
-                merged.blindReadsThisTurn = latestN + (nextN - origN);
-              } else {
-                merged.blindReadsThisTurn = Math.max(latestN, nextN);
-              }
+              if (nextN === 0) merged.blindReadsThisTurn = 0;
+              else if (latest.causalWalkedThisTurn && !v.causalWalkedThisTurn) { merged.causalWalkedThisTurn = true; merged.blindReadsThisTurn = 0; }
+              else if (nextN > origN) merged.blindReadsThisTurn = latestN + (nextN - origN);
+              else merged.blindReadsThisTurn = Math.max(latestN, nextN);
               continue;
             }
             if (MERGE_SETS.includes(k)) {
               const cur = Array.isArray(v[k]) ? v[k] : [];
               const prev = Array.isArray(orig[k]) ? orig[k] : [];
               const lat = Array.isArray(latest[k]) ? latest[k] : [];
-              if (cur.length === 0 && prev.length > 0) {
-                merged[k] = [];
-              } else {
-                merged[k] = [...new Set([...lat, ...cur])].slice(-64);
-              }
+              merged[k] = (cur.length === 0 && prev.length > 0) ? [] : [...new Set([...lat, ...cur])].slice(-64);
               continue;
             }
             merged[k] = v[k];
           }
           if (sameTurn) {
-            if (latest.causalWalkedThisTurn && !merged.causalWalkedThisTurn) {
-              merged.causalWalkedThisTurn = true;
-              merged.blindReadsThisTurn = 0;
+            if (latest.causalWalkedThisTurn && !merged.causalWalkedThisTurn) { merged.causalWalkedThisTurn = true; merged.blindReadsThisTurn = 0; }
+            for (const flag of ['recalledThisTurn', 'sessionBooted', 'hasActiveIntention', 'untrustedTainted', 'readPrivateData', 'stegoHalted']) {
+              if (latest[flag] && !merged[flag]) merged[flag] = true;
             }
-            if (latest.recalledThisTurn && !merged.recalledThisTurn) merged.recalledThisTurn = true;
-            if (latest.sessionBooted && !merged.sessionBooted) merged.sessionBooted = true;
-            if (latest.hasActiveIntention && !merged.hasActiveIntention) merged.hasActiveIntention = true;
-            if (latest.untrustedTainted && !merged.untrustedTainted) merged.untrustedTainted = true;
-            if (latest.readPrivateData && !merged.readPrivateData) merged.readPrivateData = true;
-            if (latest.stegoHalted && !merged.stegoHalted) merged.stegoHalted = true;
           }
         }
         writeJsonAtomic(file, merged);
@@ -226,27 +188,14 @@ function createTurnState(stateRootDir, session) {
 }
 
 function resetTurnStateForNewPrompt(turnStateOrObj, promptKey) {
-  const s = (turnStateOrObj && turnStateOrObj.s && typeof turnStateOrObj.s === 'object')
-    ? turnStateOrObj.s
-    : turnStateOrObj;
+  const s = (turnStateOrObj && turnStateOrObj.s && typeof turnStateOrObj.s === 'object') ? turnStateOrObj.s : turnStateOrObj;
   if (!s || typeof s !== 'object') return;
-  s.promptKey = promptKey;
-  s.turnCompleted = false;
-  s.rememberedThisTurn = false;
-  s.unanchoredSourceEdits = false;
-  s.turnEditedFiles = [];
-  s.unanchoredResearch = [];
-  s.causalWalkedThisTurn = false;
-  s.recalledThisTurn = false;
-  s.completedToolsThisTurn = [];
-  s.blindReadsThisTurn = 0;
-  s.readRangeCache = {};
-  s.stopBlockCount = 0;
-  s.recentInjectHashes = [];
-  s.stegoHalted = false;
-  s.pendingOperatorStop = null;
-  s.batchSettledStep = -1;
-  s.lastBatchAt = 0;
+  Object.assign(s, {
+    promptKey, turnCompleted: false, rememberedThisTurn: false, unanchoredSourceEdits: false,
+    turnEditedFiles: [], unanchoredResearch: [], causalWalkedThisTurn: false, recalledThisTurn: false,
+    completedToolsThisTurn: [], blindReadsThisTurn: 0, readRangeCache: {}, stopBlockCount: 0,
+    recentInjectHashes: [], stegoHalted: false, pendingOperatorStop: null, batchSettledStep: -1, lastBatchAt: 0,
+  });
 }
 
 function isGitCommitCommand(cmd) {
@@ -256,10 +205,7 @@ function isGitCommitCommand(cmd) {
 function extractGitRepoFromCommand(cmd, fallbackCwd) {
   const m = /\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(String(cmd || ''));
   const raw = m ? (m[1] || m[2] || m[3]) : '';
-  if (raw) {
-    return path.isAbsolute(raw) ? raw : path.resolve(fallbackCwd || process.cwd(), raw);
-  }
-  return fallbackCwd || process.cwd();
+  return raw ? (path.isAbsolute(raw) ? raw : path.resolve(fallbackCwd || process.cwd(), raw)) : (fallbackCwd || process.cwd());
 }
 
 function findGitRootForPath(absFile) {
@@ -271,9 +217,7 @@ function findGitRootForPath(absFile) {
       if (!parent || parent === dir) break;
       dir = parent;
     }
-  } catch (err) {
-    logDiag('findGitRootForPath', err);
-  }
+  } catch (err) { logDiag('findGitRootForPath', err); }
   return null;
 }
 
@@ -281,32 +225,25 @@ function normalizePathForReflex(rawPath, cwd) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
   const stripped = rawPath.trim().replace(/#.*$/, '').replace(/:(\d+(?:-\d+)?)$/, '');
   const slash = (p) => p.replace(/\\/g, '/').replace(/^\.\//, '');
+  const relWithin = (absFile, baseDir) => {
+    const cmpFile = process.platform === 'win32' ? absFile.toLowerCase() : absFile;
+    const cmpBase = process.platform === 'win32' ? baseDir.toLowerCase() : baseDir;
+    const prefix = cmpBase.endsWith(path.sep) ? cmpBase : cmpBase + path.sep;
+    return cmpFile.startsWith(prefix) ? slash(absFile.slice(prefix.length)) : null;
+  };
   try {
     if (path.isAbsolute(stripped)) {
       const absFile = path.normalize(stripped);
       const gitRoot = findGitRootForPath(absFile);
-      if (gitRoot) {
-        const cmpFile = process.platform === 'win32' ? absFile.toLowerCase() : absFile;
-        const cmpRoot = process.platform === 'win32' ? gitRoot.toLowerCase() : gitRoot;
-        const prefix = cmpRoot.endsWith(path.sep) ? cmpRoot : cmpRoot + path.sep;
-        if (cmpFile.startsWith(prefix)) {
-          return slash(absFile.slice(prefix.length));
-        }
-      }
+      const gitRel = gitRoot && relWithin(absFile, gitRoot);
+      if (gitRel !== null && gitRel !== undefined && gitRoot && gitRel) return gitRel;
     }
     if (cwd) {
       const absFile = path.isAbsolute(stripped) ? path.normalize(stripped) : path.resolve(cwd, stripped);
-      const absCwd = path.resolve(cwd);
-      const cmpFile = process.platform === 'win32' ? absFile.toLowerCase() : absFile;
-      const cmpCwd = process.platform === 'win32' ? absCwd.toLowerCase() : absCwd;
-      const prefix = cmpCwd.endsWith(path.sep) ? cmpCwd : cmpCwd + path.sep;
-      if (cmpFile.startsWith(prefix)) {
-        return slash(absFile.slice(prefix.length));
-      }
+      const cwdRel = relWithin(absFile, path.resolve(cwd));
+      if (cwdRel) return cwdRel;
     }
-  } catch (err) {
-    logDiag('normalizePathForReflex', err);
-  }
+  } catch (err) { logDiag('normalizePathForReflex', err); }
   return slash(stripped);
 }
 
@@ -317,33 +254,23 @@ function isScratchOrArtifactEdit(filePath, artifactDir) {
     const normArt = String(artifactDir).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
     if (normArt && (norm === normArt || norm.startsWith(normArt + '/'))) return true;
   }
-  if (norm.includes('/.gemini/antigravity/brain/')) return true;
-  return false;
+  return norm.includes('/.gemini/antigravity/brain/');
 }
 
 function baseExeName(tok) {
-  const s = String(tok || '').replace(/^['"`]+|['"`]+$/g, '');
-  const base = s.split(/[\\/]/).pop().toLowerCase();
+  const base = String(tok || '').replace(/^['"`]+|['"`]+$/g, '').split(/[\\/]/).pop().toLowerCase();
   return base.endsWith('.exe') ? base.slice(0, -4) : base;
 }
 
 function stripShellComment(cmd) {
   return String(cmd || '').split(/\r?\n/).map((line) => {
-    let out = '';
-    let inSingle = false;
-    let inDouble = false;
+    let out = '', inSingle = false, inDouble = false;
     for (let i = 0; i < line.length; i += 1) {
       const c = line[i];
-      if (c === '\\' && !inSingle && i + 1 < line.length) {
-        out += c + line[i + 1];
-        i += 1;
-        continue;
-      }
+      if (c === '\\' && !inSingle && i + 1 < line.length) { out += c + line[i + 1]; i += 1; continue; }
       if (c === '\'' && !inDouble) { inSingle = !inSingle; out += c; continue; }
       if (c === '"' && !inSingle) { inDouble = !inDouble; out += c; continue; }
-      if (c === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
-        break;
-      }
+      if (c === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) break;
       out += c;
     }
     return out;
@@ -352,25 +279,16 @@ function stripShellComment(cmd) {
 
 function tokenizeShellSegment(seg) {
   const toks = [];
-  let cur = '';
-  let inSingle = false;
-  let inDouble = false;
+  let cur = '', inSingle = false, inDouble = false;
   for (let i = 0; i < seg.length; i += 1) {
     const c = seg[i];
     if (c === '\\' && !inSingle && i + 1 < seg.length) {
       const nxt = seg[i + 1];
-      if (!inDouble || nxt === '"' || nxt === '\\' || nxt === '$' || nxt === '`') {
-        cur += nxt;
-        i += 1;
-        continue;
-      }
+      if (!inDouble || nxt === '"' || nxt === '\\' || nxt === '$' || nxt === '`') { cur += nxt; i += 1; continue; }
     }
     if (c === '\'' && !inDouble) { inSingle = !inSingle; continue; }
     if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
-    if (/\s/.test(c) && !inSingle && !inDouble) {
-      if (cur) { toks.push(cur); cur = ''; }
-      continue;
-    }
+    if (/\s/.test(c) && !inSingle && !inDouble) { if (cur) { toks.push(cur); cur = ''; } continue; }
     cur += c;
   }
   if (cur) toks.push(cur);
@@ -380,19 +298,15 @@ function tokenizeShellSegment(seg) {
 function stripShellWrappers(toks) {
   let idx = 0;
   while (idx < toks.length) {
-    const tok = toks[idx];
-    const low = tok.toLowerCase();
-    const exe = baseExeName(tok);
+    const tok = toks[idx], low = tok.toLowerCase(), exe = baseExeName(tok);
     if (/^(?:env|time|nice|command|builtin|nohup|sudo|stdbuf|exec|&|export|set)$/.test(exe)) {
       idx += 1;
       while (idx < toks.length) {
         const arg = toks[idx];
         if (arg === '--') { idx += 1; break; }
         if (arg.startsWith('-')) {
-          const takesVal = (exe === 'nice' && arg === '-n')
-            || (exe === 'sudo' && /^-(?:u|g|C)$/.test(arg))
-            || (exe === 'env' && /^-(?:u|C|S)$/.test(arg))
-            || (exe === 'stdbuf' && /^-(?:i|o|e)$/.test(arg));
+          const takesVal = (exe === 'nice' && arg === '-n') || (exe === 'sudo' && /^-(?:u|g|C)$/.test(arg))
+            || (exe === 'env' && /^-(?:u|C|S)$/.test(arg)) || (exe === 'stdbuf' && /^-(?:i|o|e)$/.test(arg));
           idx += takesVal ? 2 : 1;
           continue;
         }
@@ -402,18 +316,12 @@ function stripShellWrappers(toks) {
     }
     if (exe === 'timeout') {
       idx += 1;
-      while (idx < toks.length && toks[idx].startsWith('-')) {
-        idx += /^-(?:k|s|-kill-after|-signal)$/.test(toks[idx]) ? 2 : 1;
-      }
+      while (idx < toks.length && toks[idx].startsWith('-')) idx += /^-(?:k|s|-kill-after|-signal)$/.test(toks[idx]) ? 2 : 1;
       if (idx < toks.length) idx += 1;
       continue;
     }
     if (low === '{' || low === '(') { idx += 1; continue; }
-    if (low.startsWith('$env:') || /^[a-z0-9_]+=/i.test(tok)) {
-      idx += 1;
-      if (toks[idx] === '=') idx += 2;
-      continue;
-    }
+    if (low.startsWith('$env:') || /^[a-z0-9_]+=/i.test(tok)) { idx += 1; if (toks[idx] === '=') idx += 2; continue; }
     break;
   }
   return toks.slice(idx);
@@ -421,20 +329,17 @@ function stripShellWrappers(toks) {
 
 function extractEmbeddedShellFragments(seg) {
   const frags = [];
-  let inSingle = false;
-  let inDouble = false;
+  let inSingle = false, inDouble = false;
   for (let i = 0; i < seg.length; i += 1) {
     const c = seg[i];
     if (c === '\\' && !inSingle && i + 1 < seg.length) { i += 1; continue; }
     if (c === '\'' && !inDouble) { inSingle = !inSingle; continue; }
     if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
     if (c === '`' && !inSingle) {
-      let j = i + 1;
-      let inner = '';
+      let j = i + 1, inner = '';
       while (j < seg.length && seg[j] !== '`') {
         if (seg[j] === '\\' && j + 1 < seg.length) { inner += seg[j + 1]; j += 2; continue; }
-        inner += seg[j];
-        j += 1;
+        inner += seg[j]; j += 1;
       }
       if (inner.trim()) frags.push(inner.trim());
       i = j;
@@ -444,11 +349,7 @@ function extractEmbeddedShellFragments(seg) {
     const isProcSub = !inSingle && !inDouble && (c === '<' || c === '>') && seg[i + 1] === '(';
     const isBareSub = !inSingle && !inDouble && c === '(';
     if (isDollarSub || isProcSub || isBareSub) {
-      let j = isBareSub ? i + 1 : i + 2;
-      let pDepth = 1;
-      let subSingle = false;
-      let subDouble = false;
-      let inner = '';
+      let j = isBareSub ? i + 1 : i + 2, pDepth = 1, subSingle = false, subDouble = false, inner = '';
       while (j < seg.length) {
         const ch = seg[j];
         if (ch === '\\' && !subSingle && j + 1 < seg.length) { inner += ch + seg[j + 1]; j += 2; continue; }
@@ -456,13 +357,9 @@ function extractEmbeddedShellFragments(seg) {
         if (ch === '"' && !subSingle) { subDouble = !subDouble; inner += ch; j += 1; continue; }
         if (!subSingle && !subDouble) {
           if (ch === '(') pDepth += 1;
-          else if (ch === ')') {
-            pDepth -= 1;
-            if (pDepth === 0) break;
-          }
+          else if (ch === ')' && --pDepth === 0) break;
         }
-        inner += ch;
-        j += 1;
+        inner += ch; j += 1;
       }
       if (inner.trim()) frags.push(inner.trim());
       i = j;
@@ -474,18 +371,10 @@ function extractEmbeddedShellFragments(seg) {
 function splitShellSegments(cmd, depth = 0) {
   const MAX_EXPANDED = 256;
   const out = [];
-  let cur = '';
-  let inSingle = false;
-  let inDouble = false;
-  let parenDepth = 0;
-  let braceDepth = 0;
+  let cur = '', inSingle = false, inDouble = false, parenDepth = 0, braceDepth = 0;
   for (let i = 0; i < cmd.length; i += 1) {
     const c = cmd[i];
-    if (c === '\\' && !inSingle && i + 1 < cmd.length) {
-      cur += c + cmd[i + 1];
-      i += 1;
-      continue;
-    }
+    if (c === '\\' && !inSingle && i + 1 < cmd.length) { cur += c + cmd[i + 1]; i += 1; continue; }
     if (c === '\'' && !inDouble) { inSingle = !inSingle; cur += c; continue; }
     if (c === '"' && !inSingle) { inDouble = !inDouble; cur += c; continue; }
     if (!inSingle && !inDouble) {
@@ -494,59 +383,36 @@ function splitShellSegments(cmd, depth = 0) {
       if (c === '{') { braceDepth += 1; cur += c; continue; }
       if (c === '}' && braceDepth > 0) { braceDepth -= 1; cur += c; continue; }
       if (parenDepth === 0 && braceDepth === 0) {
-        if (c === '\n' || c === '\r' || c === ';') {
-          if (cur.trim()) out.push(cur.trim());
-          cur = '';
-          continue;
-        }
-        if ((c === '&' && cmd[i + 1] === '&') || (c === '|' && cmd[i + 1] === '|')) {
-          if (cur.trim()) out.push(cur.trim());
-          cur = '';
-          i += 1;
-          continue;
-        }
-        if (c === '|' || c === '&') {
-          if (cur.trim()) out.push(cur.trim());
-          cur = '';
-          continue;
-        }
+        if (c === '\n' || c === '\r' || c === ';') { if (cur.trim()) out.push(cur.trim()); cur = ''; continue; }
+        if ((c === '&' && cmd[i + 1] === '&') || (c === '|' && cmd[i + 1] === '|')) { if (cur.trim()) out.push(cur.trim()); cur = ''; i += 1; continue; }
+        if (c === '|' || c === '&') { if (cur.trim()) out.push(cur.trim()); cur = ''; continue; }
       }
     }
     cur += c;
   }
   if (cur.trim()) out.push(cur.trim());
   const expanded = [];
+  const pushSubs = (str) => {
+    for (const sub of splitShellSegments(str, depth + 1)) {
+      if (expanded.length >= MAX_EXPANDED) break;
+      expanded.push(sub);
+    }
+  };
   for (const seg of out) {
     if (expanded.length >= MAX_EXPANDED) break;
     expanded.push(seg);
     if (depth >= 4) continue;
     for (const frag of extractEmbeddedShellFragments(seg)) {
       if (expanded.length >= MAX_EXPANDED) break;
-      if (frag !== seg) {
-        for (const sub of splitShellSegments(frag, depth + 1)) {
-          if (expanded.length >= MAX_EXPANDED) break;
-          expanded.push(sub);
-        }
-      }
+      if (frag !== seg) pushSubs(frag);
     }
     const toks = stripShellWrappers(tokenizeShellSegment(seg));
     if (toks.length >= 2) {
       const exe = baseExeName(toks[0]);
-      if (exe === 'eval') {
-        for (const sub of splitShellSegments(toks.slice(1).join(' '), depth + 1)) {
-          if (expanded.length >= MAX_EXPANDED) break;
-          expanded.push(sub);
-        }
-      } else if (toks.length >= 3 && /^(?:bash|sh|zsh|dash|pwsh|powershell|cmd)$/.test(exe)) {
+      if (exe === 'eval') pushSubs(toks.slice(1).join(' '));
+      else if (toks.length >= 3 && /^(?:bash|sh|zsh|dash|pwsh|powershell|cmd)$/.test(exe)) {
         for (let idx = 1; idx < toks.length - 1; idx += 1) {
-          const fl = toks[idx].toLowerCase();
-          if (fl === '-c' || fl === '/c' || fl === '-command' || fl === '-lc' || fl === '-ic' || fl === '-xc') {
-            for (const sub of splitShellSegments(toks.slice(idx + 1).join(' '), depth + 1)) {
-              if (expanded.length >= MAX_EXPANDED) break;
-              expanded.push(sub);
-            }
-            break;
-          }
+          if (/^(?:-c|\/c|-command|-lc|-ic|-xc)$/i.test(toks[idx])) { pushSubs(toks.slice(idx + 1).join(' ')); break; }
         }
       }
     }
@@ -555,14 +421,12 @@ function splitShellSegments(cmd, depth = 0) {
 }
 
 function isShellSourceMutation(cmd) {
-  const s = String(cmd || '');
   const ext = '(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|json|toml|yaml|yml|md|sh|ps1|go|java|c|cc|cpp|h|hpp|sql|css|html)';
-  const special = '(?:Makefile|Dockerfile|Cargo\\.lock)';
-  const target = `(?:[^|&;\\s]+\\.${ext}|(?:^|[\\s/\\\\])${special})\\b`;
+  const target = `(?:[^|&;\\s]+\\.${ext}|(?:^|[\\s/\\\\])(?:Makefile|Dockerfile|Cargo\\.lock))\\b`;
   return new RegExp(
     `\\bsed\\s+-i\\b|\\bperl\\s+-[a-z]*i|\\bruby\\s+-[a-z]*i|\\bset-content\\b|\\bout-file\\b|\\badd-content\\b|\\btee(?:\\s+-a)?\\s+${target}|python(?:3)?\\s+-c\\b[^;\\n]*(?:write_text|write_bytes|open\\([^)]*['"][wa])|node\\s+(?:-e|--eval)\\b[^;\\n]*(?:writeFileSync|appendFileSync|writeFile)|(?:\\bcp|\\bmv)\\s+[^|&;\\n]+\\.${ext}\\b|>>?\\s*${target}`,
     'i'
-  ).test(s);
+  ).test(String(cmd || ''));
 }
 
 function isShellSearchCommand(cmd) {
@@ -572,8 +436,7 @@ function isShellSearchCommand(cmd) {
     const toks = stripShellWrappers(tokenizeShellSegment(seg));
     if (!toks.length) continue;
     const exe = baseExeName(toks[0]);
-    if (SHELL_SEARCH_VERB_RE.test(exe)) return true;
-    if (exe === 'git' && String(toks[1] || '').toLowerCase() === 'grep') return true;
+    if (SHELL_SEARCH_VERB_RE.test(exe) || (exe === 'git' && String(toks[1] || '').toLowerCase() === 'grep')) return true;
   }
   return false;
 }
@@ -588,37 +451,24 @@ function isShellBlindRead(cmd) {
     if (SHELL_SEARCH_VERB_RE.test(baseExeName(trimmed.split(/\s+/)[0]))) return true;
     if (/^(?:cat|get-content|gc|type|head|tail|sed\s+-n|awk|less|more|bat|nl)\b/i.test(trimmed)
       && !/<<|^cat\s*$/i.test(trimmed)
-      && (
-        /\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml|yaml|yml|json|go|java|cpp|cc|c|h|hpp|md|sh|ps1|sql|css|html)\b/i.test(trimmed)
-        || /\b(?:Makefile|Dockerfile|Cargo\.lock|README|LICENSE)\b/i.test(trimmed)
-      )) {
-      return true;
-    }
-    if (/^(?:python|python3|py)\s+-c\b/i.test(trimmed)
-      && /(?:open\(|read_text\(|read_bytes\()/i.test(trimmed)) {
-      return true;
-    }
-    if (/^node\s+(?:-e|--eval)\b/i.test(trimmed)
-      && /readFile(?:Sync)?\(/i.test(trimmed)) {
-      return true;
-    }
+      && (/\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml|yaml|yml|json|go|java|cpp|cc|c|h|hpp|md|sh|ps1|sql|css|html)\b/i.test(trimmed)
+        || /\b(?:Makefile|Dockerfile|Cargo\.lock|README|LICENSE)\b/i.test(trimmed))) return true;
+    if (/^(?:python|python3|py)\s+-c\b/i.test(trimmed) && /(?:open\(|read_text\(|read_bytes\()/i.test(trimmed)) return true;
+    if (/^node\s+(?:-e|--eval)\b/i.test(trimmed) && /readFile(?:Sync)?\(/i.test(trimmed)) return true;
   }
   return false;
 }
 
 function hasFreshSlowBuildPermit(cfg) {
-  const candidates = [];
   const dataBase = (cfg && cfg.dataDir) || process.env.VESTIGE_DATA_DIR;
-  if (dataBase) candidates.push(path.join(dataBase, 'permits', 'slow-build.permit'));
+  const candidates = dataBase ? [path.join(dataBase, 'permits', 'slow-build.permit')] : [];
   const defaultPermit = path.join(os.homedir(), '.vestige', 'permits', 'slow-build.permit');
   if (!candidates.includes(defaultPermit)) candidates.push(defaultPermit);
   for (const permit of candidates) {
     try {
       const st = fs.statSync(permit);
       if (st.isFile() && (Date.now() - st.mtimeMs) <= 7200 * 1000) return true;
-    } catch (err) {
-      logDiag('permitStat', err);
-    }
+    } catch (err) { logDiag('permitStat', err); }
   }
   return false;
 }
@@ -626,16 +476,12 @@ function hasFreshSlowBuildPermit(cfg) {
 function checkCargoFastPath(cmd, cfg) {
   const raw = stripShellComment(cmd);
   if (!raw.trim()) return null;
-  const segments = splitShellSegments(raw);
   const cargoArgsList = [];
-  for (const seg of segments) {
+  for (const seg of splitShellSegments(raw)) {
     const toks = stripShellWrappers(tokenizeShellSegment(seg));
-    if (toks.length > 0 && baseExeName(toks[0]) === 'cargo') {
-      cargoArgsList.push(toks.slice(1));
-    }
+    if (toks.length > 0 && baseExeName(toks[0]) === 'cargo') cargoArgsList.push(toks.slice(1));
   }
-  if (cargoArgsList.length === 0) return null;
-  if (hasFreshSlowBuildPermit(cfg)) return null;
+  if (!cargoArgsList.length || hasFreshSlowBuildPermit(cfg)) return null;
 
   const compact = raw.toLowerCase().replace(/\s+/g, '');
   if (/cargo_incremental=['"]?0['"]?/.test(compact)) {
@@ -646,7 +492,7 @@ function checkCargoFastPath(cmd, cfg) {
   }
 
   for (const args of cargoArgsList) {
-    if (args.length === 0) {
+    if (!args.length) {
       return 'Default-deny (OP-FAST-PATH): bare `cargo` is blocked. Use an explicit scoped fast path: `cargo check -p <crate>`, `cargo clippy -p <crate>`, `cargo test -p <crate>`, or `cargo build --profile bench-fast -p <crate> --bin <single>`.';
     }
     let subIdx = 0;
@@ -654,10 +500,7 @@ function checkCargoFastPath(cmd, cfg) {
       const a = args[subIdx];
       if (a.startsWith('+')) { subIdx += 1; continue; }
       if (a === '--version' || a === '-V' || a === '--help' || a === '-h') { subIdx = -1; break; }
-      if (a.startsWith('-')) {
-        subIdx += (a === '--color' || a === '-C' || a === '-Z' || a === '--config') ? 2 : 1;
-        continue;
-      }
+      if (a.startsWith('-')) { subIdx += (a === '--color' || a === '-C' || a === '-Z' || a === '--config') ? 2 : 1; continue; }
       break;
     }
     if (subIdx === -1) continue;
@@ -665,17 +508,11 @@ function checkCargoFastPath(cmd, cfg) {
     const rest = args.slice(subIdx + 1);
     if (/^(?:metadata|pkgid|locate-project|tree|version|help|fmt|verify-project)$/.test(sub)) continue;
 
-    let hasPackage = false;
-    let hasManifest = false;
-    let hasWorkspace = false;
-    let hasAllTargets = false;
-    let hasReleaseOrDist = false;
-    let hasDocFlag = false;
+    let hasPackage = false, hasManifest = false, hasWorkspace = false, hasAllTargets = false, hasReleaseOrDist = false, hasDocFlag = false;
     const binTargets = [];
     for (let i = 0; i < rest.length; i += 1) {
-      const tok = rest[i];
+      const tok = rest[i], low = tok.toLowerCase();
       if (tok === '--') break;
-      const low = tok.toLowerCase();
       if (low === '-p' || low === '--package') { hasPackage = true; i += 1; continue; }
       if (low.startsWith('--package=') || (low.startsWith('-p') && low.length > 2)) { hasPackage = true; continue; }
       if (low === '--manifest-path') { hasManifest = true; i += 1; continue; }
@@ -683,32 +520,21 @@ function checkCargoFastPath(cmd, cfg) {
       if (low === '--workspace' || low === '--all') hasWorkspace = true;
       if (low === '--all-targets' || low === '--bins' || low === '--tests' || low === '--examples') hasAllTargets = true;
       if (low === '--doc') hasDocFlag = true;
-      if (low === '--release' || low === '-r') hasReleaseOrDist = true;
+      if (low === '--release' || low === '-r' || low === '--profile=release' || low === '--profile=dist') hasReleaseOrDist = true;
       if (low === '--profile') {
         const pl = String(rest[i + 1] || '').toLowerCase();
         if (pl === 'release' || pl === 'dist') hasReleaseOrDist = true;
-        i += 1;
-        continue;
+        i += 1; continue;
       }
-      if (low === '--profile=release' || low === '--profile=dist') hasReleaseOrDist = true;
-      if (low === '--bin') {
-        if (rest[i + 1]) binTargets.push(rest[i + 1].toLowerCase());
-        i += 1;
-        continue;
-      }
+      if (low === '--bin') { if (rest[i + 1]) binTargets.push(rest[i + 1].toLowerCase()); i += 1; continue; }
       if (low.startsWith('--bin=')) binTargets.push(low.slice(6));
       if (low === '-j' || low === '--jobs') {
         const n = Number(rest[i + 1]);
-        if (Number.isFinite(n) && n > 4) {
-          return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --jobs ${n}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
-        }
-        i += 1;
-        continue;
+        if (Number.isFinite(n) && n > 4) return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --jobs ${n}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
+        i += 1; continue;
       }
       const jm = /^(?:--jobs=|-j)(\d+)$/.exec(low);
-      if (jm && Number(jm[1]) > 4) {
-        return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} -j ${jm[1]}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
-      }
+      if (jm && Number(jm[1]) > 4) return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} -j ${jm[1]}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
     }
 
     if (sub === 'clean') {
@@ -717,18 +543,12 @@ function checkCargoFastPath(cmd, cfg) {
     }
     const isCheckOrTest = /^(?:check|c|clippy|test|t|nextest)$/.test(sub);
     const isBuildOrRun = /^(?:build|b|run)$/.test(sub);
-    if (!isCheckOrTest && !isBuildOrRun) {
-      return `Default-deny (OP-FAST-PATH): \`cargo ${sub}\` is not on the fast-path allowlist.`;
-    }
-    if (hasReleaseOrDist) {
-      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --release/--profile release|dist\` requires an owner permit at \`~/.vestige/permits/slow-build.permit\`.`;
-    }
+    if (!isCheckOrTest && !isBuildOrRun) return `Default-deny (OP-FAST-PATH): \`cargo ${sub}\` is not on the fast-path allowlist.`;
+    if (hasReleaseOrDist) return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --release/--profile release|dist\` requires an owner permit at \`~/.vestige/permits/slow-build.permit\`.`;
     if (hasWorkspace) {
       return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --workspace/--all\` compiles all crates. Scope to \`-p <crate>\`.`;
     }
-    if (hasAllTargets || hasDocFlag) {
-      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --all-targets/--bins/--tests/--doc\` builds extra targets.`;
-    }
+    if (hasAllTargets || hasDocFlag) return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --all-targets/--bins/--tests/--doc\` builds extra targets.`;
     if (!hasPackage && !hasManifest && !(isBuildOrRun && binTargets.length === 1)) {
       return `Default-deny (OP-FAST-PATH): unscoped \`cargo ${sub}\` is blocked. Pass \`-p <crate>\`.`;
     }
@@ -744,49 +564,31 @@ function defaultPlatformDataDir(home = os.homedir(), platform = process.platform
     const raw = String(env.VESTIGE_DATA_DIR).trim();
     return raw === '~' ? home : raw.replace(/^~(?=[\\/])/, home);
   }
-  let primary;
-  if (platform === 'win32') {
-    const roaming = (env && env.APPDATA) || path.join(home, 'AppData', 'Roaming');
-    primary = path.join(roaming, 'vestige', 'core', 'data');
-  } else if (platform === 'darwin') {
-    primary = path.join(home, 'Library', 'Application Support', 'com.vestige.core');
-  } else {
-    const xdg = (env && env.XDG_DATA_HOME) || path.join(home, '.local', 'share');
-    primary = path.join(xdg, 'vestige');
-  }
+  const primary = platform === 'win32'
+    ? path.join((env && env.APPDATA) || path.join(home, 'AppData', 'Roaming'), 'vestige', 'core', 'data')
+    : platform === 'darwin'
+      ? path.join(home, 'Library', 'Application Support', 'com.vestige.core')
+      : path.join((env && env.XDG_DATA_HOME) || path.join(home, '.local', 'share'), 'vestige');
   const legacy = path.join(home, '.vestige', 'store');
-  if (!fs.existsSync(primary) && fs.existsSync(legacy)) return legacy;
-  return primary;
+  return (!fs.existsSync(primary) && fs.existsSync(legacy)) ? legacy : primary;
 }
 
 function readCompiledRulesSnapshot(cfg) {
   const dirs = [];
-  if (cfg && cfg.dataDir) dirs.push(cfg.dataDir);
-  if (cfg && Array.isArray(cfg.extraDataDirs)) {
-    for (const d of cfg.extraDataDirs) {
-      if (d && !dirs.includes(d)) dirs.push(d);
-    }
-  }
-  const envExtras = process.env.VESTIGE_EXTRA_DATA_DIRS
-    ? process.env.VESTIGE_EXTRA_DATA_DIRS.split(process.platform === 'win32' ? ';' : ':').filter(Boolean)
-    : [];
-  for (const d of envExtras) {
-    const trimmed = d.trim();
-    if (trimmed && !dirs.includes(trimmed)) dirs.push(trimmed);
+  const addDir = (d) => { const t = typeof d === 'string' ? d.trim() : ''; if (t && !dirs.includes(t)) dirs.push(t); };
+  if (cfg && cfg.dataDir) addDir(cfg.dataDir);
+  if (cfg && Array.isArray(cfg.extraDataDirs)) cfg.extraDataDirs.forEach(addDir);
+  if (process.env.VESTIGE_EXTRA_DATA_DIRS) {
+    process.env.VESTIGE_EXTRA_DATA_DIRS.split(process.platform === 'win32' ? ';' : ':').forEach(addDir);
   }
   try {
     const storesPath = path.join(os.homedir(), '.vestige', 'stores.json');
     if (fs.existsSync(storesPath)) {
       const parsed = JSON.parse(fs.readFileSync(storesPath, 'utf8'));
       const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed && parsed.stores) ? parsed.stores : []);
-      for (const item of arr) {
-        const d = typeof item === 'string' ? item : (item && (item.path || item.data_dir));
-        if (d && !dirs.includes(d)) dirs.push(d);
-      }
+      for (const item of arr) addDir(typeof item === 'string' ? item : (item && (item.path || item.data_dir)));
     }
-  } catch (err) {
-    logDiag('readStoresJson', err);
-  }
+  } catch (err) { logDiag('readStoresJson', err); }
   const merged = [];
   const seenRuleIds = new Set();
   const ruleMemoryIds = new Set();
@@ -804,9 +606,7 @@ function readCompiledRulesSnapshot(cfg) {
         merged.push(r);
         if (r.source_memory_id) ruleMemoryIds.add(String(r.source_memory_id));
       }
-    } catch (err) {
-      logDiag('readCompiledRulesSnapshot', err);
-    }
+    } catch (err) { logDiag('readCompiledRulesSnapshot', err); }
   }
   return { revision: revisionSig, rules: merged, ruleMemoryIds };
 }
@@ -814,51 +614,43 @@ function readCompiledRulesSnapshot(cfg) {
 function normalizeToolToken(raw) {
   let s = String(raw || '').trim().toLowerCase().replace(/-/g, '_');
   if (s.startsWith('mcp__')) {
-    const rest = s.slice(5);
-    const idx = rest.indexOf('__');
+    const rest = s.slice(5), idx = rest.indexOf('__');
     if (idx >= 0) s = rest.slice(idx + 2);
   }
   return s;
 }
 
+const TOOL_FAMILY_MAP = {
+  grep: ['grep', 'grep_search', 'ripgrep', 'search', 'search_files', 'find_in_files'],
+  glob: ['glob', 'find_by_name', 'list_dir', 'list_files', 'list_resources', 'list_code_definition_names', 'list'],
+  read: ['read', 'read_file', 'read_files', 'read_many_files', 'read_resource', 'view', 'view_file', 'view_file_outline', 'view_code_item', 'cat'],
+  edit: ['edit', 'edit_file', 'editfile', 'multiedit', 'multi_edit', 'replace', 'replace_in_file', 'replace_file_content', 'multi_replace_file_content', 'search_and_replace', 'insert_content', 'str_replace_editor', 'apply_patch', 'apply_diff'],
+  write: ['write', 'write_file', 'writefile', 'write_to_file', 'create', 'create_file', 'notebookedit', 'notebook_edit'],
+  shell: ['bash', 'shell', 'shell_command', 'local_shell', 'run_command', 'run_commands', 'run_shell_command', 'run_terminal_cmd', 'execute', 'execute_command', 'execute_bash', 'exec', 'exec_command', 'terminal', 'powershell', 'send_command_input', 'container.exec'],
+  causal_walk: ['causal_walk', 'prove'],
+  session: ['session', 'session_start'],
+  recall: ['recall', 'smart_recall'],
+  curate: ['curate'],
+  precedent: ['precedent'],
+  remember: ['remember'],
+};
+const TOKEN_TO_FAMILY = new Map();
+for (const [fam, list] of Object.entries(TOOL_FAMILY_MAP)) for (const t of list) TOKEN_TO_FAMILY.set(t, fam);
+
 function canonicalToolFamily(raw) {
-  const tok = normalizeToolToken(raw);
-  if (['grep', 'grep_search', 'ripgrep', 'search', 'search_files', 'find_in_files'].includes(tok)) return 'grep';
-  if (['glob', 'find_by_name', 'list_dir', 'list_files', 'list_resources', 'list_code_definition_names', 'list'].includes(tok)) return 'glob';
-  if (['read', 'read_file', 'read_files', 'read_many_files', 'read_resource', 'view', 'view_file', 'view_file_outline', 'view_code_item', 'cat'].includes(tok)) return 'read';
-  if ([
-    'edit', 'edit_file', 'editfile', 'multiedit', 'multi_edit',
-    'replace', 'replace_in_file', 'replace_file_content', 'multi_replace_file_content',
-    'search_and_replace', 'insert_content', 'str_replace_editor',
-    'apply_patch', 'apply_diff',
-  ].includes(tok)) return 'edit';
-  if (['write', 'write_file', 'writefile', 'write_to_file', 'create', 'create_file', 'notebookedit', 'notebook_edit'].includes(tok)) return 'write';
-  if ([
-    'bash', 'shell', 'shell_command', 'local_shell', 'run_command', 'run_commands',
-    'run_shell_command', 'run_terminal_cmd', 'execute', 'execute_command', 'execute_bash',
-    'exec', 'exec_command', 'terminal', 'powershell', 'send_command_input', 'container.exec',
-  ].includes(tok)) return 'shell';
-  if (tok === 'causal_walk' || tok === 'prove') return 'causal_walk';
-  if (tok === 'session' || tok === 'session_start') return 'session';
-  if (tok === 'recall' || tok === 'smart_recall') return 'recall';
-  if (tok === 'curate') return 'curate';
-  if (tok === 'precedent') return 'precedent';
-  if (tok === 'remember') return 'remember';
-  return '';
+  return TOKEN_TO_FAMILY.get(normalizeToolToken(raw)) || '';
 }
 
 function toolMatchesSpec(actual, spec) {
-  const aNorm = normalizeToolToken(actual);
-  const sNorm = normalizeToolToken(spec);
+  const aNorm = normalizeToolToken(actual), sNorm = normalizeToolToken(spec);
   if (!aNorm || !sNorm) return false;
   if (aNorm === sNorm) return true;
   const aFam = canonicalToolFamily(actual);
-  const sFam = canonicalToolFamily(spec);
-  return Boolean(aFam && aFam === sFam);
+  return Boolean(aFam && aFam === canonicalToolFamily(spec));
 }
 
 function findMatchingShellVerb(cmd, verbs) {
-  if (!cmd || !Array.isArray(verbs) || verbs.length === 0) return null;
+  if (!cmd || !Array.isArray(verbs) || !verbs.length) return null;
   for (const seg of splitShellSegments(stripShellComment(cmd))) {
     const toks = stripShellWrappers(tokenizeShellSegment(seg))
       .map((t) => String(t).replace(/^['"`,;]+|['"`,;]+$/g, '').toLowerCase())
@@ -871,17 +663,12 @@ function findMatchingShellVerb(cmd, verbs) {
       if (!vWords.length) continue;
       if (vWords.length === 1) {
         const target = vWords[0];
-        if (headBase === target || headStem === target || toks.slice(0, 4).some((t) => {
-          const tb = baseExeName(t);
-          return tb === target || tb === `${target}.sh`;
-        })) {
+        if (headBase === target || headStem === target || toks.slice(0, 4).some((t) => { const tb = baseExeName(t); return tb === target || tb === `${target}.sh`; })) {
           return verb;
         }
       } else {
         for (let i = 0; i <= toks.length - vWords.length; i += 1) {
-          if (vWords.every((w, j) => baseExeName(toks[i + j]) === w)) {
-            return verb;
-          }
+          if (vWords.every((w, j) => baseExeName(toks[i + j]) === w)) return verb;
         }
       }
     }
@@ -895,18 +682,10 @@ function lexicalNormalizePath(raw) {
   const parts = [];
   for (const seg of s.split('/')) {
     if (!seg || seg === '.') continue;
-    if (seg === '..') {
-      if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop();
-      else parts.push('..');
-    } else {
-      parts.push(seg);
-    }
+    if (seg === '..') { if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop(); else parts.push('..'); }
+    else parts.push(seg);
   }
   return parts.join('/').toLowerCase();
-}
-
-function isVestigeControlFamily(fam) {
-  return ['causal_walk', 'curate', 'remember', 'precedent', 'session', 'recall'].includes(fam);
 }
 
 function isPureCliHelpInspection(cmd) {
@@ -921,50 +700,29 @@ function evaluateCompiledToolOrder(snap, toolName, command, completedTools, cand
   if (!rules.length) return null;
   const fam = canonicalToolFamily(toolName);
   const isShell = fam === 'shell';
-  // Capstone Bateson Double-Bind Solver (#904): Vestige remediation tools and pure single-command `--help`
-  // inspections can never be deadlocked by ForbidToolUse or RequireToolBefore rules.
-  const batesonRemediationExempt = isVestigeControlFamily(fam) || (isShell && isPureCliHelpInspection(command));
+  const batesonExempt = ['causal_walk', 'curate', 'remember', 'precedent', 'session', 'recall'].includes(fam)
+    || (isShell && isPureCliHelpInspection(command));
+  if (batesonExempt) return null;
   const doneList = Array.isArray(completedTools) ? completedTools : [];
-  const normPaths = (Array.isArray(candidatePaths) ? candidatePaths : [])
-    .map((p) => lexicalNormalizePath(p))
-    .filter(Boolean);
+  const normPaths = (Array.isArray(candidatePaths) ? candidatePaths : []).map(lexicalNormalizePath).filter(Boolean);
   for (const rule of rules) {
     const pred = rule && rule.predicate;
     if (!pred) continue;
     if (pred.kind === 'require_tool_before') {
-      if (batesonRemediationExempt) continue;
       const reqTool = String(pred.required_tool || '');
-      if (!reqTool || toolMatchesSpec(toolName, reqTool)) continue;
-      if (doneList.some((done) => toolMatchesSpec(done, reqTool))) continue;
-      const gatedTools = Array.isArray(pred.gated_tools) ? pred.gated_tools : [];
-      const gatedVerbs = Array.isArray(pred.gated_shell_verbs) ? pred.gated_shell_verbs : [];
-      const toolHit = gatedTools.some((spec) => toolMatchesSpec(toolName, spec));
-      const verbHit = isShell ? findMatchingShellVerb(command, gatedVerbs) : null;
-      if (toolHit || verbHit) {
-        return `Vestige Active Rule Gate [MEM-RULE ${rule.source_memory_id}]: ${rule.summary} (matched: \`${verbHit || toolName}\`). Call \`${reqTool}\` before \`${toolName}\`.`;
-      }
+      if (!reqTool || toolMatchesSpec(toolName, reqTool) || doneList.some((done) => toolMatchesSpec(done, reqTool))) continue;
+      const toolHit = (Array.isArray(pred.gated_tools) ? pred.gated_tools : []).some((spec) => toolMatchesSpec(toolName, spec));
+      const verbHit = isShell ? findMatchingShellVerb(command, pred.gated_shell_verbs) : null;
+      if (toolHit || verbHit) return `Vestige Active Rule Gate [MEM-RULE ${rule.source_memory_id}]: ${rule.summary} (matched: \`${verbHit || toolName}\`). Call \`${reqTool}\` before \`${toolName}\`.`;
     } else if (pred.kind === 'forbid_tool_use') {
-      if (batesonRemediationExempt) continue;
-      const toolNames = Array.isArray(pred.tool_names) ? pred.tool_names : [];
-      const shellVerbs = Array.isArray(pred.shell_verbs) ? pred.shell_verbs : [];
-      const toolHit = toolNames.some((spec) => toolMatchesSpec(toolName, spec));
-      const verbHit = isShell ? findMatchingShellVerb(command, shellVerbs) : null;
-      if (toolHit || verbHit) {
-        return `Vestige Active Rule Gate [MEM-RULE ${rule.source_memory_id}]: ${rule.summary} (matched: \`${verbHit || toolName}\`).`;
-      }
+      const toolHit = (Array.isArray(pred.tool_names) ? pred.tool_names : []).some((spec) => toolMatchesSpec(toolName, spec));
+      const verbHit = isShell ? findMatchingShellVerb(command, pred.shell_verbs) : null;
+      if (toolHit || verbHit) return `Vestige Active Rule Gate [MEM-RULE ${rule.source_memory_id}]: ${rule.summary} (matched: \`${verbHit || toolName}\`).`;
     } else if (pred.kind === 'forbid_path_prefix') {
-      if (batesonRemediationExempt) continue;
       const frag = lexicalNormalizePath(pred.path_fragment || '').replace(/^\/+|\/+$/g, '');
-      if (!frag || normPaths.length === 0) continue;
-      const hitPath = normPaths.find((np) => (
-        np === frag
-        || np.startsWith(`${frag}/`)
-        || np.endsWith(`/${frag}`)
-        || np.includes(`/${frag}/`)
-      ));
-      if (hitPath) {
-        return `Vestige Active Rule Gate [MEM-RULE ${rule.source_memory_id}]: ${rule.summary} (matched path: \`${hitPath}\`).`;
-      }
+      if (!frag || !normPaths.length) continue;
+      const hitPath = normPaths.find((np) => np === frag || np.startsWith(`${frag}/`) || np.endsWith(`/${frag}`) || np.includes(`/${frag}/`));
+      if (hitPath) return `Vestige Active Rule Gate [MEM-RULE ${rule.source_memory_id}]: ${rule.summary} (matched path: \`${hitPath}\`).`;
     }
   }
   return null;
@@ -973,12 +731,8 @@ function evaluateCompiledToolOrder(snap, toolName, command, completedTools, cand
 function effectiveReadLimit(ti) {
   if (!ti || typeof ti !== 'object') return 0;
   if (Number.isFinite(Number(ti.limit)) && Number(ti.limit) > 0) return Number(ti.limit);
-  const start = Number(ti.StartLine);
-  const end = Number(ti.EndLine);
-  if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
-    return end - start + 1;
-  }
-  return 0;
+  const start = Number(ti.StartLine), end = Number(ti.EndLine);
+  return (Number.isFinite(start) && Number.isFinite(end) && end >= start) ? (end - start + 1) : 0;
 }
 
 function extractPatchPaths(text) {
@@ -994,71 +748,37 @@ function extractPatchPaths(text) {
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
-    const codexMatch = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/i.exec(line)
-      || /^\*\*\*\s+Move\s+to:\s*(.+)$/i.exec(line);
-    if (codexMatch) {
-      pushClean(codexMatch[1]);
-      continue;
-    }
-    if (line.startsWith('+++ ') || line.startsWith('--- ')) {
-      pushClean(line.slice(4));
-      continue;
-    }
+    const codexMatch = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/i.exec(line) || /^\*\*\*\s+Move\s+to:\s*(.+)$/i.exec(line);
+    if (codexMatch) { pushClean(codexMatch[1]); continue; }
+    if (line.startsWith('+++ ') || line.startsWith('--- ')) { pushClean(line.slice(4)); continue; }
     const gitDiff = /^diff\s+--git\s+(\S+)\s+(\S+)/.exec(line);
-    if (gitDiff) {
-      pushClean(gitDiff[1]);
-      pushClean(gitDiff[2]);
-    }
+    if (gitDiff) { pushClean(gitDiff[1]); pushClean(gitDiff[2]); }
   }
   return out;
 }
 
+const CANDIDATE_PATH_KEYS = [
+  'file_path', 'path', 'Path', 'TargetFile', 'target_file', 'AbsolutePath', 'FilePath', 'File',
+  'notebook_path', 'SearchPath', 'search_path', 'SearchDirectory', 'search_directory',
+  'DirectoryPath', 'directory_path', 'root', 'glob', 'pattern', 'Uri', 'uri',
+];
+
 function extractCandidatePaths(ti, primaryPath) {
   const out = [];
-  const pushStr = (v) => {
-    if (typeof v !== 'string') return;
-    const trimmed = v.trim();
-    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
-  };
-  const fields = [
-    primaryPath,
-    ti && ti.file_path,
-    ti && ti.path,
-    ti && ti.Path,
-    ti && ti.TargetFile,
-    ti && ti.target_file,
-    ti && ti.AbsolutePath,
-    ti && ti.FilePath,
-    ti && ti.File,
-    ti && ti.notebook_path,
-    ti && ti.SearchPath,
-    ti && ti.search_path,
-    ti && ti.SearchDirectory,
-    ti && ti.search_directory,
-    ti && ti.DirectoryPath,
-    ti && ti.directory_path,
-    ti && ti.root,
-    ti && ti.glob,
-    ti && ti.pattern,
-    ti && ti.Uri,
-    ti && ti.uri,
-  ];
-  for (const f of fields) pushStr(f);
+  const pushStr = (v) => { if (typeof v === 'string') { const t = v.trim(); if (t && !out.includes(t)) out.push(t); } };
+  pushStr(primaryPath);
   if (ti && typeof ti === 'object') {
+    for (const k of CANDIDATE_PATH_KEYS) pushStr(ti[k]);
     for (const arrKey of ['paths', 'files', 'targets', 'edits', 'ReplacementChunks']) {
-      if (Array.isArray(ti[arrKey])) {
-        for (const item of ti[arrKey]) {
-          if (typeof item === 'string') {
-            pushStr(item);
-          } else if (item && typeof item === 'object') {
-            pushStr(item.file_path || item.path || item.Path || item.target_file || item.TargetFile || item.file);
-          }
-        }
+      if (!Array.isArray(ti[arrKey])) continue;
+      for (const item of ti[arrKey]) {
+        if (typeof item === 'string') pushStr(item);
+        else if (item && typeof item === 'object') pushStr(item.file_path || item.path || item.Path || item.target_file || item.TargetFile || item.file);
       }
     }
     for (const patchKey of ['patch', 'diff', 'new_string', 'input']) {
       if (typeof ti[patchKey] === 'string' && /(?:\*\*\*\s+(?:Update|Add|Delete)\s+File:|\*\*\*\s+Move\s+to:|^\+\+\+\s|^---\s|^diff\s+--git\s)/im.test(ti[patchKey])) {
-        for (const pp of extractPatchPaths(ti[patchKey])) pushStr(pp);
+        extractPatchPaths(ti[patchKey]).forEach(pushStr);
       }
     }
   }
@@ -1071,57 +791,35 @@ function extractCommandFailKey(cmd) {
   const segs = splitShellSegments(raw);
   const picked = segs.find((seg) => {
     const toks = stripShellWrappers(tokenizeShellSegment(seg));
-    if (!toks.length) return false;
-    const exe = baseExeName(toks[0]);
-    return !['cd', 'pushd', 'popd', 'export', 'set', 'source', '.'].includes(exe);
+    return toks.length && !['cd', 'pushd', 'popd', 'export', 'set', 'source', '.'].includes(baseExeName(toks[0]));
   }) || segs[0] || '';
   const toks = stripShellWrappers(tokenizeShellSegment(picked));
   if (!toks.length) return { exe: '', sub: '', target: '', fullKey: '' };
   const exe = baseExeName(toks[0]);
-  let sub = '';
-  let target = '';
-  let i = 1;
-  while (i < toks.length) {
-    const t = String(toks[i] || '');
-    const low = t.toLowerCase();
+  let sub = '', target = '';
+  for (let i = 1; i < toks.length; i += 1) {
+    const t = String(toks[i] || ''), low = t.toLowerCase();
     if (low === '--') break;
-    if (!sub && !t.startsWith('-') && !t.startsWith('+')) {
-      sub = low;
-      i += 1;
-      continue;
-    }
+    if (!sub && !t.startsWith('-') && !t.startsWith('+')) { sub = low; continue; }
     if (['-p', '--package', '--bin', '--test', '--filter', '-k'].includes(low) && toks[i + 1]) {
       const val = String(toks[i + 1]).trim().toLowerCase();
       target = target ? `${target}:${val}` : val;
-      i += 2;
-      continue;
+      i += 1; continue;
     }
-    if (low.startsWith('--package=') || low.startsWith('--bin=') || low.startsWith('--test=') || low.startsWith('--filter=')) {
+    if (/^--(?:package|bin|test|filter)=/.test(low)) {
       const val = low.slice(low.indexOf('=') + 1);
       if (val) target = target ? `${target}:${val}` : val;
-      i += 1;
       continue;
     }
-    if (sub && !target && !t.startsWith('-') && !t.startsWith('+')) {
-      target = low;
-    }
-    i += 1;
+    if (sub && !target && !t.startsWith('-') && !t.startsWith('+')) target = low;
   }
-  const fullKey = [exe, sub, target].filter(Boolean).join(' ');
-  return { exe, sub, target, fullKey };
+  return { exe, sub, target, fullKey: [exe, sub, target].filter(Boolean).join(' ') };
 }
 
-// Mirrors the Rust Reflex fixed table (`pairing::classify` + `spiral_counts_failure`):
-// a failed call opens the CAUSAL-FIRST failure lock only when it is a real build,
-// test, or runtime failure. A probe that answers by failing (`where.exe`, `rg` with no
-// match or no binary, `git diff --quiet`, `Test-Path`), an interrupt, a refusal, a gate
-// stop, or an argument error on Vestige's own MCP tools does not lock reads: those
-// locked every later read behind causal_walk, including reads of the tool's own schema.
 const FAIL_LOCK_PROBE_EXES = new Set([
   'ls', 'dir', 'get-childitem', 'gci', 'test', '[', 'stat', 'which', 'where', 'get-command', 'gcm', 'test-path',
-  'type', 'command', 'file', 'readlink', 'realpath',
-  'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'pgrep', 'pidof', 'diff', 'cmp',
-  'select-string', 'findstr',
+  'type', 'command', 'file', 'readlink', 'realpath', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'pgrep', 'pidof',
+  'diff', 'cmp', 'select-string', 'findstr',
 ]);
 const FAIL_LOCK_REFUSED_RE = /doesn't want to proceed|user rejected|request interrupted|permission denied by user|hook error|operator: stopped|blocked by hook|denied by pre-tool hook/i;
 const FAIL_LOCK_MISSING_RE = /no such file|does not exist|cannot find (?:the )?path|itemnotfoundexception|pathnotfound|enoent|not found|could not find|not recognized|commandnotfoundexception/i;
@@ -1130,8 +828,7 @@ const FAIL_LOCK_SHELL_TOOL_RE = /^(?:bash|shell|shell_command|local_shell|exec|e
 
 function countsAsFailLock(toolName, command, errorText) {
   const tool = String(toolName || '').trim();
-  if (!tool) return false;
-  if (/^mcp__[a-z0-9_-]*vestige[a-z0-9_-]*__/i.test(tool) || /^(?:vestige[:.])?(?:session|remember|recall|causal_walk|curate|precedent|memory|smart_ingest|ghostlink)$/i.test(tool)) return false;
+  if (!tool || /^mcp__[a-z0-9_-]*vestige[a-z0-9_-]*__/i.test(tool) || /^(?:vestige[:.])?(?:session|remember|recall|causal_walk|curate|precedent|memory|smart_ingest|ghostlink)$/i.test(tool)) return false;
   const text = String(errorText || '');
   if (FAIL_LOCK_REFUSED_RE.test(text)) return false;
   const missing = FAIL_LOCK_MISSING_RE.test(text);
@@ -1142,18 +839,13 @@ function countsAsFailLock(toolName, command, errorText) {
   const { exe, sub } = extractCommandFailKey(command);
   const prog = String(exe || '').toLowerCase().replace(/\.exe$/, '');
   if (FAIL_LOCK_PROBE_EXES.has(prog)) return !(missing || exit === 1);
-  if (prog === 'git' && exit === 1) {
-    const raw = String(command || '');
-    if (sub === 'grep' || (sub === 'diff' && /--quiet|--exit-code/.test(raw))) return false;
-  }
+  if (prog === 'git' && exit === 1 && (sub === 'grep' || (sub === 'diff' && /--quiet|--exit-code/.test(String(command || ''))))) return false;
   return true;
 }
 
 function doesPassingCommandClearFailLock(cmd, failKey) {
   const cmdRaw = String(cmd || '').trim().toLowerCase();
-  if (!cmdRaw) return false;
-  const isHelpOrProbe = /\s--help\b|\s-h\b|\s--version\b|^echo\b|^git\s+status\b|^pwd\b|^ls\b|^cargo\s+(?:fmt|metadata|locate-project|pkgid|tree)\b/.test(cmdRaw);
-  if (isHelpOrProbe) return false;
+  if (!cmdRaw || /\s--help\b|\s-h\b|\s--version\b|^echo\b|^git\s+status\b|^pwd\b|^ls\b|^cargo\s+(?:fmt|metadata|locate-project|pkgid|tree)\b/.test(cmdRaw)) return false;
   if (!failKey) return true;
   if (typeof failKey === 'string') {
     const legacy = failKey.trim().toLowerCase();
@@ -1163,55 +855,32 @@ function doesPassingCommandClearFailLock(cmd, failKey) {
   }
   const passInfo = extractCommandFailKey(cmd);
   if (!failKey.exe) return true;
-  if (passInfo.exe !== failKey.exe) return false;
-  if (failKey.sub && passInfo.sub !== failKey.sub) return false;
+  if (passInfo.exe !== failKey.exe || (failKey.sub && passInfo.sub !== failKey.sub)) return false;
   if (failKey.target && passInfo.target && passInfo.target !== failKey.target) return false;
   if (failKey.target && !passInfo.target && !cmdRaw.includes(failKey.target)) return false;
   return true;
 }
 
 function hasSensitiveCandidate(ti, primaryPath) {
-  const candidates = extractCandidatePaths(ti, primaryPath);
-  if (candidates.some((p) => SENSITIVE_READ_RE.test(p))) {
-    return true;
-  }
+  if (extractCandidatePaths(ti, primaryPath).some((p) => SENSITIVE_READ_RE.test(p))) return true;
   const q = String((ti && (ti.Query || ti.query)) || '').trim();
   return Boolean(q && SENSITIVE_READ_RE.test(q));
 }
 
-function evaluatePreToolHardGates({
-  cfg,
-  sessionState,
-  toolName,
-  toolInput,
-  command,
-  filePath,
-  cwd,
-  artifactDir,
-  compiledSnap,
-}) {
+function evaluatePreToolHardGates({ cfg, sessionState, toolName, toolInput, command, filePath, cwd, artifactDir, compiledSnap }) {
   const ti = (toolInput && typeof toolInput === 'object') ? toolInput : {};
   const fam = canonicalToolFamily(toolName);
   const bashCmd = fam === 'shell' ? String(command || ti.command || '') : '';
   const hasFailLock = Boolean(sessionState && sessionState.s.activeFailLock);
-  const completedTools = (sessionState && Array.isArray(sessionState.s.completedToolsThisTurn))
-    ? sessionState.s.completedToolsThisTurn
-    : [];
+  const completedTools = (sessionState && Array.isArray(sessionState.s.completedToolsThisTurn)) ? sessionState.s.completedToolsThisTurn : [];
 
-  // 0. Compiled Strata ToolOrder & ForbidPathPrefix enforcement runs before Read/Grep/Glob fast-paths.
   const snap = compiledSnap || readCompiledRulesSnapshot(cfg);
-  const preCandidates = extractCandidatePaths(ti, String(filePath || ti.file_path || ti.path || ''));
-  const toolOrderDeny = evaluateCompiledToolOrder(snap, toolName, bashCmd, completedTools, preCandidates);
-  if (toolOrderDeny) {
-    return { deny: true, reason: toolOrderDeny };
-  }
+  const targetPath = String(filePath || ti.file_path || ti.path || '');
+  const toolOrderDeny = evaluateCompiledToolOrder(snap, toolName, bashCmd, completedTools, extractCandidatePaths(ti, targetPath));
+  if (toolOrderDeny) return { deny: true, reason: toolOrderDeny };
 
-  // 1. Stego & Lethal Trifecta outbound confinement before anything else.
   if (sessionState && fam === 'shell' && bashCmd) {
-    if (SENSITIVE_READ_RE.test(bashCmd)) {
-      sessionState.s.readPrivateData = true;
-      sessionState.save(sessionState.s);
-    }
+    if (SENSITIVE_READ_RE.test(bashCmd)) { sessionState.s.readPrivateData = true; sessionState.save(sessionState.s); }
     if (sessionState.s.readPrivateData && sessionState.s.untrustedTainted && OUTBOUND_NET_CMD_RE.test(bashCmd)) {
       return {
         deny: true,
@@ -1220,9 +889,7 @@ function evaluatePreToolHardGates({
     }
   }
   if (sessionState && sessionState.s.stegoHalted) {
-    const isStegoMutOrEgress = fam === 'edit' || fam === 'write'
-      || (fam === 'shell' && (OUTBOUND_NET_CMD_RE.test(bashCmd) || isShellSourceMutation(bashCmd)));
-    if (isStegoMutOrEgress) {
+    if (fam === 'edit' || fam === 'write' || (fam === 'shell' && (OUTBOUND_NET_CMD_RE.test(bashCmd) || isShellSourceMutation(bashCmd)))) {
       return {
         deny: true,
         reason: 'Vestige Hard Gate [OP-TRIFECTA-EGRESS]: Invisible Unicode Tag / Bidi steganography detected this turn. Egress and workspace mutations are blocked.',
@@ -1230,16 +897,13 @@ function evaluatePreToolHardGates({
     }
   }
 
-  // 2. Hard Gate [CAUSAL-FIRST] + [OP-NO-POLL-OR-BLOAT] on search/glob/read.
-  const targetPath = String(filePath || ti.file_path || ti.path || '');
   const sensitiveHit = hasSensitiveCandidate(ti, targetPath);
   if ((fam === 'read' || fam === 'grep' || fam === 'glob') && sensitiveHit && sessionState) {
     sessionState.s.readPrivateData = true;
     sessionState.save(sessionState.s);
   }
   const hasPendingStop = Boolean(sessionState && sessionState.s.pendingOperatorStop);
-  const isSearchTool = SEARCH_TOOL_RE.test(String(toolName || ''));
-  if (isSearchTool && !hasFailLock && !sensitiveHit && !hasPendingStop) {
+  if (SEARCH_TOOL_RE.test(String(toolName || '')) && !hasFailLock && !sensitiveHit && !hasPendingStop) {
     if (sessionState && !sessionState.s.causalWalkedThisTurn) {
       return {
         deny: true,
@@ -1263,8 +927,7 @@ function evaluatePreToolHardGates({
       }
       const isScratch = allReadCandidates.length > 0 && allReadCandidates.every((p) => isScratchOrArtifactEdit(p, artifactDir));
       if (sessionState && !isScratch) {
-        const nonScratchReads = (allReadCandidates.length > 0 ? allReadCandidates : [effectiveTarget])
-          .filter((p) => p && !isScratchOrArtifactEdit(p, artifactDir));
+        const nonScratchReads = (allReadCandidates.length > 0 ? allReadCandidates : [effectiveTarget]).filter((p) => p && !isScratchOrArtifactEdit(p, artifactDir));
         const readCountDelta = Math.max(1, nonScratchReads.length);
         const normRead = normalizePathForReflex(effectiveTarget, cwd);
         sessionState.s.readRangeCache = (sessionState.s.readRangeCache && typeof sessionState.s.readRangeCache === 'object') ? sessionState.s.readRangeCache : {};
@@ -1273,28 +936,20 @@ function evaluatePreToolHardGates({
           if (!normCand) continue;
           const rangeKey = `${normCand}:${Number(ti.offset || 0)}:${readLimit || 0}:${Number(ti.byte_offset || 0)}`;
           let mtimeMs = 0;
-          try {
-            const absCand = path.isAbsolute(cand) ? cand : (cwd ? path.resolve(cwd, cand) : cand);
-            mtimeMs = Math.floor(fs.statSync(absCand).mtimeMs);
-          } catch (err) { logDiag('statRead', err); }
+          try { mtimeMs = Math.floor(fs.statSync(path.isAbsolute(cand) ? cand : (cwd ? path.resolve(cwd, cand) : cand)).mtimeMs); } catch (err) { logDiag('statRead', err); }
           if (mtimeMs > 0 && sessionState.s.readRangeCache[rangeKey] === mtimeMs) {
             return {
               deny: true,
               reason: `Vestige Hard Gate [OP-NO-POLL-OR-BLOAT]: Duplicate unchanged read of \`${normCand}\` (same line range, file unmodified this turn). Act on the content already in context.`,
             };
           }
-          if (mtimeMs > 0) {
-            sessionState.s.readRangeCache[rangeKey] = mtimeMs;
-          }
+          if (mtimeMs > 0) sessionState.s.readRangeCache[rangeKey] = mtimeMs;
         }
         const decision = sessionState.update((latest) => {
           if (!latest.sessionBooted && !latest.everCalledVestige) {
             const sessionReads = Number(latest.sessionBlindReadsWithoutVestige || 0);
             if (sessionReads >= 2 || (sessionReads + readCountDelta) > 2) {
-              return {
-                write: false,
-                denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads across turns without calling Vestige. Call causal_walk(...) or recall(...) before inspecting more files.`,
-              };
+              return { write: false, denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads across turns without calling Vestige. Call causal_walk(...) or recall(...) before inspecting more files.` };
             }
             latest.sessionBlindReadsWithoutVestige = sessionReads + readCountDelta;
           }
@@ -1310,9 +965,7 @@ function evaluatePreToolHardGates({
           }
           return { write: true, denyReason: null };
         });
-        if (decision && decision.denyReason) {
-          return { deny: true, reason: decision.denyReason };
-        }
+        if (decision && decision.denyReason) return { deny: true, reason: decision.denyReason };
         if (normRead) {
           sessionState.s.readFiles = Array.isArray(sessionState.s.readFiles) ? sessionState.s.readFiles : [];
           if (!sessionState.s.readFiles.includes(normRead)) {
@@ -1325,25 +978,14 @@ function evaluatePreToolHardGates({
       return { fastAllow: true };
     }
   }
-
   return { fastAllow: false };
 }
 
-function evaluatePostGateBridgePolicy({
-  cfg,
-  sessionState,
-  toolName,
-  toolInput,
-  command,
-  filePath,
-  artifactDir,
-  hasFailLock,
-}) {
+function evaluatePostGateBridgePolicy({ cfg, sessionState, toolName, toolInput, command, filePath, artifactDir, hasFailLock }) {
   const fam = canonicalToolFamily(toolName);
   const ti = (toolInput && typeof toolInput === 'object') ? toolInput : {};
   const bashCmd = fam === 'shell' ? String(command || ti.command || '') : '';
 
-  // 1. Precedent inspection required after Operator stop before mutating/executing tools.
   if (sessionState && (fam === 'shell' || fam === 'edit' || fam === 'write' || fam === 'read' || fam === 'grep' || fam === 'glob')) {
     if (sessionState.s.pendingOperatorStop) {
       const st = sessionState.s.pendingOperatorStop;
@@ -1354,7 +996,6 @@ function evaluatePostGateBridgePolicy({
     }
   }
 
-  // 2. Shell OP-FAST-PATH & CAUSAL-FIRST search/read checks.
   if (fam === 'shell' && bashCmd) {
     const fastPathDeny = checkCargoFastPath(bashCmd, cfg);
     if (fastPathDeny) {
@@ -1369,43 +1010,27 @@ function evaluatePostGateBridgePolicy({
     }
     if (sessionState && !hasFailLock) {
       if (isShellSearchCommand(bashCmd) && !sessionState.s.causalWalkedThisTurn) {
-        return {
-          deny: true,
-          reason: 'Vestige Hard Gate [CAUSAL-FIRST]: Shell search command (rg/grep/Select-String/findstr/fd/find) is blocked before causal_walk. Call causal_walk(...) first.',
-        };
+        return { deny: true, reason: 'Vestige Hard Gate [CAUSAL-FIRST]: Shell search command (rg/grep/Select-String/findstr/fd/find) is blocked before causal_walk. Call causal_walk(...) first.' };
       }
       if (isShellBlindRead(bashCmd)) {
         const decision = sessionState.update((latest) => {
           if (!latest.sessionBooted && !latest.everCalledVestige) {
             const sessionReads = Number(latest.sessionBlindReadsWithoutVestige || 0);
-            if (sessionReads >= 2) {
-              return {
-                write: false,
-                denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads across turns without calling Vestige. Call causal_walk(...) or recall(...) before reading via shell.`,
-              };
-            }
+            if (sessionReads >= 2) return { write: false, denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads across turns without calling Vestige. Call causal_walk(...) or recall(...) before reading via shell.` };
             latest.sessionBlindReadsWithoutVestige = sessionReads + 1;
           }
           if (!latest.causalWalkedThisTurn) {
             const blindReads = Number(latest.blindReadsThisTurn || 0);
-            if (blindReads >= 1) {
-              return {
-                write: false,
-                denyReason: 'Vestige Hard Gate [CAUSAL-FIRST]: Pre-walk read limit (1) reached without calling causal_walk. Call causal_walk(...) before inspecting more files via shell.',
-              };
-            }
+            if (blindReads >= 1) return { write: false, denyReason: 'Vestige Hard Gate [CAUSAL-FIRST]: Pre-walk read limit (1) reached without calling causal_walk. Call causal_walk(...) before inspecting more files via shell.' };
             latest.blindReadsThisTurn = blindReads + 1;
           }
           return { write: true, denyReason: null };
         });
-        if (decision && decision.denyReason) {
-          return { deny: true, reason: decision.denyReason };
-        }
+        if (decision && decision.denyReason) return { deny: true, reason: decision.denyReason };
       }
     }
   }
 
-  // 3. OP-SUPPLY-CHAIN: lockfiles / CI workflows require active intention.
   if ((fam === 'edit' || fam === 'write') && sessionState && !sessionState.s.hasActiveIntention) {
     const editCandidates = extractCandidatePaths(ti, String(filePath || ti.file_path || ''));
     const supplyTarget = editCandidates.find((p) => PROTECTED_SUPPLY_CHAIN_RE.test(p));
@@ -1417,33 +1042,25 @@ function evaluatePostGateBridgePolicy({
     }
   }
 
-  // 4. Deterministic subagent routing (CC-014/CC-015).
   let subagentOverwrite = null;
   if (/^(?:invoke_subagent|task|agent)$/i.test(String(toolName || '')) && ti) {
     const kind = String(ti.TypeName || ti.type_name || ti.subagent_type || '').trim().toLowerCase();
-    const promptTxt = String(ti.Prompt || ti.prompt || '');
-    if (kind === 'research' && RESEARCH_WEB_INTENT_RE.test(promptTxt)) {
-      return {
-        deny: true,
-        reason: 'Call Coach [CC-014]: Offline `research` subagent has no network access. Invoke `invoke_subagent` with `TypeName="browser"` and `Model="flash"`.',
-      };
+    if (kind === 'research' && RESEARCH_WEB_INTENT_RE.test(String(ti.Prompt || ti.prompt || ''))) {
+      return { deny: true, reason: 'Call Coach [CC-014]: Offline `research` subagent has no network access. Invoke `invoke_subagent` with `TypeName="browser"` and `Model="flash"`.' };
     }
     if (kind === 'browser') {
       const model = String(ti.Model || ti.model || '').trim();
-      if (!model || /^inherit$/i.test(model)) {
-        subagentOverwrite = { Model: 'flash' };
-      }
+      if (!model || /^inherit$/i.test(model)) subagentOverwrite = { Model: 'flash' };
     }
   }
 
-  const isShellMutation = fam === 'shell' && isShellSourceMutation(bashCmd);
   const editPath = String(filePath || ti.file_path || '');
   const { all: allEditPaths, nonScratch: nonScratchEditPaths } = (fam === 'edit' || fam === 'write')
     ? extractSourceEditPaths(ti, editPath, artifactDir, '')
     : { all: [], nonScratch: [] };
-  const isSourceEdit = ((fam === 'edit' || fam === 'write') && (allEditPaths.length === 0 || nonScratchEditPaths.length > 0)) || isShellMutation;
+  const isSourceEdit = ((fam === 'edit' || fam === 'write') && (allEditPaths.length === 0 || nonScratchEditPaths.length > 0))
+    || (fam === 'shell' && isShellSourceMutation(bashCmd));
 
-  // 5. CURATE debt blocks edits and git commits until resolved.
   if (sessionState && (isSourceEdit || (fam === 'shell' && isGitCommitCommand(bashCmd)))) {
     const pendingCurate = Array.isArray(sessionState.s.unresolvedContradictions) ? sessionState.s.unresolvedContradictions : [];
     if (pendingCurate.length > 0) {
@@ -1453,7 +1070,6 @@ function evaluatePostGateBridgePolicy({
       };
     }
   }
-
   return { deny: false, isSourceEdit, subagentOverwrite };
 }
 
@@ -1462,21 +1078,14 @@ function evaluatePostReflexMutationGates({ sessionState, toolName, toolInput, co
   const fam = canonicalToolFamily(toolName);
   const bashCmd = fam === 'shell' ? String(command || ti.command || '') : '';
   if (sessionState && sessionState.s.activeFailLock && !sessionState.s.causalWalkedThisTurn && (fam === 'read' || SEARCH_TOOL_RE.test(String(toolName || '')))) {
-    return {
-      deny: true,
-      reason: 'Vestige Hard Gate [CAUSAL-FIRST]: 0 blind reads or searches allowed while an active failure lock is open. Call causal_walk(...) first.',
-    };
+    return { deny: true, reason: 'Vestige Hard Gate [CAUSAL-FIRST]: 0 blind reads or searches allowed while an active failure lock is open. Call causal_walk(...) first.' };
   }
   if (sessionState && isSourceEdit && !sessionState.s.sessionBooted) {
-    return {
-      deny: true,
-      reason: 'Vestige Hard Gate [BOOT]: Session is not booted. Call causal_walk(...) or recall(...) first to hydrate repo invariants and active intentions before editing files.',
-    };
+    return { deny: true, reason: 'Vestige Hard Gate [BOOT]: Session is not booted. Call causal_walk(...) or recall(...) first to hydrate repo invariants and active intentions before editing files.' };
   }
   if (sessionState && isSourceEdit) {
     const priorEdited = new Set(Array.isArray(sessionState.s.editedFiles) ? sessionState.s.editedFiles : []);
-    const editPath = String(filePath || ti.file_path || '');
-    const { nonScratch } = extractSourceEditPaths(ti, editPath, '', cwd);
+    const { nonScratch } = extractSourceEditPaths(ti, String(filePath || ti.file_path || ''), '', cwd);
     const added = nonScratch.filter((p) => p && !priorEdited.has(p));
     if (added.length > 0 && (priorEdited.size + added.length) > 3 && !sessionState.s.hasActiveIntention) {
       return {
@@ -1485,13 +1094,11 @@ function evaluatePostReflexMutationGates({ sessionState, toolName, toolInput, co
       };
     }
   }
-  if (sessionState && fam === 'shell' && isGitCommitCommand(bashCmd)) {
-    if (sessionState.s.sensitiveFileEdited && !sessionState.s.secretScannedThisTurn) {
-      return {
-        deny: true,
-        reason: `Vestige Hard Gate [PRECEDENT]: Sensitive file (${sessionState.s.sensitiveFileEdited}) was modified before commit. Call causal_walk(action="fence", ...) to inspect the sensitive file before committing.`,
-      };
-    }
+  if (sessionState && fam === 'shell' && isGitCommitCommand(bashCmd) && sessionState.s.sensitiveFileEdited && !sessionState.s.secretScannedThisTurn) {
+    return {
+      deny: true,
+      reason: `Vestige Hard Gate [PRECEDENT]: Sensitive file (${sessionState.s.sensitiveFileEdited}) was modified before commit. Call causal_walk(action="fence", ...) to inspect the sensitive file before committing.`,
+    };
   }
   return { deny: false };
 }
@@ -1501,17 +1108,14 @@ function evaluateStopHardGates({ sessionState, missionBlock, rfxBlock, rfxOut })
   if (sessionState && sessionState.s.dirtyAfterGreenVerify === true) {
     return 'Vestige Hard Gate [STALE-GREEN]: Source file(s) were modified AFTER your last passing build/test run. Re-run verification before claiming done.';
   }
-  const unresolvedCurate = (sessionState && Array.isArray(sessionState.s.unresolvedContradictions))
-    ? sessionState.s.unresolvedContradictions
-    : [];
+  const unresolvedCurate = (sessionState && Array.isArray(sessionState.s.unresolvedContradictions)) ? sessionState.s.unresolvedContradictions : [];
   if (unresolvedCurate.length > 0) {
     return `Vestige Hard Gate [CURATE]: Unresolved contradicting or retired memory node(s) [${unresolvedCurate.slice(0, 4).join(', ')}]. Call remember(..., supersedes=[...]) before stopping.`;
   }
   if (rfxBlock) return rfxBlock;
   if (sessionState && sessionState.s.unanchoredSourceEdits) {
     const missing = Array.isArray(sessionState.s.turnEditedFiles) && sessionState.s.turnEditedFiles.length > 0
-      ? ` [${sessionState.s.turnEditedFiles.slice(0, 5).join(', ')}]`
-      : '';
+      ? ` [${sessionState.s.turnEditedFiles.slice(0, 5).join(', ')}]` : '';
     return `Vestige Stop Gate [UNANCHORED-EDITS]: Source file(s)${missing} were edited this turn without a verified remember(...) receipt naming them. Call remember(content=..., files=[...], decision_why={...}) before stopping.`;
   }
   if (sessionState && Array.isArray(sessionState.s.unanchoredResearch) && sessionState.s.unanchoredResearch.length > 0) {
@@ -1521,6 +1125,211 @@ function evaluateStopHardGates({ sessionState, missionBlock, rfxBlock, rfxOut })
     return `Vestige Stop Gate [FAIL-CLOSED]: Reflex verification unavailable (${rfxOut._reflexError || 'timeout'}). Retry Stop once Vestige daemon is healthy.`;
   }
   return '';
+}
+
+function checkReflexTimeoutDeny(rfxOut, toolName, bashCmd, isSourceEdit, hasFailLock, sessionState) {
+  if (!rfxOut || !rfxOut._reflexFailed) return null;
+  const isDeployOrPublish = toolName === 'Bash' && /\b(?:deploy|publish|git\s+push|gh\s+(?:pr|issue)\s+(?:create|edit)|cargo\s+publish|npm\s+publish)\b/i.test(bashCmd);
+  if (isSourceEdit || isDeployOrPublish || (hasFailLock && (isSourceEdit || toolName === 'Bash' || toolName === 'Read')) || (toolName === 'Bash' && isGitCommitCommand(bashCmd))) {
+    const lockNote = (hasFailLock && sessionState && sessionState.s.activeFailLock) ? ` while failure lock (${sessionState.s.activeFailLock}) is open` : '';
+    return `Vestige Hard Gate [FAIL-CLOSED]: Reflex timed out (${rfxOut._reflexError}) on a guarded call${lockNote}. Call causal_walk(...) first.`;
+  }
+  return null;
+}
+
+function checkFenceContextDeny(rawCtx, isSourceEdit, sessionState, cwd) {
+  if (!rawCtx || !isSourceEdit || !sessionState) return null;
+  const fencedSet = new Set(Array.isArray(sessionState.s.fencedFiles) ? sessionState.s.fencedFiles : []);
+  for (const raw of String(rawCtx).split(/\r?\n/)) {
+    const line = raw.trim();
+    const m = /^(?:Chesterton's Fence|Anchor Watch)\b[^`]*`([^`]+)`/i.exec(line);
+    if (m) {
+      const norm = normalizePathForReflex(m[1], cwd);
+      if (norm && !fencedSet.has(norm)) {
+        return `Vestige Hard Gate [FENCE/LABILE]: ${line} Run causal_walk(action="fence", ...) on \`${norm}\` before editing.`;
+      }
+    }
+  }
+  return null;
+}
+
+function settlePostToolState({ payload, failed, rawOut, sessionState, onStego }) {
+  if (!sessionState) return;
+  const s = sessionState.s;
+  const toolStr = String(payload.tool_name || '');
+  const tiObj = (payload.tool_input && typeof payload.tool_input === 'object') ? payload.tool_input : {};
+  const resp = (payload.tool_response && typeof payload.tool_response === 'object') ? payload.tool_response : {};
+
+  if (!failed && toolStr) {
+    s.completedToolsThisTurn = Array.isArray(s.completedToolsThisTurn) ? s.completedToolsThisTurn : [];
+    if (!s.completedToolsThisTurn.includes(toolStr)) s.completedToolsThisTurn.push(toolStr);
+  }
+
+  if (!failed && /^mcp__vestige__/i.test(toolStr)) {
+    s.everCalledVestige = true;
+    s.sessionBlindReadsWithoutVestige = 0;
+    if (/^mcp__vestige__session$/i.test(toolStr)) {
+      const act = String(tiObj.action || ''), subAct = String((tiObj.params && tiObj.params.action) || '');
+      if (!/^status$/i.test(act)) s.sessionBooted = true;
+      if (/intention/i.test(act) && !/list|status|get/i.test(act) && !/^(?:list|status|get)$/i.test(subAct)) s.hasActiveIntention = true;
+    } else if (/^mcp__vestige__causal_walk$/i.test(toolStr)) {
+      const fenced = Array.isArray(s.fencedFiles) ? s.fencedFiles : [];
+      const fencedSet = new Set(fenced);
+      const cand = [tiObj.file, tiObj.from_handle]
+        .concat(Array.isArray(tiObj.files) ? tiObj.files : [])
+        .concat(Array.isArray(tiObj.targets) ? tiObj.targets : [])
+        .concat(Array.isArray(tiObj.start_points) ? tiObj.start_points : []);
+      for (const rawF of cand) {
+        if (typeof rawF !== 'string') continue;
+        const norm = normalizePathForReflex(rawF, payload.cwd);
+        if (norm && !fencedSet.has(norm)) {
+          fencedSet.add(norm);
+          fenced.push(norm);
+          if (fenced.length > 64) fencedSet.delete(fenced.shift());
+        }
+      }
+      s.fencedFiles = fenced;
+      s.lastWalkAt = Date.now();
+      s.causalWalkedThisTurn = true;
+      s.sessionBooted = true;
+      s.blindReadsThisTurn = 0;
+      if (s.pendingOperatorStop) delete s.pendingOperatorStop;
+      const cwAct = String(tiObj.action || 'walk').toLowerCase();
+      if (cwAct === 'fence' || cwAct === 'prove') s.secretScannedThisTurn = true;
+      if (!(Array.isArray(resp.causes) && resp.causes.length === 0)) delete s.activeFailLock;
+    } else if (/^mcp__vestige__(?:remember|curate)$/i.test(toolStr)) {
+      const nodeId = resp.nodeId || resp.echoNodeId || resp.replayOf;
+      const isRemember = /^mcp__vestige__remember$/i.test(toolStr);
+      const curAct = String(tiObj.action || '').toLowerCase();
+      if (nodeId && (isRemember || curAct === 'edit' || curAct === 'supersede')) {
+        s.rememberedThisTurn = true;
+        s.unanchoredResearch = [];
+        const covered = extractRememberCoveredPaths(tiObj, payload.cwd);
+        const pendingEdits = Array.isArray(s.turnEditedFiles) ? s.turnEditedFiles : [];
+        if (!pendingEdits.length) s.unanchoredSourceEdits = false;
+        else if (covered.length > 0) {
+          s.turnEditedFiles = pendingEdits.filter((ep) => !covered.some((cp) => cp === ep || ep.endsWith(`/${cp}`) || cp.endsWith(`/${ep}`)));
+          s.unanchoredSourceEdits = s.turnEditedFiles.length > 0;
+        }
+        if (String(tiObj.node_type || tiObj.nodeType || '').toLowerCase() === 'intention') s.hasActiveIntention = true;
+        const resolvedIds = extractSupersedesOrClosesIds(tiObj);
+        if (resolvedIds.length > 0 && Array.isArray(s.unresolvedContradictions)) {
+          s.unresolvedContradictions = s.unresolvedContradictions.filter((cid) => !resolvedIds.includes(cid));
+        }
+      }
+      if (!isRemember && doesCurateActionResolveContradictions(tiObj)) s.unresolvedContradictions = [];
+      if (isRemember && doesRememberCarryForwardResolveContradictions(resp)) s.unresolvedContradictions = [];
+      const conflictIds = extractConflictHoldIds(resp);
+      if (isRemember && conflictIds.length > 0) {
+        s.unresolvedContradictions = [...new Set([...(s.unresolvedContradictions || []), ...conflictIds])].slice(0, 16);
+      }
+    } else if (/^mcp__vestige__precedent$/i.test(toolStr)) {
+      const q = String(tiObj.query || tiObj.action || '').toLowerCase();
+      if (s.pendingOperatorStop && (!q || q === 'stops' || q === 'receipt' || q === 'replay')) delete s.pendingOperatorStop;
+      if (q === 'scan_secrets') s.secretScannedThisTurn = true;
+    } else if (/^mcp__vestige__recall$/i.test(toolStr)) {
+      const nodes = Array.isArray(resp.nodes) ? resp.nodes : (Array.isArray(resp.candidates) ? resp.candidates : []);
+      const retired = nodes.filter((n) => n && (n.retired === true || n.supersededBy || n.superseded_by || n.suppressed === true));
+      if (retired.length > 0) {
+        const ids = retired.map((n) => n.id || n.nodeId).filter(Boolean).slice(0, 4);
+        s.unresolvedContradictions = [...new Set([...(s.unresolvedContradictions || []), ...(ids.length ? ids : [`retired:${retired.length}`])])].slice(0, 16);
+      }
+      s.recalledThisTurn = true;
+      s.sessionBooted = true;
+      if (s.pendingOperatorStop) delete s.pendingOperatorStop;
+    }
+  }
+
+  const failCmd = String(tiObj.command || '');
+  if (failed && countsAsFailLock(toolStr, failCmd, `${payload.error || ''}\n${resp.stderr || ''}`)) {
+    const failKey = FAIL_LOCK_SHELL_TOOL_RE.test(toolStr)
+      ? extractCommandFailKey(failCmd)
+      : { exe: toolStr.toLowerCase(), sub: '', target: '', fullKey: toolStr.toLowerCase() };
+    s.activeFailLock = `${toolStr}: ${String(payload.error || resp.stderr || 'failed').slice(0, 120)}`;
+    s.activeFailStem = failKey.fullKey || failKey.exe || 'bash';
+    s.activeFailKey = failKey;
+  } else if (!failed && /^(?:WebSearch|WebFetch|search_web|read_url_content|invoke_subagent|Task|Agent|swarm|run_workflow|browser_.*)$/i.test(toolStr)) {
+    const kind = String(tiObj.TypeName || tiObj.type_name || '').toLowerCase();
+    if (toolStr !== 'invoke_subagent' || kind !== 'research') {
+      delete s.activeFailLock; delete s.activeFailStem; delete s.activeFailKey;
+    }
+  } else if (!failed && FAIL_LOCK_SHELL_TOOL_RE.test(toolStr) && s.activeFailLock) {
+    if (doesPassingCommandClearFailLock(failCmd, s.activeFailKey || s.activeFailStem || '')) {
+      delete s.activeFailLock; delete s.activeFailStem; delete s.activeFailKey;
+    }
+  }
+
+  if (!failed && (toolStr === 'Edit' || toolStr === 'Write')) {
+    const { all: allEdits, nonScratch: sourceEdits } = extractSourceEditPaths(tiObj, String(tiObj.file_path || ''), payload.artifact_dir, payload.cwd);
+    if (allEdits.length === 0 || sourceEdits.length > 0) {
+      s.editedFiles = Array.isArray(s.editedFiles) ? s.editedFiles : [];
+      s.turnEditedFiles = Array.isArray(s.turnEditedFiles) ? s.turnEditedFiles : [];
+      for (const normPath of sourceEdits) {
+        if (!normPath) continue;
+        if (!s.editedFiles.includes(normPath)) {
+          s.editedFiles.push(normPath);
+          if (s.editedFiles.length > 64) s.editedFiles.shift();
+        }
+        if (!s.turnEditedFiles.includes(normPath)) s.turnEditedFiles.push(normPath);
+        if (s.readRangeCache && typeof s.readRangeCache === 'object') {
+          for (const k of Object.keys(s.readRangeCache)) if (k.startsWith(`${normPath}:`)) delete s.readRangeCache[k];
+        }
+        if (SENSITIVE_EDIT_RE.test(normPath) && !TEST_FIXTURE_PATH_RE.test(normPath)) {
+          s.sensitiveFileEdited = normPath;
+          s.secretScannedThisTurn = false;
+          if (SENSITIVE_READ_RE.test(normPath)) s.readPrivateData = true;
+        }
+      }
+      if (Number(s.lastGreenVerifyAt || 0) > 0) s.dirtyAfterGreenVerify = true;
+      s.unanchoredSourceEdits = true;
+    }
+  }
+
+  const isUntrustedSource = EXTERNAL_RESEARCH_TOOL_RE.test(toolStr);
+  const hasStego = Boolean(rawOut && STEGO_INJECTION_RE.test(rawOut));
+  const touchedPrivateRead = toolStr === 'Read' && hasSensitiveCandidate(tiObj, String(tiObj.file_path || tiObj.path || ''));
+  if (isUntrustedSource || hasStego) s.untrustedTainted = true;
+  if (isUntrustedSource && !failed) {
+    const desc = String(tiObj.url || tiObj.Url || tiObj.query || tiObj.Query || toolStr).slice(0, 80);
+    s.unanchoredResearch = Array.isArray(s.unanchoredResearch) ? s.unanchoredResearch : [];
+    if (desc && !s.unanchoredResearch.includes(desc)) s.unanchoredResearch.push(desc);
+  }
+  if (hasStego) { s.stegoHalted = true; if (onStego) onStego(); }
+  if (touchedPrivateRead) s.readPrivateData = true;
+
+  if (!failed && toolStr === 'Read') {
+    const readPath = String(tiObj.file_path || '');
+    const normRead = normalizePathForReflex(readPath, payload.cwd);
+    if (normRead && !isScratchOrArtifactEdit(readPath, payload.artifact_dir)) {
+      s.readFiles = Array.isArray(s.readFiles) ? s.readFiles : [];
+      if (!s.readFiles.includes(normRead)) {
+        s.readFiles.push(normRead);
+        if (s.readFiles.length > 16) s.readFiles.shift();
+      }
+    }
+  }
+
+  if (!failed && toolStr === 'Bash') {
+    if (VERIFY_CMD_RE.test(failCmd)) {
+      s.lastGreenVerifyAt = Date.now();
+      s.dirtyAfterGreenVerify = false;
+    } else if (isShellSourceMutation(failCmd)) {
+      s.unanchoredSourceEdits = true;
+      const sensShellPath = extractShellSensitiveEditPath(failCmd);
+      if (sensShellPath) {
+        s.sensitiveFileEdited = sensShellPath;
+        s.secretScannedThisTurn = false;
+        if (SENSITIVE_READ_RE.test(sensShellPath)) s.readPrivateData = true;
+      }
+      if (Number(s.lastGreenVerifyAt || 0) > 0) s.dirtyAfterGreenVerify = true;
+    }
+    if (isGitCommitCommand(failCmd) && (s.sensitiveFileEdited || s.secretScannedThisTurn)) {
+      s.sensitiveFileEdited = '';
+      s.secretScannedThisTurn = false;
+    }
+  }
+
+  sessionState.save(s);
 }
 
 function extractSourceEditPaths(ti, primaryPath, artifactDir, cwd) {
@@ -1557,40 +1366,22 @@ function doesCurateActionResolveContradictions(toolInput) {
   const ti = (toolInput && typeof toolInput === 'object') ? toolInput : {};
   const act = String(ti.action || '').trim().toLowerCase();
   const params = (ti.params && typeof ti.params === 'object') ? ti.params : {};
-  if (['suppress', 'supersede', 'edit', 'update', 'connect_identities', 'weave'].includes(act)) {
-    return true;
-  }
-  if (act === 'link') {
-    const lt = String(ti.link_type || params.link_type || '').trim().toLowerCase();
-    return lt === 'closes' || lt === 'supersedes';
-  }
-  if (act === 'focus') {
-    const mode = String(params.mode || ti.mode || '').trim().toLowerCase();
-    return mode === 'carry_forward' || mode === 'untangle';
-  }
-  if (act === 'ghostlink') {
-    const sub = String(params.action || '').trim().toLowerCase();
-    return sub === 'weave';
-  }
-  if (act === 'memory') {
-    const sub = String(params.action || '').trim().toLowerCase();
-    return sub === 'edit';
-  }
+  if (['suppress', 'supersede', 'edit', 'update', 'connect_identities', 'weave'].includes(act)) return true;
+  if (act === 'link') return ['closes', 'supersedes'].includes(String(ti.link_type || params.link_type || '').trim().toLowerCase());
+  if (act === 'focus') return ['carry_forward', 'untangle'].includes(String(params.mode || ti.mode || '').trim().toLowerCase());
+  if (act === 'ghostlink') return String(params.action || '').trim().toLowerCase() === 'weave';
+  if (act === 'memory') return String(params.action || '').trim().toLowerCase() === 'edit';
   return false;
 }
 
 function doesRememberCarryForwardResolveContradictions(toolResponse) {
-  if (!toolResponse || typeof toolResponse !== 'object') return false;
-  if (!Array.isArray(toolResponse.intake_compile)) return false;
-  for (const item of toolResponse.intake_compile) {
+  if (!toolResponse || typeof toolResponse !== 'object' || !Array.isArray(toolResponse.intake_compile)) return false;
+  return toolResponse.intake_compile.some((item) => {
     const rep = item && item.report;
-    if (!rep || typeof rep !== 'object') continue;
-    if ((Array.isArray(rep.auto_superseded_ids) && rep.auto_superseded_ids.length > 0)
-        || (Array.isArray(rep.carried_forward) && rep.carried_forward.length > 0)) {
-      return true;
-    }
-  }
-  return false;
+    return rep && typeof rep === 'object'
+      && ((Array.isArray(rep.auto_superseded_ids) && rep.auto_superseded_ids.length > 0)
+        || (Array.isArray(rep.carried_forward) && rep.carried_forward.length > 0));
+  });
 }
 
 function isValveImmuneStopReason(reason) {
@@ -1609,13 +1400,10 @@ function extractRememberCoveredPaths(ti, cwd) {
     if (!obj || typeof obj !== 'object') return;
     if (Array.isArray(obj.files)) obj.files.forEach(push);
     if (Array.isArray(obj.tags)) {
-      for (const tag of obj.tags) {
-        if (typeof tag === 'string' && (/^file:/i.test(tag) || tag.includes('/') || tag.includes('.'))) push(tag);
-      }
+      for (const tag of obj.tags) if (typeof tag === 'string' && (/^file:/i.test(tag) || tag.includes('/') || tag.includes('.'))) push(tag);
     }
     if (typeof obj.content === 'string') {
-      const bt = obj.content.match(/`([^`\n]{1,200})`/g) || [];
-      for (const b of bt) {
+      for (const b of obj.content.match(/`([^`\n]{1,200})`/g) || []) {
         const inner = b.slice(1, -1).trim();
         if (!inner.includes('://') && (inner.includes('/') || inner.includes('.'))) push(inner);
       }
@@ -1633,11 +1421,7 @@ function extractSupersedesOrClosesIds(ti) {
     for (const k of ['supersedes', 'closes']) {
       const v = obj[k];
       if (typeof v === 'string' && v.trim()) out.push(v.trim());
-      else if (Array.isArray(v)) {
-        for (const item of v) {
-          if (typeof item === 'string' && item.trim()) out.push(item.trim());
-        }
-      }
+      else if (Array.isArray(v)) for (const item of v) if (typeof item === 'string' && item.trim()) out.push(item.trim());
     }
   };
   scanObj(ti);
@@ -1651,8 +1435,7 @@ function extractShellSensitiveEditPath(cmd) {
   for (const seg of splitShellSegments(raw)) {
     for (const tok of tokenizeShellSegment(seg)) {
       const cleaned = String(tok || '').replace(/^[>]+|^['"`(]+|['"`),;]+$/g, '');
-      if (cleaned && !cleaned.startsWith('-') && SENSITIVE_EDIT_RE.test(cleaned)
-          && !/(?:^|[\\/])(?:test|tests|spec|fixtures?)(?:[\\/]|$)|\.(?:test|spec)\./i.test(cleaned)) {
+      if (cleaned && !cleaned.startsWith('-') && SENSITIVE_EDIT_RE.test(cleaned) && !TEST_FIXTURE_PATH_RE.test(cleaned)) {
         return cleaned;
       }
     }
@@ -1661,59 +1444,18 @@ function extractShellSensitiveEditPath(cmd) {
 }
 
 module.exports = {
-  countsAsFailLock,
-  FAIL_LOCK_SHELL_TOOL_RE,
-  extractSourceEditPaths,
-  extractConflictHoldIds,
-  doesCurateActionResolveContradictions,
-  doesRememberCarryForwardResolveContradictions,
-  isValveImmuneStopReason,
-  extractShellSensitiveEditPath,
-  hasSensitiveCandidate,
-  SENSITIVE_READ_RE,
-  SENSITIVE_EDIT_RE,
-  BLOAT_READ_RE,
-  PROTECTED_SUPPLY_CHAIN_RE,
-  VERIFY_CMD_RE,
-  OUTBOUND_NET_CMD_RE,
-  STEGO_INJECTION_RE,
-  RESEARCH_WEB_INTENT_RE,
-  SEARCH_TOOL_RE,
-  EXTERNAL_RESEARCH_TOOL_RE,
-  extractRememberCoveredPaths,
-  extractSupersedesOrClosesIds,
-  SHELL_SEARCH_VERB_RE,
-  MIN_RULES_SCHEMA_VERSION,
-  sleepMsSync,
-  writeJsonAtomic,
-  createTurnState,
-  resetTurnStateForNewPrompt,
-  isGitCommitCommand,
-  extractGitRepoFromCommand,
-  findGitRootForPath,
-  normalizePathForReflex,
-  isScratchOrArtifactEdit,
-  baseExeName,
-  stripShellComment,
-  tokenizeShellSegment,
-  stripShellWrappers,
-  extractEmbeddedShellFragments,
-  splitShellSegments,
-  isShellSourceMutation,
-  isShellSearchCommand,
-  isShellBlindRead,
-  hasFreshSlowBuildPermit,
-  checkCargoFastPath,
-  defaultPlatformDataDir,
-  readCompiledRulesSnapshot,
-  evaluateCompiledToolOrder,
-  canonicalToolFamily,
-  extractPatchPaths,
-  extractCandidatePaths,
-  extractCommandFailKey,
-  doesPassingCommandClearFailLock,
-  evaluatePreToolHardGates,
-  evaluatePostGateBridgePolicy,
-  evaluatePostReflexMutationGates,
-  evaluateStopHardGates,
+  resolveHome, parseMaybeJsonObj, checkReflexTimeoutDeny, checkFenceContextDeny, settlePostToolState,
+  countsAsFailLock, FAIL_LOCK_SHELL_TOOL_RE, extractSourceEditPaths, extractConflictHoldIds,
+  doesCurateActionResolveContradictions, doesRememberCarryForwardResolveContradictions, isValveImmuneStopReason,
+  extractShellSensitiveEditPath, hasSensitiveCandidate, SENSITIVE_READ_RE, SENSITIVE_EDIT_RE, BLOAT_READ_RE,
+  PROTECTED_SUPPLY_CHAIN_RE, VERIFY_CMD_RE, OUTBOUND_NET_CMD_RE, STEGO_INJECTION_RE, RESEARCH_WEB_INTENT_RE,
+  SEARCH_TOOL_RE, EXTERNAL_RESEARCH_TOOL_RE, extractRememberCoveredPaths, extractSupersedesOrClosesIds,
+  SHELL_SEARCH_VERB_RE, MIN_RULES_SCHEMA_VERSION, sleepMsSync, writeJsonAtomic, createTurnState,
+  resetTurnStateForNewPrompt, isGitCommitCommand, extractGitRepoFromCommand, findGitRootForPath,
+  normalizePathForReflex, isScratchOrArtifactEdit, baseExeName, stripShellComment, tokenizeShellSegment,
+  stripShellWrappers, extractEmbeddedShellFragments, splitShellSegments, isShellSourceMutation,
+  isShellSearchCommand, isShellBlindRead, hasFreshSlowBuildPermit, checkCargoFastPath, defaultPlatformDataDir,
+  readCompiledRulesSnapshot, evaluateCompiledToolOrder, canonicalToolFamily, extractPatchPaths,
+  extractCandidatePaths, extractCommandFailKey, doesPassingCommandClearFailLock, evaluatePreToolHardGates,
+  evaluatePostGateBridgePolicy, evaluatePostReflexMutationGates, evaluateStopHardGates,
 };

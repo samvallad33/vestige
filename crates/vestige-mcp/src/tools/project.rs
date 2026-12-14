@@ -1,23 +1,15 @@
 //! `project`: render the durable subset of a scope into a client rule file.
-//!
-//! Preview is the default and writes nothing. Write replaces only the fenced
-//! region of the target file and needs `confirm: true`; the target must stay
-//! inside `root` (the working directory unless given), so a projection can
-//! never land outside the repository the agent is working in.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vestige_core::Storage;
-use vestige_core::projection::{self, ProjectionFormat, ProjectionOptions};
+use vestige_core::projection::{self, ProjectedItem, ProjectionFormat, ProjectionOptions};
 
-/// Longest diff excerpt returned in a preview.
 const DIFF_LINES: usize = 200;
-
-/// Largest existing target file the tool will read. Rule files are small
-/// text; anything bigger is not a projection target.
 const MAX_TARGET_BYTES: u64 = 2 * 1024 * 1024;
 
 pub fn schema() -> Value {
@@ -36,18 +28,18 @@ pub fn schema() -> Value {
                 "default": "claude-md",
                 "description": "'claude-md': a grouped section for CLAUDE.md or AGENTS.md. 'memory-md': one line per memory for an index file."
             },
-            "scope": { "type": "string", "description": "Project namespace to project (default 'user')." },
-            "path": { "type": "string", "description": "Target file, relative to 'root'. Required for write; a preview diffs against it when given." },
+            "scope": {"type": "string", "description": "Project namespace to project (default 'user')."},
+            "path": {"type": "string", "description": "Target file, relative to 'root'. Required for write; a preview diffs against it when given."},
             "files": {
                 "type": "array",
-                "items": { "type": "string" },
+                "items": {"type": "string"},
                 "maxItems": 8,
                 "description": "Rules files that receive the same fenced block on write. check compares these, or CLAUDE.md, AGENTS.md, GEMINI.md and .cursorrules when omitted."
             },
-            "root": { "type": "string", "description": "Directory the target must stay inside (default: the server's working directory)." },
-            "confirm": { "type": "boolean", "default": false, "description": "Required for write. Only the fenced region changes; the rest of the file is kept byte for byte." },
-            "min_retention": { "type": "number", "default": 0.3, "minimum": 0, "maximum": 1, "description": "Leave out memories below this retention." },
-            "max_items": { "type": "integer", "default": 60, "minimum": 1, "maximum": 500, "description": "At most this many memories." }
+            "root": {"type": "string", "description": "Directory the target must stay inside (default: the server's working directory)."},
+            "confirm": {"type": "boolean", "default": false, "description": "Required for write. Only the fenced region changes; the rest of the file is kept byte for byte."},
+            "min_retention": {"type": "number", "default": 0.3, "minimum": 0, "maximum": 1, "description": "Leave out memories below this retention."},
+            "max_items": {"type": "integer", "default": 60, "minimum": 1, "maximum": 500, "description": "At most this many memories."}
         }
     })
 }
@@ -77,18 +69,28 @@ fn default_format() -> String {
     "claude-md".to_string()
 }
 
-/// Resolve `path` under `root` and refuse anything that escapes it. The file
-/// itself may not exist yet, so the check runs on its parent directory.
+impl Default for ProjectArgs {
+    fn default() -> Self {
+        Self {
+            action: default_action(),
+            format: default_format(),
+            scope: None,
+            path: None,
+            files: None,
+            root: None,
+            confirm: false,
+            min_retention: None,
+            max_items: None,
+        }
+    }
+}
+
 fn resolve_target(root: Option<&str>, path: &str) -> Result<PathBuf, String> {
     let root = match root {
         Some(dir) => PathBuf::from(dir),
-        // One server process can serve several agents in different projects,
-        // so its own working directory says nothing about the caller's.
         None if !Path::new(path).is_absolute() => {
             return Err(format!(
-                "path '{path}' is relative and no root was given: pass root (the absolute directory \
-                 the file belongs in) or an absolute path. A relative path would resolve against the \
-                 memory server's working directory, which may be another project."
+                "path '{path}' is relative and no root was given: pass root (the absolute directory the file belongs in) or an absolute path. A relative path would resolve against the memory server's working directory, which may be another project."
             ));
         }
         None => std::env::current_dir()
@@ -112,10 +114,16 @@ fn resolve_target(root: Option<&str>, path: &str) -> Result<PathBuf, String> {
         .file_name()
         .ok_or_else(|| format!("{path} has no file name"))?
         .to_owned();
-    let parent = candidate.parent().unwrap_or(&root);
-    let parent = parent
+    let parent = candidate
+        .parent()
+        .unwrap_or(&root)
         .canonicalize()
-        .map_err(|e| format!("directory {} does not exist: {e}", parent.display()))?;
+        .map_err(|e| {
+            format!(
+                "directory {} does not exist: {e}",
+                candidate.parent().unwrap_or(&root).display()
+            )
+        })?;
     if !parent.starts_with(&root) {
         return Err(format!(
             "{path} resolves outside {}; projections stay inside root",
@@ -129,11 +137,7 @@ fn resolve_target(root: Option<&str>, path: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// Read an existing target: a regular file no larger than `MAX_TARGET_BYTES`.
-/// The type and size are checked on the opened handle, and the open does not
-/// wait on a pipe, so a special file cannot stall or exhaust the call.
 fn read_target(path: &Path) -> Result<String, String> {
-    use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -163,7 +167,7 @@ fn read_target(path: &Path) -> Result<String, String> {
     file.take(MAX_TARGET_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if bytes.len() as u64 > MAX_TARGET_BYTES {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_TARGET_BYTES {
         return Err(format!(
             "{} is too large to project into (limit {MAX_TARGET_BYTES} bytes)",
             path.display()
@@ -174,9 +178,9 @@ fn read_target(path: &Path) -> Result<String, String> {
 
 fn fence_body(text: &str) -> Option<String> {
     let start = text.find(projection::BEGIN_MARKER)?;
-    let from = &text[start..];
+    let from = text.get(start..)?;
     let end = from.find(projection::END_MARKER)? + projection::END_MARKER.len();
-    Some(from[..end].to_string())
+    from.get(..end).map(str::to_string)
 }
 
 fn failed_runs(storage: &Storage) -> Vec<(String, String)> {
@@ -210,38 +214,32 @@ fn check_rules(
     files: Option<&[String]>,
     region: &str,
 ) -> Result<Value, String> {
-    let Some(root_str) = root_raw else {
-        return Err("check needs root (the repository directory)".into());
-    };
+    let root_str = root_raw.ok_or("check needs root (the repository directory)")?;
     let root = PathBuf::from(root_str)
         .canonicalize()
         .map_err(|e| format!("root is not a readable directory: {e}"))?;
     let paths: Vec<PathBuf> = match files {
-        Some(files) => {
-            let mut resolved = Vec::with_capacity(files.len());
-            for file in files {
-                resolved.push(resolve_target(Some(root_str), file)?);
-            }
-            resolved
-        }
+        Some(files) => files
+            .iter()
+            .map(|f| resolve_target(Some(root_str), f))
+            .collect::<Result<Vec<_>, _>>()?,
         None => crate::rules_hook::RULES_FILENAMES
             .iter()
             .map(|name| root.join(name))
-            .filter(|path| path.is_file())
+            .filter(|p| p.is_file())
             .collect(),
     };
     let mut fences: Vec<(String, Option<String>)> = Vec::new();
     for path in &paths {
-        if !path.is_file() {
-            continue;
+        if path.is_file() {
+            let text = read_target(path)?;
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("rules")
+                .to_string();
+            fences.push((name, fence_body(&text)));
         }
-        let text = read_target(path)?;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("rules")
-            .to_string();
-        fences.push((name, fence_body(&text)));
     }
     let mut differ = Vec::new();
     if let Some((_, first)) = fences.iter().find(|(_, body)| body.is_some()) {
@@ -252,10 +250,9 @@ fn check_rules(
         }
     }
     let flags = crate::rules_hook::rules_file_flags(&root, &failed_runs(storage));
-    let ok = differ.is_empty() && flags.is_empty();
     Ok(json!({
         "action": "check",
-        "ok": ok,
+        "ok": differ.is_empty() && flags.is_empty(),
         "differ": differ,
         "flags": flags,
         "region": region,
@@ -263,22 +260,33 @@ fn check_rules(
     }))
 }
 
-fn gate_refused(err: &str) -> bool {
-    err.contains("gate_denied") || err.contains("gate_held")
-}
-
-fn items_json(items: &[projection::ProjectedItem]) -> Vec<Value> {
-    items
-        .iter()
-        .map(|item| {
-            json!({
-                "id": item.id,
-                "nodeType": item.node_type,
-                "tags": item.tags,
-                "retention": (item.retention * 100.0).round() / 100.0,
-            })
-        })
-        .collect()
+fn admit_if_strata(
+    storage: &Storage,
+    items: &[ProjectedItem],
+    path: &Path,
+    region: &str,
+) -> Result<Result<Option<Value>, Value>, String> {
+    if !crate::strata_memory::is_strata_backend(storage) {
+        return Ok(Ok(None));
+    }
+    let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+    match storage.admit_projection(&ids, &path.display().to_string(), region.as_bytes()) {
+        Ok((receipt_id, hash)) => Ok(Ok(Some(json!({"receiptId": receipt_id, "hash": hash})))),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("gate_denied") || msg.contains("gate_held") {
+                Ok(Err(json!({
+                    "action": "write",
+                    "written": false,
+                    "refused": true,
+                    "path": path.display().to_string(),
+                    "note": "The gate refused this projection. The file was not changed.",
+                })))
+            } else {
+                Err(msg)
+            }
+        }
+    }
 }
 
 #[allow(
@@ -287,20 +295,8 @@ fn items_json(items: &[projection::ProjectedItem]) -> Vec<Value> {
 )]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: ProjectArgs = match args {
-        Some(value) => {
-            serde_json::from_value(value).map_err(|e| format!("Invalid arguments: {e}"))?
-        }
-        None => ProjectArgs {
-            action: default_action(),
-            format: default_format(),
-            scope: None,
-            path: None,
-            files: None,
-            root: None,
-            confirm: false,
-            min_retention: None,
-            max_items: None,
-        },
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
+        None => ProjectArgs::default(),
     };
     let format = ProjectionFormat::parse(&args.format).ok_or_else(|| {
         format!(
@@ -314,71 +310,50 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         min_retention: args.min_retention.unwrap_or(0.3).clamp(0.0, 1.0),
         max_items: args.max_items.unwrap_or(60).clamp(1, 500),
     };
-    let projection = projection::project(storage, &opts).map_err(|e| e.to_string())?;
-
-    let target = match args.path.as_deref() {
-        Some(path) => Some(resolve_target(args.root.as_deref(), path)?),
-        None => None,
-    };
-    let existing = match &target {
-        Some(path) if path.exists() => Some(read_target(path)?),
-        _ => None,
-    };
-    let new_text = projection::splice(existing.as_deref().unwrap_or(""), &projection.region);
-    let diff = projection::line_diff(existing.as_deref().unwrap_or(""), &new_text);
-    let (added, removed) = projection::diff_summary(&diff);
+    let proj = projection::project(storage, &opts).map_err(|e| e.to_string())?;
 
     if args.action == "check" {
         return check_rules(
             storage.as_ref(),
             args.root.as_deref(),
             args.files.as_deref(),
-            &projection.region,
+            &proj.region,
         );
     }
 
-    if args.action == "write" && args.files.as_ref().is_some_and(|f| !f.is_empty()) {
+    let target = args
+        .path
+        .as_deref()
+        .map(|p| resolve_target(args.root.as_deref(), p))
+        .transpose()?;
+    let existing = match &target {
+        Some(path) if path.exists() => Some(read_target(path)?),
+        _ => None,
+    };
+    let new_text = projection::splice(existing.as_deref().unwrap_or(""), &proj.region);
+    let diff = projection::line_diff(existing.as_deref().unwrap_or(""), &new_text);
+    let (added, removed) = projection::diff_summary(&diff);
+
+    if args.action == "write"
+        && let Some(files) = args.files.as_deref().filter(|f| !f.is_empty())
+    {
         if !args.confirm {
             return Err(
                 "Preview first, then pass confirm=true to write. Only the fenced region changes."
                     .to_string(),
             );
         }
-        let files = args.files.as_deref().unwrap_or(&[]);
         let mut written = Vec::new();
         for file in files {
             let path = resolve_target(args.root.as_deref(), file)?;
-            let existing = if path.exists() {
-                Some(read_target(&path)?)
-            } else {
-                None
-            };
-            let text = projection::splice(existing.as_deref().unwrap_or(""), &projection.region);
-            if crate::strata_memory::is_strata_backend(storage.as_ref()) {
-                let ids: Vec<String> = projection
-                    .items
-                    .iter()
-                    .map(|item| item.id.clone())
-                    .collect();
-                match storage.admit_projection(
-                    &ids,
-                    &path.display().to_string(),
-                    projection.region.as_bytes(),
-                ) {
-                    Ok(_) => {}
-                    Err(err) if gate_refused(&err.to_string()) => {
-                        return Ok(json!({
-                            "action": "write",
-                            "written": false,
-                            "refused": true,
-                            "path": path.display().to_string(),
-                            "note": "The gate refused this projection. The file was not changed.",
-                        }));
-                    }
-                    Err(err) => return Err(err.to_string()),
-                }
+            let prev = path.exists().then(|| read_target(&path)).transpose()?;
+            let text = projection::splice(prev.as_deref().unwrap_or(""), &proj.region);
+            if let Err(refused_json) =
+                admit_if_strata(storage.as_ref(), &proj.items, &path, &proj.region)?
+            {
+                return Ok(refused_json);
             }
-            projection::write_projection(&path, existing.as_deref(), &text)
+            projection::write_projection(&path, prev.as_deref(), &text)
                 .map_err(|e| format!("cannot update projection: {e}"))?;
             written.push(path.display().to_string());
         }
@@ -386,13 +361,13 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             "action": "write",
             "written": true,
             "files": written,
-            "itemCount": projection.items.len(),
+            "itemCount": proj.items.len(),
             "note": "The same fenced region was written to every named rules file.",
         }));
     }
 
     if args.action == "write"
-        && args.files.as_ref().is_some_and(std::vec::Vec::is_empty)
+        && args.files.as_ref().is_some_and(Vec::is_empty)
         && args.path.is_none()
     {
         return Err("write needs path or non-empty files (a markdown file to update)".into());
@@ -400,13 +375,25 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 
     match args.action.as_str() {
         "preview" => {
+            let items: Vec<Value> = proj
+                .items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "id": item.id,
+                        "nodeType": item.node_type,
+                        "tags": item.tags,
+                        "retention": (item.retention * 100.0).round() / 100.0,
+                    })
+                })
+                .collect();
             let mut response = json!({
                 "action": "preview",
                 "format": format.label(),
                 "scope": opts.scope,
-                "itemCount": projection.items.len(),
-                "items": items_json(&projection.items),
-                "region": projection.region,
+                "itemCount": proj.items.len(),
+                "items": items,
+                "region": proj.region,
                 "nextStep": "Call again with action='write', the same path, and confirm=true to apply. Only the fenced region changes.",
             });
             if let Some(path) = &target
@@ -433,66 +420,35 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                         .to_string(),
                 );
             }
-            // The gate admits every projected_to edge before any byte of the
-            // target file is replaced. A refusal leaves the file alone.
-            let receipt = if crate::strata_memory::is_strata_backend(storage.as_ref()) {
-                let ids: Vec<String> = projection
-                    .items
-                    .iter()
-                    .map(|item| item.id.clone())
-                    .collect();
-                match storage.admit_projection(
-                    &ids,
-                    &path.display().to_string(),
-                    projection.region.as_bytes(),
-                ) {
-                    Ok((receipt_id, hash)) => Some(json!({
-                        "receiptId": receipt_id,
-                        "hash": hash,
-                    })),
-                    Err(err) if gate_refused(&err.to_string()) => {
-                        return Ok(json!({
-                            "action": "write",
-                            "written": false,
-                            "refused": true,
-                            "path": path.display().to_string(),
-                            "note": "The gate refused this projection. The file was not changed.",
-                        }));
-                    }
-                    Err(err) => return Err(err.to_string()),
-                }
-            } else {
-                None
+            let receipt = match admit_if_strata(storage.as_ref(), &proj.items, &path, &proj.region)?
+            {
+                Ok(rec) => rec,
+                Err(refused_json) => return Ok(refused_json),
             };
-            if added == 0 && removed == 0 {
-                let mut response = json!({
+            let mut response = if added == 0 && removed == 0 {
+                json!({
                     "action": "write",
                     "written": false,
                     "path": path.display().to_string(),
-                    "itemCount": projection.items.len(),
+                    "itemCount": proj.items.len(),
                     "added": 0,
                     "removed": 0,
                     "note": "The file already holds this projection; nothing to change.",
-                });
-                if let Some(receipt) = receipt
-                    && let Some(obj) = response.as_object_mut()
-                {
-                    obj.insert("receipt".to_string(), receipt);
-                }
-                return Ok(response);
-            }
-            projection::write_projection(&path, existing.as_deref(), &new_text)
-                .map_err(|e| format!("cannot update projection: {e}"))?;
-            let mut response = json!({
-                "action": "write",
-                "written": true,
-                "path": path.display().to_string(),
-                "bytes": new_text.len(),
-                "itemCount": projection.items.len(),
-                "added": added,
-                "removed": removed,
-                "note": "Only the fenced region changed. Re-run preview any time; an unchanged store projects to an unchanged file.",
-            });
+                })
+            } else {
+                projection::write_projection(&path, existing.as_deref(), &new_text)
+                    .map_err(|e| format!("cannot update projection: {e}"))?;
+                json!({
+                    "action": "write",
+                    "written": true,
+                    "path": path.display().to_string(),
+                    "bytes": new_text.len(),
+                    "itemCount": proj.items.len(),
+                    "added": added,
+                    "removed": removed,
+                    "note": "Only the fenced region changed. Re-run preview any time; an unchanged store projects to an unchanged file.",
+                })
+            };
             if let Some(receipt) = receipt
                 && let Some(obj) = response.as_object_mut()
             {

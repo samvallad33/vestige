@@ -1,26 +1,6 @@
 #!/usr/bin/env node
 'use strict';
-// Vestige <-> Antigravity unified hook bridge.
-//
-// Antigravity speaks camelCase hook JSON ({conversationId, toolCall:{id,name,args}, stepIdx, ...})
-// and answers with {decision, reason, overwrite} / {injectSteps}. Vestige's shipped hooks speak
-// the Claude Code dialect ({session_id, tool_name, tool_input, ...}). All policy, save-gate,
-// anti-spiral escalation, call-coach, blast-radius, anchor-watch, and stop verification live
-// inside ONE Operator gate + ONE native Rust Reflex engine inside vestige-mcp:
-//
-//   SessionStart   -> Operator turnover + `vestige capsule` + active Intention Graph/list +
-//                     memory hook (`session` packet) + Reflex `SessionStart`.
-//   PreInvocation  -> Step 1: memory hook (`prompt` recall + RSB) + Reflex `UserPromptSubmit`
-//                     (+ active intentions); later steps: Reflex `PostToolBatch` + pending alerts.
-//   PreToolUse     -> Operator gate (`operator-gate.py`, FAIL-CLOSED when configured) +
-//                     Reflex `PreToolUse` (Anti-Spiral Stage 1/2, Commit-Gate, Execution Lease,
-//                     Call Coach CC-001..CC-012 + overwrite, Blast-Radius, Chesterton's Fence).
-//   PostToolUse    -> Extracts real MCP JSON (`nodeId`, etc.) from transcript, settles git post-commit
-//                     receipts, and feeds Rust Reflex `PostToolUse` / `PostToolUseFailure`.
-//   PostInvocation -> Reflex `PostToolBatch` (queues batch/spin/spiral notices for PreInvocation).
-//   Stop           -> memory hook (`turn` flush) + native MissionContract + Reflex `Stop` (real remember receipt required).
-//
-// Usage: node agy-bridge.cjs --event <Event> [--config <bridge.json>]
+// Vestige <-> Antigravity unified hook bridge & shared runtime kernel helpers.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -32,8 +12,9 @@ const hardGates = require(
     : path.join(__dirname, 'hooks', 'hard-gates.cjs')
 );
 const {
-  isGitCommitCommand,
-  extractGitRepoFromCommand,
+  resolveHome, parseMaybeJsonObj, isGitCommitCommand, extractGitRepoFromCommand,
+  normalizePathForReflex, isScratchOrArtifactEdit, isShellSourceMutation, isShellBlindRead,
+  readCompiledRulesSnapshot, SENSITIVE_READ_RE, SENSITIVE_EDIT_RE, STEGO_INJECTION_RE, VERIFY_CMD_RE,
 } = hardGates;
 
 const argv = process.argv.slice(2);
@@ -41,13 +22,7 @@ const flag = (name, dflt) => { const i = argv.indexOf(name); return i >= 0 && ar
 const EVENT = flag('--event', '');
 const HERE = __dirname;
 const CONFIG_FILE = flag('--config', path.join(HERE, 'bridge.json'));
-const STATE_DIR = process.env.PLUGIN_DATA
-  ? path.join(process.env.PLUGIN_DATA, 'state')
-  : path.join(os.homedir(), '.vestige', 'antigravity');
-
-function resolveHome(p) {
-  return typeof p === 'string' ? p.replace(/^~(?=$|[\\/])/, os.homedir()) : p;
-}
+const STATE_DIR = process.env.PLUGIN_DATA ? path.join(process.env.PLUGIN_DATA, 'state') : path.join(os.homedir(), '.vestige', 'antigravity');
 
 function loadConfig() {
   const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
@@ -84,25 +59,13 @@ function log(cfg, record) {
 
 function logError(cfg, scope, message) {
   try {
-    const errDir = process.env.PLUGIN_DATA ? process.env.PLUGIN_DATA : (CONFIG_FILE ? path.dirname(CONFIG_FILE) : STATE_DIR);
+    const errDir = process.env.PLUGIN_DATA || (CONFIG_FILE ? path.dirname(CONFIG_FILE) : STATE_DIR);
     fs.mkdirSync(errDir, { recursive: true });
     const file = path.join(errDir, 'errors.log');
     if (fs.existsSync(file) && fs.statSync(file).size > 256 * 1024) fs.renameSync(file, file + '.1');
     fs.appendFileSync(file, `${new Date().toISOString()} agy-${scope}: ${message}\n`);
   } catch {}
   log(cfg, { errorScope: scope, error: message });
-}
-
-// ---------------------------------------------------------------- translation
-function parseArgumentsField(rawArgs) {
-  if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) return rawArgs;
-  if (typeof rawArgs === 'string' && rawArgs.trim()) {
-    try {
-      const parsed = JSON.parse(rawArgs);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-    } catch {}
-  }
-  return {};
 }
 
 function toClaudeTool(call) {
@@ -113,33 +76,22 @@ function toClaudeTool(call) {
     || a.SearchPath || a.SearchDirectory || a.DirectoryPath || a.path || a.file_path;
 
   if (lname === 'call_mcp_tool' && /vestige/i.test(String(a.ServerName || '')) && a.ToolName) {
-    const cleanTool = String(a.ToolName).replace(/^"+|"+$/g, '');
-    return {
-      tool_name: `mcp__vestige__${cleanTool}`,
-      tool_input: parseArgumentsField(a.Arguments),
-    };
+    return { tool_name: `mcp__vestige__${String(a.ToolName).replace(/^"+|"+$/g, '')}`, tool_input: parseMaybeJsonObj(a.Arguments) };
   }
   const mcpMatch = /^mcp_vestige(?:_vestige)?_(.+)$/i.exec(name);
-  if (mcpMatch) {
-    return { tool_name: `mcp__vestige__${mcpMatch[1]}`, tool_input: a };
-  }
-  if (
-    typeof a.CommandLine === 'string'
-    || /^(run_command|run_shell_command|run_terminal_cmd|execute_command|exec_command|local_shell|shell|bash|powershell|send_command_input|command)$/.test(lname)
-    || (lname === 'manage_task' && String(a.Action || '').toLowerCase() === 'send_input')
-  ) {
+  if (mcpMatch) return { tool_name: `mcp__vestige__${mcpMatch[1]}`, tool_input: a };
+
+  if (typeof a.CommandLine === 'string'
+      || /^(run_command|run_shell_command|run_terminal_cmd|execute_command|exec_command|local_shell|shell|bash|powershell|send_command_input|command)$/.test(lname)
+      || (lname === 'manage_task' && String(a.Action || '').toLowerCase() === 'send_input')) {
     const tool_input = { command: String(a.CommandLine || a.Input || a.command || a.cmd || '') };
     if (a.Cwd) tool_input.cwd = a.Cwd;
-    if (a.IsDaemon === true || (a.WaitMsBeforeAsync !== undefined && Number(a.WaitMsBeforeAsync) <= 500)) {
-      tool_input.run_in_background = true;
-    }
+    if (a.IsDaemon === true || (a.WaitMsBeforeAsync !== undefined && Number(a.WaitMsBeforeAsync) <= 500)) tool_input.run_in_background = true;
     return { tool_name: 'Bash', tool_input };
   }
-  if (
-    typeof a.Target === 'string' && typeof a.Replacement === 'string'
-    || Array.isArray(a.ReplacementChunks)
-    || /^(edit_file|editfile|replace|replace_file_content|multi_replace_file_content|apply_patch|apply_diff|multiedit|multi_edit|str_replace_editor|replace_in_file|search_and_replace|insert_content|notebookedit|notebook_edit)$/i.test(lname)
-  ) {
+  if ((typeof a.Target === 'string' && typeof a.Replacement === 'string')
+      || Array.isArray(a.ReplacementChunks)
+      || /^(edit_file|editfile|replace|replace_file_content|multi_replace_file_content|apply_patch|apply_diff|multiedit|multi_edit|str_replace_editor|replace_in_file|search_and_replace|insert_content|notebookedit|notebook_edit)$/i.test(lname)) {
     let oldStr = typeof a.Target === 'string' ? a.Target : String(a.TargetContent || a.old_string || a.OldText || '');
     let newStr = typeof a.Replacement === 'string' ? a.Replacement : String(a.ReplacementContent || a.new_string || a.NewText || a.patch || a.diff || '');
     if (Array.isArray(a.ReplacementChunks) && a.ReplacementChunks.length > 0) {
@@ -149,68 +101,38 @@ function toClaudeTool(call) {
       if (chunkNew) newStr = newStr ? `${newStr}\n${chunkNew}` : chunkNew;
     }
     const candidatePaths = hardGates.extractCandidatePaths(a, pathArg || '');
-    const tool_input = {
-      ...a,
-      file_path: pathArg || candidatePaths[0] || '',
-      old_string: oldStr,
-      new_string: newStr,
-    };
-    return { tool_name: 'Edit', tool_input };
+    return { tool_name: 'Edit', tool_input: { ...a, file_path: pathArg || candidatePaths[0] || '', old_string: oldStr, new_string: newStr } };
   }
   if ((typeof a.Content === 'string' || typeof a.CodeContent === 'string') && pathArg) {
     const content = typeof a.Content === 'string' ? a.Content : a.CodeContent;
-    if (a.Append === true) return { tool_name: 'Edit', tool_input: { file_path: pathArg, old_string: '', new_string: content } };
-    return { tool_name: 'Write', tool_input: { file_path: pathArg, content } };
+    return a.Append === true
+      ? { tool_name: 'Edit', tool_input: { file_path: pathArg, old_string: '', new_string: content } }
+      : { tool_name: 'Write', tool_input: { file_path: pathArg, content } };
   }
   if (/^(?:write_(?:to_)?file|writefile|create_file)$/i.test(lname) && pathArg) {
     return { tool_name: 'Write', tool_input: { file_path: pathArg, content: String(a.CodeContent || a.Content || a.content || '') } };
   }
-  const multiReadCandidates = (Array.isArray(a.paths) || Array.isArray(a.files))
-    ? hardGates.extractCandidatePaths(a, pathArg || '')
-    : [];
+  const multiReadCandidates = (Array.isArray(a.paths) || Array.isArray(a.files)) ? hardGates.extractCandidatePaths(a, pathArg || '') : [];
   if (/^(read_file|read_files|view_file|view_file_outline|view_code_item|read_resource|cat)$/i.test(lname) && (pathArg || a.Uri || a.uri || multiReadCandidates.length > 0)) {
     const tool_input = {
       ...(Array.isArray(a.paths) ? { paths: a.paths } : {}),
       ...(Array.isArray(a.files) ? { files: a.files } : {}),
       file_path: pathArg || String(a.Uri || a.uri || multiReadCandidates[0] || ''),
     };
-    const startLine = Number(a.StartLine ?? a.offset);
-    const endLine = Number(a.EndLine);
+    const startLine = Number(a.StartLine ?? a.offset), endLine = Number(a.EndLine);
     if (Number.isFinite(startLine) && startLine > 0) tool_input.offset = startLine;
-    if (Number.isFinite(endLine) && endLine > 0) {
-      tool_input.limit = Number.isFinite(startLine) && startLine > 0 ? Math.max(1, endLine - startLine + 1) : endLine;
-    } else if (Number.isFinite(Number(a.limit)) && Number(a.limit) > 0) {
-      tool_input.limit = Number(a.limit);
-    }
-    if (Number.isFinite(Number(a.ByteOffset)) && Number(a.ByteOffset) > 0) {
-      tool_input.byte_offset = Number(a.ByteOffset);
-    }
+    if (Number.isFinite(endLine) && endLine > 0) tool_input.limit = Number.isFinite(startLine) && startLine > 0 ? Math.max(1, endLine - startLine + 1) : endLine;
+    else if (Number.isFinite(Number(a.limit)) && Number(a.limit) > 0) tool_input.limit = Number(a.limit);
+    if (Number.isFinite(Number(a.ByteOffset)) && Number(a.ByteOffset) > 0) tool_input.byte_offset = Number(a.ByteOffset);
     return { tool_name: 'Read', tool_input };
   }
-  if (/^(grep_search|grep|ripgrep|search_files|find_in_files)$/i.test(lname)) {
-    return { tool_name: 'Grep', tool_input: { ...a, file_path: pathArg || '' } };
-  }
-  if (/^(find_by_name|list_dir|list_files|list_resources|glob)$/i.test(lname)) {
-    return { tool_name: 'Glob', tool_input: { ...a, file_path: pathArg || '' } };
-  }
-  if (/^(search_web|web_search)$/i.test(lname)) {
-    return { tool_name: 'search_web', tool_input: { query: String(a.query || a.Query || ''), ...a } };
-  }
-  if (/^(read_url_content|fetch_url)$/i.test(lname)) {
-    return { tool_name: 'read_url_content', tool_input: a };
-  }
-  if (/^(invoke_subagent|agent|task)$/i.test(lname)) {
-    return { tool_name: 'invoke_subagent', tool_input: a };
-  }
-  if (lname === 'manage_task') {
-    return { tool_name: 'manage_task', tool_input: { action: String(a.Action || a.action || ''), task_id: String(a.TaskId || a.task_id || ''), ...a } };
-  }
-  if (/^(swarm|run_workflow|manage_subagents|schedule|send_message)$/i.test(lname)) {
-    return { tool_name: lname, tool_input: a };
-  }
-  if (/^browser_/i.test(lname)) {
-    return { tool_name: lname, tool_input: a };
-  }
+  if (/^(grep_search|grep|ripgrep|search_files|find_in_files)$/i.test(lname)) return { tool_name: 'Grep', tool_input: { ...a, file_path: pathArg || '' } };
+  if (/^(find_by_name|list_dir|list_files|list_resources|glob)$/i.test(lname)) return { tool_name: 'Glob', tool_input: { ...a, file_path: pathArg || '' } };
+  if (/^(search_web|web_search)$/i.test(lname)) return { tool_name: 'search_web', tool_input: { query: String(a.query || a.Query || ''), ...a } };
+  if (/^(read_url_content|fetch_url)$/i.test(lname)) return { tool_name: 'read_url_content', tool_input: a };
+  if (/^(invoke_subagent|agent|task)$/i.test(lname)) return { tool_name: 'invoke_subagent', tool_input: a };
+  if (lname === 'manage_task') return { tool_name: 'manage_task', tool_input: { action: String(a.Action || a.action || ''), task_id: String(a.TaskId || a.task_id || ''), ...a } };
+  if (/^(swarm|run_workflow|manage_subagents|schedule|send_message)$/i.test(lname) || /^browser_/i.test(lname)) return { tool_name: lname, tool_input: a };
   return { tool_name: name, tool_input: a };
 }
 
@@ -218,12 +140,8 @@ function toClaudePayload(input, hookEvent) {
   const session = String(input.conversationId || '');
   const ws = Array.isArray(input.workspacePaths) && input.workspacePaths[0] ? input.workspacePaths[0] : (input.cwd || process.cwd());
   const out = {
-    hook_event_name: hookEvent,
-    session_id: session,
-    cwd: ws,
-    transcript_path: input.transcriptPath || '',
-    artifact_dir: input.artifactDirectoryPath || '',
-    source: 'antigravity',
+    hook_event_name: hookEvent, session_id: session, cwd: ws,
+    transcript_path: input.transcriptPath || '', artifact_dir: input.artifactDirectoryPath || '', source: 'antigravity',
   };
   if (input.toolCall) {
     Object.assign(out, toClaudeTool(input.toolCall));
@@ -238,60 +156,8 @@ function toClaudePayload(input, hookEvent) {
   return out;
 }
 
-function findGitRootForPath(absFile) {
-  try {
-    let dir = path.dirname(absFile);
-    for (let depth = 0; depth < 16; depth++) {
-      if (fs.existsSync(path.join(dir, '.git'))) return dir;
-      const parent = path.dirname(dir);
-      if (!parent || parent === dir) break;
-      dir = parent;
-    }
-  } catch {}
-  return null;
-}
-
-function normalizePathForReflex(rawPath, cwd) {
-  if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
-  const stripped = rawPath.trim().replace(/#.*$/, '').replace(/:(\d+(?:-\d+)?)$/, '');
-  const slash = (p) => p.replace(/\\/g, '/').replace(/^\.\//, '');
-  try {
-    if (path.isAbsolute(stripped)) {
-      const absFile = path.normalize(stripped);
-      const gitRoot = findGitRootForPath(absFile);
-      if (gitRoot) {
-        const cmpFile = process.platform === 'win32' ? absFile.toLowerCase() : absFile;
-        const cmpRoot = process.platform === 'win32' ? gitRoot.toLowerCase() : gitRoot;
-        const prefix = cmpRoot.endsWith(path.sep) ? cmpRoot : cmpRoot + path.sep;
-        if (cmpFile.startsWith(prefix)) {
-          return slash(absFile.slice(prefix.length));
-        }
-      }
-    }
-    if (cwd) {
-      const absFile = path.isAbsolute(stripped) ? path.normalize(stripped) : path.resolve(cwd, stripped);
-      const absCwd = path.resolve(cwd);
-      const cmpFile = process.platform === 'win32' ? absFile.toLowerCase() : absFile;
-      const cmpCwd = process.platform === 'win32' ? absCwd.toLowerCase() : absCwd;
-      const prefix = cmpCwd.endsWith(path.sep) ? cmpCwd : cmpCwd + path.sep;
-      if (cmpFile.startsWith(prefix)) {
-        return slash(absFile.slice(prefix.length));
-      }
-    }
-  } catch {}
-  return slash(stripped);
-}
-
-function isScratchOrArtifactEdit(filePath, artifactDir) {
-  if (!filePath) return false;
-  const norm = filePath.replace(/\\/g, '/').toLowerCase();
-  if (artifactDir) {
-    const normArt = artifactDir.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
-    if (normArt && (norm === normArt || norm.startsWith(normArt + '/'))) return true;
-  }
-  // Never exempt /.gemini/config/plugins/vestige/ or /.vestige/ — those are protected kernel paths!
-  if (norm.includes('/.gemini/antigravity/brain/')) return true;
-  return false;
+function turnState(session) {
+  return hardGates.createTurnState(STATE_DIR, session);
 }
 
 function normalizePayloadForReflex(payload) {
@@ -324,35 +190,28 @@ function normalizePayloadForReflex(payload) {
   return copy;
 }
 
-function readStdin() {
-  try { return fs.readFileSync(0, 'utf8'); } catch { return ''; }
-}
+const shim = (cfg, name) => require(path.join(cfg.hooksDir, name));
 
-// ---------------------------------------------------------------- memory + reflex + capsule
-function shim(cfg, name) {
-  return require(path.join(cfg.hooksDir, name));
-}
-
-async function reflexRun(cfg, payload, event) {
+async function reflexRun(cfg, payload, event, client = 'claude', logErr = logError) {
   const prevSurface = process.env.VESTIGE_REFLEX_SURFACE_ERROR;
   process.env.VESTIGE_REFLEX_SURFACE_ERROR = '1';
   try {
-    const reflex = shim(cfg, 'reflex.cjs');
-    const out = await reflex.run({
-      client: 'claude',
+    const out = await shim(cfg, 'reflex.cjs').run({
+      client,
       configFile: cfg.memoryConfig,
       eventFlag: event,
       input: { ...payload, hook_event_name: event },
       deadlineMs: cfg.reflexDeadlineMs,
+      enforceFlag: cfg.enforce !== false,
     }) || {};
     if (out && out._reflexError) {
-      logError(cfg, `reflex-${event}`, out._reflexError);
+      logErr(cfg, `reflex-${event}`, out._reflexError);
       return { _reflexFailed: true, _reflexError: out._reflexError };
     }
     return out;
   } catch (e) {
     const msg = String((e && e.message) || e);
-    logError(cfg, `reflex-${event}`, msg);
+    logErr(cfg, `reflex-${event}`, msg);
     return { _reflexFailed: true, _reflexError: msg };
   } finally {
     if (prevSurface === undefined) delete process.env.VESTIGE_REFLEX_SURFACE_ERROR;
@@ -360,52 +219,29 @@ async function reflexRun(cfg, payload, event) {
   }
 }
 
-function postCommitReceiptRun(cfg, payload) {
+function postCommitReceiptRun(cfg, payload, logErr = logError) {
   if (!cfg.vestigeBin || !fs.existsSync(cfg.vestigeBin)) return;
   const cmd = String((payload.tool_input && payload.tool_input.command) || '');
   if (!isGitCommitCommand(cmd)) return;
-  const repoDir = extractGitRepoFromCommand(cmd, payload.cwd);
   try {
-    spawnSync(
-      cfg.vestigeBin,
-      ['--data-dir', cfg.dataDir, 'hook', 'post-commit', '--repo', repoDir],
-      {
-        encoding: 'utf8',
-        timeout: 5000,
-        maxBuffer: 512 * 1024,
-        windowsHide: true,
-      }
-    );
-  } catch (e) {
-    logError(cfg, 'post-commit', String(e && e.message));
-  }
+    spawnSync(cfg.vestigeBin, ['--data-dir', cfg.dataDir, 'hook', 'post-commit', '--repo', extractGitRepoFromCommand(cmd, payload.cwd)], {
+      encoding: 'utf8', timeout: 5000, maxBuffer: 512 * 1024, windowsHide: true,
+    });
+  } catch (e) { logErr(cfg, 'post-commit', String(e && e.message)); }
 }
 
 function spawnAsync(cmd, args, { input = '', timeoutMs = 4000, env = process.env } = {}) {
   return new Promise((resolve) => {
-    let stdout = '';
-    let done = false;
-    const finish = (ok, out = '') => {
-      if (done) return;
-      done = true;
-      resolve({ ok, stdout: out });
-    };
+    let stdout = '', done = false;
+    const finish = (ok, out = '') => { if (!done) { done = true; resolve({ ok, stdout: out }); } };
     try {
       const child = spawn(cmd, args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-      const timer = setTimeout(() => {
-        try { child.kill(); } catch {}
-        finish(false, stdout);
-      }, timeoutMs);
-      child.stdout.on('data', (chunk) => {
-        if (stdout.length < 1024 * 1024) stdout += chunk.toString('utf8');
-      });
+      const timer = setTimeout(() => { try { child.kill(); } catch {} finish(false, stdout); }, timeoutMs);
+      child.stdout.on('data', (chunk) => { if (stdout.length < 1024 * 1024) stdout += chunk.toString('utf8'); });
       child.on('error', () => { clearTimeout(timer); finish(false, ''); });
       child.on('close', (code) => { clearTimeout(timer); finish(code === 0, stdout); });
-      if (input) child.stdin.end(input);
-      else child.stdin.end();
-    } catch {
-      finish(false, '');
-    }
+      child.stdin.end(input || '');
+    } catch { finish(false, ''); }
   });
 }
 
@@ -440,92 +276,90 @@ function resolveExtraDataDirsEnv(cfg) {
   return { ...process.env, VESTIGE_EXTRA_DATA_DIRS: [...existing, ...dirs].join(sep) };
 }
 
-function nativeMissionHookRun(cfg, event, payload) {
+function nativeMissionHookRun(cfg, event, payload, runtime = (cfg && cfg.runtime) || 'antigravity') {
   const hookBin = resolveFastHookBin(cfg);
   const bin = hookBin || cfg.vestigeBin;
   if (!bin || !fs.existsSync(bin)) return null;
   const dataDirArgs = cfg && cfg.dataDir ? ['--data-dir', cfg.dataDir] : [];
   const receiptArgs = String(event).toLowerCase() === 'stop' ? [] : ['--no-receipt'];
-  const args = hookBin
-    ? ['dispatch', 'antigravity', event, ...dataDirArgs, ...receiptArgs]
-    : ['hook', 'dispatch', 'antigravity', event, ...dataDirArgs, ...receiptArgs];
+  const args = hookBin ? ['dispatch', runtime, event, ...dataDirArgs, ...receiptArgs] : ['hook', 'dispatch', runtime, event, ...dataDirArgs, ...receiptArgs];
   try {
-    const r = spawnSync(
-      bin,
-      args,
-      {
-        input: JSON.stringify(payload),
-        encoding: 'utf8',
-        timeout: 4000,
-        maxBuffer: 256 * 1024,
-        env: resolveExtraDataDirsEnv(cfg),
-        windowsHide: true,
-      }
-    );
+    const r = spawnSync(bin, args, { input: JSON.stringify(payload), encoding: 'utf8', timeout: 4000, maxBuffer: 256 * 1024, env: resolveExtraDataDirsEnv(cfg), windowsHide: true });
     const out = String(r.stdout || '').trim();
-    return out ? JSON.parse(out) : null;
-  } catch {
+    if (out) return JSON.parse(out);
+    if (r.status === 2 && String(r.stderr || '').trim()) return { decision: 'block', reason: String(r.stderr || '').trim() };
     return null;
+  } catch { return null; }
+}
+
+function runOperatorGate(cfg, payload, completedTools, source, sessionState) {
+  const useNative = !cfg.gate || cfg.gate === 'native';
+  const gateInput = JSON.stringify({ ...payload, completed_tools: completedTools });
+  let r;
+  if (useNative) {
+    const hookBin = resolveFastHookBin(cfg);
+    const bin = hookBin || cfg.vestigeBin;
+    const gateArgs = hookBin ? ['gate', '--source', source, ...(cfg.dataDir ? ['--data-dir', cfg.dataDir] : [])] : ['gate', 'hook', '--source', source];
+    const gateEnv = { ...resolveExtraDataDirsEnv(cfg), ...(cfg.dataDir && !process.env.VESTIGE_DATA_DIR ? { VESTIGE_DATA_DIR: cfg.dataDir } : {}) };
+    r = spawnSync(bin, gateArgs, { input: gateInput, encoding: 'utf8', timeout: cfg.gateTimeoutMs, maxBuffer: 1024 * 1024, env: gateEnv, windowsHide: true });
+    const seedBin = resolveSeedGateBin(cfg);
+    if (!r.error && r.status === 0 && hookBin && process.env.VESTIGE_SEED_URL && String(process.env.VESTIGE_SEED_URL).trim() && seedBin) {
+      r = spawnSync(seedBin, ['gate', 'hook', '--source', source, '--no-receipt'], { input: gateInput, encoding: 'utf8', timeout: cfg.gateTimeoutMs, maxBuffer: 1024 * 1024, env: gateEnv, windowsHide: true });
+    }
+  } else {
+    if (!fs.existsSync(cfg.gate)) return { deny: true, reason: `Operator gate missing at ${cfg.gate}. Fail-closed: a missing gate is never permission to run.` };
+    r = spawnSync(cfg.python, ['-I', cfg.gate, 'hook', '--source', source], {
+      input: gateInput, encoding: 'utf8', timeout: cfg.gateTimeoutMs, maxBuffer: 1024 * 1024,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8' }, windowsHide: true,
+    });
   }
+  const stderr = String(r.stderr || '').trim();
+  if (r.error) return { deny: true, reason: `Operator gate did not answer (${r.error.code || r.error.message}). Fail-closed.` };
+  if (r.status !== 0) {
+    const ruleMatch = /\b(OP-[A-Z0-9-]+|MEM-RULE)\b/.exec(stderr);
+    const ruleId = ruleMatch ? ruleMatch[1] : 'OP-STOP';
+    if (sessionState && ruleId !== 'MEM-RULE') {
+      sessionState.s.pendingOperatorStop = { rule: ruleId, tool: payload.tool_name, ts: Date.now() };
+      sessionState.save(sessionState.s);
+    }
+    const msg = stderr || `Operator gate exited ${r.status}. Fail-closed.`;
+    return {
+      deny: true,
+      reason: ruleId === 'MEM-RULE' ? msg : `${msg}\nNext required step: call recall(query="op-receipt") or causal_walk(...) to inspect the stop receipt before proposing a compliant alternative.`,
+    };
+  }
+  return { deny: false };
 }
 
 function compactCapsule(raw, maxChars = 1100) {
   if (!raw) return '';
-  const lines = String(raw).split(/\r?\n/);
   const out = [];
-  let section = '';
-  let explicitPinned = [];
-  let autoPinned = [];
-  let rulebookSeen = false;
+  let section = '', explicitPinned = [], autoPinned = [], rulebookSeen = false;
   const flushPinned = () => {
     if (!explicitPinned.length && !autoPinned.length) return;
-    const chosen = explicitPinned.concat(autoPinned).slice(0, 6);
-    for (const item of chosen) {
-      out.push(item.length > 140 ? item.slice(0, 137) + '...' : item);
-    }
-    explicitPinned = [];
-    autoPinned = [];
+    for (const item of explicitPinned.concat(autoPinned).slice(0, 6)) out.push(item.length > 140 ? item.slice(0, 137) + '...' : item);
+    explicitPinned = []; autoPinned = [];
   };
-  for (const rawLine of lines) {
+  for (const rawLine of String(raw).split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
     if (line.startsWith('## ')) {
       flushPinned();
       section = line.slice(3).toLowerCase();
       if (section === 'rulebook' || /^r\d{2}\b/.test(section)) {
-        if (!rulebookSeen) {
-          out.push('Rulebook: R01-R17 active (owner rules override via owner-rule tag).');
-          rulebookSeen = true;
-        }
-        section = 'rulebook';
-        continue;
+        if (!rulebookSeen) { out.push('Rulebook: R01-R17 active (owner rules override via owner-rule tag).'); rulebookSeen = true; }
+        section = 'rulebook'; continue;
       }
-      if (['changed files', 'due obligations', 'retired', 'dropped'].includes(section)) {
-        continue;
-      }
-      out.push(line);
+      if (!['changed files', 'due obligations', 'retired', 'dropped'].includes(section)) out.push(line);
       continue;
     }
-    if (section === 'rulebook') {
-      if (/^owner/i.test(line) && !line.startsWith('Owner rules override')) {
-        out.push(line.slice(0, 200));
-      }
-      continue;
-    }
+    if (section === 'rulebook') { if (/^owner/i.test(line) && !line.startsWith('Owner rules override')) out.push(line.slice(0, 200)); continue; }
     if (['changed files', 'due obligations', 'retired', 'dropped'].includes(section)) {
       if (line === 'none') continue;
       if (!out[out.length - 1]?.startsWith(`## ${section}`)) out.push(`## ${section}`);
-      out.push(line.slice(0, 180));
-      continue;
+      out.push(line.slice(0, 180)); continue;
     }
-    if (section === 'pinned decisions') {
-      if (/auto-reflex-directive/i.test(line)) {
-        autoPinned.push(line);
-      } else {
-        explicitPinned.push(line);
-      }
-      continue;
-    }
+    if (section === 'pinned decisions') { (/auto-reflex-directive/i.test(line) ? autoPinned : explicitPinned).push(line); continue; }
     out.push(line.length > 220 ? line.slice(0, 217) + '...' : line);
   }
   flushPinned();
@@ -533,86 +367,58 @@ function compactCapsule(raw, maxChars = 1100) {
   return joined.length > maxChars ? joined.slice(0, maxChars - 3).trimEnd() + '...' : joined;
 }
 
-function parseCapsuleOutput(stdout, cfg) {
-  try {
-    const out = String(stdout || '').trim();
-    if (!out) return '';
-    const parsed = JSON.parse(out);
-    const raw = (parsed && parsed.hookSpecificOutput && parsed.hookSpecificOutput.additionalContext) || '';
-    return compactCapsule(raw, 1100);
-  } catch (e) {
-    logError(cfg, 'capsule', String(e && e.message));
-    return '';
-  }
-}
-
-async function capsuleRunAsync(cfg, source, cwd) {
+async function capsuleRunAsync(cfg, source, cwd, logErr = null) {
   if (!cfg.vestigeBin || !fs.existsSync(cfg.vestigeBin)) return '';
   try {
-    const r = await spawnAsync(
-      cfg.vestigeBin,
-      ['--data-dir', cfg.dataDir, 'capsule', '--harness', 'claude-code', '--event', 'session-start'],
-      {
-        input: JSON.stringify({ source: source || 'startup', cwd: cwd || process.cwd() }),
-        timeoutMs: cfg.capsuleTimeoutMs,
-      }
-    );
-    return parseCapsuleOutput(r.stdout, cfg);
+    const r = await spawnAsync(cfg.vestigeBin, ['--data-dir', cfg.dataDir, 'capsule', '--harness', 'claude-code', '--event', 'session-start'], {
+      input: JSON.stringify({ source: source || 'startup', cwd: cwd || process.cwd() }), timeoutMs: cfg.capsuleTimeoutMs,
+    });
+    const out = String(r.stdout || '').trim();
+    if (!out) return '';
+    const parsed = JSON.parse(out);
+    return compactCapsule((parsed && parsed.hookSpecificOutput && parsed.hookSpecificOutput.additionalContext) || '', 1100);
   } catch (e) {
-    logError(cfg, 'capsule', String(e && e.message));
+    if (logErr) logErr(cfg, 'capsule', String(e && e.message));
     return '';
   }
 }
 
 async function openRpc(cfg, timeoutMs = 2000) {
-  const { rpc } = shim(cfg, 'memory.cjs');
+  const { controlRpc, rpc } = shim(cfg, 'memory.cjs');
   const mc = cfg.memCfg || {};
   if (!mc.binary) return null;
-  const baseArgs = Array.isArray(mc.binaryArgs) ? mc.binaryArgs : [];
-  const rpcArgs = baseArgs.includes('--control-plane') ? baseArgs : [...baseArgs, '--control-plane'];
-  const client = rpc(mc.binary, rpcArgs, timeoutMs, {
-    ...process.env,
-    VESTIGE_HTTP_ENABLED: '0',
-    VESTIGE_DASHBOARD_ENABLED: 'false',
-    VESTIGE_AUTOPILOT_ENABLED: '0',
-  });
+  const client = controlRpc
+    ? controlRpc(mc.binary, mc.binaryArgs, timeoutMs)
+    : rpc(mc.binary, [...(Array.isArray(mc.binaryArgs) ? mc.binaryArgs : []), '--control-plane'], timeoutMs, { ...process.env, VESTIGE_HTTP_ENABLED: '0', VESTIGE_DASHBOARD_ENABLED: 'false', VESTIGE_AUTOPILOT_ENABLED: '0' });
   await client.ready();
   return client;
 }
 
-async function intentionsStartContext(cfg, maxChars = 750) {
+async function intentionsStartContext(cfg, maxChars = 750, logErr = null) {
   let client = null;
   try {
-    client = await openRpc(cfg, Math.max(6000, cfg.memoryDeadlineMs || 7000));
+    client = await openRpc(cfg, Math.max(5000, cfg.memoryDeadlineMs || 6000));
     if (!client) return '';
     const [flat, portfolio] = await Promise.all([
       client.tool('session', { action: 'intention', params: { action: 'list', filter_status: 'active', limit: 8 } }).catch(() => null),
       client.tool('session', { action: 'intention', params: { action: 'graph', command: { action: 'portfolio' } } }).catch(() => null),
     ]);
     const lines = [];
-    const flatItems = (flat && Array.isArray(flat.intentions)) ? flat.intentions : [];
-    for (const item of flatItems) {
-      const id = item.id || 'int';
-      const prio = item.priority ? ` [${item.priority}]` : '';
-      const due = item.deadline ? ` (due ${String(item.deadline).slice(0, 10)})` : '';
+    for (const item of (flat && Array.isArray(flat.intentions)) ? flat.intentions : []) {
       const desc = String(item.description || item.content || '').replace(/\s+/g, ' ').trim().slice(0, 180);
-      if (desc) lines.push(`- ${id}${prio}${due}: ${desc}`);
+      if (desc) lines.push(`- ${item.id || 'int'}${item.priority ? ` [${item.priority}]` : ''}${item.deadline ? ` (due ${String(item.deadline).slice(0, 10)})` : ''}: ${desc}`);
     }
     const plans = (portfolio && portfolio.result && Array.isArray(portfolio.result.plans)) ? portfolio.result.plans : [];
-    const activePlans = plans.filter(p => p.lifecycle === 'active');
-    for (const p of activePlans.slice(0, 4)) {
-      const desc = String(p.description || '').replace(/\s+/g, ' ').trim().slice(0, 140);
-      lines.push(`- plan:${p.id} [${p.priority || 'normal'}/${p.readiness || 'ready'}]: ${desc}`);
+    for (const p of plans.filter(x => x.lifecycle === 'active').slice(0, 4)) {
+      lines.push(`- plan:${p.id} [${p.priority || 'normal'}/${p.readiness || 'ready'}]: ${String(p.description || '').replace(/\s+/g, ' ').trim().slice(0, 140)}`);
     }
     const pendingAttn = portfolio && portfolio.result && portfolio.result.attention && portfolio.result.attention.pending_count;
-    if (typeof pendingAttn === 'number' && pendingAttn > 0) {
-      lines.push(`- attention queue: ${pendingAttn} pending item(s)`);
-    }
+    if (typeof pendingAttn === 'number' && pendingAttn > 0) lines.push(`- attention queue: ${pendingAttn} pending item(s)`);
     if (!lines.length) return '';
     const body = `Active Intentions & Plans:\n${lines.join('\n')}`;
     return body.length > maxChars ? body.slice(0, maxChars - 3).trimEnd() + '...' : body;
   } catch (e) {
-    logError(cfg, 'intentions', String(e && e.message));
+    if (logErr) logErr(cfg, 'intentions', String(e && e.message));
     return '';
   } finally {
     if (client) try { client.close(); } catch {}
@@ -625,27 +431,29 @@ async function getLatestTimelineId(cfg) {
     client = await openRpc(cfg, 1500);
     if (!client) return null;
     const res = await client.tool('session', { action: 'status', view: 'timeline', limit: 1 });
-    const firstDay = res && Array.isArray(res.timeline) && res.timeline[0];
-    const firstMem = firstDay && Array.isArray(firstDay.memories) && firstDay.memories[0];
+    const firstMem = res && Array.isArray(res.timeline) && res.timeline[0] && Array.isArray(res.timeline[0].memories) && res.timeline[0].memories[0];
     return (firstMem && typeof firstMem.id === 'string') ? firstMem.id : null;
-  } catch {
-    return null;
-  } finally {
-    if (client) try { client.close(); } catch {}
-  }
+  } catch { return null; }
+  finally { if (client) try { client.close(); } catch {} }
+}
+
+function readTailLines(filePath, maxBytes) {
+  if (!filePath || !fs.existsSync(filePath)) return { lines: [], truncated: false };
+  const st = fs.statSync(filePath);
+  const len = Math.min(st.size, maxBytes);
+  if (len <= 0) return { lines: [], truncated: false };
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.alloc(len);
+  fs.readSync(fd, buf, 0, len, Math.max(0, st.size - len));
+  fs.closeSync(fd);
+  return { lines: buf.toString('utf8').split(/\r?\n/), truncated: st.size > len };
 }
 
 function extractMcpResponseFromTranscript(transcriptPath) {
-  if (!transcriptPath || !fs.existsSync(transcriptPath)) return null;
   try {
-    const st = fs.statSync(transcriptPath);
-    const len = Math.min(st.size, 65536);
-    const fd = fs.openSync(transcriptPath, 'r');
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, st.size - len);
-    fs.closeSync(fd);
-    const lines = buf.toString('utf8').split(/\r?\n/).filter(Boolean);
-    if (st.size > len && lines.length > 0) lines.shift();
+    const { lines: rawLines, truncated } = readTailLines(transcriptPath, 65536);
+    const lines = rawLines.filter(Boolean);
+    if (truncated && lines.length > 0) lines.shift();
     for (let i = lines.length - 1; i >= Math.max(0, lines.length - 6); i--) {
       let row;
       try { row = JSON.parse(lines[i]); } catch { continue; }
@@ -653,10 +461,7 @@ function extractMcpResponseFromTranscript(transcriptPath) {
         const contentLines = row.content.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
         for (let j = contentLines.length - 1; j >= 0; j--) {
           if (contentLines[j].startsWith('{')) {
-            try {
-              const obj = JSON.parse(contentLines[j]);
-              if (obj && typeof obj === 'object') return obj;
-            } catch {}
+            try { const obj = JSON.parse(contentLines[j]); if (obj && typeof obj === 'object') return obj; } catch {}
           }
         }
       }
@@ -670,69 +475,41 @@ function extractMcpResponseFromTranscript(transcriptPath) {
 }
 
 function extractContext(out) {
-  return (out && out.hookSpecificOutput && out.hookSpecificOutput.additionalContext) || '';
+  return (out && out.hookSpecificOutput && out.hookSpecificOutput.additionalContext)
+    || (out && out.additional_context) || (out && out.additionalContext) || '';
+}
+
+function dedupMidTurnInjection(finalBody, isMidTurn, s) {
+  if (!finalBody || !isMidTurn) return false;
+  const bodyHash = crypto.createHash('sha256').update(finalBody.replace(/\b[0-9a-f]{12,64}\b/gi, '<hex>')).digest('hex').slice(0, 12);
+  s.recentInjectHashes = Array.isArray(s.recentInjectHashes) ? s.recentInjectHashes : [];
+  if (s.recentInjectHashes.includes(bodyHash)) return bodyHash;
+  s.recentInjectHashes.push(bodyHash);
+  if (s.recentInjectHashes.length > 8) s.recentInjectHashes.shift();
+  return false;
 }
 
 const CONVERSATIONAL_STOPWORDS = new Set([
-  'a', 'about', 'actually', 'again', 'all', 'alright', 'already', 'also', 'am', 'an', 'and', 'any',
-  'anything', 'are', 'as', 'ask', 'asked', 'at', 'awesome', 'back', 'bad', 'be', 'because', 'been',
-  'bet', 'bro', 'broken', 'but', 'by', 'can', 'cant', 'check', 'cool', 'could', 'damn', 'day', 'did',
-  'didnt', 'do', 'does', 'doesnt', 'doing', 'done', 'dont', 'dou', 'dude', 'even', 'evening', 'ever',
-  'every', 'everything', 'feel', 'fine', 'fix', 'fixed', 'for', 'from', 'fuck', 'fucking', 'get',
-  'getting', 'go', 'going', 'good', 'got', 'great', 'haha', 'happen', 'happened', 'has', 'have',
-  'hello', 'help', 'here', 'hey', 'hi', 'him', 'his', 'how', 'hows', 'i', 'if', 'im', 'in', 'into',
-  'is', 'isnt', 'it', 'its', 'just', 'know', 'let', 'like', 'literally', 'lmao', 'lol', 'look',
-  'make', 'many', 'me', 'more', 'morning', 'most', 'much', 'my', 'nah', 'need', 'neon', 'never',
-  'nice', 'night', 'no', 'nope', 'not', 'now', 'of', 'oh', 'ok', 'okay', 'on', 'one', 'only', 'or',
-  'out', 'over', 'part', 'please', 'really', 'right', 'said', 'same', 'say', 'see', 'seriously',
-  'she', 'should', 'slide', 'so', 'some', 'something', 'sounds', 'still', 'stop', 'stuff', 'sup',
-  'supposed', 'sure', 'tell', 'than', 'thank', 'thanks', 'that', 'thats', 'the', 'their', 'them',
-  'then', 'there', 'these', 'they', 'thing', 'things', 'think', 'this', 'those', 'thought', 'thx',
-  'time', 'to', 'today', 'tonight', 'too', 'try', 'trying', 'ugh', 'under', 'up', 'us', 'very',
-  'wait', 'want', 'was', 'wasnt', 'way', 'we', 'well', 'were', 'what', 'whats', 'when', 'where',
-  'which', 'while', 'who', 'why', 'will', 'with', 'wont', 'work', 'working', 'would', 'wrong',
-  'wtf', 'yeah', 'yep', 'yes', 'yet', 'yo', 'you', 'your', 'youre',
+  'a','about','actually','again','all','alright','already','also','am','an','and','any','anything','are','as','ask','asked','at','awesome','back','bad','be','because','been','bet','bro','broken','but','by','can','cant','check','cool','could','damn','day','did','didnt','do','does','doesnt','doing','done','dont','dou','dude','even','evening','ever','every','everything','feel','fine','fix','fixed','for','from','fuck','fucking','get','getting','go','going','good','got','great','haha','happen','happened','has','have','hello','help','here','hey','hi','him','his','how','hows','i','if','im','in','into','is','isnt','it','its','just','know','let','like','literally','lmao','lol','look','make','many','me','more','morning','most','much','my','nah','need','neon','never','nice','night','no','nope','not','now','of','oh','ok','okay','on','one','only','or','out','over','part','please','really','right','said','same','say','see','seriously','she','should','slide','so','some','something','sounds','still','stop','stuff','sup','supposed','sure','tell','than','thank','thanks','that','thats','the','their','them','then','there','these','they','thing','things','think','this','those','thought','thx','time','to','today','tonight','too','try','trying','ugh','under','up','us','very','wait','want','was','wasnt','way','we','well','were','what','whats','when','where','which','while','who','why','will','with','wont','work','working','would','wrong','wtf','yeah','yep','yes','yet','yo','you','your','youre',
 ]);
 
 function shouldRecallForPrompt(rawPrompt) {
   const clean = String(rawPrompt || '').trim();
   if (!clean) return false;
-  // Explicit technical/handle/recall anchors always trigger Working Memory recall.
-  if (/\bmem-[0-9a-f]{8,}\b/i.test(clean)) return true;
-  if (/\b(?:OP|CC)-\d{3}\b/i.test(clean)) return true;
+  if (/\bmem-[0-9a-f]{8,}\b/i.test(clean) || /\b(?:OP|CC)-\d{3}\b/i.test(clean)) return true;
   if (/https?:\/\/|[\\/][\w.-]+\.[a-z]{1,6}\b|\b[\w-]+\.(?:rs|js|cjs|mjs|ts|tsx|py|json|toml|md|yml|yaml|sql|sh)\b/i.test(clean)) return true;
   if (/`[^`]+`|\b[a-z]+_[a-z0-9_]+\b|\b[a-z]+[A-Z][a-zA-Z0-9]+\b/.test(clean)) return true;
-  if (/\b(?:remember|recall|last time|earlier|previous|what did we|why did we|history|decision|invariant|architectur|benchmark|strata|reflex|operator|vestige|plugin|hook|hooks|doctor|backfill|mutex|deadlock|settlement|colab|gguf|seed)\b/i.test(clean)) {
-    return true;
-  }
-  const tokens = clean
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (tokens.length === 0) return false;
-  // Pure greetings / short conversational reactions stay 100% silent.
-  const domainTokens = tokens.filter(tok => tok.length >= 3 && !CONVERSATIONAL_STOPWORDS.has(tok));
-  return domainTokens.length > 0;
-}
-
-function readCompiledRulesSnapshot(cfg) {
-  return hardGates.readCompiledRulesSnapshot(cfg);
+  if (/\b(?:remember|recall|last time|earlier|previous|what did we|why did we|history|decision|invariant|architectur|benchmark|strata|reflex|operator|vestige|plugin|hook|hooks|doctor|backfill|mutex|deadlock|settlement|colab|gguf|seed)\b/i.test(clean)) return true;
+  const tokens = clean.toLowerCase().replace(/[^a-z0-9_-]+/g, ' ').trim().split(/\s+/).filter(Boolean);
+  return tokens.some(tok => tok.length >= 3 && !CONVERSATIONAL_STOPWORDS.has(tok));
 }
 
 function buildActiveLawHeader(snap, maxChars = 500) {
-  if (!snap || !Array.isArray(snap.rules) || snap.rules.length === 0) return '';
-  const sorted = snap.rules.slice().sort((a, b) => {
-    const ao = a.explicit_owner ? 1 : 0;
-    const bo = b.explicit_owner ? 1 : 0;
-    if (bo !== ao) return bo - ao;
-    return Number(b.created_at_ms || 0) - Number(a.created_at_ms || 0);
-  });
+  if (!snap || !Array.isArray(snap.rules) || !snap.rules.length) return '';
+  const sorted = snap.rules.slice().sort((a, b) => ((b.explicit_owner ? 1 : 0) - (a.explicit_owner ? 1 : 0)) || (Number(b.created_at_ms || 0) - Number(a.created_at_ms || 0)));
   let out = 'Active Vestige Rules (enforced O(1)):';
   for (const r of sorted) {
-    const summary = String(r.summary || '').slice(0, 84);
-    const line = `\n- [${r.source_memory_id || r.rule_id}] ${summary}`;
+    const line = `\n- [${r.source_memory_id || r.rule_id}] ${String(r.summary || '').slice(0, 84)}`;
     if (out.length + line.length > maxChars) break;
     out += line;
   }
@@ -740,39 +517,27 @@ function buildActiveLawHeader(snap, maxChars = 500) {
 }
 
 function extractTurnTopics(rawPrompt) {
-  const clean = String(rawPrompt || '').toLowerCase();
-  const tokens = clean.match(/[a-z0-9_/-]{4,}/g) || [];
   const out = [];
-  for (const tok of tokens) {
-    if (CONVERSATIONAL_STOPWORDS.has(tok)) continue;
-    if (/^\d+$/.test(tok)) continue;
-    if (!out.includes(tok)) out.push(tok);
-    if (out.length >= 4) break;
+  for (const tok of String(rawPrompt || '').toLowerCase().match(/[a-z0-9_/-]{4,}/g) || []) {
+    if (!CONVERSATIONAL_STOPWORDS.has(tok) && !/^\d+$/.test(tok) && !out.includes(tok)) {
+      out.push(tok);
+      if (out.length >= 4) break;
+    }
   }
   return out;
 }
 
 function readLastAssistantFromTranscript(transcriptPath) {
-  if (!transcriptPath || !fs.existsSync(transcriptPath)) return '';
   try {
-    const st = fs.statSync(transcriptPath);
-    const len = Math.min(st.size, 16384);
-    if (len <= 0) return '';
-    const fd = fs.openSync(transcriptPath, 'r');
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, Math.max(0, st.size - len));
-    fs.closeSync(fd);
-    const lines = buf.toString('utf8').split(/\r?\n/).reverse();
-    for (const raw of lines) {
-      const t = raw.trim();
+    const { lines } = readTailLines(transcriptPath, 16384);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const t = lines[i].trim();
       if (!t || !t.startsWith('{')) continue;
       try {
         const obj = JSON.parse(t);
-        const cand = obj.last_assistant_message
-          || obj.lastAssistantMessage
+        const cand = obj.last_assistant_message || obj.lastAssistantMessage
           || (obj.plannerResponse && (obj.plannerResponse.response || obj.plannerResponse.text))
-          || (obj.role === 'assistant' && typeof obj.content === 'string' ? obj.content : '')
-          || obj.response;
+          || (obj.role === 'assistant' && typeof obj.content === 'string' ? obj.content : '') || obj.response;
         if (typeof cand === 'string' && cand.trim()) return cand;
       } catch {}
     }
@@ -784,17 +549,12 @@ function buildWorkspaceMemoryPrompt(rawPrompt, _cwd, state) {
   const cleanRaw = String(rawPrompt || '').trim();
   if (!cleanRaw) return '';
   const parts = [cleanRaw.slice(0, 600)];
-  const domainTokens = (cleanRaw.toLowerCase().match(/[a-z0-9_-]{3,}/g) || [])
-    .filter(tok => !CONVERSATIONAL_STOPWORDS.has(tok));
+  const domainTokens = (cleanRaw.toLowerCase().match(/[a-z0-9_-]{3,}/g) || []).filter(tok => !CONVERSATIONAL_STOPWORDS.has(tok));
   if (domainTokens.length < 6 && state && Array.isArray(state.lastTurnTopics) && state.lastTurnTopics.length > 0) {
     parts.push(state.lastTurnTopics.slice(0, 4).join(' '));
   }
-  if (
-    state &&
-    typeof state.activeFailLock === 'string' &&
-    state.activeFailLock.trim() &&
-    /\b(?:error|fail|failed|failure|bug|broken|crash|panic|timeout|denied|blocked)\b/i.test(cleanRaw)
-  ) {
+  if (state && typeof state.activeFailLock === 'string' && state.activeFailLock.trim()
+      && /\b(?:error|fail|failed|failure|bug|broken|crash|panic|timeout|denied|blocked)\b/i.test(cleanRaw)) {
     parts.push(`error: ${state.activeFailLock.trim().slice(0, 140)}`);
   }
   return parts.join(' | ').trim();
@@ -802,49 +562,34 @@ function buildWorkspaceMemoryPrompt(rawPrompt, _cwd, state) {
 
 function compactContext(text, seenGhost = null, maxChars = 1500, shownIds = null, pinnedOpts = null) {
   if (!text) return '';
-  const seenBackfill = new Set();
-  const seenLines = new Set();
-  const pinnedIdsInPass = new Set();
+  const HDR = "Vestige memory summaries (call recall(handle='<id>') for full text):";
+  const seenBackfill = new Set(), seenLines = new Set(), pinnedIdsInPass = new Set();
   const ghostSet = seenGhost ? new Set(seenGhost) : null;
   const shownSet = Array.isArray(shownIds) ? new Set(shownIds) : null;
   const out = [];
   const curTurn = Number((pinnedOpts && pinnedOpts.currentTurn) || 0);
-  const pinnedTurns = (pinnedOpts && pinnedOpts.shownPinnedTurns && typeof pinnedOpts.shownPinnedTurns === 'object')
-    ? pinnedOpts.shownPinnedTurns
-    : null;
-  const ruleMemIds = (pinnedOpts && pinnedOpts.ruleMemoryIds instanceof Set)
-    ? pinnedOpts.ruleMemoryIds
-    : new Set();
+  const pinnedTurns = (pinnedOpts && pinnedOpts.shownPinnedTurns && typeof pinnedOpts.shownPinnedTurns === 'object') ? pinnedOpts.shownPinnedTurns : null;
+  const ruleMemIds = (pinnedOpts && pinnedOpts.ruleMemoryIds instanceof Set) ? pinnedOpts.ruleMemoryIds : new Set();
   const forcePinned = Boolean(pinnedOpts && pinnedOpts.forceSurfacePinned);
   const isPinnedExempt = (id, ents = [], lineStr = '') => {
     if (pinnedIdsInPass.has(id) || ruleMemIds.has(id)) return true;
-    if (ents.includes('pinned') || ents.includes('owner-directive') || ents.includes('standing-rule') || ents.includes('writing-style')) {
-      pinnedIdsInPass.add(id);
-      return true;
-    }
-    if (/\b(?:pinned|owner-directive|standing-rule)\b/i.test(lineStr)) {
+    if (ents.some(e => ['pinned', 'owner-directive', 'standing-rule', 'writing-style'].includes(e)) || /\b(?:pinned|owner-directive|standing-rule)\b/i.test(lineStr)) {
       pinnedIdsInPass.add(id);
       return true;
     }
     return false;
   };
-  const shouldSkipMemory = (id, ents = [], lineStr = '') => {
-    if (isPinnedExempt(id, ents, lineStr)) {
-      if (forcePinned || !pinnedTurns) return false;
-      const last = pinnedTurns[id];
-      return typeof last === 'number' && (curTurn - last) < 4;
-    }
-    return Boolean(shownSet && shownSet.has(id));
-  };
+  const shouldSkipMemory = (id, ents = [], lineStr = '') => isPinnedExempt(id, ents, lineStr)
+    ? (!forcePinned && pinnedTurns ? (typeof pinnedTurns[id] === 'number' && (curTurn - pinnedTurns[id]) < 4) : false)
+    : Boolean(shownSet && shownSet.has(id));
+
   for (const rawLine of String(text).split(/\r?\n/)) {
     const line = rawLine.trim();
-    if (!line) continue;
+    if (!line || line.startsWith('Save new durable facts using remember')) continue;
     if (line.startsWith('Vestige local memory candidates.')) {
-      const hdr = "Vestige memory summaries (call recall(handle='<id>') for full text):";
-      if (!seenLines.has(hdr)) { seenLines.add(hdr); out.push(hdr); }
+      if (!seenLines.has(HDR)) { seenLines.add(HDR); out.push(HDR); }
       continue;
     }
-    if (line.startsWith('Save new durable facts using remember')) continue;
     if (line.startsWith('Came back: ')) {
       const m = /^Came back:\s*(mem-[0-9a-f]+)/i.exec(line);
       if (m && seenBackfill.has(m[1])) continue;
@@ -853,8 +598,7 @@ function compactContext(text, seenGhost = null, maxChars = 1500, shownIds = null
     if (line.startsWith('GhostLink: compose ') && ghostSet) {
       const key = crypto.createHash('sha256').update(line).digest('hex').slice(0, 12);
       if (ghostSet.has(key)) continue;
-      ghostSet.add(key);
-      seenGhost.push(key);
+      ghostSet.add(key); seenGhost.push(key);
       if (seenGhost.length > 24) ghostSet.delete(seenGhost.shift());
     }
     if (line.startsWith('{')) {
@@ -867,122 +611,70 @@ function compactContext(text, seenGhost = null, maxChars = 1500, shownIds = null
           const whyStr = String(obj.reason || '').trim();
           const whyClean = whyStr.length > 180 ? whyStr.slice(0, 177).trimEnd() + '...' : whyStr;
           const rsbLine = `- [RSB Backfill ${obj.backfill_receipt}] ${obj.memory_id}${whyClean ? ': ' + whyClean : ''}`;
-          if (!seenLines.has(rsbLine)) {
-            seenLines.add(rsbLine);
-            out.push(rsbLine);
-          }
+          if (!seenLines.has(rsbLine)) { seenLines.add(rsbLine); out.push(rsbLine); }
           continue;
         }
         if (obj.id && typeof obj.text === 'string') {
           const ents = Array.isArray(obj.entities) ? obj.entities.map(String) : [];
-          // Drop stale auto-hook prose scrapes unless explicitly pinned.
-          if (ents.includes('auto-hook') && !ents.includes('pinned')) continue;
-          // Delta-only session dedup for regular records; pinned/owner-directives re-surface on cooldown.
-          if (shouldSkipMemory(obj.id, ents, obj.text)) continue;
-          const dateStr = obj.date ? ` [${obj.date}]` : '';
+          if ((ents.includes('auto-hook') && !ents.includes('pinned')) || shouldSkipMemory(obj.id, ents, obj.text)) continue;
           const cleanText = obj.text.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
-          // Preserve whole decision/rule clarity up to 650 chars instead of 200-char mangling.
           const summary = cleanText.length > 650 ? cleanText.slice(0, 647).trimEnd() + '...' : cleanText;
-          let entityStr = '';
-          if (ents.length) {
-            const entClean = ents.slice(0, 3).map(e => e.replace(/^file:|^tag:|^commit:/, '')).join(', ');
-            entityStr = ` (${entClean})`;
-          }
-          const bullet = `- ${obj.id}${dateStr}: ${summary}${entityStr}`;
-          if (!seenLines.has(bullet)) {
-            seenLines.add(bullet);
-            out.push(bullet);
-          }
+          const entityStr = ents.length ? ` (${ents.slice(0, 3).map(e => e.replace(/^file:|^tag:|^commit:/, '')).join(', ')})` : '';
+          const bullet = `- ${obj.id}${obj.date ? ` [${obj.date}]` : ''}: ${summary}${entityStr}`;
+          if (!seenLines.has(bullet)) { seenLines.add(bullet); out.push(bullet); }
           continue;
         }
       } catch {}
     }
     const clipped = line.length > 520 ? line.slice(0, 517).trimEnd() + '...' : line;
-    if (seenLines.has(clipped)) continue;
-    seenLines.add(clipped);
-    out.push(clipped);
+    if (!seenLines.has(clipped)) { seenLines.add(clipped); out.push(clipped); }
   }
-  while (out.length && out[out.length - 1] === "Vestige memory summaries (call recall(handle='<id>') for full text):") {
-    out.pop();
-  }
+  while (out.length && out[out.length - 1] === HDR) out.pop();
   let currentLen = 0;
   const packed = [];
   for (const line of out) {
     const nextLen = (packed.length > 0 ? 1 : 0) + line.length;
-    if (packed.length > 0 && currentLen + nextLen > maxChars) {
-      continue;
-    }
+    if (packed.length > 0 && currentLen + nextLen > maxChars) continue;
     packed.push(line);
     currentLen += nextLen;
     const m = /\b(mem-[0-9a-f]{16})\b/i.exec(line);
     if (m) {
-      if (isPinnedExempt(m[1], [], line)) {
-        if (pinnedTurns) pinnedTurns[m[1]] = curTurn;
-      } else if (shownSet && !shownSet.has(m[1])) {
-        shownSet.add(m[1]);
-        shownIds.push(m[1]);
-        if (shownIds.length > 128) shownSet.delete(shownIds.shift());
-      }
+      if (isPinnedExempt(m[1], [], line)) { if (pinnedTurns) pinnedTurns[m[1]] = curTurn; }
+      else if (shownSet && !shownSet.has(m[1])) { shownSet.add(m[1]); shownIds.push(m[1]); if (shownIds.length > 128) shownSet.delete(shownIds.shift()); }
     }
   }
-  while (packed.length && packed[packed.length - 1] === "Vestige memory summaries (call recall(handle='<id>') for full text):") {
-    packed.pop();
-  }
+  while (packed.length && packed[packed.length - 1] === HDR) packed.pop();
   return packed.join('\n');
 }
 
 async function memoryContext(cfg, payload, hookEvent, maxChars = 1500, shownIds = null, pinnedOpts = null) {
   if (!cfg.memoryConfig || !fs.existsSync(cfg.memoryConfig)) return '';
   try {
-    const memory = shim(cfg, 'memory.cjs');
-    const out = await memory.run({
-      event: hookEvent,
-      client: 'antigravity',
-      configFile: cfg.memoryConfig,
-      input: payload,
-      deadlineMs: cfg.memoryDeadlineMs,
+    const out = await shim(cfg, 'memory.cjs').run({
+      event: hookEvent, client: 'antigravity', configFile: cfg.memoryConfig, input: payload, deadlineMs: cfg.memoryDeadlineMs,
     });
     const raw = (out && out.hookSpecificOutput && out.hookSpecificOutput.additionalContext) || '';
     if (!raw && ['session', 'prompt'].includes(hookEvent)) {
       const errPath = path.join(process.env.PLUGIN_DATA || path.dirname(cfg.memoryConfig), 'errors.log');
-      if (fs.existsSync(errPath)) {
-        const st = fs.statSync(errPath);
-        if (Date.now() - st.mtimeMs < 3000) {
-          const tail = fs.readFileSync(errPath, 'utf8').trim().split(/\r?\n/).pop() || '';
-          if (tail && tail.includes(` ${hookEvent}:`)) {
-            logError(cfg, `memory-${hookEvent}`, tail.slice(-180));
-          }
-        }
+      if (fs.existsSync(errPath) && (Date.now() - fs.statSync(errPath).mtimeMs < 3000)) {
+        const tail = fs.readFileSync(errPath, 'utf8').trim().split(/\r?\n/).pop() || '';
+        if (tail && tail.includes(` ${hookEvent}:`)) logError(cfg, `memory-${hookEvent}`, tail.slice(-180));
       }
     }
     return compactContext(raw, null, maxChars, shownIds, pinnedOpts);
   } catch (e) {
-    const msg = String((e && e.message) || e);
-    logError(cfg, `memory-${hookEvent}`, msg);
+    logError(cfg, `memory-${hookEvent}`, String((e && e.message) || e));
     return '';
   }
 }
 
-function turnState(session) {
-  return hardGates.createTurnState(STATE_DIR, session);
-}
-
 function readServerToolEvent(cfg, toolShort, lastConsumedTs = 0) {
   try {
-    const dataDir = cfg && cfg.dataDir;
-    if (!dataDir) return null;
-    const evPath = path.join(dataDir, 'reflex', 'tool-events.jsonl');
-    if (!fs.existsSync(evPath)) return null;
-    const stat = fs.statSync(evPath);
-    const start = Math.max(0, stat.size - 16384);
-    const fd = fs.openSync(evPath, 'r');
-    const buf = Buffer.alloc(stat.size - start);
-    fs.readSync(fd, buf, 0, buf.length, start);
-    fs.closeSync(fd);
-    const lines = buf.toString('utf8').split(/\r?\n/).reverse();
+    if (!cfg || !cfg.dataDir) return null;
+    const { lines } = readTailLines(path.join(cfg.dataDir, 'reflex', 'tool-events.jsonl'), 16384);
     const minTs = Math.max(Number(lastConsumedTs || 0), Date.now() - 25000);
-    for (const raw of lines) {
-      const s = raw.trim();
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const s = lines[i].trim();
       if (!s) continue;
       let obj;
       try { obj = JSON.parse(s); } catch { continue; }
@@ -991,234 +683,85 @@ function readServerToolEvent(cfg, toolShort, lastConsumedTs = 0) {
       return obj;
     }
   } catch (evErr) {
-    if (process.env.VESTIGE_DEBUG_HOOK === '1' && evErr) {
-      log(cfg, { toolEvErr: evErr.message || String(evErr) });
-    }
+    if (process.env.VESTIGE_DEBUG_HOOK === '1' && evErr) log(cfg, { toolEvErr: evErr.message || String(evErr) });
   }
   return null;
 }
 
-function isShellSourceMutation(cmd) {
-  return hardGates.isShellSourceMutation(cmd);
-}
-
-function isShellBlindRead(cmd) {
-  return hardGates.isShellBlindRead(cmd);
-}
-
-const {
-  SENSITIVE_READ_RE,
-  SENSITIVE_EDIT_RE,
-  STEGO_INJECTION_RE,
-  VERIFY_CMD_RE,
-} = hardGates;
-
-// ---------------------------------------------------------------- handlers
 async function preToolUse(cfg, input) {
   const payload = toClaudePayload(input, 'PreToolUse');
-  const deny = (reason) => {
-    log(cfg, { tool: payload.tool_name, decision: 'deny', reason: reason.slice(0, 400) });
-    return { decision: 'deny', reason };
-  };
+  const deny = (reason) => { log(cfg, { tool: payload.tool_name, decision: 'deny', reason: reason.slice(0, 400) }); return { decision: 'deny', reason }; };
   const sessionState = payload.session_id ? turnState(payload.session_id) : null;
   const hasFailLock = Boolean(sessionState && sessionState.s.activeFailLock);
-  const completedTools = (sessionState && Array.isArray(sessionState.s.completedToolsThisTurn))
-    ? sessionState.s.completedToolsThisTurn
-    : [];
+  const completedTools = (sessionState && Array.isArray(sessionState.s.completedToolsThisTurn)) ? sessionState.s.completedToolsThisTurn : [];
 
-  // Shared pre-tool hard gates: MEM-RULE ToolOrder, OP-TRIFECTA-EGRESS, strict CAUSAL-FIRST, and OP-NO-POLL-OR-BLOAT.
-  // Search tools (Grep, Glob, grep_search, find_by_name, list_dir) allow 0 shots before causal_walk.
-  // Bounded Read allows 1 pre-walk slice (0 when an active failure lock is open); recall never unlocks exploration.
   const preHardGate = hardGates.evaluatePreToolHardGates({
-    cfg,
-    sessionState,
-    toolName: payload.tool_name,
-    toolInput: payload.tool_input,
+    cfg, sessionState, toolName: payload.tool_name, toolInput: payload.tool_input,
     command: (payload.tool_input && payload.tool_input.command) || '',
     filePath: (payload.tool_input && payload.tool_input.file_path) || '',
-    cwd: payload.cwd,
-    artifactDir: payload.artifact_dir,
-    compiledSnap: readCompiledRulesSnapshot(cfg),
+    cwd: payload.cwd, artifactDir: payload.artifact_dir, compiledSnap: readCompiledRulesSnapshot(cfg),
   });
-  if (preHardGate.deny) {
-    return deny(preHardGate.reason);
-  }
-  const hasSubagentCtx = Boolean(
-    (payload.agent_id && String(payload.agent_id).trim())
-    || (process.env.VESTIGE_PASSPORT && String(process.env.VESTIGE_PASSPORT).trim())
-  );
-  if (preHardGate.fastAllow && !hasSubagentCtx) {
-    return { decision: 'allow' };
-  }
+  if (preHardGate.deny) return deny(preHardGate.reason);
+  const hasSubagentCtx = Boolean((payload.agent_id && String(payload.agent_id).trim()) || (process.env.VESTIGE_PASSPORT && String(process.env.VESTIGE_PASSPORT).trim()));
+  if (preHardGate.fastAllow && !hasSubagentCtx) return { decision: 'allow' };
 
   if (cfg.gate) {
-    let r;
-    const gateInput = JSON.stringify({ ...payload, completed_tools: completedTools });
     if (cfg.gate === 'native') {
-      const hookBin = resolveFastHookBin(cfg);
-      const bin = hookBin || cfg.vestigeBin;
+      const bin = resolveFastHookBin(cfg) || cfg.vestigeBin;
       if (!bin || !fs.existsSync(bin)) {
         return deny(`Native Vestige gate binary missing at ${bin || 'vestige'}. Fail-closed: a missing gate is never permission to run.`);
       }
-      const gateArgs = hookBin
-        ? ['gate', '--source', 'antigravity', ...(cfg.dataDir ? ['--data-dir', cfg.dataDir] : [])]
-        : ['gate', 'hook', '--source', 'antigravity'];
-      const gateEnv = {
-        ...resolveExtraDataDirsEnv(cfg),
-        ...(cfg.dataDir && !process.env.VESTIGE_DATA_DIR ? { VESTIGE_DATA_DIR: cfg.dataDir } : {}),
-      };
-      r = spawnSync(bin, gateArgs, {
-        input: gateInput,
-        encoding: 'utf8',
-        timeout: cfg.gateTimeoutMs,
-        maxBuffer: 1024 * 1024,
-        env: gateEnv,
-        windowsHide: true,
-      });
-      // Escalate to LocalSeedGuardProvider (`vestige gate hook`) when VESTIGE_SEED_URL is active and thin `vestige-hook` allowed.
-      const seedBin = resolveSeedGateBin(cfg);
-      if (!r.error && r.status === 0 && hookBin && process.env.VESTIGE_SEED_URL && String(process.env.VESTIGE_SEED_URL).trim() && seedBin) {
-        r = spawnSync(seedBin, ['gate', 'hook', '--source', 'antigravity', '--no-receipt'], {
-          input: gateInput,
-          encoding: 'utf8',
-          timeout: cfg.gateTimeoutMs,
-          maxBuffer: 1024 * 1024,
-          env: gateEnv,
-          windowsHide: true,
-        });
-      }
-    } else {
-      if (!fs.existsSync(cfg.gate)) {
-        return deny(`Operator gate missing at ${cfg.gate}. Fail-closed: a missing gate is never permission to run.`);
-      }
-      r = spawnSync(cfg.python, ['-I', cfg.gate, 'hook', '--source', 'antigravity'], {
-        input: gateInput,
-        encoding: 'utf8',
-        timeout: cfg.gateTimeoutMs,
-        maxBuffer: 1024 * 1024,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-        windowsHide: true,
-      });
     }
-    const stderr = String(r.stderr || '').trim();
-    if (r.error) return deny(`Operator gate did not answer (${r.error.code || r.error.message}). Fail-closed.`);
-    if (r.status !== 0) {
-      const ruleMatch = /\b(OP-[A-Z0-9-]+|MEM-RULE)\b/.exec(stderr);
-      const ruleId = ruleMatch ? ruleMatch[1] : 'OP-STOP';
-      if (sessionState && ruleId !== 'MEM-RULE') {
-        sessionState.s.pendingOperatorStop = { rule: ruleId, tool: payload.tool_name, ts: Date.now() };
-        sessionState.save(sessionState.s);
-      }
-      const msg = stderr || `Operator gate exited ${r.status}. Fail-closed.`;
-      if (ruleId === 'MEM-RULE') {
-        return deny(msg);
-      }
-      return deny(`${msg}\nNext required step: call recall(query="op-receipt") or causal_walk(...) to inspect the stop receipt before proposing a compliant alternative.`);
-    }
+    const gateRes = runOperatorGate(cfg, payload, completedTools, 'antigravity', sessionState);
+    if (gateRes.deny) return deny(gateRes.reason);
   }
 
   const bashCmd = payload.tool_name === 'Bash' ? String((payload.tool_input && payload.tool_input.command) || '') : '';
   const postPolicy = hardGates.evaluatePostGateBridgePolicy({
-    cfg,
-    sessionState,
-    toolName: payload.tool_name,
-    toolInput: payload.tool_input,
-    command: bashCmd,
-    filePath: (payload.tool_input && payload.tool_input.file_path) || '',
-    artifactDir: payload.artifact_dir,
-    hasFailLock,
+    cfg, sessionState, toolName: payload.tool_name, toolInput: payload.tool_input,
+    command: bashCmd, filePath: (payload.tool_input && payload.tool_input.file_path) || '',
+    artifactDir: payload.artifact_dir, hasFailLock,
   });
-  if (postPolicy.deny) {
-    return deny(postPolicy.reason);
-  }
+  if (postPolicy.deny) return deny(postPolicy.reason);
   const { isSourceEdit, subagentOverwrite } = postPolicy;
 
-  // Snapshot latest timeline ID BEFORE remember/curate executes so postToolUse never forges a stale ID on failure.
   if (sessionState && /^mcp__vestige__(?:remember|curate)$/i.test(String(payload.tool_name || ''))) {
-    const beforeId = await getLatestTimelineId(cfg);
-    sessionState.s.preWriteId = beforeId || '__EMPTY_TIMELINE__';
+    sessionState.s.preWriteId = (await getLatestTimelineId(cfg)) || '__EMPTY_TIMELINE__';
     sessionState.save(sessionState.s);
   }
 
   const rfxPayload = normalizePayloadForReflex(payload);
-  if (rfxPayload === null) {
-    return { decision: 'allow' };
-  }
+  if (rfxPayload === null) return { decision: 'allow' };
   rfxPayload.completed_tools = completedTools;
   const rfxOut = await reflexRun(cfg, rfxPayload, 'PreToolUse');
   const hso = (rfxOut && rfxOut.hookSpecificOutput) || {};
-  if (hso.permissionDecision === 'deny') {
-    return deny(hso.permissionDecisionReason || 'Vestige Reflex denied this call.');
-  }
-  // Fail-closed if Reflex timed out on any guarded mutation, deploy/publish command, commit, or failure-locked call.
-  const isDeployOrPublishShell = payload.tool_name === 'Bash' && /\b(?:deploy|publish|git\s+push|gh\s+(?:pr|issue)\s+(?:create|edit)|cargo\s+publish|npm\s+publish)\b/i.test(bashCmd);
-  if (rfxOut && rfxOut._reflexFailed && (
-    isSourceEdit
-    || isDeployOrPublishShell
-    || (hasFailLock && (isSourceEdit || payload.tool_name === 'Bash' || payload.tool_name === 'Read'))
-    || (payload.tool_name === 'Bash' && isGitCommitCommand(bashCmd))
-  )) {
-    return deny(
-      `Vestige Hard Gate [FAIL-CLOSED]: Reflex timed out (${rfxOut._reflexError}) on a guarded call${hasFailLock ? ` while failure lock (${sessionState.s.activeFailLock}) is open` : ''}. Call causal_walk(...) first.`
-    );
-  }
+  if (hso.permissionDecision === 'deny') return deny(hso.permissionDecisionReason || 'Vestige Reflex denied this call.');
 
-  // Shared post-reflex BOOT, INTENTION, PRECEDENT, and fail-locked causal-first gates.
+  const rfxTimeoutDeny = hardGates.checkReflexTimeoutDeny(rfxOut, payload.tool_name, bashCmd, isSourceEdit, hasFailLock, sessionState);
+  if (rfxTimeoutDeny) return deny(rfxTimeoutDeny);
+
   const mutGate = hardGates.evaluatePostReflexMutationGates({
-    sessionState,
-    toolName: payload.tool_name,
-    toolInput: payload.tool_input,
-    command: bashCmd,
-    filePath: (payload.tool_input && payload.tool_input.file_path) || '',
-    cwd: payload.cwd,
-    isSourceEdit,
+    sessionState, toolName: payload.tool_name, toolInput: payload.tool_input,
+    command: bashCmd, filePath: (payload.tool_input && payload.tool_input.file_path) || '', cwd: payload.cwd, isSourceEdit,
   });
-  if (mutGate.deny) {
-    return deny(mutGate.reason);
-  }
+  if (mutGate.deny) return deny(mutGate.reason);
 
-  // Upgrade any Chesterton's Fence / Labile anchor notice into a hard causal_walk-only PreToolUse deny (zero passive whispers).
-  const ctx = extractContext(rfxOut);
-  if (ctx && isSourceEdit && sessionState) {
-    const fencedSet = new Set(Array.isArray(sessionState.s.fencedFiles) ? sessionState.s.fencedFiles : []);
-    for (const raw of ctx.split(/\r?\n/)) {
-      const line = raw.trim();
-      const fenceMatch = /^(?:Chesterton's Fence|Anchor Watch)\b[^`]*`([^`]+)`/i.exec(line);
-      if (fenceMatch) {
-        const norm = normalizePathForReflex(fenceMatch[1], payload.cwd);
-        if (norm && !fencedSet.has(norm)) {
-          return deny(
-            `Vestige Hard Gate [FENCE/LABILE]: ${line} Run causal_walk(action="fence", ...) on \`${norm}\` before editing.`
-          );
-        }
-      }
-    }
-  }
+  const fenceDeny = hardGates.checkFenceContextDeny(extractContext(rfxOut), isSourceEdit, sessionState, payload.cwd);
+  if (fenceDeny) return deny(fenceDeny);
 
   log(cfg, { tool: payload.tool_name, decision: 'allow' });
   const rawCallName = String((input.toolCall && input.toolCall.name) || '');
   if (hso.updatedInput && rawCallName.toLowerCase() === 'call_mcp_tool') {
-    return {
-      decision: 'allow',
-      overwrite: {
-        ...((input.toolCall && input.toolCall.args) || {}),
-        Arguments: hso.updatedInput,
-      },
-    };
+    return { decision: 'allow', overwrite: { ...((input.toolCall && input.toolCall.args) || {}), Arguments: hso.updatedInput } };
   }
   if (hso.updatedInput && (/^mcp_vestige/i.test(rawCallName) || payload.tool_name === 'invoke_subagent')) {
-    const merged = subagentOverwrite ? { ...hso.updatedInput, ...subagentOverwrite } : hso.updatedInput;
-    return { decision: 'allow', overwrite: merged };
+    return { decision: 'allow', overwrite: subagentOverwrite ? { ...hso.updatedInput, ...subagentOverwrite } : hso.updatedInput };
   }
-  if (subagentOverwrite) {
-    return { decision: 'allow', overwrite: subagentOverwrite };
-  }
-  return { decision: 'allow' };
+  return subagentOverwrite ? { decision: 'allow', overwrite: subagentOverwrite } : { decision: 'allow' };
 }
 
 function extractCommandResultText(input) {
-  const candidates = [input.toolResult, input.output, input.response, input.result];
-  for (const c of candidates) {
+  for (const c of [input.toolResult, input.output, input.response, input.result]) {
     if (typeof c === 'string' && c.trim()) return c;
     if (c && typeof c === 'object') {
       const combined = [c.stdout, c.stderr, c.output, c.text, c.message].filter(x => typeof x === 'string' && x.trim()).join('\n');
@@ -1230,14 +773,11 @@ function extractCommandResultText(input) {
 
 async function postToolUse(cfg, input) {
   const payload = toClaudePayload(input, 'PostToolUse');
-  const errStr = typeof input.error === 'string'
-    ? input.error
-    : (input.error && typeof input.error === 'object' ? String(input.error.message || JSON.stringify(input.error)) : '');
+  const errStr = typeof input.error === 'string' ? input.error : (input.error && typeof input.error === 'object' ? String(input.error.message || JSON.stringify(input.error)) : '');
   const resultText = extractCommandResultText(input);
   const exitMatch = /Command exited with code (\d+)/i.exec(resultText);
   const parsedExit = exitMatch ? Number(exitMatch[1]) : 0;
-  const bgTaskFailed = payload.tool_name === 'manage_task'
-    && (parsedExit !== 0 || /Status:\s*(?:FAILED|ERROR)\b|exit(?:_code|ed with code)\s*[:=]?\s*[1-9]\d*/i.test(resultText));
+  const bgTaskFailed = payload.tool_name === 'manage_task' && (parsedExit !== 0 || /Status:\s*(?:FAILED|ERROR)\b|exit(?:_code|ed with code)\s*[:=]?\s*[1-9]\d*/i.test(resultText));
   let failed = Boolean(errStr.trim()) || parsedExit !== 0 || bgTaskFailed;
   payload.tool_response = failed
     ? { exit_code: parsedExit || 1, stderr: errStr || resultText.slice(0, 2000), stdout: resultText.slice(0, 2000) }
@@ -1245,16 +785,13 @@ async function postToolUse(cfg, input) {
   if (failed) payload.error = errStr || (parsedExit ? `Command exited with code ${parsedExit}` : 'Background task failed');
 
   const toolStr = String(payload.tool_name || '');
+  const sessionState = payload.session_id ? turnState(payload.session_id) : null;
+
   if (!failed && /^mcp__vestige__/i.test(toolStr)) {
-    const toolShort = toolStr.replace(/^mcp__vestige__/i, '');
-    const tPre = payload.session_id ? turnState(payload.session_id) : null;
-    const srvEv = readServerToolEvent(cfg, toolShort, tPre ? Number(tPre.s.lastServerEventTs || 0) : 0);
+    const srvEv = readServerToolEvent(cfg, toolStr.replace(/^mcp__vestige__/i, ''), sessionState ? Number(sessionState.s.lastServerEventTs || 0) : 0);
     let mcpObj = null;
     if (srvEv) {
-      if (tPre) {
-        tPre.s.lastServerEventTs = Number(srvEv.ts_ms || Date.now());
-        tPre.save(tPre.s);
-      }
+      if (sessionState) sessionState.s.lastServerEventTs = Number(srvEv.ts_ms || Date.now());
       mcpObj = {
         ...(srvEv.ok ? { exit_code: 0, success: true } : { exit_code: 1, isError: true, error: srvEv.error || 'MCP tool error' }),
         ...(srvEv.nodeId ? { nodeId: srvEv.nodeId } : {}),
@@ -1268,325 +805,37 @@ async function postToolUse(cfg, input) {
       if (!mcpObj && resultText && resultText.trim().startsWith('{')) {
         try {
           const parsed = JSON.parse(resultText.trim());
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            mcpObj = parsed;
-          }
-        } catch (err) {
-          logError(cfg, 'post-tool-json', err.message);
-        }
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) mcpObj = parsed;
+        } catch (err) { logError(cfg, 'post-tool-json', err.message); }
       }
     }
-    const mcpFailed = Boolean(
-      mcpObj && (
-        mcpObj.isError === true
-        || (typeof mcpObj.error === 'string' && mcpObj.error.trim())
-        || (mcpObj.error && typeof mcpObj.error === 'object')
-      )
-    );
-    if (mcpObj) {
-      payload.tool_response = mcpFailed
-        ? { ...mcpObj, exit_code: 1 }
-        : { exit_code: 0, ...mcpObj };
-    }
+    const mcpFailed = Boolean(mcpObj && (mcpObj.isError === true || (typeof mcpObj.error === 'string' && mcpObj.error.trim()) || (mcpObj.error && typeof mcpObj.error === 'object')));
+    if (mcpObj) payload.tool_response = mcpFailed ? { ...mcpObj, exit_code: 1 } : { exit_code: 0, ...mcpObj };
     if (mcpFailed) {
       failed = true;
       payload.error = typeof mcpObj.error === 'string' ? mcpObj.error : JSON.stringify(mcpObj.error || 'MCP tool error');
-    }
-    if (!mcpFailed && payload.session_id) {
-      const tVest = turnState(payload.session_id);
-      tVest.s.everCalledVestige = true;
-      tVest.s.sessionBlindReadsWithoutVestige = 0;
-      tVest.s.completedToolsThisTurn = Array.isArray(tVest.s.completedToolsThisTurn) ? tVest.s.completedToolsThisTurn : [];
-      if (!tVest.s.completedToolsThisTurn.includes(toolStr)) {
-        tVest.s.completedToolsThisTurn.push(toolStr);
-      }
-      tVest.save(tVest.s);
-    }
-    if (!mcpFailed && /^mcp__vestige__session$/i.test(toolStr) && payload.session_id) {
-      const t = turnState(payload.session_id);
-      const act = String((payload.tool_input && payload.tool_input.action) || '');
-      const subAct = String((payload.tool_input && payload.tool_input.params && payload.tool_input.params.action) || '');
-      if (!/^status$/i.test(act)) {
-        t.s.sessionBooted = true;
-      }
-      if (/intention/i.test(act) && !/list|status|get/i.test(act) && !/^(?:list|status|get)$/i.test(subAct)) {
-        t.s.hasActiveIntention = true;
-      }
-      t.save(t.s);
-    }
-    if (!mcpFailed && /^mcp__vestige__causal_walk$/i.test(toolStr) && payload.session_id) {
-      const t = turnState(payload.session_id);
-      const fenced = Array.isArray(t.s.fencedFiles) ? t.s.fencedFiles : [];
-      const fencedSet = new Set(fenced);
-      const inp = payload.tool_input || {};
-      const cand = []
-        .concat(typeof inp.file === 'string' ? [inp.file] : [])
-        .concat(typeof inp.from_handle === 'string' ? [inp.from_handle] : [])
-        .concat(Array.isArray(inp.files) ? inp.files : [])
-        .concat(Array.isArray(inp.targets) ? inp.targets : [])
-        .concat(Array.isArray(inp.start_points) ? inp.start_points.filter(x => typeof x === 'string') : []);
-      for (const rawF of cand) {
-        if (typeof rawF !== 'string') continue;
-        const norm = normalizePathForReflex(rawF, payload.cwd);
-        if (norm && !fencedSet.has(norm)) {
-          fencedSet.add(norm);
-          fenced.push(norm);
-          if (fenced.length > 64) fencedSet.delete(fenced.shift());
-        }
-      }
-      t.s.fencedFiles = fenced;
-      t.s.lastWalkAt = Date.now();
-      t.s.causalWalkedThisTurn = true;
-      t.s.sessionBooted = true;
-      t.s.blindReadsThisTurn = 0;
-      if (t.s.pendingOperatorStop) delete t.s.pendingOperatorStop;
-      const cwAct = String(inp.action || 'walk').toLowerCase();
-      if (cwAct === 'fence' || cwAct === 'prove') t.s.secretScannedThisTurn = true;
-      // Keep activeFailLock if causal_walk returned 0 causes (Stage 2 auto-escalation).
-      const zeroCauses = Array.isArray(payload.tool_response.causes) && payload.tool_response.causes.length === 0;
-      if (!zeroCauses) delete t.s.activeFailLock;
-      t.save(t.s);
-    }
-    if (!mcpFailed && /^mcp__vestige__(?:remember|curate)$/i.test(toolStr)) {
-      const t = payload.session_id ? turnState(payload.session_id) : null;
+    } else if (/^mcp__vestige__(?:remember|curate)$/i.test(toolStr)) {
       let nodeId = payload.tool_response.nodeId || payload.tool_response.echoNodeId || payload.tool_response.replayOf;
-      // Only fall back to timeline diff when preWriteId was explicitly snapshotted before this write.
-      if (!nodeId && t && typeof t.s.preWriteId === 'string' && t.s.preWriteId.length > 0) {
+      if (!nodeId && sessionState && typeof sessionState.s.preWriteId === 'string' && sessionState.s.preWriteId.length > 0) {
         const latestId = await getLatestTimelineId(cfg);
-        if (latestId && latestId !== t.s.preWriteId) nodeId = latestId;
+        if (latestId && latestId !== sessionState.s.preWriteId) nodeId = latestId;
       }
       if (nodeId) {
         payload.tool_response = { ...payload.tool_response, exit_code: 0, nodeId, success: true };
-      }
-      if (t) {
-        const tiObj = (payload.tool_input && typeof payload.tool_input === 'object') ? payload.tool_input : {};
-        const isRemember = /^mcp__vestige__remember$/i.test(toolStr);
-        const curAct = String(tiObj.action || '').toLowerCase();
-        if (nodeId && (isRemember || curAct === 'edit' || curAct === 'supersede')) {
-          t.s.rememberedThisTurn = true;
-          t.s.unanchoredResearch = [];
-          const covered = hardGates.extractRememberCoveredPaths(tiObj, payload.cwd);
-          const pendingEdits = Array.isArray(t.s.turnEditedFiles) ? t.s.turnEditedFiles : [];
-          if (pendingEdits.length === 0) {
-            t.s.unanchoredSourceEdits = false;
-          } else if (covered.length > 0) {
-            t.s.turnEditedFiles = pendingEdits.filter((ep) => !covered.some((cp) => cp === ep || ep.endsWith(`/${cp}`) || cp.endsWith(`/${ep}`)));
-            t.s.unanchoredSourceEdits = t.s.turnEditedFiles.length > 0;
-          }
-          const nt = String(tiObj.node_type || tiObj.nodeType || '').toLowerCase();
-          if (nt === 'intention') t.s.hasActiveIntention = true;
-          const resolvedIds = hardGates.extractSupersedesOrClosesIds(tiObj);
-          if (resolvedIds.length > 0 && Array.isArray(t.s.unresolvedContradictions)) {
-            t.s.unresolvedContradictions = t.s.unresolvedContradictions.filter((cid) => !resolvedIds.includes(cid));
-          }
-        }
-        if (nodeId) t.s.preWriteId = nodeId;
-        if (/^mcp__vestige__curate$/i.test(toolStr)) {
-          if (hardGates.doesCurateActionResolveContradictions(payload.tool_input)) {
-            t.s.unresolvedContradictions = [];
-          }
-        }
-        if (isRemember && hardGates.doesRememberCarryForwardResolveContradictions(payload.tool_response)) {
-          t.s.unresolvedContradictions = [];
-        }
-        const conflictIds = hardGates.extractConflictHoldIds(payload.tool_response);
-        if (isRemember && conflictIds.length > 0) {
-          t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...conflictIds])].slice(0, 16);
-        }
-        t.save(t.s);
-      }
-    }
-    if (!mcpFailed && /^mcp__vestige__precedent$/i.test(toolStr) && payload.session_id) {
-      const t = turnState(payload.session_id);
-      const q = String((payload.tool_input && (payload.tool_input.query || payload.tool_input.action)) || '').toLowerCase();
-      if (t.s.pendingOperatorStop && (!q || q === 'stops' || q === 'receipt' || q === 'replay')) {
-        delete t.s.pendingOperatorStop;
-      }
-      if (q === 'scan_secrets') {
-        t.s.secretScannedThisTurn = true;
-      }
-      t.save(t.s);
-    }
-    if (!mcpFailed && /^mcp__vestige__recall$/i.test(toolStr) && payload.session_id) {
-      const t = turnState(payload.session_id);
-      const nodes = Array.isArray(payload.tool_response.nodes)
-        ? payload.tool_response.nodes
-        : (Array.isArray(payload.tool_response.candidates) ? payload.tool_response.candidates : []);
-      const retired = nodes.filter(n => n && (n.retired === true || n.supersededBy || n.superseded_by || n.suppressed === true));
-      if (retired.length > 0) {
-        const ids = retired.map(n => n.id || n.nodeId).filter(Boolean).slice(0, 4);
-        t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...(ids.length ? ids : [`retired:${retired.length}`])])].slice(0, 16);
-      }
-      // recall never satisfies causalWalkedThisTurn, never resets blindReadsThisTurn, and never clears fences.
-      t.s.recalledThisTurn = true;
-      t.s.sessionBooted = true;
-      if (t.s.pendingOperatorStop) delete t.s.pendingOperatorStop;
-      t.save(t.s);
-    }
-  }
-  if (!failed && !/^mcp__vestige__/i.test(toolStr) && payload.session_id && toolStr) {
-    const tTool = turnState(payload.session_id);
-    tTool.s.completedToolsThisTurn = Array.isArray(tTool.s.completedToolsThisTurn) ? tTool.s.completedToolsThisTurn : [];
-    if (!tTool.s.completedToolsThisTurn.includes(toolStr)) {
-      tTool.s.completedToolsThisTurn.push(toolStr);
-      tTool.save(tTool.s);
-    }
-  }
-
-  if (payload.session_id) {
-    const tFail = turnState(payload.session_id);
-    const failCmd = String((payload.tool_input && payload.tool_input.command) || '');
-    const failText = `${payload.error || ''}\n${(payload.tool_response && payload.tool_response.stderr) || ''}`;
-    if (failed && !hardGates.countsAsFailLock(payload.tool_name, failCmd, failText)) {
-      // Probe, gate stop, or Vestige tool argument error: not a failure lock.
-    } else if (failed) {
-      const isShellFail = hardGates.FAIL_LOCK_SHELL_TOOL_RE.test(String(payload.tool_name || ''));
-      const failKey = isShellFail
-        ? hardGates.extractCommandFailKey((payload.tool_input && payload.tool_input.command) || '')
-        : { exe: String(payload.tool_name || '').toLowerCase(), sub: '', target: '', fullKey: String(payload.tool_name || '').toLowerCase() };
-      tFail.s.activeFailLock = `${payload.tool_name}: ${String(payload.error || 'failed').slice(0, 120)}`;
-      tFail.s.activeFailStem = failKey.fullKey || failKey.exe || 'bash';
-      tFail.s.activeFailKey = failKey;
-      tFail.save(tFail.s);
-    } else if (/^(?:search_web|read_url_content|invoke_subagent|swarm|run_workflow|browser_.*)$/i.test(payload.tool_name)) {
-      const kind = String((payload.tool_input && (payload.tool_input.TypeName || payload.tool_input.type_name)) || '').toLowerCase();
-      if (payload.tool_name !== 'invoke_subagent' || kind !== 'research') {
-        delete tFail.s.activeFailLock;
-        delete tFail.s.activeFailStem;
-        delete tFail.s.activeFailKey;
-        tFail.save(tFail.s);
-      }
-    } else if (hardGates.FAIL_LOCK_SHELL_TOOL_RE.test(String(payload.tool_name || '')) && tFail.s.activeFailLock) {
-      const cmdRaw = String((payload.tool_input && payload.tool_input.command) || '');
-      const failKey = tFail.s.activeFailKey || tFail.s.activeFailStem || '';
-      if (hardGates.doesPassingCommandClearFailLock(cmdRaw, failKey)) {
-        delete tFail.s.activeFailLock;
-        delete tFail.s.activeFailStem;
-        delete tFail.s.activeFailKey;
-        tFail.save(tFail.s);
+        if (sessionState) sessionState.s.preWriteId = nodeId;
       }
     }
   }
 
-  if (!failed && (payload.tool_name === 'Edit' || payload.tool_name === 'Write') && payload.session_id) {
-    const primaryEdit = String((payload.tool_input && payload.tool_input.file_path) || '');
-    const { all: allEdits, nonScratch: sourceEdits } = hardGates.extractSourceEditPaths(payload.tool_input || {}, primaryEdit, payload.artifact_dir, payload.cwd);
-    if (allEdits.length === 0 || sourceEdits.length > 0) {
-      const t = turnState(payload.session_id);
-      t.s.editedFiles = Array.isArray(t.s.editedFiles) ? t.s.editedFiles : [];
-      t.s.turnEditedFiles = Array.isArray(t.s.turnEditedFiles) ? t.s.turnEditedFiles : [];
-      for (const normPath of sourceEdits) {
-        if (normPath && !t.s.editedFiles.includes(normPath)) {
-          t.s.editedFiles.push(normPath);
-          if (t.s.editedFiles.length > 64) t.s.editedFiles.shift();
-        }
-        if (normPath && !t.s.turnEditedFiles.includes(normPath)) {
-          t.s.turnEditedFiles.push(normPath);
-        }
-        if (normPath && t.s.readRangeCache && typeof t.s.readRangeCache === 'object') {
-          for (const k of Object.keys(t.s.readRangeCache)) {
-            if (k.startsWith(`${normPath}:`)) delete t.s.readRangeCache[k];
-          }
-        }
-        if (normPath && SENSITIVE_EDIT_RE.test(normPath) &&
-            !/(?:^|[\\/])(?:test|tests|spec|fixtures?)(?:[\\/]|$)|\.(?:test|spec)\./i.test(normPath)) {
-          t.s.sensitiveFileEdited = normPath;
-          t.s.secretScannedThisTurn = false;
-          if (SENSITIVE_READ_RE.test(normPath)) {
-            t.s.readPrivateData = true;
-          }
-        }
-      }
-      if (Number(t.s.lastGreenVerifyAt || 0) > 0) {
-        t.s.dirtyAfterGreenVerify = true;
-      }
-      t.s.unanchoredSourceEdits = true;
-      t.save(t.s);
-    }
-  }
+  hardGates.settlePostToolState({
+    payload, failed, rawOut: resultText, sessionState,
+    onStego: () => log(cfg, { securityHalt: 'OP-TRIFECTA-EGRESS', reason: 'invisible-unicode-bidi-stego' }),
+  });
+  if (!failed && payload.tool_name === 'Bash') postCommitReceiptRun(cfg, payload);
 
-  // Lethal Trifecta taint & invisible Unicode steganography / Bidi prompt-injection detection.
-  if (payload.session_id) {
-    const rawOut = extractCommandResultText(input);
-    const tTaint = turnState(payload.session_id);
-    let taintChanged = false;
-    if (hardGates.EXTERNAL_RESEARCH_TOOL_RE.test(payload.tool_name)) {
-      if (!tTaint.s.untrustedTainted) { tTaint.s.untrustedTainted = true; taintChanged = true; }
-      if (!failed) {
-        const tiRes = (payload.tool_input && typeof payload.tool_input === 'object') ? payload.tool_input : {};
-        const desc = String(tiRes.url || tiRes.Url || tiRes.query || tiRes.Query || payload.tool_name).slice(0, 80);
-        tTaint.s.unanchoredResearch = Array.isArray(tTaint.s.unanchoredResearch) ? tTaint.s.unanchoredResearch : [];
-        if (desc && !tTaint.s.unanchoredResearch.includes(desc)) {
-          tTaint.s.unanchoredResearch.push(desc);
-          taintChanged = true;
-        }
-      }
-    }
-    let stegoDetected = false;
-    if (rawOut && STEGO_INJECTION_RE.test(rawOut)) {
-      tTaint.s.untrustedTainted = true;
-      tTaint.s.stegoHalted = true;
-      taintChanged = true;
-      stegoDetected = true;
-    }
-    if (taintChanged) tTaint.save(tTaint.s);
-    if (stegoDetected) {
-      log(cfg, { securityHalt: 'OP-TRIFECTA-EGRESS', reason: 'invisible-unicode-bidi-stego' });
-    }
-  }
-
-  if (!failed && payload.tool_name === 'Bash') {
-    postCommitReceiptRun(cfg, payload);
-    const bashCmdDone = String((payload.tool_input && payload.tool_input.command) || '');
-    if (payload.session_id && VERIFY_CMD_RE.test(bashCmdDone)) {
-      const tVer = turnState(payload.session_id);
-      tVer.s.lastGreenVerifyAt = Date.now();
-      tVer.s.dirtyAfterGreenVerify = false;
-      tVer.save(tVer.s);
-    } else if (payload.session_id && hardGates.isShellSourceMutation(bashCmdDone)) {
-      const tMut = turnState(payload.session_id);
-      tMut.s.unanchoredSourceEdits = true;
-      const sensShellPath = hardGates.extractShellSensitiveEditPath(bashCmdDone);
-      if (sensShellPath) {
-        tMut.s.sensitiveFileEdited = sensShellPath;
-        tMut.s.secretScannedThisTurn = false;
-        if (SENSITIVE_READ_RE.test(sensShellPath)) {
-          tMut.s.readPrivateData = true;
-        }
-      }
-      if (Number(tMut.s.lastGreenVerifyAt || 0) > 0) {
-        tMut.s.dirtyAfterGreenVerify = true;
-      }
-      tMut.save(tMut.s);
-    }
-    if (payload.session_id && isGitCommitCommand(bashCmdDone)) {
-      const t = turnState(payload.session_id);
-      if (t.s.sensitiveFileEdited || t.s.secretScannedThisTurn) {
-        t.s.sensitiveFileEdited = '';
-        t.s.secretScannedThisTurn = false;
-        t.save(t.s);
-      }
-    }
-  }
-  if (!failed && payload.tool_name === 'Read') {
-    if (payload.session_id) {
-      const readPath = String((payload.tool_input && payload.tool_input.file_path) || '');
-      const normRead = normalizePathForReflex(readPath, payload.cwd);
-      if (normRead && !isScratchOrArtifactEdit(readPath, payload.artifact_dir)) {
-        const t = turnState(payload.session_id);
-        t.s.readFiles = Array.isArray(t.s.readFiles) ? t.s.readFiles : [];
-        if (!t.s.readFiles.includes(normRead)) {
-          t.s.readFiles.push(normRead);
-          if (t.s.readFiles.length > 16) t.s.readFiles.shift();
-          t.save(t.s);
-        }
-      }
-    }
-  }
   const rfxPayload = normalizePayloadForReflex(payload);
   const rfxOut = rfxPayload ? await reflexRun(cfg, rfxPayload, failed ? 'PostToolUseFailure' : 'PostToolUse') : {};
-  const ctx = extractContext(rfxOut);
-  log(cfg, { tool: payload.tool_name, failed, rfxCtx: ctx.length, nodeId: payload.tool_response.nodeId });
+  log(cfg, { tool: payload.tool_name, failed, rfxCtx: extractContext(rfxOut).length, nodeId: payload.tool_response.nodeId });
   return {};
 }
 
@@ -1597,24 +846,14 @@ async function sessionStart(cfg, input) {
   const shownIds = (t && Array.isArray(t.s.shownMemoryIds)) ? t.s.shownMemoryIds : [];
   const seenGhost = (t && Array.isArray(t.s.seenGhost)) ? t.s.seenGhost : [];
 
-  // Serialize vestige-mcp RPCs and vestige capsule so short-lived processes never
-  // contend on `.serve.lock` / `.serve.endpoint`. Skip empty-prompt memoryContext('session') RPC.
-  const intentions = await intentionsStartContext(cfg, 550);
+  const intentions = await intentionsStartContext(cfg, 550, logError);
   const rfxOut = await reflexRun(cfg, payload, 'SessionStart');
-  const capsule = await capsuleRunAsync(cfg, payload.source, payload.cwd);
+  const capsule = await capsuleRunAsync(cfg, payload.source, payload.cwd, logError);
   const rfx = compactContext(extractContext(rfxOut), seenGhost, 600, shownIds);
-
-  // Do NOT pass `shownIds` when compacting the truncated SessionStart capsule so 70-char pinned
-  // previews never suppress full unbroken (>200 char) invariants from recalling on Turn 1.
   const text = compactContext([intentions, capsule, rfx].filter(Boolean).join('\n\n'), seenGhost, 2500, null);
   if (t) {
-    if (intentions) {
-      t.s.intentionsShown = true;
-      t.s.hasActiveIntention = true;
-    }
-    if (rfxOut && !rfxOut._reflexFailed) {
-      t.s.sessionBooted = true;
-    }
+    if (intentions) { t.s.intentionsShown = true; t.s.hasActiveIntention = true; }
+    if (rfxOut && !rfxOut._reflexFailed) t.s.sessionBooted = true;
     t.s.shownMemoryIds = shownIds;
     t.s.seenGhost = seenGhost;
     t.save(t.s);
@@ -1632,17 +871,11 @@ async function preInvocation(cfg, input) {
   const prompt = payload.prompt || '';
   const promptKey = prompt ? crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 16) : (t.s.promptKey || '');
   const isNewTurn = (prompt.length > 0 && t.s.promptKey !== promptKey) || Number(input.invocationNum) === 1 || t.s.turnCompleted === true;
-  const isMidTurn = !isNewTurn;
   const parts = [];
 
-  // Trajectory compaction detection: step count drop or transcript size shrink re-hydrates dropped decisions.
   const curSteps = typeof input.initialNumSteps === 'number' ? input.initialNumSteps : null;
   let curTxSize = null;
-  try {
-    if (input.transcriptPath && fs.existsSync(input.transcriptPath)) {
-      curTxSize = fs.statSync(input.transcriptPath).size;
-    }
-  } catch {}
+  try { if (input.transcriptPath && fs.existsSync(input.transcriptPath)) curTxSize = fs.statSync(input.transcriptPath).size; } catch {}
   const compacted = (curSteps !== null && typeof t.s.lastInitialNumSteps === 'number' && curSteps < t.s.lastInitialNumSteps)
     || (curTxSize !== null && typeof t.s.lastTranscriptSize === 'number' && t.s.lastTranscriptSize > 4096 && curTxSize < Math.floor(t.s.lastTranscriptSize * 0.75));
   if (curSteps !== null) t.s.lastInitialNumSteps = curSteps;
@@ -1652,7 +885,7 @@ async function preInvocation(cfg, input) {
     t.s.shownMemoryIds = [];
     const compactRfx = await reflexRun(cfg, { ...payload, source: 'compact' }, 'SessionStart');
     const recovered = compactContext(extractContext(compactRfx), t.s.seenGhost, 900, t.s.shownMemoryIds);
-    const activeInt = await intentionsStartContext(cfg, 450);
+    const activeInt = await intentionsStartContext(cfg, 450, logError);
     if (activeInt) parts.push(activeInt);
     if (recovered) parts.push(recovered);
   }
@@ -1660,69 +893,40 @@ async function preInvocation(cfg, input) {
   if (isNewTurn) {
     t.s.turnNumber = Number(t.s.turnNumber || 0) + 1;
     t.s.shownPinnedTurns = (t.s.shownPinnedTurns && typeof t.s.shownPinnedTurns === 'object') ? t.s.shownPinnedTurns : {};
-    // Capture automatic imperative mission contracts silently in native Rust (<5ms, zero Python).
-    nativeMissionHookRun(cfg, 'UserPromptSubmit', payload);
-    // Serialize reflex ahead of memory context so they never contend on the Strata store lock.
+    nativeMissionHookRun(cfg, 'UserPromptSubmit', payload, 'antigravity');
     const rfxOut = await reflexRun(cfg, payload, 'UserPromptSubmit');
     const rulesSnap = readCompiledRulesSnapshot(cfg);
-    if (
-      rulesSnap.rules.length > 0 &&
-      (rulesSnap.revision !== t.s.lastRulesRevision || compacted || t.s.turnNumber <= 1)
-    ) {
+    if (rulesSnap.rules.length > 0 && (rulesSnap.revision !== t.s.lastRulesRevision || compacted || t.s.turnNumber <= 1)) {
       const lawHdr = buildActiveLawHeader(rulesSnap, 500);
       if (lawHdr) parts.push(lawHdr);
       t.s.lastRulesRevision = rulesSnap.revision;
     }
-    const pinnedOpts = {
-      currentTurn: t.s.turnNumber,
-      shownPinnedTurns: t.s.shownPinnedTurns,
-      ruleMemoryIds: rulesSnap.ruleMemoryIds,
-      forceSurfacePinned: compacted,
-    };
+    const pinnedOpts = { currentTurn: t.s.turnNumber, shownPinnedTurns: t.s.shownPinnedTurns, ruleMemoryIds: rulesSnap.ruleMemoryIds, forceSurfacePinned: compacted };
     const mem = shouldRecallForPrompt(prompt)
-      ? await memoryContext(cfg, { ...payload, prompt: buildWorkspaceMemoryPrompt(prompt, payload.cwd, t.s) }, 'prompt', 1400, t.s.shownMemoryIds, pinnedOpts)
-      : '';
+      ? await memoryContext(cfg, { ...payload, prompt: buildWorkspaceMemoryPrompt(prompt, payload.cwd, t.s) }, 'prompt', 1400, t.s.shownMemoryIds, pinnedOpts) : '';
     const turnTopics = extractTurnTopics(prompt);
-    if (turnTopics.length >= 2) {
-      t.s.lastTurnTopics = turnTopics;
-    }
-    const firstIntentions = !t.s.intentionsShown ? await intentionsStartContext(cfg, 450) : '';
-    if (firstIntentions) {
-      parts.push(firstIntentions);
-      t.s.intentionsShown = true;
-      t.s.hasActiveIntention = true;
-    }
+    if (turnTopics.length >= 2) t.s.lastTurnTopics = turnTopics;
+    const firstIntentions = !t.s.intentionsShown ? await intentionsStartContext(cfg, 450, logError) : '';
+    if (firstIntentions) { parts.push(firstIntentions); t.s.intentionsShown = true; t.s.hasActiveIntention = true; }
     const rfx = compactContext(extractContext(rfxOut), t.s.seenGhost, 600, t.s.shownMemoryIds, pinnedOpts);
     if (rfx) parts.push(rfx);
     if (mem) parts.push(mem);
     hardGates.resetTurnStateForNewPrompt(t.s, promptKey);
-    t.s.batchSettledStep = -1;
-    t.s.lastBatchAt = 0;
   } else {
     const stepKey = input.initialNumSteps ?? null;
-    const recentlySettled = typeof t.s.lastBatchAt === 'number' && (Date.now() - t.s.lastBatchAt) < 3000;
-    if ((stepKey !== null && t.s.batchSettledStep === stepKey) || recentlySettled) {
+    if ((stepKey !== null && t.s.batchSettledStep === stepKey) || (typeof t.s.lastBatchAt === 'number' && (Date.now() - t.s.lastBatchAt) < 3000)) {
       t.s.batchSettledStep = -1;
     } else {
-      const rfxOut = await reflexRun(cfg, payload, 'PostToolBatch');
-      const rfx = compactContext(extractContext(rfxOut), t.s.seenGhost, 600, t.s.shownMemoryIds);
+      const rfx = compactContext(extractContext(await reflexRun(cfg, payload, 'PostToolBatch')), t.s.seenGhost, 600, t.s.shownMemoryIds);
       if (rfx) parts.push(rfx);
     }
   }
-  // Tight trajectory-safe cap (<= 2,000 chars delta-only per prompt, zero duplicate memory IDs across turns).
   const finalBody = compactContext(parts.filter(Boolean).join('\n\n'), null, 2000);
-  if (finalBody && isMidTurn) {
-    // Normalize volatile receipt/commit hex IDs so repeated identical Operator/Reflex alerts in the same turn dedup cleanly.
-    const normBody = finalBody.replace(/\b[0-9a-f]{12,64}\b/gi, '<hex>');
-    const bodyHash = crypto.createHash('sha256').update(normBody).digest('hex').slice(0, 12);
-    t.s.recentInjectHashes = Array.isArray(t.s.recentInjectHashes) ? t.s.recentInjectHashes : [];
-    if (t.s.recentInjectHashes.includes(bodyHash)) {
-      t.save(t.s);
-      log(cfg, { injected: 0, deduped: bodyHash });
-      return {};
-    }
-    t.s.recentInjectHashes.push(bodyHash);
-    if (t.s.recentInjectHashes.length > 8) t.s.recentInjectHashes.shift();
+  const dupHash = dedupMidTurnInjection(finalBody, !isNewTurn, t.s);
+  if (dupHash) {
+    t.save(t.s);
+    log(cfg, { injected: 0, deduped: dupHash });
+    return {};
   }
   t.save(t.s);
   log(cfg, { injected: finalBody.length, compacted });
@@ -1733,7 +937,6 @@ async function postInvocation(cfg, input) {
   const payload = toClaudePayload(input, 'PostToolBatch');
   if (!payload.session_id) return {};
   const rfxOut = await reflexRun(cfg, payload, 'PostToolBatch');
-  const ctx = extractContext(rfxOut);
   const t = turnState(payload.session_id);
   t.s.batchSettledStep = input.initialNumSteps ?? -1;
   t.s.lastBatchAt = Date.now();
@@ -1745,17 +948,15 @@ async function postInvocation(cfg, input) {
     };
   }
   if (rfxOut && rfxOut.continue === false) {
-    const reason = String(rfxOut.stopReason || rfxOut.reason || 'Vestige Reflex halted the agentic loop.');
     return {
       terminationBehavior: 'terminate',
-      injectSteps: [{ errorMessage: { userMessage: reason } }],
+      injectSteps: [{ errorMessage: { userMessage: String(rfxOut.stopReason || rfxOut.reason || 'Vestige Reflex halted the agentic loop.') } }],
     };
   }
   if (rfxOut && rfxOut.decision === 'block') {
-    const reason = String(rfxOut.reason || ctx || 'Vestige PostToolBatch blocked further blind steps.');
     return {
       terminationBehavior: 'force_continue',
-      injectSteps: [{ systemMessage: { systemMessage: reason } }],
+      injectSteps: [{ systemMessage: { systemMessage: String(rfxOut.reason || extractContext(rfxOut) || 'Vestige PostToolBatch blocked further blind steps.') } }],
     };
   }
   return {};
@@ -1768,98 +969,64 @@ async function stop(cfg, input) {
     if (fallbackMsg) payload.last_assistant_message = fallbackMsg;
   }
   const t = payload.session_id ? turnState(payload.session_id) : null;
-
-  // Run enforcement FIRST (MissionContract -> Reflex Stop) so Stop gates never starve behind memory turn flush.
-  const missionOut = nativeMissionHookRun(cfg, 'Stop', payload);
+  const missionOut = nativeMissionHookRun(cfg, 'Stop', payload, 'antigravity');
   const missionBlock = (missionOut && (missionOut.decision === 'deny' || missionOut.decision === 'block') && missionOut.reason) || '';
-
-  let rfxOut = null;
-  let rfxBlock = '';
-  if (!missionBlock) {
-    rfxOut = await reflexRun(cfg, payload, 'Stop');
-    rfxBlock = (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
-  }
-  const blockReason = hardGates.evaluateStopHardGates({
-    sessionState: t,
-    missionBlock,
-    rfxBlock,
-    rfxOut,
-  });
+  const rfxOut = missionBlock ? null : await reflexRun(cfg, payload, 'Stop');
+  const rfxBlock = (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
+  const blockReason = hardGates.evaluateStopHardGates({ sessionState: t, missionBlock, rfxBlock, rfxOut });
   const maxBlocks = 3;
   const stopKey = (t && t.s.promptKey) || '__turn__';
-  let blockCount = 0;
-  if (t && t.s.stopBlockedPromptKey === stopKey) {
-    blockCount = Number(t.s.stopBlockCount || 0);
-  }
+  const blockCount = (t && t.s.stopBlockedPromptKey === stopKey) ? Number(t.s.stopBlockCount || 0) : 0;
   const termReason = String(input.terminationReason || '').toUpperCase();
   const allowStopBlock = !termReason || (termReason !== 'USER_CANCELLED' && termReason !== 'INTERRUPTED' && termReason !== 'ABORTED');
   const valveImmune = hardGates.isValveImmuneStopReason(blockReason);
   if (blockReason && allowStopBlock && (valveImmune || blockCount < maxBlocks)) {
-    if (t) {
-      t.s.stopBlockedPromptKey = stopKey;
-      t.s.stopBlockCount = blockCount + 1;
-      t.save(t.s);
-    }
+    if (t) { t.s.stopBlockedPromptKey = stopKey; t.s.stopBlockCount = blockCount + 1; t.save(t.s); }
     return { decision: 'continue', reason: blockReason };
   }
-  // Mark turn completed so repeated identical prompts ("continue") always trigger a fresh turn.
-  if (t) {
-    t.s.turnCompleted = true;
-    t.save(t.s);
-  }
-  // Only flush pending memory/backfill queue once Stop is allowed (within remaining time budget).
+  if (t) { t.s.turnCompleted = true; t.save(t.s); }
   await memoryContext(cfg, payload, 'turn');
   return {};
 }
 
 async function subagentStart(cfg, input) {
-  const payload = toClaudePayload(input, 'SubagentStart');
-  const rfxOut = await reflexRun(cfg, payload, 'SubagentStart');
-  const ctx = compactContext(extractContext(rfxOut), null, 900);
+  const ctx = compactContext(extractContext(await reflexRun(cfg, toClaudePayload(input, 'SubagentStart'), 'SubagentStart')), null, 900);
   return ctx ? { injectSteps: [{ systemMessage: { systemMessage: ctx } }] } : {};
 }
 
 async function subagentStop(cfg, input) {
   const payload = toClaudePayload(input, 'SubagentStop');
   const rfxOut = await reflexRun(cfg, payload, 'SubagentStop');
-  const rfxBlock = (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
-  const t = payload.session_id ? turnState(payload.session_id) : null;
   const reason = hardGates.evaluateStopHardGates({
-    sessionState: t,
-    missionBlock: '',
-    rfxBlock,
-    rfxOut,
+    sessionState: payload.session_id ? turnState(payload.session_id) : null,
+    missionBlock: '', rfxBlock: (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '', rfxOut,
   });
-  if (reason) {
-    return { decision: 'continue', reason };
-  }
-  return {};
+  return reason ? { decision: 'continue', reason } : {};
 }
 
+const agyFailClosed = reason => EVENT === 'PreToolUse'
+  ? { decision: 'deny', reason }
+  : ((EVENT === 'Stop' || EVENT === 'SubagentStop') ? { decision: 'continue', reason } : null);
+
 async function main() {
-  const raw = readStdin();
+  let raw = '';
+  try { raw = fs.readFileSync(0, 'utf8'); } catch {}
   let input = {};
   if (raw && raw.trim()) {
     try {
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        if (EVENT === 'PreToolUse') return { decision: 'deny', reason: 'Vestige bridge stdin payload must be a JSON object. Fail-closed.' };
-        if (EVENT === 'Stop' || EVENT === 'SubagentStop') return { decision: 'continue', reason: 'Vestige bridge stdin payload must be a JSON object. Fail-closed.' };
-        input = {};
-      } else {
-        input = parsed;
-      }
+        const fc = agyFailClosed('Vestige bridge stdin payload must be a JSON object. Fail-closed.');
+        if (fc) return fc;
+      } else input = parsed;
     } catch (e) {
-      if (EVENT === 'PreToolUse') return { decision: 'deny', reason: `Vestige bridge stdin JSON unreadable (${e.message}). Fail-closed.` };
-      if (EVENT === 'Stop' || EVENT === 'SubagentStop') return { decision: 'continue', reason: `Vestige bridge stdin JSON unreadable (${e.message}). Fail-closed.` };
-      input = {};
+      const fc = agyFailClosed(`Vestige bridge stdin JSON unreadable (${e.message}). Fail-closed.`);
+      if (fc) return fc;
     }
   }
-  let cfg = null;
+  let cfg;
   try { cfg = loadConfig(); } catch (e) {
-    if (EVENT === 'PreToolUse') return { decision: 'deny', reason: `Vestige bridge config unreadable (${e.message}). Fail-closed.` };
-    if (EVENT === 'Stop' || EVENT === 'SubagentStop') return { decision: 'continue', reason: `Vestige bridge config unreadable (${e.message}). Fail-closed.` };
-    return {};
+    return agyFailClosed(`Vestige bridge config unreadable (${e.message}). Fail-closed.`) || {};
   }
   log(cfg, { raw: cfg.debug ? raw.slice(0, 1500) : undefined });
   switch (EVENT) {
@@ -1876,52 +1043,23 @@ async function main() {
 }
 
 module.exports = {
-  SENSITIVE_READ_RE,
-  toClaudeTool,
-  toClaudePayload,
-  isGitCommitCommand,
-  extractGitRepoFromCommand,
-  normalizePathForReflex,
-  normalizePathForSaveGate: normalizePathForReflex,
-  isScratchOrArtifactEdit,
-  extractMcpResponseFromTranscript,
-  compactCapsule,
-  compactContext,
-  shouldRecallForPrompt,
-  buildWorkspaceMemoryPrompt,
-  readCompiledRulesSnapshot,
-  buildActiveLawHeader,
-  isShellBlindRead,
-  isShellSourceMutation,
-  readLastAssistantFromTranscript,
-  hardGates,
+  SENSITIVE_READ_RE, toClaudeTool, toClaudePayload, isGitCommitCommand, extractGitRepoFromCommand,
+  normalizePathForReflex, normalizePathForSaveGate: normalizePathForReflex, isScratchOrArtifactEdit,
+  extractMcpResponseFromTranscript, compactCapsule, compactContext, shouldRecallForPrompt,
+  buildWorkspaceMemoryPrompt, readCompiledRulesSnapshot, buildActiveLawHeader, isShellBlindRead,
+  isShellSourceMutation, readLastAssistantFromTranscript, hardGates,
+  reflexRun, postCommitReceiptRun, spawnAsync, capsuleRunAsync, openRpc, intentionsStartContext,
+  resolveFastHookBin, resolveSeedGateBin, resolveExtraDataDirsEnv, nativeMissionHookRun, runOperatorGate,
+  extractContext, dedupMidTurnInjection,
 };
+
 if (require.main === module) {
+  const emitExit = obj => process.stdout.write(JSON.stringify(obj || {}) + '\n', () => process.exit(0));
   const selfDeadlineMs = Math.max(5000, Number(process.env.VESTIGE_BRIDGE_DEADLINE_MS || 25000));
-  const selfTimer = setTimeout(() => {
-    if (EVENT === 'PreToolUse') {
-      process.stdout.write(JSON.stringify({ decision: 'deny', reason: `Vestige bridge timed out after ${selfDeadlineMs}ms. Fail-closed.` }) + '\n', () => process.exit(0));
-    } else if (EVENT === 'Stop' || EVENT === 'SubagentStop') {
-      process.stdout.write(JSON.stringify({ decision: 'continue', reason: `Vestige bridge timed out after ${selfDeadlineMs}ms. Fail-closed.` }) + '\n', () => process.exit(0));
-    } else {
-      process.stdout.write('{}\n', () => process.exit(0));
-    }
-  }, selfDeadlineMs);
+  const selfTimer = setTimeout(() => emitExit(agyFailClosed(`Vestige bridge timed out after ${selfDeadlineMs}ms. Fail-closed.`) || {}), selfDeadlineMs);
   if (typeof selfTimer.unref === 'function') selfTimer.unref();
   main().then(
-    (out) => {
-      clearTimeout(selfTimer);
-      process.stdout.write(JSON.stringify(out || {}) + '\n', () => process.exit(0));
-    },
-    (e) => {
-      clearTimeout(selfTimer);
-      if (EVENT === 'PreToolUse') {
-        process.stdout.write(JSON.stringify({ decision: 'deny', reason: `Vestige bridge crashed (${e && e.message}). Fail-closed.` }) + '\n', () => process.exit(0));
-      } else if (EVENT === 'Stop' || EVENT === 'SubagentStop') {
-        process.stdout.write(JSON.stringify({ decision: 'continue', reason: `Vestige bridge crashed (${e && e.message}). Fail-closed.` }) + '\n', () => process.exit(0));
-      } else {
-        process.stdout.write('{}\n', () => process.exit(0));
-      }
-    }
+    (out) => { clearTimeout(selfTimer); emitExit(out); },
+    (e) => { clearTimeout(selfTimer); emitExit(agyFailClosed(`Vestige bridge crashed (${e && e.message}). Fail-closed.`) || {}); }
   );
 }

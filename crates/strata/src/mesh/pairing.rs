@@ -1,9 +1,6 @@
-//! Pairing ticket, SPAKE2, and the short authentication string.
-//!
-//! The ticket carries public identity and one SPAKE2 message. The low-entropy
-//! code is the PAKE password. Both sides show the same authentication string
-//! and a human confirms it before either device writes a grant. The test hook
-//! `VESTIGE_MESH_TEST_CONFIRM=1` confirms without a terminal.
+//! Pairing ticket, SPAKE2, and short authentication string (SAS) binding.
+
+use std::fmt::Write as _;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -18,34 +15,25 @@ use crate::mesh::protocol::MeshError;
 pub const BINDING_DOMAIN: &[u8] = b"vestige.mesh.endpoint.v1\0";
 const TICKET_PREFIX: &str = "vm1.";
 
-/// One paired peer. Public fields only. No seed, no PAKE password.
+/// One paired peer (public fields only; no seed or PAKE password).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerRecord {
-    /// did:key of the peer's log verifying key.
     pub writer_did: String,
-    /// Hex of the 32-byte verifying key.
     pub verifying_key_hex: String,
-    /// iroh endpoint id, hex. Empty when the pair was offline.
     pub endpoint_id: String,
-    /// Direct addresses. Empty when relay and discovery are off and no
-    /// address was learned.
     pub addresses: Vec<String>,
-    /// `disabled`, `self-hosted`, or `public`.
     pub relay: String,
 }
 
-/// What `vestige mesh pair` shows.
+/// Pairing offer rendered by `vestige mesh pair`.
 #[derive(Debug, Clone)]
 pub struct PairingOffer {
-    /// Ticket the other device types or scans.
     pub ticket: String,
-    /// Short authentication string. Both screens must show the same value.
     pub sas: String,
-    /// ASCII QR of the ticket.
     pub qr: String,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct TicketBody {
     writer_did: String,
     verifying_key: [u8; 32],
@@ -55,8 +43,7 @@ struct TicketBody {
     binding: Vec<u8>,
 }
 
-/// Start a pairing. `code` is the low-entropy password the human typed on
-/// both devices, or the test hook's fixed code.
+/// Start a pairing from low-entropy `code`.
 pub fn offer_ticket(
     store: &StrataStore,
     code: &str,
@@ -68,23 +55,7 @@ pub fn offer_ticket(
         &Identity::new(b"vestige-mesh-a"),
         &Identity::new(b"vestige-mesh-b"),
     );
-    let writer_did = store.writer_did();
-    let verifying_key = store.verifying_key_bytes();
-    let binding = binding_message(&writer_did, &verifying_key, endpoint_id, addresses, &pake);
-    let signature = store.sign_bytes(&binding);
-    let body = TicketBody {
-        writer_did,
-        verifying_key,
-        endpoint_id: endpoint_id.to_string(),
-        addresses: addresses.to_vec(),
-        pake,
-        binding: signature.to_vec(),
-    };
-    let ticket = format!(
-        "{TICKET_PREFIX}{}",
-        URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&body).map_err(|err| MeshError::Export(err.to_string()))?)
-    );
+    let ticket = signed_ticket(store, endpoint_id, addresses, pake)?;
     let qr = render_qr(&ticket);
     Ok((
         PairingOffer {
@@ -107,15 +78,50 @@ pub fn finish_offer(
     Ok(sas(&key))
 }
 
-/// The joiner's answer: a ticket whose PAKE message finishes the initiator's
-/// state, plus the grant the joiner wrote when `confirm` is set.
+/// Joiner's answer: response ticket, SAS, and recorded initiator peer.
 pub struct PairingReply {
-    /// Short authentication string. The initiator must show the same value.
     pub sas: String,
-    /// Ticket the initiator feeds to [`accept_response`].
     pub response: String,
-    /// The initiator, as the joiner recorded them.
     pub peer: PeerRecord,
+}
+
+fn start_b_finish(code: &str, initiator_pake: &[u8]) -> Result<(Vec<u8>, Vec<u8>), MeshError> {
+    let (state, ours) = Spake2::<Ed25519Group>::start_b(
+        &Password::new(code.as_bytes()),
+        &Identity::new(b"vestige-mesh-a"),
+        &Identity::new(b"vestige-mesh-b"),
+    );
+    let shared = state
+        .finish(initiator_pake)
+        .map_err(|err| MeshError::Export(format!("pake: {err}")))?;
+    Ok((ours, shared))
+}
+
+fn confirm_and_grant_peer(
+    store: &mut StrataStore,
+    body: TicketBody,
+    confirm: bool,
+) -> Result<PeerRecord, MeshError> {
+    if !confirm && !test_confirm() {
+        return Err(MeshError::Export(
+            "pairing was not confirmed; the grant was not written".into(),
+        ));
+    }
+    store.grant_writer(
+        body.verifying_key,
+        Vec::new(),
+        body.binding,
+        &mesh_grant_context(),
+    )?;
+    let peer = PeerRecord {
+        writer_did: body.writer_did,
+        verifying_key_hex: hex_lower(&body.verifying_key),
+        endpoint_id: body.endpoint_id,
+        addresses: body.addresses,
+        relay: "disabled".into(),
+    };
+    remember_peer(store, &peer)?;
+    Ok(peer)
 }
 
 /// Build the joiner's response and, when confirmed, grant the initiator.
@@ -127,36 +133,10 @@ pub fn respond_ticket(
     endpoint_id: &str,
     addresses: &[String],
 ) -> Result<PairingReply, MeshError> {
-    let body = decode_ticket(ticket)?;
-    verify_binding(&body)?;
-    let (state, ours) = Spake2::<Ed25519Group>::start_b(
-        &Password::new(code.as_bytes()),
-        &Identity::new(b"vestige-mesh-a"),
-        &Identity::new(b"vestige-mesh-b"),
-    );
-    let shared = state
-        .finish(&body.pake)
-        .map_err(|err| MeshError::Export(format!("pake: {err}")))?;
+    let body = decode_and_verify_ticket(ticket)?;
+    let (ours, shared) = start_b_finish(code, &body.pake)?;
     let sas = sas_bound(&shared, &body.verifying_key, &store.verifying_key_bytes());
-    if !confirm && !test_confirm() {
-        return Err(MeshError::Export(
-            "pairing was not confirmed; the grant was not written".into(),
-        ));
-    }
-    store.grant_writer(
-        body.verifying_key,
-        Vec::new(),
-        body.binding.clone(),
-        &mesh_grant_context(),
-    )?;
-    let peer = PeerRecord {
-        writer_did: body.writer_did.clone(),
-        verifying_key_hex: hex32(&body.verifying_key),
-        endpoint_id: body.endpoint_id.clone(),
-        addresses: body.addresses.clone(),
-        relay: "disabled".into(),
-    };
-    remember_peer(store, &peer)?;
+    let peer = confirm_and_grant_peer(store, body, confirm)?;
     let response = signed_ticket(store, endpoint_id, addresses, ours)?;
     Ok(PairingReply {
         sas,
@@ -172,31 +152,12 @@ pub fn accept_response(
     response: &str,
     confirm: bool,
 ) -> Result<(String, PeerRecord), MeshError> {
-    let body = decode_ticket(response)?;
-    verify_binding(&body)?;
+    let body = decode_and_verify_ticket(response)?;
     let shared = state
         .finish(&body.pake)
         .map_err(|err| MeshError::Export(format!("pake: {err}")))?;
     let sas = sas_bound(&shared, &store.verifying_key_bytes(), &body.verifying_key);
-    if !confirm && !test_confirm() {
-        return Err(MeshError::Export(
-            "pairing was not confirmed; the grant was not written".into(),
-        ));
-    }
-    store.grant_writer(
-        body.verifying_key,
-        Vec::new(),
-        body.binding.clone(),
-        &mesh_grant_context(),
-    )?;
-    let peer = PeerRecord {
-        writer_did: body.writer_did,
-        verifying_key_hex: hex32(&body.verifying_key),
-        endpoint_id: body.endpoint_id,
-        addresses: body.addresses,
-        relay: "disabled".into(),
-    };
-    remember_peer(store, &peer)?;
+    let peer = confirm_and_grant_peer(store, body, confirm)?;
     Ok((sas, peer))
 }
 
@@ -209,97 +170,53 @@ fn signed_ticket(
     let writer_did = store.writer_did();
     let verifying_key = store.verifying_key_bytes();
     let binding = binding_message(&writer_did, &verifying_key, endpoint_id, addresses, &pake);
-    let signature = store.sign_bytes(&binding);
     let body = TicketBody {
         writer_did,
         verifying_key,
         endpoint_id: endpoint_id.to_string(),
         addresses: addresses.to_vec(),
         pake,
-        binding: signature.to_vec(),
+        binding: store.sign_bytes(&binding).to_vec(),
     };
-    Ok(format!(
-        "{TICKET_PREFIX}{}",
-        URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&body).map_err(|err| MeshError::Export(err.to_string()))?)
-    ))
+    let json = serde_json::to_vec(&body).map_err(|err| MeshError::Export(err.to_string()))?;
+    Ok(format!("{TICKET_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
 }
 
-/// Accept a ticket. Returns the SAS and the peer record. The grant is written
-/// only when `confirm` is true or the test hook is set.
+/// Accept a ticket, returning `(sas, peer)` and granting the writer when confirmed.
 pub fn accept_ticket(
     store: &mut StrataStore,
     ticket: &str,
     code: &str,
     confirm: bool,
 ) -> Result<(String, PeerRecord), MeshError> {
-    let body = decode_ticket(ticket)?;
-    verify_binding(&body)?;
-    let (state, ours) = Spake2::<Ed25519Group>::start_b(
-        &Password::new(code.as_bytes()),
-        &Identity::new(b"vestige-mesh-a"),
-        &Identity::new(b"vestige-mesh-b"),
-    );
-    let shared = state
-        .finish(&body.pake)
-        .map_err(|err| MeshError::Export(format!("pake: {err}")))?;
+    let body = decode_and_verify_ticket(ticket)?;
+    let (_ours, shared) = start_b_finish(code, &body.pake)?;
     let sas = sas_bound(&shared, &body.verifying_key, &store.verifying_key_bytes());
-    if !confirm && !test_confirm() {
-        return Err(MeshError::Export(
-            "pairing was not confirmed; the grant was not written".into(),
-        ));
-    }
-    store
-        .grant_writer(
-            body.verifying_key,
-            Vec::new(),
-            body.binding.clone(),
-            &mesh_grant_context(),
-        )
-        .map_err(MeshError::Store)?;
-    let peer = PeerRecord {
-        writer_did: body.writer_did,
-        verifying_key_hex: hex32(&body.verifying_key),
-        endpoint_id: body.endpoint_id,
-        addresses: body.addresses,
-        relay: "disabled".into(),
-    };
-    remember_peer(store, &peer)?;
-    let _ = ours;
+    let peer = confirm_and_grant_peer(store, body, confirm)?;
     Ok((sas, peer))
 }
 
-/// The joiner's PAKE message, so the initiator can compute the same SAS and grant.
+/// Produce the joiner's PAKE message and SAS.
 pub fn joiner_message(code: &str, initiator_pake: &[u8]) -> Result<(Vec<u8>, String), MeshError> {
-    let (state, ours) = Spake2::<Ed25519Group>::start_b(
-        &Password::new(code.as_bytes()),
-        &Identity::new(b"vestige-mesh-a"),
-        &Identity::new(b"vestige-mesh-b"),
-    );
-    let shared = state
-        .finish(initiator_pake)
-        .map_err(|err| MeshError::Export(format!("pake: {err}")))?;
+    let (ours, shared) = start_b_finish(code, initiator_pake)?;
     Ok((ours, sas(&shared)))
 }
 
-/// True only in debug/test builds (`debug_assertions`) when the non-interactive
-/// E2E harness explicitly passes `VESTIGE_MESH_TEST_CONFIRM=1`.
-/// Release builds never bypass human SAS confirmation via env vars.
+/// True only in debug builds when `VESTIGE_MESH_TEST_CONFIRM=1` is explicitly set.
 pub fn test_confirm() -> bool {
     cfg!(debug_assertions)
         && std::env::var("VESTIGE_MESH_TEST_CONFIRM").ok().as_deref() == Some("1")
 }
 
-/// Peers recorded for this data dir.
+/// Peers recorded for `dir`.
 pub fn load_peers(dir: &std::path::Path) -> Vec<PeerRecord> {
-    let path = dir.join("mesh/peers.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    std::fs::read(dir.join("mesh/peers.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
-/// Replace the peer list. Public fields only.
+/// Replace the recorded peer list for `dir`.
 pub fn save_peers(dir: &std::path::Path, peers: &[PeerRecord]) -> Result<(), MeshError> {
     let path = dir.join("mesh/peers.json");
     if let Some(parent) = path.parent() {
@@ -311,7 +228,7 @@ pub fn save_peers(dir: &std::path::Path, peers: &[PeerRecord]) -> Result<(), Mes
     Ok(())
 }
 
-/// Drop one peer from the list. The grant stays in the log; a log is append-only.
+/// Drop one peer from `peers.json` (log grants remain append-only).
 pub fn unpair(dir: &std::path::Path, did: &str) -> Result<(), MeshError> {
     let peers: Vec<PeerRecord> = load_peers(dir)
         .into_iter()
@@ -327,7 +244,7 @@ fn remember_peer(store: &StrataStore, peer: &PeerRecord) -> Result<(), MeshError
     save_peers(store.data_dir(), &peers)
 }
 
-/// The initiator's SPAKE2 message, pulled out of a ticket.
+/// Extract the initiator's SPAKE2 message from a ticket.
 pub fn ticket_pake(ticket: &str) -> Result<Vec<u8>, MeshError> {
     Ok(decode_ticket(ticket)?.pake)
 }
@@ -342,13 +259,8 @@ fn decode_ticket(ticket: &str) -> Result<TicketBody, MeshError> {
     serde_json::from_slice(&bytes).map_err(|err| MeshError::Export(err.to_string()))
 }
 
-fn push_len_bytes(buf: &mut Vec<u8>, slice: &[u8]) {
-    let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(slice);
-}
-
-fn verify_binding(body: &TicketBody) -> Result<(), MeshError> {
+fn decode_and_verify_ticket(ticket: &str) -> Result<TicketBody, MeshError> {
+    let body = decode_ticket(ticket)?;
     if body.writer_did != did_from_verifying_key(&body.verifying_key) {
         return Err(MeshError::Export(
             "pairing writer_did does not match verifying_key".into(),
@@ -367,7 +279,13 @@ fn verify_binding(body: &TicketBody) -> Result<(), MeshError> {
     );
     key.verify_strict(&message, &signature)
         .map_err(|_| MeshError::Export("endpoint binding did not verify".into()))?;
-    Ok(())
+    Ok(body)
+}
+
+fn push_len_bytes(buf: &mut Vec<u8>, slice: &[u8]) {
+    let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(slice);
 }
 
 fn binding_message(
@@ -392,38 +310,27 @@ fn binding_message(
 }
 
 fn sas(shared: &[u8]) -> String {
-    let digest = blake3::hash(shared);
-    hex32(digest.as_bytes().get(..4).unwrap_or_default())
+    hex_lower(blake3::hash(shared).as_bytes().get(..4).unwrap_or_default())
 }
 
 fn sas_bound(shared: &[u8], initiator_vk: &[u8; 32], responder_vk: &[u8; 32]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"vestige.mesh.sas.v1\0");
-    push_len_bytes_hasher(&mut hasher, shared);
+    let len = u32::try_from(shared.len()).unwrap_or(u32::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(shared);
     hasher.update(initiator_vk);
     hasher.update(responder_vk);
-    let digest = hasher.finalize();
-    hex32(digest.as_bytes().get(..4).unwrap_or_default())
+    hex_lower(hasher.finalize().as_bytes().get(..4).unwrap_or_default())
 }
 
-fn push_len_bytes_hasher(hasher: &mut blake3::Hasher, slice: &[u8]) {
-    let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
-    hasher.update(&len.to_le_bytes());
-    hasher.update(slice);
-}
-
-fn hex32(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
-            out.push(char::from(hi));
-        }
-        if let Some(&lo) = HEX.get(usize::from(byte & 0xf)) {
-            out.push(char::from(lo));
-        }
-    }
-    out
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 fn render_qr(text: &str) -> String {

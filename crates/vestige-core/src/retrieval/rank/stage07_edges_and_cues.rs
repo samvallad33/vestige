@@ -17,9 +17,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let mut t_scene = std::mem::take(&mut ctx.t_scene);
     let mut final_turn_indices = std::mem::take(&mut ctx.final_turn_indices);
 
-    // Exact-token selection is finished. A recorded backward reply or exact edge
-    // promotes its earlier target to the rank position earned by `credit`, including
-    // when `target` was previously sitting in the tail (`5..k`) at a lower score.
+    // Exact-token selection is finished.
     if !final_turn_indices.is_empty() {
         let pair = 1.0 / 3.0f32.log2();
         let mut slot_score: Vec<f32> = final_turn_indices.iter().map(|&i| t_scene[i]).collect();
@@ -107,8 +105,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 }
                 continue;
             }
-            // An event list already spread one turn per date. A reply link must
-            // not pull a second turn from a session that is already in the list.
+            // An event list already spread one turn per date.
             if eff_it.is_event_sequence
                 && final_turn_indices
                     .iter()
@@ -149,11 +146,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // ReplySource: an assistant reply at rank 1 is derived from the user turn it answers
-    // (the turn immediately before it in the same session). When that prompt was retrieved
-    // inside the top 5 already selected, the source takes slot 1 and the reply follows; top-5
-    // membership never changes. Position and role
-    // only. Skipped when the query asks what the assistant itself said.
+    // ReplySource: an assistant reply at rank 1 is derived from the user turn it answers (the turn immediately before it in the same session).
     if !eff_it.assistant_attribution && final_turn_indices.len() > 1 {
         let top = final_turn_indices[0];
         if ix.turns[top].speaker == "assistant" {
@@ -196,8 +189,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     session_opener_lift_with_plan(ix, &q_cues, &mut final_turn_indices, Some(&cue_guard));
     // Hearsay runs after SessionOpenerLift, on the same final list (one path for live and bench).
     hearsay_with_plan(ix, &q_cues, &mut final_turn_indices, Some(&cue_guard));
-    // Step 11: Kemeny-Young Condorcet QA-Slot Agreement Voter runs before RSB so
-    // `rsb_seat_behind` and `rank1_gatekeeper_keep_rsb_head` stay 100% untouched.
+    // Step 11: Kemeny-Young Condorcet QA-Slot Agreement Voter runs before RSB so `rsb_seat_behind` and `rank1_gatekeeper_keep_rsb_head` stay 100% untouched.
     if !eff_it.is_event_sequence && !pref_on {
         apply_step11_kemeny_wh_slot_voter(ix, &q.text, &eff_it, &t_scene, &mut final_turn_indices);
     }

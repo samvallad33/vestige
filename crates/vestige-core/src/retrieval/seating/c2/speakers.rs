@@ -2,22 +2,7 @@
 
 use crate::retrieval::*;
 
-/// Assistant-attribution left-out-session opener T@10 entry, for
-/// assistant-attribution questions only (outside the C2 skip, beside #43).
-/// The most on-scene declarative session opener (t_scene > 0) in the pool
-/// whose session has no official-k seat at all takes the official-k tail
-/// seat (slots 6..k) of the least on-scene turn that is the only official-k
-/// turn of its session, when the opener is at least as on-scene and that
-/// turn's session is not earlier than the opener's (primacy). The question
-/// points back at a past conversation; an unseated conversation's opening
-/// statement is where that conversation is anchored. Top 5 unchanged; C2
-/// turn seats do not rewrite the session list. No new constant: "at least
-/// as on-scene" is the existing floor. Distinct from #30 (user openers on
-/// non-attribution questions, victim the last non-unique assistant) and #37
-/// (any pool user, reused 0.7 ratio, declarative victim); both are skipped
-/// on assistant-attribution questions. Skipped on temporal (Gemini Step
-/// 17), summary, WH-person, named dialogues, and event sequences (caller).
-/// Last ranking change.
+/// Assistant-attribution left-out-session opener T@10 entry, for assistant-attribution questions only (outside the C2 skip, beside #43).
 pub(in crate::retrieval) fn apply_c2_attribution_unseated_opener_t10_entry(
     ix: &Index,
     plan: &QueryPlan,
@@ -25,11 +10,7 @@ pub(in crate::retrieval) fn apply_c2_attribution_unseated_opener_t10_entry(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 6
-        || plan.intent.temporal
-        || c2_summary_request(query)
-        || (wh_slots(query) & WH_PERSON) != 0
-    {
+    if c2_skip_base(plan, query, list, 6, true) {
         return false;
     }
     let top = list[0];
@@ -59,9 +40,7 @@ pub(in crate::retrieval) fn apply_c2_attribution_unseated_opener_t10_entry(
         if (tsp != "user" && tsp != "assistant") || c2_named_session(ix, ti) {
             continue;
         }
-        // Exact scene ties go to the earliest session (the original
-        // attestation; a later session repeating the opener scores the same),
-        // the #37 tie rule.
+        // Exact scene ties go to the earliest session (the original attestation; a later session repeating the opener scores the same), the #37 tie rule.
         if cand.is_none_or(|c| sc(ti) > sc(c) || (sc(ti) == sc(c) && ts_of(ti) < ts_of(c))) {
             cand = Some(ti);
         }
@@ -97,8 +76,6 @@ pub(in crate::retrieval) fn apply_c2_attribution_unseated_opener_t10_entry(
 }
 
 /// True when the padded query contains the speaker's name as a whole token.
-/// Speakers are the conversation's own role labels (no name list). User and
-/// assistant roles never count.
 pub(in crate::retrieval) fn c2_query_mentions_speaker(query: &str, speaker: &str) -> bool {
     if speaker.is_empty() || speaker == "user" || speaker == "assistant" {
         return false;
@@ -112,8 +89,6 @@ pub(in crate::retrieval) fn c2_query_mentions_speaker(query: &str, speaker: &str
 }
 
 /// True when a mentioned speaker is conjoined with someone else ("X and Y").
-/// Those questions are often answered by a third-party report, not by X's
-/// next reply.
 pub(in crate::retrieval) fn c2_speaker_conjoined(query: &str, speaker: &str) -> bool {
     if speaker.is_empty() {
         return false;
@@ -123,17 +98,75 @@ pub(in crate::retrieval) fn c2_speaker_conjoined(query: &str, speaker: &str) -> 
     padded.contains(&format!(" {sp} and ")) || padded.contains(&format!(" and {sp} "))
 }
 
-/// Queried-speaker reply seat. In a named-speaker dialogue, an unmentioned
-/// speaker's question at slot 1 is often the prompt; the immediately
-/// following same-session turn, by a speaker the query names, already in
-/// the top 5, is that speaker's reply and takes slot 1. Top-5 membership
-/// never changes. Skipped when the query conjoins the named speaker with
-/// someone else ("X and Y": the answer is often a third-party report),
-/// on WH-person questions (existing `wh_slots`, so this does not compete
-/// with Gemini Step 11), preference and temporal questions, summary
-/// requests, event sequences and assistant-attribution (caller). Does
-/// not fire on user/assistant chats. Runs after the same-session opener
-/// seat, before RSB. Slot 1 is then frozen by rank1_gatekeeper_keep_rsb_head.
+/// Queried-speaker reply seat.
+fn apply_c2_queried_speaker_adj(
+    ix: &Index,
+    plan: &QueryPlan,
+    query: &str,
+    list: &mut Vec<usize>,
+    t_scene: &[f32],
+    head_question: bool,
+    forward: bool,
+    cand_decl_only: bool,
+) -> bool {
+    if c2_skip_base(plan, query, list, 2, true) {
+        return false;
+    }
+    let Some(&top) = list.first() else {
+        return false;
+    };
+    let Some(t_top) = ix.turns.get(top) else {
+        return false;
+    };
+    let head_sp = t_top.speaker.as_str();
+    if head_sp.is_empty()
+        || head_sp == "user"
+        || head_sp == "assistant"
+        || t_top.is_question != head_question
+        || c2_query_mentions_speaker(query, head_sp)
+        || t_scene.get(top).copied().unwrap_or(0.0) <= 0.0
+    {
+        return false;
+    }
+    let Some(members) = ix.session_turns.get(t_top.session) else {
+        return false;
+    };
+    let Some(pos) = members.iter().position(|&m| m == top) else {
+        return false;
+    };
+    let adj_idx = if forward {
+        pos.checked_add(1)
+    } else {
+        pos.checked_sub(1)
+    };
+    let Some(&cand) = adj_idx.and_then(|idx| members.get(idx)) else {
+        return false;
+    };
+    let Some(t_cand) = ix.turns.get(cand) else {
+        return false;
+    };
+    let csp = t_cand.speaker.as_str();
+    if (cand_decl_only && t_cand.is_question)
+        || !c2_query_mentions_speaker(query, csp)
+        || c2_speaker_conjoined(query, csp)
+    {
+        return false;
+    }
+    let window = list.len().min(C2_BULLAE_WINDOW);
+    let Some(slot) = list
+        .get(..window)
+        .and_then(|sl| sl.iter().position(|&t| t == cand))
+    else {
+        return false;
+    };
+    if slot == 0 {
+        return false;
+    }
+    list.remove(slot);
+    list.insert(0, cand);
+    true
+}
+
 pub(in crate::retrieval) fn apply_c2_queried_speaker_seat(
     ix: &Index,
     plan: &QueryPlan,
@@ -141,64 +174,10 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_seat(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 2
-        || c2_text_preference(query)
-        || plan.intent.temporal
-        || c2_summary_request(query)
-        || (wh_slots(query) & WH_PERSON) != 0
-    {
-        return false;
-    }
-    let top = list[0];
-    let head_sp = ix.turns[top].speaker.as_str();
-    if head_sp.is_empty()
-        || head_sp == "user"
-        || head_sp == "assistant"
-        || !ix.turns[top].is_question
-        || c2_query_mentions_speaker(query, head_sp)
-    {
-        return false;
-    }
-    let sc_top = t_scene.get(top).copied().unwrap_or(0.0);
-    if sc_top <= 0.0 {
-        return false;
-    }
-    let Some(members) = ix.session_turns.get(ix.turns[top].session) else {
-        return false;
-    };
-    let Some(pos) = members.iter().position(|&m| m == top) else {
-        return false;
-    };
-    let Some(&cand) = members.get(pos + 1) else {
-        return false;
-    };
-    let csp = ix.turns[cand].speaker.as_str();
-    if !c2_query_mentions_speaker(query, csp) || c2_speaker_conjoined(query, csp) {
-        return false;
-    }
-    let window = list.len().min(C2_BULLAE_WINDOW);
-    let Some(slot) = list[..window].iter().position(|&t| t == cand) else {
-        return false;
-    };
-    if slot == 0 {
-        return false;
-    }
-    list.remove(slot);
-    list.insert(0, cand);
-    true
+    apply_c2_queried_speaker_adj(ix, plan, query, list, t_scene, true, true, false)
 }
 
-/// Queried-speaker previous seat. In a named-speaker dialogue, an
-/// unmentioned speaker's declarative turn at slot 1 is often a follow-up
-/// comment; the immediately preceding same-session turn, also
-/// declarative, by a speaker the query names, already in the top 5, is
-/// the statement and takes slot 1. Top-5 membership never changes.
-/// Sibling of the queried-speaker reply seat (#15), which requires a
-/// question head and the next turn. This seat requires both sides
-/// declarative and looks backward. The same mention, conjunction,
-/// WH-person, preference, temporal, and summary cuts apply. Does not
-/// fire on user/assistant chats. Runs after the queried-speaker reply
-/// seat, before RSB. Slot 1 is then frozen by rank1_gatekeeper_keep_rsb_head.
+/// Queried-speaker previous seat.
 pub(in crate::retrieval) fn apply_c2_queried_speaker_prev_seat(
     ix: &Index,
     plan: &QueryPlan,
@@ -206,75 +185,10 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_prev_seat(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 2
-        || c2_text_preference(query)
-        || plan.intent.temporal
-        || c2_summary_request(query)
-        || (wh_slots(query) & WH_PERSON) != 0
-    {
-        return false;
-    }
-    let top = list[0];
-    let head_sp = ix.turns[top].speaker.as_str();
-    if head_sp.is_empty()
-        || head_sp == "user"
-        || head_sp == "assistant"
-        || ix.turns[top].is_question
-        || c2_query_mentions_speaker(query, head_sp)
-    {
-        return false;
-    }
-    let sc_top = t_scene.get(top).copied().unwrap_or(0.0);
-    if sc_top <= 0.0 {
-        return false;
-    }
-    let Some(members) = ix.session_turns.get(ix.turns[top].session) else {
-        return false;
-    };
-    let Some(pos) = members.iter().position(|&m| m == top) else {
-        return false;
-    };
-    if pos == 0 {
-        return false;
-    }
-    let cand = members[pos - 1];
-    let csp = ix.turns[cand].speaker.as_str();
-    if ix.turns[cand].is_question
-        || !c2_query_mentions_speaker(query, csp)
-        || c2_speaker_conjoined(query, csp)
-    {
-        return false;
-    }
-    let window = list.len().min(C2_BULLAE_WINDOW);
-    let Some(slot) = list[..window].iter().position(|&t| t == cand) else {
-        return false;
-    };
-    if slot == 0 {
-        return false;
-    }
-    list.remove(slot);
-    list.insert(0, cand);
-    true
+    apply_c2_queried_speaker_adj(ix, plan, query, list, t_scene, false, false, true)
 }
 
-/// Queried-speaker T@5 entry. In a named-speaker dialogue, a declarative
-/// turn by a speaker the query names, already in the official k but
-/// outside the top 5, swaps into the top 5 in place of the last
-/// unmentioned named speaker. The victim stays in the official k, so
-/// T@10 cannot drop by construction. A question by a mentioned speaker
-/// is not pulled: that is often a prompt, not the answer (the 4:74
-/// shape). The swap is refused when it would push any session out of
-/// the first 5 unique-session slots, so S@5 cannot drop by construction.
-/// Reuses `C2_XWITNESS_RATIO`. The same mention, conjunction, WH-person,
-/// preference, temporal, and summary cuts apply as #15/#16. Does not
-/// fire on user/assistant chats. Invoked twice: after the queried-speaker
-/// previous / question-head-previous seats and before RSB (#17), and
-/// again after `rank1_gatekeeper_keep_rsb_head` so a tail reorder cannot
-/// undo the entry (#19), and a third time after the pool
-/// mentioned-speaker T@10 entry (#32) so a mentioned declarative that
-/// pass just seated into official k can still enter the top 5 (#33).
-/// The post-#32 call is the last ranking change; it does not touch
-/// `rsb_seat_behind` and adds no WH-slot ballot.
+/// Queried-speaker T@5 entry.
 pub(in crate::retrieval) fn apply_c2_queried_speaker_t5_entry(
     ix: &Index,
     plan: &QueryPlan,
@@ -282,12 +196,7 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_t5_entry(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 6
-        || c2_text_preference(query)
-        || plan.intent.temporal
-        || c2_summary_request(query)
-        || (wh_slots(query) & WH_PERSON) != 0
-    {
+    if c2_skip_base(plan, query, list, 6, true) {
         return false;
     }
     let top = list[0];
@@ -341,20 +250,7 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_t5_entry(
     true
 }
 
-/// Queried-speaker question-head previous seat. In a named-speaker
-/// dialogue, an unmentioned speaker's question at slot 1 is often a
-/// follow-up prompt; the immediately preceding same-session turn, by a
-/// speaker the query names, already in the top 5, is that speaker's
-/// prior statement (or their own earlier question) and takes slot 1.
-/// Top-5 membership never changes. Literal backward twin of the
-/// queried-speaker reply seat (#15), which requires a question head
-/// and the next turn. This seat keeps the question head and looks
-/// backward; the previous turn may be a question or a statement
-/// (both shapes are live golds). The same mention, conjunction,
-/// WH-person, preference, temporal, and summary cuts apply. Does not
-/// fire on user/assistant chats. Runs after the queried-speaker
-/// previous seat, before the T@5 entry and RSB. Slot 1 is then frozen
-/// by rank1_gatekeeper_keep_rsb_head.
+/// Queried-speaker question-head previous seat.
 pub(in crate::retrieval) fn apply_c2_queried_speaker_qhead_prev_seat(
     ix: &Index,
     plan: &QueryPlan,
@@ -362,68 +258,10 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_qhead_prev_seat(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 2
-        || c2_text_preference(query)
-        || plan.intent.temporal
-        || c2_summary_request(query)
-        || (wh_slots(query) & WH_PERSON) != 0
-    {
-        return false;
-    }
-    let top = list[0];
-    let head_sp = ix.turns[top].speaker.as_str();
-    if head_sp.is_empty()
-        || head_sp == "user"
-        || head_sp == "assistant"
-        || !ix.turns[top].is_question
-        || c2_query_mentions_speaker(query, head_sp)
-    {
-        return false;
-    }
-    let sc_top = t_scene.get(top).copied().unwrap_or(0.0);
-    if sc_top <= 0.0 {
-        return false;
-    }
-    let Some(members) = ix.session_turns.get(ix.turns[top].session) else {
-        return false;
-    };
-    let Some(pos) = members.iter().position(|&m| m == top) else {
-        return false;
-    };
-    if pos == 0 {
-        return false;
-    }
-    let cand = members[pos - 1];
-    let csp = ix.turns[cand].speaker.as_str();
-    if !c2_query_mentions_speaker(query, csp) || c2_speaker_conjoined(query, csp) {
-        return false;
-    }
-    let window = list.len().min(C2_BULLAE_WINDOW);
-    let Some(slot) = list[..window].iter().position(|&t| t == cand) else {
-        return false;
-    };
-    if slot == 0 {
-        return false;
-    }
-    list.remove(slot);
-    list.insert(0, cand);
-    true
+    apply_c2_queried_speaker_adj(ix, plan, query, list, t_scene, true, false, false)
 }
 
-/// Same-session user T@5 entry. In a user/assistant transcript, a user
-/// turn already in the official k but outside the top 5, from a session
-/// already represented in the top 5, that is the session opener or is
-/// later than a same-session turn already in the top 5, swaps into the
-/// top 5 in place of the last assistant. The victim stays in the official
-/// k, so T@10 cannot drop by construction. The swap is refused when it
-/// would push any session out of the first 5 unique-session slots, so
-/// S@5 cannot drop by construction. No new ratio: the same-session
-/// opener-or-later cut is the structure. Skipped on preference, temporal,
-/// WH-person, summary requests, event sequences and assistant-attribution
-/// (caller), and named-speaker sessions. Distinct from the source-superset
-/// and unique-group reallocs (no group test) and from the subsequent-answer
-/// seat (this changes official-k membership, not slot 1). Runs after
-/// `rank1_gatekeeper_keep_rsb_head` so the entry survives the tail reorder.
+/// Same-session user T@5 entry.
 pub(in crate::retrieval) fn apply_c2_same_session_user_t5_entry(
     ix: &Index,
     plan: &QueryPlan,
@@ -431,12 +269,7 @@ pub(in crate::retrieval) fn apply_c2_same_session_user_t5_entry(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 6
-        || c2_text_preference(query)
-        || plan.intent.temporal
-        || c2_summary_request(query)
-        || (wh_slots(query) & WH_PERSON) != 0
-    {
+    if c2_skip_base(plan, query, list, 6, true) {
         return false;
     }
     let top = list[0];
@@ -499,23 +332,7 @@ pub(in crate::retrieval) fn apply_c2_same_session_user_t5_entry(
     true
 }
 
-/// Cross-session user-opener T@5 entry. In a user/assistant transcript, a
-/// user session opener already in the official k but outside the top 5,
-/// from a session not yet represented in the top 5, swaps into the top 5
-/// in place of the last assistant that is not the unique top-5
-/// representative of its session and is not slot 1's immediately
-/// following same-session turn. The last cut refuses to break the seated
-/// continuation of the head (a user-assistant pair starting at slot 1).
-/// The victim stays in the official k, so T@10 cannot drop. The swap is
-/// refused when it would push any session out of the first 5
-/// unique-session slots, so S@5 cannot drop. No new ratio: the
-/// cross-session opener cut, plus not evicting the head's next turn, is
-/// the structure. Skipped on preference, temporal, WH-person, summary
-/// requests, event sequences and assistant-attribution (caller), and
-/// named-speaker sessions. Distinct from the same-session user T@5 entry
-/// (#20: session already in the top 5) and from the source-superset and
-/// unique-group reallocs (no group test). Runs after
-/// `rank1_gatekeeper_keep_rsb_head`, after #20, as the last ranking change.
+/// Cross-session user-opener T@5 entry.
 pub(in crate::retrieval) fn apply_c2_cross_session_user_t5_entry(
     ix: &Index,
     plan: &QueryPlan,
@@ -523,12 +340,7 @@ pub(in crate::retrieval) fn apply_c2_cross_session_user_t5_entry(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 6
-        || c2_text_preference(query)
-        || plan.intent.temporal
-        || c2_summary_request(query)
-        || (wh_slots(query) & WH_PERSON) != 0
-    {
+    if c2_skip_base(plan, query, list, 6, true) {
         return false;
     }
     let top = list[0];
@@ -608,12 +420,7 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_first_seat(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 2
-        || c2_text_preference(query)
-        || plan.intent.temporal
-        || c2_summary_request(query)
-        || (wh_slots(query) & WH_PERSON) != 0
-    {
+    if c2_skip_base(plan, query, list, 2, true) {
         return false;
     }
     let top = list[0];
@@ -660,24 +467,7 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_first_seat(
     true
 }
 
-/// Queried-speaker first-in-session T@5 entry. In a named-speaker
-/// dialogue, a turn by a speaker the query names that is that
-/// speaker's first utterance in its session, already in official k
-/// but outside the top 5, swaps into the top 5 in place of the last
-/// unmentioned named speaker. The victim stays in official k, so
-/// T@10 cannot drop by construction. A swap that would push any
-/// session out of the first 5 unique-session slots is refused, so
-/// S@5 cannot drop. Distinct from #17/#19: the cut is first-in-session,
-/// not a scene floor on every candidate. Declaratives have no new
-/// ratio; first-in-session is enough. Questions reuse
-/// `C2_XWITNESS_RATIO`, the same floor #17 uses, because a
-/// first-in-session question at r=0 can evict an unmentioned gold
-/// (the 4:74 / 0:106 shapes). A later turn by the same speaker is
-/// not pulled. The same mention, conjunction, WH-person, preference,
-/// temporal, and summary cuts apply as #15–#19. Does not fire on
-/// user/assistant chats. Invoked after the gatekeeper and after
-/// #19–#22. A later #22 pass may still run after this entry, so a
-/// newly admitted first-in-session turn can take slot 1.
+/// Queried-speaker first-in-session T@5 entry.
 pub(in crate::retrieval) fn apply_c2_queried_speaker_first_t5_entry(
     ix: &Index,
     plan: &QueryPlan,
@@ -685,12 +475,7 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_first_t5_entry(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 6
-        || c2_text_preference(query)
-        || plan.intent.temporal
-        || c2_summary_request(query)
-        || (wh_slots(query) & WH_PERSON) != 0
-    {
+    if c2_skip_base(plan, query, list, 6, true) {
         return false;
     }
     let top = list[0];

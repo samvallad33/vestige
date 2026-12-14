@@ -1,11 +1,4 @@
 //! Stage-01 Speaker-Sparse 5-Lexicon Tier-Bridge Virtual Carriers & Meta-Echo / Rare-Entity Guards.
-//!
-//! Pure `Q16.16` integer carrier scoring across Vestige's 5 SHA-256-pinned offline lexicons:
-//! - GeoNames (`0.75` = `49_152` Q16)
-//! - WordNet 3.1 (`0.72` = `47_186` Q16)
-//! - Wikidata CC0 (`0.68` = `44_564` Q16)
-//! - ConceptNet 5.7 2-hop (`0.55` = `36_045` Q16)
-//! - Roget 1911 (`0.45` = `29_491` Q16)
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
 use crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo;
@@ -118,8 +111,7 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
         .take(32)
         .any(|t| !t.speaker.is_empty() && t.speaker != "user" && t.speaker != "assistant");
 
-    // 2. Stage-01 Rare-Entity Compound Lift (`1 <= s_df <= 2`, e.g. `Flask-Login` / `\u{1}ent:flasklogin`)
-    //    scoped strictly to anonymous user/assistant chats so named-dialogue Temporal sessions stay untouched:
+    // 2. Stage-01 Rare-Entity Compound Lift (`1 <= s_df <= 2`, e.g. `Flask-Login` / `\u{1}ent:flasklogin`) scoped strictly to anonymous user/assistant chats so named-dialogue Temporal sessions stay untouched
     if !has_named_dialogue_tb && !plan.rare_entity_ids.is_empty() && ns >= 10 {
         let pre_max = s_score.iter().copied().fold(0.0f32, f32::max);
         if pre_max > 0.0 {
@@ -193,31 +185,7 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
     for (idx, tok) in raw_q.iter().enumerate() {
         if matches!(tok.as_str(), "what" | "which") {
             for nxt in raw_q.iter().skip(idx + 1).take(3) {
-                if matches!(
-                    nxt.as_str(),
-                    "did"
-                        | "does"
-                        | "do"
-                        | "is"
-                        | "are"
-                        | "was"
-                        | "were"
-                        | "would"
-                        | "could"
-                        | "might"
-                        | "may"
-                        | "should"
-                        | "has"
-                        | "have"
-                        | "had"
-                        | "kind"
-                        | "type"
-                        | "sort"
-                        | "of"
-                        | "a"
-                        | "an"
-                        | "the"
-                ) {
+                if in_closed_set_1(nxt.as_str()) {
                     continue;
                 }
                 if is_content(nxt) && !sp_ref.is_some_and(|sp| nxt.eq_ignore_ascii_case(sp)) {
@@ -396,4 +364,14 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
         let ratio = ((sb as f32) / (denom as f32)).clamp(0.0, 1.0);
         s_score[si] += cur_smax * boost_scale * ratio;
     }
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "a", "an", "are", "could", "did", "do", "does", "had", "has", "have", "is", "kind", "may",
+        "might", "of", "should", "sort", "the", "type", "was", "were", "would",
+    ];
+    S.binary_search(&k.as_ref()).is_ok()
 }

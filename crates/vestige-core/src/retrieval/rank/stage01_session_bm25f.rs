@@ -23,8 +23,7 @@ pub(in crate::retrieval) fn run<'a>(
         .iter()
         .take(32)
         .any(|t| !t.speaker.is_empty() && t.speaker != "user" && t.speaker != "assistant");
-    // T58 Closed-class 2nd-person past attribution ("did you ...", "have you ...") on user/assistant chats:
-    // weights assistant turns (`field 1`) without mutating public `QueryIntent::assistant_attribution`.
+    // T58 Closed-class 2nd-person past attribution ("did you ...", "have you ...") on user/assistant chats: weights assistant turns (`field 1`) without mutating public `QueryIntent::assistant_attribution`.
     // hardcode-scan: closed-class (2nd-person past attribution & retrospective recall cues)
     let explicit_you_asst = q_low_s1.contains("did you ")
         || q_low_s1.contains("have you ")
@@ -33,12 +32,12 @@ pub(in crate::retrieval) fn run<'a>(
         || q_low_s1.contains("you advise")
         || q_low_s1.contains("you outline")
         || q_low_s1.contains("you propose")
-        || q_low_s1.contains("you help")
         || q_low_s1.contains("you provided")
         || q_low_s1.contains("you told me")
         || q_low_s1.contains("you gave me")
         || q_low_s1.contains("you mentioned")
-        || q_low_s1.contains("you shared");
+        || q_low_s1.contains("you shared")
+        || q_low_s1.contains("you help");
     let explicit_user_mention_s1 = (q_low_s1.contains("i mentioned")
         || q_low_s1.contains("did i mention")
         || q_low_s1.contains("i said ")
@@ -59,39 +58,34 @@ pub(in crate::retrieval) fn run<'a>(
         && !pref_on
         && !it.task_under_rules
         && !summary_hold;
-    let fl = if p.enable_roles && it.assistant_attribution {
-        Fields {
-            w: [0.65, p.assistant_attribution_weight, 0.75],
-            b: [p.b_user, p.b_assistant_attributed, 0.0],
-        }
+    let (w0, w1, b1) = if p.enable_roles && it.assistant_attribution {
+        (
+            0.65,
+            p.assistant_attribution_weight,
+            p.b_assistant_attributed,
+        )
     } else if p.enable_roles && explicit_you_asst && !has_named_s1 && ix.turns.len() >= 4 {
-        // Movement IV (Roberts Role-Target Binding): explicit 2nd-person advice-recall queries
-        // ("How did you recommend...", "What approach did you suggest...") bind primarily to
-        // assistant turns (`field 1`) while retaining user-turn topic context.
-        Fields {
-            w: [0.80, p.assistant_attribution_weight, 0.75],
-            b: [p.b_user, p.b_assistant_attributed, 0.0],
-        }
+        (
+            0.80,
+            p.assistant_attribution_weight,
+            p.b_assistant_attributed,
+        )
     } else if p.enable_roles && eff_asst_attr {
-        Fields {
-            w: [1.10, p.assistant_attribution_weight, 0.75],
-            b: [p.b_user, p.b_assistant_attributed, 0.0],
-        }
+        (
+            1.10,
+            p.assistant_attribution_weight,
+            p.b_assistant_attributed,
+        )
     } else if user_role {
-        Fields {
-            w: [p.user_attribution_weight, 0.35, 0.75],
-            b: [p.b_user, p.b_assistant, 0.0],
-        }
+        (p.user_attribution_weight, 0.35, p.b_assistant)
     } else if p.enable_roles && pref_on {
-        Fields {
-            w: [1.45, 0.55, 0.75],
-            b: [p.b_user, p.b_assistant, 0.0],
-        }
+        (1.45, 0.55, p.b_assistant)
     } else {
-        Fields {
-            w: [1.0, 1.0, 0.75],
-            b: [p.b_user, p.b_assistant, 0.0],
-        }
+        (1.0, 1.0, p.b_assistant)
+    };
+    let fl = Fields {
+        w: [w0, w1, 0.75],
+        b: [p.b_user, b1, 0.0],
     };
     let is_when_participial = q_toks_s1.first().is_some_and(|w| w == "when")
         && q_toks_s1

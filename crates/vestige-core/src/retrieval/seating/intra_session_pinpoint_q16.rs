@@ -1,17 +1,4 @@
 //! Unified Intra-Session Pragmatic Answerhood Pinpointer (`Q16.16`).
-//!
-//! Combines three zero-vector discourse & information-structure mechanisms strictly within the
-//! winning session `s0 = ix.turns[new_turns[0]].session` (guaranteeing 0.0% Session R@1 drift):
-//! 1. **SDRT-QUD Right-Frontier DAG**: Decouples `AssertPlusHandoff` (declarative nucleus + trailing
-//!    social question) from `PureQuestion`, computes 4-hop `Theme_anc`, and aligns the partner's
-//!    `question_clause_ids` (`QUD_Align`) with the query's Focus & WH-slot.
-//! 2. **Bidirectional Turn-Level Centering (`Cb`/`Cf`/`BirthTurn`)**: Solves BOTH forward
-//!    pronominalized-Theme elaborations (`-2/-4`) AND backward Anaphoric Slot-Hole Ascent (`+2`,
-//!    where `t0` realizes the target answer slot only as a pronoun `"It was made for..."` while
-//!    `birth_turn[Cb(t0)]` introduces the concrete Full NP!).
-//! 3. **Information-Structure Rheme Surprisal & DeepQA TyCor-Over-Rheme**: Evaluates WordNet
-//!    hypernym compatibility and conditional surprisal strictly over NEW/Rheme tokens (`R_i`,
-//!    excluding `other_speaker_terms` and prior discourse background `B_i`).
 
 use crate::retrieval::*;
 
@@ -99,7 +86,6 @@ fn has_focus_cleft_frame(text: &str) -> bool {
 }
 
 /// Strictly within `s0 = ix.turns[new_turns[0]].session`, pinpoint the Pragmatic Answerhood winner.
-/// Guarantees **0.00% Session R@1 drift** and **0.00% Top-10 eviction** (pure intra-top-10 rotation).
 pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
     ix: &Index,
     plan: &QueryPlan,

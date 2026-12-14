@@ -1,38 +1,7 @@
-//! One process serves a data directory; every other `vestige-mcp` attaches.
-//!
-//! The Strata log has exactly one writer. `.serve.lock` is an OS file lock
-//! (`File::try_lock`) that the kernel releases when its holder dies, SIGKILL
-//! included, so holding it is what makes a process the OWNER. The owner opens
-//! the log, serves its own client, and listens for other local processes on
-//! `.serve.sock`, a Unix socket in the data directory. A `vestige-mcp` that
-//! finds the lock taken becomes a PROXY: it connects there, presents the
-//! token from the endpoint file, and from then on copies JSON-RPC lines
-//! between its own stdio and the owner. The owner runs one MCP session per
-//! attached connection over the same storage, so every agent on a machine
-//! shares one store and one writer.
-//!
-//! Windows, and a data directory whose path is too long for a socket
-//! address, listen on a loopback TCP port instead. No transport ever leaves
-//! the machine.
-//!
-//! `.serve.endpoint` holds `unix|<port> token pid`. It is created 0600 and
-//! replaced by rename; the socket is 0600 too. Whoever can read the endpoint
-//! file can already read the log, so the token adds no access beyond that;
-//! it keeps other local users, and local processes that merely find the
-//! port, from speaking MCP to the store. The proxy also checks it reached
-//! that owner: on a Unix socket the kernel's peer credentials must name
-//! this user and that pid, and the welcome line's pid must match the
-//! endpoint. A listener that answers as a different pid is not the owner.
-//!
-//! FAILOVER. The owner is usually some agent's own server process, and that
-//! agent's client kills it when the agent exits. Each proxy then answers the
-//! requests it was still waiting on with an error (a tool call may already
-//! have taken effect, so it is never resent) and runs the election again. The
-//! first to take the lock becomes the owner in place; the others attach to
-//! it. The client's `initialize` is replayed to the new owner under a private
-//! id whose response is dropped, so the client keeps its session.
+//! Single-writer owner election and local IPC attach/failover multiplexer for `vestige-mcp`.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
@@ -57,65 +26,33 @@ use tracing::{debug, info, warn};
 use crate::protocol::stdio::{CappedLines, CappedRead, MAX_REQUEST_LINE, run_io};
 use crate::server::McpServer;
 
-/// The OS lock that elects the owner. `vestige-upgrade` holds it too.
 pub const LOCK_FILE: &str = ".serve.lock";
-/// `unix|<port> token pid` of the owner's attach listener.
 pub const ENDPOINT_FILE: &str = ".serve.endpoint";
-/// Owner-only 0600 secret token authenticating internal control-plane CLI and hook IPC.
 pub const CONTROL_FILE: &str = ".serve.control";
-/// The owner's Unix socket, in the data directory.
 pub const SOCKET_FILE: &str = ".serve.sock";
-/// The canonical reflex IPC socket for hooks and CLI commands.
 pub const REFLEX_SOCKET_FILE: &str = "reflex.sock";
-/// A socket address holds 104 bytes on macOS and 108 on Linux, NUL
-/// included. A longer socket path falls back to loopback TCP.
 #[cfg(unix)]
 const SOCKET_PATH_MAX: usize = 100;
 
 const HELLO: &str = "vestige-attach/1";
 const WELCOME: &str = "vestige-attached/1";
 const REFUSED: &str = "vestige-refused/1";
-/// Bound on each side of the attach handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the owner waits for a new connection's hello. Clients send it
-/// right after connecting.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
-/// A handshake line longer than this is not one.
 const HANDSHAKE_LINE_MAX: u64 = 256;
-/// Connections still in their handshake. A newer one evicts the oldest.
 const MAX_HANDSHAKES: usize = 16;
-/// Attached sessions one owner serves at once.
 const MAX_ATTACHED: usize = 256;
 const ELECTION_POLL: Duration = Duration::from_millis(100);
-/// How long a new process waits for the lock holder to accept an attach. A
-/// first launch on a v3 store holds the lock for the whole import.
 pub const DEFAULT_ELECTION_WAIT: Duration = Duration::from_secs(120);
 const ELECTION_WAIT_ENV: &str = "VESTIGE_ATTACH_WAIT_SECS";
-/// Lines queued toward the owner before the proxy stops reading stdin.
 const OWNER_QUEUE: usize = 1024;
-/// Lines queued toward the client's stdout.
 const STDOUT_QUEUE: usize = 256;
-/// After the client closes stdin, how long the proxy keeps relaying the
-/// owner's last answers.
 const CLOSE_DRAIN: Duration = Duration::from_secs(20);
-/// Bound on one tool call made through [`call_tool`].
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
-/// When the owner is lost, how long the proxy keeps reading answers the
-/// owner had already sent.
 const OWNER_LOST_DRAIN: Duration = Duration::from_secs(2);
-/// Consecutive stdin read errors before a proxy gives up, as `run_io` does.
 const MAX_STDIN_ERRORS: u32 = 5;
 
-// ============================================================================
-// Election
-// ============================================================================
-
 /// Take `.serve.lock` without waiting. `None` when another process holds it.
-///
-/// The lock file is owner-only: an exclusive lock can be taken through a
-/// read-only descriptor, so a lock file other users can read is one they can
-/// hold to lock the owner out. The data directory is tightened to 0700 too,
-/// as v3 did for its token file, since the log holds every memory.
 pub fn try_serve_lock(data_dir: &Path) -> io::Result<Option<File>> {
     let path = data_dir.join(LOCK_FILE);
     let mut options = File::options();
@@ -138,34 +75,32 @@ pub fn try_serve_lock(data_dir: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// Drop group and other permission bits from a path this user owns. Never
-/// loosens, and leaves a path owned by someone else alone.
 #[cfg(unix)]
 #[allow(
     unsafe_code,
-    reason = "POSIX geteuid(2) FFI verifies current process owner uid on Unix"
+    reason = "POSIX geteuid(2) FFI reads current process uid for Unix permission and peer verification"
 )]
+fn our_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
 fn owner_only(path: &Path, mode: u32) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let Ok(meta) = fs::metadata(path) else {
-        return;
-    };
-    // Safety: geteuid has no preconditions and cannot fail.
-    let me = unsafe { libc::geteuid() };
-    if meta.uid() == me && meta.mode() & 0o077 != 0 {
+    if let Ok(meta) = fs::metadata(path)
+        && meta.uid() == our_uid()
+        && meta.mode() & 0o077 != 0
+    {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
     }
 }
 
-/// What the election made this process.
 pub enum Role {
-    /// This process holds the lock and serves the store.
     Owner(File),
-    /// Another process serves the store; this is a connection to it.
     Attached(Attachment),
 }
 
-/// `VESTIGE_ATTACH_WAIT_SECS`, else [`DEFAULT_ELECTION_WAIT`].
 pub fn election_wait() -> Duration {
     std::env::var(ELECTION_WAIT_ENV)
         .ok()
@@ -173,10 +108,6 @@ pub fn election_wait() -> Duration {
         .map_or(DEFAULT_ELECTION_WAIT, Duration::from_secs)
 }
 
-/// Take the serve lock, or attach to the process that holds it.
-///
-/// The lock is tried first, every round: when the holder is gone the kernel
-/// has already released it, whatever its endpoint file still says.
 pub async fn elect(data_dir: &Path, wait: Duration) -> io::Result<Role> {
     elect_with_mode(data_dir, wait, false).await
 }
@@ -223,35 +154,25 @@ pub async fn elect_with_mode(
     }
 }
 
-// ============================================================================
-// Transport
-// ============================================================================
-
-/// One side of an attach connection, over a Unix socket or loopback TCP.
 type ReadHalf = Box<dyn AsyncRead + Send + Unpin>;
 type WriteHalf = Box<dyn AsyncWrite + Send + Unpin>;
 
-/// How the owner is reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Addr {
-    /// `.serve.sock` in the data directory.
     Unix,
-    /// Windows Named Pipe (`\\.\pipe\vestige-<hash>`), zero firewall prompts & zero TIME_WAIT.
     Pipe(String),
-    /// 127.0.0.1 on this port.
     Tcp(u16),
 }
 
-/// Deterministic local Named Pipe path for `data_dir` on Windows.
 #[cfg(windows)]
 fn named_pipe_path(data_dir: &Path) -> String {
     let canonical = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let hash = blake3::hash(canonical.to_string_lossy().as_bytes());
     let hex = hash.to_hex();
-    format!(r"\\.\pipe\vestige-{}", &hex[..16])
+    let short = hex.as_str().get(..16).unwrap_or(hex.as_str());
+    format!(r"\\.\pipe\vestige-{short}")
 }
 
-/// The socket path, when it fits in a socket address.
 #[cfg(unix)]
 fn socket_path(data_dir: &Path) -> Option<PathBuf> {
     let path = data_dir.join(SOCKET_FILE);
@@ -270,8 +191,6 @@ enum Listener {
 }
 
 impl Listener {
-    /// Listen on the data directory's Unix socket (Unix), local Named Pipe (Windows),
-    /// else on a free loopback port. Called only while holding the serve lock.
     async fn bind(data_dir: &Path) -> io::Result<(Self, Addr)> {
         #[cfg(unix)]
         if let Some(path) = socket_path(data_dir) {
@@ -342,20 +261,8 @@ impl Listener {
     }
 }
 
-/// This user's uid. The attach socket is not a capability for other accounts.
 #[cfg(unix)]
-#[allow(
-    unsafe_code,
-    reason = "POSIX geteuid(2) FFI reads current process uid for Unix socket peer verification"
-)]
-fn our_uid() -> u32 {
-    // Safety: geteuid has no preconditions and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
-/// The process on the other end of a Unix socket is this user.
-#[cfg(unix)]
-fn unix_peer_is_us(stream: &tokio::net::UnixStream) -> bool {
+fn unix_peer_is_us(stream: &UnixStream) -> bool {
     match stream.peer_cred() {
         Ok(cred) => cred.uid() == our_uid(),
         Err(err) => {
@@ -365,12 +272,8 @@ fn unix_peer_is_us(stream: &tokio::net::UnixStream) -> bool {
     }
 }
 
-/// The process on the other end is the owner named in the endpoint file.
-///
-/// `pid()` is `None` on platforms that do not report a peer pid. The welcome
-/// line is still checked against the endpoint pid.
 #[cfg(unix)]
-fn unix_peer_is_owner(stream: &tokio::net::UnixStream, owner_pid: u32) -> bool {
+fn unix_peer_is_owner(stream: &UnixStream, owner_pid: u32) -> bool {
     if !unix_peer_is_us(stream) {
         return false;
     }
@@ -446,11 +349,6 @@ async fn connect(data_dir: &Path, endpoint: &Endpoint) -> io::Result<(ReadHalf, 
     }
 }
 
-// ============================================================================
-// Endpoint file
-// ============================================================================
-
-/// Where the owner accepts attached sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     addr: Addr,
@@ -470,21 +368,23 @@ impl Endpoint {
 
     fn parse(text: &str) -> Option<Self> {
         let mut parts = text.split_whitespace();
-        let addr = match parts.next()? {
-            "unix" => Addr::Unix,
-            raw if raw.starts_with("pipe:") && raw.len() > 5 => Addr::Pipe(raw[5..].to_string()),
-            port => Addr::Tcp(port.parse().ok().filter(|port: &u16| *port != 0)?),
+        let first = parts.next()?;
+        let addr = if first == "unix" {
+            Addr::Unix
+        } else if let Some(pipe_name) = first.strip_prefix("pipe:").filter(|s| !s.is_empty()) {
+            Addr::Pipe(pipe_name.to_string())
+        } else {
+            Addr::Tcp(first.parse().ok().filter(|&p: &u16| p != 0)?)
         };
         let token = parts.next()?.to_string();
         let pid = parts.next()?.parse().ok()?;
-        let well_formed = parts.next().is_none()
+        (parts.next().is_none()
             && token.len() == 64
-            && token.bytes().all(|byte| byte.is_ascii_hexdigit());
-        well_formed.then_some(Self { addr, token, pid })
+            && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(Self { addr, token, pid })
     }
 }
 
-/// The endpoint the current (or last) owner published, if it parses.
 pub fn read_endpoint(data_dir: &Path) -> Option<Endpoint> {
     fs::read_to_string(data_dir.join(ENDPOINT_FILE))
         .ok()
@@ -497,15 +397,13 @@ fn new_token() -> io::Result<String> {
         .map_err(|err| io::Error::other(format!("the OS random source failed: {err}")))?;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+        let _ = write!(out, "{byte:02x}");
     }
     Ok(out)
 }
 
-/// Write the endpoint file: 0600 from creation, then renamed into place so a
-/// reader never sees half of it. Only the lock holder calls this.
-fn publish_endpoint(data_dir: &Path, endpoint: &Endpoint) -> io::Result<()> {
-    let staged = data_dir.join(format!("{ENDPOINT_FILE}.{}.tmp", std::process::id()));
+fn write_private_atomic(data_dir: &Path, filename: &str, content: &[u8]) -> io::Result<()> {
+    let staged = data_dir.join(format!("{filename}.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&staged);
     let mut options = File::options();
     options.write(true).create_new(true);
@@ -516,32 +414,40 @@ fn publish_endpoint(data_dir: &Path, endpoint: &Endpoint) -> io::Result<()> {
     }
     let written = (|| {
         let mut file = options.open(&staged)?;
-        file.write_all(endpoint.render().as_bytes())?;
+        file.write_all(content)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&staged, data_dir.join(ENDPOINT_FILE))
+        fs::rename(&staged, data_dir.join(filename))
     })();
     if written.is_err() {
         let _ = fs::remove_file(&staged);
-        return written;
     }
+    written
+}
+
+fn user_vestige_reflex_path(data_dir: &Path) -> Option<PathBuf> {
+    let is_default = vestige_core::data_dir::default_data_dir().is_some_and(|def| def == data_dir);
+    if !is_default {
+        return None;
+    }
+    let user_vestige = directories::BaseDirs::new()?.home_dir().join(".vestige");
+    (user_vestige.is_dir() && user_vestige != data_dir)
+        .then(|| user_vestige.join(REFLEX_SOCKET_FILE))
+}
+
+fn publish_endpoint(data_dir: &Path, endpoint: &Endpoint) -> io::Result<()> {
+    write_private_atomic(data_dir, ENDPOINT_FILE, endpoint.render().as_bytes())?;
     #[cfg(unix)]
     if endpoint.addr == Addr::Unix {
         let reflex_path = data_dir.join(REFLEX_SOCKET_FILE);
         let _ = fs::remove_file(&reflex_path);
         let _ = std::os::unix::fs::symlink(SOCKET_FILE, &reflex_path);
-        let is_default_dir =
-            vestige_core::data_dir::default_data_dir().is_some_and(|def| def == data_dir);
-        if is_default_dir && let Some(base) = directories::BaseDirs::new() {
-            let user_vestige = base.home_dir().join(".vestige");
-            if user_vestige.is_dir() && user_vestige != data_dir {
-                let user_reflex = user_vestige.join(REFLEX_SOCKET_FILE);
-                let _ = fs::remove_file(&user_reflex);
-                let _ = std::os::unix::fs::symlink(data_dir.join(SOCKET_FILE), &user_reflex);
-            }
+        if let Some(user_reflex) = user_vestige_reflex_path(data_dir) {
+            let _ = fs::remove_file(&user_reflex);
+            let _ = std::os::unix::fs::symlink(data_dir.join(SOCKET_FILE), &user_reflex);
         }
     }
-    written
+    Ok(())
 }
 
 pub fn read_control_token(data_dir: &Path) -> Option<String> {
@@ -552,31 +458,13 @@ pub fn read_control_token(data_dir: &Path) -> Option<String> {
 }
 
 fn publish_control_token(data_dir: &Path, control_token: &str) -> io::Result<()> {
-    let staged = data_dir.join(format!("{CONTROL_FILE}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&staged);
-    let mut options = File::options();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let written = (|| {
-        let mut file = options.open(&staged)?;
-        file.write_all(format!("{control_token}\n").as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&staged, data_dir.join(CONTROL_FILE))
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&staged);
-    }
-    written
+    write_private_atomic(
+        data_dir,
+        CONTROL_FILE,
+        format!("{control_token}\n").as_bytes(),
+    )
 }
 
-/// Remove the endpoint file while it still names `endpoint`, and this
-/// owner's socket. The caller holds the lock, so no other owner can have
-/// published in between.
 fn retire_endpoint(data_dir: &Path, endpoint: &Endpoint) {
     if read_endpoint(data_dir).as_ref() == Some(endpoint) {
         let _ = fs::remove_file(data_dir.join(ENDPOINT_FILE));
@@ -585,36 +473,27 @@ fn retire_endpoint(data_dir: &Path, endpoint: &Endpoint) {
     if endpoint.addr == Addr::Unix {
         let _ = fs::remove_file(data_dir.join(SOCKET_FILE));
         let _ = fs::remove_file(data_dir.join(REFLEX_SOCKET_FILE));
-        let is_default_dir =
-            vestige_core::data_dir::default_data_dir().is_some_and(|def| def == data_dir);
-        if is_default_dir && let Some(base) = directories::BaseDirs::new() {
-            let user_vestige = base.home_dir().join(".vestige");
-            if user_vestige.is_dir() && user_vestige != data_dir {
-                let _ = fs::remove_file(user_vestige.join(REFLEX_SOCKET_FILE));
-            }
+        if let Some(user_reflex) = user_vestige_reflex_path(data_dir) {
+            let _ = fs::remove_file(user_reflex);
         }
     }
 }
 
-async fn read_handshake_line<R>(reader: &mut R) -> Option<String>
-where
-    R: AsyncBufRead + Unpin,
-{
+async fn read_handshake_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    timeout: Duration,
+) -> Option<String> {
     let mut line = String::new();
-    let read = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
+    match tokio::time::timeout(
+        timeout,
         (&mut *reader).take(HANDSHAKE_LINE_MAX).read_line(&mut line),
     )
-    .await;
-    match read {
+    .await
+    {
         Ok(Ok(n)) if n > 0 && line.ends_with('\n') => Some(line.trim_end().to_string()),
         _ => None,
     }
 }
-
-// ============================================================================
-// Owner side
-// ============================================================================
 
 #[derive(Default)]
 struct GateState {
@@ -622,7 +501,6 @@ struct GateState {
     closing: bool,
 }
 
-/// Counts attached sessions, and closes the door only once none remain.
 #[derive(Default)]
 struct Gate {
     state: Mutex<GateState>,
@@ -658,13 +536,8 @@ impl Gate {
             .attached
     }
 
-    /// Wait until no session is attached, then refuse every later one. The
-    /// check and the refusal happen under one lock, so no session can slip in
-    /// between them.
     async fn close_when_idle(&self) {
         loop {
-            // Registered before the check: `notify_waiters` reaches a
-            // `Notified` from the moment it is created.
             let notified = self.idle.notified();
             {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -678,29 +551,19 @@ impl Gate {
     }
 }
 
-/// Starts (or finds) the owner's dashboard on the asked-for port for one
-/// `vestige dashboard` run, or says why it cannot.
 pub type DashboardStarter =
     Arc<dyn Fn(u16) -> BoxFuture<'static, Result<DashboardGrant, String>> + Send + Sync>;
 
-/// The owner's dashboard as one `vestige dashboard` run holds it.
 pub struct DashboardGrant {
-    /// Where the dashboard answers. Its port is the running dashboard's,
-    /// which may not be the one that run asked for.
     pub url: String,
-    /// Keeps the dashboard serving while that run lasts. Dropping it gives
-    /// the claim back; the owner stops a dashboard no run holds any more
-    /// (unless it started the dashboard for itself).
     pub hold: Box<dyn std::any::Any + Send + Sync>,
 }
 
-/// What an owner offers attached connections.
 struct Services {
     make_server: Box<dyn Fn() -> McpServer + Send + Sync>,
     dashboard: Option<DashboardStarter>,
 }
 
-/// The owner's side: a loopback listener plus the endpoint file naming it.
 pub struct AttachPoint {
     data_dir: PathBuf,
     endpoint: Endpoint,
@@ -709,10 +572,6 @@ pub struct AttachPoint {
 }
 
 impl AttachPoint {
-    /// Bind 127.0.0.1 on a free port, publish the endpoint, and start
-    /// accepting. `make_server` builds the MCP session for each attachment;
-    /// `dashboard`, when given, serves `vestige dashboard` requests. Call only
-    /// while holding the serve lock.
     pub async fn open<F>(
         data_dir: &Path,
         make_server: F,
@@ -753,14 +612,10 @@ impl AttachPoint {
         })
     }
 
-    /// Sessions attached right now.
     pub fn attached(&self) -> usize {
         self.gate.attached()
     }
 
-    /// Call once this process's own client is gone. Serves the attached
-    /// sessions until the last one closes, then stops accepting and removes
-    /// the endpoint file (on drop). The serve lock is still held throughout.
     pub async fn close(self) {
         let attached = self.gate.attached();
         if attached > 0 {
@@ -774,15 +629,12 @@ impl AttachPoint {
 }
 
 impl Drop for AttachPoint {
-    /// Stop accepting and retire the endpoint, whether or not `close` ran: a
-    /// long-running CLI command drops its attach point without closing it.
     fn drop(&mut self) {
         self.accept.abort();
         retire_endpoint(&self.data_dir, &self.endpoint);
     }
 }
 
-/// Handshakes in progress, oldest first: (connection id, its eviction signal).
 type PendingHandshakes = Arc<Mutex<VecDeque<(u64, Arc<Notify>)>>>;
 
 async fn accept_loop(
@@ -792,9 +644,6 @@ async fn accept_loop(
     gate: Arc<Gate>,
     services: Arc<Services>,
 ) {
-    // Connections still in their handshake, oldest first. Past the cap the
-    // oldest is evicted rather than the newest refused, so connections that
-    // never say hello cannot lock real clients out.
     let pending: PendingHandshakes = Arc::default();
     let mut next_id: u64 = 0;
     loop {
@@ -833,38 +682,30 @@ async fn accept_loop(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .retain(|(entry, _)| *entry != id);
-            let Some(admitted) = admitted else {
-                return;
-            };
-            let pid = std::process::id();
-            let Admitted {
+            let Some(Admitted {
                 request,
                 mut reader,
                 mut writer,
                 guard,
-            } = admitted;
+            }) = admitted
+            else {
+                return;
+            };
+            let pid = std::process::id();
             match request {
-                Request::Session => {
+                Request::Session { control_plane } => {
                     let welcome = format!("{WELCOME} {pid}\n");
                     if writer.write_all(welcome.as_bytes()).await.is_err()
                         || writer.flush().await.is_err()
                     {
                         return;
                     }
-                    if let Err(err) = run_io((services.make_server)(), None, reader, writer).await {
-                        debug!("attached session ended with an I/O error: {err}");
+                    let mut srv = (services.make_server)();
+                    if control_plane {
+                        srv = srv.with_control_plane_authority();
                     }
-                }
-                Request::ControlSession => {
-                    let welcome = format!("{WELCOME} {pid}\n");
-                    if writer.write_all(welcome.as_bytes()).await.is_err()
-                        || writer.flush().await.is_err()
-                    {
-                        return;
-                    }
-                    let srv = (services.make_server)().with_control_plane_authority();
                     if let Err(err) = run_io(srv, None, reader, writer).await {
-                        debug!("attached control-plane session ended with an I/O error: {err}");
+                        debug!("attached session ended with an I/O error: {err}");
                     }
                 }
                 Request::Dashboard { port } => {
@@ -882,11 +723,6 @@ async fn accept_loop(
                     {
                         return;
                     }
-                    // The lease stays open until `vestige dashboard` exits. It
-                    // counts as an attached session, so this owner keeps
-                    // running even after its own client leaves, and the
-                    // grant keeps the dashboard serving. Dropping the grant
-                    // at EOF lets the owner stop a dashboard nobody holds.
                     let mut sink = [0u8; 256];
                     while matches!(reader.read(&mut sink).await, Ok(n) if n > 0) {}
                     drop(started);
@@ -897,13 +733,8 @@ async fn accept_loop(
     }
 }
 
-/// What an attaching connection asked for.
 enum Request {
-    /// An agent MCP session over this connection (strict 3-tool surface).
-    Session,
-    /// Internal control-plane CLI / hook IPC session authenticated via `.serve.control`.
-    ControlSession,
-    /// Start (or find) the dashboard, then hold the connection as a lease.
+    Session { control_plane: bool },
     Dashboard { port: u16 },
 }
 
@@ -914,7 +745,6 @@ struct Admitted {
     guard: SessionGuard,
 }
 
-/// Check the token, read what the connection wants, and count it.
 async fn admit(
     read: ReadHalf,
     writer: WriteHalf,
@@ -923,9 +753,7 @@ async fn admit(
     gate: &Arc<Gate>,
 ) -> Option<Admitted> {
     let mut reader = BufReader::new(read);
-    let hello = tokio::time::timeout(HELLO_TIMEOUT, read_handshake_line(&mut reader))
-        .await
-        .ok()??;
+    let hello = read_handshake_line(&mut reader, HELLO_TIMEOUT).await?;
     let mut words = hello
         .strip_prefix(HELLO)
         .and_then(|rest| rest.strip_prefix(' '))
@@ -937,19 +765,22 @@ async fn admit(
         return None;
     }
     let request = match (words.next(), words.next(), words.next()) {
-        (None, _, _) => Request::Session,
+        (None, _, _) => Request::Session {
+            control_plane: false,
+        },
         (Some("control"), Some(presented_ctrl), None) => {
             if !bool::from(presented_ctrl.as_bytes().ct_eq(control_token.as_bytes())) {
                 debug!("attach refused: invalid control-plane token");
                 return None;
             }
-            Request::ControlSession
+            Request::Session {
+                control_plane: true,
+            }
         }
         (Some("dashboard"), Some(port), None) => Request::Dashboard {
             port: port.parse().ok()?,
         },
         _ => {
-            // The line carries the token; it stays out of the log.
             debug!("attach refused: unknown request");
             return None;
         }
@@ -963,33 +794,18 @@ async fn admit(
     })
 }
 
-// ============================================================================
-// Proxy side
-// ============================================================================
-
-/// A connection to the owner whose handshake has completed.
 pub struct Attachment {
     lines: Lines<BufReader<ReadHalf>>,
     writer: WriteHalf,
-    /// The owner's process id, from its handshake answer.
     pub owner_pid: u32,
 }
 
-/// The welcome names the owner the endpoint file published.
-///
-/// A listener that answers with any other pid is not that owner. The check
-/// is the whole of owner authentication on TCP, where the kernel does not
-/// report a peer pid; on a Unix socket [`connect`] has already required the
-/// peer pid as well.
 fn authenticated_owner_pid(endpoint: &Endpoint, welcome: &str) -> Option<u32> {
     let rest = welcome.strip_prefix(WELCOME)?.strip_prefix(' ')?;
     let pid = rest.split_whitespace().next()?.parse().ok()?;
     (pid == endpoint.pid).then_some(pid)
 }
 
-/// Connect to the published endpoint, send the token plus `request` (empty
-/// for an MCP session), and return the owner's one-line answer plus the
-/// endpoint the answer has to match.
 async fn greet(
     data_dir: &Path,
     request: &str,
@@ -1004,58 +820,41 @@ async fn greet(
     writer.write_all(hello.as_bytes()).await.ok()?;
     writer.flush().await.ok()?;
     let mut reader = BufReader::new(read);
-    let mut answer = String::new();
-    let read = tokio::time::timeout(
-        answer_within,
-        (&mut reader)
-            .take(HANDSHAKE_LINE_MAX)
-            .read_line(&mut answer),
-    )
-    .await;
-    match read {
-        Ok(Ok(n)) if n > 0 && answer.ends_with('\n') => {
-            Some((reader, writer, answer.trim_end().to_string(), endpoint))
-        }
-        _ => None,
-    }
+    let answer = read_handshake_line(&mut reader, answer_within).await?;
+    Some((reader, writer, answer, endpoint))
 }
 
-async fn attach(data_dir: &Path) -> Option<Attachment> {
-    let (reader, writer, welcome, endpoint) = greet(data_dir, "", HANDSHAKE_TIMEOUT).await?;
+async fn attach_with_request(data_dir: &Path, request: &str) -> Option<Attachment> {
+    let (reader, writer, welcome, endpoint) = greet(data_dir, request, HANDSHAKE_TIMEOUT).await?;
     let owner_pid = authenticated_owner_pid(&endpoint, &welcome)?;
     Some(Attachment {
         lines: reader.lines(),
         writer,
         owner_pid,
     })
+}
+
+async fn attach(data_dir: &Path) -> Option<Attachment> {
+    attach_with_request(data_dir, "").await
 }
 
 async fn attach_control(data_dir: &Path) -> Option<Attachment> {
     let ctrl = read_control_token(data_dir)?;
-    let req = format!(" control {ctrl}");
-    let (reader, writer, welcome, endpoint) = greet(data_dir, &req, HANDSHAKE_TIMEOUT).await?;
-    let owner_pid = authenticated_owner_pid(&endpoint, &welcome)?;
-    Some(Attachment {
-        lines: reader.lines(),
-        writer,
-        owner_pid,
-    })
+    attach_with_request(data_dir, &format!(" control {ctrl}")).await
 }
 
-/// What the client has said that a new owner must hear again, and the
-/// requests still waiting on an answer.
 struct ClientSession {
     initialize: Option<Value>,
     initialize_answered: bool,
     initialized: bool,
     in_flight: HashMap<String, Value>,
-    /// Id of the replayed `initialize`; its response never reaches the client.
     replay_id: Value,
 }
 
 impl ClientSession {
     fn new() -> Self {
-        let nonce = new_token().map_or_default(|token| token[..16].to_string());
+        let nonce =
+            new_token().map_or_default(|token| token.get(..16).unwrap_or(&token).to_string());
         Self {
             initialize: None,
             initialize_answered: false,
@@ -1068,12 +867,10 @@ impl ClientSession {
         }
     }
 
-    /// Record a line on its way from the client to the owner.
     fn client_line(&mut self, line: &str) {
         let Ok(Value::Object(message)) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        // No method: the client answering a request from the server.
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             return;
         };
@@ -1091,8 +888,6 @@ impl ClientSession {
         }
     }
 
-    /// Record a line on its way from the owner to the client. `false` for the
-    /// answer to a replayed handshake, which the client must not see.
     fn owner_line(&mut self, line: &str) -> bool {
         let Ok(Value::Object(message)) = serde_json::from_str::<Value>(line) else {
             return true;
@@ -1118,7 +913,6 @@ impl ClientSession {
         true
     }
 
-    /// Error answers for every request the lost owner never answered.
     fn abandon_in_flight(&mut self) -> Vec<String> {
         self.in_flight
             .drain()
@@ -1138,9 +932,6 @@ impl ClientSession {
             .collect()
     }
 
-    /// Lines that give a new owner this client's handshake. An `initialize`
-    /// the client already has an answer to goes under the replay id; one it
-    /// is still waiting on keeps its own id, so the new owner answers it.
     fn replay(&self) -> Vec<String> {
         let Some(init) = &self.initialize else {
             return Vec::new();
@@ -1159,20 +950,11 @@ impl ClientSession {
     }
 }
 
-/// How a proxied session ended.
 pub enum ProxyEnd {
-    /// The client closed stdin (or stopped reading stdout).
     Closed,
-    /// The owner went away and this process took the lock. Serve the store
-    /// in place with [`PromotedClient::serve`].
     Promoted { lock: File, client: PromotedClient },
 }
 
-/// Lines from stdin that survive cancellation. Bytes already taken live in
-/// [`CappedLines`], which outlives a cancelled call, so a line the relay's
-/// other branches interrupt is completed on the next call, or handed whole
-/// to a promoted server. A line over [`MAX_REQUEST_LINE`] is discarded
-/// through its newline instead of being buffered.
 struct StdinLines {
     lines: CappedLines<BufReader<tokio::io::Stdin>>,
 }
@@ -1190,8 +972,6 @@ impl StdinLines {
         }
     }
 
-    /// The next stdin event. Invalid UTF-8 is an `InvalidData` error, which
-    /// the relay counts and skips, as `run_io` does for its own stdin.
     async fn next_line(&mut self) -> io::Result<StdinEvent> {
         Ok(match self.lines.next().await? {
             CappedRead::Line(line) => StdinEvent::Line(line),
@@ -1213,10 +993,8 @@ impl StdinLines {
     }
 }
 
-/// A proxied client whose server now runs in this process.
 pub struct PromotedClient {
     stdin: BufReader<tokio::io::Stdin>,
-    /// The replayed handshake, then any partly read client line.
     prefix: Vec<u8>,
     replay_id: Value,
     stdout: mpsc::Sender<String>,
@@ -1228,10 +1006,10 @@ enum Relayed {
     OwnerLost,
 }
 
-async fn write_lines<W>(mut sink: W, mut lines: mpsc::Receiver<String>) -> io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
+async fn write_lines<W: AsyncWrite + Unpin>(
+    mut sink: W,
+    mut lines: mpsc::Receiver<String>,
+) -> io::Result<()> {
     while let Some(line) = lines.recv().await {
         sink.write_all(line.as_bytes()).await?;
         sink.flush().await?;
@@ -1239,8 +1017,6 @@ where
     sink.shutdown().await
 }
 
-/// Copy this process's stdio to and from the owner until the client leaves
-/// or the owner does. On owner loss, elect again and carry on.
 pub async fn proxy_stdio(
     first: Attachment,
     data_dir: &Path,
@@ -1309,7 +1085,23 @@ pub async fn proxy_stdio_with_mode(
     }
 }
 
-/// One attachment's worth of relaying.
+async fn drain_owner_lines(
+    owner_lines: &mut Lines<BufReader<ReadHalf>>,
+    session: &mut ClientSession,
+    stdout: &mpsc::Sender<String>,
+    timeout: Duration,
+) -> bool {
+    tokio::time::timeout(timeout, async {
+        while let Ok(Some(line)) = owner_lines.next_line().await {
+            if session.owner_line(&line) && stdout.send(format!("{line}\n")).await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
 async fn relay(
     stdin: &mut StdinLines,
     attachment: Attachment,
@@ -1324,11 +1116,8 @@ async fn relay(
     let (owner_tx, owner_rx) = mpsc::channel::<String>(OWNER_QUEUE);
     let owner_writer = tokio::spawn(write_lines(writer, owner_rx));
     for line in session.replay() {
-        // A fresh queue holds the two replay lines.
         let _ = owner_tx.try_send(line);
     }
-    // A client line the owner queue had no room for; stdin is not read again
-    // until it is queued.
     let mut blocked: Option<String> = None;
     let mut read_errors: u32 = 0;
 
@@ -1340,9 +1129,6 @@ async fn relay(
                     if line.trim().is_empty() {
                         continue;
                     }
-                    // Recorded once queued (or once the owner is known to be
-                    // gone). A request the owner never got is then answered by
-                    // `abandon_in_flight`, like one it got and did not answer.
                     let line = format!("{line}\n");
                     match owner_tx.try_send(line.clone()) {
                         Ok(()) => session.client_line(&line),
@@ -1364,9 +1150,7 @@ async fn relay(
                             "id": null,
                             "error": {
                                 "code": -32600,
-                                "message": format!(
-                                    "request line exceeds {MAX_REQUEST_LINE} bytes"
-                                ),
+                                "message": format!("request line exceeds {MAX_REQUEST_LINE} bytes"),
                             }
                         })
                     );
@@ -1395,7 +1179,6 @@ async fn relay(
             },
             line = owner_lines.next_line() => if let Ok(Some(line)) = line {
                 if session.owner_line(&line) && stdout.send(format!("{line}\n")).await.is_err() {
-                    // Nobody reads our stdout any more.
                     break Relayed::ClientClosed;
                 }
             } else {
@@ -1409,19 +1192,8 @@ async fn relay(
 
     match outcome {
         Relayed::ClientClosed => {
-            // Closing the queue ends the writer, which half-closes the socket:
-            // the owner sees EOF, finishes what is in flight, and closes.
             drop(owner_tx);
-            let drained = tokio::time::timeout(CLOSE_DRAIN, async {
-                while let Ok(Some(line)) = owner_lines.next_line().await {
-                    if session.owner_line(&line) && stdout.send(format!("{line}\n")).await.is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .await;
-            if drained.is_err() {
+            if !drain_owner_lines(&mut owner_lines, session, stdout, CLOSE_DRAIN).await {
                 warn!(
                     "the Vestige server did not finish answering within {CLOSE_DRAIN:?} of stdin EOF"
                 );
@@ -1430,18 +1202,7 @@ async fn relay(
             Relayed::ClientClosed
         }
         Relayed::OwnerLost => {
-            // The owner may have answered before it went (the writer can fail
-            // first). Those answers are real and reach the client, instead of
-            // the lost-owner error for their ids.
-            let _ = tokio::time::timeout(OWNER_LOST_DRAIN, async {
-                while let Ok(Some(line)) = owner_lines.next_line().await {
-                    if session.owner_line(&line) && stdout.send(format!("{line}\n")).await.is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .await;
+            let _ = drain_owner_lines(&mut owner_lines, session, stdout, OWNER_LOST_DRAIN).await;
             owner_writer.abort();
             Relayed::OwnerLost
         }
@@ -1449,9 +1210,6 @@ async fn relay(
 }
 
 impl PromotedClient {
-    /// Serve this client from `server`, which runs in this process: the
-    /// replayed handshake first, then the rest of stdin. The answer to a
-    /// replayed `initialize` is dropped before it reaches stdout.
     pub async fn serve(self, server: McpServer) -> io::Result<()> {
         let Self {
             stdin,
@@ -1480,7 +1238,6 @@ impl PromotedClient {
     }
 }
 
-/// `line` is a response (no method) whose id is `id`.
 fn answers(line: &str, id: &Value) -> bool {
     matches!(
         serde_json::from_str::<Value>(line),
@@ -1488,30 +1245,20 @@ fn answers(line: &str, id: &Value) -> bool {
     )
 }
 
-// ============================================================================
-// One-shot calls (CLI)
-// ============================================================================
-
-/// The owner's dashboard, held open for as long as this lease lives.
 pub struct DashboardLease {
-    /// Where the dashboard answers.
     pub url: String,
-    /// The process serving it.
     pub owner_pid: u32,
     reader: BufReader<ReadHalf>,
     _writer: WriteHalf,
 }
 
 impl DashboardLease {
-    /// Wait until the owner goes away (the connection closes).
     pub async fn closed(mut self) {
         let mut sink = [0u8; 256];
         while matches!(self.reader.read(&mut sink).await, Ok(n) if n > 0) {}
     }
 }
 
-/// Ask the process serving `data_dir` to serve its dashboard on `port` (or
-/// to name the one it already runs). The lease keeps that process serving.
 pub async fn request_dashboard(data_dir: &Path, port: u16) -> io::Result<DashboardLease> {
     let request = format!(" dashboard {port}");
     let Some((reader, writer, answer, endpoint)) =
@@ -1529,7 +1276,6 @@ pub async fn request_dashboard(data_dir: &Path, port: u16) -> io::Result<Dashboa
         .strip_prefix(REFUSED)
         .map(|rest| rest.trim().to_string())
     {
-        // A definite answer: callers stop asking instead of retrying.
         return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reason));
     }
     let owner_pid = authenticated_owner_pid(&endpoint, &answer);
@@ -1556,15 +1302,11 @@ pub async fn request_dashboard(data_dir: &Path, port: u16) -> io::Result<Dashboa
     }
 }
 
-/// The pid of the process serving `data_dir`, when it answers the attach
-/// handshake. The endpoint file alone can name a process that is gone.
 pub async fn probe_owner(data_dir: &Path) -> Option<u32> {
     let (_reader, _writer, welcome, endpoint) = greet(data_dir, "", HANDSHAKE_TIMEOUT).await?;
     authenticated_owner_pid(&endpoint, &welcome)
 }
 
-/// [`probe_owner`] for synchronous code, on its own thread and runtime so it
-/// works whether or not the caller is inside one.
 pub fn probe_owner_blocking(data_dir: &Path) -> Option<u32> {
     let dir = data_dir.to_path_buf();
     std::thread::spawn(move || {
@@ -1579,8 +1321,6 @@ pub fn probe_owner_blocking(data_dir: &Path) -> Option<u32> {
     .flatten()
 }
 
-/// Call one MCP tool through the process serving `data_dir`, as a
-/// short-lived client. Returns the tool's structured result.
 pub async fn call_tool(data_dir: &Path, name: &str, arguments: Value) -> io::Result<Value> {
     let attachment = match attach_control(data_dir).await {
         Some(att) => Some(att),
@@ -1605,7 +1345,6 @@ pub async fn call_tool(data_dir: &Path, name: &str, arguments: Value) -> io::Res
         })?
 }
 
-/// Synchronous blocking wrapper for [`call_tool`].
 pub fn call_tool_blocking(data_dir: &Path, name: &str, arguments: Value) -> io::Result<Value> {
     let dir = data_dir.to_path_buf();
     let name = name.to_string();
@@ -1668,7 +1407,6 @@ async fn call_over(attachment: Attachment, name: &str, arguments: Value) -> io::
     tool_result(name, &answer)
 }
 
-/// The structured result of a `tools/call` answer, or its error text.
 fn tool_result(name: &str, answer: &Value) -> io::Result<Value> {
     if let Some(error) = answer.get("error") {
         return Err(io::Error::other(format!("{name} failed: {error}")));

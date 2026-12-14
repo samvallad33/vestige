@@ -1,18 +1,13 @@
-//! 4.0 notices a v3 store only when `vestige.db` exists. It never opens that
-//! file. The import runs in `vestige-upgrade`.
+//! Launch-time v3 SQLite detection and `vestige-upgrade` delegation without opening `vestige.db`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-/// Last v3 release operators can keep running when 4.0 cannot upgrade.
 pub const V311_RELEASE: &str = "https://github.com/samvallad33/vestige/releases/tag/v3.1.1";
 
-/// Why the launch path stopped before opening a Strata log.
 #[derive(Debug)]
 pub enum LaunchError {
-    /// `vestige.db` is present and `vestige-upgrade` is not installed.
     MissingTool { message: String },
-    /// `vestige-upgrade` ran and exited non-zero. Its own stderr has the detail.
     UpgradeFailed { status: ExitStatus },
 }
 
@@ -20,9 +15,7 @@ impl std::fmt::Display for LaunchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LaunchError::MissingTool { message } => f.write_str(message),
-            LaunchError::UpgradeFailed { status } => {
-                write!(f, "vestige-upgrade exited {status}")
-            }
+            LaunchError::UpgradeFailed { status } => write!(f, "vestige-upgrade exited {status}"),
         }
     }
 }
@@ -38,22 +31,19 @@ impl LaunchError {
     }
 }
 
-/// True when `path` is an existing file. Uses `metadata` (stat), never `open`.
+fn data_dir_or_dot(db_path: &Path) -> &Path {
+    db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 pub fn db_present(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
-/// Run `vestige-upgrade` when `vestige.db` exists. Leave the file untouched
-/// when the tool is missing.
 pub fn upgrade_or_refuse(db_path: &Path) -> Result<(), LaunchError> {
-    if !db_present(db_path) {
-        return Ok(());
-    }
-    // The v3 file is kept after a successful upgrade, so it is present on
-    // every later launch. Once the Strata log is published there is nothing
-    // to upgrade: start without spawning the helper, which a later install
-    // may not even ship.
-    if strata_log_published(db_path) {
+    if !db_present(db_path) || strata_log_published(db_path) {
         return Ok(());
     }
     let Some(bin) = find_upgrade() else {
@@ -61,13 +51,9 @@ pub fn upgrade_or_refuse(db_path: &Path) -> Result<(), LaunchError> {
             message: refusal(db_path),
         });
     };
-    let data_dir = db_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     let status = Command::new(&bin)
         .arg("--data-dir")
-        .arg(data_dir)
+        .arg(data_dir_or_dot(db_path))
         .status()
         .map_err(|err| LaunchError::MissingTool {
             message: format!(
@@ -83,16 +69,8 @@ pub fn upgrade_or_refuse(db_path: &Path) -> Result<(), LaunchError> {
     }
 }
 
-/// True once `<data-dir>/log` holds a segment or its `strata.key`. The
-/// upgrade publishes by renaming a verified staging directory onto `log/`,
-/// so a present log means the upgrade completed. Stat and directory reads
-/// only; the v3 file is never opened.
 pub fn strata_log_published(db_path: &Path) -> bool {
-    let data_dir = db_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::read_dir(data_dir.join("log")).is_ok_and(|entries| {
+    std::fs::read_dir(data_dir_or_dot(db_path).join("log")).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
             let name = entry.file_name();
             name == "strata.key" || Path::new(&name).extension().is_some_and(|ext| ext == "seg")
@@ -111,46 +89,26 @@ fn refusal(db_path: &Path) -> String {
     )
 }
 
-fn upgrade_file_name() -> &'static str {
-    if cfg!(windows) {
+fn find_upgrade() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let path = std::env::var_os("PATH");
+    let name = if cfg!(windows) {
         "vestige-upgrade.exe"
     } else {
         "vestige-upgrade"
-    }
-}
-
-/// Sibling of this executable, then each `PATH` directory.
-fn find_upgrade() -> Option<PathBuf> {
-    find_upgrade_from(
-        std::env::current_exe().ok().as_deref(),
-        std::env::var_os("PATH"),
-    )
-}
-
-fn find_upgrade_from(exe: Option<&Path>, path: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let name = upgrade_file_name();
-    if let Some(exe) = exe {
-        // The real binary's directory first: the executable path can be the
-        // symlink it was launched through, which has no helper beside it.
-        let resolved = exe.canonicalize().ok();
-        for dir in resolved
-            .as_deref()
-            .and_then(Path::parent)
-            .into_iter()
-            .chain(exe.parent())
-        {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let path = path?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    };
+    let resolved = exe.as_deref().and_then(|p| p.canonicalize().ok());
+    let exe_dirs = resolved
+        .as_deref()
+        .and_then(Path::parent)
+        .into_iter()
+        .chain(exe.as_deref().and_then(Path::parent))
+        .map(Path::to_path_buf);
+    let path_dirs = path
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>());
+    exe_dirs
+        .chain(path_dirs)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }

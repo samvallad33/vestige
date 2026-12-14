@@ -1,15 +1,4 @@
-//! Commit 14: Schulze Clone-Independent Widest-Path Beatpath Election (`O(M^3)`), Lambek Pregroup
-//! Adjoint Type Contraction + Roberts QUD Congruence, and Karttunen-Beaver-Horn Trivalent
-//! Presupposition & Scalar Implicature Arbiter (`Q16.16`).
-//!
-//! Grounded in:
-//! - Schulze (Social Choice & Welfare 2011) & Tideman (1987), Clone-Independent Beatpath Completion,
-//! - Lambek (1999/2006), Pregroup Grammars (`p^l p -> 1`, `p p^r -> 1`) & Switching Lemma,
-//! - Roberts (1996 / SemPrag 2012), Information Structure in Discourse: Question Under Discussion (QUD),
-//! - Karttunen (1973/1974), Beaver (2001) Middle-Kleene Presupposition & Horn (1972) Scalar Implicature.
-//!
-//! Eliminates near-duplicate clone vote-splitting in `@1`, blocks question-echo residuals, and guards
-//! false-premise Cat 5 Adversarial queries via Middle-Kleene presupposition failure `#`.
+//! Commit 14: Schulze Clone-Independent Widest-Path Beatpath Election (`O(M^3)`), Lambek Pregroup Adjoint Type Contraction + Roberts QUD Congruence, and Karttunen-Beaver-Horn Trivalent Presupposition & Scalar Implicature Arbiter (`Q16.16`).
 
 use crate::retrieval::index::{Index, TurnIx};
 use crate::retrieval::raw_tokens;
@@ -28,8 +17,7 @@ pub(in crate::retrieval) enum LambekQudType {
     BackchannelFragment,
 }
 
-/// Reduces turn `tr` under Lambek Pregroup adjoint cancellation (`q s^l . s -> q` vs declarative `np (n^r s n^l) np -> s`)
-/// and Roberts QUD elliptical focus binding.
+/// Reduces turn `tr` under Lambek Pregroup adjoint cancellation (`q s^l . s -> q` vs declarative `np (n^r s n^l) np -> s`) and Roberts QUD elliptical focus binding.
 pub(in crate::retrieval) fn reduce_lambek_qud_type(tr: &TurnIx) -> LambekQudType {
     if tr.is_backchannel {
         return LambekQudType::BackchannelFragment;
@@ -46,8 +34,7 @@ pub(in crate::retrieval) fn reduce_lambek_qud_type(tr: &TurnIx) -> LambekQudType
     LambekQudType::CongruentSentence
 }
 
-/// Horn Closed-Class Quantitative/Frequency Scale Rank (`0` = none, `1` = weak existential/rare,
-/// `2` = mid/plural, `3` = strong universal `all/every/always`, `-1` = negative universal `none/never`).
+/// Horn Closed-Class Quantitative/Frequency Scale Rank (`0` = none, `1` = weak existential/rare, `2` = mid/plural, `3` = strong universal `all/every/always`, `-1` = negative universal `none/never`).
 /// hardcode-scan: closed-class (Horn quantifier and frequency scales `<all, most, some>`, `<always, usually, sometimes>`).
 fn horn_scalar_grade(text: &str) -> i8 {
     let toks = raw_tokens(text);
@@ -109,12 +96,7 @@ pub(in crate::retrieval) fn lambek_horn_adjustment_q16(q_text: &str, tr: &TurnIx
     adj
 }
 
-/// Schulze Clone-Independent Widest-Path Beatpath Ordering (`O(M^3)`, `M <= 24`) over the top
-/// candidate turns in `pool`.
-///
-/// Unlike Borda, linear sums, or raw Copeland (`f[35]`), Schulze beatpath (`P[i][j] = max_k min(P[i][k], P[k][j])`)
-/// satisfies Tideman's **Independence of Clones**: 4 near-duplicate distractor turns from the same
-/// conversation cluster can NEVER split or gang-vote out a unique Condorcet winner!
+/// Schulze Clone-Independent Widest-Path Beatpath Ordering (`O(M^3)`, `M <= 24`) over the top candidate turns in `pool`.
 pub(in crate::retrieval) fn schulze_beatpath_order_topm(
     ix: &Index,
     q_text: &str,
@@ -134,14 +116,7 @@ pub(in crate::retrieval) fn schulze_beatpath_order_topm(
         .map(|&pi| lambek_horn_adjustment_q16(q_text, &ix.turns[pool[pi]]))
         .collect();
 
-    // 7-Ballot Orthogonal Profile per pair `(a, b)` in `0..m`:
-    //   B1: Composite Q16 witness functional (`base_scores + prag_adj`, margin >= 10_240)
-    //   B2: Karttunen-Beaver C13 Presupposition & Speaker/Ownership (`f[41]*2 + sign(f[16]) - f[45]*2`)
-    //   B3: Non-speaker rare-predicate Shannon IC (`f[9]`, margin >= 8_192)
-    //   B4: Li-Roth WH Answer-Type + HeidelTime Calendar (`f[20]*2 + f[40]*2 + f[22]`)
-    //   B5: Lambek Pregroup QUD Congruence + Realis Modality (`-f[24]*2 + f[46] - f[32]*4`)
-    //   B6: DAMSL Stimulus / Caption Dyad + Bridge Support (`f[38]/8192 + f[37]/16384 + f[42]/16384`)
-    //   B7: Scene & Session Sight Rank (`f[2] + f[5]`, margin >= 8_192)
+    // 7-Ballot Orthogonal Profile per pair `(a, b)` in `0..m`: B1: Composite Q16 witness functional (`base_scores + prag_adj`, margin >= 10_240) B2: Karttunen-Beaver C13 Presupposition & Speaker/Ownership (`f[41]*2 + sign(f[16]) - f[45]*2`) B3: Non-speaker rare-predicate Shannon IC (`f[9]`, margin >= 8_192) B4: Li-Roth WH Answer-Type + HeidelTime Calendar (`f[20]*2 + f[40]*2 + f[22]`) B5: Lambek Pregroup QUD Congruence + Realis Modality (`-f[24]*2 + f[46] - f[32]*4`) B6: DAMSL Stimulus / Caption Dyad + Bridge Support (`f[38]/8192 + f[37]/16384 + f[42]/16384`) B7: Scene & Session Sight Rank (`f[2] + f[5]`, margin >= 8_192)
     let mut d = vec![vec![0i32; m]; m];
     for a in 0..m {
         let ia = cand_indices[a];
@@ -268,9 +243,7 @@ pub(in crate::retrieval) fn schulze_beatpath_order_topm(
             .then_with(|| pool[ia].cmp(&pool[ib]))
     });
 
-    // Boundary-safe flat-margin gate: only override a pre-ranked Slot-0 head when the GBDT
-    // margin is close (`<= 24_576` Q16) OR the pre-ranked head is an uncancelled question/backchannel.
-    // Because `m <= 5`, this NEVER moves any turn across the `@5` or `@10` boundary.
+    // Boundary-safe flat-margin gate: only override a pre-ranked Slot-0 head when the GBDT margin is close (`<= 24_576` Q16) OR the pre-ranked head is an uncancelled question/backchannel.
     let head_ia = cand_indices[0];
     let win_ia = cand_indices[local_ord[0]];
     let head_tr = &ix.turns[pool[head_ia]];

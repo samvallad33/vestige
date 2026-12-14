@@ -2,10 +2,7 @@
 
 use crate::retrieval::*;
 
-/// [W2-028 / W2-031] Constraint Posting & Assistant Echo (`StandingRegister` 64-bit Bloom):
-/// For closed-class planning/recommendation queries, checks the 64-bit `standing_register`
-/// in O(1) and promotes a topic-matched durable user directive (`field == 0`) ahead of
-/// same-session assistant echoes (`field == 1`) or zero-exact-match occupants in Slot 2 or 3.
+/// `[W2-028 / W2-031]` Constraint Posting & Assistant Echo (`StandingRegister` 64-bit Bloom): For closed-class planning/recommendation queries, checks the 64-bit `standing_register` in O(1) and promotes a topic-matched durable user directive (`field == 0`) ahead of same-session assistant echoes (`field == 1`) or zero-exact-match occupants in Slot 2 or 3.
 pub(in crate::retrieval) fn apply_w2_standing_register_seat(
     ix: &Index,
     q_text: &str,
@@ -206,8 +203,7 @@ pub(in crate::retrieval) fn apply_w2_standing_register_seat(
         }
     }
 
-    // Fallback to general `standing_directive_turns` when `preference_directive_turns` had 0 domain overlap
-    // (skipping standing policies on explicit preference consults so instructions never hijack preferences).
+    // Fallback to general `standing_directive_turns` when `preference_directive_turns` had 0 domain overlap (skipping standing policies on explicit preference consults so instructions never hijack preferences).
     if best_dir.is_none() && explicit_pref_consult && !ix.preference_directive_turns.is_empty() {
         for &dti in ix.standing_directive_turns.iter().rev() {
             if turn_is_superseded(ix, dti)
@@ -231,8 +227,7 @@ pub(in crate::retrieval) fn apply_w2_standing_register_seat(
     };
     let dir_sess = ix.turns[dir_ti].session;
 
-    // Explicit `"would you suggest"` / `"would you recommend"` preference consultation in long chats:
-    // promote domain-matched compound preference directive (`"I prefer..."`, `"I'd like to..."`) directly to Slot 0!
+    // Explicit `"would you suggest"` / `"would you recommend"` preference consultation in long chats: promote domain-matched compound preference directive (`"I prefer..."`, `"I'd like to..."`) directly to Slot 0!
     let dir_kratzer =
         crate::retrieval::seating::afriat_kratzer_garp_q16::analyze_kratzer_searle_turn(
             &ix.turns[dir_ti],
@@ -267,8 +262,7 @@ pub(in crate::retrieval) fn apply_w2_standing_register_seat(
         return;
     }
 
-    // Otherwise admit into Slot 2 (or Slot 1) only if current occupant is an assistant turn
-    // or lacks exact query-term hits.
+    // Otherwise admit into Slot 2 (or Slot 1) only if current occupant is an assistant turn or lacks exact query-term hits.
     for slot in [2usize, 1usize] {
         let vti = final_turn_indices[slot];
         if ix.turns[vti].field == 1 || t_exact_mask.get(vti).copied().unwrap_or(0) == 0 {

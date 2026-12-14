@@ -1,7 +1,7 @@
-//! 100% generic deterministic compiler from natural-English owner directives and
-//! structured `RULE:` syntax into executable `CompiledRule` predicates.
-//!
-//! Zero personal strings, zero private repo names, zero hardcoded benchmark words.
+//! Deterministic compiler from natural-English owner directives and structured
+//! `RULE:` syntax into executable `CompiledRule` predicates.
+
+use std::fmt::Write as _;
 
 use sha2::{Digest, Sha256};
 
@@ -169,58 +169,109 @@ const CAPITALIZED_STOP_WORDS: &[&str] = &[
     "all",
 ];
 
-/// Returns true iff `prompt` is a genuine imperative standing directive (and not a question,
-/// casual first-person remark like `"so we never forget it"`, or conversational venting).
-/// Used identically by `vestige-mcp` Reflex (`UserPromptSubmit`) and tests.
+// hardcode-scan: protocol (Vestige fixed 6-tool MCP protocol surface)
+const KNOWN_VESTIGE_ORDER_TOOLS: &[(&str, &str)] = &[
+    ("causal_walk", "causal_walk"),
+    ("causal walk", "causal_walk"),
+    ("precedent", "precedent"),
+    ("session", "session"),
+    ("curate", "curate"),
+    ("remember", "remember"),
+    ("recall", "recall"),
+];
+
+#[derive(Clone, Copy)]
+struct RuleCtx<'a> {
+    memory_id: &'a str,
+    scope: &'a str,
+    explicit_owner: bool,
+    created_at_ms: i64,
+}
+
+impl RuleCtx<'_> {
+    fn rule(
+        self,
+        surface: RuleSurface,
+        summary: impl Into<String>,
+        predicate: CompiledPredicate,
+    ) -> CompiledRule {
+        let pred_json = serde_json::to_string(&predicate).unwrap_or_default();
+        let mut h = Sha256::new();
+        h.update(self.memory_id.as_bytes());
+        h.update(b":");
+        h.update(format!("{surface:?}").as_bytes());
+        h.update(b":");
+        h.update(pred_json.as_bytes());
+        let mut hex = String::with_capacity(12);
+        for b in h.finalize().iter().take(6) {
+            let _ = write!(hex, "{b:02x}");
+        }
+        CompiledRule {
+            rule_id: format!("rule-{hex}"),
+            source_memory_id: self.memory_id.to_string(),
+            surface,
+            summary: summary.into(),
+            predicate,
+            scope: if self.scope.is_empty() {
+                "user".into()
+            } else {
+                self.scope.to_string()
+            },
+            explicit_owner: self.explicit_owner,
+            created_at_ms: self.created_at_ms,
+        }
+    }
+
+    fn push(
+        self,
+        out: &mut Vec<CompiledRule>,
+        surface: RuleSurface,
+        summary: impl Into<String>,
+        predicate: CompiledPredicate,
+    ) {
+        out.push(self.rule(surface, summary, predicate));
+    }
+}
+
 pub fn is_imperative_directive_prompt(prompt: &str) -> bool {
     let trimmed = prompt.trim();
     if trimmed.chars().count() < 16 {
         return false;
     }
     let norm = normalize_for_scan(trimmed, true);
-    let has_explicit_lead = EXPLICIT_DIRECTIVE_LEADS
+    if EXPLICIT_DIRECTIVE_LEADS
         .iter()
-        .any(|lead| contains_clause_lead(&norm, lead));
-
-    if has_explicit_lead {
-        if trimmed.ends_with('?') {
-            return false;
-        }
-        return !has_non_directive_frustration(&norm);
+        .any(|lead| contains_clause_lead(&norm, lead))
+    {
+        return !trimmed.ends_with('?') && !has_non_directive_frustration(&norm);
     }
-
-    if trimmed.contains('?') {
+    if trimmed.contains('?') || NON_DIRECTIVE_PATTERNS.iter().any(|p| norm.contains(p)) {
         return false;
     }
-    if NON_DIRECTIVE_PATTERNS.iter().any(|p| norm.contains(p)) {
-        return false;
-    }
-
-    for clause in split_clauses(&normalize_for_scan(trimmed, false)) {
-        let cl_low = clause.trim().to_ascii_lowercase();
-        let cl_clean = cl_low.trim_start_matches(|c: char| !c.is_alphabetic());
-        if IMPERATIVE_STARTS
-            .iter()
-            .any(|start| cl_clean.starts_with(start))
-        {
-            return true;
-        }
-    }
-    false
+    split_clauses(&normalize_for_scan(trimmed, false))
+        .into_iter()
+        .any(|clause| {
+            let clean = clause
+                .trim()
+                .to_ascii_lowercase()
+                .trim_start_matches(|c: char| !c.is_alphabetic())
+                .to_string();
+            IMPERATIVE_STARTS
+                .iter()
+                .any(|start| clean.starts_with(start))
+        })
 }
 
 fn contains_clause_lead(norm_lower: &str, lead: &str) -> bool {
     let mut off = 0usize;
-    while let Some(sub) = norm_lower.get(off..)
-        && let Some(pos) = sub.find(lead)
-    {
+    while let Some(pos) = norm_lower.get(off..).and_then(|sub| sub.find(lead)) {
         let abs = off + pos;
-        let at_start = abs == 0
+        if abs == 0
             || norm_lower
                 .get(..abs)
                 .and_then(|s| s.chars().next_back())
-                .is_some_and(|c| !c.is_alphanumeric());
-        if at_start {
+                .is_some_and(|c| !c.is_alphanumeric())
+        {
             return true;
         }
         off = abs + lead.len();
@@ -229,20 +280,17 @@ fn contains_clause_lead(norm_lower: &str, lead: &str) -> bool {
 }
 
 fn has_non_directive_frustration(norm_lower: &str) -> bool {
-    let is_explicit_rule_syntax = norm_lower.lines().any(|l| {
+    let is_explicit = norm_lower.lines().any(|l| {
         l.trim_start_matches(['-', '*', ' ', '\t'])
             .starts_with("rule:")
     }) || norm_lower.starts_with("from now on")
         || norm_lower.starts_with("owner directive");
-    if is_explicit_rule_syntax {
-        return false;
-    }
-    NON_DIRECTIVE_PATTERNS
-        .iter()
-        .any(|p| norm_lower.contains(p))
+    !is_explicit
+        && NON_DIRECTIVE_PATTERNS
+            .iter()
+            .any(|p| norm_lower.contains(p))
 }
 
-/// Deterministically compiles one Strata memory into 0 or more executable `CompiledRule`s.
 pub fn compile_memory_to_rules(
     memory_id: &str,
     content: &str,
@@ -252,416 +300,124 @@ pub fn compile_memory_to_rules(
     created_at_ms: i64,
 ) -> Vec<CompiledRule> {
     let is_rule_node = node_type.eq_ignore_ascii_case("rule");
-    let has_owner_approval_tag = tags
-        .iter()
-        .any(|t| t == "owner-directive" || t == "auto-reflex-directive" || t == "pinned");
-    let is_unapproved_or_quarantined = !has_owner_approval_tag
+    let has_owner_approval = tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "owner-directive" | "auto-reflex-directive" | "pinned"
+        )
+    });
+    let is_quarantined = !has_owner_approval
         && tags.iter().any(|t| {
-            let low = t.to_ascii_lowercase();
-            low == "law-proposal" || low == "unverified" || low == "quarantined"
+            matches!(
+                t.to_ascii_lowercase().as_str(),
+                "law-proposal" | "unverified" | "quarantined"
+            )
         });
-    if is_unapproved_or_quarantined {
+    if is_quarantined
+        || (!is_rule_node
+            && !tags
+                .iter()
+                .any(|t| COMPILE_ELIGIBLE_TAGS.contains(&t.as_str())))
+    {
         return Vec::new();
     }
-    let has_eligible_tag = tags
-        .iter()
-        .any(|t| COMPILE_ELIGIBLE_TAGS.iter().any(|allowed| t == allowed));
 
-    if !is_rule_node && !has_eligible_tag {
-        return Vec::new();
-    }
-
-    let explicit_owner = is_rule_node
-        || tags.iter().any(|t| {
-            t == "owner-directive"
-                || t == "auto-reflex-directive"
-                || t == "standing-rule"
-                || t == "hard-constraint"
-                || t == "writing-style"
-        });
+    let ctx = RuleCtx {
+        memory_id,
+        scope,
+        explicit_owner: is_rule_node
+            || tags.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "owner-directive"
+                        | "auto-reflex-directive"
+                        | "standing-rule"
+                        | "hard-constraint"
+                        | "writing-style"
+                )
+            }),
+        created_at_ms,
+    };
 
     let norm_content = normalize_for_scan(content, false);
-    let global_surface = infer_memory_surface(tags);
-    let mut out: Vec<CompiledRule> = Vec::new();
+    let global_surface = if tags.iter().any(|t| t == "public-copy-only") {
+        RuleSurface::PublicCopy
+    } else {
+        RuleSurface::AllOutput
+    };
+    let mut out = Vec::new();
 
-    // 1. Parse explicit structured `RULE:` lines first (authoritative syntax).
     for raw_line in norm_content.lines() {
         let stripped = raw_line.trim().trim_start_matches(['-', '*', ' ']).trim();
-        let upper = stripped.to_ascii_uppercase();
-        if let Some(rest_idx) = upper.find("RULE:") {
+        if let Some(rest_idx) = stripped.to_ascii_uppercase().find("RULE:") {
             let body = stripped.get(rest_idx + 5..).unwrap_or("").trim();
-            if let Some(mut rules) = parse_structured_rule_line(
-                memory_id,
-                body,
-                global_surface,
-                scope,
-                explicit_owner,
-                created_at_ms,
-            ) {
+            if let Some(mut rules) = parse_structured_rule_line(ctx, body, global_surface) {
                 out.append(&mut rules);
             }
         }
     }
 
-    // 2. Parse imperative natural-English owner directives.
-    // Skip retrospective ship logs (`tagged only pinned` with no rule markers/directives).
-    let has_natural_rule_header = is_rule_node
+    let has_natural_header = is_rule_node
         || tags.iter().any(|t| {
-            t == "owner-directive"
-                || t == "writing-style"
-                || t == "standing-rule"
-                || t == "hard-constraint"
+            matches!(
+                t.as_str(),
+                "owner-directive" | "writing-style" | "standing-rule" | "hard-constraint"
+            )
         });
-    if has_natural_rule_header || is_imperative_directive_prompt(&norm_content) {
-        let clauses = split_clauses(&norm_content);
-        for clause in clauses {
+    if has_natural_header || is_imperative_directive_prompt(&norm_content) {
+        for clause in split_clauses(&norm_content) {
             let trimmed = clause.trim();
-            if trimmed.len() < 10 {
-                continue;
+            if trimmed.len() >= 10 {
+                let surface = infer_clause_surface(trimmed, global_surface);
+                extract_natural_clause_rules(ctx, trimmed, surface, &mut out);
             }
-            let surface = infer_clause_surface(trimmed, global_surface);
-            extract_natural_clause_rules(
-                memory_id,
-                trimmed,
-                surface,
-                scope,
-                explicit_owner,
-                created_at_ms,
-                &mut out,
-            );
         }
     }
 
-    dedup_compiled_rules(out)
-}
-
-fn dedup_compiled_rules(rules: Vec<CompiledRule>) -> Vec<CompiledRule> {
-    let mut seen = Vec::with_capacity(rules.len());
-    let mut out = Vec::with_capacity(rules.len());
-    for r in rules {
+    let (mut seen, mut deduped) = (Vec::with_capacity(out.len()), Vec::with_capacity(out.len()));
+    for r in out {
         if !seen.contains(&r.rule_id) {
             seen.push(r.rule_id.clone());
-            out.push(r);
+            deduped.push(r);
         }
     }
-    out
-}
-
-fn make_rule(
-    memory_id: &str,
-    surface: RuleSurface,
-    summary: String,
-    predicate: CompiledPredicate,
-    scope: &str,
-    explicit_owner: bool,
-    created_at_ms: i64,
-) -> CompiledRule {
-    use std::fmt::Write as _;
-    let pred_json = serde_json::to_string(&predicate).unwrap_or_default();
-    let mut h = Sha256::new();
-    h.update(memory_id.as_bytes());
-    h.update(b":");
-    h.update(format!("{surface:?}").as_bytes());
-    h.update(b":");
-    h.update(pred_json.as_bytes());
-    let digest = h.finalize();
-    let mut hex = String::with_capacity(12);
-    for b in digest.iter().take(6) {
-        let _ = write!(hex, "{b:02x}");
-    }
-    CompiledRule {
-        rule_id: format!("rule-{hex}"),
-        source_memory_id: memory_id.to_string(),
-        surface,
-        summary,
-        predicate,
-        scope: if scope.is_empty() {
-            "user".into()
-        } else {
-            scope.to_string()
-        },
-        explicit_owner,
-        created_at_ms,
-    }
-}
-
-fn infer_memory_surface(tags: &[String]) -> RuleSurface {
-    if tags.iter().any(|t| t == "public-copy-only") {
-        return RuleSurface::PublicCopy;
-    }
-    RuleSurface::AllOutput
+    deduped
 }
 
 fn infer_clause_surface(clause: &str, default_surface: RuleSurface) -> RuleSurface {
     let low = clause.to_ascii_lowercase();
-    if low.contains("any response")
-        || low.contains("any reply")
-        || low.contains("every response")
-        || low.contains("anywhere")
-    {
-        return RuleSurface::AllOutput;
+    let any_of = |pats: &[&str]| pats.iter().any(|p| low.contains(p));
+    if any_of(&["any response", "any reply", "every response", "anywhere"]) {
+        RuleSurface::AllOutput
+    } else if any_of(&[
+        "public copy",
+        "outreach",
+        "draft",
+        "pr body",
+        "pull request",
+        "release notes",
+        "public repo",
+        "readme",
+    ]) {
+        RuleSurface::PublicCopy
+    } else if any_of(&[
+        "never run",
+        "never execute",
+        "do not run",
+        "never push",
+        "shell command",
+    ]) {
+        RuleSurface::ToolShell
+    } else if any_of(&[
+        "never edit",
+        "never touch",
+        "never modify",
+        "never overwrite",
+    ]) {
+        RuleSurface::ToolFileWrite
+    } else {
+        default_surface
     }
-    if low.contains("public copy")
-        || low.contains("outreach")
-        || low.contains("draft")
-        || low.contains("pr body")
-        || low.contains("pull request")
-        || low.contains("release notes")
-        || low.contains("public repo")
-        || low.contains("readme")
-    {
-        return RuleSurface::PublicCopy;
-    }
-    if low.contains("never run")
-        || low.contains("never execute")
-        || low.contains("do not run")
-        || low.contains("never push")
-        || low.contains("shell command")
-    {
-        return RuleSurface::ToolShell;
-    }
-    if low.contains("never edit")
-        || low.contains("never touch")
-        || low.contains("never modify")
-        || low.contains("never overwrite")
-    {
-        return RuleSurface::ToolFileWrite;
-    }
-    default_surface
-}
-
-fn parse_structured_rule_line(
-    memory_id: &str,
-    body: &str,
-    default_surface: RuleSurface,
-    scope: &str,
-    explicit_owner: bool,
-    created_at_ms: i64,
-) -> Option<Vec<CompiledRule>> {
-    let (core, surface) = strip_trailing_surface(body, default_surface);
-    let low = core.to_ascii_lowercase();
-    let mut out = Vec::new();
-
-    if low.starts_with("forbid-punctuation ") {
-        let arg = core.get(19..).unwrap_or("").trim().to_ascii_lowercase();
-        let entries = match arg.as_str() {
-            "em-dash" | "em_dash" | "mdash" => vec![('\u{2014}', "em-dash")],
-            "en-dash" | "en_dash" | "ndash" => vec![('\u{2013}', "en-dash")],
-            "semicolon" => vec![(';', "semicolon")],
-            "exclamation" => vec![('!', "exclamation")],
-            "ellipsis" => vec![('\u{2026}', "ellipsis")],
-            _ => Vec::new(),
-        };
-        for (cp, name) in entries {
-            out.push(make_rule(
-                memory_id,
-                surface,
-                format!("Never use {name} punctuation"),
-                CompiledPredicate::ForbidPunctuation {
-                    codepoint: cp,
-                    name: name.to_string(),
-                    prose_only: true,
-                },
-                scope,
-                explicit_owner,
-                created_at_ms,
-            ));
-        }
-        return (!out.is_empty()).then_some(out);
-    }
-
-    if low.starts_with("forbid-parentheses") {
-        out.push(make_rule(
-            memory_id,
-            surface,
-            "Never use parenthetical asides in prose".into(),
-            CompiledPredicate::ForbidParentheticalProse,
-            scope,
-            explicit_owner,
-            created_at_ms,
-        ));
-        return Some(out);
-    }
-
-    if low.starts_with("forbid-pronouns ") {
-        let pronouns: Vec<String> = core
-            .get(16..)
-            .unwrap_or("")
-            .split([',', ' '])
-            .map(|s| {
-                s.trim()
-                    .trim_matches('"')
-                    .trim_matches('\'')
-                    .to_ascii_lowercase()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !pronouns.is_empty() {
-            let joined = pronouns.join(", ");
-            out.push(make_rule(
-                memory_id,
-                if matches!(surface, RuleSurface::AllOutput) {
-                    RuleSurface::PublicCopy
-                } else {
-                    surface
-                },
-                format!("Forbid pronouns [{joined}]"),
-                CompiledPredicate::ForbidPronounSet { pronouns },
-                scope,
-                explicit_owner,
-                created_at_ms,
-            ));
-            return Some(out);
-        }
-    }
-
-    if low.starts_with("forbid-command ") {
-        let cmd_text = unquote_rest(core.get(15..).unwrap_or("").trim());
-        let tokens: Vec<String> = cmd_text
-            .split_whitespace()
-            .map(ToString::to_string)
-            .collect();
-        if !tokens.is_empty() {
-            out.push(make_rule(
-                memory_id,
-                RuleSurface::ToolShell,
-                format!("Never run `{cmd_text}`"),
-                CompiledPredicate::ForbidCommandPattern {
-                    tokens,
-                    exact_only: false,
-                },
-                scope,
-                explicit_owner,
-                created_at_ms,
-            ));
-            return Some(out);
-        }
-    }
-
-    if low.starts_with("require-tool ") {
-        let spec = core.get(13..).unwrap_or("").trim();
-        let spec_low = spec.to_ascii_lowercase();
-        if let Some(before_pos) = spec_low.find(" before ") {
-            let req = spec
-                .get(..before_pos)
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim_matches('`')
-                .to_ascii_lowercase()
-                .replace('-', "_");
-            let rhs = spec.get(before_pos + 8..).unwrap_or("").trim();
-            let (gated_tools, gated_shell_verbs) = parse_structured_tool_targets(rhs);
-            if !req.is_empty() && (!gated_tools.is_empty() || !gated_shell_verbs.is_empty()) {
-                out.push(make_rule(
-                    memory_id,
-                    RuleSurface::ToolOrder,
-                    format!("Always call `{req}` before gated operations"),
-                    CompiledPredicate::RequireToolBefore {
-                        required_tool: req,
-                        gated_tools,
-                        gated_shell_verbs,
-                    },
-                    scope,
-                    explicit_owner,
-                    created_at_ms,
-                ));
-                return Some(out);
-            }
-        }
-    }
-
-    if low.starts_with("forbid-tool ") {
-        let rhs = core.get(12..).unwrap_or("").trim();
-        let (tool_names, shell_verbs) = parse_structured_tool_targets(rhs);
-        if !tool_names.is_empty() || !shell_verbs.is_empty() {
-            out.push(make_rule(
-                memory_id,
-                RuleSurface::ToolOrder,
-                format!("Never invoke `{rhs}`"),
-                CompiledPredicate::ForbidToolUse {
-                    tool_names,
-                    shell_verbs,
-                },
-                scope,
-                explicit_owner,
-                created_at_ms,
-            ));
-            return Some(out);
-        }
-    }
-
-    if low.starts_with("forbid-path ") {
-        let frag = unquote_rest(core.get(12..).unwrap_or("").trim());
-        if !frag.is_empty() {
-            out.push(make_rule(
-                memory_id,
-                RuleSurface::ToolFileWrite,
-                format!("Never modify path matching `{frag}`"),
-                CompiledPredicate::ForbidPathPrefix {
-                    path_fragment: frag.to_string(),
-                },
-                scope,
-                explicit_owner,
-                created_at_ms,
-            ));
-            return Some(out);
-        }
-    }
-
-    if low.starts_with("min ") || low.starts_with("max ") {
-        let is_floor = low.starts_with("min ");
-        if let Some(rule) = parse_structured_numeric(
-            memory_id,
-            core.get(4..).unwrap_or("").trim(),
-            is_floor,
-            surface,
-            scope,
-            explicit_owner,
-            created_at_ms,
-        ) {
-            out.push(rule);
-            return Some(out);
-        }
-    }
-
-    if let Some((prefix, word_boundary, case_sensitive, code_exempt)) =
-        if low.starts_with("forbid-raw ") {
-            Some((11usize, false, false, false))
-        } else if low.starts_with("forbid-exact ") {
-            Some((13usize, true, true, true))
-        } else if low.starts_with("forbid-ci ") {
-            Some((10usize, false, false, true))
-        } else if low.starts_with("forbid-word ") {
-            Some((12usize, true, false, true))
-        } else if low.starts_with("forbid ") {
-            Some((7usize, true, false, true))
-        } else {
-            None
-        }
-    {
-        let needle = unquote_rest(core.get(prefix..).unwrap_or("").trim()).to_string();
-        if !needle.is_empty() {
-            out.push(make_rule(
-                memory_id,
-                surface,
-                format!("Never output `{needle}`"),
-                CompiledPredicate::ForbidLiteral {
-                    needle,
-                    case_sensitive,
-                    word_boundary,
-                    code_exempt,
-                },
-                scope,
-                explicit_owner,
-                created_at_ms,
-            ));
-            return Some(out);
-        }
-    }
-
-    None
 }
 
 fn strip_trailing_surface(body: &str, default_surface: RuleSurface) -> (&str, RuleSurface) {
@@ -681,87 +437,245 @@ fn strip_trailing_surface(body: &str, default_surface: RuleSurface) -> (&str, Ru
     (trimmed, default_surface)
 }
 
+fn parse_structured_rule_line(
+    ctx: RuleCtx<'_>,
+    body: &str,
+    default_surface: RuleSurface,
+) -> Option<Vec<CompiledRule>> {
+    let (core, surface) = strip_trailing_surface(body, default_surface);
+    let low = core.to_ascii_lowercase();
+
+    if low.starts_with("forbid-punctuation ") {
+        let arg = core.get(19..).unwrap_or("").trim().to_ascii_lowercase();
+        let (cp, name) = match arg.as_str() {
+            "em-dash" | "em_dash" | "mdash" => ('\u{2014}', "em-dash"),
+            "en-dash" | "en_dash" | "ndash" => ('\u{2013}', "en-dash"),
+            "semicolon" => (';', "semicolon"),
+            "exclamation" => ('!', "exclamation"),
+            "ellipsis" => ('\u{2026}', "ellipsis"),
+            _ => return None,
+        };
+        return Some(vec![ctx.rule(
+            surface,
+            format!("Never use {name} punctuation"),
+            CompiledPredicate::ForbidPunctuation {
+                codepoint: cp,
+                name: name.to_string(),
+                prose_only: true,
+            },
+        )]);
+    }
+
+    if low.starts_with("forbid-parentheses") {
+        return Some(vec![ctx.rule(
+            surface,
+            "Never use parenthetical asides in prose",
+            CompiledPredicate::ForbidParentheticalProse,
+        )]);
+    }
+
+    if low.starts_with("forbid-pronouns ") {
+        let pronouns: Vec<String> = core
+            .get(16..)
+            .unwrap_or("")
+            .split([',', ' '])
+            .map(|s| s.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !pronouns.is_empty() {
+            let eff_surf = if surface == RuleSurface::AllOutput {
+                RuleSurface::PublicCopy
+            } else {
+                surface
+            };
+            let joined = pronouns.join(", ");
+            return Some(vec![ctx.rule(
+                eff_surf,
+                format!("Forbid pronouns [{joined}]"),
+                CompiledPredicate::ForbidPronounSet { pronouns },
+            )]);
+        }
+    }
+
+    if low.starts_with("forbid-command ") {
+        let cmd_text = unquote_rest(core.get(15..).unwrap_or("").trim());
+        let tokens: Vec<String> = cmd_text
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect();
+        if !tokens.is_empty() {
+            return Some(vec![ctx.rule(
+                RuleSurface::ToolShell,
+                format!("Never run `{cmd_text}`"),
+                CompiledPredicate::ForbidCommandPattern {
+                    tokens,
+                    exact_only: false,
+                },
+            )]);
+        }
+    }
+
+    if low.starts_with("require-tool ") {
+        let spec = core.get(13..).unwrap_or("").trim();
+        if let Some(before_pos) = spec.to_ascii_lowercase().find(" before ") {
+            let req = spec
+                .get(..before_pos)
+                .unwrap_or("")
+                .trim()
+                .trim_matches(['"', '\'', '`'])
+                .to_ascii_lowercase()
+                .replace('-', "_");
+            let rhs = spec.get(before_pos + 8..).unwrap_or("").trim();
+            let (gated_tools, gated_shell_verbs) = parse_structured_tool_targets(rhs);
+            if !req.is_empty() && (!gated_tools.is_empty() || !gated_shell_verbs.is_empty()) {
+                return Some(vec![ctx.rule(
+                    RuleSurface::ToolOrder,
+                    format!("Always call `{req}` before gated operations"),
+                    CompiledPredicate::RequireToolBefore {
+                        required_tool: req,
+                        gated_tools,
+                        gated_shell_verbs,
+                    },
+                )]);
+            }
+        }
+    }
+
+    if low.starts_with("forbid-tool ") {
+        let rhs = core.get(12..).unwrap_or("").trim();
+        let (tool_names, shell_verbs) = parse_structured_tool_targets(rhs);
+        if !tool_names.is_empty() || !shell_verbs.is_empty() {
+            return Some(vec![ctx.rule(
+                RuleSurface::ToolOrder,
+                format!("Never invoke `{rhs}`"),
+                CompiledPredicate::ForbidToolUse {
+                    tool_names,
+                    shell_verbs,
+                },
+            )]);
+        }
+    }
+
+    if low.starts_with("forbid-path ") {
+        let frag = unquote_rest(core.get(12..).unwrap_or("").trim());
+        if !frag.is_empty() {
+            return Some(vec![ctx.rule(
+                RuleSurface::ToolFileWrite,
+                format!("Never modify path matching `{frag}`"),
+                CompiledPredicate::ForbidPathPrefix {
+                    path_fragment: frag.to_string(),
+                },
+            )]);
+        }
+    }
+
+    if (low.starts_with("min ") || low.starts_with("max "))
+        && let Some(rule) = parse_structured_numeric(
+            ctx,
+            core.get(4..).unwrap_or("").trim(),
+            low.starts_with("min "),
+            surface,
+        )
+    {
+        return Some(vec![rule]);
+    }
+
+    for (kw, wb, cs, ce) in [
+        ("forbid-raw ", false, false, false),
+        ("forbid-exact ", true, true, true),
+        ("forbid-ci ", false, false, true),
+        ("forbid-word ", true, false, true),
+        ("forbid ", true, false, true),
+    ] {
+        if low.starts_with(kw) {
+            let needle = unquote_rest(core.get(kw.len()..).unwrap_or("").trim()).to_string();
+            if !needle.is_empty() {
+                return Some(vec![ctx.rule(
+                    surface,
+                    format!("Never output `{needle}`"),
+                    CompiledPredicate::ForbidLiteral {
+                        needle,
+                        case_sensitive: cs,
+                        word_boundary: wb,
+                        code_exempt: ce,
+                    },
+                )]);
+            }
+            break;
+        }
+    }
+    None
+}
+
 fn parse_structured_numeric(
-    memory_id: &str,
+    ctx: RuleCtx<'_>,
     rest: &str,
     is_floor: bool,
     surface: RuleSurface,
-    scope: &str,
-    explicit_owner: bool,
-    created_at_ms: i64,
 ) -> Option<CompiledRule> {
     let toks: Vec<&str> = rest.split_whitespace().collect();
-    let num_tok = toks.first()?;
-    let val = parse_amount_token(num_tok)?;
-    let mut unit = "usd/yr".to_string();
-    let mut subject_terms = Vec::new();
-    let mut i = 1usize;
+    let val = parse_amount_token(toks.first()?)?;
+    let (mut unit, mut subject_terms, mut i) = ("usd/yr".to_string(), Vec::new(), 1usize);
     while let Some(tok) = toks.get(i) {
         let t = tok.to_ascii_lowercase();
         if t == "unit"
-            && let Some(next_tok) = toks.get(i + 1)
+            && let Some(nxt) = toks.get(i + 1)
         {
-            unit = next_tok.to_ascii_lowercase();
+            unit = nxt.to_ascii_lowercase();
             i += 2;
         } else if t == "subject"
-            && let Some(next_tok) = toks.get(i + 1)
+            && let Some(nxt) = toks.get(i + 1)
         {
-            for s in next_tok.split(',') {
-                let c = s.trim().to_ascii_lowercase();
-                if !c.is_empty() {
-                    subject_terms.push(c);
-                }
-            }
+            subject_terms.extend(
+                nxt.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty()),
+            );
             i += 2;
         } else {
             i += 1;
         }
     }
-    let pred = if is_floor {
-        CompiledPredicate::NumericFloor {
-            subject_terms: subject_terms.clone(),
-            min_value: val,
-            unit: unit.clone(),
-        }
+    let (pred, cmp_word) = if is_floor {
+        (
+            CompiledPredicate::NumericFloor {
+                subject_terms,
+                min_value: val,
+                unit: unit.clone(),
+            },
+            "below",
+        )
     } else {
-        CompiledPredicate::NumericCeiling {
-            subject_terms: subject_terms.clone(),
-            max_value: val,
-            unit: unit.clone(),
-        }
+        (
+            CompiledPredicate::NumericCeiling {
+                subject_terms,
+                max_value: val,
+                unit: unit.clone(),
+            },
+            "above",
+        )
     };
-    let cmp_word = if is_floor { "below" } else { "above" };
-    Some(make_rule(
-        memory_id,
-        surface,
-        format!("Never {cmp_word} {val} {unit}"),
-        pred,
-        scope,
-        explicit_owner,
-        created_at_ms,
-    ))
+    Some(ctx.rule(surface, format!("Never {cmp_word} {val} {unit}"), pred))
 }
 
 fn extract_natural_clause_rules(
-    memory_id: &str,
+    ctx: RuleCtx<'_>,
     clause: &str,
     surface: RuleSurface,
-    scope: &str,
-    explicit_owner: bool,
-    created_at_ms: i64,
     out: &mut Vec<CompiledRule>,
 ) {
     let low = clause.to_ascii_lowercase();
     let has_prohibition = PROHIBITION_LEADS
         .iter()
         .any(|k| contains_clause_lead(&low, k))
-        || low.contains("do not ")
-        || low.contains("don't ")
-        || low.contains("must not ")
-        || low.contains("zero ");
+        || ["do not ", "don't ", "must not ", "zero "]
+            .iter()
+            .any(|k| low.contains(k));
 
-    // Ignore rule-meta notes that merely describe past behavior unless prohibition/requirement/order exists.
-    let has_tool_order = is_potential_tool_order_clause(&low);
+    let has_tool_order = detect_vestige_tool_in_slice(&low).is_some()
+        && [" before ", " without ", " until ", " unless "]
+            .iter()
+            .any(|c| low.contains(c));
     if !has_prohibition
         && !has_tool_order
         && !low.contains("minimum ")
@@ -771,114 +685,62 @@ fn extract_natural_clause_rules(
         return;
     }
 
-    // 0. Tool-order requirements (`always call causal_walk before ...`, `never grep without causal_walk`).
-    // Return once compiled so quoted/named gated tools are not permanently banned after prerequisite runs.
-    if extract_natural_tool_order_rule(
-        memory_id,
-        &low,
-        has_prohibition,
-        scope,
-        explicit_owner,
-        created_at_ms,
-        out,
-    ) {
-        return;
-    }
-
-    // 0b. Unconditional natural-English tool/verb bans (`never grep in this repo`, `never deploy`, `do not publish`).
-    if has_prohibition
-        && extract_natural_forbid_tool_rule(
-            memory_id,
-            clause,
-            &low,
-            scope,
-            explicit_owner,
-            created_at_ms,
-            out,
-        )
+    if extract_natural_tool_order_rule(ctx, &low, has_prohibition, out)
+        || (has_prohibition && extract_natural_forbid_tool_rule(ctx, clause, &low, out))
     {
         return;
     }
 
-    // 1. Punctuation rules
-    if has_prohibition
-        && (low.contains("em-dash") || low.contains("em dash") || low.contains("mdash"))
-    {
-        out.push(make_rule(
-            memory_id,
-            surface,
-            "Never use em-dash punctuation in prose".into(),
-            CompiledPredicate::ForbidPunctuation {
-                codepoint: '\u{2014}',
-                name: "em-dash".into(),
-                prose_only: true,
-            },
-            scope,
-            explicit_owner,
-            created_at_ms,
-        ));
-    }
-    if has_prohibition
-        && (low.contains("en-dash") || low.contains("en dash") || low.contains("ndash"))
-    {
-        out.push(make_rule(
-            memory_id,
-            surface,
-            "Never use en-dash punctuation in prose".into(),
-            CompiledPredicate::ForbidPunctuation {
-                codepoint: '\u{2013}',
-                name: "en-dash".into(),
-                prose_only: true,
-            },
-            scope,
-            explicit_owner,
-            created_at_ms,
-        ));
-    }
-    if has_prohibition
-        && (low.contains("parenthes")
-            || low.contains("parenthet")
-            || low.contains("write ()")
-            || low.contains("use ()"))
-    {
-        out.push(make_rule(
-            memory_id,
-            surface,
-            "Never use parenthetical asides in prose".into(),
-            CompiledPredicate::ForbidParentheticalProse,
-            scope,
-            explicit_owner,
-            created_at_ms,
-        ));
+    if has_prohibition {
+        for (cues, cp, name) in [
+            (&["em-dash", "em dash", "mdash"][..], '\u{2014}', "em-dash"),
+            (&["en-dash", "en dash", "ndash"][..], '\u{2013}', "en-dash"),
+        ] {
+            if cues.iter().any(|c| low.contains(c)) {
+                ctx.push(
+                    out,
+                    surface,
+                    format!("Never use {name} punctuation in prose"),
+                    CompiledPredicate::ForbidPunctuation {
+                        codepoint: cp,
+                        name: name.into(),
+                        prose_only: true,
+                    },
+                );
+            }
+        }
+        if ["parenthes", "parenthet", "write ()", "use ()"]
+            .iter()
+            .any(|c| low.contains(c))
+        {
+            ctx.push(
+                out,
+                surface,
+                "Never use parenthetical asides in prose",
+                CompiledPredicate::ForbidParentheticalProse,
+            );
+        }
     }
 
-    // 2. Voice / Pronoun set constraints
     if low.contains("first-person singular") || low.contains("first person singular") {
-        out.push(make_rule(
-            memory_id,
+        ctx.push(
+            out,
             RuleSurface::PublicCopy,
-            "Use first-person singular (never plural \"we\"/\"our\") in copy".into(),
+            "Use first-person singular (never plural \"we\"/\"our\") in copy",
             CompiledPredicate::ForbidPronounSet {
                 // hardcode-scan: closed-class — English first-person plural pronouns
-                pronouns: vec![
-                    "we".into(),
-                    "our".into(),
-                    "ours".into(),
-                    "us".into(),
-                    "ourselves".into(),
-                ],
+                pronouns: ["we", "our", "ours", "us", "ourselves"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
             },
-            scope,
-            explicit_owner,
-            created_at_ms,
-        ));
+        );
     }
 
-    // 3. Shell command prohibitions (`never run "..."` / `never push to <branch>`)
     if has_prohibition
-        && (low.contains("never run ")
-            || low.contains("never execute ")
-            || low.contains("do not run "))
+        && ["never run ", "never execute ", "do not run "]
+            .iter()
+            .any(|v| low.contains(v))
     {
         for (open_byte, quoted) in extract_quoted_spans_with_offsets(clause) {
             let tokens: Vec<String> = quoted.split_whitespace().map(ToString::to_string).collect();
@@ -897,134 +759,133 @@ fn extract_natural_clause_rules(
                                 .is_none_or(|c| !c.is_alphanumeric())
                         })
                     });
-                out.push(make_rule(
-                    memory_id,
+                ctx.push(
+                    out,
                     RuleSurface::ToolShell,
                     format!("Never execute `{quoted}`"),
                     CompiledPredicate::ForbidCommandPattern { tokens, exact_only },
-                    scope,
-                    explicit_owner,
-                    created_at_ms,
-                ));
+                );
             }
         }
     } else if has_prohibition
-        && low.contains("never push to ")
         && let Some(pos) = low.find("never push to ")
+        && let Some(target) = clause
+            .get(pos + 14..)
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
     {
-        let tail = clause.get(pos + 14..).unwrap_or("").trim();
-        if let Some(target) = tail.split_whitespace().next() {
-            let clean = target
-                .trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '-' && c != '_');
-            if !clean.is_empty() {
-                out.push(make_rule(
-                    memory_id,
-                    RuleSurface::ToolShell,
-                    format!("Never git push to `{clean}`"),
-                    CompiledPredicate::ForbidCommandPattern {
-                        tokens: vec!["git".into(), "push".into(), clean.to_string()],
-                        exact_only: false,
-                    },
-                    scope,
-                    explicit_owner,
-                    created_at_ms,
-                ));
-            }
+        let clean =
+            target.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '/' | '-' | '_'));
+        if !clean.is_empty() {
+            ctx.push(
+                out,
+                RuleSurface::ToolShell,
+                format!("Never git push to `{clean}`"),
+                CompiledPredicate::ForbidCommandPattern {
+                    tokens: vec!["git".into(), "push".into(), clean.to_string()],
+                    exact_only: false,
+                },
+            );
         }
     }
 
-    // 4. File / path prohibitions (`never edit <path>` / `never touch <path>`)
     if has_prohibition
-        && (low.contains("never edit ")
-            || low.contains("never touch ")
-            || low.contains("never modify ")
-            || low.contains("never overwrite ")
-            || low.contains("do not edit "))
+        && [
+            "never edit ",
+            "never touch ",
+            "never modify ",
+            "never overwrite ",
+            "do not edit ",
+        ]
+        .iter()
+        .any(|v| low.contains(v))
     {
         for tok in clause.split_whitespace() {
-            let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
-            if (clean.contains('/') || clean.contains('\\') || clean.starts_with('.'))
+            let clean = tok.trim_matches(['"', '\'', '`', ',', ';']);
+            if (clean.contains(['/', '\\']) || clean.starts_with('.'))
                 && clean.len() >= 3
                 && !clean.starts_with("http")
             {
-                out.push(make_rule(
-                    memory_id,
+                ctx.push(
+                    out,
                     RuleSurface::ToolFileWrite,
                     format!("Never modify path `{clean}`"),
                     CompiledPredicate::ForbidPathPrefix {
                         path_fragment: clean.replace('\\', "/"),
                     },
-                    scope,
-                    explicit_owner,
-                    created_at_ms,
-                ));
+                );
             }
         }
     }
 
-    // 5. Numeric floor / ceiling prohibitions (`never price ... below $100K/yr`, `sub-$100K/yr`)
     if let Some((bound, unit, is_floor)) = extract_numeric_constraint(clause) {
         let subjects = extract_subject_terms(clause);
-        let pred = if is_floor {
-            CompiledPredicate::NumericFloor {
-                subject_terms: subjects,
-                min_value: bound,
-                unit: unit.clone(),
-            }
+        let (pred, label) = if is_floor {
+            (
+                CompiledPredicate::NumericFloor {
+                    subject_terms: subjects,
+                    min_value: bound,
+                    unit: unit.clone(),
+                },
+                "below",
+            )
         } else {
-            CompiledPredicate::NumericCeiling {
-                subject_terms: subjects,
-                max_value: bound,
-                unit: unit.clone(),
-            }
+            (
+                CompiledPredicate::NumericCeiling {
+                    subject_terms: subjects,
+                    max_value: bound,
+                    unit: unit.clone(),
+                },
+                "above",
+            )
         };
-        let label = if is_floor { "below" } else { "above" };
-        out.push(make_rule(
-            memory_id,
+        ctx.push(
+            out,
             surface,
             format!("Never quote {label} ${bound:.0} {unit}"),
             pred,
-            scope,
-            explicit_owner,
-            created_at_ms,
-        ));
+        );
     }
 
-    // 6. Quoted literal prohibitions (`never use the word "foo" or "bar"`, `never say "we"`)
-    let is_literal_ban_verb = low.contains("use the word")
-        || low.contains("use words")
-        || low.contains("use the phrase")
-        || low.contains("never use ")
-        || low.contains("never say ")
-        || low.contains("never write ")
-        || low.contains("never mention ")
-        || low.contains("never recommend ")
-        || low.contains("never suggest ")
-        || low.contains("never include ")
-        || low.contains("do not use ")
-        || low.contains("don't use ")
-        || low.contains("forbid ")
-        || low.contains("ban ");
+    let is_literal_ban = [
+        "use the word",
+        "use words",
+        "use the phrase",
+        "never use ",
+        "never say ",
+        "never write ",
+        "never mention ",
+        "never recommend ",
+        "never suggest ",
+        "never include ",
+        "do not use ",
+        "don't use ",
+        "forbid ",
+        "ban ",
+    ]
+    .iter()
+    .any(|v| low.contains(v));
 
     if has_prohibition
-        && is_literal_ban_verb
+        && is_literal_ban
         && !low.contains("never run ")
         && !low.contains("never execute ")
     {
-        let quoted = extract_quoted_spans(clause);
+        let quoted: Vec<String> = extract_quoted_spans_with_offsets(clause)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
         for q in &quoted {
             let trimmed = q.trim();
-            // Skip punctuation symbols or numeric examples like "$2K/mo" already covered above
-            if trimmed.is_empty()
-                || trimmed == "()"
-                || trimmed.starts_with('$')
-                || trimmed.chars().all(|c| !c.is_alphanumeric())
+            if !trimmed.is_empty()
+                && trimmed != "()"
+                && !trimmed.starts_with('$')
+                && trimmed.len() <= 64
+                && trimmed.chars().any(char::is_alphanumeric)
             {
-                continue;
-            }
-            if trimmed.len() <= 64 {
-                out.push(make_rule(
-                    memory_id,
+                ctx.push(
+                    out,
                     surface,
                     format!("Never use `{trimmed}`"),
                     CompiledPredicate::ForbidLiteral {
@@ -1033,13 +894,9 @@ fn extract_natural_clause_rules(
                         word_boundary: true,
                         code_exempt: true,
                     },
-                    scope,
-                    explicit_owner,
-                    created_at_ms,
-                ));
+                );
             }
         }
-        // Extract unquoted capitalized targets right after `never recommend` / `never suggest` / `never mention`
         for verb in [
             "never recommend ",
             "never suggest ",
@@ -1050,23 +907,19 @@ fn extract_natural_clause_rules(
                 && let Some(tail) = clause.get(pos + verb.len()..)
             {
                 for target in extract_capitalized_targets(tail) {
-                    if quoted.iter().any(|q| q.eq_ignore_ascii_case(&target)) {
-                        continue;
+                    if !quoted.iter().any(|q| q.eq_ignore_ascii_case(&target)) {
+                        ctx.push(
+                            out,
+                            surface,
+                            format!("Never reference `{target}`"),
+                            CompiledPredicate::ForbidLiteral {
+                                needle: target,
+                                case_sensitive: false,
+                                word_boundary: true,
+                                code_exempt: true,
+                            },
+                        );
                     }
-                    out.push(make_rule(
-                        memory_id,
-                        surface,
-                        format!("Never reference `{target}`"),
-                        CompiledPredicate::ForbidLiteral {
-                            needle: target,
-                            case_sensitive: false,
-                            word_boundary: true,
-                            code_exempt: true,
-                        },
-                        scope,
-                        explicit_owner,
-                        created_at_ms,
-                    ));
                 }
             }
         }
@@ -1074,43 +927,30 @@ fn extract_natural_clause_rules(
 }
 
 fn split_clauses(text: &str) -> Vec<&str> {
-    let mut clauses = Vec::new();
-    let mut start = 0usize;
+    let (mut clauses, mut start, mut in_quotes, mut i) = (Vec::new(), 0usize, false, 0usize);
     let bytes = text.as_bytes();
-    let mut in_quotes = false;
-    let mut i = 0usize;
     while i < bytes.len() {
         let ch = text.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
         if ch == '"' {
             in_quotes = !in_quotes;
         } else if !in_quotes {
-            if ch == '\n' || ch == ';' {
+            let is_dot_break = ch == '.'
+                && text
+                    .get(i + 1..)
+                    .and_then(|s| s.chars().next())
+                    .is_none_or(char::is_whitespace);
+            if ch == '\n' || ch == ';' || is_dot_break {
                 if let Some(seg) = text.get(start..i) {
                     clauses.push(seg);
                 }
                 start = i + ch.len_utf8();
-            } else if ch == '.' {
-                let next_is_space_or_end = text
-                    .get(i + 1..)
-                    .and_then(|s| s.chars().next())
-                    .is_none_or(char::is_whitespace);
-                if next_is_space_or_end {
-                    if let Some(seg) = text.get(start..i) {
-                        clauses.push(seg);
-                    }
-                    start = i + 1;
-                }
             }
         }
         i += ch.len_utf8();
     }
-    if let Some(tail) = text.get(start..)
-        && !tail.is_empty()
-    {
+    if let Some(tail) = text.get(start..).filter(|s| !s.is_empty()) {
         clauses.push(tail);
     }
-    // Further split compound imperative lists like `, never ...` or ` and never ...`
-    // outside quotes so per-clause surface scopes (e.g. `in public copy`) stay surgical.
     let mut refined = Vec::with_capacity(clauses.len());
     for c in clauses {
         split_compound_imperative_clause(c, &mut refined);
@@ -1121,9 +961,7 @@ fn split_clauses(text: &str) -> Vec<&str> {
 fn split_compound_imperative_clause<'a>(clause: &'a str, out: &mut Vec<&'a str>) {
     let low = clause.to_ascii_lowercase();
     let bytes = clause.as_bytes();
-    let mut in_quotes = false;
-    let mut start = 0usize;
-    let mut i = 0usize;
+    let (mut in_quotes, mut start, mut i) = (false, 0usize, 0usize);
     while i < bytes.len() {
         let ch = clause
             .get(i..)
@@ -1134,31 +972,24 @@ fn split_compound_imperative_clause<'a>(clause: &'a str, out: &mut Vec<&'a str>)
         } else if !in_quotes
             && i > start
             && let Some(tail) = low.get(i..)
+            && let Some(skip) = [
+                (", and never ", 6usize),
+                (", never ", 2),
+                (" and never ", 5),
+                (", do not ", 2),
+                (" and do not ", 5),
+                (", don't ", 2),
+            ]
+            .into_iter()
+            .find_map(|(pat, sk)| tail.starts_with(pat).then_some(sk))
         {
-            let sep_len = if tail.starts_with(", and never ") {
-                Some(6usize)
-            } else if tail.starts_with(", never ") {
-                Some(2usize)
-            } else if tail.starts_with(" and never ") {
-                Some(5usize)
-            } else if tail.starts_with(", do not ") {
-                Some(2usize)
-            } else if tail.starts_with(" and do not ") {
-                Some(5usize)
-            } else if tail.starts_with(", don't ") {
-                Some(2usize)
-            } else {
-                None
-            };
-            if let Some(skip) = sep_len {
-                let left = clause.get(start..i).unwrap_or("").trim();
-                if !left.is_empty() {
-                    out.push(left);
-                }
-                start = i + skip;
-                i = start;
-                continue;
+            let left = clause.get(start..i).unwrap_or("").trim();
+            if !left.is_empty() {
+                out.push(left);
             }
+            start = i + skip;
+            i = start;
+            continue;
         }
         i += ch.len_utf8();
     }
@@ -1168,30 +999,24 @@ fn split_compound_imperative_clause<'a>(clause: &'a str, out: &mut Vec<&'a str>)
     }
 }
 
-fn extract_quoted_spans(s: &str) -> Vec<String> {
-    extract_quoted_spans_with_offsets(s)
-        .into_iter()
-        .map(|(_, span)| span)
-        .collect()
-}
-
 fn extract_quoted_spans_with_offsets(s: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let chars: Vec<(usize, char)> = s.char_indices().collect();
     let mut i = 0usize;
     while let Some(&(open_byte, q)) = chars.get(i) {
         if matches!(q, '"' | '\'' | '`') {
-            // Avoid apostrophes inside contractions like `don't`
-            let prev_alpha = i > 0
+            if q == '\''
+                && i > 0
                 && chars
                     .get(i - 1)
-                    .is_some_and(|&(_, prev)| prev.is_ascii_alphabetic());
-            if q == '\'' && prev_alpha {
+                    .is_some_and(|&(_, prev)| prev.is_ascii_alphabetic())
+            {
                 i += 1;
                 continue;
             }
-            if let Some(rest) = chars.get(i + 1..)
-                && let Some(j) = rest.iter().position(|&(_, c)| c == q)
+            if let Some(j) = chars
+                .get(i + 1..)
+                .and_then(|r| r.iter().position(|&(_, c)| c == q))
             {
                 let end_idx = i + 1 + j;
                 let start_byte = open_byte + q.len_utf8();
@@ -1212,39 +1037,37 @@ fn extract_quoted_spans_with_offsets(s: &str) -> Vec<(usize, String)> {
 
 fn unquote_rest(s: &str) -> &str {
     let t = s.trim();
-    for q in ['"', '\'', '`'] {
-        if let Some(inner) = t.strip_prefix(q).and_then(|rest| rest.strip_suffix(q)) {
-            return inner;
-        }
-    }
-    t
+    ['"', '\'', '`']
+        .into_iter()
+        .find_map(|q| t.strip_prefix(q).and_then(|r| r.strip_suffix(q)))
+        .unwrap_or(t)
 }
 
 fn extract_capitalized_targets(tail: &str) -> Vec<String> {
     let mut iter = tail.split_whitespace().peekable();
-    if let Some(&first) = iter.peek() {
-        let first_clean = first.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':'));
-        let first_low = first_clean.to_ascii_lowercase();
-        if matches!(first_low.as_str(), "on" | "to" | "via" | "at" | "the") {
-            iter.next();
-        }
+    if iter.peek().is_some_and(|first| {
+        matches!(
+            first
+                .trim_matches([',', '.', ';', ':'])
+                .to_ascii_lowercase()
+                .as_str(),
+            "on" | "to" | "via" | "at" | "the"
+        )
+    }) {
+        iter.next();
     }
-    let Some(&head) = iter.peek() else {
-        return Vec::new();
-    };
-    let head_clean = head.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':'));
-    if !head_clean
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_uppercase())
-    {
+    if !iter.peek().is_some_and(|head| {
+        head.trim_matches([',', '.', ';', ':'])
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+    }) {
         return Vec::new();
     }
 
-    let mut targets = Vec::new();
-    let mut cur: Vec<String> = Vec::new();
+    let (mut targets, mut cur) = (Vec::new(), Vec::new());
     for raw_tok in iter {
-        let clean = raw_tok.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':'));
+        let clean = raw_tok.trim_matches([',', '.', ';', ':']);
         let low = clean.to_ascii_lowercase();
         if matches!(
             low.as_str(),
@@ -1254,21 +1077,20 @@ fn extract_capitalized_targets(tail: &str) -> Vec<String> {
         }
         if matches!(low.as_str(), "or" | "and" | "/") {
             if !cur.is_empty() {
-                targets.push(cur.join(" "));
-                cur.clear();
+                targets.push(std::mem::take(&mut cur).join(" "));
             }
             continue;
         }
-        let has_upper = clean.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-        if has_upper && clean.len() >= 2 && !CAPITALIZED_STOP_WORDS.contains(&low.as_str()) {
+        if clean.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && clean.len() >= 2
+            && !CAPITALIZED_STOP_WORDS.contains(&low.as_str())
+        {
             cur.push(clean.to_string());
-            if raw_tok.ends_with(',') && !cur.is_empty() {
-                targets.push(cur.join(" "));
-                cur.clear();
+            if raw_tok.ends_with(',') {
+                targets.push(std::mem::take(&mut cur).join(" "));
             }
         } else if !cur.is_empty() {
-            targets.push(cur.join(" "));
-            cur.clear();
+            targets.push(std::mem::take(&mut cur).join(" "));
         }
     }
     if !cur.is_empty() {
@@ -1279,24 +1101,18 @@ fn extract_capitalized_targets(tail: &str) -> Vec<String> {
 
 fn extract_numeric_constraint(clause: &str) -> Option<(f64, String, bool)> {
     let low = clause.to_ascii_lowercase();
-    let (marker, is_floor) = if let Some(pos) = low.find("below $") {
-        (pos + 6, true)
-    } else if let Some(pos) = low.find("under $") {
-        (pos + 6, true)
-    } else if let Some(pos) = low.find("less than $") {
-        (pos + 10, true)
-    } else if let Some(pos) = low.find("sub-$") {
-        (pos + 4, true)
-    } else if let Some(pos) = low.find("minimum $") {
-        (pos + 8, true)
-    } else if let Some(pos) = low.find("at least $") {
-        (pos + 9, true)
-    } else if let Some(pos) = low.find("above $") {
-        (pos + 6, false)
-    } else {
-        let pos = low.find("over $")?;
-        (pos + 5, false)
-    };
+    let (marker, is_floor) = [
+        ("below $", 6usize, true),
+        ("under $", 6, true),
+        ("less than $", 10, true),
+        ("sub-$", 4, true),
+        ("minimum $", 8, true),
+        ("at least $", 9, true),
+        ("above $", 6, false),
+        ("over $", 5, false),
+    ]
+    .into_iter()
+    .find_map(|(pat, adv, fl)| low.find(pat).map(|pos| (pos + adv, fl)))?;
 
     let sub = clause.get(marker..)?;
     let tok = sub
@@ -1304,16 +1120,17 @@ fn extract_numeric_constraint(clause: &str) -> Option<(f64, String, bool)> {
         .next()?;
     let val = parse_amount_token(tok)?;
     let tail_low = sub.to_ascii_lowercase();
-    let unit =
-        if tail_low.contains("/yr") || tail_low.contains("annual") || tail_low.contains("per year")
-        {
-            "usd/yr".to_string()
-        } else if tail_low.contains("/mo") || tail_low.contains("per month") {
-            "usd/mo".to_string()
-        } else {
-            "usd".to_string()
-        };
-    Some((val, unit, is_floor))
+    let unit = if ["/yr", "annual", "per year"]
+        .iter()
+        .any(|p| tail_low.contains(p))
+    {
+        "usd/yr"
+    } else if ["/mo", "per month"].iter().any(|p| tail_low.contains(p)) {
+        "usd/mo"
+    } else {
+        "usd"
+    };
+    Some((val, unit.to_string(), is_floor))
 }
 
 fn parse_amount_token(tok: &str) -> Option<f64> {
@@ -1330,8 +1147,13 @@ fn parse_amount_token(tok: &str) -> Option<f64> {
     } else {
         (without_period, 1.0)
     };
-    let clean: String = num_part.chars().filter(|&c| c != ',').collect();
-    clean.parse::<f64>().ok().map(|v| v * mult)
+    num_part
+        .chars()
+        .filter(|&c| c != ',')
+        .collect::<String>()
+        .parse::<f64>()
+        .ok()
+        .map(|v| v * mult)
 }
 
 fn extract_subject_terms(clause: &str) -> Vec<String> {
@@ -1360,85 +1182,65 @@ fn extract_subject_terms(clause: &str) -> Vec<String> {
     terms
 }
 
-// hardcode-scan: protocol (Vestige fixed 6-tool MCP protocol surface)
-const KNOWN_VESTIGE_ORDER_TOOLS: &[(&str, &str)] = &[
-    ("causal_walk", "causal_walk"),
-    ("causal walk", "causal_walk"),
-    ("precedent", "precedent"),
-    ("session", "session"),
-    ("curate", "curate"),
-    ("remember", "remember"),
-    ("recall", "recall"),
-];
-
 fn detect_vestige_tool_in_slice(slice_lower: &str) -> Option<&'static str> {
-    for &(needle, canonical) in KNOWN_VESTIGE_ORDER_TOOLS {
-        if contains_word_phrase(slice_lower, needle) {
-            return Some(canonical);
-        }
-    }
-    None
+    KNOWN_VESTIGE_ORDER_TOOLS
+        .iter()
+        .find_map(|&(needle, canonical)| {
+            contains_word_phrase(slice_lower, needle).then_some(canonical)
+        })
 }
 
 fn contains_word_phrase(hay_lower: &str, phrase: &str) -> bool {
     hay_lower.match_indices(phrase).any(|(abs, _)| {
-        let left_ok = hay_lower
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        !hay_lower
             .get(..abs)
             .and_then(|s| s.chars().next_back())
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        let right_ok = hay_lower
-            .get(abs + phrase.len()..)
-            .and_then(|s| s.chars().next())
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        left_ok && right_ok
+            .is_some_and(is_word)
+            && !hay_lower
+                .get(abs + phrase.len()..)
+                .and_then(|s| s.chars().next())
+                .is_some_and(is_word)
     })
 }
 
 fn push_unique_lower(vec: &mut Vec<String>, item: &str) {
     let clean = item.trim().to_ascii_lowercase();
-    if !clean.is_empty() && !vec.iter().any(|v| v == &clean) {
+    if !clean.is_empty() && !vec.contains(&clean) {
         vec.push(clean);
     }
 }
 
 fn parse_structured_tool_targets(rhs: &str) -> (Vec<String>, Vec<String>) {
-    let mut gated_tools = Vec::new();
-    let mut gated_shell_verbs = Vec::new();
-    let normalized = rhs.replace(" and ", ",");
-    for raw in normalized.split([',', ';']) {
-        let part = raw
-            .trim()
-            .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+    let (mut gated_tools, mut gated_shell_verbs) = (Vec::new(), Vec::new());
+    for raw in rhs.replace(" and ", ",").split([',', ';']) {
+        let part = raw.trim().trim_matches(['"', '\'', '`']);
         if part.is_empty() {
             continue;
         }
-        let low = part.to_ascii_lowercase();
-        if let Some(verb) = low.strip_prefix("shell:") {
-            let clean_verb = verb
-                .trim()
-                .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
-            push_unique_lower(&mut gated_shell_verbs, clean_verb);
+        if let Some(verb) = part.to_ascii_lowercase().strip_prefix("shell:") {
+            push_unique_lower(
+                &mut gated_shell_verbs,
+                verb.trim().trim_matches(['"', '\'', '`']),
+            );
             continue;
         }
         for tok in part.split_whitespace() {
             let t = tok
-                .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+                .trim_matches(['"', '\'', '`'])
                 .to_ascii_lowercase()
                 .replace('-', "_");
             match t.as_str() {
                 "explore" | "exploration" | "search" => {
-                    push_unique_lower(&mut gated_tools, "grep");
-                    push_unique_lower(&mut gated_tools, "glob");
+                    for g in ["grep", "glob"] {
+                        push_unique_lower(&mut gated_tools, g);
+                    }
                     for v in ["rg", "grep", "select-string", "findstr", "fd", "find"] {
                         push_unique_lower(&mut gated_shell_verbs, v);
                     }
                 }
-                "deploy" | "publish" => {
-                    push_unique_lower(&mut gated_shell_verbs, &t);
-                }
-                _ => {
-                    push_unique_lower(&mut gated_tools, &t);
-                }
+                "deploy" | "publish" => push_unique_lower(&mut gated_shell_verbs, &t),
+                _ => push_unique_lower(&mut gated_tools, &t),
             }
         }
     }
@@ -1446,128 +1248,89 @@ fn parse_structured_tool_targets(rhs: &str) -> (Vec<String>, Vec<String>) {
 }
 
 fn parse_natural_tool_order_targets(slice_lower: &str) -> (Vec<String>, Vec<String>) {
-    let mut tools = Vec::new();
-    let mut verbs = Vec::new();
-
-    if contains_word_phrase(slice_lower, "explore")
-        || contains_word_phrase(slice_lower, "exploring")
-        || contains_word_phrase(slice_lower, "exploration")
-        || contains_word_phrase(slice_lower, "search")
-        || contains_word_phrase(slice_lower, "searching")
-    {
-        push_unique_lower(&mut tools, "grep");
-        push_unique_lower(&mut tools, "glob");
-        for v in ["rg", "grep", "select-string", "findstr", "fd", "find"] {
-            push_unique_lower(&mut verbs, v);
-        }
-    }
-    if contains_word_phrase(slice_lower, "grep")
-        || contains_word_phrase(slice_lower, "grep_search")
-        || contains_word_phrase(slice_lower, "ripgrep")
-        || contains_word_phrase(slice_lower, "grepping")
-    {
-        push_unique_lower(&mut tools, "grep");
-        for v in ["rg", "grep", "select-string", "findstr"] {
-            push_unique_lower(&mut verbs, v);
-        }
-    }
-    if contains_word_phrase(slice_lower, "glob")
-        || contains_word_phrase(slice_lower, "find_by_name")
-    {
-        push_unique_lower(&mut tools, "glob");
-    }
-    if contains_word_phrase(slice_lower, "read")
-        || contains_word_phrase(slice_lower, "read_file")
-        || contains_word_phrase(slice_lower, "reading")
-        || contains_word_phrase(slice_lower, "view_file")
-    {
-        push_unique_lower(&mut tools, "read");
-    }
-    if contains_word_phrase(slice_lower, "edit")
-        || contains_word_phrase(slice_lower, "editing")
-        || contains_word_phrase(slice_lower, "edit_file")
-        || contains_word_phrase(slice_lower, "modify")
-        || contains_word_phrase(slice_lower, "modifying")
-        || contains_word_phrase(slice_lower, "write")
-        || contains_word_phrase(slice_lower, "writing")
-        || contains_word_phrase(slice_lower, "write_file")
-    {
-        push_unique_lower(&mut tools, "edit");
-        push_unique_lower(&mut tools, "write");
-    }
-    if contains_word_phrase(slice_lower, "deploy") || contains_word_phrase(slice_lower, "deploying")
-    {
-        push_unique_lower(&mut verbs, "deploy");
-    }
-    if contains_word_phrase(slice_lower, "publish")
-        || contains_word_phrase(slice_lower, "publishing")
-    {
-        push_unique_lower(&mut verbs, "publish");
-        push_unique_lower(&mut verbs, "npm publish");
-        push_unique_lower(&mut verbs, "cargo publish");
-    }
-    if contains_word_phrase(slice_lower, "git push") {
-        push_unique_lower(&mut verbs, "git push");
-    }
-    if contains_word_phrase(slice_lower, "git commit") {
-        push_unique_lower(&mut verbs, "git commit");
-    }
-    if contains_word_phrase(slice_lower, "select-string")
-        || contains_word_phrase(slice_lower, "select_string")
-    {
-        push_unique_lower(&mut verbs, "select-string");
-    }
-
-    (tools, verbs)
-}
-
-fn is_potential_tool_order_clause(low: &str) -> bool {
-    let mentions_vestige_tool = detect_vestige_tool_in_slice(low).is_some();
-    let has_order_cue = low.contains(" before ")
-        || low.contains(" without ")
-        || low.contains(" until ")
-        || low.contains(" unless ");
-    mentions_vestige_tool && has_order_cue
-}
-
-fn extract_natural_tool_order_rule(
-    memory_id: &str,
-    low: &str,
-    has_prohibition: bool,
-    scope: &str,
-    explicit_owner: bool,
-    created_at_ms: i64,
-    out: &mut Vec<CompiledRule>,
-) -> bool {
-    let has_requirement = has_prohibition
-        || low.contains("always ")
-        || low.contains("must ")
-        || low.contains("call ")
-        || low.contains("run ");
-    if !has_requirement {
-        return false;
-    }
-
-    let mut req_and_targets: Option<(&'static str, &str)> = None;
-    if let Some((left, right)) = low.split_once(" before ") {
-        if let Some(req) = detect_vestige_tool_in_slice(left)
-            && !has_prohibition
-        {
-            req_and_targets = Some((req, right));
-        } else if let Some(req) = detect_vestige_tool_in_slice(right) {
-            req_and_targets = Some((req, left));
-        }
-    } else {
-        for sep in [" without ", " until ", " unless "] {
-            if let Some((left, right)) = low.split_once(sep)
-                && let Some(req) = detect_vestige_tool_in_slice(right)
-            {
-                req_and_targets = Some((req, left));
-                break;
+    // hardcode-scan: protocol — canonical tool family and shell verb mappings for ToolOrder rules
+    const TARGET_GROUPS: &[(&[&str], &[&str], &[&str])] = &[
+        (
+            &["explore", "exploring", "exploration", "search", "searching"],
+            &["grep", "glob"],
+            &["rg", "grep", "select-string", "findstr", "fd", "find"],
+        ),
+        (
+            &["grep", "grep_search", "ripgrep", "grepping"],
+            &["grep"],
+            &["rg", "grep", "select-string", "findstr"],
+        ),
+        (&["glob", "find_by_name"], &["glob"], &[]),
+        (
+            &["read", "read_file", "reading", "view_file"],
+            &["read"],
+            &[],
+        ),
+        (
+            &[
+                "edit",
+                "editing",
+                "edit_file",
+                "modify",
+                "modifying",
+                "write",
+                "writing",
+                "write_file",
+            ],
+            &["edit", "write"],
+            &[],
+        ),
+        (&["deploy", "deploying"], &[], &["deploy"]),
+        (
+            &["publish", "publishing"],
+            &[],
+            &["publish", "npm publish", "cargo publish"],
+        ),
+        (&["git push"], &[], &["git push"]),
+        (&["git commit"], &[], &["git commit"]),
+        (&["select-string", "select_string"], &[], &["select-string"]),
+    ];
+    let (mut tools, mut verbs) = (Vec::new(), Vec::new());
+    for &(cues, t_list, v_list) in TARGET_GROUPS {
+        if cues.iter().any(|c| contains_word_phrase(slice_lower, c)) {
+            for t in t_list {
+                push_unique_lower(&mut tools, t);
+            }
+            for v in v_list {
+                push_unique_lower(&mut verbs, v);
             }
         }
     }
+    (tools, verbs)
+}
 
+fn extract_natural_tool_order_rule(
+    ctx: RuleCtx<'_>,
+    low: &str,
+    has_prohibition: bool,
+    out: &mut Vec<CompiledRule>,
+) -> bool {
+    if !has_prohibition
+        && !["always ", "must ", "call ", "run "]
+            .iter()
+            .any(|k| low.contains(k))
+    {
+        return false;
+    }
+    let req_and_targets = if let Some((left, right)) = low.split_once(" before ") {
+        if !has_prohibition && let Some(req) = detect_vestige_tool_in_slice(left) {
+            Some((req, right))
+        } else {
+            detect_vestige_tool_in_slice(right).map(|req| (req, left))
+        }
+    } else {
+        [" without ", " until ", " unless "]
+            .into_iter()
+            .find_map(|sep| {
+                low.split_once(sep)
+                    .and_then(|(l, r)| detect_vestige_tool_in_slice(r).map(|req| (req, l)))
+            })
+    };
     let Some((required_tool, target_slice)) = req_and_targets else {
         return false;
     };
@@ -1575,9 +1338,8 @@ fn extract_natural_tool_order_rule(
     if gated_tools.is_empty() && gated_shell_verbs.is_empty() {
         return false;
     }
-
-    out.push(make_rule(
-        memory_id,
+    ctx.push(
+        out,
         RuleSurface::ToolOrder,
         format!("Always call `{required_tool}` before gated operations"),
         CompiledPredicate::RequireToolBefore {
@@ -1585,38 +1347,18 @@ fn extract_natural_tool_order_rule(
             gated_tools,
             gated_shell_verbs,
         },
-        scope,
-        explicit_owner,
-        created_at_ms,
-    ));
+    );
     true
 }
 
 fn extract_natural_forbid_tool_rule(
-    memory_id: &str,
+    ctx: RuleCtx<'_>,
     clause: &str,
     low: &str,
-    scope: &str,
-    explicit_owner: bool,
-    created_at_ms: i64,
     out: &mut Vec<CompiledRule>,
 ) -> bool {
-    // Do not hijack quoted literal/command rules, path-prefix edit rules, or prose style rules.
-    if !extract_quoted_spans(clause).is_empty() {
-        return false;
-    }
-    let has_path_fragment = clause.split_whitespace().any(|tok| {
-        let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
-        (clean.contains('/') || clean.contains('\\') || clean.starts_with('.'))
-            && clean.len() >= 3
-            && !clean.starts_with("http")
-    });
-    if has_path_fragment {
-        return false;
-    }
-    // Extract target slice immediately after the direct prohibition phrase.
-    let mut target_slice: Option<&str> = None;
-    for lead in [
+    // hardcode-scan: closed-class — direct prohibition verb phrases for tool bans
+    const FORBID_LEADS: &[&str] = &[
         "never use ",
         "do not use ",
         "don't use ",
@@ -1630,21 +1372,31 @@ fn extract_natural_forbid_tool_rule(
         "must not ",
         "forbid ",
         "ban ",
-    ] {
-        if let Some(pos) = low.find(lead) {
-            let tail = low.get(pos + lead.len()..).unwrap_or("").trim();
-            if !tail.is_empty() {
-                target_slice = Some(tail);
-                break;
-            }
-        }
+    ];
+    if !extract_quoted_spans_with_offsets(clause).is_empty()
+        || clause.split_whitespace().any(|tok| {
+            let c = tok.trim_matches(['"', '\'', '`', ',', ';']);
+            (c.contains(['/', '\\']) || c.starts_with('.'))
+                && c.len() >= 3
+                && !c.starts_with("http")
+        })
+    {
+        return false;
     }
-    let Some(tail) = target_slice else {
+    let Some(tail) = FORBID_LEADS.iter().find_map(|lead| {
+        low.find(lead)
+            .and_then(|pos| low.get(pos + lead.len()..))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    }) else {
         return false;
     };
-    let head = tail.split_whitespace().next().unwrap_or("");
-    let head_clean = head.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-    let is_direct_tool_target = matches!(
+    let head_clean = tail
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    if !matches!(
         head_clean,
         "grep"
             | "grep_search"
@@ -1659,19 +1411,16 @@ fn extract_natural_forbid_tool_rule(
             | "read_file"
             | "edit_file"
             | "write_file"
-    );
-    if !is_direct_tool_target {
+    ) {
         return false;
     }
     let (tool_names, shell_verbs) = if head_clean == "rg" {
         (
-            vec!["grep".to_string()],
-            vec![
-                "rg".to_string(),
-                "grep".to_string(),
-                "select-string".to_string(),
-                "findstr".to_string(),
-            ],
+            vec!["grep".into()],
+            ["rg", "grep", "select-string", "findstr"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
         )
     } else {
         parse_natural_tool_order_targets(head_clean)
@@ -1679,17 +1428,14 @@ fn extract_natural_forbid_tool_rule(
     if tool_names.is_empty() && shell_verbs.is_empty() {
         return false;
     }
-    out.push(make_rule(
-        memory_id,
+    ctx.push(
+        out,
         RuleSurface::ToolOrder,
         format!("Never invoke `{head_clean}`"),
         CompiledPredicate::ForbidToolUse {
             tool_names,
             shell_verbs,
         },
-        scope,
-        explicit_owner,
-        created_at_ms,
-    ));
+    );
     true
 }

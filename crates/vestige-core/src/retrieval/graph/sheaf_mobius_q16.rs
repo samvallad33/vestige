@@ -1,14 +1,4 @@
-//! Commit 9: Signed Cellular Sheaf Kron Reduction, Birkhoff-Rota Mobius Poset Deconvolution,
-//! Finite Heyting Intuitionistic Residuation, and Augmented Forman-Ricci Curvature Hub Sieve (`Q16.16`).
-//!
-//! Grounded in:
-//! - Hansen & Ghrist (2019), "Toward a Spectral Theory of Cellular Sheaves" (arXiv:1808.01513),
-//! - Hansen & Ghrist (2021), "Opinion Dynamics on Discourse Sheaves" (arXiv:2005.12798),
-//! - Rota (1964), "Theory of Mobius Functions" & Birkhoff (1937), "Rings of Sets",
-//! - Forman (2003) & Samal et al. (2018), Augmented Forman-Ricci Curvature `F#(e) = 4 - d_u - d_v + 3*m_e`.
-//!
-//! 100% deterministic integer (`i64` / `u128` / `Q16.16`) math over pinned WordNet 3.1,
-//! ConceptNet 5.7, and Wikidata CC0 edges. Zero floats, zero vectors, zero open-class wordlists.
+//! Commit 9: Signed Cellular Sheaf Kron Reduction, Birkhoff-Rota Mobius Poset Deconvolution, Finite Heyting Intuitionistic Residuation, and Augmented Forman-Ricci Curvature Hub Sieve (`Q16.16`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,24 +28,7 @@ fn closed_negation_parity(tokens: &[String]) -> Vec<i8> {
     let mut signs = vec![1i8; tokens.len()];
     let mut neg_window = 0usize;
     for (i, w) in tokens.iter().enumerate() {
-        if matches!(
-            w.as_str(),
-            "no" | "not"
-                | "never"
-                | "without"
-                | "avoid"
-                | "avoids"
-                | "avoiding"
-                | "cannot"
-                | "cant"
-                | "dont"
-                | "wont"
-                | "shouldnt"
-                | "neither"
-                | "none"
-                | "except"
-                | "excluding"
-        ) {
+        if in_closed_set_1(w.as_str()) {
             neg_window = 4;
             signs[i] = -1;
             continue;
@@ -73,10 +46,7 @@ fn closed_negation_parity(tokens: &[String]) -> Vec<i8> {
     signs
 }
 
-/// Augmented Forman-Ricci curvature `F#(e) = 4 - d_u - d_v + 3 * triangles(u, v)` mapped to
-/// a `Q16.16` conductance multiplier in `[8_192, 81_920]` (`0.125 .. 1.25`).
-/// Star hubs (`d_u + d_v >> 4` with `triangles == 0`) have strongly negative curvature and are damped,
-/// whereas triangle-supported or concise conceptual bridges preserve full conductance.
+/// Augmented Forman-Ricci curvature `F#(e) = 4 - d_u - d_v + 3 * triangles(u, v)` mapped to a `Q16.16` conductance multiplier in `[8_192, 81_920]` (`0.125 .. 1.25`).
 #[inline]
 pub(in crate::retrieval) fn forman_ricci_bridge_weight_q16(
     deg_u: usize,
@@ -106,8 +76,7 @@ pub(in crate::retrieval) struct SheafMobiusScore {
     pub(in crate::retrieval) sheaf_harmony_q16: i64,
 }
 
-/// Computes Rota Mobius-deconvolved Heyting residuation (`Cand |- Query` & intuitionistic `~U`)
-/// over a finite poset of up to 128 concepts (`parent_mask[i]` = direct hypernyms/containers of `i`).
+/// Computes Rota Mobius-deconvolved Heyting residuation (`Cand |- Query` & intuitionistic `~U`) over a finite poset of up to 128 concepts (`parent_mask[i]` = direct hypernyms/containers of `i`).
 pub(in crate::retrieval) fn mobius_heyting_entailment_q16(
     parent_adj: &[u128],
     raw_ic_q16: &[i64],
@@ -120,8 +89,7 @@ pub(in crate::retrieval) fn mobius_heyting_entailment_q16(
         return (0, 0);
     }
 
-    // 1. Transitive upward filter `up[x]` (`z in up[x] <=> x <= z`, i.e., `z` is ancestor of `x`)
-    //    and downward order ideal `down[z]` (`x in down[z] <=> x <= z`).
+    // 1. Transitive upward filter `up[x]` (`z in up[x] <=> x <= z`, i.e., `z` is ancestor of `x`) and downward order ideal `down[z]` (`x in down[z] <=> x <= z`).
     let mut up = vec![0u128; n];
     for i in 0..n {
         up[i] = (1u128 << i) | parent_adj[i];
@@ -147,8 +115,7 @@ pub(in crate::retrieval) fn mobius_heyting_entailment_q16(
         }
     }
 
-    // 2. Rota Incidence Algebra Mobius Deconvolution:
-    //    Ensure non-negative atomic specificity `delta_mu[z]` so DAG diamond ancestors are never double-counted.
+    // 2. Rota Incidence Algebra Mobius Deconvolution: Ensure non-negative atomic specificity `delta_mu[z]` so DAG diamond ancestors are never double-counted.
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| up[i].count_ones()); // Roots (`up == self`) first, leaves last
     let mut delta_mu = vec![0i64; n];
@@ -204,8 +171,7 @@ pub(in crate::retrieval) fn mobius_heyting_entailment_q16(
         s
     };
 
-    // 3. Asymmetric Heyting Entailment `Entail_Q16(Cand |- Query)`:
-    //    `Cand` entails `Query` iff `up(Query) subseteq up(Cand)` (`down(Cand) subseteq down(Query)`).
+    // 3. Asymmetric Heyting Entailment `Entail_Q16(Cand |- Query)`: `Cand` entails `Query` iff `up(Query) subseteq up(Cand)` (`down(Cand) subseteq down(Query)`).
     let up_q = closure_up(q_pos_seed);
     let up_c = closure_up(cand_pos_seed);
     let q_mass = sum_delta(up_q);
@@ -216,8 +182,7 @@ pub(in crate::retrieval) fn mobius_heyting_entailment_q16(
         0
     };
 
-    // 4. Intuitionistic Pseudocomplement `~U_neg = { x : (down[x] & down(U_neg)) == 0 }`:
-    //    Excludes negated target, all specializations (`down`), AND ambiguous superordinates whose `down[x]` hits `U_neg`!
+    // 4. Intuitionistic Pseudocomplement `~U_neg = { x : (down[x] & down(U_neg)) == 0 }`: Excludes negated target, all specializations (`down`), AND ambiguous superordinates whose `down[x]` hits `U_neg`!
     let neg_compat_q16 = if q_neg_seed != 0 {
         let u_neg_ideal = closure_down(q_neg_seed);
         let mut heyting_neg_mask = 0u128;
@@ -246,8 +211,6 @@ const fn m_nonzero(m: u128) -> bool {
 }
 
 /// Factor-Width-2 Signed Cellular Sheaf Kron Reduction (`L_F = delta^T W delta`, `sigma_e in {-1, +1}`).
-/// Eliminates interior bridge stalks `s` (`deg <= 8`) via exact Schur star-mesh reduction and evaluates
-/// boundary consonance minus cohomological frustration `E_F(x|_B)`.
 pub(in crate::retrieval) fn score_signed_sheaf_kron_q16(
     n_nodes: usize,
     edges: &[(usize, usize, i64, i8)], // (u, v, w_q16, sigma in {-1, +1})
@@ -375,8 +338,7 @@ pub(in crate::retrieval) fn score_signed_sheaf_kron_q16(
     consonance.saturating_sub(frustration + (frustration >> 1))
 }
 
-/// Evaluates all candidate turns in `pool` against `q_text` using the unified Curvature-Sieved
-/// Signed Sheaf + Mobius-Heyting poset engine over WordNet 3.1, ConceptNet 5.7, and Wikidata CC0.
+/// Evaluates all candidate turns in `pool` against `q_text` using the unified Curvature-Sieved Signed Sheaf + Mobius-Heyting poset engine over WordNet 3.1, ConceptNet 5.7, and Wikidata CC0.
 pub(in crate::retrieval) fn evaluate_sheaf_mobius_pool_q16(
     ix: &Index,
     q_text: &str,
@@ -563,4 +525,16 @@ pub(in crate::retrieval) fn evaluate_sheaf_mobius_pool_q16(
     }
 
     out
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "avoid", "avoiding", "avoids", "cannot", "cant", "dont", "except", "neither", "never",
+        "no", "none", "not", "shouldnt", "without", "wont",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["excluding"];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }

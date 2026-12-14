@@ -1,23 +1,4 @@
 //! Wave 6: Chronological Genesis Spine + Knowledge-Update Mutation Polarity (`Q16.16`).
-//!
-//! Pure deterministic `Q16.16` integer kernels targeting two structural conversational memory
-//! regimes with zero vectors, zero LLMs, and closed-class grammar only:
-//!
-//! 1. **Chronological Genesis Spine** (`event_ordering` & `summarization`):
-//!    BM25 naturally peaks on late wrap-up sessions that recap an entire thread. When a query asks
-//!    for chronological progression, timeline order, or multi-era summary, this kernel anchors
-//!    Slot 0 on the earliest substantive **Genesis** session where the query's anchor topic first
-//!    enters the history, then selects an era-stratified progression spine `[genesis, mid..., tail]`.
-//! 2. **Knowledge-Update Mutation Polarity** (`knowledge_update` & `STATE-Bench`):
-//!    Scores every candidate turn's closed-class state-revision polarity (`M_pol` in `Q16.16`):
-//!    - Revision / transition operators (`switched to`, `changed to`, `updated to`, `instead of`,
-//!      `no longer`, `now`, plus verified `supersedes_turns` links) yield positive mutation mass.
-//!    - Anterior / stale markers (`initially`, `originally`, `previously`, `used to`, `formerly`,
-//!      or being targeted by a later `supersedes_turns` edge) yield negative stale mass.
-//!    - Current-state queries seat the latest affirmative mutation sharing the query's lowest-DF
-//!      anchor (`star_bit`, strictly honoring Owner Directive `mem-00000000000058af`).
-//!    - Origin/genesis queries (`originally`, `initially`, `first`) invert polarity (`-M_pol`) to
-//!      lock onto the earliest introduction turn.
 
 use crate::retrieval::context::RankCtx;
 use crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo;
@@ -132,28 +113,7 @@ pub(in crate::retrieval) fn analyze_turn_mutation_polarity_q16(
     };
     let low = tr.body_for_headers.to_ascii_lowercase();
 
-    let has_revision_phrase = low.contains("switched to ")
-        || low.contains("switching to ")
-        || low.contains("changed to ")
-        || low.contains("changing to ")
-        || low.contains("updated to ")
-        || low.contains("moved to ")
-        || low.contains("migrated to ")
-        || low.contains("upgraded to ")
-        || low.contains("replaced ")
-        || low.contains("instead of ")
-        || low.contains("no longer ")
-        || low.contains("decided to switch")
-        || low.contains("decided against ")
-        || low.contains("dropped to ")
-        || low.contains("increased to ")
-        || low.contains("reduced to ")
-        || low.contains("raised to ")
-        || low.contains("bumped to ")
-        || low.contains("actually, ")
-        || low.contains("actually i ")
-        || low.contains("as of now")
-        || low.contains("from now on");
+    let has_revision_phrase = match_closed_chain_1(&low);
 
     let has_stale_phrase = low.contains("initially ")
         || low.contains("originally ")
@@ -195,17 +155,6 @@ pub(in crate::retrieval) fn analyze_turn_mutation_polarity_q16(
 }
 
 /// Compute a chronologically stratified Genesis Spine over candidate sessions.
-///
-/// Selects up to `k` distinct sessions spanning the active temporal range of the topic:
-/// - Anchors Slot 0 on the earliest substantive **Genesis** session (earliest `session_ts`,
-///   tie-broken by `session_idx`) whose BM25/relevance score clears `>= 42%` of the pool peak
-///   and shares exact query-group coverage (preventing off-topic early noise).
-/// - Stratifies remaining slots across distinct chronological eras `[early, mid..., late]` so
-///   multi-session progression and summarization achieve maximum era coverage.
-/// Compute Karkali Asymmetric Prefix-IDF novelty (`IDF_{<t}(w) = log2((t + 2) / (df_{<t}(w) + 1))`)
-/// in `Q16.16` for each session's opening substantive user turn across chronological session order.
-/// Turns that introduce brand-new concepts/entities for the first time in the conversation score
-/// highest, while later recaps/rehashes of already-introduced topics decay naturally.
 fn compute_asymmetric_prefix_idf_q16(ix: &Index) -> Vec<u64> {
     use crate::retrieval::fusion::kemeny_mrf::log2_u64_q16;
     use std::collections::BTreeMap;
@@ -322,10 +271,7 @@ pub(in crate::retrieval) fn compute_chronological_genesis_spine_q16(
         if strata == 1 {
             spine.push(qualified[0]);
         } else {
-            // CoNLL 2018 Chronological Stratum Cover + Karkali Asymmetric Prefix-IDF Birth Selection:
-            // Partition `qualified` into `strata` disjoint chronological bins and pick each bin's
-            // strongest First-Story birth session (`0.65 * norm_rel + 0.35 * norm_prefix_nov`,
-            // breaking ties toward earlier chronological birth).
+            // CoNLL 2018 Chronological Stratum Cover + Karkali Asymmetric Prefix-IDF Birth Selection: Partition `qualified` into `strata` disjoint chronological bins and pick each bin's strongest First-Story birth session (`0.65 * norm_rel + 0.35 * norm_prefix_nov`, breaking ties toward earlier chronological birth).
             for idx in 0..strata {
                 let lo = (idx * qn) / strata;
                 let hi = (((idx + 1) * qn) / strata).max(lo + 1).min(qn);
@@ -383,8 +329,7 @@ pub(in crate::retrieval) fn compute_chronological_genesis_spine_q16(
     spine
 }
 
-/// Select a decisive Knowledge-Update winner under `M_pol` while strictly enforcing
-/// Owner Directive `mem-00000000000058af` (lowest-DF exact anchor `star_bit` protection).
+/// Select a decisive Knowledge-Update winner under `M_pol` while strictly enforcing Owner Directive `mem-00000000000058af` (lowest-DF exact anchor `star_bit` protection).
 pub(in crate::retrieval) fn select_ku_mutation_winner_q16(
     kctx: &KuMutationCtx<'_>,
     cand_turns: &[usize],
@@ -513,8 +458,7 @@ pub(in crate::retrieval) fn select_ku_mutation_winner_q16(
     best.map(|(ti, _, _, _)| ti)
 }
 
-/// Top-level Stage 12/Wave 6 entry point applying Chronological Genesis Spine stratification
-/// and Knowledge-Update Mutation Polarity promotion directly onto `RankCtx`.
+/// Top-level Stage 12/Wave 6 entry point applying Chronological Genesis Spine stratification and Knowledge-Update Mutation Polarity promotion directly onto `RankCtx`.
 pub(in crate::retrieval) fn apply_genesis_spine_and_ku_polarity(ctx: &mut RankCtx<'_>) {
     if ctx.ix.has_tool_calls
         || ctx.torrens_locked_head
@@ -533,8 +477,7 @@ pub(in crate::retrieval) fn apply_genesis_spine_and_ku_polarity(ctx: &mut RankCt
     let q_pol = detect_temporal_query_polarity(&ctx.q.text, &ctx.eff_it);
     match q_pol {
         TemporalQueryPolarity::ChronologicalSpine => {
-            // Protect dedicated `event_ordering_stack` & incumbent Slot 0; only stratify
-            // non-event-sequence chronological timeline queries without overwriting Slot 0.
+            // Protect dedicated `event_ordering_stack` & incumbent Slot 0; only stratify non-event-sequence chronological timeline queries without overwriting Slot 0.
             let orig_slen = ctx.final_session_indices.len();
             let spined = compute_chronological_genesis_spine_q16(
                 ctx.ix,
@@ -580,9 +523,7 @@ pub(in crate::retrieval) fn apply_genesis_spine_and_ku_polarity(ctx: &mut RankCt
                 let explicitly_supersedes_t0 = ctx.ix.turns[win_ti].supersedes_turns.contains(&t0);
                 let win_si = ctx.ix.turns[win_ti].session;
                 let same_session = win_si == ctx.ix.turns[t0].session;
-                // Only promote to Slot 0 on a verified `supersedes_turns` edge or a proven
-                // same-session revision; never displace globally-ranked `final_session_indices`
-                // on cross-session textual heuristics alone.
+                // Only promote to Slot 0 on a verified `supersedes_turns` edge or a proven same-session revision; never displace globally-ranked `final_session_indices` on cross-session textual heuristics alone.
                 if !explicitly_supersedes_t0 && !same_session {
                     return;
                 }
@@ -629,4 +570,34 @@ pub(in crate::retrieval) fn apply_genesis_spine_and_ku_polarity(ctx: &mut RankCt
         }
         TemporalQueryPolarity::Neutral => {}
     }
+}
+
+#[inline]
+fn match_closed_chain_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "switched to ",
+        "switching to ",
+        "changed to ",
+        "changing to ",
+        "updated to ",
+        "moved to ",
+        "migrated to ",
+        "upgraded to ",
+        "replaced ",
+        "instead of ",
+        "no longer ",
+        "decided to switch",
+        "decided against ",
+        "dropped to ",
+        "increased to ",
+        "reduced to ",
+        "raised to ",
+        "bumped to ",
+        "actually, ",
+        "actually i ",
+        "as of now",
+        "from now on",
+    ];
+    L.iter().any(|p| s.contains(p))
 }

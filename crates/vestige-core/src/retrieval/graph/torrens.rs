@@ -1,22 +1,4 @@
-//! Wave 19 (#746) Torrens Live Title Register + Functional Multi-Hop Chain Deduction
-//! + Physical Conservation-of-Possession Spatial Automaton.
-//!
-//! Pure integer (`u64` / `Q16.16`, zero `f32`/`f64` floats) and pure closed-class
-//! English syntax (zero open-class word lists).
-//!
-//! 1. **Torrens Functional Key Supersession (#746)**:
-//!    Indexes single-sentence relational assertions (`(Subject, Predicate) -> Value`)
-//!    into a live title register. When a later turn updates the same `(Subject, Predicate)`
-//!    key with a new value, the prior record is marked superseded (`torrens_superseded`),
-//!    eliminating outdated branches before multi-hop traversal regardless of entity frequency.
-//! 2. **Multi-Hop Functional Chain Deduction (`k = 1..=5`)**:
-//!    Walks live Torrens titles `E_0 -> E_1 -> ... -> E_m` in `Q16.16` fixed-point,
-//!    scoring predicate alignment via stems, WordNet definitions/lemmas, and ConceptNet,
-//!    returning the chain ordered `[Terminus, ..., Anchor]` so the answer turn seats first.
-//! 3. **Conservation-of-Possession Spatial Automaton**:
-//!    Tracks `<Agent> ... to the <Place>` movement and `<Agent> ... the <Object>` possession
-//!    parity across turns to resolve 2-hop (`Where is X?`) and 3-hop (`Where was X before Y?`)
-//!    state trajectories deterministically.
+//! Wave 19 (#746) Torrens Live Title Register + Functional Multi-Hop Chain Deduction + Physical Conservation-of-Possession Spatial Automaton.
 
 use std::collections::BTreeMap;
 
@@ -35,8 +17,7 @@ pub(in crate::retrieval) struct TorrensRecord {
     pub(in crate::retrieval) val_phrase: String,
 }
 
-/// Pre-indexed closed-class spatial movement, compass relation, ditransitive transfer,
-/// or transitive object interaction event.
+/// Pre-indexed closed-class spatial movement, compass relation, ditransitive transfer, or transitive object interaction event.
 #[derive(Clone, Debug)]
 pub(in crate::retrieval) enum SpatialEvent {
     Move {
@@ -92,8 +73,7 @@ pub(in crate::retrieval) fn strip_leading_ordinal(text: &str) -> &str {
     trimmed
 }
 
-/// Collapse closing quotes right before possessive `'s` (`"\"Free as a Bird\"'s"` -> `"\"Free as a Bird's\""`)
-/// so multi-word quoted titles retain Saxon genitive attachment.
+/// Collapse closing quotes right before possessive `'s` (`"\"Free as a Bird\"'s"` -> `"\"Free as a Bird's\""`) so multi-word quoted titles retain Saxon genitive attachment.
 fn normalize_quote_possessive(s: &str) -> String {
     if !s.contains('"') && !s.contains('”') {
         return s.to_string();
@@ -111,8 +91,7 @@ fn cased_word_tokens(s: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Closed-class derivational suffix stripping (`citizenship` -> `citizen`, `education` -> `educ`)
-/// followed by inflectional `stem`.
+/// Closed-class derivational suffix stripping (`citizenship` -> `citizen`, `education` -> `educ`) followed by inflectional `stem`.
 fn deriv_root(word: &str) -> String {
     let mut base = word;
     for suf in [
@@ -183,8 +162,7 @@ pub(in crate::retrieval) fn parse_torrens_sentence(
         return None;
     }
 
-    // Find rightmost relational pivot leaving 1..=8 value tokens on the right,
-    // refusing to split inside capitalized proper names like `"Olga of Kiev"`.
+    // Find rightmost relational pivot leaving 1..=8 value tokens on the right, refusing to split inside capitalized proper names like `"Olga of Kiev"`.
     let n = cased.len();
     let mut split_idx: Option<usize> = None;
     let min_p = 2usize;
@@ -228,11 +206,7 @@ pub(in crate::retrieval) fn parse_torrens_sentence(
         None
     };
 
-    // Extract `(subj_phrase, pred_tokens)`:
-    // Form S: `<Subj>'s <pred...> is/was <Val>`
-    // Form A: `"The <pred...> of <Subj...> is/was <Val>"` (including nested-`of` proper spans)
-    // Form A-rel: `"The <pred...> where/which/that/whom <Subj...> [is/was <verb...>] is/was <Val>"`
-    // Form B: `"<Subj...> is/was/verbs <pred...> to/of/in/as/by/for <Val>"`
+    // Extract `(subj_phrase, pred_tokens)`: Form S: `<Subj>'s <pred...> is/was <Val>` Form A: `"The <pred...> of <Subj...> is/was <Val>"` (including nested-`of` proper spans) Form A-rel: `"The <pred...> where/which/that/whom <Subj...> [is/was <verb...>] is/was <Val>"` Form B: `"<Subj...> is/was/verbs <pred...> to/of/in/as/by/for <Val>"`
     let (subj_tokens, pred_tokens_raw): (Vec<String>, Vec<String>) = if let Some(s_idx) = saxon_idx
     {
         let mut subj_vec = prefix_low[..=s_idx].to_vec();
@@ -285,8 +259,7 @@ pub(in crate::retrieval) fn parse_torrens_sentence(
             }
             (subj_vec, pred_vec)
         } else {
-            // Check double-`of` functional container (`"The country of citizenship of X is Y"`):
-            // `subj` sits after the last lowercase `"of"` before proper entity `X`.
+            // Check double-`of` functional container (`"The country of citizenship of X is Y"`): `subj` sits after the last lowercase `"of"` before proper entity `X`.
             let second_of = ((of_pos + 1)..p)
                 .rfind(|&idx| prefix_low[idx] == "of" && !starts_upper(prefix_cased[idx - 1]));
             let split_of = second_of.unwrap_or(of_pos);
@@ -330,8 +303,7 @@ pub(in crate::retrieval) fn parse_torrens_sentence(
         }
         (subj_slice.to_vec(), pred_vec)
     } else {
-        // Find the first copula/auxiliary in Form B (`is`, `was`, `are`, `were`, `has`, `had`) first,
-        // falling back to capitalized-to-lowercase verb boundary (`"Olga of Kiev died in the city of"`).
+        // Find the first copula/auxiliary in Form B (`is`, `was`, `are`, `were`, `has`, `had`) first, falling back to capitalized-to-lowercase verb boundary (`"Olga of Kiev died in the city of"`).
         let mut verb_pos: Option<usize> = (1..p).find(|&idx| {
             matches!(
                 prefix_low[idx].as_str(),
@@ -425,9 +397,7 @@ pub(in crate::retrieval) fn parse_torrens_sentence(
 
     let subj_phrase = subj_tokens.join(" ");
     let val_phrase = val_slice.join(" ");
-    // Canonicalize functional key via multi-word/single-word WordNet primary synset when unambiguous
-    // (`chief executive officer` == `ceo`, `citizenship` -> `citizen` via `deriv_root`), dropping
-    // leading container nouns in `"country of citizenship"` so updates collide cleanly at 262k scale.
+    // Canonicalize functional key via multi-word/single-word WordNet primary synset when unambiguous (`chief executive officer` == `ceo`, `citizenship` -> `citizen` via `deriv_root`), dropping leading container nouns in `"country of citizenship"` so updates collide cleanly at 262k scale.
     let pred_joined = pred_raw
         .iter()
         .filter(|w| *w != "of" && *w != "in")
@@ -468,8 +438,7 @@ pub(in crate::retrieval) fn parse_torrens_sentence(
     })
 }
 
-/// Extract closed-class `<CapAgent> ... to the <Place>`, `<CapAgent> ... the <Obj>`,
-/// `"The <X> is <cardinal_dir> of the <Y>"`, and `<Cap1> <verb> the <Obj> to <Cap2>` events.
+/// Extract closed-class `<CapAgent> ... to the <Place>`, `<CapAgent> ... the <Obj>`, `"The <X> is <cardinal_dir> of the <Y>"`, and `<Cap1> <verb> the <Obj> to <Cap2>` events.
 fn extract_spatial_events(raw_prose: &str, turn: usize, out: &mut Vec<SpatialEvent>) {
     for raw_sent in raw_prose.split(['.', '!', '?', '\n']) {
         let sent = strip_leading_ordinal(raw_sent).trim();
@@ -506,32 +475,7 @@ fn extract_spatial_events(raw_prose: &str, turn: usize, out: &mut Vec<SpatialEve
         if !starts_upper(cased[0]) || cased[0].len() < 3 {
             continue;
         }
-        if matches!(
-            low0.as_str(),
-            "the"
-                | "this"
-                | "that"
-                | "these"
-                | "those"
-                | "there"
-                | "here"
-                | "when"
-                | "where"
-                | "what"
-                | "who"
-                | "why"
-                | "how"
-                | "she"
-                | "they"
-                | "his"
-                | "her"
-                | "our"
-                | "but"
-                | "and"
-                | "then"
-                | "after"
-                | "before"
-        ) {
+        if in_closed_set_1(low0.as_str()) {
             continue;
         }
 
@@ -721,8 +665,7 @@ pub(in crate::retrieval) fn build_torrens_and_spatial_index(
     (records, torrens_superseded, spatial_events)
 }
 
-/// Score alignment in Q16.16 between a live Torrens record's predicate and remaining query relation cues,
-/// returning `(score_q16, newly_consumed_stem_mask)`.
+/// Score alignment in Q16.16 between a live Torrens record's predicate and remaining query relation cues, returning `(score_q16, newly_consumed_stem_mask)`.
 fn score_predicate_match_masked_q16(
     rec: &TorrensRecord,
     q_stems: &[String],
@@ -847,9 +790,7 @@ fn score_predicate_match_masked_q16(
     (score.saturating_add(exp_bonus), new_mask)
 }
 
-/// Deduce a multi-hop functional chain (`k = 2..=5` live Torrens hops) for relational WH-queries
-/// via bounded beam lookahead (`<= 24` states per hop), returning `([ti_terminus, ..., ti_anchor], matched_cues)`
-/// so the final answer turn seats at Slot 0 even across unlexicalized intermediate bridges.
+/// Deduce a multi-hop functional chain (`k = 2..=5` live Torrens hops) for relational WH-queries via bounded beam lookahead (`<= 24` states per hop), returning `([ti_terminus, ..., ti_anchor], matched_cues)` so the final answer turn seats at Slot 0 even across unlexicalized intermediate bridges.
 pub(in crate::retrieval) fn resolve_torrens_chain_q16(
     ix: &Index,
     q_text: &str,
@@ -1009,33 +950,7 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(
         if w.len() < 3 || seed_toks.contains(&w) {
             continue;
         }
-        if matches!(
-            w,
-            "what"
-                | "which"
-                | "who"
-                | "where"
-                | "when"
-                | "the"
-                | "was"
-                | "were"
-                | "are"
-                | "did"
-                | "does"
-                | "for"
-                | "with"
-                | "from"
-                | "that"
-                | "associated"
-                | "serves"
-                | "name"
-                | "known"
-                | "current"
-                | "hold"
-                | "holds"
-                | "pertain"
-                | "belongs"
-        ) {
+        if in_closed_set_2(w) {
             continue;
         }
         let st = deriv_root(w);
@@ -1196,8 +1111,7 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(
                     && st.first_hop_matched
                     && fwd_degree == 1
                 {
-                    // Idiomatic terminal relation (`"breathe his last"`, `"pass away"`) where Hop 0
-                    // locked a proper entity + explicit cue and the intermediate entity has a unique live fact.
+                    // Idiomatic terminal relation (`"breathe his last"`, `"pass away"`) where Hop 0 locked a proper entity + explicit cue and the intermediate entity has a unique live fact.
                     Q16 >> 1
                 } else {
                     raw_hop_sc
@@ -1224,10 +1138,7 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(
                     st.first_hop_matched
                 };
 
-                // A multi-hop candidate (`len >= 2`) is admissible as a terminal answer ONLY when
-                // its final hop matched an explicit query/ontology target (`hop_sc >= (Q16 >> 1)`)
-                // and consumed a new query cue (`cues > prev_cues`, preventing overshoot past an already-solved target)
-                // or is the unique 2-hop idiomatic target (`hop == 1 && fwd_degree == 1`).
+                // A multi-hop candidate (`len >= 2`) is admissible as a terminal answer ONLY when its final hop matched an explicit query/ontology target (`hop_sc >= (Q16 >> 1)`) and consumed a new query cue (`cues > prev_cues`, preventing overshoot past an already-solved target) or is the unique 2-hop idiomatic target (`hop == 1 && fwd_degree == 1`).
                 let solved_new_cue =
                     cues > prev_cues || (hop == 1 && next_first_matched && fwd_degree == 1);
                 if next_turns.len() >= 2
@@ -1289,9 +1200,7 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(
     (chain_turns, best_cues)
 }
 
-/// Resolve 1-hop (`Where is Mary?`), 2-hop (`Where is the X?`), 3-hop (`Where was the X before the Y?`),
-/// cardinal compass (`What is <dir> of the <Y>?` / `What is the <X> <dir> of?`), and trivalent transfer
-/// (`Who did <A> <v> the <O> to?` / `What did <A> <v> to <B>?` / `Who <v> the <O>?`) state queries.
+/// Resolve 1-hop (`Where is Mary?`), 2-hop (`Where is the X?`), 3-hop (`Where was the X before the Y?`), cardinal compass (`What is <dir> of the <Y>?` / `What is the <X> <dir> of?`), and trivalent transfer (`Who did <A> <v> the <O> to?` / `What did <A> <v> to <B>?` / `Who <v> the <O>?`) state queries.
 pub(in crate::retrieval) fn resolve_spatial_possession(
     ix: &Index,
     q_text: &str,
@@ -1602,4 +1511,27 @@ pub(in crate::retrieval) fn resolve_spatial_possession(
     } else {
         Vec::new()
     }
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "after", "and", "before", "but", "her", "here", "his", "how", "our", "she", "that", "the",
+        "then", "there", "these", "they", "this", "those", "what", "when", "where", "who", "why",
+    ];
+    S.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn in_closed_set_2(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "are", "belongs", "current", "did", "does", "for", "from", "hold", "holds", "known",
+        "name", "pertain", "serves", "that", "the", "was", "were", "what", "when", "where",
+        "which", "who", "with",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["associated"];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }

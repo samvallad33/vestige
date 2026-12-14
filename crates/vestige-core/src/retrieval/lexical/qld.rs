@@ -1,11 +1,4 @@
-//! #821: Integer Query Likelihood with Dirichlet Prior Smoothing (Zhai & Lafferty 2001)
-//! in pure Q16.16 fixed-point integer arithmetic. Zero floats, zero open-class word lists.
-//!
-//! Standard Dirichlet-smoothed log-likelihood ratio over matched query terms:
-//!   score(D, Q) = sum_{q in Q \cap D} w_q * log2(1 + tf(q, D) / (mu * P(q | C)))
-//!               * shrinkage(dl, mu)
-//! where `P(q | C)` is estimated from corpus `df(q) / (N * avdl)`, and every
-//! logarithm uses exact integer-seeded `crate::retrieval::lexical::dph::log2_q16`.
+//! #821: Integer Query Likelihood with Dirichlet Prior Smoothing (Zhai & Lafferty 2001) in pure Q16.16 fixed-point integer arithmetic.
 
 use crate::retrieval::lexical::dph::{Q16, log2_q16};
 
@@ -28,8 +21,7 @@ pub(in crate::retrieval) struct QldBagInput {
     pub n_docs: u64,
 }
 
-/// Compute Dirichlet log-likelihood term gain in Q16.16:
-///   `log2(1 + (tf * N * avdl) / (mu * df))`
+/// Compute Dirichlet log-likelihood term gain in Q16.16: `log2(1 + (tf * N * avdl) / (mu * df))`.
 #[inline]
 pub(in crate::retrieval) fn qld_term_q16(
     tf_q8: u64,
@@ -48,8 +40,7 @@ pub(in crate::retrieval) fn qld_term_q16(
     log2_q16(one_plus_q16).max(0) as u64
 }
 
-/// Compute Dirichlet log-likelihood over a bag's pure-integer Q8 inputs and apply
-/// Dirichlet document-length regularization in Q16.16. Zero floats anywhere in this module.
+/// Compute Dirichlet log-likelihood over a bag's pure-integer Q8 inputs and apply Dirichlet document-length regularization in Q16.16.
 pub(in crate::retrieval) fn qld_score_q16(
     bag: &QldBagInput,
     terms: &[QldTermInput],

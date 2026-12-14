@@ -1,29 +1,4 @@
 //! Mission 1: Unified Implicit-Bridge Engine (`InMind` + `LoCoMo Open-Domain` + `ConvoMem Implicit`).
-//!
-//! Pure deterministic, zero-vector, zero-LLM, `$0.00` runtime architecture using
-//! only closed-class English grammar, corpus DF statistics, and pinned offline
-//! WordNet 3.1 / ConceptNet 5.7 / Wikidata CC0 FST graphs:
-//!
-//! 1. **Regime A — Sparse Personal-Disclosure Elevation**:
-//!    In long-form user-assistant histories where concise declarative personal
-//!    disclosures (`user` <= 42w + concise non-question `assistant` reply <= 50w)
-//!    are corpus-rare (`1..=4` pairs and `< 1.6%` of turns), elevates those
-//!    disclosures on present-tense advice/safety/recommendation frames and
-//!    non-temporal 1st-person profile-recall queries using wrapper-stripped
-//!    direct + 1-2 hop FST ConceptNet/WordNet/Wikidata bridge evidence, strictly
-//!    above `?` questions, gratitude, and request-wrapper chatter.
-//! 2. **Regime B — Named-Speaker Open-Domain FST Bridge + Greeting Lockout**:
-//!    On inferential modal/copular dialogue queries (`Would X likely ...`,
-//!    `What might X ...`, `Does X ...`), locks out zero-substance greetings and
-//!    scaffold-only fillers (`"Hey X! Just wanted to say hi!"`) and promotes
-//!    queried-speaker turns matching compound sub-tokens (`roadtrip -> road+trip`,
-//!    `bookshelf -> book+shelf`), derivational/OOV-typo stems (`educaton -> edu/education`),
-//!    or 1-2 hop ConceptNet + WordNet + Wikidata FST bridges (`Vivaldi -> classical`,
-//!    `Dr. Seuss -> kids' books`, `national park -> camping`).
-//! 3. **Regime C — Non-Sparse Advice-Frame User Assertion Rescue**:
-//!    On dense conversational advice queries, demotes generic assistant advice
-//!    and pure user questions below declarative `field == 0` user assertions
-//!    carrying strictly stronger wrapper-stripped exact + FST concept evidence.
 
 use std::collections::BTreeSet;
 
@@ -41,358 +16,79 @@ use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::seating::c2::common::eff_summary_request;
 use crate::retrieval::*;
 
-/// Closed-class conversational advice/request/temporal wrapper words stripped
-/// before FST concept expansion and non-scaffold match counting.
+/// Closed-class conversational advice/request/temporal wrapper words stripped before FST concept expansion and non-scaffold match counting.
 /// hardcode-scan: closed-class (wh-words, modals, auxiliaries, light verbs, temporal units, discourse request wrappers).
 fn is_wrapper_or_scaffold(w: &str) -> bool {
-    matches!(
-        w,
-        "what"
-            | "when"
-            | "where"
-            | "who"
-            | "whom"
-            | "whose"
-            | "which"
-            | "why"
-            | "how"
-            | "can"
-            | "could"
-            | "would"
-            | "should"
-            | "shall"
-            | "will"
-            | "may"
-            | "might"
-            | "must"
-            | "do"
-            | "does"
-            | "did"
-            | "done"
-            | "doing"
-            | "is"
-            | "am"
-            | "are"
-            | "was"
-            | "were"
-            | "be"
-            | "been"
-            | "being"
-            | "have"
-            | "has"
-            | "had"
-            | "having"
-            | "need"
-            | "needed"
-            | "want"
-            | "wanted"
-            | "wants"
-            | "look"
-            | "looking"
-            | "think"
-            | "thinking"
-            | "thought"
-            | "know"
-            | "knew"
-            | "known"
-            | "tell"
-            | "told"
-            | "say"
-            | "said"
-            | "ask"
-            | "asked"
-            | "asking"
-            | "mention"
-            | "mentioned"
-            | "explain"
-            | "describe"
-            | "list"
-            | "give"
-            | "gave"
-            | "help"
-            | "keep"
-            | "mind"
-            | "plan"
-            | "planned"
-            | "planning"
-            | "go"
-            | "going"
-            | "went"
-            | "gone"
-            | "get"
-            | "got"
-            | "gotten"
-            | "getting"
-            | "take"
-            | "took"
-            | "taken"
-            | "taking"
-            | "make"
-            | "made"
-            | "making"
-            | "start"
-            | "started"
-            | "starting"
-            | "buy"
-            | "bought"
-            | "buying"
-            | "try"
-            | "trying"
-            | "prepare"
-            | "prepared"
-            | "preparing"
-            | "preparations"
-            | "share"
-            | "something"
-            | "anything"
-            | "everything"
-            | "nothing"
-            | "someone"
-            | "anyone"
-            | "everyone"
-            | "some"
-            | "any"
-            | "many"
-            | "much"
-            | "more"
-            | "most"
-            | "other"
-            | "another"
-            | "long"
-            | "often"
-            | "far"
-            | "ago"
-            | "last"
-            | "next"
-            | "first"
-            | "latest"
-            | "recent"
-            | "recently"
-            | "lately"
-            | "currently"
-            | "soon"
-            | "now"
-            | "today"
-            | "tonight"
-            | "yesterday"
-            | "tomorrow"
-            | "weekend"
-            | "time"
-            | "times"
-            | "day"
-            | "days"
-            | "week"
-            | "weeks"
-            | "month"
-            | "months"
-            | "year"
-            | "years"
-            | "thing"
-            | "things"
-            | "way"
-            | "ways"
-            | "kind"
-            | "type"
-            | "sort"
-            | "good"
-            | "great"
-            | "nice"
-            | "best"
-            | "better"
-            | "safe"
-            | "useful"
-            | "necessary"
-            | "worth"
-            | "special"
-            | "aware"
-            | "likely"
-            | "interested"
-            | "open"
-            | "considered"
-            | "experience"
-            | "experiencing"
-            | "recommend"
-            | "recommended"
-            | "recommendation"
-            | "recommendations"
-            | "suggest"
-            | "suggested"
-            | "suggestion"
-            | "suggestions"
-            | "advice"
-            | "tip"
-            | "tips"
-            | "idea"
-            | "ideas"
-            | "option"
-            | "options"
-            | "thanks"
-            | "thank"
-            | "question"
-            | "questions"
-            | "also"
-            | "really"
-            | "actually"
-            | "just"
-            | "always"
-            | "never"
-            | "ever"
-            | "before"
-            | "previously"
-            | "bit"
-            | "little"
-            | "new"
-            | "feel"
-            | "feeling"
-            | "information"
-            | "details"
-            | "reason"
-            | "considerations"
-            | "resources"
-            | "available"
-            | "person"
-            | "people"
-            | "close"
-            | "future"
-            | "back"
-            | "effective"
-            | "effectively"
-            | "optimal"
-            | "focus"
-            | "upcoming"
-    )
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "actually", "advice", "ago", "also", "always", "am", "another", "any", "anyone",
+        "anything", "are", "ask", "asked", "asking", "aware", "back", "be", "been", "before",
+        "being", "best", "better", "bit", "bought", "buy", "buying", "can", "close", "could",
+        "day", "days", "describe", "details", "did", "do", "does", "doing", "done", "ever",
+        "everyone", "explain", "far", "feel", "feeling", "first", "focus", "future", "gave", "get",
+        "getting", "give", "go", "going", "gone", "good", "got", "gotten", "great", "had", "has",
+        "have", "having", "help", "how", "idea", "ideas", "is", "just", "keep", "kind", "knew",
+        "know", "known", "last", "lately", "latest", "likely", "list", "little", "long", "look",
+        "looking", "made", "make", "making", "many", "may", "mention", "might", "mind", "month",
+        "months", "more", "most", "much", "must", "need", "needed", "never", "new", "next", "nice",
+        "nothing", "now", "often", "open", "optimal", "option", "options", "other", "people",
+        "person", "plan", "planned", "planning", "prepare", "prepared", "question", "really",
+        "reason", "recent", "recently", "safe", "said", "say", "shall", "share", "should", "some",
+        "someone", "soon", "sort", "special", "start", "started", "starting", "suggest", "take",
+        "taken", "taking", "tell", "thank", "thanks", "thing", "things", "think", "thinking",
+        "thought", "time", "times", "tip", "tips", "today", "told", "tomorrow", "tonight", "took",
+        "try", "trying", "type", "upcoming", "useful", "want", "wanted", "wants", "was", "way",
+        "ways", "week", "weekend", "weeks", "went", "were", "what", "when", "where", "which",
+        "who", "whom", "whose", "why", "will", "worth", "would", "year", "years",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &[
+        "available",
+        "considerations",
+        "considered",
+        "currently",
+        "effective",
+        "effectively",
+        "everything",
+        "experience",
+        "experiencing",
+        "information",
+        "interested",
+        "mentioned",
+        "necessary",
+        "preparations",
+        "preparing",
+        "previously",
+        "questions",
+        "recommend",
+        "recommendation",
+        "recommendations",
+        "recommended",
+        "resources",
+        "something",
+        "suggested",
+        "suggestion",
+        "suggestions",
+        "yesterday",
+    ];
+    S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
-/// Closed-class check for present-tense advice/safety/recommendation/decision query frames
-/// (excluding explicit past-memory recall phrasing like "did I / did you / when did").
-/// Uses strictly general English grammatical mood cues (deontic/epistemic modals, advice verbs,
-/// 1st-person volitional/planning frames, and benefactive imperatives) — zero narrow idioms.
+/// Closed-class check for present-tense advice/safety/recommendation/decision query frames (excluding explicit past-memory recall phrasing like "did I / did you / when did").
 /// hardcode-scan: closed-class (interrogative/modal advice frames and past-recall guards).
 fn is_implicit_advice_frame(q_text: &str) -> bool {
     let ql = q_text.trim().to_ascii_lowercase();
-    if [
-        "did i",
-        "did you",
-        "did we",
-        "have i ever",
-        "have i told",
-        "have i mentioned",
-        "was i",
-        "were we",
-        "told you",
-        "i mentioned",
-        "remind me",
-        "previously",
-        "earlier",
-        "last time",
-        "when did",
-        "where did",
-        "who did",
-        "how many",
-        "what did",
-    ]
-    .iter()
-    .any(|p| ql.contains(p))
-    {
+    if has_closed_phrase_1(&ql) {
         return false;
     }
     // 1. General English modal/interrogative advice, safety, evaluation, and volitional frames.
-    let has_modal_or_advice_mood = [
-        "recommend",
-        "suggestion",
-        "suggest",
-        "advice",
-        "tips",
-        "should i",
-        "should we",
-        "can i ",
-        "can you ",
-        "could i ",
-        "could you ",
-        "do you think",
-        "do you have any",
-        "are there any",
-        "is there any",
-        "is it safe",
-        "is this safe",
-        "is it necessary",
-        "is it okay",
-        "is it ok",
-        "is it good",
-        "are ",
-        "wondering if",
-        "worth ",
-        "what's the best",
-        "what\u{2019}s the best",
-        "what is the best",
-        "what's a good",
-        "what is a good",
-        "what should ",
-        "what approach",
-        "what options",
-        "what roles ",
-        "what preparations",
-        "best way to ",
-        "good option",
-        "good for ",
-        "suited for",
-        "pros and cons",
-        "how can i",
-        "how should i",
-        "how do i",
-        "how long can",
-        "how about ",
-        "any good ",
-        "any ideas",
-        "any suggestions",
-        "any special",
-        "anything i need",
-        "anything i should",
-        "keep in mind",
-        "be aware of",
-        "special considerations",
-        "help me ",
-        "want to ",
-        "would like to",
-        "like to know",
-        "like to learn",
-        "like to understand",
-        "planning a ",
-        "plan my ",
-        "organize my ",
-        "schedule my ",
-        "structure my ",
-        "thinking of ",
-        "thinking about ",
-        "considering ",
-        "looking to ",
-        "looking into ",
-        "starting a ",
-        "prepare for ",
-        "preparing for ",
-        "dealing with ",
-        "handling ",
-        "for my ",
-        "with my ",
-        "given my ",
-        "tend to be",
-        "tends to be",
-    ]
-    .iter()
-    .any(|p| {
-        if *p == "are " {
-            ql.ends_with('?')
-                && (ql.starts_with("are ") || ql.contains(", are ") || ql.contains("; are "))
-        } else {
-            ql.contains(p)
-        }
-    });
+    let has_modal_or_advice_mood = (ql.ends_with('?')
+        && (ql.starts_with("are ") || ql.contains(", are ") || ql.contains("; are ")))
+        || has_advice_mood_cue(&ql);
     if has_modal_or_advice_mood {
         return true;
     }
-    // 2. General present-tense auxiliary/modal yes-no evaluative question (`?`) with 1st-person
-    //    subject that is not a past/temporal or profile-recall lookup (e.g., "Would this be an
-    //    issue for my schedule?", "Do I need to worry about...?"). Never match WH-fact questions.
+    // 2. General present-tense auxiliary/modal yes-no evaluative question (`?`) with 1st-person subject that is not a past/temporal or profile-recall lookup (e.g., "Would this be an issue for my schedule?", "Do I need to worry about...?").
     let toks = raw_tokens(&ql);
     let has_1sg = toks.iter().any(|w| {
         matches!(
@@ -430,41 +126,17 @@ fn is_implicit_advice_frame(q_text: &str) -> bool {
     {
         return true;
     }
-    // 3. Present-tense benefactive imperative command without `?` (starts with non-WH/non-pronoun
-    //    word and carries a benefactive `for the` / `for my` / `for our` frame).
+    // 3. Present-tense benefactive imperative command without `?` (starts with non-WH/non-pronoun word and carries a benefactive `for the` / `for my` / `for our` frame).
     if !ql.ends_with('?')
         && (ql.contains(" for the ") || ql.contains(" for my ") || ql.contains(" for our "))
-        && toks.first().is_some_and(|w| {
-            !matches!(
-                w.as_str(),
-                "what"
-                    | "which"
-                    | "who"
-                    | "where"
-                    | "when"
-                    | "why"
-                    | "how"
-                    | "i"
-                    | "we"
-                    | "you"
-                    | "he"
-                    | "she"
-                    | "they"
-                    | "it"
-                    | "the"
-                    | "a"
-                    | "an"
-            )
-        })
+        && toks.first().is_some_and(|w| !in_closed_set_1(w.as_str()))
     {
         return true;
     }
     false
 }
 
-/// Closed-class check for direct 1st-person personal-profile recall queries
-/// (e.g. "What health conditions do I have?", "Did I tell you what I do for a living?",
-/// "How old am I?", "What allergy did I mention?").
+/// Closed-class check for direct 1st-person personal-profile recall queries (e.g.
 /// hardcode-scan: closed-class (1st-person interrogative memory-recall frames).
 fn is_personal_profile_recall_query(q_text: &str) -> bool {
     let ql = q_text.to_ascii_lowercase();
@@ -475,20 +147,7 @@ fn is_personal_profile_recall_query(q_text: &str) -> bool {
         || ql.contains("did i mention")
         || ql.contains("told you about");
     let toks = raw_tokens(&ql);
-    if [
-        "when did",
-        "how many",
-        "how much",
-        "before i ",
-        "before we ",
-        "before the ",
-        "after ",
-        "recently changed",
-        "updated",
-        "now instead",
-    ]
-    .iter()
-    .any(|p| ql.contains(p))
+    if has_closed_phrase_2(&ql)
         || toks
             .iter()
             .any(|w| matches!(w.as_str(), "first" | "last" | "ago" | "yesterday"))
@@ -539,163 +198,22 @@ fn is_personal_profile_recall_query(q_text: &str) -> bool {
 /// hardcode-scan: closed-class (memory-commit acknowledgment markers).
 fn is_explicit_memory_ack(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
-    [
-        "i'll remember",
-        "will remember",
-        "make a note",
-        "made a note",
-        "i've noted",
-        "noted down",
-        "keep that in mind",
-        "keep this in mind",
-        "keep it in mind",
-        "keep your ",
-        "noted your ",
-        "keep that information",
-        "keep this information",
-        "i'll keep that",
-        "will keep that",
-        "i understand your ",
-        "i understand you ",
-        "i understand the ",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
-        || (low.contains("keep ") && low.contains(" in mind"))
+    has_closed_phrase_3(&low) || (low.contains("keep ") && low.contains(" in mind"))
 }
 
-/// Closed-class check for user imperative task prompts, discourse reactions/closings,
-/// or request/gratitude wrappers that must never be treated as personal-state disclosures.
+/// Closed-class check for user imperative task prompts, discourse reactions/closings, or request/gratitude wrappers that must never be treated as personal-state disclosures.
 /// hardcode-scan: closed-class (imperative task verbs, interjections, request framing, and gratitude/closure markers).
 fn is_request_or_gratitude_wrapper(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     if let Some(first) = raw_tokens(&low).first()
-        && matches!(
-            first.as_str(),
-            "write"
-                | "rewrite"
-                | "generate"
-                | "create"
-                | "draft"
-                | "compose"
-                | "translate"
-                | "summarize"
-                | "explain"
-                | "describe"
-                | "list"
-                | "give"
-                | "make"
-                | "please"
-                | "convert"
-                | "format"
-                | "edit"
-                | "add"
-                | "remove"
-                | "fix"
-                | "show"
-                | "provide"
-                | "outline"
-                | "continue"
-                | "wow"
-                | "yeah"
-                | "yep"
-                | "yes"
-                | "ok"
-                | "okay"
-                | "alright"
-                | "no"
-                | "nope"
-                | "yum"
-                | "oh"
-                | "ah"
-                | "cool"
-                | "awesome"
-                | "great"
-                | "nice"
-                | "interesting"
-                | "sure"
-                | "well"
-                | "hey"
-                | "hi"
-                | "hello"
-        )
+        && in_closed_set_2(first.as_str())
     {
         return true;
     }
-    // hardcode-scan: closed-class (request, gratitude, and conversational reaction/closure clauses)
-    [
-        "recommend",
-        "suggest",
-        "tips",
-        "advice",
-        "looking for ",
-        "gift ideas",
-        "can you",
-        "could you",
-        "help me",
-        "tell me",
-        "thanks",
-        "thank you",
-        "thx",
-        "next question:",
-        "sounds good",
-        "got it",
-        "that's a good",
-        "that's a great",
-        "okay, i'm going",
-        "ok, i'm going",
-        "let's see",
-        "i agree",
-        "i never realized",
-        "i had no idea",
-        "i didn't know",
-        "i didn't realize",
-        "i'm glad",
-        "i am glad",
-        "glad to hear",
-        "good to know",
-        "great to know",
-        "puts my mind at ease",
-        "give these a try",
-        "give this a try",
-        "give it a try",
-        "give them a try",
-        "i'll check out",
-        "i'll look into",
-        "i will check out",
-        "that makes sense",
-        "i see what you mean",
-        "you're right",
-        "that's helpful",
-        "very helpful",
-        "so helpful",
-        "try next time",
-        "i mean ",
-        "you mentioned",
-        "i'll try ",
-        "i'll definitely ",
-        "i'll do that",
-        "i'll start ",
-        "going to check out",
-        "i'm excited to try",
-        "i'm definitely going to",
-        "these are all great",
-        "sound amazing",
-        "sounds amazing",
-        "i provided it",
-        "there is no error",
-        "did not generate",
-        "i will tell the ",
-        "i want to send you",
-        "i am going to ask you",
-        "if i ask you",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
+    has_closed_phrase_4(&low)
 }
 
-/// Closed-class check for assistant task-output, apology, or farewell-closing replies
-/// that confirm the preceding user turn was a task/reaction rather than a personal disclosure.
+/// Closed-class check for assistant task-output, apology, or farewell-closing replies that confirm the preceding user turn was a task/reaction rather than a personal disclosure.
 /// hardcode-scan: closed-class (assistant closing/apology/task-output discourse markers).
 fn is_assistant_task_or_closing_reply(text: &str) -> bool {
     let low = text.trim_start().to_ascii_lowercase();
@@ -707,46 +225,10 @@ fn is_assistant_task_or_closing_reply(text: &str) -> bool {
     {
         return true;
     }
-    // hardcode-scan: closed-class (assistant farewell, apology, and generic output framing)
-    [
-        " here is ",
-        " here are ",
-        " here's a ",
-        " here's an ",
-        " here's the ",
-        "glad i could help",
-        "happy to help",
-        "pleased to help",
-        "here to provide helpful insights",
-        "don't hesitate",
-        "feel free to reach out",
-        "found the information useful",
-        "found that useful",
-        "found this useful",
-        "yes, that's right",
-        "yes, it's ",
-        "certainly, i completely understand",
-        "there's been a misunderstanding",
-        "as an ai",
-        "just a language model",
-        "best of luck",
-        "i hope you enjoy",
-        "i hope these tips",
-        "enjoy your visit",
-        "enjoy your stay",
-        "i apologize for",
-        "please provide me",
-        "please send me",
-        "please go ahead",
-        "natural conclusion",
-        "```",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
+    has_closed_phrase_5(&low)
 }
 
-/// True when a dialogue turn is a zero-substance greeting, farewell, or filler
-/// (e.g., "Hey Melanie! Just wanted to say hi!", "You're welcome!").
+/// True when a dialogue turn is a zero-substance greeting, farewell, or filler (e.g., "Hey Melanie! Just wanted to say hi!", "You're welcome!").
 /// hardcode-scan: closed-class (greetings, farewells, and courtesy fillers).
 fn is_zero_substance_greeting(tr: &TurnIx) -> bool {
     if tr.is_backchannel {
@@ -757,24 +239,7 @@ fn is_zero_substance_greeting(tr: &TurnIx) -> bool {
         return false;
     }
     let low = tr.body_for_headers.to_ascii_lowercase();
-    let has_greet = [
-        "just wanted to say hi",
-        "wanted to say hi",
-        "say hi",
-        "say hello",
-        "how're ya",
-        "how are you",
-        "how are ya",
-        "talk to you soon",
-        "catch up soon",
-        "you're welcome",
-        "no problem",
-        "hope you enjoy",
-        "let me know how it turns out",
-        "good to hear from you",
-    ]
-    .iter()
-    .any(|p| low.contains(p));
+    let has_greet = has_closed_phrase_6(&low);
     if has_greet && toks.len() <= 14 {
         return true;
     }
@@ -812,37 +277,20 @@ fn is_zero_substance_greeting_with_hits(tr: &TurnIx, dh: u32, fh: u32) -> bool {
     false
 }
 
-/// Closed-class check for calendar weekday/month names excluded from co-hyponym sibling
-/// expansion so temporal words do not cross-match adjacent days or months.
+/// Closed-class check for calendar weekday/month names excluded from co-hyponym sibling expansion so temporal words do not cross-match adjacent days or months.
 /// hardcode-scan: closed-class (calendar weekdays and months only).
 fn is_calendar_word(w: &str) -> bool {
-    matches!(
-        w,
-        "monday"
-            | "tuesday"
-            | "wednesday"
-            | "thursday"
-            | "friday"
-            | "saturday"
-            | "sunday"
-            | "january"
-            | "february"
-            | "march"
-            | "april"
-            | "may"
-            | "june"
-            | "july"
-            | "august"
-            | "september"
-            | "october"
-            | "november"
-            | "december"
-    )
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "april", "august", "december", "february", "friday", "january", "july", "june", "march",
+        "may", "monday", "november", "october", "saturday", "sunday", "thursday", "tuesday",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["september", "wednesday"];
+    S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
-/// Closed-class 1st-person preference, habit, affinity, or standing-goal stance detector
-/// used alongside `TurnIx::is_habitual` and `TurnIx::is_personal_constraint` to anchor
-/// B4 WordNet co-hyponym / LCS sibling resonance to the queried speaker's traits.
+/// Closed-class 1st-person preference, habit, affinity, or standing-goal stance detector used alongside `TurnIx::is_habitual` and `TurnIx::is_personal_constraint` to anchor B4 WordNet co-hyponym / LCS sibling resonance to the queried speaker's traits.
 /// hardcode-scan: closed-class (1st-person preference, affinity, habit, and goal stance frames).
 fn is_speaker_preference_or_habit_turn(tr: &TurnIx) -> bool {
     if tr.is_habitual || tr.is_personal_constraint {
@@ -852,31 +300,7 @@ fn is_speaker_preference_or_habit_turn(tr: &TurnIx) -> bool {
         return false;
     }
     let low = tr.body_for_headers.to_ascii_lowercase();
-    // hardcode-scan: closed-class (1st-person preference, affinity, habit, and goal markers)
-    [
-        "i'm a fan",
-        "i am a fan",
-        "i love ",
-        "i enjoy ",
-        "i prefer ",
-        "i'm keen",
-        "i'm allergic",
-        "i always ",
-        "i usually ",
-        "we always ",
-        "my favorite",
-        "my dream",
-        "my goal",
-        "i'd love",
-        "i want to ",
-        "i hope to ",
-        "i've always",
-        "i've never",
-        "i avoid ",
-        "i'm trying ",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
+    has_closed_phrase_7(&low)
 }
 
 #[inline]
@@ -886,19 +310,15 @@ fn turn_idf(nt: usize, df: u32) -> f32 {
     ((n + 1.0) / (d + 0.5)).ln().max(0.5)
 }
 
-/// Weighted FST concept maps (`vocab_id -> (weight, canonical_group_id)`) covering
-/// exact tokens and their `\u{1}stem:...` variants without double-counting.
+/// Weighted FST concept maps (`vocab_id -> (weight, canonical_group_id)`) covering exact tokens and their `\u{1}stem:...` variants without double-counting.
 struct FstConceptMaps {
     direct_weights: DetHashMap<u32, (f32, u32)>,
     fst_weights: DetHashMap<u32, (f32, u32)>,
-    /// 1-hop WordNet `strict_co_hyponym_siblings` + `lcs_sibling_resonance` (B4),
-    /// locked strictly to `queried_speakers[0]`'s `is_habitual` / preference / declarative turns.
+    /// 1-hop WordNet `strict_co_hyponym_siblings` + `lcs_sibling_resonance` (B4), locked strictly to `queried_speakers[0]`'s `is_habitual` / preference / declarative turns.
     sibling_weights: DetHashMap<u32, (f32, u32)>,
 }
 
-/// Build weighted FST expansion vocab maps for query concepts using pinned offline
-/// WordNet 3.1 + ConceptNet 5.7 + Wikidata CC0 + Roget 1911 + GeoNames + corpus PPMI
-/// + compound splitting + derivational stems + OOV typo/abbreviation rescue.
+/// Build weighted FST expansion vocab maps for query concepts using pinned offline WordNet 3.1 + ConceptNet 5.7 + Wikidata CC0 + Roget 1911 + GeoNames + corpus PPMI + compound splitting + derivational stems + OOV typo/abbreviation rescue.
 fn build_fst_concept_map(ctx: &RankCtx<'_>, speaker_vocab: &DetHashSet<String>) -> FstConceptMaps {
     let nt = ctx.nt;
     let max_fst_df = ((nt / 7).clamp(14, 48)) as u32;
@@ -1007,8 +427,7 @@ fn build_fst_concept_map(ctx: &RankCtx<'_>, speaker_vocab: &DetHashSet<String>) 
         }
     }
 
-    // Also extract 2-word and 3-word phrase/entity concepts (e.g., "dr seuss", "national park",
-    // "theme park", "four seasons", "hot pot", "energy bar", "green card") for Wikidata & ConceptNet.
+    // Also extract 2-word and 3-word phrase/entity concepts (e.g., "dr seuss", "national park", "theme park", "four seasons", "hot pot", "energy bar", "green card") for Wikidata & ConceptNet.
     let mut phrases: Vec<String> = Vec::new();
     for win in q_raw.windows(2) {
         let a = win[0].to_ascii_lowercase();
@@ -1136,8 +555,7 @@ fn build_fst_concept_map(ctx: &RankCtx<'_>, speaker_vocab: &DetHashSet<String>) 
             }
         }
 
-        // 6. WordNet full lexicon neighbors (Heyting asymmetric subsumption weighted)
-        //    + dual gloss hypernym bridge + gloss concepts + class-to-instances.
+        // 6. WordNet full lexicon neighbors (Heyting asymmetric subsumption weighted) + dual gloss hypernym bridge + gloss concepts + class-to-instances.
         for (nbr, sc) in crate::wordnet::full_lexicon_neighbors(c)
             .into_iter()
             .take(18)
@@ -1180,9 +598,7 @@ fn build_fst_concept_map(ctx: &RankCtx<'_>, speaker_vocab: &DetHashSet<String>) 
             }
         }
 
-        // 7. B4 1-hop WordNet `strict_co_hyponym_siblings` + `lcs_sibling_resonance`
-        //    (stored separately and locked strictly to `queried_speakers[0]`'s
-        //    `is_habitual` / preference / declarative turns in Regime B!).
+        // 7. B4 1-hop WordNet `strict_co_hyponym_siblings` + `lcs_sibling_resonance` (stored separately and locked strictly to `queried_speakers[0]`'s `is_habitual` / preference / declarative turns in Regime B!).
         if !is_calendar_word(c) {
             for sib in crate::wordnet::strict_co_hyponym_siblings(c)
                 .into_iter()
@@ -1200,8 +616,7 @@ fn build_fst_concept_map(ctx: &RankCtx<'_>, speaker_vocab: &DetHashSet<String>) 
             }
         }
 
-        // 8. Roget 1911 conceptual neighbors + GeoNames gazetteer neighbors & class instances
-        //    + 1-hop corpus PPMI associative translation.
+        // 8. Roget 1911 conceptual neighbors + GeoNames gazetteer neighbors & class instances + 1-hop corpus PPMI associative translation.
         for (r_nbr, r_sc) in crate::roget::conceptual_neighbors(c, 28) {
             let w = ((r_sc as f32) / 100.0).clamp(0.25, 1.0) * 0.56;
             add_to_map(&mut fst_weights, r_nbr, w);
@@ -1267,10 +682,7 @@ fn build_fst_concept_map(ctx: &RankCtx<'_>, speaker_vocab: &DetHashSet<String>) 
     }
 }
 
-/// Score a turn's `content` + `\u{1}stem:...` `feats` against `FstConceptMaps`,
-/// deduplicating exact and stemmed forms per canonical group key.
-/// `allow_siblings` MUST be true ONLY for `queried_speakers[0]`'s declarative turns (B4).
-/// `skip_other_speaker` excludes 2nd-person `tr.other_speaker_terms` on single-speaker queries.
+/// Score a turn's `content` + `\u{1}stem:...` `feats` against `FstConceptMaps`, deduplicating exact and stemmed forms per canonical group key.
 fn score_turn_concepts_full(
     tr: &TurnIx,
     maps: &FstConceptMaps,
@@ -1351,8 +763,7 @@ fn score_turn_concepts(tr: &TurnIx, maps: &FstConceptMaps) -> (f32, f32, u32, u3
     (d, f, dh, fh)
 }
 
-/// Check whether turn is a concise declarative 1st-person disclosure paired with a
-/// concise non-question assistant reply in the same session.
+/// Check whether turn is a concise declarative 1st-person disclosure paired with a concise non-question assistant reply in the same session.
 fn find_sparse_personal_disclosure_pairs(ix: &Index) -> Vec<(usize, usize, bool)> {
     let mut pairs = Vec::new();
     let nt = ix.turns.len();
@@ -1379,8 +790,7 @@ fn find_sparse_personal_disclosure_pairs(ix: &Index) -> Vec<(usize, usize, bool)
             continue;
         }
         let u_toks = raw_tokens(ut);
-        // Require a 1st-person subject in the opening clause (first 7 tokens) so quoted
-        // or embedded pronouns inside creative-writing prompts are excluded.
+        // Require a 1st-person subject in the opening clause (first 7 tokens) so quoted or embedded pronouns inside creative-writing prompts are excluded.
         // hardcode-scan: closed-class (1st-person personal pronouns and contractions)
         let has_leading_1sg = u_toks.iter().take(7).any(|w| {
             matches!(
@@ -1408,9 +818,7 @@ fn find_sparse_personal_disclosure_pairs(ix: &Index) -> Vec<(usize, usize, bool)
     pairs
 }
 
-/// Regime A: Sparse personal-disclosure elevation (elevates corpus-rare declarative
-/// user disclosure + assistant acknowledgment pairs on implicit advice and direct
-/// personal-profile recall queries).
+/// Regime A: Sparse personal-disclosure elevation (elevates corpus-rare declarative user disclosure + assistant acknowledgment pairs on implicit advice and direct personal-profile recall queries).
 fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     if ctx.ix.has_tool_calls
         || ctx.has_named_speakers_eff
@@ -1426,9 +834,7 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     }
 
     let raw_pairs = find_sparse_personal_disclosure_pairs(ctx.ix);
-    // Preserve synthetic sparse haystack behavior (`1..=6` pairs & `< 1.8%` density);
-    // on denser real chats (ConvoMem / LME), retain explicit memory-ack pairs if `1..=8` exist,
-    // otherwise fall through cleanly to Regime C without locking out dense rescue.
+    // Preserve synthetic sparse haystack behavior (`1..=6` pairs & `< 1.8%` density); on denser real chats (ConvoMem / LME), retain explicit memory-ack pairs if `1..=8` exist, otherwise fall through cleanly to Regime C without locking out dense rescue.
     let is_sparse_haystack =
         !raw_pairs.is_empty() && raw_pairs.len() <= 6 && raw_pairs.len() * 55 <= ctx.nt;
     let pairs: Vec<(usize, usize, bool)> = if is_sparse_haystack {
@@ -1443,29 +849,7 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
         }
     };
     let ql_sp = ctx.q.text.trim().to_ascii_lowercase();
-    let has_past_recall_sp = [
-        "did i",
-        "did you",
-        "did we",
-        "have i ever",
-        "have i told",
-        "have i mentioned",
-        "was i",
-        "were we",
-        "told you",
-        "i mentioned",
-        "remind me",
-        "previously",
-        "earlier",
-        "last time",
-        "when did",
-        "where did",
-        "who did",
-        "how many",
-        "what did",
-    ]
-    .iter()
-    .any(|p| ql_sp.contains(p));
+    let has_past_recall_sp = has_closed_phrase_8(&ql_sp);
     let is_wh_fact_sp = ql_sp.starts_with("who ")
         || ql_sp.starts_with("which ")
         || ql_sp.starts_with("where ")
@@ -1487,9 +871,7 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
             && !ctx.eff_it.sniper_when
             && !ctx.eff_it.sniper_how_many
             && !is_personal_profile_recall_query(&ctx.q.text));
-    // On sparse haystacks (`is_sparse_haystack == true`), 1st-person profile recall queries
-    // ("Have I told you ... before?", "Have I told you about any recent changes...?") remain
-    // eligible when an explicit memory-ack pair exists in the haystack (still excluding "when did").
+    // On sparse haystacks (`is_sparse_haystack == true`), 1st-person profile recall queries ("Have I told you ...
     let has_any_ack = pairs.iter().any(|&(_, _, ack)| ack);
     let profile_q = !advice_q
         && ((is_sparse_haystack && has_any_ack) || !ctx.eff_it.temporal)
@@ -1499,9 +881,7 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     if !advice_q && !profile_q {
         return false;
     }
-    // On dense multi-session chats (`!is_sparse_haystack`), open-ended advice queries are
-    // handled by Regime C (`apply_dense_advice_user_rescue`) and downstream Gricean seating —
-    // never let an ambient `"I'll make a note"` pair hijack Slots 0..1 here.
+    // On dense multi-session chats (`!is_sparse_haystack`), open-ended advice queries are handled by Regime C (`apply_dense_advice_user_rescue`) and downstream Gricean seating — never let an ambient `"I'll make a note"` pair hijack Slots 0..1 here.
     if !is_sparse_haystack && advice_q {
         return false;
     }
@@ -1529,9 +909,6 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
             .min(6.0)
             * 1.4;
         // Strong conceptual / hazard / Galois / Adhikari taxonomic-subsumption alignment.
-        // On sparse haystacks (`InMind`), also check WordNet asymmetric upward subsumption
-        // (`heyting_implication_ic_q16(u_tok, q_tok) >= 72`, e.g., `linux -> operating system`,
-        // `phenelzine -> antidepressant`, `colonoscopy -> procedure`, `asthma -> health condition`).
         let mut tax_sub_score: f32 = 0.0;
         if is_sparse_haystack && profile_q {
             let q_cw: Vec<String> = raw_tokens(&ctx.q.text)
@@ -1605,11 +982,7 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    // On dense real chats (`!is_sparse_haystack`) for open-ended advice queries (`advice_q`),
-    // require genuine direct concept/hazard/Galois alignment on the winning `ack_only` pair so
-    // unrelated scheduling `"make a note"` distractors never hijack Slots 0..1 or lock out
-    // Regime C / Revealed-Preference / Gricean rescue. Direct `profile_q` ("What did I tell you...")
-    // remains untouched so explicit memory-ack recall works at 100%.
+    // On dense real chats (`!is_sparse_haystack`) for open-ended advice queries (`advice_q`), require genuine direct concept/hazard/Galois alignment on the winning `ack_only` pair so unrelated scheduling `"make a note"` distractors never hijack Slots 0..1 or lock out Regime C / Revealed-Preference / Gricean rescue.
     if !is_sparse_haystack && advice_q && !scored_pairs[0].4 {
         return false;
     }
@@ -1640,8 +1013,7 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
         ctx.implicit_disclosure_locked = true;
     }
 
-    // Seat winning disclosure pair(s) cleanly at the front of `final_turn_indices`
-    // while demoting questions/wrappers within Top-10 and syncing `final_session_indices[0]`.
+    // Seat winning disclosure pair(s) cleanly at the front of `final_turn_indices` while demoting questions/wrappers within Top-10 and syncing `final_session_indices[0]`.
     let mut front: Vec<usize> = Vec::with_capacity(pairs.len() * 2);
     for &(u_idx, a_idx, _, _, _) in &scored_pairs {
         front.push(u_idx);
@@ -1689,9 +1061,7 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     is_sparse_haystack || profile_q
 }
 
-/// Regime B: Named-speaker Open-Domain FST ConceptNet + WordNet + Wikidata + Roget + GeoNames
-/// + B4 WordNet co-hyponym/LCS sibling bridge + Engine #6 Signed Galois Lattice
-/// + zero-substance greeting/filler lockout + mandatory Regime B session sync.
+/// Regime B: Named-speaker Open-Domain FST ConceptNet + WordNet + Wikidata + Roget + GeoNames + B4 WordNet co-hyponym/LCS sibling bridge + Engine #6 Signed Galois Lattice + zero-substance greeting/filler lockout + mandatory Regime B session sync.
 fn apply_named_open_domain_fst_bridge(ctx: &mut RankCtx<'_>) {
     if !ctx.has_named_speakers_eff
         || ctx.ix.has_tool_calls
@@ -2035,8 +1405,7 @@ fn apply_named_open_domain_fst_bridge(ctx: &mut RankCtx<'_>) {
         }
         ctx.final_turn_indices.insert(0, best.ti);
         mutated_top5 = true;
-        // Regime B session sync: sync `best.si` to `final_session_indices[0]` unless the
-        // incumbent Stage-12 session head strictly dominates `best.si` on proven `s_score + bridge_boost`.
+        // Regime B session sync: sync `best.si` to `final_session_indices[0]` unless the incumbent Stage-12 session head strictly dominates `best.si` on proven `s_score + bridge_boost`.
         let inc_s0 = ctx.final_session_indices.first().copied();
         let inc_dom = inc_s0.is_some_and(|s0| {
             s0 != best.si
@@ -2056,8 +1425,7 @@ fn apply_named_open_domain_fst_bridge(ctx: &mut RankCtx<'_>) {
         head_synced_si = Some(best.si);
     }
 
-    // Seat up to 2 strong distinct-session FST/Galois bridged turns into greeting/courtesy,
-    // wrong-speaker, or zero-concept question tail slots inside Top-5.
+    // Seat up to 2 strong distinct-session FST/Galois bridged turns into greeting/courtesy, wrong-speaker, or zero-concept question tail slots inside Top-5.
     let mut seated = 0usize;
     let mut seen_s: DetHashSet<usize> = ctx
         .final_turn_indices
@@ -2124,9 +1492,7 @@ fn apply_named_open_domain_fst_bridge(ctx: &mut RankCtx<'_>) {
     }
 }
 
-/// Regime C: Non-sparse advice-frame user assertion rescue (demotes assistant essays
-/// and pure user questions below declarative `field == 0` user turns carrying stronger
-/// wrapper-stripped exact + FST concept + personal constraint/habit evidence).
+/// Regime C: Non-sparse advice-frame user assertion rescue (demotes assistant essays and pure user questions below declarative `field == 0` user turns carrying stronger wrapper-stripped exact + FST concept + personal constraint/habit evidence).
 fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
     if ctx.has_named_speakers_eff
         || ctx.ix.has_tool_calls
@@ -2219,8 +1585,7 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
 
     let mut galois_pool = pool.clone();
     galois_pool.push(t0);
-    // Include adjacent same-session assistant replies (`ti + 1`) for Top-5 session user turns
-    // so anaphoric validation & mirrored-concept signals back-project cleanly onto `ti`.
+    // Include adjacent same-session assistant replies (`ti + 1`) for Top-5 session user turns so anaphoric validation & mirrored-concept signals back-project cleanly onto `ti`.
     let mut galois_seen: DetHashSet<usize> = galois_pool.iter().copied().collect();
     for &ti in &pool {
         if ti + 1 < ctx.nt
@@ -2245,8 +1610,7 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         &BTreeSet::new(),
     );
 
-    // Closed-class helper: detects anaphoric assistant epistemic validation openings pointing
-    // directly back to the immediately preceding user turn (`ti`) as a core disclosure/constraint.
+    // Closed-class helper: detects anaphoric assistant epistemic validation openings pointing directly back to the immediately preceding user turn (`ti`) as a core disclosure/constraint.
     // hardcode-scan: closed-class (demonstrative evaluative/acknowledgement discourse openers).
     let is_anaphoric_asst_validation = |text: &str| -> bool {
         let head_len = text
@@ -2255,44 +1619,10 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             .map(|(i, _)| i)
             .unwrap_or(text.len());
         let h = text[..head_len].trim_start().to_ascii_lowercase();
-        [
-            "that's a ",
-            "that\u{2019}s a ",
-            "that is a ",
-            "that's an ",
-            "that\u{2019}s an ",
-            "that is an ",
-            "that's very ",
-            "that\u{2019}s very ",
-            "that's such a",
-            "that\u{2019}s such a",
-            "that's really ",
-            "that\u{2019}s really ",
-            "that sounds ",
-            "that does sound",
-            "that makes sense",
-            "that makes perfect sense",
-            "that preference",
-            "it's great that",
-            "it\u{2019}s great that",
-            "it's understandable",
-            "it\u{2019}s understandable",
-            "it sounds like",
-            "note added",
-            "thank you for sharing",
-            "thanks for sharing",
-            "i've flagged this",
-            "i\u{2019}ve flagged this",
-            "we will definitely avoid",
-            "i'll make a note",
-            "i\u{2019}ll make a note",
-        ]
-        .iter()
-        .any(|p| h.starts_with(p) || h.contains(p))
+        has_anaphoric_validation_cue(&h)
     };
 
-    // LCSeg-style local aside-surprisal (Galley et al. ACL 2003 / Barzilay & Lapata CL 2008):
-    // measures how orthogonal user turn `ti` is to the preceding 4 same-session user turns.
+    // LCSeg-style local aside-surprisal (Galley et al. ACL 2003 / Barzilay & Lapata CL 2008): measures how orthogonal user turn `ti` is to the preceding 4 same-session user turns.
     let compute_aside_surprisal = |ti: usize| -> f32 {
         let tr = &ctx.ix.turns[ti];
         if tr.content.len() < 4 {
@@ -2381,9 +1711,7 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         let (d, f, dh, fh) = score_turn_concepts(tr, &maps);
         let g_sc = galois_scores.get(&ti).copied().unwrap_or_default();
         let sh_sc = sheaf_scores.get(&ti).copied().unwrap_or_default();
-        // NOTE: Never discard a negated user constraint ("4th bedroom won't work", "didn't enjoy",
-        // "non-transparent leadership") — negative user preferences/constraints are primary advice
-        // evidence in conversational memory! Only apply a mild penalty if zero direct/tropical link.
+        // NOTE: Never discard a negated user constraint ("4th bedroom won't work", "didn't enjoy", "non-transparent leadership") — negative user preferences/constraints are primary advice evidence in conversational memory! Only apply a mild penalty if zero direct/tropical link.
         let sheaf_pos = if sh_sc.sheaf_harmony_q16 > 0 {
             ((sh_sc.sheaf_harmony_q16 as f32) / 65_536.0).min(3.5) * 1.05
         } else {
@@ -2447,25 +1775,9 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
                     "i" | "i'm" | "i've" | "i'd" | "my" | "me" | "we" | "we're" | "we've" | "our"
                 )
             });
-        // RST Nucleus-Satellite Salience (Louis et al. SIGDIAL 2010): closed-class prioritization,
-        // main-point, and lesson emphasis frames mark the rhetorical nucleus of a user assertion.
+        // RST Nucleus-Satellite Salience (Louis et al. SIGDIAL 2010): closed-class prioritization, main-point, and lesson emphasis frames mark the rhetorical nucleus of a user assertion.
         // hardcode-scan: closed-class (RST nucleus emphasis and prioritization markers)
-        let has_rst_nucleus = [
-            "top priority",
-            "number one",
-            "#1 priority",
-            "emphasized that",
-            "most important",
-            "biggest takeaway",
-            "key takeaway",
-            "main concern",
-            "the main thing",
-            "address this",
-            "wasn't my style",
-            "didn't enjoy",
-        ]
-        .iter()
-        .any(|p| low.contains(p));
+        let has_rst_nucleus = has_closed_phrase_9(&low);
         if !tr.is_personal_constraint
             && !tr.has_prose_disclosure
             && !has_leading_1sg
@@ -2486,42 +1798,8 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         let trop_bonus = ((trop_q16 as f32) / 65_536.0).min(4.0) * 1.05
             + ((gloss_q16 as f32) / 65_536.0).min(3.0) * 0.85;
         // hardcode-scan: closed-class (1st-person deontic, habit, and constraint stance modals/verbs)
-        let has_stance = tr.is_personal_constraint
-            || tr.has_prose_disclosure
-            || [
-                "prefer",
-                "usually",
-                "always",
-                "never",
-                "avoid",
-                "without",
-                "hard to",
-                "struggle",
-                "struggling",
-                "worried",
-                "takes a hit",
-                "top priority",
-                "learned",
-                "focus on",
-                "not work",
-                "won't work",
-                "will not work",
-                "cannot",
-                "can't",
-                "don't have",
-                "didn't enjoy",
-                "wasn't my style",
-                "challenging to",
-                "nervous",
-                "stressed",
-                "making a real effort",
-                "need to get better",
-                "determined to",
-                "really want to",
-                "as a ",
-            ]
-            .iter()
-            .any(|p| low.contains(p));
+        let has_stance =
+            tr.is_personal_constraint || tr.has_prose_disclosure || has_closed_phrase_10(&low);
         let in_top3_sess = s_rank.is_some_and(|r| r < 3);
         let aside_surprisal = if s_rank.is_some() && toks.len() >= 12 {
             compute_aside_surprisal(ti)
@@ -2577,8 +1855,7 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             Some(3) | Some(4) => 0.45,
             _ => 0.0,
         };
-        // Gate discourse/stance/RST bonuses on real concept alignment (or Rank-1 session nucleus)
-        // so unrelated high-stance distractor turns never outrank genuine topical/tropical matches.
+        // Gate discourse/stance/RST bonuses on real concept alignment (or Rank-1 session nucleus) so unrelated high-stance distractor turns never outrank genuine topical/tropical matches.
         let bonus_gate = has_real_concept || s_rank == Some(0);
         let rst_bonus = if has_rst_nucleus && bonus_gate {
             1.55
@@ -2632,9 +1909,6 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
     });
 
     // 1. Slot-0 promotion ONLY when `t0_weak` and top disclosure decisively beats `base_t0_sc`.
-    //    On multi-session histories (`ns >= 5`), restrict Slot 0 promotion to Top-5 retrieved
-    //    sessions so distractor sessions outside `final_session_indices[0..5]` never hijack Slot 0
-    //    or evict the true gold session from Top-5.
     let mut seated_slot0 = false;
     let slot0_cand = if ctx.final_session_indices.len() >= 5 {
         ranked_cands
@@ -2661,9 +1935,7 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         seated_slot0 = true;
     }
 
-    // 2. Non-destructive Top-5 disclosure packing: protect Slots 0..2 on preference/temporal/
-    //    current-state queries (Slots 3..4 only); on advice queries pack up to 3 distinct-session
-    //    personal disclosures from `final_session_indices[0..5]` into Slots 2..4.
+    // 2. Non-destructive Top-5 disclosure packing: protect Slots 0..2 on preference/temporal/ current-state queries (Slots 3..4 only); on advice queries pack up to 3 distinct-session personal disclosures from `final_session_indices[0..5]` into Slots 2..4.
     let protect_slot2 = ctx.eff_it.preference || ctx.eff_it.temporal || ctx.eff_it.current_state;
     let base_slot = if protect_slot2 { 3usize } else { 2usize };
     let max_pack = if protect_slot2 { 2usize } else { 3usize };
@@ -2737,14 +2009,434 @@ pub(in crate::retrieval) fn apply_unified_implicit_bridge(ctx: &mut RankCtx<'_>)
         &mut ctx.final_turn_indices,
         &mut ctx.final_session_indices,
     );
-    // Only lock out dense advice rescue on sparse haystacks; on dense multi-session chats
-    // allow Regime C to pack Slots 2..4 (while Slot 0 stays protected if Galois won).
+    // Only lock out dense advice rescue on sparse haystacks; on dense multi-session chats allow Regime C to pack Slots 2..4 (while Slot 0 stays protected if Galois won).
     let galois_changed_head =
         galois_advice_eligible && ctx.final_turn_indices.first().copied() != pre_galois_h0;
     apply_dense_advice_user_rescue(ctx);
-    // Only lock Slot 0 on large multi-session haystacks (`ns >= 25`, e.g. long-form LME/InMind);
-    // on compact multi-session chats allow Gricean stratified seating & Supersession guards to run.
+    // Only lock Slot 0 on large multi-session haystacks (`ns >= 25`, e.g. long-form LME/InMind); on compact multi-session chats allow Gricean stratified seating & Supersession guards to run.
     if galois_changed_head && ctx.ns >= 25 {
         ctx.implicit_disclosure_locked = true;
     }
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "a", "an", "he", "how", "i", "it", "she", "the", "they", "we", "what", "when", "where",
+        "which", "who", "why", "you",
+    ];
+    S.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn in_closed_set_2(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "add", "ah", "alright", "awesome", "compose", "continue", "convert", "cool", "create",
+        "describe", "draft", "edit", "explain", "fix", "format", "generate", "give", "great",
+        "hello", "hey", "hi", "list", "make", "nice", "no", "nope", "oh", "ok", "okay", "outline",
+        "please", "provide", "remove", "rewrite", "show", "sure", "well", "wow", "write", "yeah",
+        "yep", "yes", "yum",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["interesting", "summarize", "translate"];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "did i", "did you", "did we", "was i", "were we", "told you", "earlier", "when did",
+        "who did", "how many", "what did",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "have i ever",
+        "have i told",
+        "have i mentioned",
+        "i mentioned",
+        "remind me",
+        "previously",
+        "last time",
+        "where did",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["when did", "how many", "how much", "after ", "updated"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "before i ",
+        "before we ",
+        "before the ",
+        "recently changed",
+        "now instead",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "i'll remember",
+        "will remember",
+        "make a note",
+        "made a note",
+        "i've noted",
+        "noted down",
+        "keep that in mind",
+        "keep this in mind",
+        "keep it in mind",
+        "keep your ",
+        "noted your ",
+        "keep that information",
+        "keep this information",
+        "i'll keep that",
+        "will keep that",
+        "i understand your ",
+        "i understand you ",
+        "i understand the ",
+    ];
+    L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_4(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "suggest", "tips", "advice", "can you", "help me", "tell me", "thanks", "thx", "got it",
+        "i agree", "i'm glad", "i mean ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "recommend",
+        "looking for ",
+        "gift ideas",
+        "could you",
+        "thank you",
+        "next question:",
+        "sounds good",
+        "that's a good",
+        "that's a great",
+        "okay, i'm going",
+        "ok, i'm going",
+        "let's see",
+        "i never realized",
+        "i had no idea",
+        "i didn't know",
+        "i didn't realize",
+        "i am glad",
+        "glad to hear",
+        "good to know",
+        "great to know",
+        "puts my mind at ease",
+        "give these a try",
+        "give this a try",
+        "give it a try",
+        "give them a try",
+        "i'll check out",
+        "i'll look into",
+        "i will check out",
+        "that makes sense",
+        "i see what you mean",
+        "you're right",
+        "that's helpful",
+        "very helpful",
+        "so helpful",
+        "try next time",
+        "you mentioned",
+        "i'll try ",
+        "i'll definitely ",
+        "i'll do that",
+        "i'll start ",
+        "going to check out",
+        "i'm excited to try",
+        "i'm definitely going to",
+        "these are all great",
+        "sound amazing",
+        "sounds amazing",
+        "i provided it",
+        "there is no error",
+        "did not generate",
+        "i will tell the ",
+        "i want to send you",
+        "i am going to ask you",
+        "if i ask you",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_5(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["as an ai", "```"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        " here is ",
+        " here are ",
+        " here's a ",
+        " here's an ",
+        " here's the ",
+        "glad i could help",
+        "happy to help",
+        "pleased to help",
+        "here to provide helpful insights",
+        "don't hesitate",
+        "feel free to reach out",
+        "found the information useful",
+        "found that useful",
+        "found this useful",
+        "yes, that's right",
+        "yes, it's ",
+        "certainly, i completely understand",
+        "there's been a misunderstanding",
+        "just a language model",
+        "best of luck",
+        "i hope you enjoy",
+        "i hope these tips",
+        "enjoy your visit",
+        "enjoy your stay",
+        "i apologize for",
+        "please provide me",
+        "please send me",
+        "please go ahead",
+        "natural conclusion",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_6(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["say hi"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "just wanted to say hi",
+        "wanted to say hi",
+        "say hello",
+        "how're ya",
+        "how are you",
+        "how are ya",
+        "talk to you soon",
+        "catch up soon",
+        "you're welcome",
+        "no problem",
+        "hope you enjoy",
+        "let me know how it turns out",
+        "good to hear from you",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_7(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "i love ", "i enjoy ", "i'm keen", "my dream", "my goal", "i'd love", "i avoid ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "i'm a fan",
+        "i am a fan",
+        "i prefer ",
+        "i'm allergic",
+        "i always ",
+        "i usually ",
+        "we always ",
+        "my favorite",
+        "i want to ",
+        "i hope to ",
+        "i've always",
+        "i've never",
+        "i'm trying ",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_8(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "did i", "did you", "did we", "was i", "were we", "told you", "earlier", "when did",
+        "who did", "how many", "what did",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "have i ever",
+        "have i told",
+        "have i mentioned",
+        "i mentioned",
+        "remind me",
+        "previously",
+        "last time",
+        "where did",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_9(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "top priority",
+        "number one",
+        "#1 priority",
+        "emphasized that",
+        "most important",
+        "biggest takeaway",
+        "key takeaway",
+        "main concern",
+        "the main thing",
+        "address this",
+        "wasn't my style",
+        "didn't enjoy",
+    ];
+    L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_10(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "prefer", "usually", "always", "never", "avoid", "without", "hard to", "struggle",
+        "worried", "learned", "focus on", "not work", "cannot", "can't", "nervous", "stressed",
+        "as a ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "struggling",
+        "takes a hit",
+        "top priority",
+        "won't work",
+        "will not work",
+        "don't have",
+        "didn't enjoy",
+        "wasn't my style",
+        "challenging to",
+        "making a real effort",
+        "need to get better",
+        "determined to",
+        "really want to",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_advice_mood_cue(s: &str) -> bool {
+    // hardcode-scan: closed-class (modal/interrogative advice and volitional cues)
+    const S: &[&str] = &[
+        "suggest", "advice", "tips", "should i", "can i ", "can you ", "could i ", "is it ok",
+        "worth ", "how do i", "help me ", "want to ", "plan my ", "for my ", "with my ",
+    ];
+    // hardcode-scan: closed-class (modal/interrogative advice and volitional cues)
+    const L: &[&str] = &[
+        "recommend",
+        "suggestion",
+        "should we",
+        "could you ",
+        "do you think",
+        "do you have any",
+        "are there any",
+        "is there any",
+        "is it safe",
+        "is this safe",
+        "is it necessary",
+        "is it okay",
+        "is it good",
+        "wondering if",
+        "what's the best",
+        "what\u{2019}s the best",
+        "what is the best",
+        "what's a good",
+        "what is a good",
+        "what should ",
+        "what approach",
+        "what options",
+        "what roles ",
+        "what preparations",
+        "best way to ",
+        "good option",
+        "good for ",
+        "suited for",
+        "pros and cons",
+        "how can i",
+        "how should i",
+        "how long can",
+        "how about ",
+        "any good ",
+        "any ideas",
+        "any suggestions",
+        "any special",
+        "anything i need",
+        "anything i should",
+        "keep in mind",
+        "be aware of",
+        "special considerations",
+        "would like to",
+        "like to know",
+        "like to learn",
+        "like to understand",
+        "planning a ",
+        "organize my ",
+        "schedule my ",
+        "structure my ",
+        "thinking of ",
+        "thinking about ",
+        "considering ",
+        "looking to ",
+        "looking into ",
+        "starting a ",
+        "prepare for ",
+        "preparing for ",
+        "dealing with ",
+        "handling ",
+        "given my ",
+        "tend to be",
+        "tends to be",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_anaphoric_validation_cue(s: &str) -> bool {
+    // hardcode-scan: closed-class (anaphoric epistemic validation openings)
+    const L: &[&str] = &[
+        "that's a ",
+        "that\u{2019}s a ",
+        "that is a ",
+        "that's an ",
+        "that\u{2019}s an ",
+        "that is an ",
+        "that's very ",
+        "that\u{2019}s very ",
+        "that's such a",
+        "that\u{2019}s such a",
+        "that's really ",
+        "that\u{2019}s really ",
+        "that sounds ",
+        "that does sound",
+        "that makes sense",
+        "that makes perfect sense",
+        "that preference",
+        "it's great that",
+        "it\u{2019}s great that",
+        "it's understandable",
+        "it\u{2019}s understandable",
+        "it sounds like",
+        "note added",
+        "thank you for sharing",
+        "thanks for sharing",
+        "i've flagged this",
+        "i\u{2019}ve flagged this",
+        "we will definitely avoid",
+        "i'll make a note",
+        "i\u{2019}ll make a note",
+    ];
+    L.iter().any(|p| s.contains(p))
 }

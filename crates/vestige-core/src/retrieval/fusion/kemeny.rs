@@ -2,14 +2,10 @@
 
 use crate::retrieval::*;
 
-/// Exact Kemeny-Young inside one Condorcet component. 8! = 40320 is the
-/// largest search this branch-and-bound solves exactly. Larger components
-/// use Copeland plus adjacent swaps. Fixed from the size of the search,
-/// before any card.
+/// Exact Kemeny-Young inside one Condorcet component.
 pub(in crate::retrieval) const KEMENY_EXACT_CAP: usize = 8;
 
-/// In-degree inside the pool from edges the index already stored, plus the
-/// RSB antecedent. One pass over the log, not one pass per candidate.
+/// In-degree inside the pool from edges the index already stored, plus the RSB antecedent.
 pub(in crate::retrieval) fn pool_structural_degree(ix: &Index, pool: &[usize]) -> Vec<i64> {
     let mut at = vec![None; ix.turns.len()];
     for (i, &ti) in pool.iter().enumerate() {
@@ -72,8 +68,7 @@ pub(in crate::retrieval) fn kemeny_bound(prefix: &[usize], used: &[bool], net: &
     score
 }
 
-/// Exact Kemeny order of a component. Equal scores keep the RSB order,
-/// which is the initial incumbent, so a tie never falls through to turn id.
+/// Exact Kemeny order of a component.
 pub(in crate::retrieval) fn kemeny_branch_and_bound(
     members: &[usize],
     net: &[Vec<i64>],
@@ -286,8 +281,7 @@ pub(in crate::retrieval) fn tarjan_sccs_best_first(
     if ordered.len() != ns {
         ordered = (0..ns).collect();
     }
-    // Tarjan's component ids are not best-first. Kahn from sources of the
-    // "beats" condensation puts undefeated components first.
+    // Tarjan's component ids are not best-first.
     ordered.into_iter().map(|i| sccs[i].clone()).collect()
 }
 

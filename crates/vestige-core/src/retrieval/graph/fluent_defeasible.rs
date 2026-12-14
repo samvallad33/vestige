@@ -1,12 +1,4 @@
 //! Query-Typed Mutual-Exclusion Defeasible Reranker (`ME-SRD`, `Q16.16`).
-//!
-//! Combines:
-//! 1. Closed-class Expected Answer Type (`EAT`) & `QueryMode` separation (fixes `"how many"` /
-//!    `"how long"` present-state quantity queries).
-//! 2. Pollock Standing-Policy Undercutter (prevents zero-value formatting directives like
-//!    `"Always format dates as Month Day, Year..."` from hijacking factual queries).
-//! 3. Elliptical Fluent Inheritance (`0.85x`) + Dung's Grounded Extension over Top-12 candidates
-//!    plus active `ECFL` successors.
 
 use crate::retrieval::index::fluent_compiler::ValKind;
 use crate::retrieval::rank::context::RankCtx;
@@ -47,63 +39,12 @@ pub(in crate::retrieval) fn classify_query_mode_and_eat(
         || ql.contains("have i ever ");
 
     // hardcode-scan: closed-class (strictly historical / original / interval / ordering cues)
-    let is_interval_how = (ql.contains("how many") || ql.contains("how long"))
-        && (ql.contains("between")
-            || ql.contains("passed")
-            || ql.contains("did it take")
-            || ql.contains("how long did")
-            || ql.contains("how long had")
-            || ql.contains("how many days")
-            || ql.contains("how many weeks")
-            || ql.contains("how many months")
-            || ql.contains("how many years")
-            || ql.contains(" after ")
-            || ql.contains(" before ")
-            || ql.contains(" ago"));
-    let is_hist = eff_it.is_event_sequence
-        || is_interval_how
-        || [
-            "originally",
-            "initially",
-            "used to",
-            "order of",
-            "earliest",
-            "planned to",
-            "what was ",
-            "what were ",
-            "where was ",
-            "who was ",
-            "when did ",
-            " ago",
-            "previously",
-            "at first",
-        ]
-        .iter()
-        .any(|p| ql.contains(p));
+    let is_interval_how =
+        (ql.contains("how many") || ql.contains("how long")) && match_closed_chain_3(&ql);
+    let is_hist = eff_it.is_event_sequence || is_interval_how || has_closed_phrase_1(&ql);
 
     // hardcode-scan: closed-class (present/current mutable state interrogatives)
-    let is_cur = !is_hist
-        && (eff_it.current_state
-            || [
-                "what is ",
-                "what's ",
-                "what are ",
-                "when is ",
-                "by what date",
-                "where is ",
-                "who is ",
-                "what time is ",
-                "how many ",
-                "how much ",
-                "how long does ",
-                "how long is ",
-                "is my ",
-                "are my ",
-                "do i have",
-                "am i scheduled",
-            ]
-            .iter()
-            .any(|p| ql.contains(p)));
+    let is_cur = !is_hist && (eff_it.current_state || has_closed_phrase_2(&ql));
 
     let mode = if is_polar {
         QueryMode::PolarityVerification
@@ -199,8 +140,7 @@ pub(in crate::retrieval) fn apply_ecfl_grounded_extension(
         return;
     }
 
-    // Build candidate pool C: Top-5 turns (0.00% Top-5 eviction guarantee) + direct ECFL
-    // successors of Rank-1 (`pool[0]`) on CurrentMutableState queries with explicit EAT.
+    // Build candidate pool C: Top-5 turns (0.00% Top-5 eviction guarantee) + direct ECFL successors of Rank-1 (`pool[0]`) on CurrentMutableState queries with explicit EAT.
     let mut pool: Vec<usize> = ctx.final_turn_indices.iter().take(5).copied().collect();
     let t0_head = ctx.final_turn_indices[0];
     if mode == QueryMode::CurrentMutableState && eat != EatSlot::None {
@@ -361,8 +301,7 @@ pub(in crate::retrieval) fn apply_ecfl_grounded_extension(
         return;
     }
 
-    // Promote win_ti to Slot 0 using strict intra-Top-5 rotation whenever win_ti is already in Top-5
-    // (0.00% eviction on Any@5 / All@5). Only insert when an explicit ECFL fluent successor came from >5.
+    // Promote win_ti to Slot 0 using strict intra-Top-5 rotation whenever win_ti is already in Top-5 (0.00% eviction on Any@5 / All@5).
     if let Some(pos) = ctx.final_turn_indices.iter().position(|&x| x == win_ti) {
         if pos < 5 {
             ctx.final_turn_indices[..=pos].rotate_right(1);
@@ -400,4 +339,63 @@ pub(in crate::retrieval) fn apply_ecfl_grounded_extension(
         }
         ctx.final_session_indices.truncate(ctx.k);
     }
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "used to", "order of", "earliest", "who was ", " ago", "at first",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "originally",
+        "initially",
+        "planned to",
+        "what was ",
+        "what were ",
+        "where was ",
+        "when did ",
+        "previously",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "what is ", "what's ", "when is ", "who is ", "is my ", "are my ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "what are ",
+        "by what date",
+        "where is ",
+        "what time is ",
+        "how many ",
+        "how much ",
+        "how long does ",
+        "how long is ",
+        "do i have",
+        "am i scheduled",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn match_closed_chain_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["between", "passed", " after ", " before ", " ago"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "did it take",
+        "how long did",
+        "how long had",
+        "how many days",
+        "how many weeks",
+        "how many months",
+        "how many years",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

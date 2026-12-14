@@ -1,9 +1,4 @@
 //! Centering Theory Discourse Coherence (`Q16.16`, Grosz, Joshi & Weinstein 1995).
-//!
-//! Tracks Forward-Looking Centers `Cf(U_n)`, Preferred Center `Cp(U_n)`, and Backward-Looking
-//! Center `Cb(U_n)` across consecutive turns (carrying `Cb` across `t.anaphoric` pronouns),
-//! scoring `CONTINUE` (`1.0`), `RETAIN` (`0.5`), and `SMOOTH-SHIFT` (`0.25`) transitions.
-//! Zero floats, zero open-class wordlists.
 
 use crate::retrieval::QueryPlan;
 use crate::retrieval::index::Index;

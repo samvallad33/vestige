@@ -1,18 +1,4 @@
-//! `receipt(action='prove')`: the proof bundle for one commit.
-//!
-//! Everything here is found by exact handle. The commit's tree (without
-//! `.vestige/proof`) names the tag `tree-<tree>`, which holds every witness
-//! Reflex recorded at that tree; each witness's session names the tag
-//! `reflex-session-<session>`, which holds that session's Failure Pairing
-//! failures and fixes and its Operator stops. Pairings and stop resolutions are
-//! the `closed_by` edges the log recorded between those memories.
-//!
-//! Each witness envelope is opened against the store's actor key before it is
-//! used, a witness is kept only when it is bound to the tree, and the claims
-//! are derived from the kept witnesses by `strata::proof::claims::derive`. The
-//! statement is signed by the same key and written to
-//! `.vestige/proof/<tree>.intoto.jsonl`, as a git note under
-//! `refs/notes/vestige-proof`, or both.
+//! `receipt(action='prove')`: signed in-toto DSSE proof bundle for one commit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -31,7 +17,6 @@ use vestige_core::storage::HandleKind;
 
 use super::reflex;
 
-/// Where `prove` puts the bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Out {
     File,
@@ -54,7 +39,6 @@ impl Out {
     }
 }
 
-/// Every memory carrying exactly this tag.
 fn tagged(storage: &Arc<Storage>, tag: &str) -> Vec<String> {
     let r = storage.resolve_handle(tag);
     if r.kind == HandleKind::Tag && r.exact {
@@ -64,7 +48,6 @@ fn tagged(storage: &Arc<Storage>, tag: &str) -> Vec<String> {
     }
 }
 
-/// The Strata payload digest of the write that admitted this memory.
 fn strata_digest(storage: &Arc<Storage>, id: &str) -> Option<String> {
     let receipt = storage.get_receipt(id).ok()??;
     receipt.mutations.iter().find_map(|m| {
@@ -77,12 +60,6 @@ fn strata_digest(storage: &Arc<Storage>, id: &str) -> Option<String> {
     })
 }
 
-/// The envelope a witness memory holds on its last line.
-fn envelope_of(content: &str) -> Option<Envelope> {
-    serde_json::from_str(content.lines().last()?.trim()).ok()
-}
-
-/// `(closed, closer)` for every `closes` edge touching `id`.
 fn closes_edges(storage: &Arc<Storage>, id: &str) -> Vec<(String, String)> {
     storage
         .get_connections_for_memory(id)
@@ -96,8 +73,6 @@ fn closes_edges(storage: &Arc<Storage>, id: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The proof for `rev` in the repository at `repo`. Blocking: run it off the
-/// async worker.
 pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result<Value, String> {
     let root = git::toplevel(repo).map_err(|e| e.to_string())?;
     let commit = git::commit_id(&root, rev).map_err(|e| e.to_string())?;
@@ -112,7 +87,11 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
         let Some(node) = storage.get_node(&id).ok().flatten() else {
             continue;
         };
-        let opened = envelope_of(&node.content)
+        let opened = node
+            .content
+            .lines()
+            .last()
+            .and_then(|line| serde_json::from_str::<Envelope>(line.trim()).ok())
             .ok_or_else(|| "no envelope".to_string())
             .and_then(|env| {
                 WitnessRecord::open(&env, &trusted)
@@ -159,20 +138,19 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
                         .ok()
                         .flatten()
                         .is_some_and(|n| n.tags.iter().any(|t| t == "reflex-fix"));
-                    if !f.tags.iter().any(|t| t == "reflex-failure") || !fixed_by_fix {
-                        continue;
+                    if f.tags.iter().any(|t| t == "reflex-failure") && fixed_by_fix {
+                        let signature = f.tags.iter().find(|t| t.starts_with("fail-")).cloned();
+                        pairings
+                            .entry((failure.clone(), fix.clone()))
+                            .or_insert_with(|| Pairing {
+                                failure_digest: strata_digest(storage, &failure),
+                                fix_digest: strata_digest(storage, &fix),
+                                failure,
+                                fix,
+                                signature,
+                                session: session.clone(),
+                            });
                     }
-                    let signature = f.tags.iter().find(|t| t.starts_with("fail-")).cloned();
-                    pairings
-                        .entry((failure.clone(), fix.clone()))
-                        .or_insert_with(|| Pairing {
-                            failure_digest: strata_digest(storage, &failure),
-                            fix_digest: strata_digest(storage, &fix),
-                            failure,
-                            fix,
-                            signature,
-                            session: session.clone(),
-                        });
                 }
             }
             if has("operator-stop") {
@@ -231,6 +209,7 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
             unverified.len()
         ));
     }
+
     let statement = Statement::new(Predicate {
         commit: commit.clone(),
         tree: tree.clone(),
@@ -244,20 +223,17 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
         generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         claim_boundary: CLAIM_BOUNDARY.to_string(),
     });
-    let envelope = statement.seal(actor.did(), |m| actor.sign(m));
-    let text = bundle_text(&envelope);
+    let text = bundle_text(&statement.seal(actor.did(), |m| actor.sign(m)));
 
     let mut written = json!({});
     if matches!(out, Out::File | Out::Both) {
         let dir = root.join(PROOF_DIR);
         std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {PROOF_DIR}: {e}"))?;
-        let path = dir.join(bundle_file_name(&tree));
-        std::fs::write(&path, &text).map_err(|e| format!("could not write the bundle: {e}"))?;
+        let fname = bundle_file_name(&tree);
+        std::fs::write(dir.join(&fname), &text)
+            .map_err(|e| format!("could not write the bundle: {e}"))?;
         if let Some(obj) = written.as_object_mut() {
-            obj.insert(
-                "file".to_string(),
-                json!(format!("{PROOF_DIR}/{}", bundle_file_name(&tree))),
-            );
+            obj.insert("file".to_string(), json!(format!("{PROOF_DIR}/{fname}")));
         }
     }
     if matches!(out, Out::Notes | Out::Both) {
@@ -293,10 +269,7 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
         "unverifiedWitnesses": unverified,
         "written": written,
         "bundleSha256": strata::proof::sha256_hex(text.as_bytes()),
-        "verify": format!(
-            "vestige-verify-proof --repo . --commit {commit} --trust {}",
-            actor.did()
-        ),
+        "verify": format!("vestige-verify-proof --repo . --commit {commit} --trust {}", actor.did()),
         "claimBoundary": CLAIM_BOUNDARY,
     }))
 }

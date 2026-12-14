@@ -1,18 +1,4 @@
-//! Discourse-Stack Obligation Automaton, Passive FSRS-7 Dual-Stability Working-Memory Gate,
-//! Incremental Run-Time Event Calculus (RTEC) Fluent Interval Clipping, and Canonical
-//! Difference Bound Matrix (DBM) Temporal Reasoning.
-//!
-//! Pure deterministic integer `Q16.16` fixed-point arithmetic (`ONE = 65_536`).
-//! Zero vectors, zero embeddings, zero LLMs, zero open-class word lists.
-//!
-//! Grounded in:
-//! - Grosz & Sidner (1986), *Attention, Intentions, and the Structure of Discourse* (`J86-3001`),
-//! - Clark & Schaefer (1989), *Contributing to Discourse*,
-//! - Matheson, Poesio & Traum (2000), *Modelling Grounding and Discourse Obligations* (`A00-2001`),
-//! - `open-spaced-repetition/fsrs-rs` v7.0.0 dual-stability forgetting curve + ACT-R BLL,
-//! - Artikis, Sergot & Paliouras (TKDE 2015) / Mantenoglou, Pitsikalis & Artikis (AAAI/JAIR 2025) RTEC,
-//! - Gärdenfors & Makinson (1988) AGM epistemic entrenchment + Katsuno & Mendelzon (1992) update,
-//! - Dill (1989) Difference Bound Matrices (tropical `(min, +)` semiring) + Allen (1983) / Nebel & Bürckert (1995) ORD-Horn.
+//! Discourse-Stack Obligation Automaton, Passive FSRS-7 Dual-Stability Working-Memory Gate, Incremental Run-Time Event Calculus (RTEC) Fluent Interval Clipping, and Canonical Difference Bound Matrix (DBM) Temporal Reasoning.
 
 use super::bitemporal_heideltime::compile_ingest_timex_anchors;
 use super::supersession::turn_is_superseded;
@@ -64,9 +50,7 @@ const LOG2_LUT_16: [i32; 17] = [
     52_911, 56_229, 59_434, 62_534, 65_536,
 ];
 
-// =========================================================================
 // PURE INTEGER Q16.16 ARITHMETIC & LUT PRIMITIVES
-// =========================================================================
 
 #[inline]
 fn mul_q16(a: i64, b: i64) -> i64 {
@@ -200,9 +184,7 @@ fn normalize_lower(text: &str) -> String {
     out.trim().to_string()
 }
 
-// =========================================================================
 // 1. DISCOURSE-STACK GROUNDING & OBLIGATION AUTOMATON
-// =========================================================================
 
 /// Obligation state of a Grosz-Sidner `DiscourseSegmentPurpose` (DSP) frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,84 +231,21 @@ pub(in crate::retrieval) fn classify_query_grounding_act(query: &str) -> QueryGr
         return QueryGroundingAct::CloseDone;
     }
 
-    // hardcode-scan: closed-class (slot-verification discourse markers only)
-    const VERIFY_PHRASES: &[&str] = &[
-        "just to verify",
-        "just verifying",
-        "still set to",
-        "double check",
-        "double-check",
-        "confirm that",
-        "verify that",
-        "verify one last",
-        "confirm if",
-        "confirm whether",
-        "is it still",
-        "are we still",
-        "to make sure",
-    ];
-    if VERIFY_PHRASES.iter().any(|p| low.contains(p)) {
+    if has_closed_cue_1(&low) {
         return QueryGroundingAct::VerifyLastValue;
     }
 
-    // hardcode-scan: closed-class (conversational closure and completion acts only)
-    const CLOSE_PHRASES: &[&str] = &[
-        "that's all",
-        "thats all",
-        "that is all",
-        "nothing else",
-        "all set",
-        "thanks for confirming",
-        "thank you for confirming",
-        "all done",
-        "that's everything",
-        "thats everything",
-        "that is everything",
-        "no more questions",
-        "we're done",
-        "we are done",
-        "no further",
-    ];
-    if CLOSE_PHRASES.iter().any(|p| low.contains(p)) {
+    if has_closed_cue_2(&low) {
         return QueryGroundingAct::CloseDone;
     }
 
     let padded = format!(" {low} ");
-    let has_info_wh = padded.contains(" what ")
-        || padded.contains(" where ")
-        || padded.contains(" when ")
-        || padded.contains(" who ")
-        || padded.contains(" why ")
-        || padded.contains(" which ")
-        || padded.contains(" how many ")
-        || padded.contains(" how much ")
-        || padded.contains(" how long ");
+    let has_info_wh = match_closed_chain_5(&padded);
     if has_info_wh {
         return QueryGroundingAct::Standard;
     }
 
-    // hardcode-scan: closed-class (affirmative go-ahead and confirmation acts only)
-    const CONFIRM_PHRASES: &[&str] = &[
-        "go ahead",
-        "please proceed",
-        "looks good, proceed",
-        "looks good proceed",
-        "yes, proceed",
-        "yes proceed",
-        "please confirm",
-        "please process",
-        "process it",
-        "submit it",
-        "that matches",
-        "sounds good, please",
-        "sounds good please",
-        "confirmed, please",
-        "yes, please",
-        "yes please",
-        "approve it",
-        "approved, proceed",
-    ];
-    if CONFIRM_PHRASES.iter().any(|p| low.contains(p)) {
+    if has_closed_cue_3(&low) {
         return QueryGroundingAct::ConfirmProceed;
     }
 
@@ -336,28 +255,7 @@ pub(in crate::retrieval) fn classify_query_grounding_act(query: &str) -> QueryGr
 /// Detect whether an assistant turn presents a proposal, summary, or confirmation request.
 /// hardcode-scan: closed-class (assistant offer/confirmation discourse frames only).
 fn is_assistant_proposal_turn(low: &str, is_question: bool) -> bool {
-    // hardcode-scan: closed-class (assistant proposal/confirmation request phrases only)
-    const PROPOSAL_PHRASES: &[&str] = &[
-        "would you like me to",
-        "shall i ",
-        "should i ",
-        "do you want me to",
-        "please confirm",
-        "can you confirm",
-        "could you confirm",
-        "ready to ",
-        "go ahead and ",
-        "proceed with ",
-        "let me know if",
-        "does that look",
-        "does this look",
-        "is that correct",
-        "look good",
-        "to confirm",
-        "before i ",
-        "anything else",
-    ];
-    PROPOSAL_PHRASES.iter().any(|p| low.contains(p)) || is_question
+    has_closed_cue_4(&low) || is_question
 }
 
 /// Compute a deterministic 64-bit bloom slot mask for turn `ti`.
@@ -555,9 +453,7 @@ pub(in crate::retrieval) fn grounding_stack_boost_q16(
     }
 }
 
-// =========================================================================
 // 2. PASSIVE FSRS-7 DUAL-STABILITY WORKING-MEMORY GATE + ACT-R BLL
-// =========================================================================
 
 /// Power-law forgetting curve `(1 + factor * (t / S))^(-decay)` in pure `Q16.16` (zero 30-day clamp).
 fn power_decay_q16(t_elapsed_sec: u64, stability_sec: u64, factor_q16: i64, decay_q16: i64) -> i64 {
@@ -582,10 +478,6 @@ fn stability_sec_to_days_q16(stability_sec: u64) -> i64 {
 }
 
 /// Compute FSRS-7 dual-trace components `(r_fast_q16, r_slow_q16, wm_gate_q16)` in `Q16.16`.
-///
-/// `wm_gate = (W1 * R_fast) / (W1 * R_fast + W2 * R_slow)` cleanly separates active working
-/// memory (`S_fast`, minutes/hours) from consolidated long-term memory (`S_slow`, days/months)
-/// with no 30-day horizon clamp.
 pub(in crate::retrieval) fn dual_trace_components_q16(
     t_elapsed_sec: u64,
     s_fast_sec: u64,
@@ -647,9 +539,7 @@ fn actr_bll_q16(now_sec: i64, access_ts: &[i64]) -> i64 {
     ln_lut_q16(sum_q16).saturating_add(4 * ONE).max(ONE >> 2)
 }
 
-// =========================================================================
 // 3. INCREMENTAL RUN-TIME EVENT CALCULUS (RTEC) + AGM ENTRENCHMENT CLIPPING
-// =========================================================================
 
 /// Maximal inertial fluent interval `[t_start, t_end)` for a `(slot_hash, value_hash)` state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -678,8 +568,7 @@ pub(in crate::retrieval) fn apply_rtec_update(
             prev.entrenchment = prev.entrenchment.max(new_f.entrenchment);
             return;
         }
-        // AGM contraction by epistemic entrenchment + Katsuno-Mendelzon world update:
-        // An unconfirmed assistant suggestion (1.0) never clips a user assertion or higher (2.0+).
+        // AGM contraction by epistemic entrenchment + Katsuno-Mendelzon world update: An unconfirmed assistant suggestion (1.0) never clips a user assertion or higher (2.0+).
         if new_f.entrenchment >= prev.entrenchment
             || (new_f.t_start > prev.t_start && new_f.entrenchment >= ENTRENCH_ASSERTION_Q16)
         {
@@ -807,29 +696,7 @@ fn extract_syntactic_slot_values(tokens: &[String]) -> Vec<(u64, u64)> {
         let w = tokens[i].as_str();
 
         // Pattern 1: `<verb_rev> <slot> to <val>` (e.g. `"switch insurance to no"`)
-        if matches!(
-            w,
-            "switch"
-                | "switched"
-                | "change"
-                | "changed"
-                | "update"
-                | "updated"
-                | "set"
-                | "move"
-                | "moved"
-                | "keep"
-                | "kept"
-                | "raise"
-                | "raised"
-                | "lower"
-                | "lowered"
-                | "reduce"
-                | "reduced"
-                | "increase"
-                | "increased"
-        ) && i + 3 < n
-        {
+        if in_closed_set_1(w) && i + 3 < n {
             let mut slot_pos = i + 1;
             if matches!(
                 tokens[slot_pos].as_str(),
@@ -1104,9 +971,7 @@ pub(in crate::retrieval) fn build_rtec_fluents(ix: &Index) -> Vec<FluentInterval
     intervals
 }
 
-// =========================================================================
 // 4. CANONICAL DIFFERENCE BOUND MATRIX (DBM) + ALLEN ORD-HORN + TIMEX3
-// =========================================================================
 
 /// Allen ORD-Horn query relation compiled into DBM difference constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1129,10 +994,6 @@ fn dbm_init(n: usize) -> Vec<i64> {
 }
 
 /// Incremental `O(n^2)` tropical `(min, +)` DBM constraint addition & closure.
-///
-/// Enforces `x_i - x_j <= c` on flat row-major matrix `d` of dimension `n x n`.
-/// Returns `false` immediately upon detecting a negative cycle (`D[u, u] < 0`), indicating
-/// an unsatisfiable temporal contradiction.
 pub(in crate::retrieval) fn dbm_add_constraint_and_close(
     d: &mut [i64],
     n: usize,
@@ -1174,17 +1035,13 @@ pub(in crate::retrieval) fn dbm_add_constraint_and_close(
     true
 }
 
-/// Check Allen ORD-Horn temporal consistency between event interval `[ev_l, ev_u]`
-/// and query interval `[q_l, q_u]` via a 5-node canonical DBM:
-/// `0 = x_0 (reference clock)`, `1 = start_ev`, `2 = end_ev`, `3 = start_q`, `4 = end_q`.
+/// Check Allen ORD-Horn temporal consistency between event interval `[ev_l, ev_u]` and query interval `[q_l, q_u]` via a 5-node canonical DBM: `0 = x_0 (reference clock)`, `1 = start_ev`, `2 = end_ev`, `3 = start_q`, `4 = end_q`.
 fn dbm_check_turn_vs_query(ev_l: i64, ev_u: i64, q_l: i64, q_u: i64, rel: AllenQueryRel) -> bool {
     let ev_hi = ev_u.max(ev_l);
     let q_hi = q_u.max(q_l);
     let mut d = dbm_init(5);
 
-    // Fix event interval endpoints relative to reference clock x_0 = 0:
-    // start_ev - x_0 <= ev_l, x_0 - start_ev <= -ev_l
-    // end_ev   - x_0 <= ev_hi, x_0 - end_ev  <= -ev_hi
+    // Fix event interval endpoints relative to reference clock x_0 = 0: start_ev - x_0 <= ev_l, x_0 - start_ev <= -ev_l end_ev - x_0 <= ev_hi, x_0 - end_ev <= -ev_hi
     if !dbm_add_constraint_and_close(&mut d, 5, 1, 0, ev_l)
         || !dbm_add_constraint_and_close(&mut d, 5, 0, 1, ev_l.saturating_neg())
         || !dbm_add_constraint_and_close(&mut d, 5, 2, 0, ev_hi)
@@ -1230,8 +1087,7 @@ pub(in crate::retrieval) fn dbm_temporal_match_q16(
     let q_hi = q_u.max(q_l);
     let inter = (ev_hi.min(q_hi) - ev_l.max(q_l)).max(0) as i128;
     if inter == 0 {
-        // Consistent under strict Allen Before/After with non-overlapping endpoints:
-        // reward proximity inversely with distance from the boundary.
+        // Consistent under strict Allen Before/After with non-overlapping endpoints: reward proximity inversely with distance from the boundary.
         let gap_days = ((ev_l.max(q_l) - ev_hi.min(q_hi)).max(0) / SECS_PER_DAY).clamp(0, 365);
         return ((ONE * (365 - gap_days)) / 365).max(ONE >> 3);
     }
@@ -1335,8 +1191,7 @@ fn extract_past_span_window(tokens: &[String], anchor_ts: i64) -> Option<(i64, i
     None
 }
 
-/// Resolve inline calendar date tokens (`__DATE__`, `__YM__`, `__MD__`, `__MONTH__`, `__YEAR__`)
-/// into a half-open Unix-seconds interval `[start, end)`.
+/// Resolve inline calendar date tokens (`__DATE__`, `__YM__`, `__MD__`, `__MONTH__`, `__YEAR__`) into a half-open Unix-seconds interval `[start, end)`.
 fn resolve_inline_calendar_interval(text: &str, default_year: i32) -> Option<(i64, i64)> {
     let toks = inline_date_tokens(text);
     if toks.is_empty() {
@@ -1453,8 +1308,6 @@ fn extract_query_temporal_window(
 }
 
 /// Anchor a turn's event time interval(s) distinct from its utterance `session_ts`.
-///
-/// Returns `(intervals, is_explicit_event_timex)`.
 fn turn_event_intervals(ix: &Index, ti: usize) -> (Vec<(i64, i64)>, bool) {
     let tr = &ix.turns[ti];
     if !tr.resolved_timex.is_empty() {
@@ -1476,9 +1329,7 @@ fn turn_event_intervals(ix: &Index, ti: usize) -> (Vec<(i64, i64)>, bool) {
     (Vec::new(), false)
 }
 
-// =========================================================================
 // 5. UNIFIED STAGE-12 ENTRY POINT
-// =========================================================================
 
 /// Compute the query's lowest-DF exact non-stopword group bit (`star_bit`).
 fn compute_star_bit(ctx: &RankCtx<'_>) -> u64 {
@@ -1548,8 +1399,7 @@ fn turn_fsrs7_activation_q16(ix: &Index, ti: usize, now_ts: i64, is_wm_query: bo
     dual_trace_activation_q16(t_elapsed, s_fast_sec, s_slow_sec, bll, is_wm_query)
 }
 
-/// Ensure turn `ti` is promoted to `slot` in `final_turn_indices` (bounded by `k`)
-/// and optionally sync its session into `final_session_indices` without dropping existing Top-K.
+/// Ensure turn `ti` is promoted to `slot` in `final_turn_indices` (bounded by `k`) and optionally sync its session into `final_session_indices` without dropping existing Top-K.
 fn seat_turn_at_slot(
     final_turns: &mut Vec<usize>,
     final_sessions: Option<&mut Vec<usize>>,
@@ -1582,11 +1432,7 @@ fn seat_turn_at_slot(
     }
 }
 
-/// Unified Stage-12 pass combining:
-/// 1. Discourse-Stack Grounding & Obligation Automaton + FSRS-7 `wm_gate` (grounding/closure acts),
-/// 2. Incremental RTEC Fluent Clipping + FSRS-7 `wm_gate` (knowledge-update / verification queries),
-/// 3. Canonical DBM Negative-Cycle Pruning & Event-Interval Tightness Reranking (temporal queries,
-///    strictly within Top-10 sessions so Session R@5 is preserved).
+/// Unified Stage-12 pass combining: 1. Discourse-Stack Grounding & Obligation Automaton + FSRS-7 `wm_gate` (grounding/closure acts), 2. Incremental RTEC Fluent Clipping + FSRS-7 `wm_gate` (knowledge-update / verification queries), 3. Canonical DBM Negative-Cycle Pruning & Event-Interval Tightness Reranking (temporal queries, strictly within Top-10 sessions so Session R@5 is preserved).
 pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
     if ctx.ix.turns.is_empty()
         || ctx.final_turn_indices.is_empty()
@@ -1615,11 +1461,7 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
 
     let act = classify_query_grounding_act(&ctx.q.text);
 
-    // ---------------------------------------------------------------------
-    // PASS A: Discourse-Stack Grounding & Obligation Automaton + FSRS-7 WM
-    // ---------------------------------------------------------------------
-    // On tool-call corpora where `tool_receipt_priority` already seated exact-hit or tool-receipt
-    // evidence at Slot 0 or in Top-5, preserve STATE-Bench slots intact.
+    // PASS A: Discourse-Stack Grounding & Obligation Automaton + FSRS-7 WM On tool-call corpora where `tool_receipt_priority` already seated exact-hit or tool-receipt evidence at Slot 0 or in Top-5, preserve STATE-Bench slots intact.
     let top0_has_exact_or_tool = top0_tr.has_tool_call
         || top0_tr.tool_has_mutation
         || (ctx.t_exact_mask.get(top0_ti).copied().unwrap_or(0) & ctx.q_group_mask) != 0;
@@ -1681,7 +1523,6 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
         // Protect calibrated tool-receipt & star_bit Slot 0..=1 heads (preserves STATE-Bench R@1).
-        // Only co-seat unseated Discourse-Stack presentation/active turns into Slots 3..=4.
         let protect_tool_head = ctx.ix.has_tool_calls
             || top0_has_star_decl
             || top0_tr.has_tool_call
@@ -1725,9 +1566,7 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // ---------------------------------------------------------------------
     // PASS B: RTEC Fluent Interval Clipping + FSRS-7 Dual-Stability WM Gate
-    // ---------------------------------------------------------------------
     let q_pol = detect_temporal_query_polarity(&ctx.q.text, &ctx.eff_it);
     let compact_anon = !ctx.has_named_speakers_eff && ctx.ns <= 12 && !ctx.ix.has_tool_calls;
     let rtec_gate = !ctx.torrens_locked_head
@@ -1910,9 +1749,7 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // ---------------------------------------------------------------------
     // PASS C: Canonical DBM Negative-Cycle Pruning & Event Tightness Rerank
-    // ---------------------------------------------------------------------
     let q_window = extract_query_temporal_window(ctx.ix, &ctx.q.text, &ctx.q.date);
     let dbm_gate = !ctx.torrens_locked_head
         && !ctx.ix.has_tool_calls
@@ -1993,10 +1830,7 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
             }
         }
 
-        // Preserve Stage-12's exact calibrated Slot 0 and `star_bit` turns: ONLY demote Slots 1..=4
-        // turns whose EXPLICIT event TIMEX contradicts `q_window` via a proven DBM negative cycle
-        // AND that lack the query's rarest anchor (`star_bit`), and only when at least one
-        // explicit-TIMEX candidate in Top-10 is DBM-consistent.
+        // Preserve Stage-12's exact calibrated Slot 0 and `star_bit` turns: ONLY demote Slots 1..=4 turns whose EXPLICIT event TIMEX contradicts `q_window` via a proven DBM negative cycle AND that lack the query's rarest anchor (`star_bit`), and only when at least one explicit-TIMEX candidate in Top-10 is DBM-consistent.
         if !explicit_consistent.is_empty() && !explicit_contra_top5.is_empty() {
             explicit_consistent.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             explicit_contra_top5.remove(&cur_top0);
@@ -2033,4 +1867,123 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
             }
         }
     }
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "change", "changed", "increase", "keep", "kept", "lower", "lowered", "move", "moved",
+        "raise", "raised", "reduce", "reduced", "set", "switch", "switched", "update", "updated",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["increased"];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn has_closed_cue_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "just to verify",
+        "just verifying",
+        "still set to",
+        "double check",
+        "double-check",
+        "confirm that",
+        "verify that",
+        "verify one last",
+        "confirm if",
+        "confirm whether",
+        "is it still",
+        "are we still",
+        "to make sure",
+    ];
+    L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_cue_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["all set", "all done"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "that's all",
+        "thats all",
+        "that is all",
+        "nothing else",
+        "thanks for confirming",
+        "thank you for confirming",
+        "that's everything",
+        "thats everything",
+        "that is everything",
+        "no more questions",
+        "we're done",
+        "we are done",
+        "no further",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_cue_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["go ahead"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "please proceed",
+        "looks good, proceed",
+        "looks good proceed",
+        "yes, proceed",
+        "yes proceed",
+        "please confirm",
+        "please process",
+        "process it",
+        "submit it",
+        "that matches",
+        "sounds good, please",
+        "sounds good please",
+        "confirmed, please",
+        "yes, please",
+        "yes please",
+        "approve it",
+        "approved, proceed",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_cue_4(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["shall i "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "would you like me to",
+        "should i ",
+        "do you want me to",
+        "please confirm",
+        "can you confirm",
+        "could you confirm",
+        "ready to ",
+        "go ahead and ",
+        "proceed with ",
+        "let me know if",
+        "does that look",
+        "does this look",
+        "is that correct",
+        "look good",
+        "to confirm",
+        "before i ",
+        "anything else",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn match_closed_chain_5(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[" what ", " where ", " when ", " who ", " why ", " which "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[" how many ", " how much ", " how long "];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

@@ -1,127 +1,87 @@
-//! v3 SQLite guard.
-//!
-//! 4.0 never opens a v3 SQLite store read-write. Every read-write storage
-//! entry point calls [`detect_v3`] first: a file that carries the SQLite
-//! magic — any schema version, since 4.0 itself writes no SQLite — is opened
-//! only through a read-only `immutable=1` URI to read its schema version,
-//! and refused with [`StorageError::V3StoreNeedsMigration`].
-//!
-//! The magic sniff and header fallback parse raw bytes with std only, so the
-//! guard compiles (and still refuses) in builds without the legacy engine.
-//! When `legacy-sqlite` is compiled in, the schema version is read from the
-//! store's own `schema_version` table through the mandated read-only URI.
+//! v3 legacy format guard — detects and refuses unmigrated stores read-only.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::storage::types::{Result, StorageError};
 
-/// First 16 bytes of every SQLite 3 database file.
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-
-/// Actionable next step embedded in every refusal.
 pub const MIGRATION_HINT: &str =
     "run: vestige migrate-to-strata --from <path>  (the original is never modified)";
 
-/// A detected v3 SQLite store. `schema_version` is the highest
-/// `schema_version.version` row (0 when it could not be read).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct V3Info {
-    /// Path of the SQLite file. Never opened read-write.
     pub path: PathBuf,
-    /// Highest schema version recorded in the store; 0 = unknown.
     pub schema_version: u32,
 }
 
 impl V3Info {
-    /// Operator line. A schema version is included only when one was read;
-    /// `0` means the table was not read (the default binary does not link rusqlite).
     pub fn refusal_message(&self) -> String {
         if self.schema_version == 0 {
             format!(
-                "v3 SQLite store at {} cannot be opened by 4.0. {}",
-                self.path.display(),
-                MIGRATION_HINT
+                "v3 SQLite store at {} cannot be opened by 4.0. {MIGRATION_HINT}",
+                self.path.display()
             )
         } else {
             format!(
-                "v3 SQLite store at {} (schema version {}) cannot be opened by 4.0. {}",
+                "v3 SQLite store at {} (schema version {}) cannot be opened by 4.0. {MIGRATION_HINT}",
                 self.path.display(),
-                self.schema_version,
-                MIGRATION_HINT
+                self.schema_version
             )
         }
     }
 }
 
-/// Detect a v3 SQLite file at `path`.
-///
-/// Reads at most the 100-byte database header (std file read, no write
-/// handle of any kind). Returns `Ok(None)` for missing files, empty files,
-/// and any file that does not carry the SQLite magic.
-pub fn detect_v3(path: &Path) -> Result<Option<V3Info>> {
+fn read_header(file: &mut std::fs::File) -> std::io::Result<([u8; 100], usize)> {
     let mut header = [0u8; 100];
-    let Ok(mut file) = std::fs::File::open(path) else {
-        // A missing file is not a v3 store; the real open path reports it.
-        return Ok(None);
-    };
     let mut filled = 0usize;
-    while filled < header.len() {
-        let Some(buf) = header.get_mut(filled..) else {
+    while let Some(buf) = header.get_mut(filled..) {
+        if buf.is_empty() {
             break;
-        };
-        match std::io::Read::read(&mut file, buf) {
+        }
+        match file.read(buf) {
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return Ok(None),
+            Err(e) => return Err(e),
         }
     }
-    if filled < SQLITE_MAGIC.len() || &header[..16] != SQLITE_MAGIC {
+    Ok((header, filled))
+}
+
+pub fn detect_v3(path: &Path) -> Result<Option<V3Info>> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Ok(None);
+    };
+    let Ok((header, filled)) = read_header(&mut file) else {
+        return Ok(None);
+    };
+    if filled < SQLITE_MAGIC.len() || !header.starts_with(SQLITE_MAGIC) {
         return Ok(None);
     }
-    let schema_version = read_schema_version(path, &header);
     Ok(Some(V3Info {
         path: path.to_path_buf(),
-        schema_version,
+        schema_version: read_schema_version(&header),
     }))
 }
 
-/// Like [`detect_v3`], for callers that must decide whether a file at `path`
-/// may be treated as "no v3 store".
-///
-/// `Ok(None)` only when nothing exists at `path`. A path that exists but
-/// cannot be read, is empty, or does not carry the plain SQLite magic (an
-/// encrypted or truncated store, for example) is an error: its contents are
-/// unknown, so it must not be skipped as if it were absent.
 pub fn detect_v3_strict(path: &Path) -> Result<Option<V3Info>> {
-    let mut header = [0u8; 100];
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(unrecognised_store(path, &format!("cannot be opened: {e}"))),
     };
-    let mut filled = 0usize;
-    while filled < header.len() {
-        let Some(buf) = header.get_mut(filled..) else {
-            break;
-        };
-        match std::io::Read::read(&mut file, buf) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(unrecognised_store(path, &format!("cannot be read: {e}"))),
-        }
-    }
+    let (header, filled) = read_header(&mut file)
+        .map_err(|e| unrecognised_store(path, &format!("cannot be read: {e}")))?;
     if filled == 0 {
         return Err(unrecognised_store(path, "is empty"));
     }
-    if filled < SQLITE_MAGIC.len() || &header[..16] != SQLITE_MAGIC {
+    if filled < SQLITE_MAGIC.len() || !header.starts_with(SQLITE_MAGIC) {
         return Err(unrecognised_store(path, "is not a plain SQLite database"));
     }
-    let schema_version = read_schema_version(path, &header);
     Ok(Some(V3Info {
         path: path.to_path_buf(),
-        schema_version,
+        schema_version: read_schema_version(&header),
     }))
 }
 
@@ -133,7 +93,6 @@ fn unrecognised_store(path: &Path, what: &str) -> StorageError {
     ))
 }
 
-/// Build the canonical refusal for a detected v3 store.
 pub fn refuse_v3(info: &V3Info) -> StorageError {
     StorageError::V3StoreNeedsMigration {
         path: info.path.display().to_string(),
@@ -142,19 +101,17 @@ pub fn refuse_v3(info: &V3Info) -> StorageError {
     }
 }
 
-/// Refuse a v3 SQLite file at `path`; pass anything else through.
 pub fn ensure_not_v3(path: &Path) -> Result<()> {
-    match detect_v3(path)? {
-        Some(info) => Err(refuse_v3(&info)),
-        None => Ok(()),
-    }
+    detect_v3(path)?.map_or(Ok(()), |info| Err(refuse_v3(&info)))
 }
 
-/// True when the read-write v3 refusal is compiled in.
 pub fn v3_rw_guard_armed() -> bool {
     false
 }
 
-fn read_schema_version(_path: &Path, header: &[u8; 100]) -> u32 {
-    u32::from_be_bytes([header[60], header[61], header[62], header[63]])
+fn read_schema_version(header: &[u8; 100]) -> u32 {
+    header
+        .get(60..64)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map_or(0, u32::from_be_bytes)
 }

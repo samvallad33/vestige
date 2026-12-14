@@ -1,8 +1,4 @@
 //! DIH-PCE: Kotlerman `balAPinc` Directional Entailment over Explicit Concept Lists (`Q16.16`).
-//!
-//! Implements the Distributional Inclusion Hypothesis (`balAPinc = sqrt(APinc(u->v) * LIN(u,v))`)
-//! in pure integer `Q16.16` over zero-vector explicit concept signatures drawn strictly from
-//! exact stems, WordNet 3.1 upward hypernyms, ConceptNet 5.7 4-rel neighbors, and Roget 1911 heads.
 
 use crate::retrieval::*;
 

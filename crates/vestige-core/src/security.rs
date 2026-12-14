@@ -1,48 +1,37 @@
-//! Local secret-detection primitives for memory ingestion.
-//!
-//! Vestige is often handed transcripts, incident notes, and configuration
-//! snippets.  Those are useful memories, but they are also a common route for
-//! credentials to enter a long-lived local store.  This module deliberately
-//! keeps detection local, dependency-free, and non-retentive: callers receive
-//! a credential class and a short BLAKE3 fingerprint, never the matched value.
+//! Local non-retentive secret-detection primitives for memory ingestion.
 
 use std::fmt;
 
-/// Controls whether a caller deliberately permits a detected credential to be
-/// stored. The default is always [`SecretPolicy::Reject`].
+/// Largest content the secret scanner will walk (16 MiB).
+pub const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum distinct findings kept per [`SecretKind`].
+pub const MAX_FINDINGS_PER_KIND: usize = 64;
+
+/// Controls whether a caller deliberately permits a detected credential to be stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SecretPolicy {
-    /// Refuse provider-specific credential shapes before any write side effect.
     #[default]
     Reject,
-    /// Allow storage only when the immediate caller made an explicit choice.
     AllowExplicitly,
 }
 
-/// The confidence attached to a possible credential finding.
-///
-/// Only [`SecretConfidence::Blocking`] findings reject a write by default.
-/// Entropy-only findings are returned by audits for human review, but are not
-/// safe enough to reject automatically (UUIDs, hashes, and model identifiers
-/// often look random too).
+/// Confidence attached to a possible credential finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecretConfidence {
-    /// A provider-specific credential shape with a low false-positive rate.
     Blocking,
-    /// A suspicious value that needs review but must not block ordinary data.
     Review,
 }
 
 impl fmt::Display for SecretConfidence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Blocking => write!(f, "blocking"),
-            Self::Review => write!(f, "review"),
-        }
+        f.write_str(match self {
+            Self::Blocking => "blocking",
+            Self::Review => "review",
+        })
     }
 }
 
-/// A provider-specific or audit-only secret classification.
+/// Provider-specific or audit-only secret classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecretKind {
     GoogleApiKey,
@@ -58,7 +47,6 @@ pub enum SecretKind {
 }
 
 impl SecretKind {
-    /// Stable, human-readable name suitable for safe user-facing errors.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::GoogleApiKey => "Google API key",
@@ -81,10 +69,7 @@ impl fmt::Display for SecretKind {
     }
 }
 
-/// A safe description of a detected credential.
-///
-/// The matched value is intentionally not stored here, so propagating or
-/// logging a finding cannot leak the credential it describes.
+/// Non-retentive description of a detected credential (class + BLAKE3 fingerprint).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SecretFinding {
     pub kind: SecretKind,
@@ -93,7 +78,6 @@ pub struct SecretFinding {
 }
 
 impl SecretFinding {
-    /// Whether this finding rejects a normal write.
     pub fn blocks_ingestion(&self) -> bool {
         self.confidence == SecretConfidence::Blocking
     }
@@ -105,167 +89,80 @@ impl fmt::Display for SecretFinding {
     }
 }
 
-/// Scan content for known credential shapes and audit-only suspicious values.
-///
-/// This intentionally avoids returning matched strings.  Provider-specific
-/// matches are blocking; the high-entropy fallback is review-only.
+/// Scan `content` for known blocking credential shapes and review-only entropy candidates.
 pub fn scan_secrets(content: &str) -> Vec<SecretFinding> {
     let mut findings = Vec::new();
-    // Work budget: the scan is linear per pattern, so a pathological blob is
-    // bounded at MAX_SCAN_BYTES (far above any ingest cap) and the tail is
-    // reported instead of silently skipped. Findings are also deduplicated by
-    // fingerprint, and capped per kind (see `push_finding`), so a blob that
-    // repeats one token a million times costs one entry, not a million.
     let content = if content.len() > MAX_SCAN_BYTES {
-        let mut end = MAX_SCAN_BYTES;
-        while !content.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = content.floor_char_boundary(MAX_SCAN_BYTES);
         tracing::warn!(
             bytes = content.len(),
             scanned = end,
             "Secret scan truncated to its byte budget; the tail was not scanned"
         );
-        &content[..end]
+        content.get(..end).unwrap_or(content)
     } else {
         content
     };
 
-    // Google API keys are `AIza` followed by 35 URL-safe base64 characters.
-    for value in exact_prefixed_runs(content, "AIza", 35, is_urlsafe_key_char) {
-        push_finding(
-            &mut findings,
-            SecretKind::GoogleApiKey,
-            SecretConfidence::Blocking,
-            value,
-        );
-    }
+    let mut add_blocking = |kind: SecretKind, matches: Vec<&str>| {
+        for value in matches {
+            push_finding(&mut findings, kind, SecretConfidence::Blocking, value);
+        }
+    };
 
-    // GitHub publishes stable token formats: classic tokens have 36 characters
-    // after their prefix and fine-grained tokens have 82. Exact shapes plus
-    // delimiters avoid treating documentation or identifier-like prose as a
-    // credential.
+    add_blocking(
+        SecretKind::GoogleApiKey,
+        exact_prefixed_runs(content, "AIza", 35, is_urlsafe_key_char),
+    );
     for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
-        for value in exact_prefixed_runs(content, prefix, 36, is_alphanumeric) {
-            push_finding(
-                &mut findings,
-                SecretKind::GitHubToken,
-                SecretConfidence::Blocking,
-                value,
-            );
-        }
-    }
-    for value in exact_prefixed_runs(content, "github_pat_", 82, is_alphanumeric_or_underscore) {
-        push_finding(
-            &mut findings,
+        add_blocking(
             SecretKind::GitHubToken,
-            SecretConfidence::Blocking,
-            value,
+            exact_prefixed_runs(content, prefix, 36, is_alphanumeric),
         );
     }
-
-    // AKIA is the long-lived IAM key prefix; ASIA is the temporary STS form.
+    add_blocking(
+        SecretKind::GitHubToken,
+        exact_prefixed_runs(content, "github_pat_", 82, is_alphanumeric_or_underscore),
+    );
     for prefix in ["AKIA", "ASIA", "ABIA", "ACCA", "A3T"] {
-        for value in exact_prefixed_runs(content, prefix, 20 - prefix.len(), is_aws_key_char) {
-            push_finding(
-                &mut findings,
-                SecretKind::AwsAccessKeyId,
-                SecretConfidence::Blocking,
-                value,
-            );
-        }
-    }
-
-    for value in slack_token_runs(content) {
-        push_finding(
-            &mut findings,
-            SecretKind::SlackToken,
-            SecretConfidence::Blocking,
-            value,
+        add_blocking(
+            SecretKind::AwsAccessKeyId,
+            exact_prefixed_runs(content, prefix, 20 - prefix.len(), is_aws_key_char),
         );
     }
-
-    for value in pem_private_key_runs(content) {
-        push_finding(
-            &mut findings,
-            SecretKind::PemPrivateKey,
-            SecretConfidence::Blocking,
-            value,
-        );
-    }
-
-    // Azure AD client secrets use the distinctive `...<digit>Q~...` shape.
-    // The documented/observed form has three URL-safe characters, a digit,
-    // and then 31–34 more characters after `Q~`. This catches the reported
-    // secret even when it was copied into an unlabelled transcript.
-    for value in azure_client_secret_runs(content) {
-        push_finding(
-            &mut findings,
-            SecretKind::AzureClientSecret,
-            SecretConfidence::Blocking,
-            value,
-        );
-    }
-
-    // Anthropic keys are `sk-ant-` plus a long URL-safe run. A real key mixes
-    // lower case, upper case and digits, which a kebab-case slug that happens
-    // to start with `sk-ant-` does not.
-    for value in min_prefixed_runs(content, "sk-ant-", 40, is_urlsafe_key_char) {
-        push_finding(
-            &mut findings,
-            SecretKind::AnthropicApiKey,
-            SecretConfidence::Blocking,
-            value,
-        );
-    }
-
-    // OpenAI project and service-account keys carry a named prefix. The
-    // legacy form is `sk-` plus exactly 48 alphanumerics.
+    add_blocking(SecretKind::SlackToken, slack_token_runs(content));
+    add_blocking(SecretKind::PemPrivateKey, pem_private_key_runs(content));
+    add_blocking(
+        SecretKind::AzureClientSecret,
+        azure_client_secret_runs(content),
+    );
+    add_blocking(
+        SecretKind::AnthropicApiKey,
+        min_prefixed_runs(content, "sk-ant-", 40, is_urlsafe_key_char),
+    );
     for prefix in ["sk-proj-", "sk-svcacct-", "sk-admin-"] {
-        for value in min_prefixed_runs(content, prefix, 40, is_urlsafe_key_char) {
-            push_finding(
-                &mut findings,
-                SecretKind::OpenAiApiKey,
-                SecretConfidence::Blocking,
-                value,
-            );
-        }
+        add_blocking(
+            SecretKind::OpenAiApiKey,
+            min_prefixed_runs(content, prefix, 40, is_urlsafe_key_char),
+        );
     }
-    for value in exact_prefixed_runs(content, "sk-", 48, is_alphanumeric) {
-        if has_mixed_classes(value) {
-            push_finding(
-                &mut findings,
-                SecretKind::OpenAiApiKey,
-                SecretConfidence::Blocking,
-                value,
-            );
-        }
-    }
-
-    // Stripe live secret and restricted keys. Test-mode keys (`sk_test_`) are
-    // meant to be shared in fixtures and are not blocked.
+    add_blocking(
+        SecretKind::OpenAiApiKey,
+        exact_prefixed_runs(content, "sk-", 48, is_alphanumeric)
+            .into_iter()
+            .filter(|v| has_mixed_classes(v))
+            .collect(),
+    );
     for prefix in ["sk_live_", "rk_live_"] {
-        for value in min_prefixed_runs(content, prefix, 24, is_alphanumeric) {
-            push_finding(
-                &mut findings,
-                SecretKind::StripeLiveKey,
-                SecretConfidence::Blocking,
-                value,
-            );
-        }
+        add_blocking(
+            SecretKind::StripeLiveKey,
+            min_prefixed_runs(content, prefix, 24, is_alphanumeric),
+        );
     }
 
     scan_labelled_secret_values(content, &mut findings);
     findings
 }
-
-/// Largest content the secret scanner will walk (16 MiB). Ingest paths cap
-/// content far below this; the budget only bounds a runaway caller.
-pub const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
-
-/// Most distinct findings kept per secret kind. One is enough to block a
-/// write; the cap keeps a blob of thousands of tokens from growing the report.
-pub const MAX_FINDINGS_PER_KIND: usize = 64;
 
 fn push_finding(
     findings: &mut Vec<SecretFinding>,
@@ -276,13 +173,12 @@ fn push_finding(
     if findings.iter().filter(|f| f.kind == kind).count() >= MAX_FINDINGS_PER_KIND {
         return;
     }
-    let digest = blake3::hash(value.as_bytes()).to_hex().to_string();
+    let hex = blake3::hash(value.as_bytes()).to_hex();
+    let short = hex.as_str().get(..32).unwrap_or(hex.as_str());
     let finding = SecretFinding {
         kind,
         confidence,
-        // 128 bits is enough to correlate local audit hits without making
-        // ordinary report output a feasible secret-recovery oracle.
-        fingerprint: format!("blake3:{}", &digest[..32]),
+        fingerprint: format!("blake3:{short}"),
     };
     if !findings.contains(&finding) {
         findings.push(finding);
@@ -300,8 +196,6 @@ fn exact_prefixed_runs<'a>(
         .match_indices(prefix)
         .filter_map(|(start, _)| {
             let end = start + prefix.len() + suffix_len;
-            // `then`, not `then_some`: the slice must not be built before the
-            // bounds check, or a prefix near the end of the text panics.
             (end <= bytes.len()
                 && start
                     .checked_sub(1)
@@ -317,10 +211,6 @@ fn exact_prefixed_runs<'a>(
         .collect()
 }
 
-/// `prefix` followed by a run of at least `min_len` allowed characters that
-/// mixes lower case, upper case and digits. The run is taken to its end, so
-/// the fingerprint covers the whole token. A prefix that continues an
-/// identifier (`risk-ant-...`, `task_live_...`) is not a token start.
 fn min_prefixed_runs<'a>(
     content: &'a str,
     prefix: &str,
@@ -344,11 +234,9 @@ fn min_prefixed_runs<'a>(
                 end += 1;
             }
             let run = content.get(body..end)?;
-            if run.len() >= min_len && has_mixed_classes(run) {
-                content.get(start..end)
-            } else {
-                None
-            }
+            (run.len() >= min_len && has_mixed_classes(run))
+                .then(|| content.get(start..end))
+                .flatten()
         })
         .collect()
 }
@@ -373,6 +261,10 @@ fn is_slack_token_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-'
 }
 
+fn is_secret_value_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'~' | b'.' | b'_' | b'-')
+}
+
 fn slack_token_runs(content: &str) -> Vec<&str> {
     let bytes = content.as_bytes();
     let mut values = Vec::new();
@@ -385,13 +277,10 @@ fn slack_token_runs(content: &str) -> Vec<&str> {
                 .get(3)
                 .is_some_and(|b| matches!(b, b'b' | b'p' | b'a' | b'r' | b's'))
             || rest.get(4) != Some(&b'-')
-        {
-            continue;
-        }
-        if start
-            .checked_sub(1)
-            .and_then(|idx| bytes.get(idx))
-            .is_some_and(|&b| is_slack_token_char(b))
+            || start
+                .checked_sub(1)
+                .and_then(|idx| bytes.get(idx))
+                .is_some_and(|&b| is_slack_token_char(b))
         {
             continue;
         }
@@ -407,10 +296,10 @@ fn slack_token_runs(content: &str) -> Vec<&str> {
         let s1 = segs.next().unwrap_or("");
         let s2 = segs.next().unwrap_or("");
         let structured = s1.len() >= 6
-            && s1.bytes().all(|byte| byte.is_ascii_digit())
+            && s1.bytes().all(|b| b.is_ascii_digit())
             && s2.len() >= 6
-            && s2.bytes().all(|byte| byte.is_ascii_digit())
-            && segs.any(|segment| segment.len() >= 16 && segment.bytes().all(is_alphanumeric));
+            && s2.bytes().all(|b| b.is_ascii_digit())
+            && segs.any(|seg| seg.len() >= 16 && seg.bytes().all(is_alphanumeric));
         if structured && bytes.get(end).is_none_or(|&b| !is_slack_token_char(b)) {
             values.push(value);
         }
@@ -454,23 +343,17 @@ fn pem_private_key_runs(content: &str) -> Vec<&str> {
     values
 }
 
-fn is_secret_value_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'~' | b'.' | b'_' | b'-')
-}
-
 fn azure_client_secret_runs(content: &str) -> Vec<&str> {
     let bytes = content.as_bytes();
     let mut values = Vec::new();
-
     for (marker_start, _) in content.match_indices("Q~") {
-        // `abc8Q~...`: three allowed characters and a digit precede `Q~`.
         let Some(start) = marker_start.checked_sub(4) else {
             continue;
         };
         if !content.is_char_boundary(start)
             || !bytes
                 .get(start..marker_start)
-                .is_some_and(|s| s.iter().take(3).all(|byte| is_secret_value_char(*byte)))
+                .is_some_and(|s| s.iter().take(3).all(|&b| is_secret_value_char(b)))
             || !marker_start
                 .checked_sub(1)
                 .and_then(|idx| bytes.get(idx))
@@ -478,12 +361,10 @@ fn azure_client_secret_runs(content: &str) -> Vec<&str> {
         {
             continue;
         }
-
         let mut end = marker_start + 2;
         while bytes.get(end).is_some_and(|&b| is_secret_value_char(b)) {
             end += 1;
         }
-
         let Some(value) = content.get(start..end) else {
             continue;
         };
@@ -497,7 +378,6 @@ fn azure_client_secret_runs(content: &str) -> Vec<&str> {
             values.push(value);
         }
     }
-
     values
 }
 
@@ -564,9 +444,7 @@ fn scan_labelled_secret_values(content: &str, findings: &mut Vec<SecretFinding>)
 }
 
 fn has_mixed_classes(value: &str) -> bool {
-    let mut lower = false;
-    let mut upper = false;
-    let mut digit = false;
+    let (mut lower, mut upper, mut digit) = (false, false, false);
     for byte in value.bytes() {
         lower |= byte.is_ascii_lowercase();
         upper |= byte.is_ascii_uppercase();
@@ -585,10 +463,10 @@ fn shannon_entropy(value: &str) -> f64 {
     let len = f64::from(u32::try_from(value.len()).unwrap_or(u32::MAX));
     counts
         .into_iter()
-        .filter(|count| *count > 0)
+        .filter(|&count| count > 0)
         .map(|count| {
-            let probability = f64::from(u32::try_from(count).unwrap_or(u32::MAX)) / len;
-            -probability * probability.log2()
+            let p = f64::from(u32::try_from(count).unwrap_or(u32::MAX)) / len;
+            -p * p.log2()
         })
         .sum()
 }

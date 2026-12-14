@@ -1,26 +1,45 @@
-//! Dream tool — Explicit dream trigger that replays recorded edges and folds FSRS.
-//!
-//! The Strata path does not score content. It consolidates one id page by
-//! replaying recorded edges whose strength meets the floor, then folds one
-//! FSRS review per endpoint from that card's state alone.
+//! Dream tool — explicit dream trigger that replays recorded edges and folds FSRS.
 
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::cognitive::CognitiveEngine;
-use vestige_core::Storage;
+use vestige_core::{DreamHistoryRecord, KnowledgeNode, Rating, Storage};
 
-pub fn schema() -> serde_json::Value {
-    serde_json::json!({
+#[derive(Deserialize, Default)]
+struct DreamArgs {
+    memory_count: Option<usize>,
+    min_similarity: Option<f64>,
+    max_pairs: Option<usize>,
+    after: Option<String>,
+    scope: Option<String>,
+}
+
+pub fn schema() -> Value {
+    json!({
         "type": "object",
         "properties": {
-            "scope":{"type":"string","default":"user"},
-            "after":{"type":"string","description":"ID cursor from previous dream page. Cross-page pairs are outside this page's analysis."},
-            "max_pairs":{"type":"integer","minimum":10,"maximum":124_750,"default":1225,"description":"Upper bound for within-page memory pairs; reduces selected memory count."},
+            "scope": { "type": "string", "default": "user" },
+            "after": {
+                "type": "string",
+                "description": "ID cursor from previous dream page. Cross-page pairs are outside this page's analysis."
+            },
+            "max_pairs": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 124_750,
+                "default": 1225,
+                "description": "Upper bound for within-page memory pairs; reduces selected memory count."
+            },
             "memory_count": {
                 "type": "integer",
                 "description": "Maximum memories in a scoped ID page (default: 50)",
-                "default": 50, "minimum":5, "maximum":500
+                "default": 50,
+                "minimum": 5,
+                "maximum": 500
             },
             "min_similarity": {
                 "type": "number",
@@ -40,21 +59,13 @@ pub fn schema() -> serde_json::Value {
 pub async fn execute(
     storage: &Arc<Storage>,
     _cognitive: &Arc<Mutex<CognitiveEngine>>,
-    args: Option<serde_json::Value>,
-) -> Result<serde_json::Value, String> {
-    #[derive(serde::Deserialize, Default)]
-    struct Args {
-        memory_count: Option<usize>,
-        min_similarity: Option<f64>,
-        max_pairs: Option<usize>,
-        after: Option<String>,
-        scope: Option<String>,
-    }
-    let parsed: Args = serde_json::from_value(args.unwrap_or_else(|| serde_json::json!({})))
-        .map_err(|e| e.to_string())?;
-    let requested = parsed.memory_count.unwrap_or(50);
+    args: Option<Value>,
+) -> Result<Value, String> {
+    let parsed: DreamArgs =
+        serde_json::from_value(args.unwrap_or_else(|| json!({}))).map_err(|e| e.to_string())?;
+    let mut memory_count = parsed.memory_count.unwrap_or(50);
     let max_pairs = parsed.max_pairs.unwrap_or(1225);
-    if !(5..=500).contains(&requested)
+    if !(5..=500).contains(&memory_count)
         || !(10..=124_750).contains(&max_pairs)
         || parsed
             .min_similarity
@@ -62,7 +73,6 @@ pub async fn execute(
     {
         return Err("invalid memory_count, max_pairs or min_similarity".into());
     }
-    let mut memory_count = requested;
     while memory_count * (memory_count - 1) / 2 > max_pairs {
         memory_count -= 1;
     }
@@ -70,90 +80,62 @@ pub async fn execute(
     if scope.trim().is_empty() {
         return Err("scope must not be empty".into());
     }
-    execute_strata(
-        storage,
-        &StrataDreamArgs {
-            scope,
-            memory_count,
-            max_pairs,
-            after: parsed.after,
-            edge_strength_floor: parsed.min_similarity.unwrap_or(0.5),
-        },
-    )
-}
+    let edge_strength_floor = parsed.min_similarity.unwrap_or(0.5);
 
-struct StrataDreamArgs {
-    scope: String,
-    memory_count: usize,
-    max_pairs: usize,
-    after: Option<String>,
-    edge_strength_floor: f64,
-}
-
-/// Replay recorded edges and fold FSRS. Content, tags, and names are not read.
-fn execute_strata(
-    storage: &Arc<Storage>,
-    args: &StrataDreamArgs,
-) -> Result<serde_json::Value, String> {
     let started = std::time::Instant::now();
     let (page, has_more) = storage
-        .maintenance_memory_page(args.memory_count, args.after.as_deref(), &args.scope)
+        .maintenance_memory_page(memory_count, parsed.after.as_deref(), &scope)
         .map_err(|e| e.to_string())?;
     let next_cursor = page.last().map(|node| node.id.clone());
-    let mut live: Vec<vestige_core::KnowledgeNode> = page
+    let mut live: Vec<KnowledgeNode> = page
         .into_iter()
         .filter(|node| node.suppression_count == 0 && node.is_currently_valid())
         .collect();
     live.sort_by(|left, right| left.id.cmp(&right.id));
     if live.len() < 5 {
-        return Ok(serde_json::json!({
+        return Ok(json!({
             "hasMore": has_more,
             "nextCursor": next_cursor,
-            "scope": args.scope,
-            "maxPairs": args.max_pairs,
+            "scope": scope,
+            "maxPairs": max_pairs,
             "status": "insufficient_memories",
             "message": format!("Need at least 5 memories to dream. Current count: {}", live.len()),
             "count": live.len()
         }));
     }
 
-    let page_ids: std::collections::BTreeSet<&str> =
-        live.iter().map(|node| node.id.as_str()).collect();
-    let mut qualifying = Vec::new();
-    for edge in storage.get_all_connections().map_err(|e| e.to_string())? {
-        if edge.strength < args.edge_strength_floor {
-            continue;
-        }
-        if page_ids.contains(edge.source_id.as_str()) && page_ids.contains(edge.target_id.as_str())
-        {
-            qualifying.push(edge);
-        }
-    }
-    qualifying.sort_by(|left, right| {
-        (&left.source_id, &left.target_id, &left.link_type).cmp(&(
-            &right.source_id,
-            &right.target_id,
-            &right.link_type,
-        ))
+    let page_ids: BTreeSet<&str> = live.iter().map(|node| node.id.as_str()).collect();
+    let mut qualifying: Vec<_> = storage
+        .get_all_connections()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|e| {
+            e.strength >= edge_strength_floor
+                && page_ids.contains(e.source_id.as_str())
+                && page_ids.contains(e.target_id.as_str())
+        })
+        .collect();
+    qualifying.sort_by(|l, r| {
+        (&l.source_id, &l.target_id, &l.link_type).cmp(&(&r.source_id, &r.target_id, &r.link_type))
     });
 
-    let mut pairs = std::collections::BTreeSet::new();
-    let mut endpoints = std::collections::BTreeSet::new();
+    let mut pairs = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
     for edge in &qualifying {
-        let (first, second) = if edge.source_id <= edge.target_id {
+        let pair = if edge.source_id <= edge.target_id {
             (edge.source_id.clone(), edge.target_id.clone())
         } else {
             (edge.target_id.clone(), edge.source_id.clone())
         };
-        pairs.insert((first, second));
+        pairs.insert(pair);
         endpoints.insert(edge.source_id.clone());
         endpoints.insert(edge.target_id.clone());
     }
 
-    let by_id: std::collections::HashMap<&str, &vestige_core::KnowledgeNode> =
+    let by_id: HashMap<&str, &KnowledgeNode> =
         live.iter().map(|node| (node.id.as_str(), node)).collect();
     let mut reviews = Vec::with_capacity(endpoints.len());
-    let mut memories_strengthened = 0u64;
+    let mut memories_strengthened = 0_u64;
     for id in &endpoints {
         let node = by_id
             .get(id.as_str())
@@ -162,7 +144,7 @@ fn execute_strata(
         if rating.as_i32() >= 3 {
             memories_strengthened += 1;
         }
-        reviews.push(serde_json::json!({
+        reviews.push(json!({
             "id": id,
             "rating": rating.as_i32(),
             "retention": node.retention_strength,
@@ -176,35 +158,36 @@ fn execute_strata(
     }
 
     let elapsed_ms = started.elapsed().as_millis();
-    let dream_record = vestige_core::DreamHistoryRecord {
-        dreamed_at: chrono::Utc::now(),
-        duration_ms: i64::try_from(elapsed_ms).unwrap_or(i64::MAX),
-        memories_replayed: i32::try_from(live.len()).unwrap_or(i32::MAX),
-        connections_found: i32::try_from(pairs.len()).unwrap_or(i32::MAX),
-        insights_generated: 0,
-        memories_strengthened: i32::try_from(reviews.len()).unwrap_or(i32::MAX),
-        memories_compressed: 0,
-        phase_nrem1_ms: None,
-        phase_nrem3_ms: None,
-        phase_rem_ms: None,
-        phase_integration_ms: None,
-        summaries_generated: None,
-        emotional_memories_processed: None,
-        creative_connections_found: None,
-    };
-    let dream_recorded = storage.save_dream_history(&dream_record).is_ok();
+    let dream_recorded = storage
+        .save_dream_history(&DreamHistoryRecord {
+            dreamed_at: chrono::Utc::now(),
+            duration_ms: i64::try_from(elapsed_ms).unwrap_or(i64::MAX),
+            memories_replayed: i32::try_from(live.len()).unwrap_or(i32::MAX),
+            connections_found: i32::try_from(pairs.len()).unwrap_or(i32::MAX),
+            insights_generated: 0,
+            memories_strengthened: i32::try_from(reviews.len()).unwrap_or(i32::MAX),
+            memories_compressed: 0,
+            phase_nrem1_ms: None,
+            phase_nrem3_ms: None,
+            phase_rem_ms: None,
+            phase_integration_ms: None,
+            summaries_generated: None,
+            emotional_memories_processed: None,
+            creative_connections_found: None,
+        })
+        .is_ok();
     let duration_ms_u64 = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
 
-    Ok(serde_json::json!({
+    Ok(json!({
         "hasMore": has_more,
         "nextCursor": next_cursor,
-        "scope": args.scope,
-        "maxPairs": args.max_pairs,
+        "scope": scope,
+        "maxPairs": max_pairs,
         "status": "completed",
         "dreamRecorded": dream_recorded,
         "basis": "recorded_edges_fsrs",
         "selection": "recorded_edges_fsrs",
-        "edgeStrengthFloor": args.edge_strength_floor,
+        "edgeStrengthFloor": edge_strength_floor,
         "memoriesReplayed": live.len(),
         "edgesConsidered": qualifying.len(),
         "edgesConsolidated": pairs.len(),
@@ -215,14 +198,9 @@ fn execute_strata(
             super::unavailable::EMBEDDINGS_UNAVAILABLE,
             "Finding new connections between memories needs embeddings, which this build does not ship. A dream here replays and re-weights edges the log already recorded.",
         ),
-        "emptyBecause": if qualifying.is_empty() {
-            Some(format!(
-                "no recorded edge with strength >= {} joins two memories on this page, so there was nothing to replay; record typed edges, or lower min_similarity (the edge-strength floor)",
-                args.edge_strength_floor
-            ))
-        } else {
-            None
-        },
+        "emptyBecause": qualifying.is_empty().then(|| format!(
+            "no recorded edge with strength >= {edge_strength_floor} joins two memories on this page, so there was nothing to replay; record typed edges, or lower min_similarity (the edge-strength floor)"
+        )),
         "insights": [],
         "connectionsPersisted": 0,
         "insightsPersisted": 0,
@@ -242,16 +220,16 @@ fn execute_strata(
     }))
 }
 
-fn fsrs_replay_rating(node: &vestige_core::KnowledgeNode) -> vestige_core::Rating {
+fn fsrs_replay_rating(node: &KnowledgeNode) -> Rating {
     if node.lapses > node.reps {
-        vestige_core::Rating::Again
+        Rating::Again
     } else if node.retention_strength >= 0.9 && node.stability >= 1.0 {
-        vestige_core::Rating::Easy
+        Rating::Easy
     } else if node.retention_strength >= 0.5 {
-        vestige_core::Rating::Good
+        Rating::Good
     } else if node.retention_strength >= 0.2 {
-        vestige_core::Rating::Hard
+        Rating::Hard
     } else {
-        vestige_core::Rating::Again
+        Rating::Again
     }
 }

@@ -3,12 +3,9 @@
 
 use crate::retrieval::*;
 
-// =========================================================================
 // LEXICONS (fixed, deterministic, domain-general)
-// =========================================================================
 
-/// Closed-class function words only. Open-class and domain tokens are not listed;
-/// a token that is merely frequent is demoted from the corpus document frequency.
+/// Closed-class function words only.
 pub(in crate::retrieval) const STOPWORDS: &[&str] = &[
     "a",
     "about",
@@ -202,16 +199,12 @@ pub(in crate::retrieval) fn stopwords() -> &'static DetHashSet<&'static str> {
     S.get_or_init(|| STOPWORDS.iter().copied().collect())
 }
 
-/// Corpus frequency, not a word list. A token is framing when it occurs in at
-/// least half the turns and the index is large enough for that rate to be a
-/// frequency rather than a one-document accident.
+/// Corpus frequency, not a word list.
 pub(in crate::retrieval) fn corpus_frame(n_docs: usize, df: u32) -> bool {
     n_docs >= 32 && (df as usize) * 2 >= n_docs
 }
 
-// =========================================================================
 // TOKENISATION + PROPER ENTITIES + DETERMINISTIC STEMMER
-// =========================================================================
 
 pub(in crate::retrieval) fn clean_contraction(raw_lower: &str) -> &str {
     let trimmed = raw_lower.trim_matches(|c: char| c == '\'' || c == '’');
@@ -274,10 +267,7 @@ pub(in crate::retrieval) fn collapse_thousands_commas(text: &str) -> String {
     out
 }
 
-/// Strip an ASCII `v` only when it introduces a dotted version (`v5.3.0` -> `5.3.0`,
-/// `(v2.1)` -> `(2.1)`). The `v` must be at the start or after a non-alphanumeric,
-/// and must be followed by digits, a dot, and a digit. Bare `v8` / `v2` / `v3` stay
-/// intact, and `dev5.3` is left alone because its `v` is inside a word.
+/// Strip an ASCII `v` only when it introduces a dotted version (`v5.3.0` -> `5.3.0`, `(v2.1)` -> `(2.1)`).
 pub(in crate::retrieval) fn strip_dotted_version_v(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -328,8 +318,7 @@ pub(in crate::retrieval) fn raw_tokens(text: &str) -> Vec<String> {
             emit_token(&mut out, cleaned);
         }
     }
-    // Preserve compact single-digit ratio / meeting tokens (`1:1`, `2:1`, `3:2`) that would
-    // otherwise split into 1-char digits dropped by `is_content`.
+    // Preserve compact single-digit ratio / meeting tokens (`1:1`, `2:1`, `3:2`) that would otherwise split into 1-char digits dropped by `is_content`.
     for ws in lower.split_whitespace() {
         let trimmed = ws.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':');
         let bytes = trimmed.as_bytes();
@@ -348,8 +337,7 @@ pub(in crate::retrieval) fn is_content(w: &str) -> bool {
     w.chars().count() > 1 && !stopwords().contains(w)
 }
 
-/// Closed-class words that must not become proper-name tokens, plus the
-/// date deictics that are calendar words rather than names.
+/// Closed-class words that must not become proper-name tokens, plus the date deictics that are calendar words rather than names.
 // hardcode-scan: closed-class (question words and function words)
 pub(in crate::retrieval) const STARTER_STOP: &[&str] = &[
     "what",
@@ -456,15 +444,12 @@ pub(in crate::retrieval) const STARTER_STOP: &[&str] = &[
 pub(in crate::retrieval) const TITLE_CONNECTORS: &[&str] =
     &["and", "of", "the", "for", "in", "on", "at"];
 
-/// Extract leading document title/header line when a multi-line passage starts with a compact
-/// header (`"{Title}\n{Body}"`, excluding trailing bracketed attachment/caption blocks), stripping
-/// trailing parenthetical disambiguators (`"Armada (novel)"` -> `"Armada"`).
+/// Extract leading document title/header line when a multi-line passage starts with a compact header (`"{Title}\n{Body}"`, excluding trailing bracketed attachment/caption blocks), stripping trailing parenthetical disambiguators (`"Armada (novel)"` -> `"Armada"`).
 pub(in crate::retrieval) fn prose_without_blip(text: &str) -> &str {
     split_attachment_caption_raw(text).0
 }
 
 /// Strip a trailing structured provenance notation (`" ->-> 1,25"`) without touching prose text.
-/// Only strips when the suffix after `"->->"` consists solely of digits, commas, periods, or whitespace.
 pub(in crate::retrieval) fn strip_trailing_provenance_tag(text: &str) -> &str {
     if let Some((head, tail)) = text.rsplit_once("->->") {
         let trimmed_tail = tail.trim();
@@ -571,10 +556,7 @@ pub(in crate::retrieval) fn hash_u32_slice(tokens: &[u32]) -> u64 {
     h
 }
 
-/// Extract contiguous capitalized proper-noun entity phrases ("\u{1}ent:local_h", "\u{1}ent:kiss_and_tell")
-/// plus mid-clause single-token proper names ("\u{1}ent:ghana", "\u{1}ent:melanie") and header titles.
-/// Preserves short single-letter entities ("H" in "Local H"), capitalized prepositions ("For Against"),
-/// and title-case connectors ("Kiss and Tell", "Lord of the Rings").
+/// Extract contiguous capitalized proper-noun entity phrases ("\u{1}ent:local_h", "\u{1}ent:kiss_and_tell") plus mid-clause single-token proper names ("\u{1}ent:ghana", "\u{1}ent:melanie") and header titles.
 pub(in crate::retrieval) fn proper_entity_tokens(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if let Some(core_title) = extract_header_title(text) {

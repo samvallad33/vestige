@@ -1,24 +1,4 @@
 //! Breakthrough #2: Revealed-Preference Interrogative Immunity + Identity-Role Hypernym Cone (`Q16.16`).
-//!
-//! Pure deterministic `Q16.16` integer engine targeting `LongMemEval single-session-preference`
-//! (`56.67% R@5` vs `96.67% R@10` — +40 pts stranded in Slots 6–10) and `BEAM preference_following`:
-//!
-//! 1. **Revealed-Preference Interrogative Immunity**:
-//!    Half of gold preference evidence turns are *user questions disclosing personal gear,
-//!    aspirations, hobbies, or study fields* (e.g., `"I'm looking to upgrade my camera flash.
-//!    Can you recommend..."`, `"As an aspiring stand-up comedian... Can you recommend..."`).
-//!    Under recommendation/personalization query intent (`pref_on`), first-person self-disclosing
-//!    user turns are **exempt** from question-echo demotion.
-//! 2. **Bounded Multi-Lexicon Hypernym/Category Cone (Zero Open-Class Hardcoding)**:
-//!    Projects the query's substantive recommendation head nouns dynamically through Vestige's
-//!    pinned open lexicons (WordNet 3.1 + Roget 1911 + ConceptNet 5.7) with O(1) bounded fanout
-//!    (zero nested loops), plus reverse `wordnet::heyting_implication_ic_q16` upward projection
-//!    so concrete user hobbies/equipment match broad recommendation categories even at zero
-//!    exact lexical overlap.
-//! 3. **Slot-0-Protected Tier-2 Co-Seater**:
-//!    Rescues top revealed-preference turns stranded in Slots 5..N into Slots 1–2 (protecting
-//!    strong episodic Slot 0 and factual past-tense queries with zero regression) while syncing
-//!    both `final_turn_indices` and `final_session_indices`.
 
 use crate::retrieval::context::RankCtx;
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
@@ -45,8 +25,7 @@ pub(in crate::retrieval) struct RevealedPrefCandidate {
     pub(in crate::retrieval) is_question_immune: bool,
 }
 
-/// Closed-class detector for factual past-tense / retrospective lookup queries where
-/// recommendation-style revealed-preference lifting must NEVER fire.
+/// Closed-class detector for factual past-tense / retrospective lookup queries where recommendation-style revealed-preference lifting must NEVER fire.
 /// hardcode-scan: closed-class (English past-tense auxiliaries and WH-interrogative frames only).
 pub(in crate::retrieval) fn is_factual_past_lookup_query(query: &str) -> bool {
     let ql = query.trim().to_ascii_lowercase();
@@ -100,8 +79,7 @@ pub(in crate::retrieval) fn is_recommendation_request_query(query: &str, pref_on
         || ql.contains("what steps would you")
 }
 
-/// Closed-class detector for 1st-person self-disclosure / ownership / learning / aspiration
-/// frames on a user turn — fires EVEN WHEN the turn ends with a question (`tr.is_question == true`).
+/// Closed-class detector for 1st-person self-disclosure / ownership / learning / aspiration frames on a user turn — fires EVEN WHEN the turn ends with a question (`tr.is_question == true`).
 /// hardcode-scan: closed-class (1st-person pronouns, progressive/optative auxiliaries, and possessive cues only).
 pub(in crate::retrieval) fn self_disclosure_strength_q16(ix: &Index, ti: usize) -> u64 {
     let Some(tr) = ix.turns.get(ti) else {
@@ -131,8 +109,7 @@ pub(in crate::retrieval) fn self_disclosure_strength_q16(ix: &Index, ti: usize) 
         score = score.saturating_add(Q16_ONE);
     }
 
-    // 2. Closed-class 1st-person learning, upgrade, aspiration, ownership, and bouletic frames
-    //    that routinely appear inside user questions (revealed preference evidence!).
+    // 2. Closed-class 1st-person learning, upgrade, aspiration, ownership, and bouletic frames that routinely appear inside user questions (revealed preference evidence!).
     // hardcode-scan: closed-class (1st-person progressive/bouletic/possessive grammatical frames only)
     const REVEALED_PREF_FRAMES: &[&str] = &[
         "i'm trying to ",
@@ -213,8 +190,7 @@ pub(in crate::retrieval) fn self_disclosure_strength_q16(ix: &Index, ti: usize) 
     score.min(Q16_ONE.saturating_mul(3))
 }
 
-/// Returns true when user turn `ti` is a revealed-preference self-disclosure that MUST be
-/// immune to question-echo demotion under recommendation/personalization queries.
+/// Returns true when user turn `ti` is a revealed-preference self-disclosure that MUST be immune to question-echo demotion under recommendation/personalization queries.
 pub(in crate::retrieval) fn is_revealed_preference_question_immune(
     ix: &Index,
     ti: usize,
@@ -229,8 +205,7 @@ pub(in crate::retrieval) fn is_revealed_preference_question_immune(
     tr.field == 0 && tr.is_question && self_disclosure_strength_q16(ix, ti) >= Q16_ONE
 }
 
-/// Extract the query's substantive recommendation head words (excluding stopwords and
-/// closed-class preference framing words like `"recommend"`, `"suggest"`, `"tips"`, `"tonight"`).
+/// Extract the query's substantive recommendation head words (excluding stopwords and closed-class preference framing words like `"recommend"`, `"suggest"`, `"tips"`, `"tonight"`).
 pub(in crate::retrieval) fn extract_pref_head_words(query: &str) -> Vec<String> {
     let sw = stopwords();
     let mut out = Vec::new();
@@ -245,9 +220,7 @@ pub(in crate::retrieval) fn extract_pref_head_words(query: &str) -> Vec<String> 
     out
 }
 
-/// Build a bounded `Q16.16` conceptual cone (`vocab_term_id -> weight_q16`) projecting the query's
-/// substantive recommendation head nouns across WordNet 3.1, Roget 1911, and ConceptNet 5.7.
-/// Strictly O(|heads| * bounded_fanout) with zero nested loops and zero open-class wordlists.
+/// Build a bounded `Q16.16` conceptual cone (`vocab_term_id -> weight_q16`) projecting the query's substantive recommendation head nouns across WordNet 3.1, Roget 1911, and ConceptNet 5.7.
 pub(in crate::retrieval) fn build_query_preference_cone_q16(
     ix: &Index,
     query: &str,
@@ -282,9 +255,7 @@ pub(in crate::retrieval) fn build_query_preference_cone_q16(
         // 1. Exact head term gets full weight (`1.5 * Q16`).
         insert_lemma(head, Q16_ONE + (Q16_ONE >> 1));
 
-        // Shannon sense-ambiguity attenuation: monosemous heads (`movie`, `hotel`, `photography`)
-        // expand at full weight, while ultra-polysemous heads (`show`, `watch`) attenuate noisy
-        // fanout by `1 / (1 + senses / 3)` so unrelated senses never drown specific hobbies!
+        // Shannon sense-ambiguity attenuation: monosemous heads (`movie`, `hotel`, `photography`) expand at full weight, while ultra-polysemous heads (`show`, `watch`) attenuate noisy fanout by `1 / (1 + senses / 3)` so unrelated senses never drown specific hobbies!
         let sense_cnt = crate::wordnet::senses(head).len() as u64;
         let poly_div = 1 + (sense_cnt / 3);
 
@@ -326,8 +297,7 @@ pub(in crate::retrieval) fn build_query_preference_cone_q16(
     (heads, cone)
 }
 
-/// Score all eligible user turns in `ix` for revealed-preference self-disclosure +
-/// multi-lexicon hypernym cone alignment in pure `Q16.16`.
+/// Score all eligible user turns in `ix` for revealed-preference self-disclosure + multi-lexicon hypernym cone alignment in pure `Q16.16`.
 pub(in crate::retrieval) fn score_revealed_preference_turns_q16(
     ix: &Index,
     _plan: &QueryPlan,
@@ -374,8 +344,7 @@ pub(in crate::retrieval) fn score_revealed_preference_turns_q16(
         pre_scored.push((ti, disc_q16, cone_ic_q16, matched_ids));
     }
 
-    // Select at most 24 highest-disclosure turns needing reverse 4-lexicon upward meet,
-    // preventing O(N * 5 * 4) lexicon expansion spikes on 500-turn haystacks.
+    // Select at most 24 highest-disclosure turns needing reverse 4-lexicon upward meet, preventing O(N * 5 * 4) lexicon expansion spikes on 500-turn haystacks.
     let mut rev_indices: Vec<usize> = pre_scored
         .iter()
         .enumerate()
@@ -425,8 +394,7 @@ pub(in crate::retrieval) fn score_revealed_preference_turns_q16(
     let mut candidates: Vec<RevealedPrefCandidate> = Vec::new();
     for (idx, &(ti, disc_q16, mut cone_ic_q16, mut matched_ids)) in pre_scored.iter().enumerate() {
         let tr = &ix.turns[ti];
-        // Reverse upward WordNet Heyting + cross-POS gloss/Roget/ConceptNet meet on the
-        // bounded Top-24 high-disclosure turns whose forward cone resonance is below 1.0 Q16.
+        // Reverse upward WordNet Heyting + cross-POS gloss/Roget/ConceptNet meet on the bounded Top-24 high-disclosure turns whose forward cone resonance is below 1.0 Q16.
         if rev_set.contains(&idx) {
             let mut rare_words: Vec<(u32, &str)> = tr
                 .content
@@ -464,8 +432,7 @@ pub(in crate::retrieval) fn score_revealed_preference_turns_q16(
                         }
                     }
                 }
-                // Cross-POS lexical meet: turn word's WordNet gloss / full lexicon / ConceptNet / Roget
-                // neighbors hitting either a query head directly or the query head's conceptual neighborhood.
+                // Cross-POS lexical meet: turn word's WordNet gloss / full lexicon / ConceptNet / Roget neighbors hitting either a query head directly or the query head's conceptual neighborhood.
                 for lem in crate::wordnet::gloss_and_compound_concepts(t_word)
                     .into_iter()
                     .take(24)
@@ -516,15 +483,12 @@ pub(in crate::retrieval) fn score_revealed_preference_turns_q16(
             }
         }
 
-        // Require genuine conceptual or exact resonance with the recommendation head
-        // so unrelated hobbies never flood the top-5 slate.
+        // Require genuine conceptual or exact resonance with the recommendation head so unrelated hobbies never flood the top-5 slate.
         if matched_ids == 0 || cone_ic_q16 < (Q16_ONE >> 2) {
             continue;
         }
 
-        // Exact/stemmed direct query-head hits weighted by Shannon Information Content (IC)
-        // dominate loose 2-hop conceptual neighbors and ambient high-DF query words so concrete
-        // revealed preferences ("slow cooker", "meal prep", "cocktail", "kitchen") rank first.
+        // Exact/stemmed direct query-head hits weighted by Shannon Information Content (IC) dominate loose 2-hop conceptual neighbors and ambient high-DF query words so concrete revealed preferences ("slow cooker", "meal prep", "cocktail", "kitchen") rank first.
         let mut exact_head_bonus: u64 = 0;
         let max_rare_df = ((ns_total / 4) as u32).max(4);
         for h in heads.iter().take(8) {
@@ -578,14 +542,11 @@ pub(in crate::retrieval) fn score_revealed_preference_turns_q16(
     candidates
 }
 
-//  Read-only slice input for [`apply_revealed_preference_cone_slices`].
+// Read-only slice input for [`apply_revealed_preference_cone_slices`].
 
-//  Stateless slice seating entrypoint for unit testing [`score_revealed_preference_turns_q16`].
+// Stateless slice seating entrypoint for unit testing [`score_revealed_preference_turns_q16`].
 
-/// Slot-0..3-protected Stage 12 Stranded-Preference Co-Seater: preserves `preference_lattice`'s
-/// calibrated Top-4 turns & sessions unconditionally, and rescues the strongest revealed-preference
-/// turn stranded in Slots `4..N` (or unseated with strong cone alignment) directly into Slot 4
-/// (index 4 = official Top-5).
+/// Slot-0..3-protected Stage 12 Stranded-Preference Co-Seater: preserves `preference_lattice`'s calibrated Top-4 turns & sessions unconditionally, and rescues the strongest revealed-preference turn stranded in Slots `4..N` (or unseated with strong cone alignment) directly into Slot 4 (index 4 = official Top-5).
 pub(in crate::retrieval) fn apply_revealed_preference_cone_seating(ctx: &mut RankCtx<'_>) {
     if ctx.final_turn_indices.len() < 5
         || ctx.final_session_indices.len() < 5
@@ -607,8 +568,7 @@ pub(in crate::retrieval) fn apply_revealed_preference_cone_seating(ctx: &mut Ran
         return;
     }
 
-    // Check whether calibrated Top-4 sessions already contain any corpus-selective (low-DF)
-    // substantive query head token (rejecting ambient high-DF words like "getting"/"better").
+    // Check whether calibrated Top-4 sessions already contain any corpus-selective (low-DF) substantive query head token (rejecting ambient high-DF words like "getting"/"better").
     let max_rare_df = ((ctx.ix.session_turns.len() / 5) as u32).max(3);
     let head_ids: Vec<u32> = extract_pref_head_words(&ctx.q.text)
         .into_iter()
@@ -638,9 +598,7 @@ pub(in crate::retrieval) fn apply_revealed_preference_cone_seating(ctx: &mut Ran
         .take(4)
         .any(|&si| sess_hits_head(si));
 
-    // When Top-4 holds zero head-matching sessions (e.g., generic preferences displaced exact-topic
-    // revealed-preference questions to Slots 5..12), rescue up to 2 stranded candidates into Slots 3..4;
-    // otherwise preserve Slots 0..4 unconditionally and rescue at most 1 stranded candidate into Slot 4.
+    // When Top-4 holds zero head-matching sessions (e.g., generic preferences displaced exact-topic revealed-preference questions to Slots 5..12), rescue up to 2 stranded candidates into Slots 3..4; otherwise preserve Slots 0..4 unconditionally and rescue at most 1 stranded candidate into Slot 4.
     let protect_n = if !top4_has_head && !head_ids.is_empty() {
         3usize
     } else {
@@ -690,9 +648,7 @@ pub(in crate::retrieval) fn apply_revealed_preference_cone_seating(ctx: &mut Ran
         }
     }
 
-    // Pass 3: explicit 1st-person preference turn stranded in Top-5 sessions OR in
-    // `final_turn_indices[5..10]` (`AutoViewMem` orthogonal preference rescue on long chats).
-    // Rescues cleanly into Slot 4 without disturbing Slots 0..3.
+    // Pass 3: explicit 1st-person preference turn stranded in Top-5 sessions OR in `final_turn_indices[5..10]` (`AutoViewMem` orthogonal preference rescue on long chats).
     if picks.is_empty() && ctx.ns >= 25 {
         for &c in &cands {
             let turn_in_top5 = ctx

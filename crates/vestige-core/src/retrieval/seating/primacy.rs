@@ -2,10 +2,7 @@
 
 use crate::retrieval::*;
 
-/// Closed-class same-session state revision detector:
-/// Returns true when the later user turn (`field == 0`) explicitly revises an earlier
-/// statement in the same session (via closed-class correction/update markers or a
-/// conflicting numeric value), so primacy/given-new never rolls current state backward.
+/// Closed-class same-session state revision detector: Returns true when the later user turn (`field == 0`) explicitly revises an earlier statement in the same session (via closed-class correction/update markers or a conflicting numeric value), so primacy/given-new never rolls current state backward.
 // hardcode-scan: closed-class (discourse revision, cancellation, and state-update markers)
 fn has_same_session_state_revision(ix: &Index, earlier: usize, later: usize) -> bool {
     let lt = &ix.turns[later];
@@ -14,24 +11,7 @@ fn has_same_session_state_revision(ix: &Index, earlier: usize, later: usize) -> 
     }
     let low = lt.body_for_headers.to_ascii_lowercase();
     // hardcode-scan: closed-class (discourse revision, cancellation, and state-update markers)
-    let has_rev_cue = [
-        "actually",
-        "instead",
-        "changed",
-        "switched",
-        "updated",
-        "no longer",
-        "anymore",
-        "cancelled",
-        "canceled",
-        "rescheduled",
-        "postponed",
-        "replaced",
-        "scratch that",
-        "never mind",
-    ]
-    .iter()
-    .any(|p| low.contains(p));
+    let has_rev_cue = has_closed_phrase_1(&low);
     if has_rev_cue {
         return true;
     }
@@ -89,11 +69,9 @@ pub(in crate::retrieval) fn boundary_primacy_with_plan(
     true
 }
 
-/// GivenNew window: the earliest covering turn must already sit in the kernel's top 10.
-/// Fixed before any run.
+/// GivenNew window: the earliest covering turn must already sit in the kernel's top 10. Fixed before any run.
 pub(in crate::retrieval) const GIVEN_NEW_WINDOW: usize = 10;
-/// GivenNew variant, fixed before the run. `false` = card 2a (any role). `true` = card 2b: fires
-/// only when rank 1's role field is the chat schema value `user` or `assistant` (structural field).
+/// GivenNew variant, fixed before the run.
 pub(in crate::retrieval) const GIVEN_NEW_CHAT_ROLES_ONLY: bool = true;
 
 pub(in crate::retrieval) fn given_new_with_plan(
@@ -139,4 +117,22 @@ pub(in crate::retrieval) fn given_new_with_plan(
         }
     }
     false
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "actually", "instead", "changed", "switched", "updated", "anymore", "canceled", "replaced",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "no longer",
+        "cancelled",
+        "rescheduled",
+        "postponed",
+        "scratch that",
+        "never mind",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

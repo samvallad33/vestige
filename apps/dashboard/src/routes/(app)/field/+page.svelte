@@ -5,35 +5,23 @@
 	import { browser } from '$app/environment';
 	import { goto } from '$app/navigation';
 	import { base } from '$app/paths';
+	import { get } from 'svelte/store';
 	import ObservatoryStage from '$lib/observatory/ObservatoryStage.svelte';
-	import { CAUSAL, IMMUNE, RETENTION, rgb01 } from '$lib/observatory/cognitive-palette';
+	import { saliencePalette, salienceEnergy } from '$lib/observatory/cognitive-palette';
 	import type { ObservatoryEngine } from '$lib/observatory/engine';
-	import { DEMO_MODES, isDemoMode, type DemoMode } from '$lib/observatory/types';
-	import { TextLayerPass, type TextLayerItem } from '$lib/observatory/text/text-layer';
+	import { isDemoMode, type DemoMode } from '$lib/observatory/types';
 	import { LivingFieldPass } from '$lib/observatory/field/living-field-pass';
 	import { NebulaPass } from '$lib/observatory/field/nebula-pass';
 	import { layoutGalaxy, type FieldDatum } from '$lib/observatory/field/cell-layout';
-	import { saliencePalette, salienceEnergy } from '$lib/observatory/cognitive-palette';
 	import { api, receiptBackfill, type Receipt } from '$stores/api';
 	import { loadMindGraph } from '$lib/observatory/mind-graph';
 	import { enterMemory, memoryHref } from '$lib/inside/enter';
 	import { markVeilReadyAfterPaint, veil } from '$lib/trace/handoff';
-	import { get } from 'svelte/store';
 	import { eventFeed } from '$stores/websocket';
 	import { typeColor } from '$lib/trace/trace-pass';
 	import { headline } from '$lib/trace/trace-data';
 	import {
-		exportLoopMp4,
-		downloadClip,
-		loopExportSupported,
-		receiptExportFilename
-	} from '$lib/observatory/export/loop-export';
-	import {
 		captureBrainBundle,
-		isBrainPrintSeed,
-		loopExportFilename,
-		printPermalink,
-		brainPermalink,
 		decodeBrainParam,
 		encodeBrainParam,
 		synthesizeStructureGraph,
@@ -41,11 +29,8 @@
 		type BrainPrint,
 		type BrainShape
 	} from '$lib/observatory/brain-print';
-	import BrainPrintPanel from '$lib/observatory/overlays/BrainPrintPanel.svelte';
 	import { renderWrappedCard, downloadBlob } from '$lib/observatory/export/wrapped-card';
 	import type { GraphNode, GraphResponse } from '$types';
-
-	type ObservatoryTextItem = TextLayerItem & { action?: 'demo' | 'exit'; demo?: DemoMode };
 
 	const params = browser ? new URLSearchParams(window.location.search) : new URLSearchParams();
 	const receiptParam = params.get('receipt');
@@ -55,22 +40,10 @@
 	let seedValue = $state(params.get('seed') ?? 'vestige-observatory-v1');
 	const frameParam = params.get('frame');
 	const freezeFrame = frameParam !== null && frameParam !== '' ? Number(frameParam) : null;
-	// Capture/footage mode HIDES the cursor + chrome for clean hero recordings.
-	// It must ONLY be on when actually recording (?capture=1 or ?frame=N) — NOT for
-	// normal users, or they get an invisible cursor and cannot navigate. Was
-	// hardcoded `true`, which made every real visit un-navigable.
 	const captureMode = params.has('capture') || freezeFrame !== null;
-
-	const CYAN = [...rgb01(CAUSAL.forward), 1] satisfies [number, number, number, number];
-	const GREEN = [...rgb01(RETENTION.recall), 0.76] satisfies [number, number, number, number];
-	const OXYGEN = [...rgb01(RETENTION.luciferin), 0.9] satisfies [number, number, number, number];
-	const SCARLET = [...rgb01(IMMUNE.veto), 0.92] satisfies [number, number, number, number];
-	const AMBER = [...rgb01(IMMUNE.caution), 0.82] satisfies [number, number, number, number];
-	const GRAPH_LIMIT = 18;
 
 	let hostEl: HTMLDivElement | null = $state(null);
 	let engineRef: ObservatoryEngine | null = null;
-	let textPass: TextLayerPass | null = null;
 	let fieldPass: LivingFieldPass | null = null;
 	let nebulaPass: NebulaPass | null = null;
 	let graphData: GraphResponse | null = $state(null);
@@ -78,15 +51,11 @@
 	let receiptError: string | null = $state(null);
 	let loading = $state(true);
 	let error: string | null = $state(null);
-	let focusedRun: string | null = null;
 	let cursorSmoothed: { x: number; y: number } | null = null;
 
-	// The salience "vote": the ids currently ignited gold-white. Ramps in on entry
-	// (the deterministic rescue spine) so the cortex resolves from a grey resting
-	// field into "these are the memories the system is spending color on right now."
 	let rescuedIds = new Set<string>();
 	let voteTimers: ReturnType<typeof setTimeout>[] = [];
-	const VOTE_K = 7; // how many memories win the vote (the salient few, not the many)
+	const VOTE_K = 7;
 	const reducedMotion =
 		typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -97,115 +66,74 @@
 	onDestroy(() => {
 		voteTimers.forEach(clearTimeout);
 		voteTimers = [];
-		textPass?.dispose();
 		fieldPass?.dispose();
 		nebulaPass?.dispose();
-		textPass = null;
 		fieldPass = null;
 		nebulaPass = null;
 		engineRef = null;
 	});
 
-	async function handleReady(engine: ObservatoryEngine) {
+	function clamp01(value: number): number {
+		return Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0.5));
+	}
+
+	function portraitAspect(): number | null {
+		let vw = engineRef?.params[6] || 0;
+		let vh = engineRef?.params[7] || 0;
+		if ((vw <= 0 || vh <= 0) && typeof window !== 'undefined') {
+			vw = window.innerWidth;
+			vh = window.innerHeight;
+		}
+		if (vw <= 0 || vh <= 0) return null;
+		const aspect = vw / vh;
+		return aspect < 0.85 ? aspect : null;
+	}
+
+	function handleReady(engine: ObservatoryEngine) {
 		engineRef = engine;
-		// The Field's own universe: a nebula in the memory kinds' colours,
-		// gathered round the sphere, stirring under the pointer.
 		nebulaPass?.dispose();
 		nebulaPass = new NebulaPass(engine);
 		placeNebula();
 		engine.addPass(nebulaPass);
-		// Field FIRST (renders behind) — the real 200-memory cortex galaxy on top
-		// of the recall-path scene. Then the MSDF text HUD on top of that.
 		const field = new LivingFieldPass(engine);
 		fieldPass = field;
-		// The "living nervous system" home: the field stays ALIVE (0.60) but a reading
-		// well dims it under the instrument overlay so the nav labels + HUD read. The
-		// well covers the left nav column (RECALL/ENGRAM/... at x=-0.91) and the
-		// right telemetry (NODES/EDGES at x~0.4), the two text regions.
-		//
-		// Portrait phones: the HUD collapses to ONE centred vertical stack
-		// (buildPortraitItems), so the desktop left-side well would miss it and the
-		// bright bloom core would sit right behind the text. On portrait, dim the
-		// whole field harder (backdrop, not a blob) and centre a tall well over the
-		// stack. Everything derives from the live aspect — desktop is untouched.
-		// Keep the field QUIET: only the sharp glowing memory cells on near-black,
-		// NOT the cloudy grey-green membrane base-coat (which read as ugly smog with
-		// no meaning to a user). A low intensity + a full-frame reading well pushes
-		// the membrane cloud down to almost nothing while the additive HDR cells stay
-		// bright. Same treatment portrait + desktop — clean dots, no fog.
-		const aspect = portraitAspect();
-		field.setIntensity(aspect !== null ? 0.16 : 0.2);
+		field.setIntensity(portraitAspect() !== null ? 0.16 : 0.2);
 		field.setReadingWell({ x: 0, y: 0, hw: 1.15, hh: 1.15, floor: 0.06, soft: 0.4 });
 		field.setCells(buildFieldCells(rescuedIds));
 		engine.addPass(field);
-		const pass = new TextLayerPass(engine);
-		textPass = pass;
-		await pass.init();
-		pass.setText(buildTextItems());
-		engine.addPass(pass);
 		engine.demoClock.reset();
 		if (!loading) markVeilReadyAfterPaint();
 	}
 
-	/**
-	 * Real per-memory SALIENCE — the decision-weight the cortex spends color on.
-	 * A blend of REAL FSRS state: retention (how retrievable now), stability (how
-	 * deeply consolidated, log-compressed since it spans days→years), and recency
-	 * of access. The center memory gets a floor. Swap any term for Math.random and
-	 * the "vote" would ignite the wrong memories — the discipline test. 0..1.
-	 */
 	function memorySalience(n: GraphNode): number {
 		const retention = clamp01(n.retention);
-		// stability is in days and highly skewed (minutes → 500k+); log-compress it
-		// into 0..1 so a deeply-consolidated memory reads as salient without a single
-		// outlier pinning the whole scale.
 		const stabilityDays = Math.max(0, Number.isFinite(n.stability) ? (n.stability as number) : 0);
-		const stability = clamp01(Math.log10(1 + stabilityDays) / 5); // 1e5 days → ~1
-		// recency: accessed today = 1, decaying over ~30 days.
+		const stability = clamp01(Math.log10(1 + stabilityDays) / 5);
 		let recency = 0.3;
 		if (n.lastAccessed) {
-			const ageMs = Date.now() - new Date(n.lastAccessed).getTime();
-			const ageDays = ageMs / 86_400_000;
+			const ageDays = (Date.now() - new Date(n.lastAccessed).getTime()) / 86_400_000;
 			recency = clamp01(1 - ageDays / 30);
 		}
 		const base = 0.5 * retention + 0.32 * stability + 0.18 * recency;
 		return clamp01(n.isCenter ? Math.max(base, 0.9) : base);
 	}
 
-	/**
-	 * The resting cortex: every real memory becomes a bioluminescent cell whose
-	 * COLOR IS EARNED BY SALIENCE (saliencePalette) — the crowd is cold graphite,
-	 * only the memories the system currently cares about carry color, and the top
-	 * ones blaze. `rescuedIds` is the salience "vote" winner set (the ~K most
-	 * salient), forced to gold-white ignition. Layout still pulls the salient
-	 * memories to the bright inner core (rank = salience).
-	 *
-	 * Salience is RANK-NORMALIZED (percentile), not absolute: real corpora cluster
-	 * high on retention, so an absolute threshold would light the whole crowd. The
-	 * percentile guarantees the grey-mind→earned-color contrast regardless of how
-	 * the corpus's retention happens to be distributed — the bottom ~65% stay
-	 * graphite, the top decile blazes, on ANY brain.
-	 */
-	function buildFieldCells(rescuedIds: Set<string> = new Set()) {
+	function buildFieldCells(rescued: Set<string> = new Set()) {
 		const nodes = graphData?.nodes ?? [];
-		// Rank every memory by real salience → percentile in [0,1].
-		const ranked = [...nodes]
-			.map((n) => ({ id: n.id, s: memorySalience(n) }))
-			.sort((a, b) => a.s - b.s);
+		const ranked = [...nodes].map((n) => ({ id: n.id, s: memorySalience(n) })).sort((a, b) => a.s - b.s);
 		const pct = new Map<string, number>();
 		const denom = Math.max(1, ranked.length - 1);
 		ranked.forEach((r, i) => pct.set(r.id, i / denom));
 		const data: FieldDatum[] = nodes.map((n) => {
 			const percentile = pct.get(n.id) ?? 0;
-			const rescued = rescuedIds.has(n.id);
-			// The center memory always reads as salient; everything else earns it.
+			const isRescued = rescued.has(n.id);
 			const s = n.isCenter ? Math.max(percentile, 0.92) : percentile;
 			return {
 				id: n.id,
 				score: s,
-				hue: saliencePalette(s, rescued),
-				energy: salienceEnergy(s, rescued),
-				selected: !!n.isCenter || rescued,
+				hue: saliencePalette(s, isRescued),
+				energy: salienceEnergy(s, isRescued),
+				selected: !!n.isCenter || isRescued,
 				scar: (n.suppression_count ?? 0) > 0,
 				metric2: clamp01(n.retention),
 				kind: 'observatory-cell',
@@ -215,16 +143,15 @@
 		return layoutGalaxy(data, { maxRadius: 0.95, minCellR: 0.01, maxCellR: 0.04 });
 	}
 
-	/** The salience "vote": the K most-salient memories, ignited on entry. Real
-	 *  ranking over real salience — the deterministic rescue spine, honest data. */
 	function topSalientIds(k: number): Set<string> {
 		const nodes = graphData?.nodes ?? [];
-		const ranked = [...nodes]
-			.map((n) => ({ id: n.id, s: memorySalience(n) }))
-			.sort((a, b) => b.s - a.s)
-			.slice(0, k)
-			.map((r) => r.id);
-		return new Set(ranked);
+		return new Set(
+			[...nodes]
+				.map((n) => ({ id: n.id, s: memorySalience(n) }))
+				.sort((a, b) => b.s - a.s)
+				.slice(0, k)
+				.map((r) => r.id)
+		);
 	}
 
 	const backfillEvidence = $derived.by(() => {
@@ -233,12 +160,12 @@
 		return {
 			failureId: proof.failure_id,
 			pathIds: proof.path_ids,
-			candidates: proof.candidates.map((candidate) => ({
-				memoryId: candidate.memory_id,
-				sharedEntities: candidate.shared_entities,
-				ageDays: candidate.age_days_before_failure,
-				similarityRank: candidate.similarity_rank,
-				promoted: candidate.promoted
+			candidates: proof.candidates.map((c) => ({
+				memoryId: c.memory_id,
+				sharedEntities: c.shared_entities,
+				ageDays: c.age_days_before_failure,
+				similarityRank: c.similarity_rank,
+				promoted: c.promoted
 			}))
 		};
 	});
@@ -250,13 +177,7 @@
 			...new Set([
 				...receipt.retrieved,
 				...receipt.suppressed.map((entry) => entry.id),
-				...(proof
-					? [
-							proof.failure_id,
-							...(proof.path_ids ?? []),
-							...proof.candidates.map((candidate) => candidate.memory_id)
-						]
-					: [])
+				...(proof ? [proof.failure_id, ...(proof.path_ids ?? []), ...proof.candidates.map((c) => c.memory_id)] : [])
 			])
 		];
 	});
@@ -288,21 +209,15 @@
 	async function loadGraph() {
 		loading = true;
 		error = null;
-		textPass?.setText(buildTextItems());
 		try {
 			const ids = new Set(receiptIds);
 			if (ids.size) {
-				// The normal graph endpoint chooses an unrelated default center. For a
-				// receipt we must resolve each named memory first, then reduce the result
-				// back to the exact retrieved/suppressed IDs — never a nearby substitute.
 				const scopedGraphs = await Promise.all(
 					[...ids].map((center_id) => api.graph({ center_id, max_nodes: 200, depth: 3 }))
 				);
 				const allNodes = scopedGraphs.flatMap((data) => data.nodes);
 				const allEdges = scopedGraphs.flatMap((data) => data.edges);
-				const nodes = [...new Map(allNodes.map((node) => [node.id, node])).values()].filter((node) =>
-					ids.has(node.id)
-				);
+				const nodes = [...new Map(allNodes.map((node) => [node.id, node])).values()].filter((node) => ids.has(node.id));
 				const visibleIds = new Set(nodes.map((node) => node.id));
 				const edges = [...new Map(allEdges.map((edge) => [`${edge.source}:${edge.target}`, edge])).values()].filter(
 					(edge) => visibleIds.has(edge.source) && visibleIds.has(edge.target)
@@ -323,21 +238,12 @@
 			error = err instanceof Error ? err.message : 'UNKNOWN OBSERVATORY GRAPH ERROR';
 		} finally {
 			loading = false;
-			textPass?.setText(buildTextItems());
 			igniteVote();
 			engineRef?.demoClock.reset();
-			// Arriving from the Palace: the veil lifts on the field with its memories in it.
 			if (engineRef) markVeilReadyAfterPaint();
 		}
 	}
 
-	/**
-	 * The salience vote plays out on entry: the grey resting cortex resolves, then
-	 * the K most-salient memories ignite gold-white one after another in a ripple —
-	 * the deterministic rescue spine, driven by REAL salience ranking. Under
-	 * reduced-motion or ?frame= capture the whole vote is applied at once (no
-	 * animation, identical final pixels), preserving determinism.
-	 */
 	function igniteVote() {
 		voteTimers.forEach(clearTimeout);
 		voteTimers = [];
@@ -347,391 +253,22 @@
 			fieldPass?.setCells(buildFieldCells(rescuedIds));
 			return;
 		}
-		// Deterministic capture / reduced motion: no ripple, final state immediately.
 		if (freezeFrame !== null || reducedMotion) {
 			rescuedIds = new Set(winners);
 			fieldPass?.setCells(buildFieldCells(rescuedIds));
 			return;
 		}
-		// Show the grey resting cortex first (the crowd, color earned but no vote yet),
-		// then ripple the winners in so the eye watches the decision happen.
 		fieldPass?.setCells(buildFieldCells(rescuedIds));
-		const rippleStart = 420; // let the resting field read for a beat
-		const rippleStep = 130; // one winner ignites every ~130ms
 		winners.forEach((id, i) => {
 			voteTimers.push(
-				setTimeout(
-					() => {
-						rescuedIds.add(id);
-						fieldPass?.setCells(buildFieldCells(rescuedIds));
-					},
-					rippleStart + i * rippleStep
-				)
+				setTimeout(() => {
+					rescuedIds.add(id);
+					fieldPass?.setCells(buildFieldCells(rescuedIds));
+				}, 420 + i * 130)
 			);
 		});
 	}
 
-	function sanitizeAscii(value: string): string {
-		return value
-			.replace(/[\u2014\u2013]/g, '-')
-			.replace(/[\u2018\u2019]/g, "'")
-			.replace(/[\u201C\u201D]/g, '"')
-			.replace(/\u2026/g, '...')
-			.replace(/[^\x20-\x7E]/g, '?');
-	}
-
-	function clamp01(value: number): number {
-		return Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0.5));
-	}
-
-	function demoLabel(mode: DemoMode): string {
-		const [head] = mode.split('-');
-		return sanitizeAscii(head.toUpperCase());
-	}
-
-	function graphMetric(value: number, max: number): number {
-		return clamp01(max <= 0 ? 0 : value / max);
-	}
-
-	function nodeLine(node: GraphNode): string {
-		const label = sanitizeAscii(node.label).replace(/\s+/g, ' ').trim().slice(0, 44);
-		const tag = node.tags[0] ? sanitizeAscii(node.tags[0]).slice(0, 14) : sanitizeAscii(node.type);
-		return sanitizeAscii(`${label} | ${node.id.slice(0, 8)} | ${tag} | ${Math.round(clamp01(node.retention) * 100)}%`);
-	}
-
-	function statusItem(text: string, color = OXYGEN): ObservatoryTextItem {
-		return {
-			id: 'observatory:status',
-			kind: 'observatory-status',
-			text: sanitizeAscii(text),
-			x: -0.48,
-			y: 0.02,
-			size: 0.044,
-			color,
-			depth: 0.76,
-			weight: 0.66,
-			revealSpan: 32,
-			maxWidthEm: 52
-		};
-	}
-
-	/**
-	 * Live viewport aspect from the engine params (canvas px) with a window
-	 * fallback — the SAME source TextLayerPass.portraitAdapt reads. Returns the
-	 * aspect only when genuinely portrait/narrow (aspect < 0.85); null otherwise.
-	 * Nothing is hardcoded per phone width; the whole portrait layout scales off
-	 * this one live number, so desktop (>=0.85) is byte-identical.
-	 */
-	function portraitAspect(): number | null {
-		let vw = engineRef?.params[6] || 0;
-		let vh = engineRef?.params[7] || 0;
-		if ((vw <= 0 || vh <= 0) && typeof window !== 'undefined') {
-			vw = window.innerWidth;
-			vh = window.innerHeight;
-		}
-		if (vw <= 0 || vh <= 0) return null;
-		const aspect = vw / vh;
-		return aspect < 0.85 ? aspect : null;
-	}
-
-	/**
-	 * Portrait HUD: the desktop layout is FOUR competing columns (nav at x=-0.91,
-	 * receipts at x=-0.67, telemetry at x=0.39, exit at x=0.75). On a phone the
-	 * shared portraitAdapt pulls them all toward centre, so they overprint (the
-	 * "DENTER"/FIREWALL collisions). Instead, author ONE readable vertical stack:
-	 * a centred demo-mode list, a compact telemetry block below it, and EXIT
-	 * pinned top — no side-by-side columns, no dense receipt lines running off the
-	 * right edge. Everything is authored centred (x~0) so portraitAdapt's x-pull
-	 * barely moves it; the y bands are spaced so nothing shares a row.
-	 */
-	function buildPortraitItems(aspect: number): ObservatoryTextItem[] {
-		const items: ObservatoryTextItem[] = [];
-		const graph = graphData;
-		const nodeDepth = graph ? graphMetric(graph.nodeCount, Math.max(1, graph.nodes.length, 200)) : 0.5;
-		const edgeWeight = graph ? graphMetric(graph.edgeCount, Math.max(1, graph.nodeCount * 8)) : 0.5;
-
-		// MSDF labels are LEFT-anchored at their x, so an x of 0 sits the column
-		// right-of-centre. Left-shift the whole stack by a portraitness-scaled
-		// amount (bigger shift on the narrowest phones) so the longest label
-		// ("CENTER c5a42e31-c5f") reads visually centred. portraitAdapt scales x by
-		// (1-xPull); pre-divide so the on-screen anchor lands where we want.
-		const portraitness = clamp01((0.85 - aspect) / (0.85 - 0.46));
-		const anchorX = -0.34 - 0.06 * portraitness;
-
-		// EXIT — top of the stack.
-		items.push({
-			id: 'observatory:exit',
-			kind: 'observatory-exit',
-			action: 'exit',
-			text: sanitizeAscii('EXIT'),
-			x: anchorX,
-			y: 0.86,
-			size: 0.03,
-			color: AMBER,
-			depth: 1,
-			weight: edgeWeight,
-			revealSpan: 10,
-			maxWidthEm: 12,
-			hitPadX: 0.08,
-			hitPadY: 0.05
-		});
-
-		// Demo-mode list — the primary interactive column, centred, generously
-		// spaced so touch targets don't crowd. This is the ONE focal point.
-		const navTop = 0.66;
-		const navStep = 0.15;
-		DEMO_MODES.forEach((mode, i) => {
-			items.push({
-				id: `observatory:demo:${mode}`,
-				kind: 'observatory-demo',
-				action: 'demo',
-				demo: mode,
-				text: demoLabel(mode),
-				x: anchorX,
-				y: navTop - i * navStep,
-				size: 0.032,
-				color: mode === demo ? OXYGEN : GREEN,
-				depth: mode === demo ? 1 : nodeDepth,
-				weight: mode === demo ? 0.9 : edgeWeight,
-				startFrame: i * 2,
-				revealSpan: 14,
-				maxWidthEm: 18,
-				hitPadX: 0.14,
-				hitPadY: 0.05
-			});
-		});
-
-		if (loading) return [...items, statusItem('LOADING MEMORY FIELD...', CYAN)];
-		if (error) return [...items, statusItem(`ERROR - ${error}`.slice(0, 60), SCARLET)];
-		if (!graph || graph.nodeCount === 0) return [...items, statusItem('NO MEMORIES IN FIELD', GREEN)];
-
-		// Telemetry — a compact block BELOW the nav list (not a right-hand column),
-		// so it never shares a row with anything. Short labels only; the long
-		// receipt lines that overflowed the right edge on desktop are dropped on
-		// portrait (desktop density a phone can't read).
-		const telemetry = [
-			`NODES ${graph.nodeCount}`,
-			`EDGES ${graph.edgeCount}`,
-			`DEPTH ${graph.depth}`,
-			`CENTER ${graph.center_id.slice(0, 12)}`
-		];
-		const telTop = navTop - DEMO_MODES.length * navStep - 0.06;
-		const telStep = 0.075;
-		telemetry.forEach((text, i) => {
-			items.push({
-				id: `observatory:telemetry:${i}`,
-				kind: 'observatory-telemetry',
-				text: sanitizeAscii(text),
-				x: anchorX,
-				y: telTop - i * telStep,
-				size: 0.024,
-				color: CYAN,
-				depth: 0.9,
-				weight: edgeWeight,
-				startFrame: 8 + i * 2,
-				revealSpan: 10,
-				maxWidthEm: 24
-			});
-		});
-		return items;
-	}
-
-	function buildTextItems(): ObservatoryTextItem[] {
-		// The DOM control layer (.obs-ui) now owns ALL text + controls — title,
-		// stats, the 5 clickable demo cards, EXIT. Rendering the old in-canvas MSDF
-		// labels (EXIT / RECALL / telemetry / node list) on top of the field just
-		// leaves illegible ghosts bleeding through behind the DOM. Return nothing so
-		// the canvas is a pure field; interaction lives in the DOM buttons.
-		return [];
-	}
-
-	function buildTextItemsLegacy(): ObservatoryTextItem[] {
-		const aspect = portraitAspect();
-		if (aspect !== null) return buildPortraitItems(aspect);
-
-		const items: ObservatoryTextItem[] = [];
-		const graph = graphData;
-		const nodeDepth = graph ? graphMetric(graph.nodeCount, Math.max(1, graph.nodes.length, 200)) : 0.5;
-		const edgeWeight = graph ? graphMetric(graph.edgeCount, Math.max(1, graph.nodeCount * 8)) : 0.5;
-
-		DEMO_MODES.forEach((mode, i) => {
-			items.push({
-				id: `observatory:demo:${mode}`,
-				kind: 'observatory-demo',
-				action: 'demo',
-				demo: mode,
-				text: demoLabel(mode),
-				x: -0.91,
-				y: 0.76 - i * 0.075,
-				size: 0.03,
-				color: mode === demo ? OXYGEN : GREEN,
-				depth: mode === demo ? 1 : nodeDepth,
-				weight: mode === demo ? 0.9 : edgeWeight,
-				startFrame: i * 2,
-				revealSpan: 14,
-				maxWidthEm: 18,
-				hitPadX: 0.03,
-				hitPadY: 0.026
-			});
-		});
-
-		items.push({
-			id: 'observatory:exit',
-			kind: 'observatory-exit',
-			action: 'exit',
-			text: sanitizeAscii('EXIT'),
-			x: 0.75,
-			y: 0.82,
-			size: 0.03,
-			color: AMBER,
-			depth: nodeDepth,
-			weight: edgeWeight,
-			revealSpan: 10,
-			maxWidthEm: 12,
-			hitPadX: 0.03,
-			hitPadY: 0.05
-		});
-
-		if (loading) return [...items, statusItem('LOADING MEMORY FIELD...', CYAN)];
-		if (error) return [...items, statusItem(`ERROR - ${error}`.slice(0, 76), SCARLET)];
-		if (!graph || graph.nodeCount === 0) return [...items, statusItem('NO MEMORIES IN FIELD', GREEN)];
-
-		const telemetry = [
-			[`NODES ${graph.nodeCount}`, graphMetric(graph.nodeCount, Math.max(1, graph.nodes.length, 200))],
-			[`EDGES ${graph.edgeCount}`, graphMetric(graph.edgeCount, Math.max(1, graph.nodeCount * 8))],
-			[`DEPTH ${graph.depth}`, clamp01(graph.depth / 4)],
-			[`CENTER ${graph.center_id.slice(0, 12)}`, 1]
-		] as const;
-		telemetry.forEach(([text, value], i) => {
-			items.push({
-				id: `observatory:telemetry:${i}`,
-				kind: 'observatory-telemetry',
-				text: sanitizeAscii(text),
-				x: 0.39,
-				y: 0.72 - i * 0.045,
-				size: 0.022,
-				color: CYAN,
-				depth: value,
-				weight: edgeWeight,
-				startFrame: 8 + i * 2,
-				revealSpan: 10,
-				maxWidthEm: 24
-			});
-		});
-
-		const sortedNodes = [...graph.nodes]
-			.sort((a, b) => Number(b.isCenter) - Number(a.isCenter) || clamp01(b.retention) - clamp01(a.retention))
-			.slice(0, GRAPH_LIMIT);
-		const top = 0.47;
-		const rowStep = 1.06 / Math.max(1, GRAPH_LIMIT - 1);
-		sortedNodes.forEach((node, i) => {
-			const retention = clamp01(node.retention);
-			items.push({
-				id: `observatory:node:${node.id}`,
-				kind: 'observatory-node',
-				text: nodeLine(node),
-				x: -0.67,
-				y: top - i * rowStep,
-				size: 0.024,
-				color: node.isCenter ? OXYGEN : CYAN,
-				depth: node.isCenter ? 1 : retention,
-				weight: retention,
-				startFrame: 18 + i * 2,
-				revealSpan: 18,
-				maxWidthEm: 54
-			});
-		});
-		return items;
-	}
-
-	// ── Loop export — share your brain, not your memories ──────────────────
-	// A hidden 1920×1080 stage (maxDpr 1, live OFF, chrome none) boots the SAME
-	// deterministic moment, then the engine steps its 720-frame loop offline
-	// into the encoder. Fixed resolution + deterministic clock = every machine
-	// exports the byte-identical clip. No DOM instruments, no memory text.
-	let exporting = $state(false);
-	let exportProgress = $state<{ done: number; total: number; stage: string } | null>(null);
-	let exportError = $state<string | null>(null);
-	let exportEngine: ObservatoryEngine | null = null;
-	let exportNonce = $state(0);
-
-	function handleExportEngine(e: ObservatoryEngine) {
-		exportEngine = e;
-	}
-
-	// Indirection on purpose: exportEngine is written by the stage's onready
-	// callback, which TS control-flow analysis cannot see — direct reads
-	// narrow to `never` inside the wait loop.
-	const currentExportEngine = (): ObservatoryEngine | null => exportEngine;
-
-	async function startExport() {
-		if (exporting) return;
-		if (!loopExportSupported()) {
-			exportError = 'This browser cannot encode video (WebCodecs unavailable).';
-			return;
-		}
-		exporting = true;
-		exportError = null;
-		exportProgress = null;
-		exportEngine = null;
-		exportNonce += 1; // fresh export stage every run — deterministic from frame 0
-		try {
-			// Wait for the hidden stage to boot + upload its graph (nodeCount
-			// lands in params[2] at upload). Timeout keeps failures honest.
-			// (Read the callback-assigned ref fresh each pass — TS narrowing
-			// cannot see the onready closure write.)
-			const deadline = Date.now() + 20_000;
-			let engine: ObservatoryEngine | null = currentExportEngine();
-			while (!engine || engine.params[2] <= 0) {
-				if (Date.now() > deadline) throw new Error('export stage never became ready');
-				await new Promise((r) => setTimeout(r, 120));
-				engine = currentExportEngine();
-			}
-			// A short settle so the boot frame + atlas fetches are behind us.
-			await new Promise((r) => setTimeout(r, 400));
-			const clip = await exportLoopMp4({
-				engine,
-				onProgress: (p) => (exportProgress = p)
-			});
-			const name = receipt
-				? receiptExportFilename(receipt.receipt_id, demo)
-				: loopExportFilename(seedValue, demo);
-			downloadClip(clip, name);
-		} catch (e) {
-			exportError = e instanceof Error ? e.message : 'Export failed';
-		} finally {
-			exporting = false;
-			exportProgress = null;
-			exportEngine = null;
-		}
-	}
-
-	function switchDemo(next: DemoMode) {
-		if (next === demo) return;
-		demo = next;
-		const url = new URL(window.location.href);
-		url.searchParams.set('demo', next);
-		history.replaceState(history.state, '', url);
-		textPass?.setText(buildTextItems());
-		engineRef?.demoClock.reset();
-	}
-
-	// ── DOM control layer ────────────────────────────────────────────────
-	// The floating MSDF words are beautiful but a first-time user cannot tell
-	// they are clickable, cannot see a cursor over them, and has no idea what the
-	// page is. A real DOM overlay (title + one-line promise + 5 clickable demo
-	// cards) sits ON TOP of the living WebGPU field so the page is instantly
-	// legible and operable with a normal cursor — the field stays the backdrop.
-	const DEMO_CARDS: { mode: DemoMode; label: string; blurb: string }[] = [
-		{ mode: 'recall-path', label: 'Recall', blurb: 'Watch a memory get retrieved — the path lights up.' },
-		{ mode: 'engram-birth', label: 'Engram', blurb: 'A new memory forms and wires into the field.' },
-		{ mode: 'salience-rescue', label: 'Salience', blurb: 'The few memories that matter ignite gold.' },
-		{ mode: 'forgetting-horizon', label: 'Forgetting', blurb: 'FSRS decay pulls weak memories toward the dark.' },
-		{ mode: 'firewall', label: 'Firewall', blurb: 'A contradiction is caught and quarantined.' }
-	];
-	const demoCards = DEMO_CARDS.filter((c) => DEMO_MODES.includes(c.mode));
-	// On a wide screen the field sits between the title (left) and the moments
-	// column (right), a little lower than centre, so no words touch it.
 	let viewport = $state({ w: 1440, h: 900 });
 	onMount(() => {
 		const set = () => (viewport = { w: innerWidth, h: innerHeight });
@@ -739,11 +276,7 @@
 		addEventListener('resize', set);
 		return () => removeEventListener('resize', set);
 	});
-	// The memory page's grammar: the form on the left, its words in their own
-	// column on the right; on a narrow or tall screen the form sits above them.
 	const wide = $derived(viewport.w >= 900 && viewport.w >= viewport.h);
-	// Arriving from a Palace burst, the stars start spread across the whole
-	// screen, where the explosion threw them, and gather into the mind.
 	let gather = $state(1);
 	onMount(() => {
 		if (!get(veil)) return;
@@ -768,17 +301,12 @@
 		void fieldFrame;
 		placeNebula();
 	});
-	// The time rail stands under the form, never under the words; a narrow
-	// screen has no room for it beside them.
 	const rail = $derived(
 		wide ? { left: -0.72, right: 0.12, y: -0.8, show: true } : { left: -0.8, right: 0.8, y: -0.7, show: false }
 	);
 
-	// ── What the column says ────────────────────────────────────────────────
-	/** The memories the agent leans on hardest (from the stage: receipts, else retention). */
 	let top = $state<{ id: string; recalls: number; label: string }[]>([]);
 	let topSource = $state<'recalls' | 'retention'>('retention');
-	/** What each live event an agent caused did, in words. */
 	const LIVE_WORDS: Partial<Record<string, string>> = {
 		MemoryCreated: 'wrote',
 		MemoryUpdated: 'changed',
@@ -803,7 +331,9 @@
 			.slice(0, 9)
 			.map((e, i) => {
 				const d = (e.data ?? {}) as Record<string, unknown>;
-				const ids = Array.isArray(d.result_ids) ? (d.result_ids as unknown[]).filter((x): x is string => typeof x === 'string') : [];
+				const ids = Array.isArray(d.result_ids)
+					? (d.result_ids as unknown[]).filter((x): x is string => typeof x === 'string')
+					: [];
 				const id = text(d.id) ?? text(d.primary_id) ?? text(d.source_id) ?? ids[0] ?? null;
 				const what =
 					e.type === 'SearchPerformed'
@@ -830,34 +360,10 @@
 		return `rgb(${Math.round(r * 255)} ${Math.round(g * 255)} ${Math.round(b * 255)})`;
 	};
 
-	/** The centre memory in its own words (a 4.0 id's first characters say nothing). */
-	function centerShort(): string {
-		const id = graphData?.center_id;
-		if (!id) return '—';
-		const label = graphData?.nodes.find((n) => n.id === id)?.label ?? '';
-		const words = label.replace(/\s+/g, ' ').trim();
-		return words ? (words.length > 34 ? `${words.slice(0, 33)}…` : words) : `…${id.slice(-6)}`;
-	}
-
-	function pickDemo(mode: DemoMode) {
-		if (receipt) return;
-		switchDemo(mode);
-	}
-
-	// ── Brain print — share mechanic #2 ──────────────────────────────────
-	// Structure-only signature of the live store. Applying it writes
-	// ?seed=vb1-<8 hex> and remounts the field on that seed. Permalink is
-	// the URL; the clip name follows the print when one is active.
 	let brainPrint = $state<BrainPrint | null>(null);
 	let structureShape = $state<BrainShape | null>(null);
-	let printing = $state(false);
 	let wrapping = $state(false);
-	let printError = $state<string | null>(null);
-	let permalinkCopied = $state(false);
 	let structureGraph = $state<GraphResponse | null>(null);
-	const activePrintId = $derived(
-		brainPrint?.printId ?? (isBrainPrintSeed(seedValue) ? seedValue : null)
-	);
 
 	function applyPrintSeed(printId: string, shape?: BrainShape | null) {
 		seedValue = printId;
@@ -867,57 +373,16 @@
 		history.replaceState(history.state, '', url);
 	}
 
-	async function startBrainPrint() {
-		if (printing) return;
-		printing = true;
-		printError = null;
-		permalinkCopied = false;
-		try {
-			const topology =
-				receipt || !graphData
-					? undefined
-					: { nodeCount: graphData.nodeCount, edgeCount: graphData.edgeCount };
-			const bundle = await captureBrainBundle(topology);
-			brainPrint = bundle.print;
-			structureShape = bundle.shape;
-			applyPrintSeed(bundle.print.printId, bundle.shape);
-			console.info(
-				`[brain-print] ${bundle.print.printId} traits=${bundle.print.traits.map((t) => t.id).join(',')} vector=${bundle.print.vector.length}`
-			);
-		} catch (e) {
-			printError = e instanceof Error ? e.message : 'Brain print failed';
-		} finally {
-			printing = false;
-		}
-	}
-
-	async function copyPrintPermalink() {
-		const id = activePrintId;
-		if (!id) return;
-		const href = structureShape
-			? brainPermalink(window.location.href, demo, structureShape)
-			: printPermalink(window.location.href, demo, id);
-		try {
-			await navigator.clipboard.writeText(href);
-			permalinkCopied = true;
-			console.info(`[brain-print] permalink ${href}`);
-		} catch {
-			printError = 'Clipboard unavailable — copy the URL from the address bar.';
-		}
-	}
-
 	async function startWrappedCard() {
 		if (wrapping) return;
 		wrapping = true;
-		printError = null;
 		try {
 			const topology =
-				receipt || !graphData
-					? undefined
-					: { nodeCount: graphData.nodeCount, edgeCount: graphData.edgeCount };
-			const bundle = structureShape && brainPrint
-				? { shape: structureShape, print: brainPrint, archiveDays: 0 }
-				: await captureBrainBundle(topology);
+				receipt || !graphData ? undefined : { nodeCount: graphData.nodeCount, edgeCount: graphData.edgeCount };
+			const bundle =
+				structureShape && brainPrint
+					? { shape: structureShape, print: brainPrint, archiveDays: 0 }
+					: await captureBrainBundle(topology);
 			if (!structureShape) {
 				structureShape = bundle.shape;
 				brainPrint = bundle.print;
@@ -930,8 +395,6 @@
 				fieldBitmap: engineRef?.canvasElement ?? null
 			});
 			downloadBlob(card.blob, card.filename);
-		} catch (e) {
-			printError = e instanceof Error ? e.message : 'Memory report failed';
 		} finally {
 			wrapping = false;
 		}
@@ -960,41 +423,17 @@
 
 	function handlePointerMove(e: PointerEvent) {
 		const ndc = pointerToNdc(e);
-		if (!ndc) return;
-		writeCursorLens(ndc);
-		const hit = textPass?.pickAt(ndc.x, ndc.y) ?? null;
-		const nextRun = hit?.kind === 'observatory-demo' || hit?.kind === 'observatory-exit' ? hit.id : null;
-		if (nextRun !== focusedRun) {
-			focusedRun = nextRun;
-			textPass?.setRunDepth(nextRun, 1);
-		}
-		if (hostEl) hostEl.style.cursor = nextRun ? 'crosshair' : 'default';
+		if (ndc) writeCursorLens(ndc);
 	}
 
 	function handlePointerLeave() {
 		cursorSmoothed = null;
-		focusedRun = null;
 		engineRef?.setCursorPreNdc(999, 999, 0, 0);
-		textPass?.setRunDepth(null);
-		if (hostEl) hostEl.style.cursor = 'default';
 	}
 
 	async function handlePointerDown(e: PointerEvent) {
 		const ndc = pointerToNdc(e);
 		if (!ndc) return;
-		const hit = textPass?.pickAt(ndc.x, ndc.y);
-		const item = hit?.payload as ObservatoryTextItem | undefined;
-		if (item?.action === 'demo' && item.demo) {
-			switchDemo(item.demo);
-			return;
-		}
-		if (item?.action === 'exit') {
-			await goto(`${base}/palace`);
-			return;
-		}
-		// Fall through to the cortex itself: every salience cell is a real
-		// memory — clicking one cuts to its record in the library
-		// (click-as-incision: the home canvas is an instrument, not a poster).
 		const cell = fieldPass?.pickAt(ndc.x, ndc.y);
 		if (cell && typeof cell.id === 'string') {
 			await enterMemory(cell.id, { canvas: hostEl?.querySelector('canvas') ?? null, focus: ndc });
@@ -1033,18 +472,6 @@
 	{/key}
 </div>
 
-<!--
-	DOM control layer over the living WebGPU field. Legible, cursor-visible,
-	obviously clickable. The field (behind) stays the alive backdrop. Every
-	number is real /api/graph data; each card drives the same switchDemo() the
-	canvas used, so the interaction is honest and now discoverable.
--->
-
-<!--
-	The words live in one column, beside the field, never on it (the memory
-	page's grammar). The column says what the field is, what agents are doing
-	to it right now, and which memories they lean on.
--->
 <aside class="obs-col" class:narrow={!wide} aria-live="polite">
 	<p class="obs-eyebrow" use:alive={{ text: 'Field', glow: true }}></p>
 	<!-- svelte-ignore a11y_missing_content (alive renders the text and its aria-label) -->
@@ -1103,42 +530,14 @@
 
 	<p class="obs-note">Hover a star to read it; click it to go inside.</p>
 	<div class="obs-actions">
-		<button class="obs-act" onclick={startWrappedCard} disabled={wrapping || exporting} type="button">
+		<button class="obs-act" onclick={startWrappedCard} disabled={wrapping} type="button">
 			{wrapping ? 'Rendering report…' : 'Memory report (PNG)'}
 		</button>
 		<a class="obs-act" href="{base}/graph">What shaped each decision →</a>
 	</div>
 </aside>
 
-{#if exporting}
-	<!-- Hidden export stage: fixed 1920×1080, DPR 1, deterministic (live off),
-	     pure canvas. Positioned off-viewport but NOT display:none — the canvas
-	     must keep a real layout size to render. -->
-	<div
-		style="position: fixed; left: -100000px; top: 0; width: 1920px; height: 1080px;"
-		aria-hidden="true"
-	>
-		{#key exportNonce}
-			<ObservatoryStage
-				{demo}
-				seed={seedValue}
-				showSwitcher={false}
-				chrome="none"
-				embedded
-				maxDpr={1}
-				graphOverride={structureGraph}
-				focusIds={receiptIds}
-				{backfillEvidence}
-				onready={handleExportEngine}
-			/>
-		{/key}
-	</div>
-{/if}
-
 <style>
-	/* One column of words beside the field (the memory page's grammar): on a
-	   wide screen it stands on the right, clear of the form; on a narrow or
-	   tall one it sits under the form. Nothing is written on the field. */
 	.obs-col {
 		position: fixed;
 		z-index: 10;
@@ -1167,10 +566,7 @@
 		border-top: 1px solid rgba(127, 243, 230, 0.12);
 	}
 	@media (min-width: 768px) {
-		.obs-col.narrow {
-			left: 6.2rem;
-			bottom: 1.2rem;
-		}
+		.obs-col.narrow { left: 6.2rem; bottom: 1.2rem; }
 	}
 	.obs-eyebrow {
 		margin: 0;
@@ -1187,31 +583,17 @@
 		font-weight: 300;
 		letter-spacing: -0.01em;
 		color: #f4fbfa;
-		/* The Field's universe glows in its memories' colours. */
-		text-shadow:
-			0 0 18px rgba(127, 243, 230, 0.5),
-			0 0 44px rgba(184, 158, 255, 0.32);
+		text-shadow: 0 0 18px rgba(127, 243, 230, 0.5), 0 0 44px rgba(184, 158, 255, 0.32);
 	}
-	.obs-sub {
-		margin: 0;
-		font-size: 0.86rem;
-		line-height: 1.5;
-		color: rgba(190, 224, 226, 0.82);
-	}
-	.obs-stats {
-		margin: 0.1rem 0 0.4rem;
-		font-size: 0.78rem;
-		color: rgba(150, 190, 195, 0.75);
-	}
+	.obs-sub { margin: 0; font-size: 0.86rem; line-height: 1.5; color: rgba(190, 224, 226, 0.82); }
+	.obs-stats { margin: 0.1rem 0 0.4rem; font-size: 0.78rem; color: rgba(150, 190, 195, 0.75); }
 	.obs-stats b {
 		color: #7ff3e6;
 		text-shadow: 0 0 12px rgba(127, 243, 230, 0.6);
 		font-weight: 700;
 		font-variant-numeric: tabular-nums;
 	}
-	.obs-err {
-		color: #ff6b5e;
-	}
+	.obs-err { color: #ff6b5e; }
 	.obs-kicker {
 		margin: 0.7rem 0 0.1rem;
 		font-family: ui-monospace, 'SF Mono', Menlo, monospace;
@@ -1221,7 +603,6 @@
 		color: #c9a35a;
 		text-shadow: 0 0 12px rgba(255, 190, 90, 0.5);
 	}
-	/* A line of words, never a card: a hairline in the memory's colour. */
 	.obs-item {
 		display: flex;
 		flex-direction: column;
@@ -1231,15 +612,9 @@
 		border-left: 1px solid color-mix(in srgb, var(--tone, #7ff3e6) 45%, transparent);
 		color: inherit;
 		text-decoration: none;
-		transition:
-			border-color 0.16s ease,
-			transform 0.16s ease;
+		transition: border-color 0.16s ease, transform 0.16s ease;
 	}
-	a.obs-item:hover,
-	a.obs-item:focus-visible {
-		border-left-color: var(--tone, #7ff3e6);
-		transform: translateX(3px);
-	}
+	a.obs-item:hover, a.obs-item:focus-visible { border-left-color: var(--tone, #7ff3e6); transform: translateX(3px); }
 	.obs-item-head {
 		font-family: ui-monospace, 'SF Mono', Menlo, monospace;
 		font-size: 0.6rem;
@@ -1254,19 +629,8 @@
 		color: #dfeeed;
 		text-shadow: 0 0 10px color-mix(in srgb, var(--tone, #7ff3e6) 28%, transparent);
 	}
-	.obs-note {
-		margin: 0.2rem 0 0;
-		font-size: 0.76rem;
-		line-height: 1.45;
-		color: rgba(160, 190, 192, 0.7);
-	}
-	.obs-actions {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.4rem 1.2rem;
-		margin-top: auto;
-		padding-top: 0.8rem;
-	}
+	.obs-note { margin: 0.2rem 0 0; font-size: 0.76rem; line-height: 1.45; color: rgba(160, 190, 192, 0.7); }
+	.obs-actions { display: flex; flex-wrap: wrap; gap: 0.4rem 1.2rem; margin-top: auto; padding-top: 0.8rem; }
 	.obs-act {
 		padding: 0 0 0.15rem;
 		border: none;
@@ -1280,15 +644,7 @@
 		text-decoration: none;
 		cursor: pointer;
 	}
-	.obs-act:hover {
-		color: #fff;
-	}
-	.obs-act:disabled {
-		opacity: 0.5;
-		cursor: default;
-	}
-	code {
-		font-size: 0.78em;
-		color: #9fe9df;
-	}
+	.obs-act:hover { color: #fff; }
+	.obs-act:disabled { opacity: 0.5; cursor: default; }
+	code { font-size: 0.78em; color: #9fe9df; }
 </style>

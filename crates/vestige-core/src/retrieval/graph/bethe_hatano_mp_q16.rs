@@ -1,13 +1,4 @@
-//! Commit 11: Bethe-Hessian Deformed Laplacian `H(r) = (r^2 - 1)I - rA + D`, Non-Hermitian
-//! Hatano-Nelson Directional Causal Transport, and Marchenko-Pastur Covariance Bulk Nulling (`Q16.16`).
-//!
-//! Grounded in:
-//! - Saade, Krzakala & Zdeborova (NeurIPS 2014), "Spectral Clustering of Graphs with the Bethe Hessian",
-//! - Krzakala et al. (PNAS 2013), "Spectral redemption in clustering sparse networks",
-//! - Hatano & Nelson (PRL 1996), "Localization Transitions in Non-Hermitian Quantum Mechanics",
-//! - Marchenko & Pastur (1967) & Laloux et al. (PRL 1999), Random-Matrix Bulk Eigenvalue Denoising.
-//!
-//! Solves sub-Kesten-Stigum boilerplate hub localization and assistant-echo diffusion at 500K-1M scale.
+//! Commit 11: Bethe-Hessian Deformed Laplacian `H(r) = (r^2 - 1)I - rA + D`, Non-Hermitian Hatano-Nelson Directional Causal Transport, and Marchenko-Pastur Covariance Bulk Nulling (`Q16.16`).
 
 use std::collections::BTreeMap;
 
@@ -46,10 +37,7 @@ const fn div_u64_q16(num: u64, den: u64) -> u64 {
     }
 }
 
-/// Solves the SPD Bethe-Hessian resolvent `H(r_+) x = s_lex` (`H(r) = (r^2 - 1)I - rA + D`)
-/// right above the Kesten-Stigum bulk edge `r_c = sqrt(sum(d^2)/sum(d) - 1)` in 8 Jacobi steps (`O(|V| + |E|)`).
-/// High-degree boilerplate hubs are crushed by `+ d_u` in the Ising Bethe denominator while isolated
-/// Single-Hop peaks (`d_u ~ 0`) stay pinned without diffusion loss.
+/// Solves the SPD Bethe-Hessian resolvent `H(r_+) x = s_lex` (`H(r) = (r^2 - 1)I - rA + D`) right above the Kesten-Stigum bulk edge `r_c = sqrt(sum(d^2)/sum(d) - 1)` in 8 Jacobi steps (`O(|V| + |E|)`).
 pub(in crate::retrieval) fn compute_bethe_hessian_session_lifts_q16(
     ix: &Index,
     pre_sight_q16: &[u64],
@@ -166,9 +154,7 @@ pub(in crate::retrieval) fn compute_bethe_hessian_session_lifts_q16(
     lifts
 }
 
-/// Non-Hermitian Hatano-Nelson Asymmetric Causal Transport (`t_fwd = J*e^{+g}` vs `t_bwd = J*e^{-g}`)
-/// over `session_rsb_back` and `session_episode_prev`, transporting salience along causal direction
-/// without symmetric PageRank echo back-leakage.
+/// Non-Hermitian Hatano-Nelson Asymmetric Causal Transport (`t_fwd = J*e^{+g}` vs `t_bwd = J*e^{-g}`) over `session_rsb_back` and `session_episode_prev`, transporting salience along causal direction without symmetric PageRank echo back-leakage.
 pub(in crate::retrieval) fn compute_hatano_nelson_causal_lifts_q16(
     ix: &Index,
     pre_sight_q16: &[u64],
@@ -180,8 +166,7 @@ pub(in crate::retrieval) fn compute_hatano_nelson_causal_lifts_q16(
     if ns < 3 || smax_q16 == 0 || s_ord_base.is_empty() {
         return vec![0u64; ns];
     }
-    // Imaginary-gauge localization guard: if `s0` already towers over `s1` by `>= 1.45x`,
-    // keep isolated Single-Hop Anderson-localized peak pinned (`0` transport).
+    // Imaginary-gauge localization guard: if `s0` already towers over `s1` by `>= 1.45x`, keep isolated Single-Hop Anderson-localized peak pinned (`0` transport).
     let top0 = s_ord_base[0];
     let s0 = pre_sight_q16.get(top0).copied().unwrap_or(0);
     let s1 = s_ord_base
@@ -256,10 +241,7 @@ pub(in crate::retrieval) fn compute_hatano_nelson_causal_lifts_q16(
     lifts
 }
 
-/// Marchenko-Pastur & Perron Ambient Persona Nulling over Top-32 sessions:
-/// Estimates the common ambient vocabulary mode `v_perron` across large session streams (`ns >= 48`)
-/// and penalizes sessions whose score is dominated by delocalized boilerplate (`IPR < 3/K`) rather
-/// than localized rare query terms.
+/// Marchenko-Pastur & Perron Ambient Persona Nulling over Top-32 sessions: Estimates the common ambient vocabulary mode `v_perron` across large session streams (`ns >= 48`) and penalizes sessions whose score is dominated by delocalized boilerplate (`IPR < 3/K`) rather than localized rare query terms.
 pub(in crate::retrieval) fn deflate_marchenko_pastur_ambient_q16(
     ix: &Index,
     cands: &[usize],

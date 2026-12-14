@@ -3,9 +3,7 @@
 use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::*;
 
-/// Returns `true` when the query requires a deep scored session pool prior to
-/// the final `top_k` cut (`event_ordering` and `summarization` only).
-/// All other query types stay strictly on the existing `k` cut (byte-identical).
+/// Returns `true` when the query requires a deep scored session pool prior to the final `top_k` cut (`event_ordering` and `summarization` only).
 #[inline]
 pub(in crate::retrieval) fn deep_session_pool_enabled(eff_it: &QueryIntent, query: &str) -> bool {
     eff_it.is_event_sequence || eff_summary_request(query)
@@ -60,8 +58,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                             .contains(" never ")
                 })
         };
-        // Archival running-date epoch propagation & TReMu relative sub-session offset (`epoch_offset`):
-        // undated sessions inherit the active date opened by the most recent preceding dated session.
+        // Archival running-date epoch propagation & TReMu relative sub-session offset (`epoch_offset`): undated sessions inherit the active date opened by the most recent preceding dated session.
         let mut eff_ts = vec![0i64; ns];
         let mut epoch_offset = vec![0usize; ns];
         let mut last_ts = 0i64;
@@ -92,9 +89,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             return Vec::new();
         }
 
-        // Closed-class syntactic topic-clause extraction (after "about "/"of "/"how ", before
-        // " across"/" throughout"/" during"/" over time"/"?") weights real topic terms 3x over
-        // generic meta-question framing.
+        // Closed-class syntactic topic-clause extraction (after "about "/"of "/"how ", before " across"/" throughout"/" during"/" over time"/"?") weights real topic terms 3x over generic meta-question framing.
         let q_clean = ctx.q.text.to_ascii_lowercase();
         let topic_slice = {
             let after_pre = q_clean
@@ -130,9 +125,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             })
             .collect();
 
-        // T04 Incipit Opener Scoring with IC² over user-turn document frequency (`user_df`):
-        // weights distinctive topic terms ("autocomplete", "congruence", "probability", "database")
-        // quadratically above ambient conversation verbs ("implement", "understand", "project", "app").
+        // T04 Incipit Opener Scoring with IC² over user-turn document frequency (`user_df`): weights distinctive topic terms ("autocomplete", "congruence", "probability", "database") quadratically above ambient conversation verbs ("implement", "understand", "project", "app").
         let mut q_term_ic: BTreeMap<u32, u64> = BTreeMap::new();
         let mut q_term_ids: BTreeSet<u32> = BTreeSet::new();
         let mut q_rare_anchors: BTreeSet<u32> = BTreeSet::new();
@@ -284,8 +277,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             }
         }
 
-        // T03 Facet Split ONLY on explicit multi-item enumerations ("including " or comma-separated lists),
-        // never splitting a single coordinated verb/noun phrase ("implementing and improving city autocomplete")!
+        // T03 Facet Split ONLY on explicit multi-item enumerations ("including " or comma-separated lists), never splitting a single coordinated verb/noun phrase ("implementing and improving city autocomplete")!
         let mut facets: Vec<Vec<String>> = Vec::new();
         let has_explicit_enum = q_clean.contains("including ") || topic_slice.contains(',');
         let enum_body = q_clean
@@ -404,8 +396,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                         }
                     }
                 }
-                // Derivational prefix roots (e.g., "documentation" -> "document", "enhancements" -> "enhance",
-                // "security" -> "secure") via standard closed-class English nominalization suffixes.
+                // Derivational prefix roots (e.g., "documentation" -> "document", "enhancements" -> "enhance", "security" -> "secure") via standard closed-class English nominalization suffixes.
                 // hardcode-scan: closed-class (English nominalization/derivational suffixes)
                 for &(suf, rep) in &[
                     ("ation", ""),
@@ -446,8 +437,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                         }
                     }
                 }
-                // Precompute full human-knowledge lexicon (WordNet 3.1 4-POS + Roget's 1911 + ConceptNet 5.7)
-                // neighbor IDs ONCE per facet outside the `0..ns` session loop (O(1) per session lookup).
+                // Precompute full human-knowledge lexicon (WordNet 3.1 4-POS + Roget's 1911 + ConceptNet 5.7) neighbor IDs ONCE per facet outside the `0..ns` session loop (O(1) per session lookup).
                 let mut add_lex = |lem: &str| {
                     for lid in [ix.vocab.get(lem), ix.vocab.get(&stem_term(&stem(lem)))]
                         .into_iter()
@@ -519,8 +509,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                 seed_ents_q16.insert(qid, ic.saturating_mul(2));
             }
         }
-        // Enrich PPR seeds ONLY from rare proper entities (`session_entities`, `2 <= df <= max_hub_df`)
-        // of the top-2 incipit sessions at 0.5x weight so generic nouns never drown the topic.
+        // Enrich PPR seeds ONLY from rare proper entities (`session_entities`, `2 <= df <= max_hub_df`) of the top-2 incipit sessions at 0.5x weight so generic nouns never drown the topic.
         let mut by_init: Vec<(u64, usize)> = (0..ns)
             .filter(|&si| !is_rule_only_sess(si))
             .map(|si| (incipit_raw[si].saturating_add(sight_q16[si] >> 2), si))
@@ -706,9 +695,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                 .saturating_add(i_n.saturating_mul(3))
                 .saturating_add(p_n)
                 .saturating_add(f_n.saturating_mul(3));
-            // TReMu / Ebbinghaus Archival Epoch-Onset Primacy Envelope (`epoch_offset = si - last_dated_si`):
-            // foundational milestone sessions live in the epoch onset/body (`offset <= 13`), whereas
-            // `offset >= 18` are retrospective review/probing tail sessions unless matched by a unique facet.
+            // TReMu / Ebbinghaus Archival Epoch-Onset Primacy Envelope (`epoch_offset = si - last_dated_si`): foundational milestone sessions live in the epoch onset/body (`offset <= 13`), whereas `offset >= 18` are retrospective review/probing tail sessions unless matched by a unique facet.
             if ns >= 20 && tot > 0 {
                 let off = epoch_offset[si];
                 let is_facet_peak = n_facets > 0
@@ -729,8 +716,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             }
         }
 
-        // Build chronological era buckets (T02) from archival running-date epochs (`eff_ts`),
-        // falling back to 5 equal stream strata if fewer than 2 dated epochs exist.
+        // Build chronological era buckets (T02) from archival running-date epochs (`eff_ts`), falling back to 5 equal stream strata if fewer than 2 dated epochs exist.
         let distinct_days: DetHashSet<i64> = (0..ns)
             .filter(|&si| eff_ts[si] > 0)
             .map(|si| eff_ts[si].div_euclid(86_400))
@@ -744,9 +730,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             }
         };
 
-        // Detect single-era focused topic summaries (e.g. "verify right angles, calculate areas, and understand medians"
-        // in `c4_b1`, "triangle similarity and congruence" in `c4_b2`, "probability concepts" in `c5_b2`):
-        // if >= 56% of top-6 `incipit_raw + combmnz_raw` mass falls inside one era, disable cross-era forcing!
+        // Detect single-era focused topic summaries (e.g.
         let mut by_topic_focus: Vec<(u64, usize)> = (0..ns)
             .filter(|&si| !is_rule_only_sess(si) && (incipit_raw[si] > 0 || combmnz_raw[si] > 0))
             .map(|si| (incipit_raw[si].saturating_add(combmnz_raw[si]), si))
@@ -914,9 +898,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             });
         }
 
-        // T03 Hard 1-Seat-Per-Facet Guarantee (round-robin apportionment) before submodular aspect cover:
-        // Only pre-seed slots ahead of Rank 1 for explicit multi-clause enumeration facets; for
-        // implicit topic facets, let xQuAD anchor Slot 0 by pure max relevance and diversify Slots 1..k.
+        // T03 Hard 1-Seat-Per-Facet Guarantee (round-robin apportionment) before submodular aspect cover: Only pre-seed slots ahead of Rank 1 for explicit multi-clause enumeration facets; for implicit topic facets, let xQuAD anchor Slot 0 by pure max relevance and diversify Slots 1..k.
         let mut selected: Vec<usize> = Vec::with_capacity(pool_cap);
         let mut selected_flag: Vec<bool> = vec![false; ns];
         if has_explicit_facets && n_facets >= 2 {
@@ -955,9 +937,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                 }
             }
         }
-        // Query-Biased Temporalized Grasshopper Absorbing Markov Chain (`Q16.16`):
-        // Balances query centrality with absorbing-state diversity across PELT epochs so
-        // redundant same-epoch clusters drain immediately while cross-epoch milestones survive.
+        // Query-Biased Temporalized Grasshopper Absorbing Markov Chain (`Q16.16`): Balances query centrality with absorbing-state diversity across PELT epochs so redundant same-epoch clusters drain immediately while cross-epoch milestones survive.
         let grass_picks =
             crate::retrieval::fusion::grasshopper_dyad_q16::select_grasshopper_summary_sessions_q16(
                 ix,
@@ -1040,8 +1020,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
         return selected;
     }
 
-    // Dual-Regime Predicate-Instance Facility Location (M1) & PM-2 Clause Apportionment (M2)
-    // for cross-session aggregation / multi-clause synthesis queries on non-named multi-session chats.
+    // Dual-Regime Predicate-Instance Facility Location (M1) & PM-2 Clause Apportionment (M2) for cross-session aggregation / multi-clause synthesis queries on non-named multi-session chats.
     if !ctx.has_named_speakers_eff
         && !ctx.is_monologue_corpus
         && ns >= 8
@@ -1089,9 +1068,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                     .filter(|&si| si != top0 && (s_score[si] > 0.0 || bridge_boost[si] > 0.0))
                     .collect();
                 let mut rem_taken: Vec<bool> = vec![false; remaining.len()];
-                // Detect batch-shared timestamps (e.g. multiple sub-sessions inside one batch epoch):
-                // when >= 4 sessions share an identical timestamp, `same_date_seen` must not slash
-                // sibling milestone sub-sessions by 75% (`topic_seen` Jaccard handles true duplicates).
+                // Detect batch-shared timestamps (e.g.
                 let batch_shared_ts = {
                     let mut ts_counts: DetHashMap<i64, usize> = DetHashMap::default();
                     for &ts in &ix.session_ts {
@@ -1330,8 +1307,6 @@ pub(in crate::retrieval) fn select_submodular_turns(
                     continue;
                 }
                 // One chat may not fill the top 5. A short reply beside a hit is the same evidence, not a new slot.
-                // On named-speaker dialogues, an adjacent exchange partner (e.g. Q->A or caption->reply)
-                // may take a 2nd seat when the session currently holds only 1 declarative seat.
                 let adj_exchange = has_named_speakers_top
                     && !eff_it.is_event_sequence
                     && !ix.turns[ti].is_question

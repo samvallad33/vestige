@@ -1,13 +1,4 @@
-//! #5 Cellular Sheaf Cohomology H^1 Contradiction Residual (Q16.16 integer port of
-//! `strata_runtime::sheaf_h2sk_w24::cellular_sheaf_residual`) + #6 Dempster-Shafer Conflict Mass.
-//!
-//! When candidate memories attach inconsistent restrictions `(polarity, modality, epoch)` over a
-//! shared high-IC entity, non-zero sheaf coboundary energy H^1 and high Dempster-Shafer conflict
-//! mass `K` identify contested belief states:
-//! - On current-state queries (`!past_override`), older superseded sections yielding high H^1 yield
-//!   Rank 1 to the newer asserted consistent gluer.
-//! - On paired contradiction queries (`is_have_i`), high conflict mass pairs `{positive, negated}`
-//!   co-seat in Top-5 for `All@5`.
+//! #5 Cellular Sheaf Cohomology H^1 Contradiction Residual (Q16.16 integer port of `strata_runtime::sheaf_h2sk_w24::cellular_sheaf_residual`) + #6 Dempster-Shafer Conflict Mass.
 
 use crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE;
 use crate::retrieval::graph::supersession::turn_is_superseded;
@@ -31,8 +22,7 @@ pub(in crate::retrieval) fn cellular_sheaf_residual_q16(
     ((sum_q32 >> 16).min(u64::MAX as u128)) as u64
 }
 
-/// #6 Dempster-Shafer two-mass conflict `K = m1(A) * m2(!A) + m1(!A) * m2(A)` in `Q16.16`
-/// where beliefs `[asserted, negated, uncertain]` sum to `<= Q16_ONE`.
+/// #6 Dempster-Shafer two-mass conflict `K = m1(A) * m2(!A) + m1(!A) * m2(A)` in `Q16.16` where beliefs `[asserted, negated, uncertain]` sum to `<= Q16_ONE`.
 pub(in crate::retrieval) fn dempster_shafer_conflict_q16(m1: [u64; 3], m2: [u64; 3]) -> u64 {
     let k1 = (m1[0] as u128).saturating_mul(m2[1] as u128) >> 16;
     let k2 = (m1[1] as u128).saturating_mul(m2[0] as u128) >> 16;
@@ -58,7 +48,6 @@ pub(in crate::retrieval) fn turn_belief_mass_q16(ix: &Index, ti: usize) -> [u64;
 }
 
 /// Pairwise Sheaf H^1 residual + Dempster-Shafer conflict between two turns sharing an anchor.
-/// Non-zero whenever turns clash on supersession, polarity, or prospective-vs-asserted modality.
 pub(in crate::retrieval) fn pair_sheaf_conflict_q16(ix: &Index, ta: usize, tb: usize) -> u64 {
     let ma = turn_belief_mass_q16(ix, ta);
     let mb = turn_belief_mass_q16(ix, tb);

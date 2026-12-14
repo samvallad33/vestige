@@ -1,10 +1,4 @@
-//! Issue #809: Sidner-Style `FocusStack<EntityId>` (1979/1983) in Q16.16
-//! integer arithmetic. Zero floats, zero word lists.
-//!
-//! Tracks the discourse entity focus stack (`Cp` / `Cb`) chronologically inside
-//! each session and resolves anaphoric non-question turns (`t.anaphoric`) to
-//! their active pre-turn antecedent entities when a query targets an entity
-//! held in focus.
+//! Issue #809: Sidner-Style `FocusStack<EntityId>` (1979/1983) in Q16.16 integer arithmetic.
 
 use crate::retrieval::QueryPlan;
 use crate::retrieval::index::Index;
@@ -12,9 +6,7 @@ use crate::retrieval::is_technical_handle;
 
 pub(in crate::retrieval) const Q16: u64 = 1 << 16;
 
-/// Compute Sidner focus-stack affinity in Q16.16 `[0, Q16]` per turn for anaphoric
-/// non-question turns whose active discourse focus contains a query focal entity
-/// not explicitly repeated in the turn itself.
+/// Compute Sidner focus-stack affinity in Q16.16 `[0, Q16]` per turn for anaphoric non-question turns whose active discourse focus contains a query focal entity not explicitly repeated in the turn itself.
 pub(in crate::retrieval) fn compute_anaphoric_focus_q16(ix: &Index, plan: &QueryPlan) -> Vec<u64> {
     let nt = ix.turns.len();
     let mut focus_q16 = vec![0u64; nt];
@@ -51,8 +43,7 @@ pub(in crate::retrieval) fn compute_anaphoric_focus_q16(ix: &Index, plan: &Query
         for &ti in members {
             let t = &ix.turns[ti];
 
-            // Consult focus stack ONLY on anaphoric non-question turns that don't
-            // already explicitly repeat the focused entity.
+            // Consult focus stack ONLY on anaphoric non-question turns that don't already explicitly repeat the focused entity.
             if t.anaphoric && !t.is_question && !t.is_backchannel && !stack.is_empty() {
                 let mut best_q16: u64 = 0;
                 for (depth, &ent_id) in stack.iter().take(2).enumerate() {
@@ -71,7 +62,6 @@ pub(in crate::retrieval) fn compute_anaphoric_focus_q16(ix: &Index, plan: &Query
             }
 
             // Update Sidner stack from this turn's non-framing entities and rare content.
-            // Prefer explicit entities first (pushed in deterministic order so last stays MRU).
             for &eid in &t.entities {
                 if is_technical_handle(&ix.vocab, eid) {
                     continue;

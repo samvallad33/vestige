@@ -1,13 +1,4 @@
-//! Bearer token authentication for the HTTP transport.
-//!
-//! Token priority:
-//! 1. `VESTIGE_AUTH_TOKEN` env var (override)
-//! 2. Read from `<data_dir>/auth_token` file
-//! 3. Generate `uuid::Uuid::new_v4()`, write to file with 0o600 permissions
-//!
-//! Security: The token file is created with restricted permissions from the
-//! start (via OpenOptionsExt on Unix) to prevent a TOCTOU race where another
-//! process could read the token before permissions are set.
+//! Bearer token authentication for the HTTP transport (`VESTIGE_AUTH_TOKEN` -> `<data_dir>/auth_token` -> new UUID v4).
 
 use std::ffi::OsString;
 use std::fs;
@@ -16,21 +7,13 @@ use std::sync::OnceLock;
 
 use tracing::{info, warn};
 
-/// Minimum recommended token length when provided via env var.
 const MIN_TOKEN_LENGTH: usize = 32;
-
-/// Data directory chosen with `--data-dir` (or `VESTIGE_DATA_DIR`) for this process.
 static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
-/// Record the data directory selected on the command line so the auth token
-/// file lives next to the database instead of in the platform default.
-/// Only the first call has an effect.
 pub fn set_data_dir(dir: PathBuf) {
     let _ = DATA_DIR_OVERRIDE.set(dir);
 }
 
-/// Pick the directory that holds `auth_token`: an explicit override, then a
-/// non-empty `VESTIGE_DATA_DIR`, then the platform default.
 fn resolve_token_dir(
     override_dir: Option<&PathBuf>,
     env_dir: Option<OsString>,
@@ -45,37 +28,30 @@ fn resolve_token_dir(
         .ok_or("could not determine project directories")?)
 }
 
-/// A leading `~` in `VESTIGE_DATA_DIR` is the home directory, as it is for the
-/// store itself; the token must land beside the store, not in a folder named `~`.
 fn expand_home(dir: PathBuf) -> PathBuf {
-    let Ok(rest) = dir.strip_prefix("~") else {
-        return dir;
-    };
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(rest);
+    if let Ok(rest) = dir.strip_prefix("~") {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(rest);
+        }
+        if let Some(base) = directories::BaseDirs::new() {
+            return base.home_dir().join(rest);
+        }
     }
-    match directories::BaseDirs::new() {
-        Some(base) => base.home_dir().join(rest),
-        None => dir,
-    }
+    dir
 }
 
-/// The token file in the platform default data directory, where every
-/// version before 4.1.2 kept it whatever data directory was in use.
 fn default_token_path() -> Option<PathBuf> {
     vestige_core::data_dir::legacy_default_data_dir().map(|dir| dir.join("auth_token"))
 }
 
-/// Return the auth token file path inside the Vestige data directory.
 pub fn token_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let dir = resolve_token_dir(
+    Ok(resolve_token_dir(
         DATA_DIR_OVERRIDE.get(),
         std::env::var_os("VESTIGE_DATA_DIR"),
-    )?;
-    Ok(dir.join("auth_token"))
+    )?
+    .join("auth_token"))
 }
 
-/// The `VESTIGE_AUTH_TOKEN` override, when set and not blank.
 fn env_auth_token() -> Option<String> {
     let token = std::env::var("VESTIGE_AUTH_TOKEN").ok()?;
     let token = token.trim().to_string();
@@ -84,18 +60,14 @@ fn env_auth_token() -> Option<String> {
     }
     if token.len() < MIN_TOKEN_LENGTH {
         warn!(
-            "VESTIGE_AUTH_TOKEN is only {} chars (recommended >= {}). \
+            "VESTIGE_AUTH_TOKEN is only {} chars (recommended >= {MIN_TOKEN_LENGTH}). \
              Short tokens are vulnerable to brute-force attacks.",
-            token.len(),
-            MIN_TOKEN_LENGTH
+            token.len()
         );
     }
     Some(token)
 }
 
-/// The bearer token if one exists: `VESTIGE_AUTH_TOKEN`, else the
-/// `auth_token` file. Never creates one. The dashboard checks a script's
-/// token with this, so a request can never cause a file to be written.
 pub fn read_auth_token() -> Option<String> {
     if let Some(token) = env_auth_token() {
         return Some(token);
@@ -105,22 +77,13 @@ pub fn read_auth_token() -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
-/// Get (or create) the bearer token used for HTTP transport authentication.
-///
-/// Priority:
-/// 1. `VESTIGE_AUTH_TOKEN` environment variable
-/// 2. Existing `auth_token` file in the data directory
-/// 3. Newly generated UUID v4, persisted to file
 pub fn get_or_create_auth_token() -> Result<String, Box<dyn std::error::Error>> {
-    // 1. Env var override
     if let Some(token) = env_auth_token() {
         info!("Using auth token from VESTIGE_AUTH_TOKEN env var");
         return Ok(token);
     }
 
     let path = token_path()?;
-
-    // 2. Read existing file
     if path.exists() {
         let token = fs::read_to_string(&path)?.trim().to_string();
         if !token.is_empty() {
@@ -129,9 +92,6 @@ pub fn get_or_create_auth_token() -> Result<String, Box<dyn std::error::Error>> 
         }
     }
 
-    // 3. A custom data directory with no token yet: carry over the token the
-    // default location already holds, so clients configured before 4.1.2 keep
-    // working instead of meeting a silent 401. Otherwise generate one.
     let inherited = default_token_path()
         .filter(|default| *default != path)
         .and_then(|default| fs::read_to_string(default).ok())
@@ -148,13 +108,9 @@ pub fn get_or_create_auth_token() -> Result<String, Box<dyn std::error::Error>> 
         None => uuid::Uuid::new_v4().to_string(),
     };
 
-    // Ensure parent directory exists with restricted permissions
     if let Some(parent) = path.parent() {
-        // Only a directory this call creates is restricted: with a custom
-        // data directory the parent is the user's own folder, and its mode is theirs.
         let created = !parent.exists();
         fs::create_dir_all(parent)?;
-
         #[cfg(unix)]
         if created {
             use std::os::unix::fs::PermissionsExt;
@@ -164,9 +120,6 @@ pub fn get_or_create_auth_token() -> Result<String, Box<dyn std::error::Error>> 
         let _ = created;
     }
 
-    // Write token file with restricted permissions from the start.
-    // On Unix, we use OpenOptionsExt to set mode 0o600 at creation time,
-    // avoiding the TOCTOU race of write-then-chmod.
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -176,17 +129,14 @@ pub fn get_or_create_auth_token() -> Result<String, Box<dyn std::error::Error>> 
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600) // Owner read/write only — set at creation, no race window
+            .mode(0o600)
             .open(&path)?;
         file.write_all(token.as_bytes())?;
         file.sync_all()?;
     }
 
-    // On non-Unix (Windows), fall back to regular write (Windows ACLs are different)
     #[cfg(not(unix))]
-    {
-        fs::write(&path, &token)?;
-    }
+    fs::write(&path, &token)?;
 
     info!("Generated new auth token at {}", path.display());
     Ok(token)

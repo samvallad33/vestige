@@ -1,90 +1,27 @@
-//! # Memory Reconsolidation
-//!
-//! Implements Nader's reconsolidation theory: "Memories are rebuilt every time they're recalled."
-//!
-//! When a memory is accessed, it enters a "labile" (modifiable) state. During this window:
-//! - New context can be integrated
-//! - Connections can be strengthened
-//! - Related information can be linked
-//! - Emotional associations can be updated
-//!
-//! After the labile window closes, the memory is "reconsolidated" with any modifications.
-//!
-//! ## Scientific Background
-//!
-//! Based on Karim Nader's groundbreaking 2000 research showing that:
-//! - Retrieved memories become temporarily unstable
-//! - Protein synthesis is required to re-store them
-//! - This window allows memories to be updated or modified
-//! - Memories are not static recordings but dynamic reconstructions
-//!
-//! ## Example
-//!
-//! ```rust,ignore
-//! use vestige_core::advanced::reconsolidation::ReconsolidationManager;
-//!
-//! let mut manager = ReconsolidationManager::new();
-//!
-//! // Memory becomes labile on access
-//! manager.mark_labile("memory-123");
-//!
-//! // Check if memory is still modifiable
-//! if manager.is_labile("memory-123") {
-//!     // Add new context during labile window
-//!     manager.apply_modification("memory-123", Modification::AddContext {
-//!         context: "Related to project X".to_string(),
-//!     });
-//! }
-//!
-//! // Later: reconsolidate with modifications
-//! let result = manager.reconsolidate("memory-123");
-//! ```
+//! Memory reconsolidation: labile window tracking and post-retrieval modification.
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-// ============================================================================
-// CONSTANTS
-// ============================================================================
-
 /// Default labile window duration (5 minutes).
-///
-/// Neuroscience rationale. Nader, Schafe and LeDoux (2000, Nature) showed that
-/// a retrieved memory re-enters a transient labile state and must be
-/// reconsolidated (protein-synthesis dependent in their rat fear-conditioning
-/// work) before it stabilizes again. Rodent windows are short; in humans the
-/// reconsolidation window is measured at roughly 10 minutes to 6 hours
-/// (Schwabe, Nader & Pruessner 2014; Hardt, Einarsson & Nader 2010 reviews).
-/// Vestige picks a conservative 5-minute default for an agent memory store —
-/// short enough that a conflict arriving after the window is treated as a new
-/// event instead of a rewrite, long enough to cover the immediate follow-up
-/// turns of a conversation where a correction typically lands.
-///
-/// Configurable: `ReconsolidationManager::new()` reads
-/// `VESTIGE_LABILE_WINDOW_SECS` (whole seconds), clamped to the literature-
-/// derived range below, so deployments that want a human-scale window can
-/// widen it without recompiling.
 pub const DEFAULT_LABILE_WINDOW_SECS: i64 = 300;
-
-/// Floor for the env-configured window (seconds). Below this the window is
-/// too short to act on before it closes.
+/// Minimum env-configured labile window (seconds).
 pub const MIN_LABILE_WINDOW_SECS: i64 = 10;
-
-/// Ceiling for the env-configured window (seconds = 6 hours), the upper end
-/// of the measured human reconsolidation window.
+/// Maximum env-configured labile window (6 hours).
 pub const MAX_LABILE_WINDOW_SECS: i64 = 6 * 60 * 60;
 
-/// Read `VESTIGE_LABILE_WINDOW_SECS`, clamped to
-/// `[MIN_LABILE_WINDOW_SECS, MAX_LABILE_WINDOW_SECS]`. `None` when unset or
-/// unparseable — the default constant applies.
+const MAX_MODIFICATIONS_PER_WINDOW: usize = 10;
+const RETRIEVAL_HISTORY_DAYS: i64 = 30;
+
+/// Read `VESTIGE_LABILE_WINDOW_SECS`, clamped to `[MIN_LABILE_WINDOW_SECS, MAX_LABILE_WINDOW_SECS]`.
 pub fn labile_window_from_env() -> Option<Duration> {
     labile_window_from_raw(std::env::var("VESTIGE_LABILE_WINDOW_SECS").ok().as_deref())
 }
 
-/// Pure parse for [`labile_window_from_env`], split out so the clamping
-/// rules are testable without process-global env mutation.
+/// Pure parse helper for [`labile_window_from_env`].
 pub fn labile_window_from_raw(raw: Option<&str>) -> Option<Duration> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -96,58 +33,26 @@ pub fn labile_window_from_raw(raw: Option<&str>) -> Option<Duration> {
         .map(|secs| Duration::seconds(secs.clamp(MIN_LABILE_WINDOW_SECS, MAX_LABILE_WINDOW_SECS)))
 }
 
-/// Maximum modifications per memory during labile window
-const MAX_MODIFICATIONS_PER_WINDOW: usize = 10;
-
-/// How long to keep retrieval history
-const RETRIEVAL_HISTORY_DAYS: i64 = 30;
-
-// ============================================================================
-// LABILE CANDIDATE — the cross-layer handoff for reconsolidation merge plans
-// ============================================================================
-
-/// A memory currently inside its labile window, handed from the retrieval
-/// side (which owns the [`ReconsolidationManager`]) to the write side
-/// (which decides supersede/conflict outcomes) so a conflict against labile
-/// state can be routed through a reviewable reconsolidation merge plan
-/// instead of mutating immediately.
-///
-/// `window_expires_at` travels with the candidate so the plan carries its own
-/// deadline: the plan's verdicts are only valid while the underlying window
-/// is live, and expired plans are auto-closed rather than left as zombies.
+/// A memory currently inside its labile window, handed to the write path for merge planning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LabileCandidate {
-    /// The labile memory's id.
     pub memory_id: String,
-    /// Snapshot captured when the memory was marked labile (mark_labile time).
     pub snapshot: MemorySnapshot,
-    /// When the labile window closes (`accessed_at + labile_window`).
     pub window_expires_at: DateTime<Utc>,
 }
 
-// ============================================================================
-// LABILE STATE
-// ============================================================================
-
-/// State of a memory that has become labile (modifiable) after access
+/// State of a memory that has become labile (modifiable) after access.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LabileState {
-    /// Memory ID
     pub memory_id: String,
-    /// When the memory was accessed (became labile)
     pub accessed_at: DateTime<Utc>,
-    /// Snapshot of the original memory state
     pub original_state: MemorySnapshot,
-    /// Modifications applied during labile window
     pub modifications: Vec<Modification>,
-    /// Access context (what triggered the retrieval)
     pub access_context: Option<AccessContext>,
-    /// Whether this memory has been reconsolidated
     pub reconsolidated: bool,
 }
 
 impl LabileState {
-    /// Create a new labile state for a memory
     pub fn new(memory_id: String, original: MemorySnapshot) -> Self {
         Self {
             memory_id,
@@ -159,12 +64,10 @@ impl LabileState {
         }
     }
 
-    /// Check if still within labile window
     pub fn is_within_window(&self, window: Duration) -> bool {
         Utc::now() - self.accessed_at < window
     }
 
-    /// Add a modification
     pub fn add_modification(&mut self, modification: Modification) -> bool {
         if self.modifications.len() < MAX_MODIFICATIONS_PER_WINDOW {
             self.modifications.push(modification);
@@ -174,34 +77,25 @@ impl LabileState {
         }
     }
 
-    /// Set access context
     pub fn with_context(mut self, context: AccessContext) -> Self {
         self.access_context = Some(context);
         self
     }
 }
 
-/// Snapshot of a memory's state before modification
+/// Snapshot of a memory's state before modification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemorySnapshot {
-    /// Memory content at time of access
     pub content: String,
-    /// Tags at time of access
     pub tags: Vec<String>,
-    /// Retention strength at time of access
     pub retention_strength: f64,
-    /// Storage strength at time of access
     pub storage_strength: f64,
-    /// Retrieval strength at time of access
     pub retrieval_strength: f64,
-    /// Connection IDs at time of access
     pub connection_ids: Vec<String>,
-    /// Snapshot timestamp
     pub captured_at: DateTime<Utc>,
 }
 
 impl MemorySnapshot {
-    /// Create a snapshot from memory data
     pub fn capture(
         content: String,
         tags: Vec<String>,
@@ -222,101 +116,61 @@ impl MemorySnapshot {
     }
 }
 
-// ============================================================================
-// MODIFICATIONS
-// ============================================================================
-
-/// Types of modifications that can be applied during the labile window
+/// Modifications that can be applied during the labile window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Modification {
-    /// Add contextual information
     AddContext {
-        /// New context to add
         context: String,
     },
-    /// Strengthen connection to another memory
     StrengthenConnection {
-        /// Connected memory ID
         target_memory_id: String,
-        /// Strength boost (0.0 to 1.0)
         boost: f64,
     },
-    /// Add a new tag
     AddTag {
-        /// Tag to add
         tag: String,
     },
-    /// Remove a tag
     RemoveTag {
-        /// Tag to remove
         tag: String,
     },
-    /// Update emotional association
     UpdateEmotion {
-        /// New sentiment score (-1.0 to 1.0)
         sentiment_score: Option<f64>,
-        /// New sentiment magnitude (0.0 to 1.0)
         sentiment_magnitude: Option<f64>,
     },
-    /// Link to related memory
     LinkMemory {
-        /// Memory to link to
         related_memory_id: String,
-        /// Type of relationship
         relationship: RelationshipType,
     },
-    /// Correct or update content
     UpdateContent {
-        /// Updated content (or None to keep original)
         new_content: Option<String>,
-        /// Whether this is a correction
         is_correction: bool,
     },
-    /// Add source/provenance information
     AddSource {
-        /// Source information
         source: String,
     },
-    /// Boost retrieval strength (successful recall)
     BoostRetrieval {
-        /// Boost amount
         boost: f64,
     },
-    /// Gendlin Explication (*ECM* / *APM*): carry forward an unclear or labile referent
-    /// into an articulated crux without overwriting earlier bytes.
     Explicate {
-        /// Referent handle carried forward
         referent_id: String,
-        /// Explicit paradox/crux formulation uniting the evidence
         crux: String,
     },
 }
 
-/// Types of relationships between memories
+/// Relationships between linked memories.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RelationshipType {
-    /// Memory A supports/reinforces Memory B
     Supports,
-    /// Memory A contradicts Memory B
     Contradicts,
-    /// Memory A is an elaboration of Memory B
     Elaborates,
-    /// Memory A is a generalization of Memory B
     Generalizes,
-    /// Memory A is a specific example of Memory B
     Exemplifies,
-    /// Memory A is temporally related to Memory B
     TemporallyRelated,
-    /// Memory A caused Memory B
     Causes,
-    /// General semantic similarity
     SimilarTo,
-    /// Memory A carries forward / explicates Memory B (*Focusing Explication*)
     Explicates,
 }
 
 impl Modification {
-    /// Get a description of this modification
     pub fn description(&self) -> String {
         match self {
             Self::AddContext { context } => format!("Add context: {}", truncate(context, 50)),
@@ -348,97 +202,60 @@ impl Modification {
     }
 }
 
-// ============================================================================
-// ACCESS CONTEXT
-// ============================================================================
-
-/// Context about how/why a memory was accessed
+/// Context about how/why a memory was accessed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessContext {
-    /// What triggered the retrieval
     pub trigger: AccessTrigger,
-    /// Search query if applicable
     pub query: Option<String>,
-    /// Other memories retrieved in same session
     pub co_retrieved: Vec<String>,
-    /// Session or task identifier
     pub session_id: Option<String>,
 }
 
-/// What triggered memory retrieval
+/// Trigger of a memory retrieval.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AccessTrigger {
-    /// Direct search by user
     Search,
-    /// Automatic retrieval (speculative, context-based)
     Automatic,
-    /// Consolidation replay
     ConsolidationReplay,
-    /// Linked from another memory
     LinkedRetrieval,
-    /// User explicitly accessed
     DirectAccess,
-    /// Review/study session
     Review,
 }
 
-// ============================================================================
-// RECONSOLIDATED MEMORY
-// ============================================================================
-
-/// Result of reconsolidating a memory
+/// Result of reconsolidating a memory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconsolidatedMemory {
-    /// Memory ID
     pub memory_id: String,
-    /// When reconsolidation occurred
     pub reconsolidated_at: DateTime<Utc>,
-    /// Duration of labile window
     pub labile_duration: Duration,
-    /// Modifications that were applied
     pub applied_modifications: Vec<AppliedModification>,
-    /// Whether any modifications were made
     pub was_modified: bool,
-    /// Summary of changes
     pub change_summary: ChangeSummary,
-    /// New retrieval count
     pub retrieval_count: u32,
 }
 
-/// A modification that was successfully applied
+/// A modification applied during reconsolidation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppliedModification {
-    /// The modification
     pub modification: Modification,
-    /// When it was applied
     pub applied_at: DateTime<Utc>,
-    /// Whether it succeeded
     pub success: bool,
-    /// Error message if failed
     pub error: Option<String>,
 }
 
-/// Summary of changes made during reconsolidation
+/// Summary of changes made during reconsolidation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChangeSummary {
-    /// Number of tags added
     pub tags_added: usize,
-    /// Number of tags removed
     pub tags_removed: usize,
-    /// Number of connections strengthened
     pub connections_strengthened: usize,
-    /// Number of new links created
     pub links_created: usize,
-    /// Whether content was updated
     pub content_updated: bool,
-    /// Whether emotion was updated
     pub emotion_updated: bool,
-    /// Total retrieval boost applied
     pub retrieval_boost: f64,
 }
 
 impl ChangeSummary {
-    /// Check if any changes were made
     pub fn has_changes(&self) -> bool {
         self.tags_added > 0
             || self.tags_removed > 0
@@ -450,44 +267,23 @@ impl ChangeSummary {
     }
 }
 
-// ============================================================================
-// RETRIEVAL HISTORY
-// ============================================================================
-
-/// Record of a memory retrieval event
+/// Record of a memory retrieval event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievalRecord {
-    /// Memory ID
     pub memory_id: String,
-    /// When retrieval occurred
     pub retrieved_at: DateTime<Utc>,
-    /// Access context
     pub context: Option<AccessContext>,
-    /// Whether memory was modified during labile window
     pub was_modified: bool,
-    /// Retrieval strength at time of access
     pub retrieval_strength_at_access: f64,
 }
 
-// ============================================================================
-// RECONSOLIDATION MANAGER
-// ============================================================================
-
-/// Manages memory reconsolidation
-///
 /// Tracks labile memories and applies modifications during the labile window.
-/// Inspired by Nader's research on memory reconsolidation.
 #[derive(Debug)]
 pub struct ReconsolidationManager {
-    /// Currently labile memories
     labile_memories: HashMap<String, LabileState>,
-    /// Duration of labile window
     labile_window: Duration,
-    /// Retrieval history
     retrieval_history: Arc<RwLock<Vec<RetrievalRecord>>>,
-    /// Reconsolidation statistics
     stats: ReconsolidationStats,
-    /// Whether reconsolidation is enabled
     enabled: bool,
 }
 
@@ -498,12 +294,6 @@ impl Default for ReconsolidationManager {
 }
 
 impl ReconsolidationManager {
-    /// Create a new reconsolidation manager.
-    ///
-    /// The labile window comes from `VESTIGE_LABILE_WINDOW_SECS` when set
-    /// (clamped to the literature-derived range; see
-    /// [`DEFAULT_LABILE_WINDOW_SECS`] for the rationale), else the 5-minute
-    /// default.
     pub fn new() -> Self {
         Self {
             labile_memories: HashMap::new(),
@@ -515,148 +305,101 @@ impl ReconsolidationManager {
         }
     }
 
-    /// Create with custom labile window
     pub fn with_window(window_seconds: i64) -> Self {
-        let mut manager = Self::new();
-        manager.labile_window = Duration::seconds(window_seconds);
-        manager
+        Self {
+            labile_window: Duration::seconds(window_seconds),
+            ..Self::new()
+        }
     }
 
-    /// Enable or disable reconsolidation
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
 
-    /// Check if reconsolidation is enabled
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
 
-    /// Mark a memory as labile (accessed)
-    ///
-    /// Call this when a memory is retrieved. The memory will be modifiable
-    /// during the labile window.
     pub fn mark_labile(&mut self, memory_id: &str, snapshot: MemorySnapshot) {
-        if !self.enabled {
-            return;
-        }
-
-        let state = LabileState::new(memory_id.to_string(), snapshot);
-        self.labile_memories.insert(memory_id.to_string(), state);
-        self.stats.total_marked_labile += 1;
+        self.insert_labile(memory_id, snapshot, None);
     }
 
-    /// Mark a memory as labile with context
     pub fn mark_labile_with_context(
         &mut self,
         memory_id: &str,
         snapshot: MemorySnapshot,
         context: AccessContext,
     ) {
+        self.insert_labile(memory_id, snapshot, Some(context));
+    }
+
+    fn insert_labile(
+        &mut self,
+        memory_id: &str,
+        snapshot: MemorySnapshot,
+        context: Option<AccessContext>,
+    ) {
         if !self.enabled {
             return;
         }
-
-        let state = LabileState::new(memory_id.to_string(), snapshot).with_context(context);
+        let mut state = LabileState::new(memory_id.to_string(), snapshot);
+        state.access_context = context;
         self.labile_memories.insert(memory_id.to_string(), state);
         self.stats.total_marked_labile += 1;
     }
 
-    /// Check if a memory is currently labile (modifiable)
     pub fn is_labile(&self, memory_id: &str) -> bool {
-        self.labile_memories
-            .get(memory_id)
-            .is_some_and(|state| state.is_within_window(self.labile_window))
+        self.get_labile_state(memory_id).is_some()
     }
 
-    /// Get the labile state for a memory
     pub fn get_labile_state(&self, memory_id: &str) -> Option<&LabileState> {
         self.labile_memories
             .get(memory_id)
             .filter(|state| state.is_within_window(self.labile_window))
     }
 
-    /// Get remaining labile window time
     pub fn remaining_labile_time(&self, memory_id: &str) -> Option<Duration> {
         self.labile_memories.get(memory_id).and_then(|state| {
             let elapsed = Utc::now() - state.accessed_at;
-            if elapsed < self.labile_window {
-                Some(self.labile_window - elapsed)
-            } else {
-                None
-            }
+            (elapsed < self.labile_window).then(|| self.labile_window - elapsed)
         })
     }
 
-    /// Apply a modification to a labile memory
-    ///
-    /// Returns true if the modification was applied, false if the memory
-    /// is not labile or the modification limit was reached.
     pub fn apply_modification(&mut self, memory_id: &str, modification: Modification) -> bool {
         if !self.enabled {
             return false;
         }
-
         if let Some(state) = self.labile_memories.get_mut(memory_id)
             && state.is_within_window(self.labile_window)
+            && state.add_modification(modification)
         {
-            let success = state.add_modification(modification);
-            if success {
-                self.stats.total_modifications += 1;
-            }
-            return success;
+            self.stats.total_modifications += 1;
+            return true;
         }
         false
     }
 
-    /// Apply multiple modifications at once
     pub fn apply_modifications(
         &mut self,
         memory_id: &str,
         modifications: Vec<Modification>,
     ) -> usize {
-        let mut applied = 0;
-        for modification in modifications {
-            if self.apply_modification(memory_id, modification) {
-                applied += 1;
-            }
-        }
-        applied
+        modifications.into_iter().fold(0, |acc, m| {
+            acc + usize::from(self.apply_modification(memory_id, m))
+        })
     }
 
-    /// Reconsolidate a memory (finalize modifications)
-    ///
-    /// This should be called when:
-    /// - The labile window expires
-    /// - Explicitly by the system when appropriate
-    ///
-    /// Returns the reconsolidation result with all applied modifications.
     pub fn reconsolidate(&mut self, memory_id: &str) -> Option<ReconsolidatedMemory> {
-        // remove() already guarantees idempotency: a second call finds no entry
-        // and returns None via `?`. The `reconsolidated` flag was never set to
-        // true anywhere, so the guard below was dead — but keep it as a correct,
-        // explicit belt-and-suspenders in case the entry is ever retained.
         let state = self.labile_memories.remove(memory_id)?;
-
         if state.reconsolidated {
             return None;
         }
 
         let labile_duration = Utc::now() - state.accessed_at;
-
-        // Build change summary
         let mut change_summary = ChangeSummary::default();
-        let mut applied_modifications = Vec::new();
+        let mut applied_modifications = Vec::with_capacity(state.modifications.len());
 
         for modification in &state.modifications {
-            let applied = AppliedModification {
-                modification: modification.clone(),
-                applied_at: Utc::now(),
-                success: true,
-                error: None,
-            };
-
-            // Update summary based on modification type
             match modification {
                 Modification::AddTag { .. } => change_summary.tags_added += 1,
                 Modification::RemoveTag { .. } => change_summary.tags_removed += 1,
@@ -671,15 +414,17 @@ impl ReconsolidationManager {
                     change_summary.links_created += 1;
                     change_summary.content_updated = true;
                 }
-                _ => {}
+                Modification::AddContext { .. } | Modification::AddSource { .. } => {}
             }
-
-            applied_modifications.push(applied);
+            applied_modifications.push(AppliedModification {
+                modification: modification.clone(),
+                applied_at: Utc::now(),
+                success: true,
+                error: None,
+            });
         }
 
         let was_modified = change_summary.has_changes();
-
-        // Record retrieval in history
         self.record_retrieval(RetrievalRecord {
             memory_id: memory_id.to_string(),
             retrieved_at: state.accessed_at,
@@ -704,25 +449,23 @@ impl ReconsolidationManager {
         })
     }
 
-    /// Force reconsolidation of all expired labile memories
+    #[allow(
+        clippy::needless_collect,
+        reason = "ends shared borrow of labile_memories before &mut self.reconsolidate"
+    )]
     pub fn reconsolidate_expired(&mut self) -> Vec<ReconsolidatedMemory> {
-        let expired_ids: Vec<_> = self
+        let expired_ids: Vec<String> = self
             .labile_memories
             .iter()
             .filter(|(_, state)| !state.is_within_window(self.labile_window))
             .map(|(id, _)| id.clone())
             .collect();
-
-        let mut out = Vec::with_capacity(expired_ids.len());
-        for id in expired_ids {
-            if let Some(mem) = self.reconsolidate(&id) {
-                out.push(mem);
-            }
-        }
-        out
+        expired_ids
+            .into_iter()
+            .filter_map(|id| self.reconsolidate(&id))
+            .collect()
     }
 
-    /// Get all currently labile memory IDs
     pub fn get_labile_memory_ids(&self) -> Vec<String> {
         self.labile_memories
             .iter()
@@ -731,12 +474,6 @@ impl ReconsolidationManager {
             .collect()
     }
 
-    /// Snapshot the full live-labile set as [`LabileCandidate`]s.
-    ///
-    /// This is what the write path consumes: the ingestion side has no access
-    /// to the manager, so the caller snapshots the live set per call and the
-    /// storage layer can route conflicts against these memories through
-    /// reconsolidation merge plans.
     pub fn labile_candidates(&self) -> Vec<LabileCandidate> {
         self.labile_memories
             .iter()
@@ -749,33 +486,23 @@ impl ReconsolidationManager {
             .collect()
     }
 
-    /// The snapshot of a memory whose labile window is still live, if any.
     pub fn labile_snapshot(&self, memory_id: &str) -> Option<MemorySnapshot> {
         self.get_labile_state(memory_id)
             .map(|state| state.original_state.clone())
     }
 
-    /// Close the labile window for a memory without waiting for expiry.
-    ///
-    /// Used by the quarantine verdict: the memory is suppressed elsewhere and
-    /// its window must not stay open for further modification. Returns true
-    /// when a live window was actually closed.
     pub fn close_window(&mut self, memory_id: &str) -> bool {
         self.reconsolidate(memory_id).is_some()
     }
 
-    /// Record a retrieval event
     fn record_retrieval(&self, record: RetrievalRecord) {
         if let Ok(mut history) = self.retrieval_history.write() {
             history.push(record);
-
-            // Trim old records
             let cutoff = Utc::now() - Duration::days(RETRIEVAL_HISTORY_DAYS);
             history.retain(|r| r.retrieved_at >= cutoff);
         }
     }
 
-    /// Get retrieval count for a memory
     pub fn get_retrieval_count(&self, memory_id: &str) -> u32 {
         self.retrieval_history.read().map_or(0, |history| {
             u32::try_from(history.iter().filter(|r| r.memory_id == memory_id).count())
@@ -783,7 +510,6 @@ impl ReconsolidationManager {
         })
     }
 
-    /// Get retrieval history for a memory
     pub fn get_retrieval_history(&self, memory_id: &str) -> Vec<RetrievalRecord> {
         self.retrieval_history.read().map_or_else(
             |_| Vec::new(),
@@ -797,112 +523,76 @@ impl ReconsolidationManager {
         )
     }
 
-    /// Get most recently retrieved memories
     pub fn get_recent_retrievals(&self, limit: usize) -> Vec<RetrievalRecord> {
         self.retrieval_history.read().map_or_else(
             |_| Vec::new(),
             |history| {
-                let mut recent: Vec<_> = history.iter().cloned().collect();
-                recent.sort_by_key(|b| std::cmp::Reverse(b.retrieved_at));
+                let mut recent = history.clone();
+                recent.sort_by_key(|b| Reverse(b.retrieved_at));
                 recent.into_iter().take(limit).collect()
             },
         )
     }
 
-    /// Get memories frequently retrieved together
     pub fn get_co_retrieved_memories(&self, memory_id: &str) -> HashMap<String, usize> {
         let mut co_retrieved = HashMap::new();
-
         if let Ok(history) = self.retrieval_history.read() {
-            for record in history.iter() {
-                if record.memory_id == memory_id
-                    && let Some(context) = &record.context
-                {
-                    for co_id in &context.co_retrieved {
-                        if co_id != memory_id {
-                            *co_retrieved.entry(co_id.clone()).or_insert(0) += 1;
-                        }
+            for record in history.iter().filter(|r| r.memory_id == memory_id) {
+                if let Some(context) = &record.context {
+                    for co_id in context.co_retrieved.iter().filter(|id| *id != memory_id) {
+                        *co_retrieved.entry(co_id.clone()).or_insert(0) += 1;
                     }
                 }
             }
         }
-
         co_retrieved
     }
 
-    /// Get reconsolidation statistics
     pub fn get_stats(&self) -> &ReconsolidationStats {
         &self.stats
     }
 
-    /// Get current labile window duration
     pub fn get_labile_window(&self) -> Duration {
         self.labile_window
     }
 
-    /// Set labile window duration
     pub fn set_labile_window(&mut self, window: Duration) {
         self.labile_window = window;
     }
 
-    /// Clear all labile states (for cleanup)
     pub fn clear_labile_states(&mut self) {
         self.labile_memories.clear();
     }
 }
 
-// ============================================================================
-// STATISTICS
-// ============================================================================
-
-/// Statistics about reconsolidation operations
+/// Statistics about reconsolidation operations.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReconsolidationStats {
-    /// Total memories marked labile
     pub total_marked_labile: usize,
-    /// Total memories reconsolidated
     pub total_reconsolidated: usize,
-    /// Total memories modified during labile window
     pub total_modified: usize,
-    /// Total modifications applied
     pub total_modifications: usize,
 }
 
 impl ReconsolidationStats {
-    /// Get modification rate (modifications per labile memory)
     pub fn modification_rate(&self) -> f64 {
-        if self.total_marked_labile > 0 {
-            f64::from(u32::try_from(self.total_modifications).unwrap_or(u32::MAX))
-                / f64::from(u32::try_from(self.total_marked_labile).unwrap_or(u32::MAX))
-        } else {
-            0.0
-        }
+        ratio(self.total_modifications, self.total_marked_labile)
     }
 
-    /// Get modified rate (% of labile memories that were modified)
     pub fn modified_rate(&self) -> f64 {
-        if self.total_reconsolidated > 0 {
-            f64::from(u32::try_from(self.total_modified).unwrap_or(u32::MAX))
-                / f64::from(u32::try_from(self.total_reconsolidated).unwrap_or(u32::MAX))
-        } else {
-            0.0
-        }
+        ratio(self.total_modified, self.total_reconsolidated)
     }
 }
 
-// ============================================================================
-// HELPER FUNCTIONS
-// ============================================================================
-
-/// Truncate string for display
-fn truncate(s: &str, max_len: usize) -> &str {
-    if s.len() <= max_len {
-        s
+fn ratio(num: usize, den: usize) -> f64 {
+    if den == 0 {
+        0.0
     } else {
-        &s[..s.floor_char_boundary(max_len)]
+        f64::from(u32::try_from(num).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(den).unwrap_or(u32::MAX))
     }
 }
 
-// ============================================================================
-// TESTS
-// ============================================================================
+fn truncate(s: &str, max_len: usize) -> &str {
+    s.get(..s.floor_char_boundary(max_len)).unwrap_or(s)
+}

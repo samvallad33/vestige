@@ -1,18 +1,6 @@
-//! Witness receipts. When an agent runs a test command that is on the
-//! allowlist, word for word, Reflex records one signed witness: the command,
-//! its exit code, the SHA-256 of the output the host reported, and the git
-//! tree of the working directory taken just before the run and again just
-//! after it. The record is signed by the store's actor key as a DSSE envelope
-//! and saved through the gate as a Strata memory tagged `tree-<tree>`, so
-//! `receipt(action='prove')` finds every witness of one tree by exact handle.
-//!
-//! The allowlist is the `[witness]` table of the owner's `vestige.toml`, plus
-//! the repository's own `.vestige/witness.toml`. A command that is not on it,
-//! a background run and an interrupted run are never witnessed. Trees are
-//! taken through a scratch copy of the index, so the user's index is never
-//! written. No model is involved anywhere in this path.
+//! Witness receipts: records signed DSSE test execution envelopes (`tree-<tree>`)
+//! for allowlisted commands in `vestige.toml` / `.vestige/witness.toml`.
 
-use super::*;
 use std::time::SystemTime;
 
 use strata::proof::config::WitnessConfig;
@@ -20,14 +8,12 @@ use strata::proof::witness::{WITNESS_TYPE, WitnessRecord, exit_code_in, output_d
 use strata::proof::{git as proof_git, tests_count};
 use vestige_core::actor::ProcessActor;
 
-/// Witness runs a session started and has not finished.
+use super::*;
+
 const PENDING_KEEP: usize = 32;
-/// Largest config file read.
 const CONFIG_MAX_BYTES: u64 = 1 << 20;
-/// Largest junit report read.
 const JUNIT_MAX_BYTES: u64 = 64 << 20;
 
-/// An allowlisted command between its PreToolUse and its result.
 #[derive(Clone, Debug)]
 pub(super) struct Pending {
     pub call: String,
@@ -45,8 +31,6 @@ fn read_config(path: &Path) -> WitnessConfig {
         .map_or_default(|t| WitnessConfig::parse(&t))
 }
 
-/// The allowlist in force for a repository: the owner's `vestige.toml`, then
-/// the repository's `.vestige/witness.toml`.
 pub(crate) fn config_for(data_dir: &Path, root: Option<&Path>) -> WitnessConfig {
     let owner = read_config(&data_dir.join(vestige_core::config::CONFIG_FILE));
     match root {
@@ -55,8 +39,6 @@ pub(crate) fn config_for(data_dir: &Path, root: Option<&Path>) -> WitnessConfig 
     }
 }
 
-/// The repository root above `cwd`, found from git's own files without
-/// running git, so a call that is not witnessed costs no process.
 pub(super) fn repo_root(cwd: &Path) -> Option<PathBuf> {
     let mut dir = cwd.to_path_buf();
     for _ in 0..64 {
@@ -70,7 +52,6 @@ pub(super) fn repo_root(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The tag every Reflex memory of one host session carries.
 pub(crate) fn session_tag(session: &str) -> String {
     let safe: String = session
         .chars()
@@ -86,7 +67,6 @@ pub(crate) fn session_tag(session: &str) -> String {
     format!("reflex-session-{safe}")
 }
 
-/// The store's actor, the key every witness and bundle is signed with.
 pub(crate) fn actor_for(storage: &Arc<Storage>) -> Option<Arc<ProcessActor>> {
     static ACTORS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<ProcessActor>>>> =
         OnceLock::new();
@@ -109,7 +89,6 @@ pub(crate) fn actor_for(storage: &Arc<Storage>) -> Option<Arc<ProcessActor>> {
     }
 }
 
-/// Run blocking git work off the async worker.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     if tokio::runtime::Handle::try_current().is_err() {
         return Some(f());
@@ -121,8 +100,6 @@ fn now_millis() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// The tests a run collected, from its configured junit report when that
-/// report was written during the run, else from JSON on its output.
 fn count_tests(
     cfg: &WitnessConfig,
     command: &str,
@@ -132,14 +109,15 @@ fn count_tests(
 ) -> Option<tests_count::TestCount> {
     if let Some(rel) = cfg.junit_for(command) {
         let path = root.join(rel);
-        let fresh = std::fs::metadata(&path).ok().filter(|m| {
-            m.is_file()
-                && m.len() <= JUNIT_MAX_BYTES
-                && pending
-                    .and_then(|p| m.modified().ok().map(|t| t >= p.started))
-                    .unwrap_or(false)
-        });
-        return fresh
+        return std::fs::metadata(&path)
+            .ok()
+            .filter(|m| {
+                m.is_file()
+                    && m.len() <= JUNIT_MAX_BYTES
+                    && pending
+                        .and_then(|p| m.modified().ok().map(|t| t >= p.started))
+                        .unwrap_or(false)
+            })
             .and_then(|_| std::fs::read_to_string(&path).ok())
             .and_then(|xml| tests_count::from_junit(&xml));
     }
@@ -164,6 +142,7 @@ fn witness_item(inp: &Input, r: &WitnessRecord, envelope: &str) -> Value {
     } else {
         "a tree that changed during the run, so it binds to no tree"
     };
+    let short_sess = trim_chars(&r.session, 8);
     json!({
         "node_type": "event",
         "tags": ["reflex-witness", format!("tree-{}", r.tree), session_tag(&r.session)],
@@ -179,13 +158,11 @@ fn witness_item(inp: &Input, r: &WitnessRecord, envelope: &str) -> Value {
             r.tree,
             r.output_sha256,
             r.output_bytes,
-            or_unknown(&r.session.chars().take(8).collect::<String>()),
+            or_unknown(&short_sess),
         ),
     })
 }
 
-/// Witness one firing: remember the tree before an allowlisted command, and
-/// record the signed witness when its result arrives.
 pub(super) async fn on_event(
     global: &Arc<std::sync::Mutex<Global>>,
     ctx: &Ctx<'_>,
@@ -229,9 +206,7 @@ pub(super) async fn on_event(
                 started_at,
                 started,
             });
-            while s.witness_pending.len() > PENDING_KEEP {
-                s.witness_pending.remove(0);
-            }
+            cap_vec_tail(&mut s.witness_pending, PENDING_KEEP);
         }
         return out;
     }
@@ -248,9 +223,10 @@ pub(super) async fn on_event(
     }
     let dir = cwd.clone();
     let Some((tree, head)) = blocking(move || {
-        let tree = proof_git::working_tree(&dir);
-        let head = proof_git::commit_id(&dir, "HEAD").ok();
-        (tree, head)
+        (
+            proof_git::working_tree(&dir),
+            proof_git::commit_id(&dir, "HEAD").ok(),
+        )
     })
     .await
     .and_then(|(t, h)| t.ok().map(|t| (t, h))) else {
@@ -301,11 +277,11 @@ pub(super) async fn on_event(
     let Some(actor) = actor_for(ctx.storage) else {
         return out;
     };
-    let envelope = record.seal(actor.did(), |m| actor.sign(m));
-    let envelope = serde_json::to_string(&envelope).unwrap_or_default();
+    let envelope =
+        serde_json::to_string(&record.seal(actor.did(), |m| actor.sign(m))).unwrap_or_default();
     match ingest(ctx, witness_item(inp, &record, &envelope)).await {
         Ok(node) => {
-            let short: String = record.tree.chars().take(12).collect();
+            let short = trim_chars(&record.tree, 12);
             out.tell.push(format!(
                 "Reflex: witnessed `{}` {} at tree {short}, signed receipt {node}.",
                 record.command,

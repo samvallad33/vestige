@@ -1,16 +1,8 @@
 //! Privacy-safe, cryptographically verifiable decision-receipt attestations.
 //!
-//! The mutable [`crate::trace::Receipt`] payload is deliberately not signed:
-//! purge redaction rewrites that payload. Instead, this module signs an
-//! immutable, identity-free predicate containing receipt-local evidence slots
-//! and salted commitments. The deletable [`DisclosureMapping`] that connects a
-//! slot to a memory id is kept outside the signed envelope.
-//!
-//! A valid envelope proves that trusted key material signed the exact canonical
-//! predicate bytes. A valid linked chain proves continuity of the observed
-//! entries. Neither proves memory truth, causal correctness, completeness, nor
-//! rollback resistance without a previously exported or externally anchored
-//! checkpoint.
+//! Signs an immutable, identity-free predicate containing receipt-local evidence
+//! slots and salted commitments while keeping deletable [`DisclosureMapping`]
+//! records outside the signed envelope.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -26,14 +18,10 @@ use uuid::{Uuid, Version};
 
 use crate::trace::{Receipt, ReceiptEvidence};
 
-/// RFC 8785/JCS schema identifier for the immutable payload.
 pub const RECEIPT_ATTESTATION_SCHEMA_V1: &str = "urn:vestige:receipt-attestation:v1";
-/// DSSE payload type signed by this module.
 pub const RECEIPT_ATTESTATION_PAYLOAD_TYPE_V1: &str =
     "application/vnd.vestige.receipt+json;version=1";
-/// Signature algorithm used by v1 attestations.
 pub const RECEIPT_ATTESTATION_SIGNATURE_ALGORITHM_V1: &str = "ed25519";
-/// Current immutable payload schema version.
 pub const RECEIPT_ATTESTATION_VERSION_V1: u32 = 1;
 
 const PAYLOAD_DIGEST_CONTEXT: &str = "vestige.receipt.payload.v1";
@@ -43,8 +31,6 @@ const DISCLOSURE_COMMITMENT_CONTEXT: &str = "vestige.receipt.disclosure.v1";
 const PUBLIC_KEY_FINGERPRINT_CONTEXT: &str = "vestige.receipt.ed25519-key.v1";
 const DISCLOSURE_NONCE_CONTEXT: &str = "vestige.receipt.disclosure-nonce.v1";
 
-/// Defensive application limits. These are deliberately below the protocol's
-/// theoretical limits so untrusted envelopes cannot force unbounded work.
 pub const MAX_DSSE_PAYLOAD_BYTES: usize = 1_048_576;
 pub const MAX_DSSE_SIGNATURES: usize = 64;
 pub const MAX_TRUSTED_SIGNING_KEYS: usize = 1_024;
@@ -52,12 +38,6 @@ pub const MAX_ATTESTATION_EVIDENCE: usize = 1_024;
 pub const MAX_CLOSED_CODE_BYTES: usize = 128;
 pub const MAX_PRODUCER_FIELD_BYTES: usize = 128;
 pub const MAX_PRIVATE_IDENTIFIER_BYTES: usize = 1_024;
-
-/// Largest integer exactly representable by every RFC 8785 implementation.
-///
-/// Chain sequences are serialized as decimal strings anyway, but retaining the
-/// I-JSON bound prevents downstream consumers from accidentally coercing a
-/// larger value through an IEEE-754 number.
 pub const MAX_SAFE_CHAIN_SEQUENCE: u64 = 9_007_199_254_740_991;
 
 macro_rules! opaque_id {
@@ -91,23 +71,18 @@ opaque_id!(OpaqueEvidenceSlot, "slot");
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptPredicateKind {
-    /// A persisted retrieval selection and its redaction-safe summary.
     RetrievalSelection,
     SynapticCapture,
     CounterfactualReplayInfluence,
     VerifiedLocalDisclosureErasure,
 }
 
-/// Fixed epistemic boundaries. Callers cannot inject a stronger free-form
-/// claim into immutable signed bytes.
+/// Fixed epistemic boundaries for signed receipts.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptClaimBoundary {
-    /// Exact signed inputs and output are attested; truth and causality are not.
     DecisionEvidenceNotTruthOrCausality,
-    /// Only influence in a controlled replay is measured.
     ControlledReplayInfluenceNotRealWorldCausality,
-    /// Only verified Vestige-controlled local disclosure erasure is covered.
     VerifiedVestigeLocalErasureOnly,
 }
 
@@ -144,13 +119,9 @@ pub enum CaptureDirection {
 }
 
 /// Redaction-safe, identifier-free projections accepted by the v1 builder.
-/// Stable memory, user, session, event, and receipt identifiers have no field
-/// in this type and therefore cannot accidentally enter `decisionDigest`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RedactionSafeDecisionProjectionV1 {
-    /// Structural summary of one retrieval result. Scores are normalized to
-    /// basis points so canonical signed JSON never relies on floating point.
     RetrievalSelection {
         returned_count: u32,
         suppressed_count: u32,
@@ -192,8 +163,7 @@ impl RedactionSafeDecisionProjectionV1 {
 
     fn digest(&self) -> Result<String, AttestationError> {
         self.validate()?;
-        let canonical = serde_json_canonicalizer::to_vec(self)?;
-        Ok(decision_digest(&canonical))
+        Ok(decision_digest(&serde_json_canonicalizer::to_vec(self)?))
     }
 
     fn validate(&self) -> Result<(), AttestationError> {
@@ -236,9 +206,7 @@ impl RedactionSafeDecisionProjectionV1 {
     }
 }
 
-/// Identity-free projection of the stored mutable receipt. It is signed with
-/// the decision projection, while the exact memory-id set is bound through the
-/// signed disclosure commitments and checked during the atomic write.
+/// Identity-free projection of the stored mutable receipt.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RedactionSafeReceiptBindingV1 {
@@ -259,7 +227,8 @@ pub enum ReceiptBindingEvidenceKind {
 
 impl RedactionSafeReceiptBindingV1 {
     pub fn for_receipt(receipt: &Receipt) -> Result<Self, AttestationError> {
-        let visible_memory_count = receipt_memory_ids(receipt).len();
+        let to_u32 =
+            |n: usize| u32::try_from(n).map_err(|_| AttestationError::ReceiptBindingTooLarge);
         let typed_evidence_kind = match receipt.evidence.as_ref() {
             None => None,
             Some(ReceiptEvidence::SynapticCapture(_)) => {
@@ -271,49 +240,39 @@ impl RedactionSafeReceiptBindingV1 {
             Some(ReceiptEvidence::Backfill { .. }) => Some(ReceiptBindingEvidenceKind::Backfill),
         };
         Ok(Self {
-            retrieved_count: u32::try_from(receipt.retrieved.len())
-                .map_err(|_| AttestationError::ReceiptBindingTooLarge)?,
-            suppressed_count: u32::try_from(receipt.suppressed.len())
-                .map_err(|_| AttestationError::ReceiptBindingTooLarge)?,
-            mutation_count: u32::try_from(receipt.mutations.len())
-                .map_err(|_| AttestationError::ReceiptBindingTooLarge)?,
-            visible_memory_count: u32::try_from(visible_memory_count)
-                .map_err(|_| AttestationError::ReceiptBindingTooLarge)?,
+            retrieved_count: to_u32(receipt.retrieved.len())?,
+            suppressed_count: to_u32(receipt.suppressed.len())?,
+            mutation_count: to_u32(receipt.mutations.len())?,
+            visible_memory_count: to_u32(receipt_memory_ids(receipt).len())?,
             typed_evidence_kind,
         })
     }
 
-    pub fn retrieved_count(&self) -> u32 {
+    pub const fn retrieved_count(&self) -> u32 {
         self.retrieved_count
     }
-
-    pub fn suppressed_count(&self) -> u32 {
+    pub const fn suppressed_count(&self) -> u32 {
         self.suppressed_count
     }
-
-    pub fn mutation_count(&self) -> u32 {
+    pub const fn mutation_count(&self) -> u32 {
         self.mutation_count
     }
-
-    pub fn visible_memory_count(&self) -> u32 {
+    pub const fn visible_memory_count(&self) -> u32 {
         self.visible_memory_count
     }
-
-    pub fn typed_evidence_kind(&self) -> Option<ReceiptBindingEvidenceKind> {
+    pub const fn typed_evidence_kind(&self) -> Option<ReceiptBindingEvidenceKind> {
         self.typed_evidence_kind
     }
 }
 
-/// A new chain mints a random chain id; successors can only be built from a
-/// chain entry produced by successful signing or verification.
+/// Position of a new attestation in a hash-linked chain.
 #[derive(Debug, Clone, Copy)]
 pub enum AttestationChainPosition<'a> {
     Genesis,
     Successor(&'a ChainEntry),
 }
 
-/// Result of privacy-safe construction. Disclosures are deletable and never
-/// serialized inside the signed attestation.
+/// Privacy-safe prepared attestation and its separate deletable disclosures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedReceiptAttestation {
     attestation: ReceiptAttestationV1,
@@ -324,19 +283,14 @@ impl PreparedReceiptAttestation {
     pub fn attestation(&self) -> &ReceiptAttestationV1 {
         &self.attestation
     }
-
     pub fn disclosures(&self) -> &[DisclosureMapping] {
         &self.disclosures
     }
-
     pub fn into_parts(self) -> (ReceiptAttestationV1, Vec<DisclosureMapping>) {
         (self.attestation, self.disclosures)
     }
 
-    /// Bind this prepared predicate to the mutable receipt that will be stored
-    /// with it. The public receipt id is replaced with the fresh receipt-local
-    /// attestation id so the receipt, disclosure rows, envelope row, and chain
-    /// all share one durable identity. No secret key is touched here.
+    /// Bind this prepared predicate to the mutable receipt stored alongside it.
     pub fn bind_receipt(mut self, receipt: &mut Receipt) -> Result<Self, AttestationError> {
         receipt.receipt_id = self.attestation.receipt_id.as_str().to_string();
         self.attestation.predicate.receipt_binding =
@@ -350,30 +304,20 @@ impl PreparedReceiptAttestation {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReceiptAttestationV1 {
-    /// Must equal [`RECEIPT_ATTESTATION_SCHEMA_V1`].
     schema: String,
-    /// Must equal [`RECEIPT_ATTESTATION_VERSION_V1`].
     schema_version: u32,
-    /// Algorithm expected for the DSSE signature in this schema version.
     signature_algorithm: String,
-    /// Random receipt-local identifier. It must not encode a memory or user id.
     receipt_id: OpaqueReceiptId,
-    /// Normalized UTC time claimed by the signer.
     #[serde(with = "normalized_utc")]
     issued_at: DateTime<Utc>,
-    /// Software/build identity that produced the decision.
     producer: ProducerIdentity,
-    /// Opaque operation/run identity. Callers must not place user ids here.
     operation: OperationIdentity,
-    /// Append-only chain location authenticated inside the signed payload.
     chain: ChainLink,
-    /// Typed, privacy-safe decision predicate.
     predicate: ReceiptPredicate,
 }
 
 impl ReceiptAttestationV1 {
-    /// Construct an identity-free attestation and fresh per-slot disclosure
-    /// nonces from the operating system CSPRNG used by UUID v4 generation.
+    /// Construct an identity-free attestation and fresh per-slot disclosure nonces.
     pub fn build<I, S>(
         issued_at: DateTime<Utc>,
         producer: ProducerIdentity,
@@ -401,17 +345,14 @@ impl ReceiptAttestationV1 {
         let receipt_id = OpaqueReceiptId::random();
         let (chain_id, sequence, previous_entry_digest) = match chain_position {
             AttestationChainPosition::Genesis => (OpaqueChainId::random(), 0, None),
-            AttestationChainPosition::Successor(previous) => {
-                let sequence = previous
+            AttestationChainPosition::Successor(previous) => (
+                previous.chain_id.clone(),
+                previous
                     .sequence
                     .checked_add(1)
-                    .ok_or(AttestationError::SequenceOutOfRange(u64::MAX))?;
-                (
-                    previous.chain_id.clone(),
-                    sequence,
-                    Some(previous.entry_digest.clone()),
-                )
-            }
+                    .ok_or(AttestationError::SequenceOutOfRange(u64::MAX))?,
+                Some(previous.entry_digest.clone()),
+            ),
         };
         let kind = projection.kind();
         let mut disclosures = Vec::with_capacity(private_memory_ids.len());
@@ -452,8 +393,6 @@ impl ReceiptAttestationV1 {
                 receipt_binding: None,
             },
         };
-        // A prepared attestation is intentionally incomplete until it is bound
-        // to the exact mutable receipt that will share its durable identity.
         attestation.validate_pre_binding()?;
         Ok(PreparedReceiptAttestation {
             attestation,
@@ -464,28 +403,23 @@ impl ReceiptAttestationV1 {
     pub fn receipt_id(&self) -> &OpaqueReceiptId {
         &self.receipt_id
     }
-
-    pub fn issued_at(&self) -> DateTime<Utc> {
+    pub const fn issued_at(&self) -> DateTime<Utc> {
         self.issued_at
     }
-
     pub fn producer(&self) -> &ProducerIdentity {
         &self.producer
     }
-
     pub fn operation(&self) -> &OperationIdentity {
         &self.operation
     }
-
     pub fn chain(&self) -> &ChainLink {
         &self.chain
     }
-
     pub fn predicate(&self) -> &ReceiptPredicate {
         &self.predicate
     }
 
-    /// Validate invariants that are stricter than Serde's type checks.
+    /// Validate invariants stricter than Serde's type checks.
     pub fn validate(&self) -> Result<(), AttestationError> {
         self.validate_pre_binding()?;
         if self.predicate.receipt_binding.is_none() {
@@ -533,7 +467,6 @@ impl ReceiptAttestationV1 {
         if self.predicate.claim_boundary != self.predicate.kind.claim_boundary() {
             return Err(AttestationError::ClaimBoundaryMismatch);
         }
-
         if self.chain.sequence > MAX_SAFE_CHAIN_SEQUENCE {
             return Err(AttestationError::SequenceOutOfRange(self.chain.sequence));
         }
@@ -543,7 +476,6 @@ impl ReceiptAttestationV1 {
             (_, None) => return Err(AttestationError::MissingPreviousEntryDigest),
             (_, Some(digest)) => validate_digest("chain.previousEntryDigest", digest)?,
         }
-
         if self.predicate.evidence.len() > MAX_ATTESTATION_EVIDENCE {
             return Err(AttestationError::TooMuchEvidence(
                 self.predicate.evidence.len(),
@@ -565,8 +497,7 @@ impl ReceiptAttestationV1 {
     }
 }
 
-/// Identity of the producer binary. Values must be deployment identities, not
-/// hostnames or user identifiers, because signed payloads are immutable.
+/// Deployment identity of the producer binary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProducerIdentity {
@@ -576,8 +507,6 @@ pub struct ProducerIdentity {
 }
 
 impl ProducerIdentity {
-    /// Create a deployment identity. Every component is a bounded closed code;
-    /// hostnames, paths, e-mail addresses, and whitespace are rejected.
     pub fn new(
         name: impl Into<String>,
         version: impl Into<String>,
@@ -606,11 +535,9 @@ impl ProducerIdentity {
     pub fn name(&self) -> &str {
         &self.name
     }
-
     pub fn version(&self) -> &str {
         &self.version
     }
-
     pub fn build(&self) -> &str {
         &self.build
     }
@@ -621,7 +548,6 @@ impl ProducerIdentity {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OperationIdentity {
     kind: String,
-    /// Random or committed per-run value; never a stable user/session id.
     opaque_run_id: OpaqueRunId,
 }
 
@@ -629,7 +555,6 @@ impl OperationIdentity {
     pub fn kind(&self) -> &str {
         &self.kind
     }
-
     pub fn opaque_run_id(&self) -> &OpaqueRunId {
         &self.opaque_run_id
     }
@@ -640,7 +565,6 @@ impl OperationIdentity {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChainLink {
     chain_id: OpaqueChainId,
-    /// Serialized as a canonical decimal string, not a JSON number.
     #[serde(with = "decimal_u64")]
     sequence: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -651,11 +575,9 @@ impl ChainLink {
     pub fn chain_id(&self) -> &OpaqueChainId {
         &self.chain_id
     }
-
     pub const fn sequence(&self) -> u64 {
         self.sequence
     }
-
     pub fn previous_entry_digest(&self) -> Option<&str> {
         self.previous_entry_digest.as_deref()
     }
@@ -667,17 +589,10 @@ impl ChainLink {
 pub struct ReceiptPredicate {
     kind: ReceiptPredicateKind,
     algorithm_version: String,
-    /// The inspectable, identity-free decision values that produced the digest.
     projection: RedactionSafeDecisionProjectionV1,
-    /// Digest of a caller-defined, redaction-safe decision projection.
     decision_digest: String,
-    /// Opaque receipt-local slots and salted commitments only.
     evidence: Vec<EvidenceCommitment>,
-    /// Explicitly states what this evidence does and does not establish.
     claim_boundary: ReceiptClaimBoundary,
-    /// Signed identity-free projection of the stored receipt. It is absent
-    /// only while a builder is preparing an attestation and must exist before
-    /// canonicalization or signing.
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt_binding: Option<RedactionSafeReceiptBindingV1>,
 }
@@ -686,33 +601,27 @@ impl ReceiptPredicate {
     pub const fn kind(&self) -> ReceiptPredicateKind {
         self.kind
     }
-
     pub fn algorithm_version(&self) -> &str {
         &self.algorithm_version
     }
-
     pub fn projection(&self) -> &RedactionSafeDecisionProjectionV1 {
         &self.projection
     }
-
     pub fn decision_digest(&self) -> &str {
         &self.decision_digest
     }
-
     pub fn evidence(&self) -> &[EvidenceCommitment] {
         &self.evidence
     }
-
     pub const fn claim_boundary(&self) -> ReceiptClaimBoundary {
         self.claim_boundary
     }
-
     pub fn receipt_binding(&self) -> Option<&RedactionSafeReceiptBindingV1> {
         self.receipt_binding.as_ref()
     }
 }
 
-/// One immutable evidence slot. It deliberately contains no stable memory id.
+/// One immutable evidence slot commitment.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EvidenceCommitment {
@@ -724,17 +633,12 @@ impl EvidenceCommitment {
     pub fn evidence_slot(&self) -> &OpaqueEvidenceSlot {
         &self.evidence_slot
     }
-
     pub fn commitment(&self) -> &str {
         &self.commitment
     }
 }
 
-/// Deletable mapping that can selectively disclose one evidence commitment.
-///
-/// Purge deletes this complete record, including the high-entropy nonce. The
-/// attestation and its signature remain verifiable, while the commitment can no
-/// longer be resolved from local state.
+/// Deletable mapping that selectively discloses one evidence commitment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisclosureMapping {
     receipt_id: OpaqueReceiptId,
@@ -744,7 +648,6 @@ pub struct DisclosureMapping {
 }
 
 impl DisclosureMapping {
-    /// Compute the immutable commitment stored in the signed predicate.
     pub fn evidence_commitment(&self) -> EvidenceCommitment {
         EvidenceCommitment {
             evidence_slot: self.evidence_slot.clone(),
@@ -760,14 +663,12 @@ impl DisclosureMapping {
     pub fn receipt_id(&self) -> &OpaqueReceiptId {
         &self.receipt_id
     }
-
     pub fn evidence_slot(&self) -> &OpaqueEvidenceSlot {
         &self.evidence_slot
     }
 }
 
-/// Standard DSSE JSON envelope. Writers emit padded standard Base64; readers
-/// accept both standard and URL-safe alphabets as required by the DSSE spec.
+/// Standard DSSE JSON envelope.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DsseEnvelope {
     #[serde(rename = "payloadType")]
@@ -776,12 +677,9 @@ pub struct DsseEnvelope {
     pub signatures: Vec<DsseSignature>,
 }
 
-/// One DSSE signature. `keyid` is an unauthenticated lookup hint; trust always
-/// comes from independently provisioned [`TrustedSigningKey`] material.
+/// One DSSE signature record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DsseSignature {
-    /// Optional and unauthenticated under DSSE. When absent, verification tries
-    /// all independently trusted keys within the configured bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyid: Option<String>,
     pub sig: String,
@@ -808,12 +706,8 @@ impl SignedReceiptAttestation {
 #[serde(rename_all = "snake_case")]
 pub enum SigningKeyStatus {
     Active,
-    /// Historical signatures remain eligible for verification.
     Retired,
-    /// Signatures at or after `revoked_at` are rejected. Without a revocation
-    /// time, all signatures made by this key are rejected.
     Revoked,
-    /// Administrative hard stop; no signature is accepted.
     Disabled,
 }
 
@@ -831,9 +725,6 @@ pub struct TrustedSigningKey {
 
 impl TrustedSigningKey {
     /// Evaluate policy at the signed, claimed issuance time.
-    ///
-    /// The returned result does not independently prove that wall-clock time;
-    /// external timestamping or anchoring is needed to prevent backdating.
     pub fn validity_at(&self, claimed_signing_time: DateTime<Utc>) -> SigningKeyValidity {
         if self.status == SigningKeyStatus::Disabled {
             return SigningKeyValidity::Disabled;
@@ -848,12 +739,12 @@ impl TrustedSigningKey {
             return SigningKeyValidity::Expired;
         }
         if self.status == SigningKeyStatus::Revoked {
-            match self.revoked_at {
+            return match self.revoked_at {
                 Some(revoked_at) if claimed_signing_time < revoked_at => {
-                    return SigningKeyValidity::ValidHistorical;
+                    SigningKeyValidity::ValidHistorical
                 }
-                _ => return SigningKeyValidity::Revoked,
-            }
+                _ => SigningKeyValidity::Revoked,
+            };
         }
         if self
             .revoked_at
@@ -885,8 +776,7 @@ pub enum SigningKeyValidity {
     Disabled,
 }
 
-/// Row and chain expectations supplied by trusted storage or an exported
-/// checkpoint. All fields are optional so callers can perform staged checks.
+/// Row and chain expectations supplied by trusted storage or an exported checkpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerificationContext {
     pub expected_receipt_id: Option<String>,
@@ -896,24 +786,17 @@ pub struct VerificationContext {
     pub expected_chain_id: Option<String>,
     pub expected_sequence: Option<u64>,
     pub predecessor: PredecessorExpectation,
-    /// An externally trusted immediately preceding entry. This authenticates
-    /// linkage only and is never compared with the current signer's key.
     pub predecessor_anchor: Option<TrustedPredecessorAnchor>,
-    /// An independently held expectation for the entry being verified.
     pub expected_terminal_head: Option<ExpectedTerminalHead>,
 }
 
-/// What the caller knows about the immediately preceding entry.
+/// Caller knowledge about the immediately preceding chain entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum PredecessorExpectation {
-    /// Linkage was not checked. Verification reports an unanchored warning.
     #[default]
     Unchecked,
-    /// This entry must be the chain genesis.
     Genesis,
-    /// The predecessor was required but unavailable (a visible gap).
     Missing,
-    /// Metadata from a separately verified predecessor.
     Previous(ChainEntry),
 }
 
@@ -925,9 +808,7 @@ pub struct TrustedPredecessorAnchor {
     pub entry_digest: String,
 }
 
-/// Independently held expectation for the terminal entry of an observed
-/// segment. Unlike a predecessor anchor, its optional key fingerprint refers
-/// to this exact entry's signer.
+/// Independently held expectation for the terminal entry of an observed segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedTerminalHead {
     pub chain_id: String,
@@ -936,8 +817,8 @@ pub struct ExpectedTerminalHead {
     pub public_key_fingerprint: Option<String>,
 }
 
-/// Detailed result for one immutable envelope.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Detailed verification report for one immutable envelope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerificationReport {
     pub attestation: Option<ReceiptAttestationV1>,
     pub payload_digest: Option<String>,
@@ -956,37 +837,13 @@ pub struct VerificationReport {
 }
 
 impl VerificationReport {
-    fn new() -> Self {
-        Self {
-            attestation: None,
-            payload_digest: None,
-            entry_digest: None,
-            signature_valid: false,
-            canonical_payload: false,
-            key_validity: None,
-            verified_key_id: None,
-            verified_public_key_fingerprint: None,
-            verified_signature_index: None,
-            anchored: false,
-            predecessor_anchored: false,
-            terminal_head_matched: false,
-            failures: Vec::new(),
-            warnings: Vec::new(),
-        }
-    }
-
-    /// True when every requested structural, cryptographic, row, and link
-    /// check succeeded. External anchoring is intentionally reported separately.
     pub fn is_valid(&self) -> bool {
         self.failures.is_empty()
     }
-
-    /// True only when the entry is valid and tied to a supplied trusted checkpoint.
     pub fn is_anchored_valid(&self) -> bool {
         self.is_valid() && self.anchored
     }
 
-    /// Return chain metadata only after all requested verification checks pass.
     pub fn chain_entry(&self) -> Option<ChainEntry> {
         if !self.is_valid() || !self.signature_valid {
             return None;
@@ -1015,8 +872,7 @@ impl VerificationReport {
     }
 }
 
-/// A failure is specific enough for an API or dashboard to explain exactly
-/// which assurance was not established.
+/// Specific verification failures for API and dashboard diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerificationFailure {
     UnsupportedPayloadType {
@@ -1101,16 +957,14 @@ pub enum VerificationFailure {
     TerminalHeadMismatch,
 }
 
-/// Non-fatal assurance boundaries.
+/// Non-fatal assurance boundary warnings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerificationWarning {
-    /// The observed entry or chain was not connected to a caller-held checkpoint.
     UnanchoredChain,
-    /// A retired or subsequently revoked key was valid at the claimed signing time.
     HistoricallyValidKey,
 }
 
-/// Structural construction/canonicalization errors.
+/// Structural construction and canonicalization errors.
 #[derive(Debug, thiserror::Error)]
 pub enum AttestationError {
     #[error("unsupported attestation schema: {0}")]
@@ -1169,7 +1023,7 @@ pub enum AttestationError {
     Canonicalization(#[from] serde_json::Error),
 }
 
-/// Produce RFC 8785 canonical bytes after enforcing the v1 payload invariants.
+/// Produce RFC 8785 canonical bytes after enforcing v1 payload invariants.
 pub fn canonical_attestation_bytes(
     attestation: &ReceiptAttestationV1,
 ) -> Result<Vec<u8>, AttestationError> {
@@ -1177,26 +1031,18 @@ pub fn canonical_attestation_bytes(
     Ok(serde_json_canonicalizer::to_vec(attestation)?)
 }
 
-/// Exact DSSE v1 pre-authentication encoding:
-/// `DSSEv1 SP len(type) SP type SP len(payload) SP payload`.
+/// Exact DSSE v1 pre-authentication encoding: `DSSEv1 SP len(type) SP type SP len(payload) SP payload`.
 pub fn dsse_pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
-    let payload_type = payload_type.as_bytes();
-    let mut encoded = Vec::with_capacity(payload_type.len() + payload.len() + 32);
-    encoded.extend_from_slice(b"DSSEv1 ");
-    encoded.extend_from_slice(payload_type.len().to_string().as_bytes());
-    encoded.push(b' ');
-    encoded.extend_from_slice(payload_type);
-    encoded.push(b' ');
-    encoded.extend_from_slice(payload.len().to_string().as_bytes());
-    encoded.push(b' ');
+    let pt = payload_type.as_bytes();
+    let mut encoded = Vec::with_capacity(pt.len() + payload.len() + 32);
+    encoded.extend_from_slice(format!("DSSEv1 {} ", pt.len()).as_bytes());
+    encoded.extend_from_slice(pt);
+    encoded.extend_from_slice(format!(" {} ", payload.len()).as_bytes());
     encoded.extend_from_slice(payload);
     encoded
 }
 
 /// Canonicalize and sign an attestation from a caller-managed 32-byte Ed25519 seed.
-///
-/// Secure seed generation, at-rest protection, rotation, and deletion belong to
-/// the keystore/integration layer rather than this deterministic core.
 pub fn sign_attestation(
     attestation: &ReceiptAttestationV1,
     key_id: &str,
@@ -1256,16 +1102,12 @@ struct VerifiedSignatureCandidate<'a> {
 }
 
 /// Verify an envelope against an independently provisioned trust set.
-///
-/// DSSE `keyid` is only a lookup hint. Keyless signatures are tried against all
-/// trusted keys, unknown/malformed extra signatures do not eclipse a later
-/// valid signature, and all Ed25519 checks use strict verification.
 pub fn verify_envelope_with_keys(
     envelope: &DsseEnvelope,
     trusted_keys: &[TrustedSigningKey],
     context: &VerificationContext,
 ) -> VerificationReport {
-    let mut report = VerificationReport::new();
+    let mut report = VerificationReport::default();
     if envelope.payload_type != RECEIPT_ATTESTATION_PAYLOAD_TYPE_V1 {
         report.fail_once(VerificationFailure::UnsupportedPayloadType {
             actual: envelope.payload_type.clone(),
@@ -1296,21 +1138,21 @@ pub fn verify_envelope_with_keys(
 
     if envelope.signatures.is_empty() {
         report.fail_once(VerificationFailure::MissingSignature);
-        return finish_unanchored(report, context);
+        return finish_unanchored(report);
     }
     if envelope.signatures.len() > MAX_DSSE_SIGNATURES {
         report.fail_once(VerificationFailure::TooManySignatures {
             actual: envelope.signatures.len(),
             maximum: MAX_DSSE_SIGNATURES,
         });
-        return finish_unanchored(report, context);
+        return finish_unanchored(report);
     }
     if trusted_keys.len() > MAX_TRUSTED_SIGNING_KEYS {
         report.fail_once(VerificationFailure::TooManyTrustedKeys {
             actual: trusted_keys.len(),
             maximum: MAX_TRUSTED_SIGNING_KEYS,
         });
-        return finish_unanchored(report, context);
+        return finish_unanchored(report);
     }
 
     let pae = dsse_pae(&envelope.payload_type, &payload);
@@ -1321,12 +1163,9 @@ pub fn verify_envelope_with_keys(
     let mut saw_malformed_public_key = false;
     let mut saw_invalid_signature = false;
     for (signature_index, signature_record) in envelope.signatures.iter().enumerate() {
-        let signature_bytes = match decode_dsse_base64_bounded(&signature_record.sig, 64) {
-            Ok(signature) => signature,
-            Err(Base64DecodeError::Malformed | Base64DecodeError::TooLarge) => {
-                saw_malformed_base64 = true;
-                continue;
-            }
+        let Ok(signature_bytes) = decode_dsse_base64_bounded(&signature_record.sig, 64) else {
+            saw_malformed_base64 = true;
+            continue;
         };
         let Ok(signature) = Signature::from_slice(&signature_bytes) else {
             saw_malformed_signature = true;
@@ -1334,24 +1173,16 @@ pub fn verify_envelope_with_keys(
         };
         let matching_keys: Vec<&TrustedSigningKey> =
             if let Some(key_id) = signature_record.keyid.as_deref() {
-                let matches: Vec<_> = trusted_keys
-                    .iter()
-                    .filter(|key| key.key_id == key_id)
-                    .collect();
+                let matches: Vec<_> = trusted_keys.iter().filter(|k| k.key_id == key_id).collect();
                 if matches.is_empty() {
-                    if first_unknown_key.is_none() {
-                        first_unknown_key = Some(Some(key_id.to_string()));
-                    }
+                    first_unknown_key.get_or_insert_with(|| Some(key_id.to_string()));
                     continue;
                 }
                 matches
+            } else if trusted_keys.is_empty() {
+                first_unknown_key.get_or_insert(None);
+                continue;
             } else {
-                if trusted_keys.is_empty() {
-                    if first_unknown_key.is_none() {
-                        first_unknown_key = Some(None);
-                    }
-                    continue;
-                }
                 trusted_keys.iter().collect()
             };
         for trusted_key in matching_keys {
@@ -1378,30 +1209,29 @@ pub fn verify_envelope_with_keys(
         }
     }
     if candidates.is_empty() {
-        if let Some(key_id) = first_unknown_key {
-            report.fail_once(VerificationFailure::UnknownSigningKey { key_id });
+        let failure = if let Some(key_id) = first_unknown_key {
+            VerificationFailure::UnknownSigningKey { key_id }
         } else if saw_malformed_base64 {
-            report.fail_once(VerificationFailure::MalformedSignatureBase64);
+            VerificationFailure::MalformedSignatureBase64
         } else if saw_malformed_signature {
-            report.fail_once(VerificationFailure::MalformedSignature);
+            VerificationFailure::MalformedSignature
         } else if saw_malformed_public_key {
-            report.fail_once(VerificationFailure::MalformedPublicKey);
+            VerificationFailure::MalformedPublicKey
         } else if saw_invalid_signature {
-            report.fail_once(VerificationFailure::InvalidEd25519Signature);
+            VerificationFailure::InvalidEd25519Signature
         } else {
-            report.fail_once(VerificationFailure::MissingSignature);
-        }
-        return finish_unanchored(report, context);
+            VerificationFailure::MissingSignature
+        };
+        report.fail_once(failure);
+        return finish_unanchored(report);
     }
-    // At least one strict Ed25519 signature over the exact PAE bytes is valid,
-    // even if payload policy/schema parsing below fails.
     report.signature_valid = true;
 
     let value = match parse_json_no_duplicates(&payload) {
         Ok(value) => value,
         Err(reason) => {
             report.fail_once(VerificationFailure::PayloadJsonPolicyViolation { reason });
-            return finish_unanchored(report, context);
+            return finish_unanchored(report);
         }
     };
     match serde_json_canonicalizer::to_vec(&value) {
@@ -1418,19 +1248,14 @@ pub fn verify_envelope_with_keys(
             report.fail_once(VerificationFailure::PayloadSchemaInvalid {
                 reason: error.to_string(),
             });
-            return finish_unanchored(report, context);
+            return finish_unanchored(report);
         }
     };
 
-    // Prefer a candidate that satisfies independently held row/head metadata,
-    // then one whose key is policy-valid at the claimed issuance time. Envelope
-    // order is the stable final tie-breaker.
     if let Some(expected) = &context.expected_entry_digest
-        && candidates
-            .iter()
-            .any(|candidate| &candidate.entry_digest == expected)
+        && candidates.iter().any(|c| &c.entry_digest == expected)
     {
-        candidates.retain(|candidate| &candidate.entry_digest == expected);
+        candidates.retain(|c| &c.entry_digest == expected);
     }
     let expected_fingerprint = context
         .expected_public_key_fingerprint
@@ -1442,37 +1267,29 @@ pub fn verify_envelope_with_keys(
                 .and_then(|head| head.public_key_fingerprint.as_ref())
         });
     if let Some(expected) = expected_fingerprint
-        && candidates
-            .iter()
-            .any(|candidate| &candidate.key_fingerprint == expected)
+        && candidates.iter().any(|c| &c.key_fingerprint == expected)
     {
-        candidates.retain(|candidate| &candidate.key_fingerprint == expected);
+        candidates.retain(|c| &c.key_fingerprint == expected);
     }
-    if candidates.iter().any(|candidate| {
+    let policy_valid = |c: &VerifiedSignatureCandidate<'_>| {
         matches!(
-            candidate.trusted_key.validity_at(attestation.issued_at),
+            c.trusted_key.validity_at(attestation.issued_at),
             SigningKeyValidity::Valid | SigningKeyValidity::ValidHistorical
         )
-    }) {
-        candidates.retain(|candidate| {
-            matches!(
-                candidate.trusted_key.validity_at(attestation.issued_at),
-                SigningKeyValidity::Valid | SigningKeyValidity::ValidHistorical
-            )
-        });
-    }
-    let Some(candidate) = candidates
-        .into_iter()
-        .min_by_key(|candidate| candidate.signature_index)
-    else {
-        return finish_unanchored(report, context);
     };
-    let actual_entry_digest = candidate.entry_digest.clone();
-    let actual_key_fingerprint = candidate.key_fingerprint.clone();
+    if candidates.iter().any(policy_valid) {
+        candidates.retain(policy_valid);
+    }
+    let Some(candidate) = candidates.into_iter().min_by_key(|c| c.signature_index) else {
+        return finish_unanchored(report);
+    };
+    let actual_entry_digest = candidate.entry_digest;
+    let actual_key_fingerprint = candidate.key_fingerprint;
     report.entry_digest = Some(actual_entry_digest.clone());
     report.verified_key_id = Some(candidate.trusted_key.key_id.clone());
     report.verified_public_key_fingerprint = Some(actual_key_fingerprint.clone());
     report.verified_signature_index = Some(candidate.signature_index);
+
     if let Some(expected) = &context.expected_entry_digest
         && expected != &actual_entry_digest
     {
@@ -1505,20 +1322,21 @@ pub fn verify_envelope_with_keys(
         });
     }
     if let Err(error) = attestation.validate() {
-        match error {
+        let failure = match error {
             AttestationError::UnsupportedSchema(actual) => {
-                report.fail_once(VerificationFailure::SchemaMismatch { actual });
+                VerificationFailure::SchemaMismatch { actual }
             }
             AttestationError::UnsupportedSchemaVersion(actual) => {
-                report.fail_once(VerificationFailure::SchemaVersionMismatch { actual });
+                VerificationFailure::SchemaVersionMismatch { actual }
             }
             AttestationError::UnsupportedSignatureAlgorithm(actual) => {
-                report.fail_once(VerificationFailure::SignatureAlgorithmMismatch { actual });
+                VerificationFailure::SignatureAlgorithmMismatch { actual }
             }
-            other => report.fail_once(VerificationFailure::PayloadSchemaInvalid {
+            other => VerificationFailure::PayloadSchemaInvalid {
                 reason: other.to_string(),
-            }),
-        }
+            },
+        };
+        report.fail_once(failure);
     }
 
     if let Some(expected) = &context.expected_receipt_id
@@ -1560,21 +1378,34 @@ pub fn verify_envelope_with_keys(
     }
 
     check_predecessor(&attestation, &context.predecessor, &mut report);
-    check_predecessor_anchor(
-        &attestation,
-        context.predecessor_anchor.as_ref(),
-        &mut report,
-    );
-    check_terminal_head(
-        &attestation,
-        &actual_entry_digest,
-        &actual_key_fingerprint,
-        context.expected_terminal_head.as_ref(),
-        &mut report,
-    );
+    if let Some(anchor) = context.predecessor_anchor.as_ref() {
+        if matches_predecessor_anchor(
+            anchor,
+            attestation.chain.chain_id.as_str(),
+            attestation.chain.sequence,
+            attestation.chain.previous_entry_digest.as_deref(),
+        ) {
+            report.predecessor_anchored = true;
+        } else {
+            report.fail_once(VerificationFailure::PredecessorAnchorMismatch);
+        }
+    }
+    if let Some(head) = context.expected_terminal_head.as_ref() {
+        if matches_terminal_head(
+            head,
+            attestation.chain.chain_id.as_str(),
+            attestation.chain.sequence,
+            &actual_entry_digest,
+            &actual_key_fingerprint,
+        ) {
+            report.terminal_head_matched = true;
+        } else {
+            report.fail_once(VerificationFailure::TerminalHeadMismatch);
+        }
+    }
     report.anchored = report.predecessor_anchored || report.terminal_head_matched;
     report.attestation = Some(attestation);
-    finish_unanchored(report, context)
+    finish_unanchored(report)
 }
 
 /// Domain-separated BLAKE3 digest of exact DSSE payload bytes.
@@ -1582,17 +1413,11 @@ pub fn payload_digest(payload: &[u8]) -> String {
     derive_digest(PAYLOAD_DIGEST_CONTEXT, &[payload])
 }
 
-/// Domain-separated BLAKE3 digest for the closed, identifier-free projection
-/// accepted by [`ReceiptAttestationV1::build`]. Kept private so callers cannot
-/// bypass the typed projection boundary with arbitrary bytes.
 fn decision_digest(decision_projection: &[u8]) -> String {
     derive_digest(DECISION_DIGEST_CONTEXT, &[decision_projection])
 }
 
 /// Versioned digest of the immutable logical DSSE entry.
-///
-/// Outer JSON whitespace and Base64 alphabet do not affect the digest. The
-/// length-prefixed preimage contains DSSE PAE bytes, key id, and raw signature.
 pub fn entry_digest(payload_type: &str, payload: &[u8], key_id: &str, signature: &[u8]) -> String {
     let pae = dsse_pae(payload_type, payload);
     derive_digest(ENTRY_DIGEST_CONTEXT, &[&pae, key_id.as_bytes(), signature])
@@ -1625,11 +1450,7 @@ pub fn disclosure_commitment(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisclosureVerification {
     Verified,
-    /// Neutral absence: no mapping is currently available and no cause has
-    /// been cryptographically/operationally established.
     MissingDisclosure,
-    /// The mapping is absent and a matching verified-local-erasure capability
-    /// was supplied by the unlearning verifier.
     UnavailableAfterVerifiedErasure,
     ErasureProofMismatch,
     EvidenceSlotNotCommitted,
@@ -1637,9 +1458,7 @@ pub enum DisclosureVerification {
     CommitmentMismatch,
 }
 
-/// Capability produced only inside `vestige-core` after the complete local
-/// unlearning verifier has validated its signed ledger/postconditions. This
-/// type is intentionally not constructible by API consumers.
+/// Capability produced after verified local disclosure erasure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDisclosureErasure {
     receipt_id: OpaqueReceiptId,
@@ -1663,8 +1482,7 @@ pub fn verify_disclosure(
     verify_disclosure_with_erasure_proof(attestation, evidence_slot, disclosure, None)
 }
 
-/// Verify a disclosure while treating absence as erasure only when a matching
-/// capability from the verified-local-unlearning path is supplied.
+/// Verify a disclosure while treating absence as erasure only with a matching erasure proof.
 pub fn verify_disclosure_with_erasure_proof(
     attestation: &ReceiptAttestationV1,
     evidence_slot: &str,
@@ -1675,7 +1493,7 @@ pub fn verify_disclosure_with_erasure_proof(
         .predicate
         .evidence
         .iter()
-        .find(|evidence| evidence.evidence_slot.as_str() == evidence_slot)
+        .find(|e| e.evidence_slot.as_str() == evidence_slot)
     else {
         return DisclosureVerification::EvidenceSlotNotCommitted;
     };
@@ -1698,13 +1516,7 @@ pub fn verify_disclosure_with_erasure_proof(
     if disclosure.evidence_slot.as_str() != evidence_slot {
         return DisclosureVerification::EvidenceSlotNotCommitted;
     }
-    let actual = disclosure_commitment(
-        disclosure.receipt_id.as_str(),
-        disclosure.evidence_slot.as_str(),
-        &disclosure.memory_id,
-        &disclosure.nonce,
-    );
-    if actual == expected.commitment {
+    if disclosure.evidence_commitment().commitment == expected.commitment {
         DisclosureVerification::Verified
     } else {
         DisclosureVerification::CommitmentMismatch
@@ -1726,30 +1538,25 @@ impl ChainEntry {
     pub fn receipt_id(&self) -> &OpaqueReceiptId {
         &self.receipt_id
     }
-
     pub fn chain_id(&self) -> &OpaqueChainId {
         &self.chain_id
     }
-
     pub const fn sequence(&self) -> u64 {
         self.sequence
     }
-
     pub fn previous_entry_digest(&self) -> Option<&str> {
         self.previous_entry_digest.as_deref()
     }
-
     pub fn entry_digest(&self) -> &str {
         &self.entry_digest
     }
-
     pub fn signer_public_key_fingerprint(&self) -> &str {
         &self.signer_public_key_fingerprint
     }
 }
 
-/// Full result for an ordered observed chain segment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Full verification result for an ordered observed chain segment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChainVerificationReport {
     pub anchored: bool,
     pub predecessor_anchored: bool,
@@ -1798,9 +1605,6 @@ pub enum ChainFailure {
 }
 
 /// Verify sequence and digest linkage for an ordered chain segment.
-///
-/// Inputs must come from successful envelope verification. This function does
-/// not itself re-check signatures.
 pub fn verify_chain(
     entries: &[ChainEntry],
     predecessor_anchor: Option<&TrustedPredecessorAnchor>,
@@ -1808,21 +1612,13 @@ pub fn verify_chain(
     verify_chain_segment(entries, predecessor_anchor, None)
 }
 
-/// Verify an ordered chain segment with separate predecessor and terminal-head
-/// expectations. This separation permits signer rotation at any link.
+/// Verify an ordered chain segment with separate predecessor and terminal-head expectations.
 pub fn verify_chain_segment(
     entries: &[ChainEntry],
     predecessor_anchor: Option<&TrustedPredecessorAnchor>,
     expected_terminal_head: Option<&ExpectedTerminalHead>,
 ) -> ChainVerificationReport {
-    let mut report = ChainVerificationReport {
-        anchored: false,
-        predecessor_anchored: false,
-        terminal_head_matched: false,
-        complete_from_genesis: false,
-        failures: Vec::new(),
-        warnings: Vec::new(),
-    };
+    let mut report = ChainVerificationReport::default();
     let Some(first) = entries.first() else {
         report.failures.push(ChainFailure::EmptyChain);
         return report;
@@ -1847,13 +1643,12 @@ pub fn verify_chain_segment(
     }
 
     if let Some(anchor) = predecessor_anchor {
-        let direct_successor = anchor.chain_id == first.chain_id.as_str()
-            && anchor
-                .sequence
-                .checked_add(1)
-                .is_some_and(|sequence| sequence == first.sequence)
-            && first.previous_entry_digest.as_deref() == Some(anchor.entry_digest.as_str());
-        if direct_successor {
+        if matches_predecessor_anchor(
+            anchor,
+            first.chain_id.as_str(),
+            first.sequence,
+            first.previous_entry_digest.as_deref(),
+        ) {
             report.predecessor_anchored = true;
         } else {
             report
@@ -1863,9 +1658,7 @@ pub fn verify_chain_segment(
     }
 
     for pair in entries.windows(2) {
-        let (Some(previous), Some(current)) = (pair.first(), pair.get(1)) else {
-            continue;
-        };
+        let [previous, current] = pair else { continue };
         if current.chain_id != previous.chain_id {
             report.failures.push(ChainFailure::ChainIdMismatch {
                 expected: previous.chain_id.as_str().to_string(),
@@ -1896,14 +1689,13 @@ pub fn verify_chain_segment(
     }
 
     if let (Some(head), Some(terminal)) = (expected_terminal_head, entries.last()) {
-        let matched = head.chain_id == terminal.chain_id.as_str()
-            && head.sequence == terminal.sequence
-            && head.entry_digest == terminal.entry_digest
-            && head
-                .public_key_fingerprint
-                .as_ref()
-                .is_none_or(|expected| expected == &terminal.signer_public_key_fingerprint);
-        if matched {
+        if matches_terminal_head(
+            head,
+            terminal.chain_id.as_str(),
+            terminal.sequence,
+            &terminal.entry_digest,
+            &terminal.signer_public_key_fingerprint,
+        ) {
             report.terminal_head_matched = true;
         } else {
             report.failures.push(ChainFailure::TerminalHeadMismatch);
@@ -1911,7 +1703,6 @@ pub fn verify_chain_segment(
     }
 
     report.anchored = report.predecessor_anchored || report.terminal_head_matched;
-
     if !report.anchored {
         report.warnings.push(VerificationWarning::UnanchoredChain);
     }
@@ -1967,52 +1758,34 @@ fn check_predecessor(
     }
 }
 
-fn check_predecessor_anchor(
-    attestation: &ReceiptAttestationV1,
-    anchor: Option<&TrustedPredecessorAnchor>,
-    report: &mut VerificationReport,
-) {
-    let Some(anchor) = anchor else {
-        return;
-    };
-    let direct_successor = anchor.chain_id == attestation.chain.chain_id.as_str()
-        && anchor.sequence.checked_add(1) == Some(attestation.chain.sequence)
-        && attestation.chain.previous_entry_digest.as_deref() == Some(anchor.entry_digest.as_str());
-    if direct_successor {
-        report.predecessor_anchored = true;
-    } else {
-        report.fail_once(VerificationFailure::PredecessorAnchorMismatch);
-    }
+fn matches_predecessor_anchor(
+    anchor: &TrustedPredecessorAnchor,
+    chain_id: &str,
+    sequence: u64,
+    previous_digest: Option<&str>,
+) -> bool {
+    anchor.chain_id == chain_id
+        && anchor.sequence.checked_add(1) == Some(sequence)
+        && previous_digest == Some(anchor.entry_digest.as_str())
 }
 
-fn check_terminal_head(
-    attestation: &ReceiptAttestationV1,
+fn matches_terminal_head(
+    head: &ExpectedTerminalHead,
+    chain_id: &str,
+    sequence: u64,
     entry_digest: &str,
-    public_key_fingerprint: &str,
-    expected: Option<&ExpectedTerminalHead>,
-    report: &mut VerificationReport,
-) {
-    let Some(expected) = expected else {
-        return;
-    };
-    let matched = expected.chain_id == attestation.chain.chain_id.as_str()
-        && expected.sequence == attestation.chain.sequence
-        && expected.entry_digest == entry_digest
-        && expected
+    key_fingerprint: &str,
+) -> bool {
+    head.chain_id == chain_id
+        && head.sequence == sequence
+        && head.entry_digest == entry_digest
+        && head
             .public_key_fingerprint
             .as_deref()
-            .is_none_or(|fingerprint| fingerprint == public_key_fingerprint);
-    if matched {
-        report.terminal_head_matched = true;
-    } else {
-        report.fail_once(VerificationFailure::TerminalHeadMismatch);
-    }
+            .is_none_or(|expected| expected == key_fingerprint)
 }
 
-fn finish_unanchored(
-    mut report: VerificationReport,
-    _context: &VerificationContext,
-) -> VerificationReport {
+fn finish_unanchored(mut report: VerificationReport) -> VerificationReport {
     if !report.anchored {
         report.warn_once(VerificationWarning::UnanchoredChain);
     }
@@ -2048,51 +1821,44 @@ fn require_bounded_nonempty(
 
 fn validate_closed_code(field: &'static str, value: &str) -> Result<(), AttestationError> {
     require_bounded_nonempty(field, value, MAX_CLOSED_CODE_BYTES)?;
-    if value.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':' | b'/')
-    }) {
+    if value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+    {
         Ok(())
     } else {
         Err(AttestationError::InvalidClosedCode(field))
     }
 }
 
-/// Validate public signing-key identifiers before they enter an immutable DSSE
-/// envelope or the trusted-key registry. Key ids are lookup hints, but they are
-/// still permanent public metadata and must never contain user-controlled prose.
+/// Validate public signing-key identifiers before they enter a DSSE envelope or key registry.
 pub fn validate_receipt_signing_key_id(key_id: &str) -> Result<(), AttestationError> {
     if key_id.is_empty() {
         return Err(AttestationError::EmptyKeyId);
     }
-    if key_id.len() > 128
-        || !key_id
+    if key_id.len() <= 128
+        && key_id
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        return Err(AttestationError::InvalidKeyId);
+        Ok(())
+    } else {
+        Err(AttestationError::InvalidKeyId)
     }
-    Ok(())
 }
 
 fn receipt_memory_ids(receipt: &Receipt) -> HashSet<&str> {
-    let mut ids = HashSet::new();
-    ids.extend(receipt.retrieved.iter().map(String::as_str));
-    ids.extend(receipt.suppressed.iter().map(|entry| entry.id.as_str()));
-    ids.extend(
-        receipt
-            .mutations
-            .iter()
-            .map(|mutation| mutation.id.as_str()),
-    );
+    let mut ids: HashSet<&str> = receipt
+        .retrieved
+        .iter()
+        .map(String::as_str)
+        .chain(receipt.suppressed.iter().map(|e| e.id.as_str()))
+        .chain(receipt.mutations.iter().map(|m| m.id.as_str()))
+        .collect();
     match receipt.evidence.as_ref() {
-        Some(ReceiptEvidence::SynapticCapture(evidence)) => {
-            ids.insert(evidence.trigger.memory_id.as_str());
-            ids.extend(
-                evidence
-                    .candidates
-                    .iter()
-                    .filter_map(|candidate| candidate.memory_id.as_deref()),
-            );
+        Some(ReceiptEvidence::SynapticCapture(ev)) => {
+            ids.insert(ev.trigger.memory_id.as_str());
+            ids.extend(ev.candidates.iter().filter_map(|c| c.memory_id.as_deref()));
         }
         Some(ReceiptEvidence::Backfill {
             failure_id,
@@ -2102,11 +1868,7 @@ fn receipt_memory_ids(receipt: &Receipt) -> HashSet<&str> {
         }) => {
             ids.insert(failure_id.as_str());
             ids.extend(path_ids.iter().map(String::as_str));
-            ids.extend(
-                candidates
-                    .iter()
-                    .map(|candidate| candidate.memory_id.as_str()),
-            );
+            ids.extend(candidates.iter().map(|c| c.memory_id.as_str()));
         }
         None | Some(ReceiptEvidence::CounterfactualReplay { .. }) => {}
     }
@@ -2117,7 +1879,7 @@ fn validate_producer_code(field: &'static str, value: &str) -> Result<(), Attest
     require_bounded_nonempty(field, value, MAX_PRODUCER_FIELD_BYTES)?;
     if value
         .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'))
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
     {
         Ok(())
     } else {
@@ -2130,22 +1892,17 @@ fn validate_opaque_v4_id(
     value: &str,
     prefix: &str,
 ) -> Result<(), AttestationError> {
-    let Some(encoded) = value
-        .strip_prefix(prefix)
-        .and_then(|rest| rest.strip_prefix('_'))
-    else {
+    let Some(encoded) = value.strip_prefix(prefix).and_then(|r| r.strip_prefix('_')) else {
         return Err(AttestationError::InvalidOpaqueId(field));
     };
-    if encoded.len() != 32
-        || !encoded.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || Uuid::parse_str(encoded)
-            .ok()
-            .and_then(|uuid| uuid.get_version())
-            != Some(Version::Random)
+    if encoded.len() == 32
+        && encoded.bytes().all(|b| b.is_ascii_hexdigit())
+        && Uuid::parse_str(encoded).ok().and_then(|u| u.get_version()) == Some(Version::Random)
     {
-        return Err(AttestationError::InvalidOpaqueId(field));
+        Ok(())
+    } else {
+        Err(AttestationError::InvalidOpaqueId(field))
     }
-    Ok(())
 }
 
 fn validate_digest(field: &'static str, value: &str) -> Result<(), AttestationError> {
@@ -2160,22 +1917,20 @@ fn is_digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn derive_digest(context: &str, parts: &[&[u8]]) -> String {
     let mut hasher = blake3::Hasher::new_derive_key(context);
     for part in parts {
-        hasher.update(&(part.len() as u64).to_be_bytes());
+        let len = u64::try_from(part.len()).unwrap_or(u64::MAX);
+        hasher.update(&len.to_be_bytes());
         hasher.update(part);
     }
     hasher.finalize().to_hex().to_string()
 }
 
 fn random_disclosure_nonce() -> [u8; 32] {
-    // `Uuid::new_v4` draws from the operating-system random source. Four
-    // independent draws are compressed through a domain-separated BLAKE3 XOF,
-    // avoiding UUID version/variant fixed bits in the resulting nonce.
     let mut hasher = blake3::Hasher::new_derive_key(DISCLOSURE_NONCE_CONTEXT);
     for _ in 0..4 {
         hasher.update(Uuid::new_v4().as_bytes());
@@ -2195,58 +1950,48 @@ fn decode_dsse_base64_bounded(
     encoded: &str,
     maximum_decoded_bytes: usize,
 ) -> Result<Vec<u8>, Base64DecodeError> {
-    // Four Base64 characters encode at most three bytes. Reject before
-    // allocation/decoding, with a small allowance for padding.
     let maximum_encoded = maximum_decoded_bytes
         .checked_add(2)
-        .and_then(|value| value.checked_div(3))
-        .and_then(|value| value.checked_mul(4))
-        .and_then(|value| value.checked_add(4))
+        .and_then(|v| v.checked_div(3))
+        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_add(4))
         .ok_or(Base64DecodeError::TooLarge)?;
     if encoded.len() > maximum_encoded {
         return Err(Base64DecodeError::TooLarge);
     }
-    STANDARD
+    let decoded = STANDARD
         .decode(encoded)
         .or_else(|_| STANDARD_NO_PAD.decode(encoded))
         .or_else(|_| URL_SAFE.decode(encoded))
         .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
-        .map_err(|_| Base64DecodeError::Malformed)
-        .and_then(|decoded| {
-            if decoded.len() > maximum_decoded_bytes {
-                Err(Base64DecodeError::TooLarge)
-            } else {
-                Ok(decoded)
-            }
-        })
+        .map_err(|_| Base64DecodeError::Malformed)?;
+    if decoded.len() > maximum_decoded_bytes {
+        Err(Base64DecodeError::TooLarge)
+    } else {
+        Ok(decoded)
+    }
 }
 
 fn contains_unicode_noncharacter(value: &str) -> bool {
-    value.chars().any(|character| {
-        let code = character as u32;
+    value.chars().any(|ch| {
+        let code = u32::from(ch);
         (0xFDD0..=0xFDEF).contains(&code) || code & 0xFFFF == 0xFFFE || code & 0xFFFF == 0xFFFF
     })
 }
 
-/// Parse JSON while rejecting duplicate object member names. `serde_json`'s
-/// normal `Value` parser uses last-wins semantics, which is unsafe for signed
-/// policy objects even though canonical reserialization would be deterministic.
 fn parse_json_no_duplicates(bytes: &[u8]) -> Result<Value, String> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let value = DuplicateCheckedValue::deserialize(&mut deserializer)
-        .map_err(|error| error.to_string())?
+        .map_err(|e| e.to_string())?
         .0;
-    deserializer.end().map_err(|error| error.to_string())?;
+    deserializer.end().map_err(|e| e.to_string())?;
     Ok(value)
 }
 
 struct DuplicateCheckedValue(Value);
 
 impl<'de> Deserialize<'de> for DuplicateCheckedValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(DuplicateCheckedVisitor)
     }
 }
@@ -2264,31 +2009,22 @@ impl<'de> Visitor<'de> for DuplicateCheckedVisitor {
         Ok(DuplicateCheckedValue(Value::Bool(value)))
     }
 
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
         if value.unsigned_abs() > MAX_SAFE_CHAIN_SEQUENCE {
             return Err(de::Error::custom("integer exceeds the I-JSON safe range"));
         }
         Ok(DuplicateCheckedValue(Value::Number(Number::from(value))))
     }
 
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
         if value > MAX_SAFE_CHAIN_SEQUENCE {
             return Err(de::Error::custom("integer exceeds the I-JSON safe range"));
         }
         Ok(DuplicateCheckedValue(Value::Number(Number::from(value))))
     }
 
-    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        #[expect(
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        #[allow(
             clippy::cast_precision_loss,
             reason = "MAX_SAFE_CHAIN_SEQUENCE (2^53-1) is exact in f64"
         )]
@@ -2301,17 +2037,11 @@ impl<'de> Visitor<'de> for DuplicateCheckedVisitor {
         Ok(DuplicateCheckedValue(Value::Number(number)))
     }
 
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
         self.visit_string(value.to_string())
     }
 
-    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
         if contains_unicode_noncharacter(&value) {
             return Err(de::Error::custom(
                 "Unicode noncharacters are forbidden by policy",
@@ -2323,22 +2053,15 @@ impl<'de> Visitor<'de> for DuplicateCheckedVisitor {
     fn visit_none<E>(self) -> Result<Self::Value, E> {
         Ok(DuplicateCheckedValue(Value::Null))
     }
-
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
         Ok(DuplicateCheckedValue(Value::Null))
     }
 
-    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         DuplicateCheckedValue::deserialize(deserializer)
     }
 
-    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
         let mut values = Vec::new();
         while let Some(value) = sequence.next_element::<DuplicateCheckedValue>()? {
             values.push(value.0);
@@ -2346,10 +2069,7 @@ impl<'de> Visitor<'de> for DuplicateCheckedVisitor {
         Ok(DuplicateCheckedValue(Value::Array(values)))
     }
 
-    fn visit_map<A>(self, mut object: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
+    fn visit_map<A: MapAccess<'de>>(self, mut object: A) -> Result<Self::Value, A::Error> {
         let mut values = Map::new();
         while let Some(key) = object.next_key::<String>()? {
             if contains_unicode_noncharacter(&key) {
@@ -2360,8 +2080,7 @@ impl<'de> Visitor<'de> for DuplicateCheckedVisitor {
             if values.contains_key(&key) {
                 return Err(de::Error::custom(format!("duplicate object key: {key}")));
             }
-            let value = object.next_value::<DuplicateCheckedValue>()?;
-            values.insert(key, value.0);
+            values.insert(key, object.next_value::<DuplicateCheckedValue>()?.0);
         }
         Ok(DuplicateCheckedValue(Value::Object(values)))
     }
@@ -2370,17 +2089,16 @@ impl<'de> Visitor<'de> for DuplicateCheckedVisitor {
 mod normalized_utc {
     use super::{DateTime, Deserialize, Deserializer, SecondsFormat, Utc, de};
 
-    pub fn serialize<S>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    pub fn serialize<S: serde::Serializer>(
+        value: &DateTime<Utc>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&value.to_rfc3339_opts(SecondsFormat::AutoSi, true))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<DateTime<Utc>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<DateTime<Utc>, D::Error> {
         let encoded = String::deserialize(deserializer)?;
         let parsed = DateTime::parse_from_rfc3339(&encoded)
             .map_err(de::Error::custom)?
@@ -2398,25 +2116,19 @@ mod normalized_utc {
 mod decimal_u64 {
     use super::{Deserialize, Deserializer, de};
 
-    #[expect(
+    #[allow(
         clippy::trivially_copy_pass_by_ref,
         reason = "serde(with = decimal_u64) serialize signature requires &u64"
     )]
-    pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    pub fn serialize<S: serde::Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&value.to_string())
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<u64, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
         let encoded = String::deserialize(deserializer)?;
         if encoded.is_empty()
             || (encoded.len() > 1 && encoded.starts_with('0'))
-            || !encoded.bytes().all(|byte| byte.is_ascii_digit())
+            || !encoded.bytes().all(|b| b.is_ascii_digit())
         {
             return Err(de::Error::custom(
                 "sequence must be an unsigned decimal string without leading zeros",

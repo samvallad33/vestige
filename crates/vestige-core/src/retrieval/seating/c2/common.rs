@@ -51,8 +51,7 @@ pub(in crate::retrieval) fn c2_turn_groups(
     hit
 }
 
-/// Query term ids a turn attests from its own content or features. Index
-/// token stats only. Not a group collapse: two terms stay two marks.
+/// Query term ids a turn attests from its own content or features.
 pub(in crate::retrieval) fn c2_term_ids(
     ix: &Index,
     plan: &QueryPlan,
@@ -82,8 +81,7 @@ pub(in crate::retrieval) fn c2_coverage(g_ic: &[f32], hit: &[bool]) -> f32 {
         / total
 }
 
-/// Query groups a turn attests in declarative position: before its terminal question when it
-/// has one, anywhere when it has none. Groups named only inside the question are inquiry.
+/// Query groups a turn attests in declarative position: before its terminal question when it has one, anywhere when it has none.
 pub(in crate::retrieval) fn c2_declarative_groups(
     ix: &Index,
     plan: &QueryPlan,
@@ -117,11 +115,7 @@ pub(in crate::retrieval) fn c2_session_pos(ix: &Index, ti: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// True when the query is a summary request of the form already used by
-/// `summary_hold` in `rank_one`: a summary cue plus a task-under-rules cue,
-/// and not a user-initiative recall cue. Reuses those existing cue lists
-/// (no new word list). Summary questions want the mid-conversation content
-/// that was learned, not a sibling-session opener.
+/// True when the query is a summary request of the form already used by `summary_hold` in `rank_one`: a summary cue plus a task-under-rules cue, and not a user-initiative recall cue.
 pub(in crate::retrieval) fn c2_summary_request(_query: &str) -> bool {
     false
 }
@@ -141,8 +135,7 @@ pub(in crate::retrieval) fn eff_summary_request(query: &str) -> bool {
         || ql.contains("main points")
 }
 
-/// Unique strict maximum. Equal scores are not a sightline: a survey fixes a
-/// point only when one mark is strictly best. Ties return `None`.
+/// Unique strict maximum.
 pub(in crate::retrieval) fn c2_unique_max(
     ids: &[usize],
     score: impl Fn(usize) -> f32,
@@ -179,8 +172,7 @@ pub(in crate::retrieval) fn c2_first_sessions(ix: &Index, list: &[usize], n: usi
     out
 }
 
-/// True when swapping `vs` with `ci` keeps every session that already sat
-/// in the first 5 unique-session slots of the official k.
+/// True when swapping `vs` with `ci` keeps every session that already sat in the first 5 unique-session slots of the official k.
 pub(in crate::retrieval) fn c2_s5_membership_preserved(
     ix: &Index,
     list: &[usize],
@@ -194,9 +186,7 @@ pub(in crate::retrieval) fn c2_s5_membership_preserved(
     before.iter().all(|s| after.contains(s))
 }
 
-/// True when replacing official-k slot `vs` with `cand` (a turn not already
-/// in the list) keeps every session that already sat in the first 5
-/// unique-session slots of the official k.
+/// True when replacing official-k slot `vs` with `cand` (a turn not already in the list) keeps every session that already sat in the first 5 unique-session slots of the official k.
 pub(in crate::retrieval) fn c2_s5_replace_preserved(
     ix: &Index,
     list: &[usize],
@@ -213,31 +203,14 @@ pub(in crate::retrieval) fn c2_s5_replace_preserved(
     before.iter().all(|s| after.contains(s))
 }
 
-/// Queried-speaker first-in-session seat. In a named-speaker dialogue,
-/// an unmentioned speaker at slot 1 yields to a turn already in the
-/// top 5 by a speaker the query names, when that turn is that
-/// speaker's first utterance in its session. Top-5 membership never
-/// changes. Distinct from the adjacent seats (#15 next, #16 previous
-/// statement, #18 question-head previous): the cut is first-in-session,
-/// not adjacency, so a named speaker's opening turn already retrieved
-/// in the top 5 can take slot 1 even when it is not the previous or
-/// next turn. A later turn by the same speaker does not fire. No new
-/// ratio; first-in-session is the cut. The same mention, conjunction,
-/// WH-person, preference, temporal, and summary cuts apply as #15–#18.
-/// Does not fire on user/assistant chats. Invoked after the
-/// gatekeeper and after #19–#21, so it sees the official
-/// post-gatekeeper top 5. A pre-RSB pass would reseat a
-/// first-in-session turn that the gatekeeper later leaves outside
-/// the top 5. Later post-gatekeeper C2 seats may still run after
-/// this pass.
+/// Queried-speaker first-in-session seat.
 pub(in crate::retrieval) fn c2_first_same_speaker(ix: &Index, ti: usize) -> Option<usize> {
     let members = ix.session_turns.get(ix.turns[ti].session)?;
     let sp = ix.turns[ti].speaker.as_str();
     members.iter().copied().find(|&m| ix.turns[m].speaker == sp)
 }
 
-/// Surface anchors: lexical content-group labels. Stems, hypernyms, and
-/// entity-phrase ids are not anchors. The label's own vocab id is the mark.
+/// Surface anchors: lexical content-group labels.
 pub(in crate::retrieval) fn c2_surface_anchor_ids(ix: &Index, plan: &QueryPlan) -> Vec<u32> {
     let mut ids = Vec::new();
     let mut seen: DetHashSet<u32> = DetHashSet::default();
@@ -255,8 +228,7 @@ pub(in crate::retrieval) fn c2_surface_anchor_ids(ix: &Index, plan: &QueryPlan) 
     ids
 }
 
-/// Pool the replay dump writes: seated turns first, then scene-descending
-/// turns with a positive scene score, capped at 50.
+/// Pool the replay dump writes: seated turns first, then scene-descending turns with a positive scene score, capped at 50.
 pub(in crate::retrieval) fn c2_dump_pool(
     ix: &Index,
     list: &[usize],
@@ -297,9 +269,7 @@ pub(in crate::retrieval) fn c2_term_surface<'a>(ix: &'a Index, id: u32) -> &'a s
         .unwrap_or(raw)
 }
 
-/// True when one of the policy turn's stored content terms and a query focal
-/// term differ only by a closed inflectional suffix. Orthographic shape, not
-/// a domain list. `date` does not meet `deadline`.
+/// True when one of the policy turn's stored content terms and a query focal term differ only by a closed inflectional suffix.
 pub(in crate::retrieval) fn c2_policy_inflects_query(
     ix: &Index,
     ti: usize,
@@ -312,24 +282,7 @@ pub(in crate::retrieval) fn c2_policy_inflects_query(
         let Some(rest) = longer.strip_prefix(shorter) else {
             return false;
         };
-        matches!(
-            rest,
-            "" | "s"
-                | "es"
-                | "ed"
-                | "ing"
-                | "ings"
-                | "er"
-                | "ers"
-                | "ly"
-                | "al"
-                | "ment"
-                | "ments"
-                | "tion"
-                | "tions"
-                | "ation"
-                | "ations"
-        )
+        in_closed_set_1(rest)
     }
     ix.turns[ti].seq.iter().any(|&(raw, _)| {
         let term = c2_term_surface(ix, raw);
@@ -342,4 +295,29 @@ pub(in crate::retrieval) fn c2_policy_inflects_query(
             }
         })
     })
+}
+
+#[inline]
+pub(in crate::retrieval) fn c2_skip_base(
+    plan: &QueryPlan,
+    query: &str,
+    list: &[usize],
+    min_len: usize,
+    skip_person: bool,
+) -> bool {
+    list.len() < min_len
+        || c2_text_preference(query)
+        || plan.intent.temporal
+        || c2_summary_request(query)
+        || (skip_person && (wh_slots(query) & WH_PERSON) != 0)
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "", "al", "ation", "ations", "ed", "er", "ers", "es", "ing", "ings", "ly", "ment", "ments",
+        "s", "tion", "tions",
+    ];
+    S.binary_search(&k.as_ref()).is_ok()
 }

@@ -2,11 +2,7 @@
 
 use crate::retrieval::*;
 
-/// Slot-1 Assertion & Exact-Superset Promotion (`0..5` membership 100% invariant):
-/// When `list[0]` in a user/assistant dialogue (`!c2_named_session`) was hoisted by
-/// opener/elaboration heuristics despite having strictly weaker exact query-group coverage
-/// and strictly lower `t_own` than a same-session user declarative in `list[1..5]`,
-/// or when `list[0]` is a zero-exact-match assistant filler, swap `0` and `best_slot`.
+/// Slot-1 Assertion & Exact-Superset Promotion (`0..5` membership 100% invariant): When `list[0]` in a user/assistant dialogue (`!c2_named_session`) was hoisted by opener/elaboration heuristics despite having strictly weaker exact query-group coverage and strictly lower `t_own` than a same-session user declarative in `list[1..5]`, or when `list[0]` is a zero-exact-match assistant filler, swap `0` and `best_slot`.
 pub(in crate::retrieval) fn apply_assertion_and_superset_slot1_promotion(
     ix: &Index,
     plan: &QueryPlan,
@@ -34,9 +30,7 @@ pub(in crate::retrieval) fn apply_assertion_and_superset_slot1_promotion(
     let head_pos = turn_pos(ix, head);
 
     let window = list.len().min(5);
-    // Assistant-attribution mode: when Slot 0 is a `field == 0` user prompt/question and a nearby
-    // same-session substantive `field == 1` assistant answer sits in Slots 1..5 (`|pos| <= 2`),
-    // promote the assistant answer turn to Slot 0 (`0..5` membership invariant).
+    // Assistant-attribution mode: when Slot 0 is a `field == 0` user prompt/question and a nearby same-session substantive `field == 1` assistant answer sits in Slots 1..5 (`|pos| <= 2`), promote the assistant answer turn to Slot 0 (`0..5` membership invariant).
     if eff_it.assistant_attribution {
         if head_t.field == 0 {
             let mut best_asst: Option<(usize, u32, f32)> = None;
@@ -110,8 +104,7 @@ pub(in crate::retrieval) fn apply_assertion_and_superset_slot1_promotion(
             _ => false,
         };
 
-        // 1. Assistant turn at Slot 0 yields to same-session user declarative assertion
-        //    covering all exact groups of Slot 0.
+        // 1. Assistant turn at Slot 0 yields to same-session user declarative assertion covering all exact groups of Slot 0.
         let asst_yields = head_t.field == 1
             && cand_exact != 0
             && (cand_exact & head_exact) == head_exact
@@ -132,8 +125,7 @@ pub(in crate::retrieval) fn apply_assertion_and_superset_slot1_promotion(
             && (cand_exact & head_exact) == head_exact
             && cand_own >= 0.90 * head_own
             && cand_sc >= 0.80 * head_sc;
-        // 4. Equal-bitmask user declarative tie: promote entity-richer, higher own-score,
-        //    or substantive later assertion over casual pos-0 opener framing.
+        // 4. Equal-bitmask user declarative tie: promote entity-richer, higher own-score, or substantive later assertion over casual pos-0 opener framing.
         let eq_mask_better = head_t.field == 0
             && cand_exact == head_exact
             && cand_exact != 0
@@ -149,10 +141,7 @@ pub(in crate::retrieval) fn apply_assertion_and_superset_slot1_promotion(
                     && cand_t.content.len() > head_t.content.len()
                     && cand_own >= 0.96 * head_own)
                 || cand_own > 1.03 * head_own);
-        // 5. Self-Payload vs. Carried-Echo Contrast (`|pos(r1) - pos(r2)| <= 2`):
-        //    When Slot 0 won via neighbor carry (`t_own[r1] < 0.85 * t_own[r2]` or 0 clean slot entities
-        //    while nearby declarative `r2` covers `>= r1` exact groups and carries clean slot entities),
-        //    yield Slot 0 to the originating payload turn `r2`.
+        // 5. Self-Payload vs. Carried-Echo Contrast (`|pos(r1) - pos(r2)| <= 2`): When Slot 0 won via neighbor carry (`t_own[r1] < 0.85 * t_own[r2]` or 0 clean slot entities while nearby declarative `r2` covers `>= r1` exact groups and carries clean slot entities), yield Slot 0 to the originating payload turn `r2`.
         let self_payload_wins = near_dyad
             && !head_t.is_standing_policy
             && cand_exact != 0
@@ -181,11 +170,7 @@ pub(in crate::retrieval) fn apply_assertion_and_superset_slot1_promotion(
     }
 }
 
-/// Speaker-Subject Alignment at Slot 0 for Named-Speaker Dialogues:
-/// When the query names a single subject speaker `S` (not conjoined and not `WH_PERSON`),
-/// if Slot 0 is spoken by a different speaker NOT named in the query (conversational mirror)
-/// while a declarative turn in `list[1..]` is spoken by `S` and covers equal/higher exact
-/// non-speaker groups with strong lexical grounding, promote `S`'s turn to Slot 0.
+/// Speaker-Subject Alignment at Slot 0 for Named-Speaker Dialogues: When the query names a single subject speaker `S` (not conjoined and not `WH_PERSON`), if Slot 0 is spoken by a different speaker NOT named in the query (conversational mirror) while a declarative turn in `list[1..]` is spoken by `S` and covers equal/higher exact non-speaker groups with strong lexical grounding, promote `S`'s turn to Slot 0.
 pub(in crate::retrieval) fn apply_speaker_subject_slot0_promotion(
     ix: &Index,
     plan: &QueryPlan,
@@ -215,10 +200,7 @@ pub(in crate::retrieval) fn apply_speaker_subject_slot0_promotion(
                 .values()
                 .any(|full| full.eq_ignore_ascii_case(sp))
     };
-    // Partner Question -> Queried-Speaker Answer Handoff across Top-4 (including Temporal queries!):
-    // Whenever a question turn `q_ti` in `list[0..4]` is spoken by Partner A and `q_ti + 1` in the
-    // same session is Speaker B's declarative answer (where the query asks about Speaker B),
-    // seat `q_ti + 1` directly ahead of `q_ti` (so Slot 0 question hands Rank 1 to the actual answer!).
+    // Partner Question -> Queried-Speaker Answer Handoff across Top-4 (including Temporal queries!): Whenever a question turn `q_ti` in `list[0..4]` is spoken by Partner A and `q_ti + 1` in the same session is Speaker B's declarative answer (where the query asks about Speaker B), seat `q_ti + 1` directly ahead of `q_ti` (so Slot 0 question hands Rank 1 to the actual answer!).
     for q_slot in 0..list.len().min(4) {
         let q_ti = list[q_slot];
         if ix.turns[q_ti].is_question
@@ -255,9 +237,7 @@ pub(in crate::retrieval) fn apply_speaker_subject_slot0_promotion(
     }
     let head0 = list[0];
     let head_sp = ix.turns[head0].speaker.as_str();
-    // Multi-Hop & Named-Dialogue 5:4 Witness Margin Swap for Ranks 2..5 -> Rank 1:
-    // Even when `head0` shares the queried speaker, if `head0` is a question or a Rank 2..5
-    // same-speaker declarative strictly covers more non-speaker query groups within 5:4 scene margin, promote it!
+    // Multi-Hop & Named-Dialogue 5:4 Witness Margin Swap for Ranks 2..5 -> Rank 1: Even when `head0` shares the queried speaker, if `head0` is a question or a Rank 2..5 same-speaker declarative strictly covers more non-speaker query groups within 5:4 scene margin, promote it!
     let mut non_sp_mask_early = 0u64;
     for (g_idx, g_name) in plan.groups.iter().take(64).enumerate() {
         if !ix
@@ -327,9 +307,7 @@ pub(in crate::retrieval) fn apply_speaker_subject_slot0_promotion(
     }
     let head_non_sp = t_exact_mask.get(head0).copied().unwrap_or(0) & non_sp_mask;
 
-    // Adversarial Presupposition Shield: if `head0` (declarative Partner B) is the sole
-    // witness of a rare non-speaker query group (`df <= 8`) absent from all turns of the
-    // queried speaker and exceeds max queried-speaker `t_own` IC by >= 0.5, preserve `head0`.
+    // Adversarial Presupposition Shield: if `head0` (declarative Partner B) is the sole witness of a rare non-speaker query group (`df <= 8`) absent from all turns of the queried speaker and exceeds max queried-speaker `t_own` IC by >= 0.5, preserve `head0`.
     let mut rare_non_sp_mask = 0u64;
     let nt_u32 = ix.turns.len().max(1) as u32;
     for qt in &plan.terms {

@@ -1,73 +1,45 @@
-//! # Causal Walk — MCP tool
-//!
-//! The successor to `backfill`: investigate a failure from EXPLICIT start
-//! points (failing test, stack frame, CI run, logged write, version range)
-//! through exact mechanism edges to the change records behind it. Candidates
-//! are investigation hypotheses, not proven causes. On the legacy engine the
-//! default preview persists nothing and explicit `promote=true` records
-//! `evidence_of` trail edges through the existing `save_connection` surface; a
-//! recorded walk has no inferred trail, so it reports promote as a no-op.
-//!
-//! On a Strata log the walk is a bounded backward BFS over recorded causal
-//! edges only. `stack_frame` (`path:line`) and `failing_test` (a test file
-//! path) resolve to `file:` anchors `ingest_repo` recorded, by exact path,
-//! then a `/`-bounded suffix of at least two components, then blame of the
-//! line at the failure revision. A registry or vendor path that names
-//! `crate-version` resolves to the `pkg:` anchor of that exact version, and
-//! a lockfile bump is reached from that anchor. That path resolver is the
-//! one walk start resolver. `vestige connect` and auto-connect still join
-//! memories on byte-exact identities; they do not resolve frames.
-//! `node_id` names the failure memory. `ci_run` does not resolve by name.
-//! `version_range` bounds candidates with `git rev-list --first-parent` and
-//! is not a name search. Shared names are not edges. A child of a visited
-//! commit that `corrects` an older commit contributes that older commit. A
-//! recorded `corrects` edge whose target is an ancestor of the failure
-//! revision contributes that target too, including when the revert sits on
-//! another branch.
-//!
-//! ## One `touched` edge per path
-//!
-//! `derived_from`, `evidence_of`, `closed_by` and `corrects` are lineage: a
-//! writer declared that one record came from, evidences, closed or corrected
-//! another, and a chain of them is a chain of declarations. `touched` is
-//! weaker. It records that two memories name the same exact thing (it is
-//! what `vestige connect` and the ingest-time auto-connect write), and
-//! naming the same thing is not transitive. A path therefore follows lineage
-//! freely, up to the depth bound, and at most one `touched` edge. A walk
-//! that starts at a `file:` or `pkg:` anchor uses that one edge to reach the
-//! commits ingest recorded against it; further hops from those commits are
-//! lineage. The `touched` edges the walk saw and did not follow, and the
-//! memories that lie only behind them, are counted in `not_followed`.
-//!
-//! ## Order
-//!
-//! When a frame, a package anchor, or a failure revision resolved, candidates
-//! are ordered by recorded structure: reverted after the failure, blame of
-//! the line, the failing hunk, depth, edge kind (`corrects`, then `touched`,
-//! then `derived_from`), the time gap to the failure, then id. Otherwise
-//! they are ordered by depth, then by how many distinct exact identities
-//! each shares with the start (`auto_connect::extract_identities`: tag,
-//! path, commit, issue, url; byte-exact, never words), then by how rare
-//! those identities are, then by id. Every candidate still carries the
-//! identities it shares (`joined_on`). A hub tag is listed apart and not
-//! counted. The order arranges hypotheses; it proves nothing.
+//! `causal_walk` MCP tool — bounded backward BFS over recorded causal edges,
+//! plus dispatch for `fence`, `prove`, `why_not`, and `ablate`.
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::auto_connect::{self, Identity, IdentityKind, RankedCandidate};
-use vestige_core::Storage;
 use vestige_core::advanced::causal_walk::{
     self as core_causal_walk, CausalWalkRequest, StartPoint, persist_evidence_edges, walk_storage,
 };
+use vestige_core::{ConnectionRecord, IngestInput, KnowledgeNode, Storage};
 
-/// The optional `node_id` every start-point variant accepts.
+const CAUSAL_LINKS: &[&str] = &[
+    "closed_by",
+    "corrects",
+    "derived_from",
+    "evidence_of",
+    "touched",
+];
+const MAX_DEPTH: u32 = 8;
+const CO_TOUCH: &str = "touched";
+const DEFAULT_SCAN_LIMIT: i32 = 25;
+const NOT_FOLLOWED_LISTED: usize = 10;
+const NOT_FOLLOWED_REASON: &str = "a touched edge records that two memories name the same exact thing, which does not carry over a second step, so a path follows at most one touched edge; these edges lead on from memories already reached over one";
+const RANK_ORDER: &str = "depth, then distinct exact identities shared with the start (more first), then rarer identities first (fewer carriers in the scope), then id; hub tags are not counted";
+const STRUCTURAL_RANK_ORDER: &str = "structural: reverted after the failure, then blame of the reported line, then the failing hunk, then depth, then edge kind (corrects, then touched, then derived_from), then the time gap to the failure, then id";
+const HOOK_INJECTED_WALK_KEYS: &[&str] = &[
+    "scan_limit",
+    "scanLimit",
+    "detail_level",
+    "detailLevel",
+    "limit",
+];
+
+type IdentityRank = (Reverse<usize>, Vec<usize>);
+
 fn symptom_node_id() -> Value {
     json!({
         "type": "string",
@@ -79,53 +51,18 @@ pub fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["walk", "fence", "prove"],
-                "default": "walk",
-                "description": "'walk' follows recorded causal edges backward. 'fence' runs forward Chesterton's Fence pre-edit blame+Strata guard check. 'prove' bundles signed Reflex test witnesses."
-            },
-            "from_handle": {
-                "type": "string",
-                "description": "For walk/why_not: exact memory ID, or an exact handle such as commit:<sha>."
-            },
-            "expected_id": {
-                "type": "string",
-                "description": "For why_not: exact memory ID or handle that did not appear in the walk."
-            },
-            "targets": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "For fence: repo-relative target paths or path:start-end ranges (e.g. ['src/auth.rs:10-40']) to check BEFORE editing."
-            },
-            "proposed_diff": {
-                "type": "string",
-                "description": "For fence: optional unified diff to hash with `git patch-id --stable` against reverted/rejected commit tombstones."
-            },
-            "check_working_tree": {
-                "type": "boolean",
-                "default": true,
-                "description": "For fence: when proposed_diff is omitted, hash `git diff HEAD` against reverted/rejected tombstones."
-            },
-            "oracle_cmd": {
-                "type": "string",
-                "description": "For ablate: deterministic command that must FAIL on commit^ and PASS on commit for Halpern-Pearl hunk ablation."
-            },
-            "max_hunks": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 32,
-                "default": 16,
-                "description": "For ablate: maximum hunks to counterfactually ablate."
-            },
+            "action": { "type": "string", "enum": ["walk", "fence", "prove"], "default": "walk", "description": "'walk' follows recorded causal edges backward. 'fence' runs forward Chesterton's Fence pre-edit blame+Strata guard check. 'prove' bundles signed Reflex test witnesses." },
+            "from_handle": { "type": "string", "description": "For walk/why_not: exact memory ID, or an exact handle such as commit:<sha>." },
+            "expected_id": { "type": "string", "description": "For why_not: exact memory ID or handle that did not appear in the walk." },
+            "targets": { "type": "array", "items": {"type": "string"}, "description": "For fence: repo-relative target paths or path:start-end ranges (e.g. ['src/auth.rs:10-40']) to check BEFORE editing." },
+            "proposed_diff": { "type": "string", "description": "For fence: optional unified diff to hash with `git patch-id --stable` against reverted/rejected commit tombstones." },
+            "check_working_tree": { "type": "boolean", "default": true, "description": "For fence: when proposed_diff is omitted, hash `git diff HEAD` against reverted/rejected tombstones." },
+            "oracle_cmd": { "type": "string", "description": "For ablate: deterministic command that must FAIL on commit^ and PASS on commit for Halpern-Pearl hunk ablation." },
+            "max_hunks": { "type": "integer", "minimum": 1, "maximum": 32, "default": 16, "description": "For ablate: maximum hunks to counterfactually ablate." },
             "commit": {"type":"string", "description":"For prove/ablate: commit/ref (default HEAD)."},
             "repoPath": {"type":"string", "description":"For prove/fence/ablate: absolute git checkout path."},
             "out": {"type":"string", "enum":["file","notes","both","none"], "description":"For prove: proof artifact destination; file is the default."},
-            "scope": {
-                "type": "string",
-                "default": "user",
-                "description": "Exact project namespace to walk. Defaults to user; cross-project inference is not performed."
-            },
+            "scope": { "type": "string", "default": "user", "description": "Exact project namespace to walk. Defaults to user; cross-project inference is not performed." },
             "start_points": {
                 "type": "array",
                 "minItems": 1,
@@ -181,31 +118,13 @@ pub fn schema() -> Value {
                     ]
                 }
             },
-            "lookback_days": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 365,
-                "default": 30,
-                "description": "How far back before the failure anchor suspects may lie."
-            },
-            "promote": {
-                "type": "boolean",
-                "default": false,
-                "description": "Legacy engine only: explicitly persist evidence_of trail edges after review. Default false: preview only, no graph mutation. Promotion does not verify causality. A Strata walk follows recorded edges only and records nothing."
-            },
-            "scan_limit": {
-                "type": "integer",
-                "minimum": 10,
-                "maximum": 5000,
-                "default": 25,
-                "description": "Max records scanned in the scope."
-            }
+            "lookback_days": { "type": "integer", "minimum": 1, "maximum": 365, "default": 30, "description": "How far back before the failure anchor suspects may lie." },
+            "promote": { "type": "boolean", "default": false, "description": "Legacy engine only: explicitly persist evidence_of trail edges after review. Default false: preview only, no graph mutation. Promotion does not verify causality. A Strata walk follows recorded edges only and records nothing." },
+            "scan_limit": { "type": "integer", "minimum": 10, "maximum": 5000, "default": 25, "description": "Max records scanned in the scope." }
         }
     })
 }
 
-// Sibling tools take camelCase (`repoPath`, `memoryId`), so a client that
-// guesses `startPoints` must not have its start points silently ignored.
 #[derive(Deserialize, Default)]
 struct Args {
     scope: Option<String>,
@@ -216,41 +135,21 @@ struct Args {
     promote: Option<bool>,
     #[serde(alias = "scanLimit")]
     scan_limit: Option<i32>,
-    /// Strata start. The advertised handle is `start_points` `logged_write`.
     #[serde(default, alias = "nodeId")]
     node_id: Option<String>,
     #[serde(default)]
     node: Option<String>,
     #[serde(default, alias = "loggedWrite")]
     logged_write: Option<String>,
-    /// Unified v6.2 fields
     #[serde(default, alias = "fromHandle")]
     from_handle: Option<String>,
 }
-
-/// Recorded causal vocabulary.
-///
-/// `corrects` is included so a git revert (source = revert, target = reverted)
-/// is an upstream edge. The same kind also stores a lesson as source = earlier.
-const CAUSAL_LINKS: &[&str] = &[
-    "closed_by",
-    "corrects",
-    "derived_from",
-    "evidence_of",
-    "touched",
-];
-const MAX_DEPTH: u32 = 8;
-/// The co-touch kind: two memories name the same thing. Followed at most once
-/// on a path (see the module docs).
-const CO_TOUCH: &str = "touched";
 
 struct Reached {
     id: String,
     depth: u32,
     path: Vec<Hop>,
-    /// The start node `path` begins at.
     start: String,
-    /// The start nodes whose walk reached this node (filled when walks merge).
     from: Vec<String>,
 }
 
@@ -260,23 +159,6 @@ struct Hop {
     target_id: String,
     link_type: String,
 }
-
-/// Records a walk scans when the caller sets no `scan_limit`: the strongest
-/// causes come first and a truncated walk says so.
-const DEFAULT_SCAN_LIMIT: i32 = 25;
-
-/// Walk-only defaults that PreToolUse Call Coach / Reflex hooks may inject into
-/// `causal_walk` arguments before dispatch. Stripped only when forwarding
-/// `action="prove"` to `receipt::execute` (whose `ReceiptArgs` enforces
-/// `#[serde(deny_unknown_fields)]`), while genuinely unknown keys still fail
-/// closed.
-const HOOK_INJECTED_WALK_KEYS: &[&str] = &[
-    "scan_limit",
-    "scanLimit",
-    "detail_level",
-    "detailLevel",
-    "limit",
-];
 
 fn strip_hook_injected_walk_defaults(args: Option<Value>) -> Option<Value> {
     args.map(|mut value| {
@@ -298,11 +180,10 @@ pub async fn execute_with_authority(
     args: Option<Value>,
     is_control_plane: bool,
 ) -> Result<Value, String> {
-    // Check action
     let action = args
         .as_ref()
         .and_then(|a| a.get("action"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("walk");
 
     if !is_control_plane && !matches!(action, "walk" | "fence" | "prove") {
@@ -347,27 +228,16 @@ pub async fn execute_with_authority(
             }
         }
     }
-    if action == "prove" {
-        // Use the actual proof contract and result verbatim. The receipt
-        // handler validates the absolute repository path and output selector,
-        // runs blocking Git work off the async worker, and reports unwitnessed
-        // or failed claims without manufacturing a VERIFIED status.
-        // Strip hook-injected walk-only defaults (`scan_limit`, `detail_level`,
-        // `limit`) so PreToolUse Call Coach rewrites never trip `ReceiptArgs`'s
-        // `#[serde(deny_unknown_fields)]`, while genuinely unknown keys still
-        // fail closed inside `receipt::execute`.
-        let cleaned_args = strip_hook_injected_walk_defaults(args);
-        return super::receipt::execute(storage, cleaned_args).await;
+    match action {
+        "prove" => {
+            return super::receipt::execute(storage, strip_hook_injected_walk_defaults(args)).await;
+        }
+        "fence" => return super::causal_frontier::execute_fence(storage, args).await,
+        "why_not" => return super::causal_frontier::execute_why_not(storage, args).await,
+        "ablate" => return super::causal_frontier::execute_ablate(args).await,
+        _ => {}
     }
-    if action == "fence" {
-        return super::causal_frontier::execute_fence(storage, args).await;
-    }
-    if action == "why_not" {
-        return super::causal_frontier::execute_why_not(storage, args).await;
-    }
-    if action == "ablate" {
-        return super::causal_frontier::execute_ablate(args).await;
-    }
+
     if let Some(raw) = args.as_ref() {
         for field in ["repo", "repoPath", "commit", "out"] {
             if raw.get(field).is_some() {
@@ -380,10 +250,7 @@ pub async fn execute_with_authority(
 
     if crate::strata_memory::is_strata_backend(storage.as_ref()) {
         let mut result = recorded_backward_walk(storage, args.clone())?;
-        // Enrich backward walk with deterministic frontier analytics (diverse why-provenance,
-        // multi-commit interaction pairs, zombie oscillations, trust floor audit, env drift).
         super::causal_frontier::enrich_walk_response(storage.as_ref(), &mut result);
-        // Attach forgotten lessons if any lesson retrievability is low (< 0.5)
         if let Ok(forgotten) = super::forgotten_lesson::execute(storage, args).await
             && let Some(res_obj) = result.as_object_mut()
             && let Some(lessons) = forgotten
@@ -394,12 +261,11 @@ pub async fn execute_with_authority(
         }
         return Ok(result);
     }
+
     let args: Args = match args {
         Some(v) => serde_json::from_value(v).map_err(|e| e.to_string())?,
         None => Args::default(),
     };
-    // Clamp numeric inputs to the documented schema bounds (the dispatch
-    // layer does not enforce JSON-schema min/max).
     let lookback = args
         .lookback_days
         .unwrap_or(core_causal_walk::DEFAULT_LOOKBACK_DAYS)
@@ -409,14 +275,11 @@ pub async fn execute_with_authority(
         .scan_limit
         .unwrap_or(DEFAULT_SCAN_LIMIT)
         .clamp(10, 5000);
-
     let scope = args.scope.as_deref().unwrap_or("user").trim();
     if scope.is_empty() {
         return Err("scope must not be empty".into());
     }
 
-    // No start point (or an empty list) is a needs_report, never a guess and
-    // never an error: the core walk handles that refusal.
     let request = CausalWalkRequest {
         scope: scope.to_string(),
         start_points: args.start_points.unwrap_or_default(),
@@ -424,18 +287,16 @@ pub async fn execute_with_authority(
         scan_limit,
     };
     let result = walk_storage(&**storage, &request)?;
-
-    // content previews for causes + rejections (bounded pool, same scope)
-    let contents: std::collections::HashMap<String, String> = storage
+    let contents: HashMap<String, String> = storage
         .get_all_nodes_in_scope(scope, scan_limit, 0)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .map(|n| (n.id.clone(), n.content))
+        .map(|n| (n.id, n.content))
         .collect();
     let preview_of = |id: &str| -> String {
         contents
             .get(id)
-            .map_or_default(|c| c.chars().take(140).collect::<String>())
+            .map_or_default(|c| c.chars().take(140).collect())
     };
 
     let mut causes: Vec<Value> = Vec::with_capacity(result.causes.len());
@@ -451,20 +312,17 @@ pub async fn execute_with_authority(
         causes.push(v);
     }
 
-    // Persist trail edges ONLY on explicit promote.
     let (edges_persisted, edge_list) = if promote && !result.causes.is_empty() {
         let written = persist_evidence_edges(&**storage, &result)?;
         (written.len(), written)
     } else {
         (0, vec![])
     };
-
     let needs_report = result
         .needs_report
         .as_ref()
         .map(|nr| serde_json::to_value(nr).map_err(|e| e.to_string()))
         .transpose()?;
-
     let headline = if result.causes.is_empty() {
         "The walk refused: no anchored records from the given start points. See needs_report."
             .to_string()
@@ -500,15 +358,39 @@ pub async fn execute_with_authority(
     }))
 }
 
-/// The original id a duplicate echo points at (`duplicate of <id>` on its
-/// first line, tagged `duplicate`), or `None` for any other memory.
-fn duplicate_echo_original(node: &vestige_core::KnowledgeNode) -> Option<String> {
+fn duplicate_echo_original(node: &KnowledgeNode) -> Option<String> {
     if !node.tags.iter().any(|t| t == "duplicate") {
         return None;
     }
-    let first = node.content.lines().next()?;
-    let id = first.strip_prefix("duplicate of ")?.trim();
+    let id = node
+        .content
+        .lines()
+        .next()?
+        .strip_prefix("duplicate of ")?
+        .trim();
     (!id.is_empty() && id != node.id).then(|| id.to_string())
+}
+
+fn newest_original_node_id(
+    storage: &Storage,
+    ids: &[String],
+    scope_filter: Option<&str>,
+) -> Option<String> {
+    let mut found: Vec<KnowledgeNode> = ids
+        .iter()
+        .filter_map(|id| storage.get_node(id).ok().flatten())
+        .map(|node| {
+            duplicate_echo_original(&node)
+                .and_then(|orig| storage.get_node(&orig).ok().flatten())
+                .unwrap_or(node)
+        })
+        .filter(|node| match scope_filter {
+            Some(scope) => in_scope(storage, &node.id, scope).unwrap_or(false),
+            None => true,
+        })
+        .collect();
+    found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+    found.first().map(|n| n.id.clone())
 }
 
 pub(crate) fn recorded_backward_walk(
@@ -519,8 +401,6 @@ pub(crate) fn recorded_backward_walk(
         Some(value) => serde_json::from_value(value).map_err(|err| err.to_string())?,
         None => Args::default(),
     };
-    // `from_handle` may be an exact handle such as `commit:<sha>`: resolve it
-    // to the newest memory that carries it. An id is used as given.
     if let Some(handle) = args
         .from_handle
         .as_deref()
@@ -529,8 +409,6 @@ pub(crate) fn recorded_backward_walk(
         .map(str::to_string)
         && storage.get_node(&handle).ok().flatten().is_none()
     {
-        // A re-saved identical memory leaves a duplicate echo that carries the
-        // same tags; walk from the original it points at, not from the echo.
         let resolved_direct = storage.resolve_handle(&handle);
         let ids = if !resolved_direct.ids.is_empty() {
             resolved_direct.ids
@@ -538,23 +416,14 @@ pub(crate) fn recorded_backward_walk(
             && !handle.chars().any(char::is_whitespace)
             && (handle.contains('/') || handle.contains('\\') || handle.contains('.'))
         {
-            let norm = normalize_path(&handle);
-            storage.resolve_handle(&format!("file:{norm}")).ids
+            storage
+                .resolve_handle(&format!("file:{}", normalize_path(&handle)))
+                .ids
         } else {
             resolved_direct.ids
         };
-        let mut found: Vec<vestige_core::KnowledgeNode> = ids
-            .iter()
-            .filter_map(|id| storage.get_node(id).ok().flatten())
-            .map(|node| {
-                duplicate_echo_original(&node)
-                    .and_then(|orig| storage.get_node(&orig).ok().flatten())
-                    .unwrap_or(node)
-            })
-            .collect();
-        found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-        if let Some(node) = found.first() {
-            args.from_handle = Some(node.id.clone());
+        if let Some(id) = newest_original_node_id(storage.as_ref(), &ids, None) {
+            args.from_handle = Some(id);
         }
     }
     let scope = args.scope.as_deref().unwrap_or("user").trim();
@@ -571,8 +440,6 @@ pub(crate) fn recorded_backward_walk(
     let mut rows = start_rows(&args);
     let mut starts = classify_starts(storage, scope, &mut rows)?;
     let git = resolve_git_frames(storage, scope, &starts, &mut rows)?;
-    // If `stack_frame` or `failing_test` named a repo-relative path that has no `ingest_repo`
-    // file-anchor edge yet, fall back to exact `file:<norm>` memory tags recorded by `remember(files=[...])`.
     for row in &mut rows {
         if row.status != "unresolved" {
             continue;
@@ -585,22 +452,11 @@ pub(crate) fn recorded_backward_walk(
             continue;
         }
         let ids = storage.resolve_handle(&format!("file:{norm}")).ids;
-        let mut found: Vec<vestige_core::KnowledgeNode> = ids
-            .iter()
-            .filter_map(|id| storage.get_node(id).ok().flatten())
-            .map(|node| {
-                duplicate_echo_original(&node)
-                    .and_then(|orig| storage.get_node(&orig).ok().flatten())
-                    .unwrap_or(node)
-            })
-            .filter(|node| in_scope(storage.as_ref(), &node.id, scope).unwrap_or(false))
-            .collect();
-        found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-        if let Some(node) = found.first() {
-            if !starts.contains(&node.id) {
-                starts.push(node.id.clone());
+        if let Some(id) = newest_original_node_id(storage.as_ref(), &ids, Some(scope)) {
+            if !starts.contains(&id) {
+                starts.push(id.clone());
             }
-            row.node_id = Some(node.id.clone());
+            row.node_id = Some(id);
             row.status = "walked";
             row.reason = None;
         }
@@ -612,8 +468,6 @@ pub(crate) fn recorded_backward_walk(
     };
     if starts.is_empty() && git.anchors.is_empty() {
         let needs_report = refusal(scope, &rows);
-        // A version range is a bound, not a start. Report whether the local
-        // rev-list resolved even when nothing was walked.
         let mut nodes = Vec::new();
         let mut causes = Vec::new();
         let range = apply_version_range(
@@ -655,17 +509,12 @@ pub(crate) fn recorded_backward_walk(
         walks.push((start.clone(), walked.reached));
     }
     let (mut nodes, mut causes) = merge_walks(&walks);
-    // An edge one start did not follow hides nothing if another start's walk
-    // reached the memory behind it.
     let reached: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
     held.retain(|edge| !reached.contains(edge.upstream.as_str()));
     let ancestry_note = extend_revert_ancestry(storage, scope, &git, &mut nodes, &mut causes);
     let reached_after: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
     held.retain(|edge| !reached_after.contains(edge.upstream.as_str()));
     let held_shared = shared_on(storage, &held);
-    // Structural rank applies when a frame, a package anchor, or the failure
-    // revision resolved. Identity rank is the order otherwise. The identities
-    // each cause shares are attached either way.
     let structural = git.active;
     let structure = if structural {
         let admissible: HashSet<String> = causes
@@ -698,8 +547,6 @@ pub(crate) fn recorded_backward_walk(
     }
     let kept: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
     causes.retain(|node| kept.contains(node.id.as_str()));
-    // One read of the scope counts the carriers of everything reported: the
-    // starts' identities and the ones the unfollowed edges rest on.
     let also_counted: BTreeSet<Identity> = held_shared.iter().flatten().cloned().collect();
     let ranking = rank_causes(storage, scope, &mut causes, also_counted, !structural)?;
     let mut not_followed = describe_not_followed(&held, &held_shared, &ranking);
@@ -728,32 +575,18 @@ pub(crate) fn recorded_backward_walk(
     ))
 }
 
-/// A `touched` edge the walk saw and did not follow: the path it would have
-/// extended had already followed one. `upstream` is the memory behind it,
-/// `from` the reached memory it leads into.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct HeldEdge {
     upstream: String,
     from: String,
 }
 
-/// One start's walk: every node reached (the start first), whether a bound
-/// cut it, and the `touched` edges it did not follow whose upstream memory it
-/// did not reach another way.
 struct Walked {
     reached: Vec<Reached>,
     truncated: bool,
     held: BTreeSet<HeldEdge>,
 }
 
-/// Bounded backward BFS from one start node over recorded causal edges.
-///
-/// A path follows lineage edges freely and at most one `touched` edge, so the
-/// search runs over `(memory, has this path used its touched edge)`. A memory
-/// reached both ways is expanded both ways, the unused state covering the
-/// used one; it is listed once, at the depth it was first reached. What is
-/// reached is therefore every memory with an admissible path of at most
-/// `MAX_DEPTH` hops, whatever order the edges are read in.
 fn walk_from(
     storage: &Storage,
     scope: &str,
@@ -802,20 +635,15 @@ fn walk_from(
                 co_touch,
             ));
         }
-        // A child's recorded `corrects` edge is lineage, not a second touch.
         for (upstream, hop) in child_corrections(storage, &current)? {
             steps.push((upstream, hop, false));
         }
         for (upstream, hop, co_touch) in steps {
             let next_used = used_touch || co_touch;
-            // Already expanded with the touched edge unused (which covers
-            // both states), or in this same state.
             if expanded.contains(&(upstream.clone(), false))
                 || (next_used && expanded.contains(&(upstream.clone(), true)))
+                || !in_scope(storage, &upstream, scope)?
             {
-                continue;
-            }
-            if !in_scope(storage, &upstream, scope)? {
                 continue;
             }
             let unlisted = !listed.contains(upstream.as_str());
@@ -849,7 +677,6 @@ fn walk_from(
             break;
         }
     }
-    // A held edge hides nothing if its upstream memory was reached anyway.
     held.retain(|edge| !listed.contains(edge.upstream.as_str()));
     Ok(Walked {
         reached,
@@ -858,8 +685,6 @@ fn walk_from(
     })
 }
 
-/// Reuse the recorded backward walker for salience planning. This read-only
-/// adapter retains the same depth, node and one-touch bounds as causal_walk.
 pub(crate) fn salience_candidate_ids(
     storage: &Storage,
     scope: &str,
@@ -874,45 +699,41 @@ pub(crate) fn salience_candidate_ids(
         .collect())
 }
 
-/// Union the per-start walks. `nodes` holds every node once, at its shallowest
-/// depth (ties keep the earlier start); `causes` holds every node reached at
-/// depth > 0 from some start, so a start that is itself a recorded cause of
-/// another start still shows the edge that says so. Both list, for each node,
-/// the starts whose walk reached it.
-fn merge_walks(walks: &[(String, Vec<Reached>)]) -> (Vec<Reached>, Vec<Reached>) {
-    fn absorb(into: &mut BTreeMap<String, Reached>, start: &str, node: &Reached) {
-        match into.get_mut(&node.id) {
-            Some(existing) => {
-                if !existing.from.iter().any(|from| from == start) {
-                    existing.from.push(start.to_string());
-                }
-                if node.depth < existing.depth {
-                    existing.depth = node.depth;
-                    existing.path.clone_from(&node.path);
-                    existing.start.clone_from(&node.start);
-                }
+fn absorb_walk_node(into: &mut BTreeMap<String, Reached>, start: &str, node: &Reached) {
+    match into.get_mut(&node.id) {
+        Some(existing) => {
+            if !existing.from.iter().any(|from| from == start) {
+                existing.from.push(start.to_string());
             }
-            None => {
-                into.insert(
-                    node.id.clone(),
-                    Reached {
-                        id: node.id.clone(),
-                        depth: node.depth,
-                        path: node.path.clone(),
-                        start: node.start.clone(),
-                        from: vec![start.to_string()],
-                    },
-                );
+            if node.depth < existing.depth {
+                existing.depth = node.depth;
+                existing.path.clone_from(&node.path);
+                existing.start.clone_from(&node.start);
             }
         }
+        None => {
+            into.insert(
+                node.id.clone(),
+                Reached {
+                    id: node.id.clone(),
+                    depth: node.depth,
+                    path: node.path.clone(),
+                    start: node.start.clone(),
+                    from: vec![start.to_string()],
+                },
+            );
+        }
     }
+}
+
+fn merge_walks(walks: &[(String, Vec<Reached>)]) -> (Vec<Reached>, Vec<Reached>) {
     let mut nodes = BTreeMap::new();
     let mut causes = BTreeMap::new();
     for (start, reached) in walks {
         for node in reached {
-            absorb(&mut nodes, start, node);
+            absorb_walk_node(&mut nodes, start, node);
             if node.depth > 0 {
-                absorb(&mut causes, start, node);
+                absorb_walk_node(&mut causes, start, node);
             }
         }
     }
@@ -924,22 +745,12 @@ fn merge_walks(walks: &[(String, Vec<Reached>)]) -> (Vec<Reached>, Vec<Reached>)
     (order(nodes), order(causes))
 }
 
-/// What one candidate shares with the start memory its path begins at.
 struct Evidence {
-    /// The exact identities both record, each with the number of memories of
-    /// the scope that record it. Hub tags are not here. Tags first, then
-    /// sorted.
     shared: Vec<(Identity, usize)>,
-    /// Distinct values among `shared` (a tag that is also a path counts once).
     count: usize,
-    /// Tags both carry that more than half the scope carries too: listed,
-    /// not counted.
     hub_tags: Vec<(Identity, usize)>,
 }
 
-/// How a walk's candidates were ordered: what each shares with its start,
-/// the size of the scope the carrier counts are out of, and the carriers of
-/// every identity the walk reports.
 #[derive(Default)]
 struct Ranking {
     scope_size: usize,
@@ -952,27 +763,12 @@ impl Ranking {
         self.carriers.get(identity).copied().unwrap_or(0)
     }
 
-    /// The hub rule, on the scope as it is now.
     fn is_hub(&self, identity: &Identity) -> bool {
         identity.kind == IdentityKind::Tag
             && auto_connect::is_hub_tag(self.carried_by(identity), self.scope_size)
     }
 }
 
-/// The order of a walk that did not resolve a frame, a package anchor, or a
-/// failure revision.
-const RANK_ORDER: &str = "depth, then distinct exact identities shared with the start (more first), then rarer identities first (fewer carriers in the scope), then id; hub tags are not counted";
-
-/// The order of a walk whose frame, package anchor, or failure revision
-/// resolved. Recorded structure only.
-const STRUCTURAL_RANK_ORDER: &str = "structural: reverted after the failure, then blame of the reported line, then the failing hunk, then depth, then edge kind (corrects, then touched, then derived_from), then the time gap to the failure, then id";
-
-/// Identity-rank key for one cause: more distinct identities first
-/// (`Reverse`), then the carrier counts of those identities, rarer first.
-type IdentityRank = (Reverse<usize>, Vec<usize>);
-
-/// The exact identities one memory records. A memory that cannot be read
-/// back records nothing.
 fn identities_of(storage: &Arc<Storage>, id: &str) -> Result<BTreeSet<Identity>, String> {
     Ok(storage
         .get_node(id)
@@ -984,14 +780,6 @@ fn identities_of(storage: &Arc<Storage>, id: &str) -> Result<BTreeSet<Identity>,
         }))
 }
 
-/// Order the candidates and return what each shares with its start.
-///
-/// Depth first, as the walk found them. Within a depth: more distinct exact
-/// identities shared with the start first, then the rarer identities first,
-/// then id (`RankedCandidate::strength`, the same order an ingest uses when
-/// its edge budget has to choose). The scope is read once, to count the
-/// carriers of the starts' identities (and of `also_counted`, which the
-/// caller reports) and to learn which candidate records which of them.
 fn rank_causes(
     storage: &Arc<Storage>,
     scope: &str,
@@ -1002,7 +790,6 @@ fn rank_causes(
     if causes.is_empty() {
         return Ok(Ranking::default());
     }
-    // The identities of each start some candidate's path begins at.
     let mut of_start: BTreeMap<String, BTreeSet<Identity>> = BTreeMap::new();
     for cause in causes.iter() {
         if !of_start.contains_key(&cause.start) {
@@ -1057,8 +844,6 @@ fn rank_causes(
             strength.insert(cause.id.clone(), (count, rarity));
         }
     }
-    // A structurally ranked walk keeps the order `git_rank` already set.
-    // The evidence above is still attached to each cause.
     if let Some(strength) = strength.as_ref() {
         causes.sort_by(|a, b| {
             a.depth
@@ -1070,29 +855,15 @@ fn rank_causes(
     Ok(ranking)
 }
 
-/// The `touched` edges a walk did not follow, described from what the log
-/// holds: how many there are, how many memories lie only behind them, and
-/// the exact identities the two ends of those edges share.
 #[derive(Default)]
 struct NotFollowed {
     edges: usize,
     memories: usize,
-    /// `(identity, its carriers in the scope, edges whose two ends both
-    /// record it)`. Most edges first, then by identity. Hub tags are left
-    /// out: they join nothing.
     shared: Vec<(Identity, usize, usize)>,
-    /// Edges whose two ends share no exact identity, or only hub tags.
     no_counted_identity: usize,
-    /// The memories behind those edges, one per memory, listed so a tool
-    /// that tests hypotheses (`vestige prove`) can try them after the
-    /// causes. Not ranked with the causes and not followed.
     held: Vec<HeldLead>,
 }
 
-/// One memory behind a `touched` edge the walk did not follow: the reached
-/// memory it hangs from, that memory's depth, and the exact identities the
-/// two share (hub tags left out). Listed, never followed: nothing is said
-/// about it until a test says it.
 struct HeldLead {
     upstream: String,
     from: String,
@@ -1100,11 +871,6 @@ struct HeldLead {
     shared: Vec<(Identity, usize)>,
 }
 
-/// The held leads of a walk: for every memory behind an unfollowed edge,
-/// the edge that hangs it closest to the start (smallest depth, then most
-/// shared identities, then the id of the reached end). Ordered the way the
-/// causes are: by the depth it would have, then more shared identities
-/// first, then id. Capped at `cap`, the walk's own node bound.
 fn held_leads(
     held: &BTreeSet<HeldEdge>,
     held_shared: &[BTreeSet<Identity>],
@@ -1163,15 +929,6 @@ fn held_leads(
     out
 }
 
-/// Most identities listed for the edges a walk did not follow. The count of
-/// the rest is reported, so nothing is dropped silently.
-const NOT_FOLLOWED_LISTED: usize = 10;
-
-/// Why a `touched` edge was not followed, stated once.
-const NOT_FOLLOWED_REASON: &str = "a touched edge records that two memories name the same exact thing, which does not carry over a second step, so a path follows at most one touched edge; these edges lead on from memories already reached over one";
-
-/// For each edge the walk did not follow, in order, the exact identities its
-/// two ends both record.
 fn shared_on(storage: &Arc<Storage>, held: &BTreeSet<HeldEdge>) -> Vec<BTreeSet<Identity>> {
     let mut identities: BTreeMap<&str, BTreeSet<Identity>> = BTreeMap::new();
     for id in held
@@ -1195,8 +952,6 @@ fn shared_on(storage: &Arc<Storage>, held: &BTreeSet<HeldEdge>) -> Vec<BTreeSet<
         .collect()
 }
 
-/// Count the edges a walk did not follow and what their ends share, with
-/// the carriers `ranking` counted for those identities.
 fn describe_not_followed(
     held: &BTreeSet<HeldEdge>,
     held_shared: &[BTreeSet<Identity>],
@@ -1232,17 +987,13 @@ fn describe_not_followed(
     }
 }
 
-/// One start the caller gave, and what the recorded walk did with it. Every
-/// start appears in the response, so none is dropped silently.
 struct StartRow {
-    /// Position in `start_points`; `None` for a top-level handle.
     index: Option<usize>,
     kind: &'static str,
     label: String,
     node_id: Option<String>,
     status: &'static str,
     reason: Option<String>,
-    /// Repo-relative path a `stack_frame` or `failing_test` named.
     locator: Option<PathLoc>,
 }
 
@@ -1266,37 +1017,23 @@ impl StartRow {
 }
 
 struct WalkOut {
-    /// Did the caller ask for promote=true? A recorded walk has nothing to
-    /// promote, and says so instead of ignoring the request.
     promote_requested: bool,
-    /// Distinct in-scope start nodes that were walked, in the order given.
     starts: Vec<String>,
     rows: Vec<StartRow>,
     nodes: Vec<Reached>,
     causes: Vec<Reached>,
-    /// What each candidate shares with its start, by candidate id.
     ranking: Ranking,
-    /// The `touched` edges the walk did not follow.
     not_followed: NotFollowed,
     truncated: bool,
     node_cap: usize,
     needs_report: Option<Value>,
-    /// Structural rank facts for git-resolved causes, keyed by node id.
     structure: BTreeMap<String, Value>,
-    /// Why an upstream crate range was not recorded. Local files only.
     upstream_note: Option<String>,
-    /// `worked_in..broke_in` bound, including how many commits it removed.
     range: Option<Value>,
-    /// Why a revert's ancestry was not checked. Local objects only.
     ancestry_note: Option<String>,
-    /// True when candidates were ordered by recorded git structure. False
-    /// when they were ordered by depth and exact identities.
     structural_rank: bool,
 }
 
-/// Every start the caller gave, in order: top-level handles first (`node_id`,
-/// `node`, `logged_write`), then `start_points`. A `node_id` on a start point
-/// of ANY kind names the recorded node to walk from.
 fn start_rows(args: &Args) -> Vec<StartRow> {
     let mut rows = Vec::new();
     for handle in [
@@ -1331,8 +1068,6 @@ fn start_rows(args: &Args) -> Vec<StartRow> {
     rows
 }
 
-/// Decide the fate of each start: walk it, or say exactly why not. Returns the
-/// distinct in-scope nodes to walk, in the order given.
 fn classify_starts(
     storage: &Arc<Storage>,
     scope: &str,
@@ -1340,18 +1075,17 @@ fn classify_starts(
 ) -> Result<Vec<String>, String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut walkable = Vec::new();
-    for row in rows.iter_mut() {
+    for row in rows {
         let Some(id) = row.node_id.clone() else {
             if row.locator.is_some() {
-                // Exact path resolution runs after this pass.
                 row.status = "pending";
-                continue;
+            } else {
+                row.status = "unresolved";
+                row.reason = Some(format!(
+                    "this {} start point carries no node_id; the walk begins at a recorded node, so add node_id (the id of the memory that records this symptom)",
+                    row.kind
+                ));
             }
-            row.status = "unresolved";
-            row.reason = Some(format!(
-                "this {} start point carries no node_id; the walk begins at a recorded node, so add node_id (the id of the memory that records this symptom)",
-                row.kind
-            ));
             continue;
         };
         if !seen.insert(id.clone()) {
@@ -1365,9 +1099,8 @@ fn classify_starts(
                 .collect();
             let hint = if let Some(first_scope) = actual_scopes.first() {
                 format!(
-                    "; node is recorded in scope {} — pass scope='{}' to walk it",
-                    actual_scopes.join("/"),
-                    first_scope
+                    "; node is recorded in scope {} — pass scope='{first_scope}' to walk it",
+                    actual_scopes.join("/")
                 )
             } else {
                 String::new()
@@ -1381,8 +1114,6 @@ fn classify_starts(
     Ok(walkable)
 }
 
-/// The `needs_report` for a walk with nothing to start from. It names the
-/// single thing missing and lists every start point with its reason.
 fn refusal(scope: &str, rows: &[StartRow]) -> Value {
     let file_miss = rows.iter().any(|row| {
         row.reason
@@ -1438,9 +1169,6 @@ fn in_scope(storage: &Storage, id: &str, scope: &str) -> Result<bool, String> {
         .map_err(|err| err.to_string())
 }
 
-/// Does a recorded edge the walk may still follow lead from `node_id` to a
-/// memory it has not listed? `used_touch` says whether the path to `node_id`
-/// has used its one `touched` edge.
 fn has_admissible_cause(
     storage: &Storage,
     node_id: &str,
@@ -1449,39 +1177,31 @@ fn has_admissible_cause(
     listed: &HashSet<String>,
 ) -> Result<bool, String> {
     for (upstream, edge) in upstream_causal(storage, node_id)? {
-        if listed.contains(upstream.as_str()) || (used_touch && edge.link_type == CO_TOUCH) {
-            continue;
-        }
-        if in_scope(storage, &upstream, scope)? {
+        if !(listed.contains(upstream.as_str()) || (used_touch && edge.link_type == CO_TOUCH))
+            && in_scope(storage, &upstream, scope)?
+        {
             return Ok(true);
         }
     }
     for (upstream, _) in child_corrections(storage, node_id)? {
-        if listed.contains(upstream.as_str()) {
-            continue;
-        }
-        if in_scope(storage, &upstream, scope)? {
+        if !listed.contains(upstream.as_str()) && in_scope(storage, &upstream, scope)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// The commit a child of `node_id` reverts. The child itself is not a cause:
-/// the hop is the recorded `corrects` edge, from the revert to the older commit.
 fn child_corrections(storage: &Storage, node_id: &str) -> Result<Vec<(String, Hop)>, String> {
     let edges = storage
         .get_connections_for_memory(node_id)
         .map_err(|err| err.to_string())?;
-    let mut children = Vec::new();
-    for edge in &edges {
-        if edge.link_type == "derived_from"
-            && edge.target_id == node_id
-            && edge.source_id != node_id
-        {
-            children.push(edge.source_id.clone());
-        }
-    }
+    let mut children: Vec<String> = edges
+        .into_iter()
+        .filter(|e| {
+            e.link_type == "derived_from" && e.target_id == node_id && e.source_id != node_id
+        })
+        .map(|e| e.source_id)
+        .collect();
     children.sort();
     children.dedup();
     let mut out = Vec::new();
@@ -1490,18 +1210,17 @@ fn child_corrections(storage: &Storage, node_id: &str) -> Result<Vec<(String, Ho
             .get_connections_for_memory(&child)
             .map_err(|err| err.to_string())?;
         for edge in child_edges {
-            if edge.link_type != "corrects" || edge.source_id != child || edge.target_id == node_id
+            if edge.link_type == "corrects" && edge.source_id == child && edge.target_id != node_id
             {
-                continue;
+                out.push((
+                    edge.target_id.clone(),
+                    Hop {
+                        source_id: edge.source_id,
+                        target_id: edge.target_id,
+                        link_type: edge.link_type,
+                    },
+                ));
             }
-            out.push((
-                edge.target_id.clone(),
-                Hop {
-                    source_id: edge.source_id,
-                    target_id: edge.target_id,
-                    link_type: edge.link_type,
-                },
-            ));
         }
     }
     out.sort_by(|left, right| left.0.cmp(&right.0));
@@ -1509,37 +1228,15 @@ fn child_corrections(storage: &Storage, node_id: &str) -> Result<Vec<(String, Ho
     Ok(out)
 }
 
-/// Which end of a recorded causal edge is upstream of `node_id`, if the edge
-/// leads upstream from it at all.
-///
-/// An edge is stored the way its writer names it, so the earlier record is
-/// not always the source:
-///
-/// - `A derived_from B` (a link declared at save, a GhostLink weave): A came
-///   from B, so from A the walk goes to B. The same edge seen from B leads
-///   downstream, to something built on B, and is not followed.
-/// - `E evidence_of S`, `I closed_by F`, `C touched S`: the source is the
-///   earlier record, so from the target the walk goes to the source.
-///
-/// 4.1.0 followed every kind from target to source. For `derived_from` that
-/// reported the memories derived from a symptom as its causes and never
-/// reached what the symptom itself derives from.
-pub(crate) fn upstream_end<'a>(
-    edge: &'a vestige_core::ConnectionRecord,
-    node_id: &str,
-) -> Option<&'a str> {
+pub(crate) fn upstream_end<'a>(edge: &'a ConnectionRecord, node_id: &str) -> Option<&'a str> {
     if edge.source_id == edge.target_id {
         return None;
     }
     match edge.link_type.as_str() {
-        // `derived_from`: source came from target; git revert `corrects`: source is revert, target is older commit.
         "derived_from" | "corrects" if edge.source_id == node_id => Some(edge.target_id.as_str()),
-        "corrects" if edge.target_id == node_id => Some(edge.source_id.as_str()),
-        "closed_by" | "evidence_of" | "touched" if edge.target_id == node_id => {
+        "corrects" | "closed_by" | "evidence_of" | "touched" if edge.target_id == node_id => {
             Some(edge.source_id.as_str())
         }
-        // Package anchors are not memories. `commit supersedes pkg@old` is the
-        // lockfile's old version; only that anchor walks back to the commit.
         "supersedes" if edge.target_id == node_id && node_id.starts_with("pkg:") => {
             Some(edge.source_id.as_str())
         }
@@ -1547,16 +1244,13 @@ pub(crate) fn upstream_end<'a>(
     }
 }
 
-/// The recorded causal edges that lead upstream from `node_id`, each with the
-/// id of the memory at the upstream end. Ordered by kind, then id.
 fn upstream_causal(
     storage: &Storage,
     node_id: &str,
-) -> Result<Vec<(String, vestige_core::ConnectionRecord)>, String> {
-    let edges = storage
+) -> Result<Vec<(String, ConnectionRecord)>, String> {
+    let mut out: Vec<(String, ConnectionRecord)> = storage
         .get_connections_for_memory(node_id)
-        .map_err(|err| err.to_string())?;
-    let mut out: Vec<(String, vestige_core::ConnectionRecord)> = edges
+        .map_err(|err| err.to_string())?
         .into_iter()
         .filter_map(|edge| {
             let upstream = upstream_end(&edge, node_id)?.to_string();
@@ -1580,14 +1274,11 @@ fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) -> Value {
             })).collect::<Vec<_>>(),
             "from": node.from,
         });
-        if let Some(structure) = walk.structure.get(&node.id)
-            && let Some(obj) = row.as_object_mut()
-        {
+        if let (Some(structure), Some(obj)) = (walk.structure.get(&node.id), row.as_object_mut()) {
             obj.insert("structure".to_string(), structure.clone());
         }
         row
     };
-    // `kind:value` with the number of memories of the scope that record it.
     let with_carriers = |entries: &[(Identity, usize)]| -> Vec<Value> {
         entries
             .iter()
@@ -1634,11 +1325,7 @@ fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) -> Value {
                 .iter()
                 .take(NOT_FOLLOWED_LISTED)
                 .map(|(identity, carriers, edges)| {
-                    json!({
-                        "identity": identity.to_string(),
-                        "carriers": carriers,
-                        "edges": edges,
-                    })
+                    json!({ "identity": identity.to_string(), "carriers": carriers, "edges": edges })
                 })
                 .collect::<Vec<_>>(),
             "shared_identities": walk.not_followed.shared.len(),
@@ -1705,9 +1392,6 @@ fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) -> Value {
     })
 }
 
-/// Actionable ingestion hints emitted ONLY when a recorded walk hit a graph gap
-/// (unresolved file anchor, memories trapped behind the 1-`touched`-edge cap, or
-/// zero upstream lineage edges). Never alters ranking or invents edges.
 fn build_ingest_hints(walk: &WalkOut, scope: &str) -> Option<Vec<Value>> {
     let mut hints = Vec::new();
     let unresolved_files: Vec<&str> = walk
@@ -1746,10 +1430,6 @@ fn build_ingest_hints(walk: &WalkOut, scope: &str) -> Option<Vec<Value>> {
     (!hints.is_empty()).then_some(hints)
 }
 
-/// Why a walk from real start nodes found no cause, from what the log holds:
-/// causal edges whose upstream end is in another scope, causal edges that
-/// lead downstream from a start, and edges that touch a start but are not
-/// causal. Facts only; nothing is inferred.
 fn why_empty(storage: &Arc<Storage>, scope: &str, starts: &[String]) -> (String, Value) {
     let mut other_scope = 0usize;
     let mut downstream = 0usize;
@@ -1767,8 +1447,6 @@ fn why_empty(storage: &Arc<Storage>, scope: &str, starts: &[String]) -> (String,
                     other_scope += 1;
                 }
             } else if CAUSAL_LINKS.contains(&edge.link_type.as_str()) {
-                // A causal edge seen from its upstream end: something that
-                // derives from, is evidenced by, or closed this memory.
                 downstream += 1;
             } else if edge.target_id == *start {
                 *non_causal.entry(edge.link_type).or_default() += 1;
@@ -1832,8 +1510,6 @@ struct Revision {
     root: Option<PathBuf>,
 }
 
-/// Resolve `stack_frame` / `failing_test` paths to recorded `file:` anchors and,
-/// when a walked memory is `derived_from` a commit, the failure revision.
 fn resolve_git_frames(
     storage: &Arc<Storage>,
     scope: &str,
@@ -1847,7 +1523,7 @@ fn resolve_git_frames(
     let mut files = Vec::new();
     let mut file_seen = HashSet::new();
     let mut line = None;
-    for row in rows.iter_mut() {
+    for row in rows {
         let Some(loc) = row.locator.clone() else {
             continue;
         };
@@ -1884,14 +1560,10 @@ fn resolve_git_frames(
 
     let mut revision: Option<Revision> = None;
     for id in starts {
-        if let Some(rev) = failure_revision(storage, id)? {
-            let replace = match &revision {
-                None => true,
-                Some(have) => rev.time >= have.time,
-            };
-            if replace {
-                revision = Some(rev);
-            }
+        if let Some(rev) = failure_revision(storage, id)?
+            && revision.as_ref().is_none_or(|have| rev.time >= have.time)
+        {
+            revision = Some(rev);
         }
     }
     let (failure_commit_id, failure_time, failure_sha, mut root) = match revision {
@@ -1938,78 +1610,59 @@ fn recorded_package(path: &str, recorded: &HashSet<String>) -> Option<String> {
     recorded.contains(&id).then_some(id)
 }
 
-fn package_anchors_in_scope(
+fn collect_in_scope_edges<T>(
     storage: &Arc<Storage>,
     scope: &str,
-) -> Result<HashSet<String>, String> {
-    if let Some(out) = crate::strata_memory::read_store(storage.as_ref(), |store| {
-        let mut out = HashSet::new();
+    mut on_edge: impl FnMut(&str, &str, &str) -> Option<T>,
+) -> Result<Vec<T>, String> {
+    if let Some(items) = crate::strata_memory::read_store(storage.as_ref(), |store| {
+        let mut out = Vec::new();
         for edge in store.edge_list() {
-            if (edge.link_type == "touched" || edge.link_type == "supersedes")
-                && edge.target_id.starts_with("pkg:")
-                && store.node_record(&edge.source_id).is_some_and(|rec| {
-                    rec.is_live() && rec.superseded_by.is_none() && rec.scope == scope
-                })
+            if store.node_record(&edge.source_id).is_some_and(|rec| {
+                rec.is_live() && rec.superseded_by.is_none() && rec.scope == scope
+            }) && let Some(item) = on_edge(&edge.source_id, &edge.target_id, &edge.link_type)
             {
-                out.insert(edge.target_id.clone());
+                out.push(item);
             }
         }
         out
     }) {
-        return Ok(out);
+        return Ok(items);
     }
-    let edges = storage
+    let mut out = Vec::new();
+    for edge in storage
         .get_all_connections()
-        .map_err(|err| err.to_string())?;
-    let mut out = HashSet::new();
-    for edge in edges {
-        if edge.link_type != "touched" && edge.link_type != "supersedes" {
-            continue;
-        }
-        if !edge.target_id.starts_with("pkg:") {
-            continue;
-        }
-        if in_scope(storage.as_ref(), &edge.source_id, scope)? {
-            out.insert(edge.target_id);
+        .map_err(|err| err.to_string())?
+    {
+        if let Some(item) = on_edge(&edge.source_id, &edge.target_id, &edge.link_type)
+            && in_scope(storage.as_ref(), &edge.source_id, scope)?
+        {
+            out.push(item);
         }
     }
     Ok(out)
 }
 
-/// Package versions touched by `start` or by its recorded parents, within
-/// `max_depth`. Used when the failure names no source file, so the lockfile
-/// bump is the only recorded path to the changing commit.
-fn packages_on_parent_chain(
+fn package_anchors_in_scope(
     storage: &Arc<Storage>,
+    scope: &str,
+) -> Result<HashSet<String>, String> {
+    Ok(collect_in_scope_edges(storage, scope, |_, target, kind| {
+        ((kind == "touched" || kind == "supersedes") && target.starts_with("pkg:"))
+            .then(|| target.to_string())
+    })?
+    .into_iter()
+    .collect())
+}
+
+fn bfs_packages_on_parents<F>(
     start: &str,
     max_depth: u32,
-) -> Result<Vec<String>, String> {
-    if let Some(out) = crate::strata_memory::read_store(storage.as_ref(), |store| {
-        let mut out = Vec::new();
-        let mut seen_nodes = HashSet::new();
-        let mut seen_pkg = HashSet::new();
-        let mut queue = VecDeque::from([(start.to_string(), 0u32)]);
-        while let Some((id, depth)) = queue.pop_front() {
-            if !seen_nodes.insert(id.clone()) || depth > max_depth {
-                continue;
-            }
-            for edge in store.get_connections_for_memory(&id) {
-                if edge.link_type == "touched"
-                    && edge.source_id == id
-                    && edge.target_id.starts_with("pkg:")
-                    && seen_pkg.insert(edge.target_id.clone())
-                {
-                    out.push(edge.target_id.clone());
-                }
-                if edge.link_type == "derived_from" && edge.source_id == id && depth < max_depth {
-                    queue.push_back((edge.target_id, depth + 1));
-                }
-            }
-        }
-        out
-    }) {
-        return Ok(out);
-    }
+    mut edges_of: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(&str) -> Result<Vec<(String, String, String)>, String>,
+{
     let mut out = Vec::new();
     let mut seen_nodes = HashSet::new();
     let mut seen_pkg = HashSet::new();
@@ -2018,23 +1671,47 @@ fn packages_on_parent_chain(
         if !seen_nodes.insert(id.clone()) || depth > max_depth {
             continue;
         }
-        let edges = storage
-            .get_connections_for_memory(&id)
-            .map_err(|err| err.to_string())?;
-        for edge in edges {
-            if edge.link_type == "touched"
-                && edge.source_id == id
-                && edge.target_id.starts_with("pkg:")
-                && seen_pkg.insert(edge.target_id.clone())
+        for (source_id, target_id, link_type) in edges_of(&id)? {
+            if link_type == "touched"
+                && source_id == id
+                && target_id.starts_with("pkg:")
+                && seen_pkg.insert(target_id.clone())
             {
-                out.push(edge.target_id.clone());
-            }
-            if edge.link_type == "derived_from" && edge.source_id == id && depth < max_depth {
-                queue.push_back((edge.target_id, depth + 1));
+                out.push(target_id);
+            } else if link_type == "derived_from" && source_id == id && depth < max_depth {
+                queue.push_back((target_id, depth + 1));
             }
         }
     }
     Ok(out)
+}
+
+fn packages_on_parent_chain(
+    storage: &Arc<Storage>,
+    start: &str,
+    max_depth: u32,
+) -> Result<Vec<String>, String> {
+    if let Some(res) = crate::strata_memory::read_store(storage.as_ref(), |store| {
+        bfs_packages_on_parents(start, max_depth, |id| {
+            Ok(store
+                .get_connections_for_memory(id)
+                .into_iter()
+                .map(|e| (e.source_id, e.target_id, e.link_type))
+                .collect())
+        })
+    }) {
+        return res;
+    }
+    bfs_packages_on_parents(start, max_depth, |id| {
+        storage
+            .get_connections_for_memory(id)
+            .map(|v| {
+                v.into_iter()
+                    .map(|e| (e.source_id, e.target_id, e.link_type))
+                    .collect()
+            })
+            .map_err(|err| err.to_string())
+    })
 }
 
 fn file_miss_reason(loc: &PathLoc) -> String {
@@ -2051,55 +1728,18 @@ fn file_anchors_in_scope(
     storage: &Arc<Storage>,
     scope: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    if let Some(out) = crate::strata_memory::read_store(storage.as_ref(), |store| {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for edge in store.edge_list() {
-            if edge.link_type != "touched" {
-                continue;
-            }
-            let Some(path) = edge.target_id.strip_prefix("file:") else {
-                continue;
-            };
-            if path.is_empty() {
-                continue;
-            }
-            if !store.node_record(&edge.source_id).is_some_and(|rec| {
-                rec.is_live() && rec.superseded_by.is_none() && rec.scope == scope
-            }) {
-                continue;
-            }
-            if seen.insert(edge.target_id.clone()) {
-                out.push((edge.target_id.clone(), path.to_string()));
-            }
+    let raw = collect_in_scope_edges(storage, scope, |_, target, kind| {
+        if kind != "touched" {
+            return None;
         }
-        out
-    }) {
-        return Ok(out);
-    }
-    let edges = storage
-        .get_all_connections()
-        .map_err(|err| err.to_string())?;
+        let path = target.strip_prefix("file:")?;
+        (!path.is_empty()).then(|| (target.to_string(), path.to_string()))
+    })?;
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for edge in edges {
-        if edge.link_type != "touched" {
-            continue;
-        }
-        let Some(path) = edge.target_id.strip_prefix("file:") else {
-            continue;
-        };
-        if path.is_empty() {
-            continue;
-        }
-        if !in_scope(storage.as_ref(), &edge.source_id, scope)? {
-            continue;
-        }
-        if seen.insert(edge.target_id.clone()) {
-            out.push((edge.target_id.clone(), path.to_string()));
-        }
-    }
-    Ok(out)
+    Ok(raw
+        .into_iter()
+        .filter(|(target, _)| seen.insert(target.clone()))
+        .collect())
 }
 
 fn match_paths(reported: &str, recorded: &[(String, String)]) -> Vec<(String, String)> {
@@ -2119,32 +1759,18 @@ fn match_paths(reported: &str, recorded: &[(String, String)]) -> Vec<(String, St
         .collect()
 }
 
-/// Exact path, or a shared `/`-bounded suffix of at least two components.
-///
-/// `.../tokio-1.39.0/src/util/linked_list.rs` matches
-/// `tokio/src/util/linked_list.rs` because both end in `src/util/linked_list.rs`.
-/// `server.go` does not match `pkg/kubelet/server.go`: one component is a
-/// basename, not a directory path.
 fn paths_identify(reported: &str, recorded: &str) -> bool {
     if reported == recorded {
         return true;
     }
-    let reported: Vec<&str> = reported
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    let recorded: Vec<&str> = recorded
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    let mut common = 0usize;
-    for (left, right) in reported.iter().rev().zip(recorded.iter().rev()) {
-        if left != right {
-            break;
-        }
-        common += 1;
-    }
-    common >= 2
+    let rep: Vec<&str> = reported.split('/').filter(|p| !p.is_empty()).collect();
+    let rec: Vec<&str> = recorded.split('/').filter(|p| !p.is_empty()).collect();
+    rep.iter()
+        .rev()
+        .zip(rec.iter().rev())
+        .take_while(|(l, r)| l == r)
+        .count()
+        >= 2
 }
 
 fn normalize_path(path: &str) -> String {
@@ -2172,10 +1798,10 @@ fn split_frame(frame: &str) -> (String, Option<u32>) {
 }
 
 fn parse_line(text: &str) -> Option<u32> {
-    if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    text.parse::<u32>().ok().filter(|line| *line > 0)
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse::<u32>().ok())
+        .flatten()
+        .filter(|line| *line > 0)
 }
 
 fn locator_of(point: &StartPoint) -> Option<PathLoc> {
@@ -2183,11 +1809,7 @@ fn locator_of(point: &StartPoint) -> Option<PathLoc> {
         StartPoint::StackFrame { frame, .. } => {
             let (path, line) = split_frame(frame);
             let path = normalize_path(&path);
-            if path.is_empty() {
-                None
-            } else {
-                Some(PathLoc { path, line })
-            }
+            (!path.is_empty()).then_some(PathLoc { path, line })
         }
         StartPoint::FailingTest { name, .. } => failing_test_path(name).map(|path| PathLoc {
             path: normalize_path(&path),
@@ -2206,25 +1828,21 @@ fn failing_test_path(name: &str) -> Option<String> {
         .split_whitespace()
         .next()
         .unwrap_or("");
-    if file.contains('/') || file.contains('\\') || file.contains('.') {
-        Some(file.to_string())
-    } else {
-        None
-    }
+    (file.contains('/') || file.contains('\\') || file.contains('.')).then(|| file.to_string())
 }
 
 fn full_sha(sha: &str) -> bool {
-    sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn commit_sha(node: &vestige_core::KnowledgeNode) -> Option<String> {
+fn commit_sha(node: &KnowledgeNode) -> Option<String> {
     node.tags.iter().find_map(|tag| {
         let sha = tag.strip_prefix("commit:")?;
         full_sha(sha).then(|| sha.to_ascii_lowercase())
     })
 }
 
-fn git_root_of(node: &vestige_core::KnowledgeNode) -> Option<PathBuf> {
+fn git_root_of(node: &KnowledgeNode) -> Option<PathBuf> {
     node.tags.iter().find_map(|tag| {
         tag.strip_prefix(crate::tools::repo_ingest::GIT_ROOT_PREFIX)
             .filter(|path| !path.is_empty())
@@ -2247,24 +1865,16 @@ fn failure_revision(storage: &Arc<Storage>, id: &str) -> Result<Option<Revision>
         else {
             continue;
         };
-        let Some(sha) = commit_sha(&node) else {
+        let (Some(sha), Some(time)) = (commit_sha(&node), node.valid_from) else {
             continue;
         };
-        let Some(time) = node.valid_from else {
-            continue;
-        };
-        let rev = Revision {
-            id: node.id.clone(),
-            sha,
-            time,
-            root: git_root_of(&node),
-        };
-        let replace = match &best {
-            None => true,
-            Some(have) => rev.time >= have.time,
-        };
-        if replace {
-            best = Some(rev);
+        if best.as_ref().is_none_or(|have| time >= have.time) {
+            best = Some(Revision {
+                id: node.id.clone(),
+                sha,
+                time,
+                root: git_root_of(&node),
+            });
         }
     }
     Ok(best)
@@ -2275,59 +1885,20 @@ fn git_root_from_touchers(
     scope: &str,
     files: &[String],
 ) -> Result<Option<PathBuf>, String> {
-    if let Some(candidate_sources) = crate::strata_memory::read_store(storage.as_ref(), |store| {
-        let file_set: HashSet<&str> = files.iter().map(String::as_str).collect();
-        let mut seen = HashSet::new();
-        let mut sources = Vec::new();
-        for edge in store.edge_list() {
-            if edge.link_type != "touched" {
-                continue;
-            }
-            let Some(path) = edge.target_id.strip_prefix("file:") else {
-                continue;
-            };
-            if !file_set.contains(path) {
-                continue;
-            }
-            if store.node_record(&edge.source_id).is_some_and(|rec| {
-                rec.is_live() && rec.superseded_by.is_none() && rec.scope == scope
-            }) && seen.insert(edge.source_id.clone())
-            {
-                sources.push(edge.source_id.clone());
-            }
+    let file_set: HashSet<&str> = files.iter().map(String::as_str).collect();
+    let raw_sources = collect_in_scope_edges(storage, scope, |source, target, kind| {
+        if kind != "touched" {
+            return None;
         }
-        sources
-    }) {
-        for source_id in candidate_sources {
-            if let Some(node) = storage
+        let path = target.strip_prefix("file:")?;
+        file_set.contains(path).then(|| source.to_string())
+    })?;
+    let mut seen = HashSet::new();
+    for source_id in raw_sources {
+        if seen.insert(source_id.clone())
+            && let Some(node) = storage
                 .get_node(&source_id)
                 .map_err(|err| err.to_string())?
-                && let Some(root) = git_root_of(&node)
-            {
-                return Ok(Some(root));
-            }
-        }
-        return Ok(None);
-    }
-    let edges = storage
-        .get_all_connections()
-        .map_err(|err| err.to_string())?;
-    for edge in edges {
-        if edge.link_type != "touched" {
-            continue;
-        }
-        let Some(path) = edge.target_id.strip_prefix("file:") else {
-            continue;
-        };
-        if !files.iter().any(|file| file == path) {
-            continue;
-        }
-        if !in_scope(storage.as_ref(), &edge.source_id, scope)? {
-            continue;
-        }
-        if let Some(node) = storage
-            .get_node(&edge.source_id)
-            .map_err(|err| err.to_string())?
             && let Some(root) = git_root_of(&node)
         {
             return Ok(Some(root));
@@ -2344,11 +1915,6 @@ fn git_admissible(storage: &Arc<Storage>, id: &str, git: &GitQuery) -> bool {
     {
         return false;
     }
-    // The failure revision is context, not a cause, once the walk resolved
-    // its own evidence (a frame's files, anchors, or blame). When the
-    // revision is the only structural thing resolved, it came from the
-    // start's own recorded `derived_from` edge, and cutting it would drop
-    // the one cause that edge declares.
     let resolved_evidence =
         !git.files.is_empty() || !git.anchors.is_empty() || !git.blame_shas.is_empty();
     if resolved_evidence && git.failure_commit_id.as_deref() == Some(id) {
@@ -2370,18 +1936,16 @@ fn reverted_after(storage: &Arc<Storage>, id: &str, failure_time: Option<DateTim
     let Ok(edges) = storage.get_connections_for_memory(id) else {
         return false;
     };
-    for edge in edges {
-        if edge.link_type != "corrects" || edge.target_id != id {
-            continue;
-        }
-        let Ok(Some(revert)) = storage.get_node(&edge.source_id) else {
-            continue;
-        };
-        if revert.valid_from.is_some_and(|valid| valid > failure_time) {
-            return true;
-        }
-    }
-    false
+    edges.into_iter().any(|edge| {
+        edge.link_type == "corrects"
+            && edge.target_id == id
+            && storage
+                .get_node(&edge.source_id)
+                .ok()
+                .flatten()
+                .and_then(|rev| rev.valid_from)
+                .is_some_and(|valid| valid > failure_time)
+    })
 }
 
 fn touched_line(storage: &Arc<Storage>, id: &str, files: &[String], line: Option<u32>) -> bool {
@@ -2395,22 +1959,22 @@ fn touched_line(storage: &Arc<Storage>, id: &str, files: &[String], line: Option
         if edge.link_type != "touched" || edge.source_id != id {
             continue;
         }
-        let Some(rest) = edge.target_id.strip_prefix("hunk:") else {
-            continue;
-        };
-        let Some((file, span)) = rest.rsplit_once(':') else {
+        let Some((file, span)) = edge
+            .target_id
+            .strip_prefix("hunk:")
+            .and_then(|rest| rest.rsplit_once(':'))
+        else {
             continue;
         };
         if !files.iter().any(|candidate| candidate == file) {
             continue;
         }
-        let Some((start, len)) = span.split_once('+') else {
-            continue;
-        };
-        let (Ok(start), Ok(len)) = (start.parse::<u32>(), len.parse::<u32>()) else {
-            continue;
-        };
-        if len > 0 && line >= start && line < start.saturating_add(len) {
+        if let Some((start_s, len_s)) = span.split_once('+')
+            && let (Ok(start), Ok(len)) = (start_s.parse::<u32>(), len_s.parse::<u32>())
+            && len > 0
+            && line >= start
+            && line < start.saturating_add(len)
+        {
             return true;
         }
     }
@@ -2434,12 +1998,9 @@ fn git_rank(
     let node = storage.get_node(&cause.id).ok().flatten();
     let sha = node.as_ref().and_then(commit_sha);
     let reverted = u8::from(!reverted_after(storage, &cause.id, git.failure_time));
-    let blame = u8::from(!sha.as_ref().is_some_and(|sha| git.blame_shas.contains(sha)));
+    let blame = u8::from(!sha.as_ref().is_some_and(|s| git.blame_shas.contains(s)));
     let hunk = u8::from(!touched_line(storage, &cause.id, &git.files, git.line));
-    let gap = match (
-        git.failure_time,
-        node.as_ref().and_then(|node| node.valid_from),
-    ) {
+    let gap = match (git.failure_time, node.as_ref().and_then(|n| n.valid_from)) {
         (Some(failure), Some(commit)) if commit <= failure => {
             (failure - commit).num_milliseconds().max(0)
         }
@@ -2470,7 +2031,7 @@ fn git_structure(
             json!({
                 "sha": sha,
                 "revertedAfterFailure": reverted_after(storage, &cause.id, git.failure_time),
-                "blameOfLine": sha.as_ref().is_some_and(|sha| git.blame_shas.contains(sha)),
+                "blameOfLine": sha.as_ref().is_some_and(|s| git.blame_shas.contains(s)),
                 "touchedFailingHunk": touched_line(storage, &cause.id, &git.files, git.line),
                 "hop": cause.depth,
                 "edge": cause.path.last().map(|hop| hop.link_type.as_str()),
@@ -2520,13 +2081,9 @@ struct PackageAnchor {
 }
 
 fn parse_package_anchor(id: &str) -> Option<PackageAnchor> {
-    let rest = id.strip_prefix("pkg:")?;
-    let (head, version) = rest.rsplit_once('@')?;
+    let (head, version) = id.strip_prefix("pkg:")?.rsplit_once('@')?;
     let (ecosystem, name) = head.split_once(':')?;
-    if ecosystem.is_empty() || name.is_empty() || version.is_empty() {
-        return None;
-    }
-    Some(PackageAnchor {
+    (!ecosystem.is_empty() && !name.is_empty() && !version.is_empty()).then(|| PackageAnchor {
         ecosystem: ecosystem.to_string(),
         name: name.to_string(),
         version: version.to_string(),
@@ -2552,14 +2109,14 @@ fn upstream_note_for(
         storage
             .get_connections_for_memory(&cause.id)
             .is_ok_and(|edges| {
-                edges.iter().any(|edge| {
-                    edge.source_id == cause.id
-                        && edge.link_type == "touched"
-                        && edge.target_id.starts_with("pkg:")
-                }) && !edges.iter().any(|edge| {
-                    edge.source_id == cause.id
-                        && edge.link_type == "anchored_to"
-                        && edge.target_id.starts_with("upstream:")
+                edges.iter().any(|e| {
+                    e.source_id == cause.id
+                        && e.link_type == "touched"
+                        && e.target_id.starts_with("pkg:")
+                }) && !edges.iter().any(|e| {
+                    e.source_id == cause.id
+                        && e.link_type == "anchored_to"
+                        && e.target_id.starts_with("upstream:")
                 })
             })
     });
@@ -2569,11 +2126,6 @@ fn upstream_note_for(
     })
 }
 
-/// When a recorded `corrects` edge names a commit that is an ancestor of the
-/// failure revision, add that commit. The revert itself may sit on another
-/// branch (it is not required to be a descendant of the failure). Missing git
-/// objects are reported; nothing is fetched. A cause the walk already reached
-/// is left as it is.
 fn extend_revert_ancestry(
     storage: &Arc<Storage>,
     scope: &str,
@@ -2595,21 +2147,19 @@ fn extend_revert_ancestry(
     let mut missing_objects = false;
     let mut added = Vec::new();
     for edge in edges {
-        if edge.link_type != "corrects" || edge.source_id == edge.target_id {
-            continue;
-        }
-        if edge.target_id == failure_id || causes.iter().any(|cause| cause.id == edge.target_id) {
-            continue;
-        }
-        if !in_scope(storage.as_ref(), &edge.source_id, scope).unwrap_or(false)
+        if edge.link_type != "corrects"
+            || edge.source_id == edge.target_id
+            || edge.target_id == failure_id
+            || causes.iter().any(|cause| cause.id == edge.target_id)
+            || !in_scope(storage.as_ref(), &edge.source_id, scope).unwrap_or(false)
             || !in_scope(storage.as_ref(), &edge.target_id, scope).unwrap_or(false)
         {
             continue;
         }
-        let Ok(Some(revert)) = storage.get_node(&edge.source_id) else {
-            continue;
-        };
-        let Ok(Some(cause)) = storage.get_node(&edge.target_id) else {
+        let (Ok(Some(revert)), Ok(Some(cause))) = (
+            storage.get_node(&edge.source_id),
+            storage.get_node(&edge.target_id),
+        ) else {
             continue;
         };
         let (Some(revert_sha), Some(cause_sha)) = (commit_sha(&revert), commit_sha(&cause)) else {
@@ -2624,14 +2174,9 @@ fn extend_revert_ancestry(
             Ok(false) => {}
         }
     }
-    let from = nodes
-        .iter()
-        .find(|node| node.id == failure_id)
-        .map_or_default(|node| node.from.clone());
-    let depth = nodes
-        .iter()
-        .find(|node| node.id == failure_id)
-        .map_or(1, |node| node.depth.saturating_add(1));
+    let failure_node = nodes.iter().find(|node| node.id == failure_id);
+    let from = failure_node.map_or_default(|node| node.from.clone());
+    let depth = failure_node.map_or(1, |node| node.depth.saturating_add(1));
     for (cause_id, revert_id) in added {
         if nodes.iter().any(|node| node.id == cause_id) {
             continue;
@@ -2640,25 +2185,25 @@ fn extend_revert_ancestry(
             .first()
             .cloned()
             .unwrap_or_else(|| failure_id.to_string());
-        let reached = Reached {
+        let path = vec![Hop {
+            source_id: revert_id,
+            target_id: cause_id.clone(),
+            link_type: "corrects".into(),
+        }];
+        nodes.push(Reached {
             id: cause_id.clone(),
             depth,
-            path: vec![Hop {
-                source_id: revert_id,
-                target_id: cause_id,
-                link_type: "corrects".into(),
-            }],
+            path: path.clone(),
             start: start.clone(),
             from: from.clone(),
-        };
-        nodes.push(Reached {
-            id: reached.id.clone(),
-            depth: reached.depth,
-            path: reached.path.clone(),
-            start,
-            from: reached.from.clone(),
         });
-        causes.push(reached);
+        causes.push(Reached {
+            id: cause_id,
+            depth,
+            path,
+            start,
+            from: from.clone(),
+        });
     }
     missing_objects.then(|| {
         "a revert's ancestry could not be checked because a commit object is not in the local repository; nothing was fetched".to_string()
@@ -2671,8 +2216,7 @@ fn apply_version_range(
     nodes: &mut Vec<Reached>,
     causes: &mut Vec<Reached>,
 ) -> Option<Value> {
-    let points = points?;
-    let (worked_in, broke_in, repo) = points.iter().find_map(|point| match point {
+    let (worked_in, broke_in, repo) = points?.iter().find_map(|point| match point {
         StartPoint::VersionRange {
             worked_in,
             broke_in,
@@ -2682,7 +2226,7 @@ fn apply_version_range(
         _ => None,
     })?;
     let window = match crate::tools::repo_ingest::first_parent_rev_list(
-        std::path::Path::new(repo),
+        Path::new(repo),
         worked_in,
         broke_in,
     ) {
@@ -2709,9 +2253,8 @@ fn apply_version_range(
         _ => true,
     });
     let dropped: HashSet<&str> = excluded.iter().map(String::as_str).collect();
-    nodes.retain(|node| match node_commit_sha(storage, &node.id) {
-        Some(sha) => !dropped.contains(sha.as_str()),
-        None => true,
+    nodes.retain(|node| {
+        node_commit_sha(storage, &node.id).is_none_or(|sha| !dropped.contains(sha.as_str()))
     });
     let because = if excluded.is_empty() {
         format!(
@@ -2748,32 +2291,24 @@ fn node_commit_sha(storage: &Arc<Storage>, id: &str) -> Option<String> {
 }
 
 fn registry_path_without_local_vcs(path: &str) -> bool {
-    if vestige_core::advanced::git_records::registry_package(path).is_none() {
-        return false;
-    }
-    local_crate_sha(path).is_none()
+    vestige_core::advanced::git_records::registry_package(path).is_some()
+        && local_crate_sha(path).is_none()
 }
 
-/// sha1 or gitHead from a crate directory that is already on disk.
-/// Walks up from the frame's file. Does not search the network.
 fn local_crate_sha(path: &str) -> Option<String> {
-    let mut dir = std::path::Path::new(path).parent()?.to_path_buf();
+    let mut dir = Path::new(path).parent()?.to_path_buf();
     for _ in 0..8 {
-        let vcs = dir.join(".cargo_vcs_info.json");
-        if let Some(sha) = std::fs::read_to_string(&vcs)
-            .ok()
-            .as_deref()
-            .and_then(|text| json_object_sha(text, "sha1"))
-        {
-            return Some(sha);
-        }
-        let package = dir.join("package.json");
-        if let Some(sha) = std::fs::read_to_string(&package)
-            .ok()
-            .as_deref()
-            .and_then(|text| json_object_sha(text, "gitHead"))
-        {
-            return Some(sha);
+        for (file, key) in [
+            (".cargo_vcs_info.json", "sha1"),
+            ("package.json", "gitHead"),
+        ] {
+            if let Some(sha) = std::fs::read_to_string(dir.join(file))
+                .ok()
+                .as_deref()
+                .and_then(|text| json_object_sha(text, key))
+            {
+                return Some(sha);
+            }
         }
         if !dir.pop() {
             break;
@@ -2785,7 +2320,7 @@ fn local_crate_sha(path: &str) -> Option<String> {
 fn json_object_sha(text: &str, key: &str) -> Option<String> {
     let value: Value = serde_json::from_str(text).ok()?;
     let sha = value.get(key)?.as_str()?.to_ascii_lowercase();
-    (sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())).then_some(sha)
+    full_sha(&sha).then_some(sha)
 }
 
 fn content_of(storage: &Arc<Storage>, id: &str) -> String {
@@ -2796,9 +2331,8 @@ fn content_of(storage: &Arc<Storage>, id: &str) -> String {
         .map_or_default(|node| node.content.chars().take(160).collect())
 }
 
-/// Fixture for the stdio test: an effect, its recorded cause, and a same-text decoy.
 #[doc(hidden)]
-pub fn seed_recorded_cause(dir: &std::path::Path) -> Result<(String, String, String), String> {
+pub fn seed_recorded_cause(dir: &Path) -> Result<(String, String, String), String> {
     let storage = crate::strata_memory::open(dir).map_err(|err| err.to_string())?;
     let effect = ingest_id(&storage, "user", "login handler failed")?;
     let cause = ingest_id(&storage, "user", "commit flipped the auth timeout")?;
@@ -2813,7 +2347,7 @@ pub fn seed_recorded_cause(dir: &std::path::Path) -> Result<(String, String, Str
 fn ingest_id(storage: &Arc<Storage>, scope: &str, content: &str) -> Result<String, String> {
     storage
         .ingest_in_scope(
-            vestige_core::IngestInput {
+            IngestInput {
                 content: content.to_string(),
                 ..Default::default()
             },
@@ -2829,9 +2363,9 @@ fn save_link(
     target: &str,
     link_type: &str,
 ) -> Result<(), String> {
-    let now = chrono::Utc::now();
+    let now = Utc::now();
     storage
-        .save_connection(&vestige_core::ConnectionRecord {
+        .save_connection(&ConnectionRecord {
             source_id: source.to_string(),
             target_id: target.to_string(),
             strength: 1.0,

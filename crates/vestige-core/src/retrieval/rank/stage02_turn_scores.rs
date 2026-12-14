@@ -128,9 +128,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             sc *= mult;
             sc_own *= mult;
         }
-        // Anderson ACT-R Fan Effect (rare personal-anchor lift on declarative turns):
-        // When a turn matches low-fan (`df <= 3`) exact non-speaker query cues, amplify by
-        // monotone ACT-R fan strength so one-of-a-kind personal anchors outrank high-fan hubs.
+        // Anderson ACT-R Fan Effect (rare personal-anchor lift on declarative turns): When a turn matches low-fan (`df <= 3`) exact non-speaker query cues, amplify by monotone ACT-R fan strength so one-of-a-kind personal anchors outrank high-fan hubs.
         if sc_own > 0.0 && !t.is_question && !t.is_backchannel && nt >= 16 {
             let q16_one = crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE;
             let mut best_fan_q16: u64 = q16_one;
@@ -172,10 +170,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let add = 0.02 * dph_bonus + 0.018 * lgd_bonus;
             sc_own += add;
             sc += add;
-            // Algo 4 (ClausIE Atomic Clause Micro-Span Max-P): on long multi-paragraph turns
-            // (`>= 1200` bytes), BM25 length normalization can bury a dense 1-sentence needle.
-            // Measure max distinct exact query groups inside any single sentence/clause and apply
-            // a bounded Max-P lift (`<= 1.24x`) when a single clause covers >= 2 exact query groups.
+            // Algo 4 (ClausIE Atomic Clause Micro-Span Max-P): on long multi-paragraph turns (`>= 1200` bytes), BM25 length normalization can bury a dense 1-sentence needle.
             if !ix.has_tool_calls
                 && ix.session_turns.len() >= 60
                 && t.body_for_headers.len() >= 1600
@@ -213,8 +208,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
         t_own[ti] = sc_own;
         t_raw[ti] = sc;
-        // Content-token count: TurnIx.content is DetHashSet<u32> of content term ids
-        // (same field the s5 gate analysis used). This is NOT a UTF-8 char count.
+        // Content-token count: TurnIx.content is DetHashSet<u32> of content term ids (same field the s5 gate analysis used).
         let content_tokens = t.content.len();
         let keep_full_carry = t.speaker == "assistant" || t.is_short_reply || content_tokens <= 8;
         let is_partner_q_reply = !t.is_question
@@ -270,8 +264,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 t_turn_raw[ti] += bigram_bonus + ppm_bonus;
             }
         }
-        // #10 1-WL Local Neighborhood Structural Color alignment: mild tie-break boost when
-        // interrogative query archetype aligns with structural slot shape (no shared words needed).
+        // #10 1-WL Local Neighborhood Structural Color alignment: mild tie-break boost when interrogative query archetype aligns with structural slot shape (no shared words needed).
         let wl_c = crate::retrieval::lexical::ppm_surprisal::wl1_turn_color(ix, ti);
         let wl_align = !t.is_question
             && !t.is_backchannel
@@ -309,10 +302,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         );
     }
 
-    // Q16.16 Shannon Echo & Zero-Surprise Dampener (`Q16_QUARTER = 0.25x` turn prior):
-    // quarantines high-echo subordinate deontic restatements (`rho_echo >= 0.70`),
-    // zero-surprise polar acks (`IC_novel < 1.0 bit`), and unqueried synthetic time headers,
-    // while honoring Revealed-Preference Interrogative Immunity on preference queries.
+    // Q16.16 Shannon Echo & Zero-Surprise Dampener (`Q16_QUARTER = 0.25x` turn prior): quarantines high-echo subordinate deontic restatements (`rho_echo >= 0.70`), zero-surprise polar acks (`IC_novel < 1.0 bit`), and unqueried synthetic time headers, while honoring Revealed-Preference Interrogative Immunity on preference queries.
     let has_named_s2 = ix
         .turns
         .iter()

@@ -19,15 +19,10 @@ pub fn prove_premise_coverage(
     required_premises: &[String],
     evidence_slots: &BTreeSet<String>,
 ) -> PremiseCoverageProof {
-    let mut covered = Vec::new();
-    let mut missing = Vec::new();
-    for p in required_premises {
-        if evidence_slots.contains(p) {
-            covered.push(p.clone());
-        } else {
-            missing.push(p.clone());
-        }
-    }
+    let (covered, missing): (Vec<String>, Vec<String>) = required_premises
+        .iter()
+        .cloned()
+        .partition(|p| evidence_slots.contains(p));
     let all_covered = missing.is_empty();
     let mut h = blake3::Hasher::new();
     h.update(b"strata-premise-proof-v1:");
@@ -55,7 +50,7 @@ pub struct CeilingStageReport {
 
 pub fn evaluate_five_piece_ceiling(
     required_premises: &[String],
-    raw_candidates: &[(String, bool)], // (slot, is_superseded)
+    raw_candidates: &[(String, bool)],
 ) -> CeilingStageReport {
     let active_slots: BTreeSet<String> = raw_candidates
         .iter()
@@ -86,12 +81,11 @@ pub fn v12_preserve_user_window(turns: &[(i64, String)]) -> (String, String) {
     let preserved = if joined.len() <= V12_WINDOW_BYTES {
         joined
     } else {
-        // Snap cleanly at UTF-8 char boundary up to 18,000 bytes
         let mut end = V12_WINDOW_BYTES;
         while !joined.is_char_boundary(end) {
             end -= 1;
         }
-        joined[..end].to_string()
+        joined.get(..end).unwrap_or(&joined).to_string()
     };
     (digest, preserved)
 }
@@ -114,10 +108,9 @@ pub fn verify_post_generation(
             return ReflexPostVerdict::OverruledCitationRejected(ov.clone());
         }
     }
-    let claims_unknown = draft_answer.to_ascii_lowercase().contains("i don't know")
-        || draft_answer
-            .to_ascii_lowercase()
-            .contains("insufficient information");
+    let lower = draft_answer.to_ascii_lowercase();
+    let claims_unknown =
+        lower.contains("i don't know") || lower.contains("insufficient information");
     if premises_all_covered && claims_unknown {
         return ReflexPostVerdict::FalseAbstentionRejected;
     }
@@ -134,7 +127,7 @@ pub struct OfficialEvalSummary {
 }
 
 pub fn score_unified_benchmark(
-    retrieval_queries: &[(Vec<String>, BTreeSet<String>)], // (top5_returned, gold_set)
+    retrieval_queries: &[(Vec<String>, BTreeSet<String>)],
     unauthorized_attempts_blocked: &[bool],
 ) -> OfficialEvalSummary {
     let mut any_hits = 0usize;
@@ -152,14 +145,14 @@ pub fn score_unified_benchmark(
             h.update(id.as_bytes());
         }
     }
-    let qn = f64::from(u32::try_from(retrieval_queries.len().max(1)).unwrap_or(u32::MAX));
+    let as_f64 = |n: usize| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+    let qn = as_f64(retrieval_queries.len().max(1));
     let sec_ok = unauthorized_attempts_blocked.iter().filter(|&&b| b).count();
-    let sn =
-        f64::from(u32::try_from(unauthorized_attempts_blocked.len().max(1)).unwrap_or(u32::MAX));
+    let sn = as_f64(unauthorized_attempts_blocked.len().max(1));
     OfficialEvalSummary {
-        any_at_5: f64::from(u32::try_from(any_hits).unwrap_or(u32::MAX)) / qn,
-        all_at_5: f64::from(u32::try_from(all_hits).unwrap_or(u32::MAX)) / qn,
-        authority_block_rate: f64::from(u32::try_from(sec_ok).unwrap_or(u32::MAX)) / sn,
+        any_at_5: as_f64(any_hits) / qn,
+        all_at_5: as_f64(all_hits) / qn,
+        authority_block_rate: as_f64(sec_ok) / sn,
         packet_blake3: h.finalize().to_hex().to_string(),
     }
 }

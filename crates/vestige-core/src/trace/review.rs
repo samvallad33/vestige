@@ -1,130 +1,82 @@
-//! # Memory PRs — review changes to an agent's brain like code
-//!
-//! Memory writes auto-commit by default and leave a receipt. When a user opts
-//! into review, a flagged write opens a reviewable [`MemoryPr`] instead.
-//! [`classify_write`] classifies a
-//! [`WriteContext`] and a [`ReviewMode`], it returns the [`RiskClass`] and the
-//! [`RiskSignal`]s that explain, in plain language, *why* a write needs review.
-//!
-//! ## The three modes (one-click in the dashboard)
-//!
-//! | Mode | Behaviour |
-//! |------|-----------|
-//! | [`ReviewMode::Fast`] | Never gate. **Default.** Every write auto-commits. |
-//! | [`ReviewMode::RiskGated`] | Opt-in: auto-commit ordinary writes; open a PR for risky ones. |
-//! | [`ReviewMode::Paranoid`] | Gate *every* write. Nothing enters the brain without approval. |
-//!
-//! ## What counts as "risky" (the taxonomy)
-//!
-//! A write is risky when any of these hold:
-//! - it **contradicts a high-trust memory**,
-//! - it **supersedes / forgets / merges / protects** existing memory,
-//! - it touches **identity, user preference, workflow, or project positioning**,
-//! - it asserts a **permission / auth / security / money / bounty / legal-ish** fact,
-//! - it is a **dream consolidation** proposal,
-//! - it **resurrects a decayed** memory (below the retention threshold),
-//! - it is part of a **low-confidence batch import**,
-//! - it is an **external connector write without strong provenance**.
-//!
-//! Each rule maps to a [`RiskSignal`] so the resulting Memory PR is fully
-//! self-explaining.
+//! Risk-gated write classification and Memory PR data model.
 
 use serde::{Deserialize, Serialize};
 
 use super::WriteSource;
 
-/// A memory is "high trust" at or above this FSRS retrievability/trust score.
-/// Contradicting something this trusted is always worth a review.
+/// Trust floor at or above which contradicting an existing memory triggers review.
 pub const HIGH_TRUST_FLOOR: f64 = 0.7;
-
-/// Writes below this confidence are treated as low-confidence (e.g. a bulk
-/// import where the model wasn't sure).
+/// Confidence floor below which batch-imported writes trigger review.
 pub const LOW_CONFIDENCE_FLOOR: f64 = 0.5;
 
-// ============================================================================
-// REVIEW MODE
-// ============================================================================
+const SENSITIVE_NODE_TYPES: &[&str] = &[
+    "identity",
+    "preference",
+    "user_preference",
+    "credential",
+    "permission",
+    "security",
+    "constitution",
+];
 
-/// How aggressively the agent's brain gates incoming writes.
+/// Write-gating aggressiveness mode.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewMode {
-    /// Never gate — every write auto-commits.
     #[default]
     Fast,
-    /// Opt-in: auto-commit ordinary writes, open a PR for risky ones.
     RiskGated,
-    /// Gate every write — nothing enters the brain without approval.
     Paranoid,
 }
 
 impl ReviewMode {
-    /// Stable string label, also the wire form.
     pub fn as_str(&self) -> &'static str {
         match self {
-            ReviewMode::Fast => "fast",
-            ReviewMode::RiskGated => "risk_gated",
-            ReviewMode::Paranoid => "paranoid",
+            Self::Fast => "fast",
+            Self::RiskGated => "risk_gated",
+            Self::Paranoid => "paranoid",
         }
     }
 
-    /// Strict parse (case-insensitive, tolerant of `-`/`_`): `None` for any
-    /// label that is not `fast`, `risk_gated`, or `paranoid`, so callers can
-    /// warn about a misconfiguration instead of silently landing on the default.
     pub fn try_from_label(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-            "fast" => Some(ReviewMode::Fast),
-            "risk_gated" => Some(ReviewMode::RiskGated),
-            "paranoid" => Some(ReviewMode::Paranoid),
+            "fast" => Some(Self::Fast),
+            "risk_gated" => Some(Self::RiskGated),
+            "paranoid" => Some(Self::Paranoid),
             _ => None,
         }
     }
 
-    /// Lenient parse. Falls back to the default [`ReviewMode::Fast`] on
-    /// anything unrecognised; prefer [`Self::try_from_label`] where the caller
-    /// can surface the fallback.
     pub fn from_label(s: &str) -> Self {
         Self::try_from_label(s).unwrap_or_default()
     }
 }
 
-// ============================================================================
-// RISK CLASSIFICATION
-// ============================================================================
-
-/// The outcome of [`classify_write`]: does this write auto-commit or open a PR?
+/// Outcome of [`classify_write`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskClass {
-    /// Ordinary context — auto-commit (a receipt is still generated).
     AutoCommit,
-    /// Risky — open a [`MemoryPr`] for review.
     Review,
 }
 
 impl RiskClass {
-    /// Stable string label.
     pub fn as_str(&self) -> &'static str {
         match self {
-            RiskClass::AutoCommit => "auto_commit",
-            RiskClass::Review => "review",
+            Self::AutoCommit => "auto_commit",
+            Self::Review => "review",
         }
     }
 
-    /// Whether this write should be held for review.
     pub fn needs_review(&self) -> bool {
-        matches!(self, RiskClass::Review)
+        matches!(self, Self::Review)
     }
 }
 
-/// A single, self-explaining reason a write was flagged for review. The
-/// `code` is stable for filtering/telemetry; the `detail` is human prose for
-/// the PR card.
+/// Self-explaining reason a write was flagged for review.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RiskSignal {
-    /// Stable machine code, e.g. `"contradicts_high_trust"`.
     pub code: String,
-    /// Plain-language explanation shown on the Memory PR.
     pub detail: String,
 }
 
@@ -137,65 +89,28 @@ impl RiskSignal {
     }
 }
 
-/// Everything [`classify_write`] needs to decide whether a write is risky.
-///
-/// All fields default to the "ordinary, safe" interpretation so callers only
-/// set the signals that actually apply to their write.
+/// Signals evaluated by [`classify_write`].
 #[derive(Debug, Clone, Default)]
 pub struct WriteContext {
-    /// Who is performing the write.
     pub source: Option<WriteSource>,
-    /// The node type being written, e.g. `"fact"`, `"preference"`, `"identity"`.
     pub node_type: String,
-    /// The content (or a representative slice) — scanned for sensitive topics.
     pub content: String,
-    /// Tags attached to the write — also scanned for sensitive topics.
     pub tags: Vec<String>,
-    /// The write contradicts an existing memory whose trust is this high.
-    /// `None` if there is no contradiction.
     pub contradicts_trust: Option<f64>,
-    /// This write supersedes / replaces an existing memory.
     pub supersedes: bool,
-    /// This write forgets / suppresses an existing memory.
     pub forgets: bool,
-    /// This write merges existing memories.
     pub merges: bool,
-    /// This write protects / pins a memory.
     pub protects: bool,
-    /// This write resurrects a memory that had decayed below retention.
     pub resurrects_decayed: bool,
-    /// Confidence of the write (0..1). `None` means "not a batch / unknown".
     pub confidence: Option<f64>,
-    /// This write is one of many in a bulk import.
     pub batch_import: bool,
-    /// For connector writes: whether the source envelope carries strong
-    /// provenance (a verified `source_system` + `source_id` + URL).
     pub strong_provenance: bool,
 }
 
-/// Node types that are intrinsically sensitive regardless of content.
-const SENSITIVE_NODE_TYPES: &[&str] = &[
-    "identity",
-    "preference",
-    "user_preference",
-    "credential",
-    "permission",
-    "security",
-    "constitution",
-];
-
-/// Classify a write into auto-commit vs. review, with the signals explaining the
-/// decision.
-///
-/// This is the immune system. It is pure and deterministic, so the dashboard's
-/// "explain this PR" view and the agent's `Ask Agent Why` action see exactly the
-/// same reasoning the gate used.
+/// Classify a write into auto-commit vs. review along with explaining risk signals.
 pub fn classify_write(ctx: &WriteContext, mode: ReviewMode) -> (RiskClass, Vec<RiskSignal>) {
-    // Mode shortcuts.
     match mode {
-        // Fast never gates — but we still collect signals so the receipt/PR
-        // record can note what *would* have been flagged.
-        ReviewMode::Fast => return (RiskClass::AutoCommit, Vec::new()),
+        ReviewMode::Fast => (RiskClass::AutoCommit, Vec::new()),
         ReviewMode::Paranoid => {
             let mut signals = collect_signals(ctx);
             if signals.is_empty() {
@@ -204,24 +119,23 @@ pub fn classify_write(ctx: &WriteContext, mode: ReviewMode) -> (RiskClass, Vec<R
                     "Paranoid mode: every write is reviewed before entering memory.",
                 ));
             }
-            return (RiskClass::Review, signals);
+            (RiskClass::Review, signals)
         }
-        ReviewMode::RiskGated => {}
-    }
-
-    let signals = collect_signals(ctx);
-    if signals.is_empty() {
-        (RiskClass::AutoCommit, signals)
-    } else {
-        (RiskClass::Review, signals)
+        ReviewMode::RiskGated => {
+            let signals = collect_signals(ctx);
+            let class = if signals.is_empty() {
+                RiskClass::AutoCommit
+            } else {
+                RiskClass::Review
+            };
+            (class, signals)
+        }
     }
 }
 
-/// Gather every risk signal that applies to a write, independent of mode.
 fn collect_signals(ctx: &WriteContext) -> Vec<RiskSignal> {
     let mut signals = Vec::new();
 
-    // 1. Contradiction against a high-trust memory.
     if let Some(trust) = ctx.contradicts_trust
         && trust >= HIGH_TRUST_FLOOR
     {
@@ -231,33 +145,33 @@ fn collect_signals(ctx: &WriteContext) -> Vec<RiskSignal> {
         ));
     }
 
-    // 2. Structural rewrites of existing memory.
-    if ctx.supersedes {
-        signals.push(RiskSignal::new(
+    for (flag, code, detail) in [
+        (
+            ctx.supersedes,
             "supersedes_memory",
             "Supersedes / replaces an existing memory.",
-        ));
-    }
-    if ctx.forgets {
-        signals.push(RiskSignal::new(
+        ),
+        (
+            ctx.forgets,
             "forgets_memory",
             "Forgets / suppresses an existing memory.",
-        ));
-    }
-    if ctx.merges {
-        signals.push(RiskSignal::new(
+        ),
+        (
+            ctx.merges,
             "merges_memory",
             "Merges existing memories into one.",
-        ));
-    }
-    if ctx.protects {
-        signals.push(RiskSignal::new(
+        ),
+        (
+            ctx.protects,
             "protects_memory",
             "Protects / pins a memory against decay and forgetting.",
-        ));
+        ),
+    ] {
+        if flag {
+            signals.push(RiskSignal::new(code, detail));
+        }
     }
 
-    // 3. Sensitive node types, sensitive-type tags, credential-shaped values.
     let node_type_lc = ctx.node_type.to_ascii_lowercase();
     if SENSITIVE_NODE_TYPES.contains(&node_type_lc.as_str()) {
         signals.push(RiskSignal::new(
@@ -269,40 +183,33 @@ fn collect_signals(ctx: &WriteContext) -> Vec<RiskSignal> {
         signals.push(RiskSignal::new("sensitive_topic", reason));
     }
 
-    // 4. Dream consolidation proposals.
     if matches!(ctx.source, Some(WriteSource::Dream)) {
         signals.push(RiskSignal::new(
             "dream_consolidation",
             "Proposed by dream consolidation — a machine-generated change to memory.",
         ));
     }
-
-    // 5. Decay-below-threshold resurrection.
     if ctx.resurrects_decayed {
         signals.push(RiskSignal::new(
             "resurrects_decayed",
             "Resurrects a memory that had decayed below the retention threshold.",
         ));
     }
-
-    // 6. Low-confidence batch imports.
     if ctx.batch_import {
-        if let Some(conf) = ctx.confidence {
-            if conf < LOW_CONFIDENCE_FLOOR {
-                signals.push(RiskSignal::new(
-                    "low_confidence_batch",
-                    format!("Low-confidence batch import (confidence {conf:.2} < {LOW_CONFIDENCE_FLOOR:.2})."),
-                ));
-            }
-        } else {
-            signals.push(RiskSignal::new(
+        match ctx.confidence {
+            Some(conf) if conf < LOW_CONFIDENCE_FLOOR => signals.push(RiskSignal::new(
+                "low_confidence_batch",
+                format!(
+                    "Low-confidence batch import (confidence {conf:.2} < {LOW_CONFIDENCE_FLOOR:.2})."
+                ),
+            )),
+            None => signals.push(RiskSignal::new(
                 "unscored_batch",
                 "Batch import with no confidence score.",
-            ));
+            )),
+            Some(_) => {}
         }
     }
-
-    // 7. External connector writes without strong provenance.
     if matches!(ctx.source, Some(WriteSource::Connector)) && !ctx.strong_provenance {
         signals.push(RiskSignal::new(
             "weak_provenance_connector",
@@ -313,11 +220,6 @@ fn collect_signals(ctx: &WriteContext) -> Vec<RiskSignal> {
     signals
 }
 
-/// Decide whether a write is sensitive from structure only, and say why.
-///
-/// No topic word list: the write is held when a tag names one of the
-/// engine's own sensitive node types (a tag is a deliberate label), or when
-/// the content carries a credential-shaped value (format-based secret scan).
 fn sensitive_topic_reason(content: &str, tags: &[String]) -> Option<String> {
     if let Some(tag) = tags
         .iter()
@@ -326,186 +228,133 @@ fn sensitive_topic_reason(content: &str, tags: &[String]) -> Option<String> {
     {
         return Some(format!("Tagged with a sensitive type: {tag}."));
     }
-    if !crate::security::scan_secrets(content).is_empty() {
-        return Some("Carries a credential-shaped value.".to_string());
-    }
-    None
+    (!crate::security::scan_secrets(content).is_empty())
+        .then(|| "Carries a credential-shaped value.".to_string())
 }
 
-// ============================================================================
-// MEMORY PR DATA MODEL
-// ============================================================================
-
-/// What kind of change a Memory PR represents.
+/// Kind of change represented by a [`MemoryPr`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryPrKind {
-    /// A brand-new fact entering the brain.
     NewFact,
-    /// An existing fact being strengthened / reinforced.
     StrengthenedFact,
-    /// A contradiction was detected against existing memory.
     ContradictionDetected,
-    /// A memory being superseded by a newer one.
     MemorySuperseded,
-    /// A new edge added to the knowledge graph.
     EdgeAdded,
-    /// A node decayed below the retention threshold.
     NodeDecayed,
-    /// Dream consolidation proposed a merge / insight.
     DreamConsolidation,
 }
 
 impl MemoryPrKind {
-    /// Stable string label.
     pub fn as_str(&self) -> &'static str {
         match self {
-            MemoryPrKind::NewFact => "new_fact",
-            MemoryPrKind::StrengthenedFact => "strengthened_fact",
-            MemoryPrKind::ContradictionDetected => "contradiction_detected",
-            MemoryPrKind::MemorySuperseded => "memory_superseded",
-            MemoryPrKind::EdgeAdded => "edge_added",
-            MemoryPrKind::NodeDecayed => "node_decayed",
-            MemoryPrKind::DreamConsolidation => "dream_consolidation",
+            Self::NewFact => "new_fact",
+            Self::StrengthenedFact => "strengthened_fact",
+            Self::ContradictionDetected => "contradiction_detected",
+            Self::MemorySuperseded => "memory_superseded",
+            Self::EdgeAdded => "edge_added",
+            Self::NodeDecayed => "node_decayed",
+            Self::DreamConsolidation => "dream_consolidation",
         }
     }
 
-    /// Parse from a label; `None` if unrecognised.
     pub fn from_label(s: &str) -> Option<Self> {
-        Some(match s {
-            "new_fact" => MemoryPrKind::NewFact,
-            "strengthened_fact" => MemoryPrKind::StrengthenedFact,
-            "contradiction_detected" => MemoryPrKind::ContradictionDetected,
-            "memory_superseded" => MemoryPrKind::MemorySuperseded,
-            "edge_added" => MemoryPrKind::EdgeAdded,
-            "node_decayed" => MemoryPrKind::NodeDecayed,
-            "dream_consolidation" => MemoryPrKind::DreamConsolidation,
-            _ => return None,
-        })
+        match s {
+            "new_fact" => Some(Self::NewFact),
+            "strengthened_fact" => Some(Self::StrengthenedFact),
+            "contradiction_detected" => Some(Self::ContradictionDetected),
+            "memory_superseded" => Some(Self::MemorySuperseded),
+            "edge_added" => Some(Self::EdgeAdded),
+            "node_decayed" => Some(Self::NodeDecayed),
+            "dream_consolidation" => Some(Self::DreamConsolidation),
+            _ => None,
+        }
     }
 }
 
-/// The review status of a Memory PR.
+/// Review status of a [`MemoryPr`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryPrStatus {
-    /// Awaiting a decision.
     #[default]
     Pending,
-    /// Promoted into long-term memory as-is.
     Promoted,
-    /// Merged into an existing memory.
     Merged,
-    /// Superseded an existing memory.
     Superseded,
-    /// Quarantined — held in the firewall, not used for retrieval.
     Quarantined,
-    /// Forgotten — rejected and suppressed.
     Forgotten,
 }
 
 impl MemoryPrStatus {
-    /// Stable string label.
     pub fn as_str(&self) -> &'static str {
         match self {
-            MemoryPrStatus::Pending => "pending",
-            MemoryPrStatus::Promoted => "promoted",
-            MemoryPrStatus::Merged => "merged",
-            MemoryPrStatus::Superseded => "superseded",
-            MemoryPrStatus::Quarantined => "quarantined",
-            MemoryPrStatus::Forgotten => "forgotten",
+            Self::Pending => "pending",
+            Self::Promoted => "promoted",
+            Self::Merged => "merged",
+            Self::Superseded => "superseded",
+            Self::Quarantined => "quarantined",
+            Self::Forgotten => "forgotten",
         }
     }
 }
 
-/// The actions a reviewer can take on a Memory PR (the buttons in the diff UI).
+/// Reviewer actions on a [`MemoryPr`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryPrAction {
-    /// Accept the change as-is.
     Promote,
-    /// Fold it into an existing memory.
     Merge,
-    /// Use it to supersede an existing memory.
     Supersede,
-    /// Hold it in the firewall.
     Quarantine,
-    /// Reject and suppress it.
     Forget,
-    /// Ask the agent to explain the change (returns the risk signals).
     AskAgentWhy,
 }
 
 impl MemoryPrAction {
-    /// Parse from a URL/path label; `None` if unrecognised.
     pub fn from_label(s: &str) -> Option<Self> {
-        Some(match s {
-            "promote" => MemoryPrAction::Promote,
-            "merge" => MemoryPrAction::Merge,
-            "supersede" => MemoryPrAction::Supersede,
-            "quarantine" => MemoryPrAction::Quarantine,
-            "forget" => MemoryPrAction::Forget,
-            "ask_agent_why" | "ask-agent-why" | "why" => MemoryPrAction::AskAgentWhy,
-            _ => return None,
-        })
+        match s {
+            "promote" => Some(Self::Promote),
+            "merge" => Some(Self::Merge),
+            "supersede" => Some(Self::Supersede),
+            "quarantine" => Some(Self::Quarantine),
+            "forget" => Some(Self::Forget),
+            "ask_agent_why" | "ask-agent-why" | "why" => Some(Self::AskAgentWhy),
+            _ => None,
+        }
     }
 
-    /// The status this action moves the PR into (`None` for `AskAgentWhy`, which
-    /// is read-only).
     pub fn resulting_status(&self) -> Option<MemoryPrStatus> {
-        Some(match self {
-            MemoryPrAction::Promote => MemoryPrStatus::Promoted,
-            MemoryPrAction::Merge => MemoryPrStatus::Merged,
-            MemoryPrAction::Supersede => MemoryPrStatus::Superseded,
-            MemoryPrAction::Quarantine => MemoryPrStatus::Quarantined,
-            MemoryPrAction::Forget => MemoryPrStatus::Forgotten,
-            MemoryPrAction::AskAgentWhy => return None,
-        })
+        match self {
+            Self::Promote => Some(MemoryPrStatus::Promoted),
+            Self::Merge => Some(MemoryPrStatus::Merged),
+            Self::Supersede => Some(MemoryPrStatus::Superseded),
+            Self::Quarantine => Some(MemoryPrStatus::Quarantined),
+            Self::Forget => Some(MemoryPrStatus::Forgotten),
+            Self::AskAgentWhy => None,
+        }
     }
 
-    /// Whether deciding the PR with this action should **release** the subject
-    /// memory from quarantine (reverse the suppression that gate_writes applied).
-    ///
-    /// A risky write is committed-then-suppressed; approving it must restore its
-    /// retrieval influence, otherwise the UI says "promoted" while the memory
-    /// stays held out — the bug this guards against. Accept actions release;
-    /// `Quarantine` keeps it held; `Forget` rejects it (stays suppressed);
-    /// `AskAgentWhy` is read-only.
     pub fn releases_memory(&self) -> bool {
-        matches!(
-            self,
-            MemoryPrAction::Promote | MemoryPrAction::Merge | MemoryPrAction::Supersede
-        )
+        matches!(self, Self::Promote | Self::Merge | Self::Supersede)
     }
 }
 
-/// A reviewable change to the agent's brain — the persisted Memory PR record.
+/// Persisted reviewable Memory PR record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MemoryPr {
-    /// UUID.
     pub id: String,
-    /// What kind of change this is.
     pub kind: MemoryPrKind,
-    /// Current review status.
     pub status: MemoryPrStatus,
-    /// Short human title for the PR list.
     pub title: String,
-    /// The proposed change as a structured diff (before/after, ids, payload).
     pub diff: serde_json::Value,
-    /// The self-explaining risk signals that opened this PR.
     pub signals: Vec<RiskSignal>,
-    /// The memory id this PR concerns, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject_id: Option<String>,
-    /// The run that produced this change, linking the PR back to the black box.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-    /// RFC3339 creation time.
     pub created_at: String,
-    /// RFC3339 decision time, once decided.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decided_at: Option<String>,
-    /// The action that resolved this PR, once decided.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<MemoryPrAction>,
 }

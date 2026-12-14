@@ -1,17 +1,4 @@
-//! Hawkes exogenous genesis scoring, burst onset detection, and temporally
-//! sensitive submodular chronological spine selection in fixed-point Q16.16.
-//!
-//! Pure deterministic integer math over sparse lexical and session structure:
-//! - O(N) Hawkes self-exciting exogenous root (`P_root`) and backward adjoint
-//!   `CascadeImpact` (Hawkes 1971; Rizoiu et al. 2017, arXiv:1708.06401).
-//! - Hearst left-directed query vocabulary novelty and local valley depth
-//!   (Hearst 1997; Galley et al. ACL 2003, P03-1071).
-//! - Kleinberg infinite-state burst automaton via zero-exp Viterbi recurrence
-//!   (Kleinberg 2002/2003).
-//! - Ghalandari & Ifrim temporal episode partitioning and PM-Mean back-reference
-//!   persistence AND-gate (ACL 2020, 2005.10107).
-//! - Martschat & Markert concave `isqrt` temporal + semantic submodular spine
-//!   selection (CoNLL 2018, K18-1023).
+//! Hawkes exogenous genesis scoring, burst onset detection, and temporally sensitive submodular chronological spine selection in fixed-point Q16.16.
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
 use crate::retrieval::rank::context::RankCtx;
@@ -41,7 +28,6 @@ pub(in crate::retrieval) fn qdiv(a: i64, b: i64) -> i64 {
 }
 
 /// Deterministic integer `exp(-0.08 * dt)` in Q16.16 (zero floating-point calls).
-/// Half-life is ~8.7 turns; gaps >= 64 turns decay to a minimal floor.
 #[inline]
 pub(in crate::retrieval) fn exp_neg_delta(dt: usize) -> i64 {
     // Precomputed round(65536 * exp(-0.08 * k)) for k = 0..64.
@@ -62,7 +48,6 @@ pub(in crate::retrieval) fn exp_neg_delta(dt: usize) -> i64 {
 }
 
 /// Deterministic natural log `ln(x)` in Q16.16 for `x >= 1`.
-/// Uses bit-length + 4-bit mantissa table scaled by `ln(2) = 45426 / 65536`.
 #[inline]
 pub(in crate::retrieval) fn ln_u32(x: u32) -> i64 {
     if x <= 1 {
@@ -113,8 +98,7 @@ pub(in crate::retrieval) struct HawkesTurnProfile {
     pub(in crate::retrieval) genesis_score: i64,
 }
 
-/// O(N) Hawkes exogenous root probability (`P_root`) and backward adjoint
-/// `CascadeImpact` over chronologically sorted `(pos, weight_q16)` events.
+/// O(N) Hawkes exogenous root probability (`P_root`) and backward adjoint `CascadeImpact` over chronologically sorted `(pos, weight_q16)` events.
 pub(in crate::retrieval) fn compute_hawkes_root_cascade(
     events: &[(usize, i64)],
 ) -> Vec<(i64, i64, i64)> {
@@ -164,7 +148,6 @@ pub(in crate::retrieval) fn compute_hawkes_root_cascade(
 }
 
 /// Kleinberg (2002) infinite-state burst automaton via zero-exp Viterbi.
-/// Returns a boolean vector marking burst onset positions (`q_t >= 1 && q_{t-1} == 0`).
 pub(in crate::retrieval) fn detect_kleinberg_burst_onsets(positions: &[usize]) -> Vec<bool> {
     let n = positions.len();
     let mut onsets = vec![false; n];
@@ -254,37 +237,28 @@ pub(in crate::retrieval) fn detect_kleinberg_burst_onsets(positions: &[usize]) -
 /// Closed-class check for meta-discourse summary/ordering request verbs and nouns.
 /// hardcode-scan: closed-class (meta-discourse request framing words only).
 fn is_meta_summary_scaffold(w: &str) -> bool {
-    matches!(
-        w,
-        "summarize"
-            | "summary"
-            | "overview"
-            | "recap"
-            | "comprehensive"
-            | "order"
-            | "chronological"
-            | "sequence"
-            | "timeline"
-            | "progression"
-            | "discussed"
-            | "covered"
-            | "brought"
-            | "mentioned"
-            | "conversation"
-            | "sessions"
-            | "aspects"
-            | "different"
-            | "throughout"
-            | "across"
-            | "everything"
-            | "provide"
-            | "list"
-            | "walk"
-    )
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "across", "aspects", "brought", "covered", "list", "order", "overview", "provide", "recap",
+        "sequence", "sessions", "summary", "timeline", "walk",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &[
+        "chronological",
+        "comprehensive",
+        "conversation",
+        "different",
+        "discussed",
+        "everything",
+        "mentioned",
+        "progression",
+        "summarize",
+        "throughout",
+    ];
+    S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
-/// Closed-class check for gratitude replies and short assistant courtesy acknowledgments
-/// carrying no novel substantive topic introduction.
+/// Closed-class check for gratitude replies and short assistant courtesy acknowledgments carrying no novel substantive topic introduction.
 /// hardcode-scan: closed-class (gratitude and affirmative discourse acknowledgments only).
 fn is_short_courtesy_ack(ix: &Index, ti: usize, novel_q_ic: i64, is_seq: bool) -> bool {
     let tr = &ix.turns[ti];
@@ -314,8 +288,7 @@ fn is_short_courtesy_ack(ix: &Index, ti: usize, novel_q_ic: i64, is_seq: bool) -
     (short_ack_lead && novel_q_ic == 0) || (tr.content.len() < 10 && novel_q_ic == 0)
 }
 
-/// Compute local TextTiling valley depth for turn `ti` against immediate predecessor
-/// turns inside the same session (1 - max lexical overlap in Q16.16).
+/// Compute local TextTiling valley depth for turn `ti` against immediate predecessor turns inside the same session (1 - max lexical overlap in Q16.16).
 fn local_valley_depth(ix: &Index, ti: usize) -> i64 {
     let tr = &ix.turns[ti];
     if tr.content.is_empty() {
@@ -362,10 +335,7 @@ fn turn_jaccard(ix: &Index, a: usize, b: usize) -> i64 {
     if union <= 0 { 0 } else { (inter << 16) / union }
 }
 
-/// Score all eligible turns across the conversation using Hawkes Exogenous Root +
-/// Adjoint Cascade, Hearst Left-Directed QueryNovelty + Valley Depth, Kleinberg Burst
-/// Onset, and PM-Mean back-reference persistence, then run Martschat-Markert `isqrt`
-/// submodular greedy selection over distinct sessions and temporal epochs.
+/// Score all eligible turns across the conversation using Hawkes Exogenous Root + Adjoint Cascade, Hearst Left-Directed QueryNovelty + Valley Depth, Kleinberg Burst Onset, and PM-Mean back-reference persistence, then run Martschat-Markert `isqrt` submodular greedy selection over distinct sessions and temporal epochs.
 pub(in crate::retrieval) fn select_hawkes_genesis_spine(
     ix: &Index,
     query: &str,
@@ -382,8 +352,7 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
         return Vec::new();
     }
 
-    // Collect deduplicated selective topic terms (`df <= max(8, ns / 2)`), excluding
-    // meta-discourse request framing words (`summary`, `order`, `discussed`, `aspects`).
+    // Collect deduplicated selective topic terms (`df <= max(8, ns / 2)`), excluding meta-discourse request framing words (`summary`, `order`, `discussed`, `aspects`).
     let max_df = ((ns as u32) / 2).max(8);
     let mut q_terms: Vec<(u32, i64, bool)> = Vec::new(); // (tid, ic_q16, is_exact)
     let mut fallback_terms: Vec<(u32, i64, bool)> = Vec::new();
@@ -436,8 +405,7 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
         }
     }
 
-    // Single linear scan over `0..nt`: compute topic-grounded relevance `w_i`, Hearst left-directed
-    // `QueryNovelty`, and filter standing policies, backchannels, closures, and courtesy acks.
+    // Single linear scan over `0..nt`: compute topic-grounded relevance `w_i`, Hearst left-directed `QueryNovelty`, and filter standing policies, backchannels, closures, and courtesy acks.
     let mut seen_left: DetHashSet<u32> = DetHashSet::default();
     let mut raw_cands: Vec<HawkesTurnProfile> = Vec::new();
     let mut max_rel: i64 = 0;
@@ -466,8 +434,7 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
         if rel_ic == 0 {
             continue;
         }
-        // Require topic grounding before claiming left-directed novelty so stray single-word
-        // matches in off-topic early sessions cannot steal `QueryNovelty = 1.0`.
+        // Require topic grounding before claiming left-directed novelty so stray single-word matches in off-topic early sessions cannot steal `QueryNovelty = 1.0`.
         let sess_grounded =
             max_s_sc <= 0.0 || s_sc >= 0.28 * max_s_sc || exact_hits >= min_topic_hits;
         if !sess_grounded {
@@ -507,8 +474,7 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
         let q_nov = qdiv(novel_ic, total_q_ic).clamp(0, ONE);
         let depth = local_valley_depth(ix, ti);
 
-        // PM-Mean AND-gate persistence: fraction of turn's rare content terms (`df <= ns/3`)
-        // that recur in a strictly later session (`last_turn > end_of_session`).
+        // PM-Mean AND-gate persistence: fraction of turn's rare content terms (`df <= ns/3`) that recur in a strictly later session (`last_turn > end_of_session`).
         let sess_end = ix.session_turns[tr.session].last().copied().unwrap_or(ti);
         let rare_cap = ((ns as u32) / 3).max(4);
         let mut rare_tot = 0i64;
@@ -546,8 +512,7 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
         return Vec::new();
     }
 
-    // Retain turns clearing a 25% relevance floor (prevents noisy 1-generic-word echoes from
-    // poisoning Hawkes excitation or Kleinberg gaps).
+    // Retain turns clearing a 25% relevance floor (prevents noisy 1-generic-word echoes from poisoning Hawkes excitation or Kleinberg gaps).
     let floor = (max_rel >> 2).max(1);
     let mut active: Vec<HawkesTurnProfile> = raw_cands
         .into_iter()
@@ -579,8 +544,7 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
         cand.cascade = casc;
         cand.burst_onset = burst_onsets[idx];
 
-        // Composite Genesis potential (Q16.16):
-        // Hawkes root-cascade + Hearst QueryNovelty * (1 + 0.5*Depth) + Kleinberg onset + PM-Mean persistence.
+        // Composite Genesis potential (Q16.16): Hawkes root-cascade + Hearst QueryNovelty * (1 + 0.5*Depth) + Kleinberg onset + PM-Mean persistence.
         let nov_term = qmul(cand.query_novelty, ONE + (cand.valley_depth >> 1));
         let onset_bonus = if cand.burst_onset { ONE >> 1 } else { 0 };
         let persist_bonus = qmul(cand.pm_persist, ONE >> 1);
@@ -594,8 +558,7 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
             .saturating_add(early_bonus);
     }
 
-    // Keep at most the single best turn per session (top 24 sessions by genesis_score) for
-    // Martschat & Markert `isqrt` temporal + semantic submodular greedy selection.
+    // Keep at most the single best turn per session (top 24 sessions by genesis_score) for Martschat & Markert `isqrt` temporal + semantic submodular greedy selection.
     let mut best_by_sess: DetHashMap<usize, HawkesTurnProfile> = DetHashMap::default();
     for cand in active {
         best_by_sess
@@ -676,11 +639,7 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
     chosen
 }
 
-/// Stage-12 entry point for longitudinal summary and event-ordering queries on long
-/// anonymous multi-session dialogues (`ns >= 16`).
-///
-/// Strictly inactive on named-speaker dialogues (LoCoMo), tool-call dialogues (STATE-Bench),
-/// compact chats (ConvoMem), and factual single-hop queries.
+/// Stage-12 entry point for longitudinal summary and event-ordering queries on long anonymous multi-session dialogues (`ns >= 16`).
 pub(in crate::retrieval) fn apply_hawkes_genesis_spine(ctx: &mut RankCtx<'_>) -> bool {
     let ns = ctx.ix.session_turns.len();
     if ctx.has_named_speakers_eff
@@ -701,8 +660,7 @@ pub(in crate::retrieval) fn apply_hawkes_genesis_spine(ctx: &mut RankCtx<'_>) ->
         return false;
     }
 
-    // Summarization allows substantive assistant explanations (`field == 1`);
-    // event ordering requires user initiative turns (`field == 0`).
+    // Summarization allows substantive assistant explanations (`field == 1`); event ordering requires user initiative turns (`field == 0`).
     let allow_assistant = is_sum;
     let spine = select_hawkes_genesis_spine(
         ctx.ix,
@@ -718,9 +676,7 @@ pub(in crate::retrieval) fn apply_hawkes_genesis_spine(ctx: &mut RankCtx<'_>) ->
         return false;
     }
 
-    // On summarization queries, protect Slots 0..=3 (preserving calibrated Bysani/silhouette Top-4)
-    // and only inject at most 1 Hawkes genesis root into Slot 4 when Slot 4's session score is weak.
-    // On event-ordering queries, protect Slots 0..=2 and allow up to 2 earlier genesis roots in Slots 3..=4.
+    // On summarization queries, protect Slots 0..=3 (preserving calibrated Bysani/silhouette Top-4) and only inject at most 1 Hawkes genesis root into Slot 4 when Slot 4's session score is weak.
     let protect_n = if is_sum { 4usize } else { 3usize };
     let max_add = if is_sum { 1usize } else { 2usize };
     if is_sum {
@@ -756,8 +712,7 @@ pub(in crate::retrieval) fn apply_hawkes_genesis_spine(ctx: &mut RankCtx<'_>) ->
         if top5_sessions.contains(&cand.session_idx) || top5_turns.contains(&cand.turn_idx) {
             continue;
         }
-        // Require either a genuinely earlier session than the protected Top-3 ceiling OR strong
-        // left-directed QueryNovelty / Kleinberg onset so late noise never evicts calibrated Slots 3..4.
+        // Require either a genuinely earlier session than the protected Top-3 ceiling OR strong left-directed QueryNovelty / Kleinberg onset so late noise never evicts calibrated Slots 3..4.
         if cand.session_idx >= max_top3_sess && !cand.burst_onset && cand.query_novelty < (ONE >> 1)
         {
             continue;

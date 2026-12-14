@@ -1,15 +1,6 @@
-//! How many tests a run collected, read only from a runner's own structured
-//! output: one JSON report, JSON lines, or a junit XML file. Plain text is
-//! never read, so a run whose runner gave neither has no count.
-//!
-//! | Format | Read |
-//! |---|---|
-//! | Jest and Vitest `--json` | `numTotalTests`, `numPassedTests`, `numFailedTests` |
-//! | Mocha `--reporter json` | `stats.tests`, `stats.passes`, `stats.failures` |
-//! | pytest-json-report | `summary.collected` (else `summary.total`), `passed`, `failed` |
-//! | libtest JSON (`cargo test -- --format json`, nextest) | suite `test_count`, `passed`, `failed` |
-//! | `go test -json` | distinct `(Package, Test)` that ran, passed, failed |
-//! | junit XML | `tests`, `failures` and `errors` of `<testsuites>`, else summed over `<testsuite>` |
+//! Structured test-runner output counters (Jest/Vitest, Mocha, pytest, libtest, `go test -json`, JUnit XML).
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,12 +11,10 @@ pub struct TestCount {
     pub collected: u64,
     pub passed: Option<u64>,
     pub failed: Option<u64>,
-    /// Which format the count was read from.
     pub source: String,
 }
 
 impl TestCount {
-    /// The run executed no test at all: none collected, or none passed or failed.
     pub fn ran_none(&self) -> bool {
         self.collected == 0 || (self.passed == Some(0) && self.failed.unwrap_or(0) == 0)
     }
@@ -44,7 +33,7 @@ fn count(collected: u64, passed: Option<u64>, failed: Option<u64>, source: &str)
     }
 }
 
-/// Count tests from a runner's standard output.
+/// Count tests from a runner's structured standard output.
 pub fn from_output(output: &str) -> Option<TestCount> {
     let text = output.trim();
     if text.starts_with('{')
@@ -82,9 +71,8 @@ fn json_lines(text: &str) -> Option<TestCount> {
     let mut libtest = false;
     let (mut started, mut lt_passed, mut lt_failed) = (0u64, 0u64, 0u64);
     let mut go = false;
-    let mut ran = std::collections::BTreeSet::new();
-    let mut go_passed = std::collections::BTreeSet::new();
-    let mut go_failed = std::collections::BTreeSet::new();
+    let (mut ran, mut go_passed, mut go_failed) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for line in text.lines().map(str::trim).filter(|l| l.starts_with('{')) {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -125,9 +113,8 @@ fn json_lines(text: &str) -> Option<TestCount> {
         }
     }
     if libtest {
-        let collected = started.max(lt_passed + lt_failed);
         return Some(count(
-            collected,
+            started.max(lt_passed + lt_failed),
             Some(lt_passed),
             Some(lt_failed),
             "libtest-json",
@@ -144,24 +131,25 @@ fn json_lines(text: &str) -> Option<TestCount> {
     None
 }
 
-/// The attributes of one XML start tag, `name="value"` or `name='value'`.
 fn attributes(tag: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = tag;
-    while let Some(eq) = rest.find('=') {
-        let name = rest[..eq]
-            .rsplit(|c: char| c.is_whitespace())
+    while let Some((before_eq, after_eq)) = rest.split_once('=') {
+        let name = before_eq
+            .rsplit(char::is_whitespace)
             .next()
             .unwrap_or("")
             .to_string();
-        let after = rest[eq + 1..].trim_start();
-        let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+        let after = after_eq.trim_start();
+        let Some(q) = after.chars().next().filter(|&c| c == '"' || c == '\'') else {
             break;
         };
-        let body = &after[1..];
-        let Some(end) = body.find(q) else { break };
-        out.push((name, body[..end].to_string()));
-        rest = &body[end + 1..];
+        let body = after.get(1..).unwrap_or("");
+        let Some((val, tail)) = body.split_once(q) else {
+            break;
+        };
+        out.push((name, val.to_string()));
+        rest = tail;
     }
     out
 }
@@ -173,9 +161,6 @@ fn attr(attrs: &[(String, String)], name: &str) -> Option<u64> {
         .and_then(|(_, v)| v.trim().parse().ok())
 }
 
-/// The `<testcase>` elements of a report: (cases, failed, skipped). A case
-/// failed when it holds a `<failure>` or `<error>`, and was skipped when it
-/// holds a `<skipped>`.
 #[derive(Default)]
 struct Cases {
     total: u64,
@@ -194,22 +179,20 @@ impl Cases {
     }
 }
 
-/// Count tests from a junit XML report. The runner's own `tests` totals win;
-/// a report without them, such as the one Node's built-in reporter writes, is
-/// counted by its `<testcase>` elements.
+/// Count tests from a JUnit XML report.
 pub fn from_junit(xml: &str) -> Option<TestCount> {
     let mut suites_root: Option<Vec<(String, String)>> = None;
     let mut suites: Vec<Vec<(String, String)>> = Vec::new();
     let mut cases = Cases::default();
     let mut rest = xml;
-    while let Some(lt) = rest.find('<') {
-        rest = &rest[lt + 1..];
-        if let Some(after) = rest.strip_prefix("!--") {
+    while let Some((_, after_lt)) = rest.split_once('<') {
+        if let Some(after) = after_lt.strip_prefix("!--") {
             rest = after.split_once("-->").map_or("", |(_, r)| r);
             continue;
         }
-        let Some(gt) = rest.find('>') else { break };
-        let tag = &rest[..gt];
+        let Some((tag, after_gt)) = after_lt.split_once('>') else {
+            break;
+        };
         let closing = tag.starts_with('/');
         let name: String = tag
             .trim_start_matches('/')
@@ -242,10 +225,9 @@ pub fn from_junit(xml: &str) -> Option<TestCount> {
             }
             _ => {}
         }
-        rest = &rest[gt + 1..];
+        rest = after_gt;
     }
     cases.close();
-    // A missing failures, errors or skipped attribute counts as zero.
     let sum = |key: &str| -> u64 { suites.iter().filter_map(|a| attr(a, key)).sum() };
     let (collected, failed, skipped) = match &suites_root {
         Some(root) if attr(root, "tests").is_some() => (

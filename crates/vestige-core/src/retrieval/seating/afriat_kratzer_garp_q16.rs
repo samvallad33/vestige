@@ -1,14 +1,4 @@
-//! Commit 13: Afriat-Varian-Warshall Revealed-Preference GARP (`u32` Bit-Parallel Closure + `CCEI`
-//! Potentials) & Kratzer Modal Ordering Sources x Searle-Vanderveken 7-Tuple Illocutionary Force (`Q16.16`).
-//!
-//! Grounded in:
-//! - Afriat (1967), "The Construction of Utility Functions from Expenditure Data",
-//! - Varian (Econometrica 1982), "The Nonparametric Approach to Demand Analysis" (Warshall GARP + CCEI),
-//! - Fostel, Scarf & Todd (2004), "Two New Proofs of Afriat's Theorem",
-//! - Kratzer (1981 / OUP 2012), Doubly-Relative Modal Ordering Sources `<=_{g(w_0)}`,
-//! - Searle & Vanderveken (CUP 1985), Seven-Component Illocutionary Force Algebra.
-//!
-//! Zero open-domain wordlists, zero floats, clone-invariant `u32` / `Q16.16` integer execution.
+//! Commit 13: Afriat-Varian-Warshall Revealed-Preference GARP (`u32` Bit-Parallel Closure + `CCEI` Potentials) & Kratzer Modal Ordering Sources x Searle-Vanderveken 7-Tuple Illocutionary Force (`Q16.16`).
 
 use crate::retrieval::index::{Index, TurnIx};
 use crate::retrieval::raw_tokens;
@@ -37,8 +27,7 @@ pub(in crate::retrieval) struct KratzerForceProfile {
     pub(in crate::retrieval) deg_sinc_q16: i32,
 }
 
-/// Extracts the closed-class Kratzer ordering-source mask (`deontic`, `bouletic`, `habitual`,
-/// `comparative-contrast`, `privative-avoidance`) and Searle-Vanderveken illocutionary point.
+/// Extracts the closed-class Kratzer ordering-source mask (`deontic`, `bouletic`, `habitual`, `comparative-contrast`, `privative-avoidance`) and Searle-Vanderveken illocutionary point.
 /// hardcode-scan: closed-class (1st-person pronouns, modals, conditionalizers, and contrast prepositions only).
 pub(in crate::retrieval) fn analyze_kratzer_searle_turn(tr: &TurnIx) -> KratzerForceProfile {
     let low = tr.body_for_headers.to_ascii_lowercase();
@@ -146,9 +135,7 @@ pub(in crate::retrieval) fn analyze_kratzer_searle_turn(tr: &TurnIx) -> KratzerF
     }
 }
 
-/// Bit-parallel Warshall GARP closure (`R[i] |= R[k]`) + Fostel-Scarf-Todd Afriat potential recovery
-/// fused with Kratzer minimal-frontier dominance over `cands` (`M <= 32`).
-/// Returns `Q16.16` composite revealed-preference + illocutionary utility for each candidate.
+/// Bit-parallel Warshall GARP closure (`R[i] |= R[k]`) + Fostel-Scarf-Todd Afriat potential recovery fused with Kratzer minimal-frontier dominance over `cands` (`M <= 32`).
 pub(in crate::retrieval) fn score_afriat_kratzer_candidates_q16(
     ix: &Index,
     cands: &[usize],
@@ -164,9 +151,7 @@ pub(in crate::retrieval) fn score_afriat_kratzer_candidates_q16(
         .map(|&ti| analyze_kratzer_searle_turn(&ix.turns[ti]))
         .collect();
 
-    // 1. Construct revealed-preference relation `R_0` (`u32` bit-rows):
-    //    `i R_0 j` when `cands[i]` explicitly supersedes `cands[j]` or is a chronologically later
-    //    `Charta` preference sharing a `role_objs` / entity slot with comparative/replacement framing.
+    // 1. Construct revealed-preference relation `R_0` (`u32` bit-rows): `i R_0 j` when `cands[i]` explicitly supersedes `cands[j]` or is a chronologically later `Charta` preference sharing a `role_objs` / entity slot with comparative/replacement framing.
     let mut r_mat = [0u32; 32];
     let mut p0_rev = [0u32; 32];
     for i in 0..m {
@@ -206,9 +191,7 @@ pub(in crate::retrieval) fn score_afriat_kratzer_candidates_q16(
         }
     }
 
-    // 3. GARP cycle resolution under bitemporal preference drift:
-    //    If `i` is strictly revealed-inferior to an active non-violating later choice `j` (`(p0_rev[i] & !viol) != 0`),
-    //    penalize superseded bundle `i`; source nodes in `R*` receive Fostel-Scarf-Todd top Afriat potential!
+    // 3. GARP cycle resolution under bitemporal preference drift: If `i` is strictly revealed-inferior to an active non-violating later choice `j` (`(p0_rev[i] & !viol) != 0`), penalize superseded bundle `i`; source nodes in `R*` receive Fostel-Scarf-Todd top Afriat potential!
     let mut out = vec![0i64; cands.len()];
     for i in 0..m {
         let f = &profiles[i];

@@ -1,41 +1,21 @@
-//! Wire format for segment files and `head.state`, plus every hash rule.
-//!
-//! All structs use borsh canonical encoding (little-endian fixed-width
-//! integers, fixed-size arrays as raw bytes, no maps in wire structs).
-//! [`Frame`] implements the borsh traits manually so the payload carries
-//! exactly ONE `u32` length prefix — a derived `Vec<u8>` field would emit a
-//! second length prefix of its own.
-//!
-//! Hash definitions (blake3 everywhere):
-//! * `payload_blake3(frame) = blake3(kind || payload)` — the kind byte is
-//!   bound into the frame's payload hash.
-//! * `frame_hash(frame) = blake3(frame wire bytes)` — the chain hash; each
-//!   frame's `prev_frame_hash` is the previous frame's `frame_hash`, and the
-//!   first frame's `prev_frame_hash` is the segment `header_hash`.
-//! * Merkle tree over frames (RFC6962-shaped): `leaf = H(0x00 || payload_blake3)`,
-//!   `node = H(0x01 || left || right)`, split at the largest power of two
-//!   strictly below the node count; the empty tree hashes the empty string.
-//! * `segment_hash = blake3(entire sealed segment file, header..=trailer)`;
-//!   the next segment's `prev_segment_hash` must equal it.
+//! Wire format for segment files, `head.state`, Merkle roots, and consistency proofs.
 
 use borsh::io;
 use borsh::{BorshDeserialize, BorshSerialize};
 
 pub const SEGMENT_MAGIC: [u8; 8] = *b"STRTSEG1";
 pub const SEGMENT_VERSION: u16 = 1;
-/// `prev_segment_hash` of segment 0 (all zeros, by definition).
+/// `prev_segment_hash` of segment 0.
 pub const GENESIS_PREV_SEGMENT_HASH: [u8; 32] = [0u8; 32];
 
-pub const HEADER_WIRE_SIZE: usize = 8 + 2 + 16 + 32; // 58
-pub const TRAILER_WIRE_SIZE: usize = 8 + 32 + 64; // 104
-/// Frame bytes minus payload: len u32 + kind u8 + payload_blake3 + prev_frame_hash.
-pub const FRAME_FIXED_WIRE_SIZE: usize = 4 + 1 + 32 + 32; // 69
+pub const HEADER_WIRE_SIZE: usize = 8 + 2 + 16 + 32;
+pub const TRAILER_WIRE_SIZE: usize = 8 + 32 + 64;
+/// Frame bytes minus payload: `len u32 + kind u8 + payload_blake3 + prev_frame_hash`.
+pub const FRAME_FIXED_WIRE_SIZE: usize = 4 + 1 + 32 + 32;
 /// Hard upper bound on a single Strata frame payload (64 MiB).
-/// Prevents a corrupted or crafted on-disk u32 length prefix (up to 4 GiB)
-/// from triggering an OOM process abort during `StrataLog::open` or `strata-verify`.
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
-/// Segment header. Wire: `magic[8] || version u16 || segment_id[16] || prev_segment_hash[32]`.
+/// Segment header (`magic[8] || version u16 || segment_id[16] || prev_segment_hash[32]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct SegmentHeader {
     pub magic: [u8; 8],
@@ -44,8 +24,7 @@ pub struct SegmentHeader {
     pub prev_segment_hash: [u8; 32],
 }
 
-/// Segment trailer, written by `seal()`. Wire: `frame_count u64 || merkle_root[32] || signature[64]`.
-/// The signature is ed25519 over `segment_id || prev_segment_hash || merkle_root`.
+/// Segment trailer written by `seal()` (`frame_count u64 || merkle_root[32] || signature[64]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct SegmentTrailer {
     pub frame_count: u64,
@@ -53,7 +32,7 @@ pub struct SegmentTrailer {
     pub signature: [u8; 64],
 }
 
-/// A single frame. Wire: `len u32 || kind u8 || payload[len] || payload_blake3[32] || prev_frame_hash[32]`.
+/// A single frame (`len u32 || kind u8 || payload[len] || payload_blake3[32] || prev_frame_hash[32]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub kind: u8,
@@ -80,15 +59,13 @@ impl BorshSerialize for Frame {
         writer.write_all(&[self.kind])?;
         writer.write_all(&self.payload)?;
         writer.write_all(&self.payload_blake3)?;
-        writer.write_all(&self.prev_frame_hash)?;
-        Ok(())
+        writer.write_all(&self.prev_frame_hash)
     }
 }
 
 impl BorshDeserialize for Frame {
     fn deserialize_reader<R: io::Read>(reader: &mut R) -> io::Result<Self> {
-        let len = u32::deserialize_reader(reader)?;
-        let len_usize = len as usize;
+        let len_usize = u32::deserialize_reader(reader)? as usize;
         if len_usize > MAX_FRAME_PAYLOAD_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -97,10 +74,9 @@ impl BorshDeserialize for Frame {
                 ),
             ));
         }
-        let mut kind = [0u8; 1];
-        reader.read_exact(&mut kind)?;
-        // Read in bounded chunks so a truncated stream with a large declared length
-        // fails with UnexpectedEof before allocating `len_usize` bytes up front.
+        let mut kind_buf = [0u8; 1];
+        reader.read_exact(&mut kind_buf)?;
+        let [kind] = kind_buf;
         let mut payload = Vec::with_capacity(len_usize.min(64 * 1024));
         let mut remaining = len_usize;
         let mut chunk = [0u8; 8 * 1024];
@@ -126,7 +102,7 @@ impl BorshDeserialize for Frame {
         let mut prev_frame_hash = [0u8; 32];
         reader.read_exact(&mut prev_frame_hash)?;
         Ok(Frame {
-            kind: kind[0],
+            kind,
             payload,
             payload_blake3,
             prev_frame_hash,
@@ -134,16 +110,14 @@ impl BorshDeserialize for Frame {
     }
 }
 
-/// A decoded frame as returned by [`crate::StrataLog::read_frames`].
+/// Decoded frame record returned by [`crate::StrataLog::read_frames`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameRecord {
-    /// Global sequence number (first frame in the log is seq 1).
     pub seq: u64,
     pub kind: u8,
     pub payload: Vec<u8>,
     pub payload_blake3: [u8; 32],
     pub prev_frame_hash: [u8; 32],
-    /// blake3 of the frame's full wire encoding — the chain hash.
     pub frame_hash: [u8; 32],
 }
 
@@ -151,7 +125,7 @@ pub(crate) fn hash_slice(bytes: &[u8]) -> [u8; 32] {
     blake3::hash(bytes).into()
 }
 
-/// `payload_blake3 = blake3(kind || payload)`. The kind byte is bound in.
+/// `payload_blake3 = blake3(kind || payload)`.
 pub fn payload_blake3(kind: u8, payload: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(&[kind]);
@@ -201,9 +175,16 @@ fn node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// RFC6962-style merkle root over the frames' `payload_blake3` values.
-/// Inputs are the raw per-frame payload hashes; leaves are domain-separated
-/// inside. The empty-input root is blake3 of the empty string.
+fn split_pow2(hs: &[[u8; 32]]) -> (&[[u8; 32]], &[[u8; 32]], usize) {
+    let mut k = 1usize;
+    while k * 2 < hs.len() {
+        k *= 2;
+    }
+    let (left, right) = hs.split_at_checked(k).unwrap_or((hs, &[]));
+    (left, right, k)
+}
+
+/// RFC6962-style Merkle root over per-frame `payload_blake3` values.
 pub fn merkle_root(payload_hashes: &[[u8; 32]]) -> [u8; 32] {
     let leaves: Vec<[u8; 32]> = payload_hashes.iter().map(leaf_hash).collect();
     merkle_fold(&leaves)
@@ -214,12 +195,7 @@ fn merkle_fold(hs: &[[u8; 32]]) -> [u8; 32] {
         [] => hash_slice(&[]),
         [single] => *single,
         hs => {
-            // Largest power of two strictly below n (RFC6962 split).
-            let mut k = 1usize;
-            while k * 2 < hs.len() {
-                k *= 2;
-            }
-            let (left, right) = hs.split_at_checked(k).unwrap_or((hs, &[]));
+            let (left, right, _) = split_pow2(hs);
             node_hash(&merkle_fold(left), &merkle_fold(right))
         }
     }
@@ -232,16 +208,19 @@ pub fn signature_message(
     merkle_root: &[u8; 32],
 ) -> [u8; 80] {
     let mut msg = [0u8; 80];
-    msg[..16].copy_from_slice(segment_id);
-    msg[16..48].copy_from_slice(prev_segment_hash);
-    msg[48..80].copy_from_slice(merkle_root);
+    if let Some(s) = msg.get_mut(..16) {
+        s.copy_from_slice(segment_id);
+    }
+    if let Some(s) = msg.get_mut(16..48) {
+        s.copy_from_slice(prev_segment_hash);
+    }
+    if let Some(s) = msg.get_mut(48..80) {
+        s.copy_from_slice(merkle_root);
+    }
     msg
 }
 
-/// Parse one frame from the front of `buf`.
-/// Returns the frame and the number of wire bytes consumed.
-/// Validates the declared length against both `MAX_FRAME_PAYLOAD_BYTES` and `buf.len()`
-/// BEFORE allocating so a corrupt length prefix never triggers an OOM abort.
+/// Parse one frame from the front of `buf`, returning `(Frame, wire_bytes_used)`.
 pub fn parse_frame(buf: &[u8]) -> io::Result<(Frame, usize)> {
     let len_bytes: [u8; 4] = buf
         .get(..4)
@@ -294,10 +273,7 @@ pub fn parse_frame(buf: &[u8]) -> io::Result<(Frame, usize)> {
     ))
 }
 
-/// RFC 9162 consistency proof from the first `old_len` leaves to the full
-/// list. Leaves are the frames' `payload_blake3` values, in chain order.
-/// The tree shape is the same one [`merkle_root`] uses. An empty proof means
-/// `old_len` is 0 or already the full list.
+/// RFC 9162 consistency proof from the first `old_len` leaves to the full list.
 pub fn consistency_proof(payload_hashes: &[[u8; 32]], old_len: usize) -> Vec<[u8; 32]> {
     if old_len == 0 || old_len >= payload_hashes.len() {
         return Vec::new();
@@ -307,38 +283,24 @@ pub fn consistency_proof(payload_hashes: &[[u8; 32]], old_len: usize) -> Vec<[u8
 }
 
 fn subproof(leaves: &[[u8; 32]], m: usize, complete: bool) -> Vec<[u8; 32]> {
-    let n = leaves.len();
-    if m == n {
-        if complete {
+    if m == leaves.len() {
+        return if complete {
             Vec::new()
         } else {
             vec![merkle_fold(leaves)]
-        }
-    } else {
-        let mut k = 1usize;
-        while k * 2 < n {
-            k *= 2;
-        }
-        if m <= k {
-            let (left, right) = leaves.split_at_checked(k).unwrap_or((leaves, &[]));
-            let mut proof = subproof(left, m, complete);
-            proof.push(merkle_fold(right));
-            proof
-        } else {
-            let (left, right) = leaves.split_at_checked(k).unwrap_or((leaves, &[]));
-            let mut proof = subproof(right, m - k, false);
-            proof.push(merkle_fold(left));
-            proof
-        }
+        };
     }
+    let (left, right, k) = split_pow2(leaves);
+    let (mut proof, sibling) = if m <= k {
+        (subproof(left, m, complete), merkle_fold(right))
+    } else {
+        (subproof(right, m - k, false), merkle_fold(left))
+    };
+    proof.push(sibling);
+    proof
 }
 
-fn is_pow2(n: usize) -> bool {
-    n.is_power_of_two()
-}
-
-/// Verify a [`consistency_proof`] between two merkle roots of this log's tree.
-/// `first == second` is consistent only when the roots match and the proof is empty.
+/// Verify a [`consistency_proof`] between two Merkle roots of this log's tree.
 pub fn verify_consistency(
     first: usize,
     second: usize,
@@ -356,7 +318,7 @@ pub fn verify_consistency(
         return false;
     }
     let mut path = proof.to_vec();
-    if is_pow2(first) {
+    if first.is_power_of_two() {
         path.insert(0, *first_hash);
     }
     let mut fn_idx = first - 1;

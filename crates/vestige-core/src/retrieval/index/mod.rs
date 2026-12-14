@@ -15,9 +15,7 @@ pub use self::policy::*;
 pub(in crate::retrieval) use self::postings::*;
 pub(in crate::retrieval) use self::rsb::*;
 
-// =========================================================================
 // INDEX
-// =========================================================================
 
 #[derive(Default)]
 pub(in crate::retrieval) struct Vocab {
@@ -134,13 +132,11 @@ pub(in crate::retrieval) struct TurnIx {
     pub(in crate::retrieval) is_standing_policy: bool,
     /// User turn that opens a concrete event, not a rule and not a backchannel.
     pub(in crate::retrieval) is_initiative: bool,
-    /// Previous turn in this session with a different role. Position and role only.
-    /// Backward only. A later turn points at the earlier one. There is no forward edge.
+    /// Previous turn in this session with a different role.
     pub(in crate::retrieval) answers: Option<usize>,
     /// Caller & ingest-time RSB edges resolved to `(degree, target)` — strictly backward.
     pub(in crate::retrieval) exact_edges: Vec<(u32, usize)>,
     /// SalienceJoin v2: earlier standing-policy turns this later turn points at.
-    /// Promoted only when that policy is a standing rule that fired for the query.
     pub(in crate::retrieval) policy_backlinks: Vec<usize>,
     /// Backward state-revision / contradiction edges (`t_new -> t_old`).
     pub(in crate::retrieval) supersedes_turns: Vec<usize>,
@@ -163,9 +159,7 @@ pub(in crate::retrieval) struct TurnIx {
     /// Step 14 ingest-time closed-class user preference/constraint role-object ids (`prose_body` only).
     pub(in crate::retrieval) role_objs: Vec<u32>,
     pub(in crate::retrieval) raw_links: Vec<TurnLink>,
-    /// Self-Plasticizing Strata Conductance (#854): recorded outcome edges
-    /// `(target_turn_idx, outcome_type, receipt_id)` ingested from `TurnLink`.
-    /// Empty on raw benchmark text (guarantees 0.00% static benchmark drift).
+    /// Self-Plasticizing Strata Conductance (#854): recorded outcome edges `(target_turn_idx, outcome_type, receipt_id)` ingested from `TurnLink`.
     pub(in crate::retrieval) outcome_edges: Vec<(usize, String, String)>,
     /// True when the turn contains an executed structured `[tool_call ...]` receipt block.
     pub(in crate::retrieval) has_tool_call: bool,
@@ -173,12 +167,9 @@ pub(in crate::retrieval) struct TurnIx {
     pub(in crate::retrieval) tool_has_mutation: bool,
     /// Executed `[tool_call <fn>(...)]` function names parsed at ingest time (empty on plain chat).
     pub(in crate::retrieval) tool_names: Vec<String>,
-    /// Ingest-time sliding-window within-session coreference entity IDs bound onto
-    /// anaphoric follow-up turns (`it`, `there`, `he`, `she`, definite NPs) without
-    /// altering BM25F document lengths.
+    /// Ingest-time sliding-window within-session coreference entity IDs bound onto anaphoric follow-up turns (`it`, `there`, `he`, `she`, definite NPs) without altering BM25F document lengths.
     pub(in crate::retrieval) coref_entities: Vec<u32>,
-    /// Dump-only. Full prose body, filled only when VESTIGE_REPLAY_DUMP is set.
-    /// Never read by ranking.
+    /// Dump-only.
     pub(in crate::retrieval) body: String,
 }
 
@@ -260,8 +251,7 @@ pub(in crate::retrieval) struct Index {
     pub(in crate::retrieval) header_max_words: usize,
     /// Unique title-case speaker nickname bindings (`Mel` -> `melanie`).
     pub(in crate::retrieval) nicks: SpeakerNickIndex,
-    /// Recall cues: per turn, the sorted ids of the kernel tokens (`raw_tokens` + `stem`) of its
-    /// full content, in a private id space (`cue_vocab`) so the ranker vocabulary is untouched.
+    /// Recall cues: per turn, the sorted ids of the kernel tokens (`raw_tokens` + `stem`) of its full content, in a private id space (`cue_vocab`) so the ranker vocabulary is untouched.
     pub(in crate::retrieval) turn_cues: Vec<Vec<u32>>,
     pub(in crate::retrieval) cue_vocab: DetHashMap<String, u32>,
     /// Cue ids that occur in any turn's role / speaker field (structural metadata, not a list).
@@ -270,8 +260,7 @@ pub(in crate::retrieval) struct Index {
     pub(in crate::retrieval) s_postings: Vec<Vec<u32>>,
     pub(in crate::retrieval) w_postings: Vec<Vec<u32>>,
     pub(in crate::retrieval) t_postings: Vec<Vec<u32>>,
-    /// Private vocabulary ID space for 1-hop ingest WordNet bridge lemmas so `ix.vocab`
-    /// and all primary BM25F token IDs remain 100% bit-for-bit identical to `main`.
+    /// Private vocabulary ID space for 1-hop ingest WordNet bridge lemmas so `ix.vocab` and all primary BM25F token IDs remain 100% bit-for-bit identical to `main`.
     pub(in crate::retrieval) bridge_vocab: Vocab,
     /// 1-hop WordNet lemma IDs (in `bridge_vocab` ID space) indexed per turn.
     pub(in crate::retrieval) turn_bridge_postings: Vec<Vec<u32>>,
@@ -279,19 +268,18 @@ pub(in crate::retrieval) struct Index {
     pub(in crate::retrieval) ppmi_neighbors: DetHashMap<u32, Vec<(u32, f32)>>,
     /// O(1) precomputed supersession flag (`true` if any later turn supersedes `ti`).
     pub(in crate::retrieval) turn_superseded: Vec<bool>,
-    /// [W2-028/031] 64-bit bloom register over durable user-directive turns & their turn indices.
+    /// `[W2-028/031]` 64-bit bloom register over durable user-directive turns & their turn indices.
     pub(in crate::retrieval) standing_register: u64,
     pub(in crate::retrieval) standing_directive_turns: Vec<usize>,
     /// User turns explicitly asserting compound personal preferences (`"i prefer"`, `"i'd like to"`, `"i'd rather"`).
     pub(in crate::retrieval) preference_directive_turns: Vec<usize>,
-    /// [#746] Torrens functional title register & conservation-of-possession spatial log.
+    /// `[#746]` Torrens functional title register & conservation-of-possession spatial log.
     pub(in crate::retrieval) torrens_records: Vec<crate::retrieval::graph::torrens::TorrensRecord>,
     pub(in crate::retrieval) torrens_superseded: Vec<bool>,
     pub(in crate::retrieval) spatial_events: Vec<crate::retrieval::graph::torrens::SpatialEvent>,
     /// Lazy cache for corpus-wide Fellegi-Sunter role-entity aliases.
     pub(in crate::retrieval) fellegi_aliases: OnceLock<Vec<(u32, u32)>>,
-    /// Per-speaker standing trait bag (`speaker_lower -> top high-IC (term_id, weight_q16)`),
-    /// gathered from first-person turns with 2x weight on habitual aspect turns.
+    /// Per-speaker standing trait bag (`speaker_lower -> top high-IC (term_id, weight_q16)`), gathered from first-person turns with 2x weight on habitual aspect turns.
     pub(in crate::retrieval) speaker_trait_bags:
         std::collections::BTreeMap<String, Vec<(u32, u64)>>,
     /// True iff at least one indexed turn contains a structured `[tool_call ...]` receipt.
@@ -316,8 +304,6 @@ impl Index {
 }
 
 /// Split a turn's prose from any trailing serialized `[tool_call ...]` receipt lines.
-/// Returns `(human_prose, Some(tool_receipt_block))` when present, or `(text, None)`
-/// with zero allocation and zero behavior change on plain dialogue turns.
 fn split_tool_call_receipt(text: &str) -> (&str, Option<&str>) {
     if text.starts_with("[tool_call ") {
         return ("", Some(text));
@@ -384,10 +370,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         }
     }
 
-    // Pre-pass: collect exact single-token proper names evidenced by speakers, mid-clause
-    // capitalization, multi-word entity parts, or document header titles so sentence-initial
-    // occurrences of the same byte-equal name bind to the same identity node.
-    // Also cache `proper_entity_tokens(&t.content)` per turn to avoid double-scanning every turn.
+    // Pre-pass: collect exact single-token proper names evidenced by speakers, mid-clause capitalization, multi-word entity parts, or document header titles so sentence-initial occurrences of the same byte-equal name bind to the same identity node.
     let mut known_proper: DetHashSet<String> = DetHashSet::default();
     let mut cached_proper_ents: Vec<Vec<Vec<String>>> = Vec::with_capacity(sessions.len());
     for s in sessions {
@@ -450,8 +433,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 }
             }
         }
-        // Collect named speakers in this session keyed by speaker string (O(S^2) instead of O(T^2))
-        // so vocative address ("Thanks, Caroline!") is capped at speaker identity parity (0.72).
+        // Collect named speakers in this session keyed by speaker string (O(S^2) instead of O(T^2)) so vocative address ("Thanks, Caroline!") is capped at speaker identity parity (0.72).
         let mut other_speakers_by_role: DetHashMap<String, DetHashSet<String>> =
             DetHashMap::default();
         if !named_roles_in_sess.is_empty() {
@@ -558,9 +540,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     s_ents.insert(eid);
                 }
             }
-            // Stream 2: Auxiliary BLIP caption field (w=0.75, b_blip=0, counts_len:false, inheritable:false)
-            // Index caption tokens into `blip_feats`, turn `content`, and `seq` (after sentinel gap)
-            // for turn-level visual queries without polluting session-level `s_cont`/`s_ents` exact masks.
+            // Stream 2: Auxiliary BLIP caption field (w=0.75, b_blip=0, counts_len:false, inheritable:false) Index caption tokens into `blip_feats`, turn `content`, and `seq` (after sentinel gap) for turn-level visual queries without polluting session-level `s_cont`/`s_ents` exact masks.
             if let Some(cap) = blip_opt {
                 if !seq.is_empty() {
                     seq.push((u32::MAX, u32::MAX));
@@ -601,8 +581,6 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 }
             }
             // Stream 3: Structured `[tool_call ...]` receipt field (counts_len:false, inheritable:false).
-            // Keeps entity handles (`ORD-6014`, `BK-1000`), dollar amounts, statuses, and product values
-            // searchable without inflating BM25F document length `dl` with serialized JSON boilerplate.
             let mut tool_names: Vec<String> = Vec::new();
             let mut tool_has_mutation = false;
             if let Some(receipt) = tool_receipt_opt {
@@ -618,33 +596,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     if end > 0 {
                         let fname = after[..end].to_ascii_lowercase();
                         // hardcode-scan: closed-class (CRUD state-mutating verb prefixes for tool protocols)
-                        let is_mut = [
-                            "add_",
-                            "update_",
-                            "process_",
-                            "create_",
-                            "cancel_",
-                            "delete_",
-                            "remove_",
-                            "modify_",
-                            "edit_",
-                            "set_",
-                            "change_",
-                            "submit_",
-                            "place_",
-                            "apply_",
-                            "issue_",
-                            "refund_",
-                            "exchange_",
-                            "book_",
-                            "rebook_",
-                            "patch_",
-                            "post_",
-                            "put_",
-                            "write_",
-                        ]
-                        .iter()
-                        .any(|p| fname.starts_with(p));
+                        let is_mut = has_closed_phrase_1(&fname);
                         if is_mut {
                             tool_has_mutation = true;
                         }
@@ -804,9 +756,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 }
             }
             let slots = typed_slot_tokens(prose_body);
-            // Keep `is_personal_constraint` keyed strictly to recorded `key: value` slots
-            // so `plan_query` preserves the public `RankResult.intent.preference` contract;
-            // prose stance/choice turns enter `preference_directive_turns` and `role_objs` directly below.
+            // Keep `is_personal_constraint` keyed strictly to recorded `key: value` slots so `plan_query` preserves the public `RankResult.intent.preference` contract; prose stance/choice turns enter `preference_directive_turns` and `role_objs` directly below.
             let is_personal_constraint = field == 0 && !slots.is_empty();
             if p.enable_deictic {
                 for (d, w) in deictic_weighted_tokens(&raw, ts) {
@@ -946,15 +896,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                             "went" | "did" | "was" | "were" | "had" | "made" | "finished" | "saw"
                         )
                     });
-                let is_pure_prospective = (low_body_m.contains("off to go ")
-                    || low_body_m.contains("thinking about ")
-                    || low_body_m.contains("planning to ")
-                    || low_body_m.contains("plan to ")
-                    || low_body_m.contains("gonna ")
-                    || low_body_m.contains("going to ")
-                    || low_body_m.contains("might go ")
-                    || low_body_m.contains("maybe we can"))
-                    && !has_past_realis;
+                let is_pure_prospective = match_closed_chain_2(&low_body_m) && !has_past_realis;
                 if is_pure_prospective {
                     mm |= 0x04;
                 }
@@ -963,9 +905,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 }
                 mm
             };
-            // Relative-to-epoch timex compiler at ingest: compile relative dates ("last Saturday",
-            // "two Saturdays ago", "yesterday", "last year") against `ts` into canonical `[v_s, v_e)`
-            // spans and normalized calendar month/year features.
+            // Relative-to-epoch timex compiler at ingest: compile relative dates ("last Saturday", "two Saturdays ago", "yesterday", "last year") against `ts` into canonical `[v_s, v_e)` spans and normalized calendar month/year features.
             let resolved_timex = if ts > 0 {
                 crate::retrieval::graph::bitemporal_heideltime::compile_ingest_timex_anchors(
                     &raw_refs_idx,
@@ -982,10 +922,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     let span = iv_e.saturating_sub(iv_s);
                     let mid = iv_s + span / 2;
                     if span <= 3 * 86_400 {
-                        // Intern ONLY structured exact-day tokens (`__DATE__YYYY_MM_DD`, `__MD__MM_DD`)
-                        // for resolved relative dates that shift to a DIFFERENT calendar day than the
-                        // session date (`day != sess_day`, e.g., "yesterday", "last Friday"). Never
-                        // emit bare numbers/weekdays/seasons or same-day "today" boosts into `t_own`.
+                        // Intern ONLY structured exact-day tokens (`__DATE__YYYY_MM_DD`, `__MD__MM_DD`) for resolved relative dates that shift to a DIFFERENT calendar day than the session date (`day != sess_day`, e.g., "yesterday", "last Friday").
                         let sess_day = ts.div_euclid(86_400);
                         let mut day_ts = if span > 86_400 { iv_s + 43_200 } else { mid };
                         loop {
@@ -1034,8 +971,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     }
                 }
             }
-            // Strict speaker-attributed predicates (named speakers): identify content terms
-            // appearing ONLY in 2nd-person ("you"/"your") clauses without 1st-person ownership.
+            // Strict speaker-attributed predicates (named speakers): identify content terms appearing ONLY in 2nd-person ("you"/"your") clauses without 1st-person ownership.
             let mut other_speaker_terms: DetHashSet<u32> = DetHashSet::default();
             if !speaker.is_empty() && speaker != "user" && speaker != "assistant" {
                 let mut own_1sg_terms: DetHashSet<u32> = DetHashSet::default();
@@ -1101,30 +1037,12 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             let has_spatial = !entities.is_empty() && raw.iter().any(|w| closed_locative(w));
             let has_causal = !t.links.is_empty();
             let is_standing_policy = field == 0 && utterance_is_standing_policy(prose_body);
-            // A short turn with no date, digit, or proper name is a backchannel
-            // by shape — EXCEPT concise 1st-person declarative identity/diagnosis/status
-            // statements ("I've been diagnosed with asthma.", "I'm pregnant now.", "I am a veteran.").
+            // A short turn with no date, digit, or proper name is a backchannel by shape — EXCEPT concise 1st-person declarative identity/diagnosis/status statements ("I've been diagnosed with asthma.", "I'm pregnant now.", "I am a veteran.").
             let is_1p_state_decl = field == 0 && !is_question && !content.is_empty() && {
                 let pl = prose_body.trim_start().to_ascii_lowercase();
                 // hardcode-scan: closed-class (1st-person copula/perfective disclosure openings vs courtesy backchannels)
-                let opens_1p_state = pl.starts_with("i am ")
-                    || pl.starts_with("i'm ")
-                    || pl.starts_with("i\u{2019}m ")
-                    || pl.starts_with("i've been ")
-                    || pl.starts_with("i\u{2019}ve been ")
-                    || pl.starts_with("i have ")
-                    || pl.starts_with("i recently ")
-                    || pl.starts_with("my ");
-                let is_courtesy_short = pl.starts_with("i'm good")
-                    || pl.starts_with("i\u{2019}m good")
-                    || pl.starts_with("i am good")
-                    || pl.starts_with("i'm fine")
-                    || pl.starts_with("i\u{2019}m fine")
-                    || pl.starts_with("i am fine")
-                    || pl.starts_with("i'm ok")
-                    || pl.starts_with("i'm sorry")
-                    || pl.starts_with("i'm ready")
-                    || pl.starts_with("i'm done");
+                let opens_1p_state = match_closed_chain_3(&pl);
+                let is_courtesy_short = match_closed_chain_4(&pl);
                 opens_1p_state && !is_courtesy_short && !prose_body.contains('?')
             };
             let is_backchannel = !is_question
@@ -1174,28 +1092,8 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                                 | "we're"
                                 | "we've"
                         )
-                    }) && raw_refs_idx.iter().any(|&w| {
-                        matches!(
-                            w,
-                            "am" | "im"
-                                | "i'm"
-                                | "have"
-                                | "ive"
-                                | "i've"
-                                | "had"
-                                | "got"
-                                | "my"
-                                | "our"
-                                | "cant"
-                                | "can't"
-                                | "cannot"
-                                | "dont"
-                                | "don't"
-                                | "never"
-                                | "avoid"
-                                | "without"
-                        )
-                    }) && content.len() >= 2));
+                    }) && raw_refs_idx.iter().any(|&w| in_closed_set_1(w))
+                        && content.len() >= 2));
             let is_initiative = field == 0
                 && !is_standing_policy
                 && !anaphoric
@@ -1337,8 +1235,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         session_entities.push(s_ents);
         session_content.push(s_cont);
     }
-    // Mark DAMSL adjacency pairs before bag construction: question/answer pairs AND
-    // short value/commitment replies to preceding statements ("Done.", "Last Tuesday.", "Me too!").
+    // Mark DAMSL adjacency pairs before bag construction: question/answer pairs AND short value/commitment replies to preceding statements ("Done.", "Last Tuesday.", "Me too!").
     for members in &session_turns {
         for pos in 1..members.len() {
             let (a, b) = (members[pos - 1], members[pos]);
@@ -1385,9 +1282,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             if target == ti {
                 continue;
             }
-            // Self-Plasticizing Strata Conductance (#854): parse exact recorded outcome links
-            // (`"outcome:<type>"`, `"outcome:<type>:<receipt_id>"`, or bare exact outcome type)
-            // symmetrically onto both endpoints without altering static `exact_edges` topology.
+            // Self-Plasticizing Strata Conductance (#854): parse exact recorded outcome links (`"outcome:<type>"`, `"outcome:<type>:<receipt_id>"`, or bare exact outcome type) symmetrically onto both endpoints without altering static `exact_edges` topology.
             let parsed_outcome: Option<(String, String)> =
                 if let Some(rest) = link.kind.strip_prefix("outcome:") {
                     let (otype, rcpt) = match rest.split_once(':') {
@@ -1436,8 +1331,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             &mut turns,
         );
 
-    // Session bags (own text + field-2 BLIP), uncarried turn bags (`turn_own_bags`),
-    // and carried turn bags (`turn_bags` — never carrying into questions!).
+    // Session bags (own text + field-2 BLIP), uncarried turn bags (`turn_own_bags`), and carried turn bags (`turn_bags` — never carrying into questions!).
     let mut session_bags = Vec::with_capacity(session_turns.len());
     let mut turn_own_bags: Vec<Bag> = (0..turns.len()).map(|_| Bag::default()).collect();
     let mut turn_bags: Vec<Bag> = (0..turns.len()).map(|_| Bag::default()).collect();
@@ -1455,10 +1349,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 turn_own_bags[ti].add(2, bf, 1.0);
                 turn_bags[ti].add(2, bf, 1.0);
             }
-            // Bare-SPP Ellipsis Fusion: fuse 1-3 word sub-sentential replies ("Barely!",
-            // "Last Tuesday.") with their parent question's inheritable open-class predicates
-            // directly into `turn_own_bags[ti]` at index time so `t_own` & `t_exact_mask`
-            // carry the question's predicate terms onto the gold answer turn.
+            // Bare-SPP Ellipsis Fusion: fuse 1-3 word sub-sentential replies ("Barely!", "Last Tuesday.") with their parent question's inheritable open-class predicates directly into `turn_own_bags[ti]` at index time so `t_own` & `t_exact_mask` carry the question's predicate terms onto the gold answer turn.
             if p.enable_carry && pos > 0 && t.is_bare_spp {
                 let src = &turns[members[pos - 1]];
                 let field = t.field;
@@ -1472,9 +1363,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     turn_own_bags[ti].add_inherited(field, f, 0.65);
                 }
             }
-            // In named-speaker dialogues (`LoCoMo`), a follow-up question does NOT state the
-            // previous speaker's facts; in `user`/`assistant` dialogues, user follow-up questions
-            // still inherit conversational context (`pos - k`).
+            // In named-speaker dialogues (`LoCoMo`), a follow-up question does NOT state the previous speaker's facts; in `user`/`assistant` dialogues, user follow-up questions still inherit conversational context (`pos - k`).
             let is_named_speaker_q = t.is_question
                 && !t.speaker.is_empty()
                 && t.speaker != "user"
@@ -1560,8 +1449,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
     let t_stats = stats_of(&turn_bags);
     let w_stats = stats_of(&window_bags);
 
-    // Precompute rarest non-hub tokens per session (`df >= 2 && df <= 0.20 * N`, up to 32 sorted)
-    // for GhostLink Ochiai divergence (`1 - |Nt(a) & Nt(b)| / sqrt(|Nt(a)| * |Nt(b)|)`).
+    // Precompute rarest non-hub tokens per session (`df >= 2 && df <= 0.20 * N`, up to 32 sorted) for GhostLink Ochiai divergence (`1 - |Nt(a) & Nt(b)| / sqrt(|Nt(a)| * |Nt(b)|)`).
     let ns_total = session_bags.len();
     let max_rare_nt_df = ((s_stats.n * 0.20).max(4.0)) as u32;
     let session_rare_nt: Vec<Vec<u32>> = session_content
@@ -1622,8 +1510,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         let mut assistant_nouns = DetHashSet::default();
         let members = &session_turns[sess_idx];
         if let Some(pos) = members.iter().position(|&ti| ti == turn_idx) {
-            // `asbab_occasio_index`: enrich standing-rule scope with rare eliciting tokens (`df <= 8`)
-            // from adjacent same-session context (`pos - 2 ..= pos + 1`) so zero-overlap directives retrieve.
+            // `asbab_occasio_index`: enrich standing-rule scope with rare eliciting tokens (`df <= 8`) from adjacent same-session context (`pos - 2 ..= pos + 1`) so zero-overlap directives retrieve.
             let ctx_lo = pos.saturating_sub(2);
             let ctx_hi = (pos + 1).min(members.len().saturating_sub(1));
             for &ctx_ti in &members[ctx_lo..=ctx_hi] {
@@ -1704,9 +1591,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
     let (bridge_vocab, turn_bridge_postings, ppmi_neighbors) =
         postings::build_bridge_postings_and_ppmi(p, &vocab, &turns, &t_own_stats);
 
-    // Speaker-Scoped Standing Trait Bag (named-speaker dialogues):
-    // Gather high-IC predicates from each speaker's first-person declarative turns (`I`/`my`/`me`),
-    // weighting habitual aspect turns 2x and skipping 2nd-person `other_speaker_terms`.
+    // Speaker-Scoped Standing Trait Bag (named-speaker dialogues): Gather high-IC predicates from each speaker's first-person declarative turns (`I`/`my`/`me`), weighting habitual aspect turns 2x and skipping 2nd-person `other_speaker_terms`.
     let mut speaker_trait_bags: std::collections::BTreeMap<String, Vec<(u32, u64)>> =
         std::collections::BTreeMap::new();
     {
@@ -1760,9 +1645,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         }
     }
 
-    // Ingest-time sliding-window within-session anaphoric coreference: bind up to 4
-    // rarest topic entity IDs (`df <= 12`) from the preceding 1..=2 turns in the same
-    // session onto anaphoric or definite-NP follow-up turns without modifying BM25F `dl`.
+    // Ingest-time sliding-window within-session anaphoric coreference: bind up to 4 rarest topic entity IDs (`df <= 12`) from the preceding 1..=2 turns in the same session onto anaphoric or definite-NP follow-up turns without modifying BM25F `dl`.
     let coref_max_df = ((turns.len() / 30).clamp(8, 16)) as u32;
     for members in &session_turns {
         for pos in 1..members.len() {
@@ -1874,4 +1757,73 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         session_novelty_q16,
         fluent_transitions,
     }
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "am", "avoid", "can't", "cannot", "cant", "don't", "dont", "got", "had", "have", "i'm",
+        "i've", "im", "ive", "my", "never", "our", "without",
+    ];
+    S.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "add_", "update_", "process_", "create_", "cancel_", "delete_", "remove_", "modify_",
+        "edit_", "set_", "change_", "submit_", "place_", "apply_", "issue_", "refund_", "book_",
+        "rebook_", "patch_", "post_", "put_", "write_",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &["exchange_"];
+    S.iter().any(|p| s.starts_with(p)) || L.iter().any(|p| s.starts_with(p))
+}
+
+#[inline]
+fn match_closed_chain_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["plan to ", "gonna "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "off to go ",
+        "thinking about ",
+        "planning to ",
+        "going to ",
+        "might go ",
+        "maybe we can",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn match_closed_chain_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["i am ", "i'm ", "i have ", "my "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "i\u{2019}m ",
+        "i've been ",
+        "i\u{2019}ve been ",
+        "i recently ",
+    ];
+    S.iter().any(|p| s.starts_with(p)) || L.iter().any(|p| s.starts_with(p))
+}
+
+#[inline]
+fn match_closed_chain_4(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["i'm good", "i'm fine", "i'm ok", "i'm done"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "i\u{2019}m good",
+        "i am good",
+        "i\u{2019}m fine",
+        "i am fine",
+        "i'm sorry",
+        "i'm ready",
+    ];
+    S.iter().any(|p| s.starts_with(p)) || L.iter().any(|p| s.starts_with(p))
 }

@@ -1,8 +1,4 @@
 //! Clinchant & Gaussier Information-Based Log-Logistic (`LGD`) Scorer in Q16.16 integer math.
-//!
-//! `LGD(q, d) = sum_{t in q cap d} w_q(t) * -log2( lambda_t / (tf_norm(t, d) + lambda_t) )`
-//! where `lambda_t = df_t / N` and `tf_norm = tf * log2(1 + avgdl / dl)`.
-//! Empirically sharper than Okapi BM25 on short conversational turns with 1..2 rare factual tokens.
 
 use crate::retrieval::QueryPlan;
 use crate::retrieval::index::{Bag, Stats};

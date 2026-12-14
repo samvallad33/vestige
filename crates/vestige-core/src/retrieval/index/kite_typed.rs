@@ -1,11 +1,4 @@
 //! KITE Upward-Cone Typed Facet Index + Formal Concept Analysis (FCA) Closed-Intent Meet.
-//!
-//! Inspired by KITE (`2610.41521`, Oct 2026) and Retrieval-Grounded FCA (`2607.01773`, Jul 2026).
-//! Instead of expanding an abstract query word downward into hundreds of noisy hyponyms,
-//! indexes every declarative turn's content words UPWARD 1..=2 hops through the pinned
-//! SHA-256 WordNet 3.1 hypernym DAG and Wikidata CC0 container graph into compact typed
-//! synset/concept postings. At query time, abstract Open-Domain/Multi-Hop facets intersect
-//! concrete turns in O(1) with participant-facet gating and FCA specificity weighting.
 
 use crate::retrieval::{DetHashMap, DetHashSet, Index, QueryPlan, TurnIx, is_content, raw_tokens};
 use std::collections::BTreeSet;
@@ -26,8 +19,7 @@ pub(in crate::retrieval) fn build_kite_typed_index(turns: &[TurnIx]) -> KiteType
     let mut synset_postings: DetHashMap<u32, Vec<(usize, u16)>> = DetHashMap::default();
     let mut concept_postings: DetHashMap<String, Vec<(usize, u16)>> = DetHashMap::default();
 
-    // Cap per-conversation indexing budget for very large multi-thousand-turn corpora while
-    // keeping full coverage on dialogue corpora (LoCoMo ~400-700 turns, BEAM ~300-600 turns/conv).
+    // Cap per-conversation indexing budget for very large multi-thousand-turn corpora while keeping full coverage on dialogue corpora (LoCoMo ~400-700 turns, BEAM ~300-600 turns/conv).
     let max_words_per_turn = if turns.len() > 8_000 {
         22usize
     } else if turns.len() > 1_500 {
@@ -147,7 +139,6 @@ pub(in crate::retrieval) fn build_kite_typed_index(turns: &[TurnIx]) -> KiteType
 }
 
 /// Score turns and sessions via KITE upward-cone facet intersection + FCA closed-intent specificity.
-/// Returns `(session_lifts_q16, turn_lifts_q16)` bounded by `(sess_cap_q16, turn_cap_q16)`.
 pub(in crate::retrieval) fn score_kite_typed_facet_meet_q16(
     ix: &Index,
     plan: &QueryPlan,

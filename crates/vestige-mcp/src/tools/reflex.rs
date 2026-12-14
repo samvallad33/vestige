@@ -1,47 +1,16 @@
-//! `reflex`: the Vestige tool that agent hooks call directly.
+//! `reflex`: hidden MCP dispatch arm called directly by agent hooks (`mcp_tool`
+//! on Claude Code or `@vestige/init` command shims on other hosts).
 //!
-//! Hidden: it is a dispatch arm, never part of `tools/list`, so it costs no
-//! schema bytes and no agent ever calls it by choice. Claude Code reaches it
-//! from `mcp_tool` hooks on the agent's own MCP connection; other hosts reach it
-//! through the `@vestige/init` command shim. Every call answers in hook JSON.
-//!
-//! Its first handler is the stop-to-Strata reflex, moved into the server that
-//! owns the store. On every hook firing it reads the Operator gate's day files
-//! under `$OPERATOR_HOME/receipts` (default `~/.operator`) from where it last
-//! stopped, checks each new line against the gate's digest chain, and:
-//!
-//! - saves every STOP as an `operator-stop` memory `derived_from` its rule
-//!   memory, with the same tags and text `hooks/operator-stop-memory.py` writes,
-//!   so `recall(handle='op-receipt-<16 hex>')` and the PRECEDENT journey see no
-//!   change. A line that breaks the chain never becomes a memory.
-//! - records which memories the stopped agent held at that exact tool call,
-//!   when a PreToolUse firing captured them.
-//! - links a later owner permit, or the law's own compliant path, to the stop it
-//!   answers with a `closes` edge, and names that path the next time the same
-//!   rule stops a call.
-//! - tells the stopped session once, inside a per-event and per-turn budget,
-//!   and warns before the exact same command is tried again.
-//!
-//! Its second handler is the context manifest. Reflex keeps, per session and per
-//! agent, the exact memories each agent holds: the ones its own Vestige reads
-//! returned and the ones a hook injected. Ids are read from JSON keys, never
-//! matched in text. A Vestige read that returns a body the agent already holds
-//! word for word gets that body folded to a stub naming the call that unfolds
-//! it, the memory hook never injects a memory twice, and every hook shares one
-//! budget per turn. Compaction and `/clear` empty what an agent holds.
-//!
-//! Every firing appends one hash-chained line to `<data_dir>/reflex/ledger.jsonl`,
-//! the Hook Ledger, which `reflex(action='ledger')` summarizes and verifies.
-//!
-//! The gate decides Operator stops. Reflex records those and tells the agent.
-//! It never allows, retries, or routes around an Operator stop. It does return
-//! the host's own block decision when a ledger invariant fails: `Stop` uses
-//! top-level `decision: "block"`, and `PreToolUse` uses
-//! `hookSpecificOutput.permissionDecision: "deny"` (the current contract;
-//! top-level `decision` on PreToolUse is deprecated). Nothing here reads or
-//! writes the gate's own files beyond reading its receipts.
+//! 1. **Stop-to-Strata reflex**: tails `$OPERATOR_HOME/receipts` (default `~/.operator`),
+//!    verifies the gate digest chain, persists `operator-stop` / `operator-rule` /
+//!    `operator-resolution` memories, captures held context manifests on `PreToolUse`,
+//!    and notifies the stopped session within per-event and per-turn budgets.
+//! 2. **Context manifest & folding**: tracks exact memories held per session and agent
+//!    from JSON keys, folds duplicate bodies to compact stubs, deduplicates MemoryHook
+//!    injections within a shared turn budget, and clears state on compaction or `/clear`.
+//! 3. **Hook Ledger**: appends hash-chained records to `<data_dir>/reflex/ledger.jsonl`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -68,15 +37,11 @@ pub use enforce::{coach_replay_jsonl, ensure_compiled_rules_bootstrapped};
 pub use stale::record as record_retirement;
 pub(crate) use witness::{actor_for, config_for, session_tag};
 
-/// The dispatch name hooks call.
 pub const NAME: &str = "reflex";
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Gate receipts saved as memories per firing; the rest wait for the next one.
 const MAX_WRITES: usize = 8;
-/// Time one firing may spend writing memories before it answers.
 const WRITE_BUDGET_MS: u128 = 250;
-/// Day files read the first time reflex sees a gate home.
 const FIRST_RUN_DAYS: u64 = 7;
 const MAX_PENDING: usize = 500;
 const MAX_DONE: usize = 2000;
@@ -85,37 +50,25 @@ const MAX_COMMANDS: usize = 2000;
 const RECENT_KEEP: usize = 20;
 const RECENT_SHOWN: usize = 5;
 const RECENT_DAYS: i64 = 7;
-/// Characters every Vestige hook together may add to one turn. 12_000 of that
-/// is the memory hook (about 3_000 tokens at 4 bytes each). The rest stays
-/// available for reflex notices in the same turn.
 const TURN_BUDGET: usize = 13_500;
-/// What the memory hook leaves of the turn budget for reflex's notices.
 const NOTICE_RESERVE: usize = 1500;
 const MANIFEST_KEEP: usize = 400;
 const MANIFEST_IN_STOP: usize = 40;
 const SNAPSHOT_KEEP: usize = 128;
 const SESSIONS_KEEP: usize = 64;
-/// Agent contexts kept per session: the main agent and its subagents.
 const CONTEXTS_KEEP: usize = 16;
-/// Fingerprints kept per held memory, one for each body variant shown.
 const HASHES_KEEP: usize = 4;
-/// A body shorter than this is never folded; its stub would save too little.
 const FOLD_MIN: usize = 400;
-/// Characters of a folded body kept as its opening.
 const FOLD_OPENING: usize = 120;
-/// Firings remembered per session to drop a second copy of the same one.
 const SEEN_KEEP: usize = 256;
-/// A turn start or a call-less event repeated within this many seconds is
-/// the same firing reported twice.
 const SAME_FIRING_SECS: i64 = 5;
 const PERSIST_EVERY_SECS: i64 = 30;
 const HEARTBEAT_EVERY_SECS: i64 = 30;
 const LEDGER_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
-/// Firings a permit or ALLOW waits for the stop it answers before it is dropped.
 const RESOLUTION_MAX_TRIES: u32 = 50;
+const NOTE_MARK: &str = "note\u{0}";
+const STALE_MARK: &str = "stale\u{0}";
 
-/// Characters one event may add to the agent's context. Zero means the host
-/// does not take added context on that event, so reflex only records.
 fn event_budget(event: &str) -> usize {
     match event {
         "UserPromptSubmit" | "SessionStart" => 3000,
@@ -126,7 +79,6 @@ fn event_budget(event: &str) -> usize {
     }
 }
 
-/// Input schema. Not advertised; kept for documentation and tests.
 pub fn schema() -> Value {
     json!({
         "type": "object",
@@ -146,12 +98,6 @@ pub fn schema() -> Value {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Per-connection state
-// ---------------------------------------------------------------------------
-
-/// What reflex knows about one MCP connection: the host session it belongs to,
-/// learned from the first reflex call on that connection.
 #[derive(Default)]
 pub struct Connection {
     session: Option<String>,
@@ -163,17 +109,33 @@ pub fn new_connection() -> ConnectionState {
     Arc::new(std::sync::Mutex::new(Connection::default()))
 }
 
-/// What one Vestige read put in front of the agent. Claude Code sends the call's
-/// tool_use_id in `_meta`, and the PreToolUse firing just before it recorded
-/// that id with the agent that made the call, so the read lands in exactly
-/// that agent's context. A call reflex cannot tie to an agent is left as it was.
-///
-/// Every memory the result names joins that agent's context. A body the agent
-/// already holds word for word is folded to its opening and the exact call that
-/// unfolds it, unless this call named that memory itself. Tags, types, dates,
-/// edge paths and receipt ids are never touched. A folded result carries a
-/// `reflexFold` block with both sizes, the ids folded and the SHA-256 of the
-/// result as it was before folding.
+fn find_call_snapshot(g: &Global, conn: &ConnectionState, call: &str) -> Option<(String, String)> {
+    let conn_session = conn.lock().ok().and_then(|c| c.session.clone());
+    let resolved = conn_session
+        .as_deref()
+        .and_then(|sess| {
+            g.sessions
+                .get(sess)
+                .and_then(|s| s.snapshots.iter().rev().find(|x| x.call == call))
+                .map(|x| (sess.to_string(), x.agent.clone()))
+        })
+        .or_else(|| {
+            g.sessions.iter().find_map(|(sid, s)| {
+                s.snapshots
+                    .iter()
+                    .rev()
+                    .find(|x| x.call == call)
+                    .map(|x| (sid.clone(), x.agent.clone()))
+            })
+        })?;
+    if let Ok(mut c) = conn.lock()
+        && c.session.as_deref() != Some(resolved.0.as_str())
+    {
+        c.session = Some(resolved.0.clone());
+    }
+    Some(resolved)
+}
+
 pub fn fold(
     conn: &ConnectionState,
     storage: &Arc<Storage>,
@@ -193,35 +155,11 @@ pub fn fold(
     let Ok(mut g) = global.lock() else {
         return;
     };
-    let conn_session = conn.lock().ok().and_then(|c| c.session.clone());
-    let resolved: Option<(String, String)> = conn_session
-        .as_deref()
-        .and_then(|sess| {
-            g.sessions
-                .get(sess)
-                .and_then(|s| s.snapshots.iter().rev().find(|x| x.call == call))
-                .map(|x| (sess.to_string(), x.agent.clone()))
-        })
-        .or_else(|| {
-            g.sessions.iter().find_map(|(sid, s)| {
-                s.snapshots
-                    .iter()
-                    .rev()
-                    .find(|x| x.call == call)
-                    .map(|x| (sid.clone(), x.agent.clone()))
-            })
-        });
-    let Some((session, agent)) = resolved else {
+    let Some((session, agent)) = find_call_snapshot(&g, conn, call) else {
         return;
     };
-    if let Ok(mut c) = conn.lock()
-        && c.session.as_deref() != Some(session.as_str())
-    {
-        c.session = Some(session.clone());
-    }
     let seq_now = g.p.retire_seq;
     let s = g.session(&session);
-    // A failure's memory links to the last memory this session wrote.
     let written = result
         .get("nodeId")
         .and_then(Value::as_str)
@@ -270,8 +208,6 @@ pub fn fold(
     );
 }
 
-/// Add the `reflexFold` block to a folded result and return it. `foldedChars`
-/// is the result's size before the block; the ledger keeps the size sent.
 fn attach_fold_block(original: &str, folded: &[String], result: &mut Value) -> Value {
     let block = json!({
         "folded": folded,
@@ -286,11 +222,6 @@ fn attach_fold_block(original: &str, folded: &[String], result: &mut Value) -> V
     block
 }
 
-/// Replay recorded Claude Code transcripts through the fold, offline. Every
-/// Vestige tool result is taken in order, with one context for the main agent
-/// and one per subagent sidechain, emptied at each compaction. For each tool it
-/// reports the characters the agent was sent and the characters it would have
-/// been sent with the fold, block included. Nothing is written anywhere.
 pub fn replay(paths: &[PathBuf]) -> Value {
     #[derive(Default)]
     struct Tally {
@@ -300,7 +231,7 @@ pub fn replay(paths: &[PathBuf]) -> Value {
         before: u64,
         after: u64,
     }
-    let mut by_tool: std::collections::BTreeMap<String, Tally> = std::collections::BTreeMap::new();
+    let mut by_tool: BTreeMap<String, Tally> = BTreeMap::new();
     let (mut files, mut unreadable, mut compactions, mut not_json) = (0u64, 0u64, 0u64, 0u64);
     for path in paths {
         let Ok(text) = std::fs::read_to_string(path) else {
@@ -315,18 +246,15 @@ pub fn replay(paths: &[PathBuf]) -> Value {
             let Ok(r) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if r.get("type").and_then(Value::as_str) == Some("system")
-                && r.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+            if v_str(&r, &["type"]) == Some("system")
+                && v_str(&r, &["subtype"]) == Some("compact_boundary")
             {
                 contexts.clear();
                 compactions += 1;
                 continue;
             }
             let agent = if r.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-                r.get("agentId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("sidechain")
-                    .to_string()
+                v_str(&r, &["agentId"]).unwrap_or("sidechain").to_string()
             } else {
                 String::new()
             };
@@ -335,24 +263,22 @@ pub fn replay(paths: &[PathBuf]) -> Value {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let prompt = r.get("type").and_then(Value::as_str) == Some("user")
+            if v_str(&r, &["type"]) == Some("user")
                 && agent.is_empty()
                 && r.get("isCompactSummary").and_then(Value::as_bool) != Some(true)
                 && (msg_content.is_some_and(Value::is_string)
                     || !blocks
                         .iter()
-                        .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")));
-            if prompt {
+                        .any(|b| v_str(b, &["type"]) == Some("tool_result")))
+            {
                 turn += 1;
             }
             for b in blocks {
-                let b_type = b.get("type").and_then(Value::as_str);
+                let b_type = v_str(&b, &["type"]);
                 if b_type == Some("tool_use") {
-                    if let Some(tool) = b
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .and_then(|n| n.strip_prefix("mcp__vestige__"))
-                        && let Some(id) = b.get("id").and_then(Value::as_str)
+                    if let Some(tool) =
+                        v_str(&b, &["name"]).and_then(|n| n.strip_prefix("mcp__vestige__"))
+                        && let Some(id) = v_str(&b, &["id"])
                     {
                         uses.insert(
                             id.to_string(),
@@ -367,10 +293,7 @@ pub fn replay(paths: &[PathBuf]) -> Value {
                 if b_type != Some("tool_result") {
                     continue;
                 }
-                let Some((tool, input)) = b
-                    .get("tool_use_id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| uses.get(id))
+                let Some((tool, input)) = v_str(&b, &["tool_use_id"]).and_then(|id| uses.get(id))
                 else {
                     continue;
                 };
@@ -378,7 +301,7 @@ pub fn replay(paths: &[PathBuf]) -> Value {
                     Some(Value::String(s)) => s.clone(),
                     Some(Value::Array(parts)) => parts
                         .iter()
-                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .filter_map(|p| v_str(p, &["text"]))
                         .collect::<Vec<_>>()
                         .join(""),
                     _ => continue,
@@ -400,11 +323,11 @@ pub fn replay(paths: &[PathBuf]) -> Value {
                 }
                 let t = by_tool.entry(tool.clone()).or_default();
                 t.calls += 1;
-                t.before += original.len() as u64;
-                t.after += v.to_string().len() as u64;
+                t.before += usize_to_u64(original.len());
+                t.after += usize_to_u64(v.to_string().len());
                 if !folded.is_empty() {
                     t.folded_calls += 1;
-                    t.folds += folded.len() as u64;
+                    t.folds += usize_to_u64(folded.len());
                 }
             }
         }
@@ -417,9 +340,9 @@ pub fn replay(paths: &[PathBuf]) -> Value {
                 clippy::cast_precision_loss,
                 reason = "byte counts fit comfortably within f64 52-bit mantissa"
             )]
-            let pct =
+            let val =
                 ((before.saturating_sub(after)) as f64 * 1000.0 / before as f64).round() / 10.0;
-            pct
+            val
         }
     };
     let (mut before, mut after, mut calls, mut folds) = (0u64, 0u64, 0u64, 0u64);
@@ -460,10 +383,6 @@ pub fn replay(paths: &[PathBuf]) -> Value {
     })
 }
 
-/// What the memory hook is about to inject at a session start or a prompt. A
-/// memory the agent already holds at least this much of is skipped, the rest
-/// stays inside what is left of the turn budget, and what is kept joins the
-/// main agent's context. The packet says what it skipped and why.
 pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value) {
     let session = field(hook, &["session", "session_id"]);
     if session.is_empty() {
@@ -486,10 +405,8 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
     let s = g.session(&session);
     let now = Utc::now().timestamp();
     if event == "UserPromptSubmit" {
-        let prompt_raw = field(hook, &["prompt"]);
-        let full_hash = sha256_hex(&prompt_raw);
-        let prompt_hash = full_hash.get(..12).unwrap_or(&full_hash);
-        s.start_turn_for_prompt(now, prompt_hash);
+        let prompt_hash = sha256_prefix(&field(hook, &["prompt"]), 12);
+        s.start_turn_for_prompt(now, &prompt_hash);
     }
     if event == "SessionStart" && matches!(source.as_str(), "clear" | "compact") {
         s.forget_all();
@@ -503,8 +420,6 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
     ctx.seq_now = seq_now;
     let (mut injected, mut skipped, mut dropped) = (Vec::new(), Vec::new(), Vec::new());
     let mut spent = 0usize;
-    // Retroactive Salience Backfill: only a FRESH raise receipt (last 120s) should
-    // bypass session dedup as "came back", never a days-old historical receipt.
     let fresh_cutoff_ms = Utc::now().timestamp_millis() - 120_000;
     let came_back: HashSet<String> = result
         .get("backfill_receipts")
@@ -512,28 +427,23 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
         .into_iter()
         .flatten()
         .filter(|r| {
-            r.get("direction").and_then(Value::as_str) == Some("raise")
+            v_str(r, &["direction"]) == Some("raise")
                 && r.get("timestamp_ms")
                     .and_then(Value::as_i64)
                     .is_none_or(|ts| ts >= fresh_cutoff_ms)
         })
-        .filter_map(|r| {
-            r.get("memory_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
+        .filter_map(|r| v_str(r, &["memory_id"]).map(str::to_string))
         .collect();
     if let Some(rows) = result.get_mut("memories").and_then(Value::as_array_mut) {
         rows.retain(|row| {
-            let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_string) else {
+            let Some(id) = v_str(row, &["id"]).map(str::to_string) else {
                 return true;
             };
-            let body = row.get("content").and_then(Value::as_str).unwrap_or("");
+            let body = v_str(row, &["content"]).unwrap_or("");
             if !came_back.contains(&id) && ctx.get(&id).is_some_and(|h| h.chars >= body.len()) {
                 skipped.push(id);
                 return false;
             }
-            // The memory hook writes one JSON line per memory; count that line.
             let line = json!({"id": id, "text": body, "entities": row.get("tags")})
                 .to_string()
                 .len()
@@ -589,8 +499,6 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
     );
 }
 
-/// The memory ids a call names itself. A memory the agent asked for by id is
-/// never folded in that call's own result.
 fn named_ids(args: Option<&Value>) -> Vec<String> {
     let mut out = Vec::new();
     let Some(a) = args else {
@@ -620,10 +528,6 @@ fn named_ids(args: Option<&Value>) -> Vec<String> {
     out
 }
 
-/// Fold, in place, every memory body in `v` the context already holds word for
-/// word, and add every other memory `v` names to the context. Ids are read from
-/// JSON keys in serialization order, so a body shown earlier in the same result
-/// counts as held for a later copy. Returns the ids folded.
 fn fold_value(
     ctx: &mut Context,
     turn: u32,
@@ -659,17 +563,17 @@ fn walk(
                         .map(str::to_string)
                 });
             if let Some(id) = &id {
-                let body = map
+                match map
                     .get("content")
                     .and_then(Value::as_str)
-                    .map(str::to_string);
-                match body {
+                    .map(str::to_string)
+                {
                     Some(body) => {
-                        let held = ctx
+                        let short = ctx
                             .get(id)
                             .filter(|h| h.hashes.contains(&fingerprint(&body)))
-                            .cloned();
-                        let short = held.map(|h| stub(&body, id, &h));
+                            .cloned()
+                            .map(|h| stub(&body, id, &h));
                         match short {
                             Some(short)
                                 if body.len() >= FOLD_MIN
@@ -704,7 +608,7 @@ fn walk(
 }
 
 fn stub(body: &str, id: &str, held: &Held) -> String {
-    let opening: String = body.chars().take(FOLD_OPENING).collect();
+    let opening = trim_chars(body, FOLD_OPENING);
     format!(
         "{}… [held since turn {} via {}; recall(id='{id}', detail_level='full') unfolds it]",
         opening.trim_end(),
@@ -713,7 +617,7 @@ fn stub(body: &str, id: &str, held: &Held) -> String {
     )
 }
 
-fn sha256_hex(s: &str) -> String {
+pub(super) fn sha256_hex(s: &str) -> String {
     let digest = sha2::Sha256::digest(s.as_bytes());
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -722,17 +626,41 @@ fn sha256_hex(s: &str) -> String {
     out
 }
 
-/// The first 16 hex characters of a body's SHA-256: enough to tell the body
-/// variants of one memory apart, never matched across memories.
-fn fingerprint(body: &str) -> String {
-    sha256_hex(body)[..16].to_string()
+pub(super) fn sha256_prefix(s: &str, len: usize) -> String {
+    trim_chars(&sha256_hex(s), len)
 }
 
-fn is_hex(s: &str) -> bool {
+pub(super) fn trim_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+pub(super) fn now_rfc3339_secs() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+pub(super) fn usize_to_u64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+pub(super) fn cap_vec_tail<T>(list: &mut Vec<T>, cap: usize) {
+    if list.len() > cap {
+        list.drain(..list.len() - cap);
+    }
+}
+
+pub(super) fn v_str<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str))
+}
+
+fn fingerprint(body: &str) -> String {
+    sha256_prefix(body, 16)
+}
+
+pub(super) fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_memory_id(s: &str) -> bool {
+pub(super) fn is_memory_id(s: &str) -> bool {
     if let Some(rest) = s.strip_prefix("mem-") {
         return rest.len() == 16 && is_hex(rest);
     }
@@ -750,7 +678,7 @@ fn is_digest(s: &str) -> bool {
     s.len() == 64 && is_hex(s)
 }
 
-fn is_rule(s: &str) -> bool {
+pub(super) fn is_rule(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
         && s.len() <= 64
@@ -774,29 +702,18 @@ struct Input {
     source: String,
     format: String,
     since: String,
-    /// PostToolUseFailure: the error the tool reported.
     error: String,
     interrupt: bool,
-    /// The file an edit tool wrote.
     file: String,
     cwd: String,
-    /// PostCompact: the summary compaction wrote, read for exact ids.
     summary: String,
-    /// PreCompact and PostCompact: manual or auto.
     trigger: String,
-    /// PostToolUse of a shell tool: what it printed, exactly as the host
-    /// reported it, for a witness's output digest.
     stdout: String,
     stderr: String,
-    /// PostToolUseFailure: the error text exactly as reported.
     error_raw: String,
-    /// The shell call ran in the background, so its result is not the command's.
     background: bool,
-    /// UserPromptSubmit text. Never copied into the Hook Ledger.
     prompt: String,
-    /// Stop / SubagentStop final assistant text. Never copied into the ledger.
     last_assistant_message: String,
-    /// True when the host is already continuing because a Stop hook blocked.
     stop_hook_active: bool,
     #[allow(
         clippy::struct_field_names,
@@ -808,22 +725,13 @@ struct Input {
     from_model: String,
     to_model: String,
     worktree_path: String,
-    /// Structural intention records supplied by the host or a prior tool.
     open_intentions: Value,
-    /// True when the install opted out with `--no-enforce`: Reflex records
-    /// and injects, and never returns a block or deny.
     no_enforce: bool,
-    /// Canonical tool names already completed in the current turn for ToolOrder checks.
     completed_tools: Vec<String>,
 }
 
-/// A JSON field that a host may send as an object, as a JSON string (a
-/// template substitution), or as MCP content blocks whose text is JSON.
 fn json_field(args: &Value, key: &str) -> Value {
-    let Some(v) = args.get(key) else {
-        return Value::Null;
-    };
-    decode_json(v, 0)
+    args.get(key).map_or(Value::Null, |v| decode_json(v, 0))
 }
 
 fn decode_json(v: &Value, depth: u8) -> Value {
@@ -845,16 +753,15 @@ fn decode_json(v: &Value, depth: u8) -> Value {
             v.clone()
         }
         Value::Array(rows) => {
-            // MCP content blocks: [{"type": "text", "text": "{...}"}].
             let texts: Vec<&str> = rows
                 .iter()
-                .filter(|r| r.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|r| r.get("text").and_then(Value::as_str))
+                .filter(|r| v_str(r, &["type"]) == Some("text"))
+                .filter_map(|r| v_str(r, &["text"]))
                 .collect();
-            if texts.len() == 1 && texts.len() == rows.len() {
-                let Some(&first_text) = texts.first() else {
-                    return Value::Null;
-                };
+            if texts.len() == 1
+                && texts.len() == rows.len()
+                && let Some(&first_text) = texts.first()
+            {
                 let parsed = decode_json(&Value::String(first_text.to_string()), depth + 1);
                 if parsed.is_object() {
                     return parsed;
@@ -880,8 +787,6 @@ fn decode_json(v: &Value, depth: u8) -> Value {
     }
 }
 
-/// The exact text of one field, untrimmed and uncut: an absent field and a
-/// substitution the host left unfilled are empty.
 fn raw(args: &Value, keys: &[&str]) -> String {
     for k in keys {
         if let Some(s) = args.pointer(k).and_then(Value::as_str) {
@@ -895,17 +800,37 @@ fn raw(args: &Value, keys: &[&str]) -> String {
     String::new()
 }
 
-/// A substitution the host left unfilled (`${...}`) counts as absent.
 fn field(args: &Value, keys: &[&str]) -> String {
     for k in keys {
         if let Some(s) = args.get(*k).and_then(Value::as_str) {
             let t = s.trim();
             if !t.is_empty() && !t.starts_with("${") {
-                return t.chars().take(4000).collect();
+                return trim_chars(t, 4000);
             }
         }
     }
     String::new()
+}
+
+fn clipped_text(args: &Value, keys: &[&str], max_chars: usize) -> String {
+    for k in keys {
+        if let Some(s) = args.get(*k).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() && (!t.starts_with("${") || t.contains('\n')) {
+                return trim_chars(s, max_chars);
+            }
+        }
+    }
+    String::new()
+}
+
+fn is_true(a: &Value, bool_keys: &[&str], str_keys: &[&str]) -> bool {
+    bool_keys
+        .iter()
+        .find_map(|k| a.get(*k))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || field(a, str_keys) == "true"
 }
 
 impl Input {
@@ -913,11 +838,17 @@ impl Input {
         let empty = json!({});
         let a = args.unwrap_or(&empty);
         let nested = json_field(a, "tool_input");
-        let mut command = field(a, &["command"]);
-        if command.is_empty() {
-            command = field(&nested, &["command", "cmd"]);
-        }
+        let command = {
+            let c = field(a, &["command"]);
+            if c.is_empty() {
+                field(&nested, &["command", "cmd"])
+            } else {
+                c
+            }
+        };
         let action = field(a, &["action"]);
+        let host = field(a, &["host", "client"]);
+        let file = field(a, &["file", "file_path"]);
         Input {
             action: if action.is_empty() {
                 "hook".into()
@@ -929,9 +860,10 @@ impl Input {
                 a,
                 &["session", "session_id", "sessionId", "conversation_id"],
             ),
-            host: {
-                let h = field(a, &["host", "client"]);
-                if h.is_empty() { "claude".into() } else { h }
+            host: if host.is_empty() {
+                "claude".into()
+            } else {
+                host
             },
             tool: field(a, &["tool", "tool_name", "toolName"]),
             call: field(a, &["call", "tool_use_id", "toolUseId"]),
@@ -941,33 +873,25 @@ impl Input {
             format: field(a, &["format"]),
             since: field(a, &["since"]),
             error: field(a, &["error"]),
-            interrupt: matches!(
-                a.get("interrupt")
-                    .or_else(|| a.get("is_interrupt"))
-                    .or_else(|| a.get("interrupted")),
-                Some(Value::Bool(true))
-            ) || field(a, &["interrupt", "is_interrupt", "interrupted"]) == "true",
-            file: {
-                let f = field(a, &["file", "file_path"]);
-                if f.is_empty() {
-                    field(&nested, &["file_path", "path", "notebook_path"])
-                } else {
-                    f
-                }
+            interrupt: is_true(
+                a,
+                &["interrupt", "is_interrupt", "interrupted"],
+                &["interrupt", "is_interrupt", "interrupted"],
+            ),
+            file: if file.is_empty() {
+                field(&nested, &["file_path", "path", "notebook_path"])
+            } else {
+                file
             },
             cwd: field(a, &["cwd"]),
-            summary: a
-                .get("summary")
-                .or_else(|| a.get("compact_summary"))
-                .and_then(Value::as_str)
+            summary: v_str(a, &["summary", "compact_summary"])
                 .filter(|s| !s.trim_start().starts_with("${"))
-                .map_or_default(|s| s.chars().take(200_000).collect()),
+                .map_or_default(|s| trim_chars(s, 200_000)),
             trigger: field(a, &["trigger"]),
             stdout: raw(a, &["/stdout", "/tool_response/stdout"]),
             stderr: raw(a, &["/stderr", "/tool_response/stderr"]),
             error_raw: raw(a, &["/error"]),
-            background: matches!(a.get("background"), Some(Value::Bool(true)))
-                || field(a, &["background"]) == "true"
+            background: is_true(a, &["background"], &["background"])
                 || nested.get("run_in_background") == Some(&Value::Bool(true)),
             prompt: clipped_text(a, &["prompt", "user_prompt", "message"], 16_000),
             last_assistant_message: clipped_text(
@@ -975,8 +899,11 @@ impl Input {
                 &["last_assistant_message", "lastAssistantMessage"],
                 32_000,
             ),
-            stop_hook_active: matches!(a.get("stop_hook_active"), Some(Value::Bool(true)))
-                || field(a, &["stop_hook_active", "stopHookActive"]) == "true",
+            stop_hook_active: is_true(
+                a,
+                &["stop_hook_active"],
+                &["stop_hook_active", "stopHookActive"],
+            ),
             tool_input: nested,
             tool_response: json_field(a, "tool_response"),
             tool_calls: json_field(a, "tool_calls"),
@@ -1002,24 +929,10 @@ impl Input {
     }
 }
 
-fn clipped_text(args: &Value, keys: &[&str], max_chars: usize) -> String {
-    for k in keys {
-        if let Some(s) = args.get(*k).and_then(Value::as_str) {
-            let t = s.trim();
-            if t.is_empty() || (t.starts_with("${") && !t.contains('\n')) {
-                continue;
-            }
-            return s.chars().take(max_chars).collect();
-        }
-    }
-    String::new()
-}
-
 // ---------------------------------------------------------------------------
 // Gate receipts
 // ---------------------------------------------------------------------------
 
-/// The fields of a gate receipt reflex acts on.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 struct GateRow {
     kind: String,
@@ -1041,7 +954,6 @@ struct GateRow {
     stop_receipt: String,
     #[serde(default)]
     tries: u32,
-    /// Owner granted this permit for one exact command.
     #[serde(default)]
     single_use: bool,
 }
@@ -1052,18 +964,13 @@ fn clip(v: Option<&Value>, n: usize) -> String {
         Some(Value::Null) | None => String::new(),
         Some(other) => other.to_string(),
     };
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(n)
-        .collect()
+    trim_chars(&s.split_whitespace().collect::<Vec<_>>().join(" "), n)
 }
 
 impl GateRow {
     fn from_receipt(rec: &Value) -> Option<GateRow> {
-        let kind = rec.get("decision")?.as_str()?.to_string();
-        let digest = rec.get("digest")?.as_str()?.to_string();
+        let kind = v_str(rec, &["decision"])?.to_string();
+        let digest = v_str(rec, &["digest"])?.to_string();
         if !is_digest(&digest) {
             return None;
         }
@@ -1094,8 +1001,6 @@ impl GateRow {
         };
         match kind.as_str() {
             "STOP" => is_rule(&row.rule).then_some(row),
-            // Only the ALLOWs that answer a stop: the law's own compliant path,
-            // or a one-time permit being used for an action the gate stopped.
             "ALLOW" => (row.via == "law_lift" || !row.action.is_empty()).then_some(row),
             "PERMIT_GRANTED" => is_digest(&row.stop_receipt).then_some(row),
             _ => None,
@@ -1103,7 +1008,7 @@ impl GateRow {
     }
 
     fn d16(&self) -> String {
-        self.digest.chars().take(16).collect()
+        trim_chars(&self.digest, 16)
     }
 }
 
@@ -1138,7 +1043,6 @@ struct Recent {
     preview: String,
 }
 
-/// What reflex keeps across restarts, at `<data_dir>/reflex/state.json`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Persisted {
     #[serde(default)]
@@ -1167,15 +1071,12 @@ struct Persisted {
     recent: Vec<Recent>,
     #[serde(default)]
     ledger_tip: Option<String>,
-    /// Fixes Failure Pairing recorded, by failure signature.
     #[serde(default)]
     fixes: Vec<(String, pairing::Fix)>,
-    /// Memories any agent retired, in order, for the stale-belief push.
     #[serde(default)]
     retired: Vec<stale::Retirement>,
     #[serde(default)]
     retire_seq: u64,
-    /// One-use permits taken from single-use PERMIT_GRANTED receipts.
     #[serde(default)]
     permits: Vec<enforce::Permit>,
 }
@@ -1184,13 +1085,10 @@ pub(super) fn lookup<'a, T>(list: &'a [(String, T)], key: &str) -> Option<&'a T>
     list.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-fn upsert<T>(list: &mut Vec<(String, T)>, key: &str, value: T, cap: usize) {
+pub(super) fn upsert<T>(list: &mut Vec<(String, T)>, key: &str, value: T, cap: usize) {
     list.retain(|(k, _)| k != key);
     list.push((key.to_string(), value));
-    if list.len() > cap {
-        let drop = list.len() - cap;
-        list.drain(..drop);
-    }
+    cap_vec_tail(list, cap);
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1213,30 +1111,21 @@ struct Snapshot {
     manifest: Vec<String>,
 }
 
-/// One memory an agent holds.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Held {
-    /// The turn it entered the agent's context.
     turn: u32,
-    /// What put it there: a Vestige tool, a hook, or a reflex notice.
     via: String,
-    /// The longest body of it the agent was shown; 0 when only its id was.
     chars: usize,
-    /// Fingerprints of every body variant the agent was shown.
     hashes: Vec<String>,
-    /// The store's retirement count when it entered the agent's context; a
-    /// later retirement of it is news to this agent.
     #[serde(default)]
     seq: u64,
 }
 
-/// The exact memories one agent holds, oldest first.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Context {
     held: Vec<(String, Held)>,
     #[serde(default)]
     touched: i64,
-    /// The store's retirement count now, stamped on what is held next.
     #[serde(skip)]
     seq_now: u64,
 }
@@ -1261,37 +1150,30 @@ impl Context {
             let fp = fingerprint(body);
             if !h.hashes.contains(&fp) {
                 h.hashes.push(fp);
-                if h.hashes.len() > HASHES_KEEP {
-                    h.hashes.remove(0);
-                }
+                cap_vec_tail(&mut h.hashes, HASHES_KEEP);
             }
         }
         self.held.push((id.to_string(), h));
-        if self.held.len() > MANIFEST_KEEP {
-            let drop = self.held.len() - MANIFEST_KEEP;
-            self.held.drain(..drop);
-        }
+        cap_vec_tail(&mut self.held, MANIFEST_KEEP);
     }
 
     fn ids(&self) -> Vec<String> {
         self.held.iter().map(|(k, _)| k.clone()).collect()
     }
 
-    /// The manifest: SHA-256 over the sorted ids, first 16 hex characters.
     fn digest(&self) -> String {
         manifest_digest(&self.ids())
     }
 }
 
-fn manifest_digest(ids: &[String]) -> String {
+pub(super) fn manifest_digest(ids: &[String]) -> String {
     let mut sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
     sorted.sort_unstable();
-    sha256_hex(&sorted.join("\n"))[..16].to_string()
+    sha256_prefix(&sorted.join("\n"), 16)
 }
 
 #[derive(Debug, Default)]
 struct SessionState {
-    /// What each agent holds; "" is the main agent, others are subagent ids.
     contexts: HashMap<String, Context>,
     snapshots: VecDeque<Snapshot>,
     stops: Vec<StopNote>,
@@ -1303,16 +1185,11 @@ struct SessionState {
     turn_ended: bool,
     seen: VecDeque<(String, i64)>,
     touched: i64,
-    /// The last memory this session's agents wrote through Vestige.
     last_write: Option<String>,
     open_failures: Vec<pairing::OpenFailure>,
-    /// Findings from background work, told once at the next firing.
     notes: Vec<String>,
-    /// What the main agent held when compaction started.
     checkpoint: Option<compaction::Checkpoint>,
-    /// Allowlisted test commands between their PreToolUse and their result.
     witness_pending: Vec<witness::Pending>,
-    /// Per-session enforcement debts. Not an Operator stop.
     ledger: enforce::TurnLedger,
 }
 
@@ -1352,8 +1229,6 @@ impl SessionState {
         }
     }
 
-    /// A new turn starts once per prompt, advancing immediately when the prompt
-    /// hash changes or after a completed Stop even within `SAME_FIRING_SECS`.
     fn start_turn_for_prompt(&mut self, now: i64, prompt_hash: &str) {
         if self.is_new_prompt_turn(now, prompt_hash) {
             self.turn = self.turn.saturating_add(1);
@@ -1369,13 +1244,10 @@ impl SessionState {
         }
     }
 
-    /// Compaction and /clear leave no memory in any agent's context.
     fn forget_all(&mut self) {
         self.contexts.clear();
     }
 
-    /// True when this exact firing was already answered: the same event for
-    /// the same call, or a call-less event repeated within a few seconds.
     fn seen_before(&mut self, key: String, has_call: bool, now: i64) -> bool {
         let dup = self
             .seen
@@ -1391,7 +1263,6 @@ impl SessionState {
     }
 }
 
-/// What reflex keeps of one session across restarts, in `sessions.json`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SavedSession {
     turn: u32,
@@ -1417,7 +1288,6 @@ struct Global {
     dirty: bool,
     last_persist: i64,
     last_heartbeat: i64,
-    /// One background task per store drains other sessions' backlog.
     bg_running: bool,
 }
 
@@ -1494,9 +1364,8 @@ impl Global {
             return;
         }
         let p_nonce = PERSIST_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = self
-            .dir
-            .join(format!("state.json.tmp.{}.{p_nonce}", std::process::id()));
+        let pid = std::process::id();
+        let tmp = self.dir.join(format!("state.json.tmp.{pid}.{p_nonce}"));
         let Ok(text) = serde_json::to_string(&self.p) else {
             return;
         };
@@ -1506,21 +1375,7 @@ impl Global {
             .filter(|(_, s)| {
                 !s.contexts.is_empty()
                     || s.checkpoint.is_some()
-                    || !s.ledger.pending.is_empty()
-                    || !s.ledger.unpaired.is_empty()
-                    || !s.ledger.unreceipted.is_empty()
-                    || !s.ledger.edited.is_empty()
-                    || !s.ledger.saved.is_empty()
-                    || s.ledger.spiral_stage > 0
-                    || s.ledger.spiral_fail_count > 0
-                    || s.ledger.consecutive_same_fail > 0
-                    || !s.ledger.last_fail_key.is_empty()
-                    || !s.ledger.fenced_files.is_empty()
-                    || !s.ledger.invalid_flag_locks.is_empty()
-                    || !s.ledger.completed_tools.is_empty()
-                    || s.ledger.spiral_investigated
-                    || s.ledger.spiral_escalated
-                    || s.ledger.stop_failure.is_some()
+                    || s.ledger.has_persisted_state()
                     || s.turn > 0
                     || s.turn_ended
             })
@@ -1540,10 +1395,7 @@ impl Global {
                 )
             })
             .collect();
-        let sessions_tmp = self.dir.join(format!(
-            "sessions.json.tmp.{}.{p_nonce}",
-            std::process::id()
-        ));
+        let sessions_tmp = self.dir.join(format!("sessions.json.tmp.{pid}.{p_nonce}"));
         if let Ok(t) = serde_json::to_string(&saved)
             && std::fs::write(&sessions_tmp, t).is_ok()
         {
@@ -1557,13 +1409,10 @@ impl Global {
         }
     }
 
-    /// The Python stop hook steps aside while this file is fresh.
     fn heartbeat(&mut self) {
         let now = Utc::now().timestamp();
-        if now - self.last_heartbeat < HEARTBEAT_EVERY_SECS {
-            return;
-        }
-        if std::fs::create_dir_all(&self.dir).is_ok()
+        if now - self.last_heartbeat >= HEARTBEAT_EVERY_SECS
+            && std::fs::create_dir_all(&self.dir).is_ok()
             && std::fs::write(self.dir.join("heartbeat"), now.to_string()).is_ok()
         {
             self.last_heartbeat = now;
@@ -1596,7 +1445,7 @@ fn day_files(rdir: &Path) -> Vec<(String, PathBuf)> {
         return Vec::new();
     };
     let mut out: Vec<(String, PathBuf)> = rd
-        .filter_map(std::result::Result::ok)
+        .filter_map(Result::ok)
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
             let stem = name.strip_suffix(".jsonl")?;
@@ -1608,9 +1457,6 @@ fn day_files(rdir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Read new lines from the gate's day files, check each against the digest
-/// chain, and queue the rows reflex acts on. A line that breaks the chain is
-/// counted and never queued.
 fn scan(g: &mut Global, home: &Path) {
     let files = day_files(&home.join("receipts"));
     if files.is_empty() {
@@ -1652,7 +1498,6 @@ fn scan(g: &mut Global, home: &Path) {
         if f.take(size - start).read_to_end(&mut buf).is_err() {
             continue;
         }
-        // A line still being written waits for the next firing.
         let end = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         if end == 0 {
             continue;
@@ -1665,15 +1510,14 @@ fn scan(g: &mut Global, home: &Path) {
             let parsed = serde_json::from_str::<Value>(line.trim()).ok();
             let stored = parsed
                 .as_ref()
-                .and_then(|r| r.get("digest"))
-                .and_then(Value::as_str)
+                .and_then(|r| v_str(r, &["digest"]))
                 .map(str::to_string);
             let broke = match (&parsed, &stored) {
                 (Some(rec), Some(d)) => {
                     let linked =
                         g.p.tip
                             .as_deref()
-                            .is_none_or(|t| rec.get("prev").and_then(Value::as_str) == Some(t));
+                            .is_none_or(|t| v_str(rec, &["prev"]) == Some(t));
                     let own = super::precedent::gate_digest(rec).is_none_or(|x| x == *d);
                     !(linked && own)
                 }
@@ -1686,22 +1530,19 @@ fn scan(g: &mut Global, home: &Path) {
             }
             if let Some(row) = parsed.as_ref().and_then(GateRow::from_receipt) {
                 let d16 = row.d16();
-                let known = lookup(&g.p.done, &d16).is_some()
-                    || g.p.pending.iter().any(|r| r.digest == row.digest);
-                if !known {
+                if lookup(&g.p.done, &d16).is_none()
+                    && !g.p.pending.iter().any(|r| r.digest == row.digest)
+                {
                     g.p.pending.push(row);
                 }
             }
         }
-        upsert(&mut g.p.files, name, start + end as u64, 4096);
+        upsert(&mut g.p.files, name, start + usize_to_u64(end), 4096);
         g.dirty = true;
     }
     let names: Vec<&String> = files.iter().map(|(n, _)| n).collect();
     g.p.files.retain(|(n, _)| names.contains(&n));
-    if g.p.pending.len() > MAX_PENDING {
-        let drop = g.p.pending.len() - MAX_PENDING;
-        g.p.pending.drain(..drop);
-    }
+    cap_vec_tail(&mut g.p.pending, MAX_PENDING);
 }
 
 // ---------------------------------------------------------------------------
@@ -1744,36 +1585,23 @@ enum Outcome {
 }
 
 fn how_of(row: &GateRow) -> String {
+    let preview = if row.preview.is_empty() {
+        "(no preview)"
+    } else {
+        &row.preview
+    };
     match row.kind.as_str() {
         "PERMIT_GRANTED" => format!(
             "the owner granted a one-time permit from their own terminal for action id {}",
-            if row.action.is_empty() {
-                "unknown"
-            } else {
-                &row.action
-            }
+            or_unknown(&row.action)
         ),
-        _ if row.via == "law_lift" => format!(
-            "the law's own compliant path, then the call ran once: {}",
-            if row.preview.is_empty() {
-                "(no preview)"
-            } else {
-                &row.preview
-            }
-        ),
-        _ => format!(
-            "the owner's one-time permit was used for: {}",
-            if row.preview.is_empty() {
-                "(no preview)"
-            } else {
-                &row.preview
-            }
-        ),
+        _ if row.via == "law_lift" => {
+            format!("the law's own compliant path, then the call ran once: {preview}")
+        }
+        _ => format!("the owner's one-time permit was used for: {preview}"),
     }
 }
 
-/// Pick this firing's work under the lock: the current session's rows first,
-/// each group oldest first, so a stop is saved before the rows that answer it.
 fn take_jobs(g: &mut Global, session: &str) -> Vec<Job> {
     let mut order: Vec<usize> = (0..g.p.pending.len()).collect();
     order.sort_by_key(|&i| {
@@ -1796,17 +1624,17 @@ fn take_jobs(g: &mut Global, session: &str) -> Vec<Job> {
         if row.kind == "STOP" {
             let rule_node = lookup(&g.p.rules, &row.rule).cloned();
             let prior = lookup(&g.p.resolutions, &row.rule).cloned();
-            let snap = g.sessions.get(&row.session).and_then(|s| {
-                s.snapshots
-                    .iter()
-                    .rev()
-                    .find(|x| !row.call.is_empty() && x.call == row.call)
-                    .cloned()
-            });
-            let (manifest, command) = match snap {
-                Some(s) => (s.manifest, s.command),
-                None => (Vec::new(), None),
-            };
+            let (manifest, command) = g
+                .sessions
+                .get(&row.session)
+                .and_then(|s| {
+                    s.snapshots
+                        .iter()
+                        .rev()
+                        .find(|x| !row.call.is_empty() && x.call == row.call)
+                        .cloned()
+                })
+                .map_or_else(|| (Vec::new(), None), |s| (s.manifest, s.command));
             g.in_flight.push(row.digest.clone());
             jobs.push(Job::Stop {
                 row,
@@ -1818,7 +1646,7 @@ fn take_jobs(g: &mut Global, session: &str) -> Vec<Job> {
             continue;
         }
         let target = if row.kind == "PERMIT_GRANTED" {
-            let want: String = row.stop_receipt.chars().take(16).collect();
+            let want = trim_chars(&row.stop_receipt, 16);
             g.p.open.iter().find(|s| s.d16 == want).cloned()
         } else {
             g.p.open
@@ -1860,7 +1688,6 @@ struct Ctx<'a> {
     output_config: &'a OutputConfig,
 }
 
-/// The memory carrying this exact tag, or None when no memory carries it.
 async fn tagged(ctx: &Ctx<'_>, tag: &str) -> Result<Option<String>, String> {
     let out = super::recall::execute(
         ctx.storage,
@@ -1874,20 +1701,20 @@ async fn tagged(ctx: &Ctx<'_>, tag: &str) -> Result<Option<String>, String> {
         Err(e) if e.contains("handle_required") => return Ok(None),
         Err(e) => return Err(e),
     };
-    if v.get("error").and_then(Value::as_str) == Some("handle_required") {
+    if v_str(&v, &["error"]) == Some("handle_required") {
         return Ok(None);
     }
-    let nodes = v
+    for node in v
         .get("nodes")
         .and_then(Value::as_array)
         .cloned()
-        .unwrap_or_default();
-    for node in nodes {
+        .unwrap_or_default()
+    {
         let has = node
             .get("tags")
             .and_then(Value::as_array)
             .is_some_and(|t| t.iter().any(|x| x.as_str() == Some(tag)));
-        if let Some(id) = node.get("id").and_then(Value::as_str)
+        if let Some(id) = v_str(&node, &["id"])
             && has
             && is_memory_id(id)
         {
@@ -1910,16 +1737,14 @@ async fn ingest(ctx: &Ctx<'_>, item: Value) -> Result<String, String> {
         .and_then(|r| r.first())
         .cloned()
         .unwrap_or(out);
-    for key in ["nodeId", "echoNodeId", "duplicateOf"] {
-        if let Some(id) = res.get(key).and_then(Value::as_str)
-            && is_memory_id(id)
-        {
-            return Ok(id.to_string());
-        }
+    if let Some(id) =
+        v_str(&res, &["nodeId", "echoNodeId", "duplicateOf"]).filter(|s| is_memory_id(s))
+    {
+        return Ok(id.to_string());
     }
     Err(format!(
         "smart_ingest saved nothing: {}",
-        res.to_string().chars().take(300).collect::<String>()
+        trim_chars(&res.to_string(), 300)
     ))
 }
 
@@ -1930,8 +1755,16 @@ fn source_of(row: &GateRow) -> String {
     )
 }
 
-fn or_unknown(s: &str) -> &str {
+pub(super) fn or_unknown(s: &str) -> &str {
     if s.is_empty() { "unknown" } else { s }
+}
+
+fn prev_label(row: &GateRow) -> String {
+    if row.prev.is_empty() {
+        "start".to_string()
+    } else {
+        trim_chars(&row.prev, 16)
+    }
 }
 
 fn rule_item(row: &GateRow) -> Value {
@@ -1941,6 +1774,7 @@ fn rule_item(row: &GateRow) -> Value {
     } else {
         format!(" {}", row.rule_name)
     };
+    let short_sess = trim_chars(&row.session, 8);
     json!({
         "node_type": "pattern",
         "tags": [rule, format!("op-rule-{rule}"), "operator", "operator-rule"],
@@ -1952,7 +1786,7 @@ fn rule_item(row: &GateRow) -> Value {
              stops reaches the rule.",
             row.ts,
             or_unknown(&row.source),
-            or_unknown(&row.session.chars().take(8).collect::<String>()),
+            or_unknown(&short_sess),
             if row.detail.is_empty() { "not given" } else { &row.detail },
         ),
     })
@@ -1965,6 +1799,7 @@ fn stop_item(row: &GateRow, rule_node: &str, manifest: &[String], command: Optio
     } else {
         format!(" {}", row.rule_name)
     };
+    let short_sess = trim_chars(&row.session, 8);
     let mut content = format!(
         "OPERATOR STOP, recorded from the gate's own receipt. When: {} UTC. Host: {}, session {}. \
          Working directory: {}. Tool: {}. Rule: {}{name}. Command, as the gate's redacted preview: {}. \
@@ -1973,7 +1808,7 @@ fn stop_item(row: &GateRow, rule_node: &str, manifest: &[String], command: Optio
          one-time permit for that action id, which only the owner grants from their own terminal.",
         row.ts,
         or_unknown(&row.source),
-        or_unknown(&row.session.chars().take(8).collect::<String>()),
+        or_unknown(&short_sess),
         or_unknown(&row.cwd),
         or_unknown(&row.tool),
         row.rule,
@@ -1987,11 +1822,7 @@ fn stop_item(row: &GateRow, rule_node: &str, manifest: &[String], command: Optio
         } else {
             &row.detail
         },
-        if row.prev.is_empty() {
-            "start".to_string()
-        } else {
-            row.prev.chars().take(16).collect()
-        },
+        prev_label(row),
         or_unknown(&row.gate_version),
         if row.action.is_empty() {
             "none"
@@ -2052,6 +1883,7 @@ fn resolution_item(row: &GateRow, stop: &OpenStop, rule_node: Option<&str>) -> V
     if !row.session.is_empty() {
         tags.push(session_tag(&row.session));
     }
+    let short_sess = trim_chars(&row.session, 8);
     json!({
         "node_type": "event",
         "tags": tags,
@@ -2063,12 +1895,12 @@ fn resolution_item(row: &GateRow, stop: &OpenStop, rule_node: Option<&str>) -> V
              Receipt digest {d16}, chain prev {}. The gate decided; this records how its stop was answered.",
             row.ts,
             or_unknown(&row.source),
-            or_unknown(&row.session.chars().take(8).collect::<String>()),
+            or_unknown(&short_sess),
             how_of(row),
             stop.node,
             stop.d16,
             stop.rule,
-            if row.prev.is_empty() { "start".to_string() } else { row.prev.chars().take(16).collect() },
+            prev_label(row),
         ),
     })
 }
@@ -2166,8 +1998,6 @@ fn job_row(job: &Job) -> &GateRow {
     }
 }
 
-/// Write other sessions' rows off the hook's path. At most one task per store;
-/// rows it cannot take now are released for a later firing.
 fn spawn_background(
     global: &Arc<std::sync::Mutex<Global>>,
     storage: &Arc<Storage>,
@@ -2184,8 +2014,8 @@ fn spawn_background(
         };
         if g.bg_running || tokio::runtime::Handle::try_current().is_err() {
             for j in &jobs {
-                let d = job_row(j).digest.clone();
-                g.in_flight.retain(|x| *x != d);
+                let d = &job_row(j).digest;
+                g.in_flight.retain(|x| x != d);
             }
             return;
         }
@@ -2215,12 +2045,10 @@ fn spawn_background(
         let Ok(mut g) = global.lock() else {
             return;
         };
-        let mut wrote = Vec::new();
-        for o in outcomes {
-            if let Some(entry) = apply(&mut g, o) {
-                wrote.push(entry);
-            }
-        }
+        let wrote: Vec<Value> = outcomes
+            .into_iter()
+            .filter_map(|o| apply(&mut g, o))
+            .collect();
         if !wrote.is_empty() {
             let inp = Input {
                 event: "background".into(),
@@ -2242,7 +2070,6 @@ fn spawn_background(
     });
 }
 
-/// Fold one finished job back into the shared state; returns the ledger entry.
 fn apply(g: &mut Global, outcome: Outcome) -> Option<Value> {
     match outcome {
         Outcome::Wait { digest } => {
@@ -2276,30 +2103,24 @@ fn apply(g: &mut Global, outcome: Outcome) -> Option<Value> {
                 action: row.action.clone(),
                 ts: row.ts.clone(),
             });
-            if g.p.open.len() > MAX_OPEN {
-                let drop = g.p.open.len() - MAX_OPEN;
-                g.p.open.drain(..drop);
-            }
+            cap_vec_tail(&mut g.p.open, MAX_OPEN);
             g.p.recent.retain(|r| r.d16 != d16);
             g.p.recent.push(Recent {
                 d16: d16.clone(),
                 node: node.clone(),
                 rule: row.rule.clone(),
                 ts: row.ts.clone(),
-                preview: row.preview.chars().take(120).collect(),
+                preview: trim_chars(&row.preview, 120),
             });
-            if g.p.recent.len() > RECENT_KEEP {
-                let drop = g.p.recent.len() - RECENT_KEEP;
-                g.p.recent.drain(..drop);
-            }
+            cap_vec_tail(&mut g.p.recent, RECENT_KEEP);
             if !row.session.is_empty() {
                 let note = StopNote {
                     d16: d16.clone(),
                     node: node.clone(),
                     rule: row.rule.clone(),
                     rule_node,
-                    preview: row.preview.chars().take(160).collect(),
-                    detail: row.detail.chars().take(200).collect(),
+                    preview: trim_chars(&row.preview, 160),
+                    detail: trim_chars(&row.detail, 200),
                     ts: row.ts.clone(),
                     resolution: prior,
                 };
@@ -2348,12 +2169,7 @@ fn apply(g: &mut Global, outcome: Outcome) -> Option<Value> {
 
 pub(super) fn command_hash(command: &str) -> String {
     let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
-    let digest = sha2::Sha256::digest(normalized.as_bytes());
-    let mut out = String::with_capacity(16);
-    for b in digest.iter().take(8) {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    sha256_prefix(&normalized, 16)
 }
 
 pub(super) fn hhmm(ts: &str) -> String {
@@ -2395,14 +2211,6 @@ fn stop_line(n: &StopNote) -> String {
     line
 }
 
-/// Marks a background note in the told list, apart from stop receipts.
-const NOTE_MARK: &str = "note\u{0}";
-/// Marks a retired belief in the told list.
-const STALE_MARK: &str = "stale\u{0}";
-
-/// Compose this firing's context within the event and turn budgets, and mark
-/// what it tells. `lead` goes first: what this very firing found. Returns the
-/// text and the receipts told.
 fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>) {
     let budget = event_budget(&inp.event);
     if budget == 0 || inp.session.is_empty() {
@@ -2473,21 +2281,12 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
                 }
             }
         }
-        "PreToolUse" => {
-            // A stop the agent has not heard about yet goes first: this is the
-            // last moment before its next unrelated call runs. Repeated exact
-            // stopped commands are hard-denied in enforce::pre_tool_decision.
-            for n in s.stops.iter().filter(|n| !s.told.contains(&n.d16)) {
-                lines.push((stop_line(n), Some(n.d16.clone())));
-            }
-        }
         _ => {
             for n in s.stops.iter().filter(|n| !s.told.contains(&n.d16)) {
                 lines.push((stop_line(n), Some(n.d16.clone())));
             }
         }
     }
-    // A belief another session or sibling subagent retired goes before background notes.
     if let Some(ctx) = s.contexts.get(&inp.agent) {
         for (line, old) in stale::lines(&retired, &inp.session, &inp.agent, ctx) {
             lines.push((line, Some(format!("{STALE_MARK}{old}"))));
@@ -2519,16 +2318,18 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
     let (stale_told, told): (Vec<String>, Vec<String>) =
         told.into_iter().partition(|d| d.starts_with(STALE_MARK));
     if let Some(ctx) = s.contexts.get_mut(&inp.agent) {
-        for old in &stale_told {
-            let old = &old[STALE_MARK.len()..];
-            ctx.held.retain(|(k, _)| k != old);
+        for item in &stale_told {
+            if let Some(old) = item.strip_prefix(STALE_MARK) {
+                ctx.held.retain(|(k, _)| k != old);
+            }
         }
     }
     let (notes, told): (Vec<String>, Vec<String>) =
         told.into_iter().partition(|d| d.starts_with(NOTE_MARK));
-    for n in notes {
-        let n = &n[NOTE_MARK.len()..];
-        s.notes.retain(|x| x != n);
+    for item in notes {
+        if let Some(n) = item.strip_prefix(NOTE_MARK) {
+            s.notes.retain(|x| x != n);
+        }
     }
     for d in &told {
         if !s.told.contains(d) {
@@ -2559,22 +2360,13 @@ fn ledger_digest(row: &Value) -> String {
     if let Some(o) = body.as_object_mut() {
         o.remove("digest");
     }
-    let digest = sha2::Sha256::digest(body.to_string().as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    sha256_hex(&body.to_string())
 }
 
 fn last_ledger_digest(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let line = text.lines().rev().find(|l| !l.trim().is_empty())?;
-    serde_json::from_str::<Value>(line)
-        .ok()?
-        .get("digest")?
-        .as_str()
-        .map(str::to_string)
+    v_str(&serde_json::from_str::<Value>(line).ok()?, &["digest"]).map(str::to_string)
 }
 
 fn append_ledger(
@@ -2595,7 +2387,7 @@ fn append_ledger(
     }
     let mut row = json!({
         "v": 1,
-        "ts": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "ts": now_rfc3339_secs(),
         "event": inp.event,
         "session": inp.session,
         "host": inp.host,
@@ -2624,13 +2416,13 @@ fn append_ledger(
         o.insert("digest".to_string(), json!(digest));
     }
     let line = format!("{row}\n");
-    let ok = std::fs::OpenOptions::new()
+    if std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .and_then(|mut f| f.write_all(line.as_bytes()))
-        .is_ok();
-    if ok {
+        .is_ok()
+    {
         g.p.ledger_tip = Some(digest);
     }
 }
@@ -2641,7 +2433,7 @@ fn parse_since(s: &str) -> Option<i64> {
         return Some(86_400);
     }
     let unit = t.chars().last()?;
-    let num = &t[..t.len() - unit.len_utf8()];
+    let num = t.strip_suffix(unit)?;
     let mult = match unit {
         'm' => 60,
         'h' => 3600,
@@ -2656,9 +2448,6 @@ fn ledger_view(storage: &Arc<Storage>, inp: &Input) -> Value {
     ledger_at(&storage.data_dir().join("reflex"), &inp.since)
 }
 
-/// What reflex has recorded for the store at `data_dir`: the Hook Ledger for a
-/// window, checked link by link, and the receipt reader's own counters. Reads
-/// only `<data_dir>/reflex/`, so it works while a server owns the store.
 pub fn report(data_dir: &Path, since: &str) -> Value {
     let dir = data_dir.join("reflex");
     let mut view = ledger_at(&dir, since);
@@ -2701,22 +2490,12 @@ fn ledger_at(dir: &Path, since: &str) -> Value {
     let cutoff = Utc::now().timestamp() - window;
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut prev: Option<String> = None;
-    let mut checked = 0usize;
-    let mut breaks = 0usize;
-    let mut firings = 0usize;
-    let mut chars = 0u64;
-    let mut by_event: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
-    let mut stops = 0u64;
-    let mut resolutions = 0u64;
-    let mut told = 0u64;
-    let mut folds = 0u64;
-    let mut saved = 0u64;
-    let mut saved_by_tool: std::collections::BTreeMap<String, u64> =
-        std::collections::BTreeMap::new();
-    let mut injected = 0u64;
-    let mut skipped = 0u64;
-    let mut dropped = 0u64;
-    let mut duplicates = 0u64;
+    let (mut checked, mut breaks, mut firings) = (0usize, 0usize, 0usize);
+    let (mut chars, mut stops, mut resolutions, mut told, mut folds, mut saved) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut injected, mut skipped, mut dropped, mut duplicates) = (0u64, 0u64, 0u64, 0u64);
+    let mut by_event: BTreeMap<String, u64> = BTreeMap::new();
+    let mut saved_by_tool: BTreeMap<String, u64> = BTreeMap::new();
     let mut sessions: Vec<String> = Vec::new();
     let mut last: VecDeque<Value> = VecDeque::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -2726,21 +2505,15 @@ fn ledger_at(dir: &Path, since: &str) -> Value {
             continue;
         };
         checked += 1;
-        let stored = row
-            .get("digest")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let stored = v_str(&row, &["digest"]).unwrap_or_default().to_string();
         let linked = prev
             .as_deref()
-            .is_none_or(|p| row.get("prev").and_then(Value::as_str) == Some(p));
+            .is_none_or(|p| v_str(&row, &["prev"]) == Some(p));
         if !linked || ledger_digest(&row) != stored {
             breaks += 1;
         }
         prev = Some(stored);
-        let ts = row
-            .get("ts")
-            .and_then(Value::as_str)
+        let ts = v_str(&row, &["ts"])
             .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
             .map_or(0, |t| t.timestamp());
         if ts < cutoff {
@@ -2749,17 +2522,14 @@ fn ledger_at(dir: &Path, since: &str) -> Value {
         firings += 1;
         chars += row.get("chars").and_then(Value::as_u64).unwrap_or(0);
         *by_event
-            .entry(
-                row.get("event")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            )
+            .entry(v_str(&row, &["event"]).unwrap_or("").to_string())
             .or_default() += 1;
-        told += row
-            .get("told")
-            .and_then(Value::as_array)
-            .map_or(0, |a| a.len() as u64);
+        let count = |k: &str| {
+            row.get(k)
+                .and_then(Value::as_array)
+                .map_or(0, |a| usize_to_u64(a.len()))
+        };
+        told += count("told");
         for w in row
             .get("wrote")
             .and_then(Value::as_array)
@@ -2767,7 +2537,7 @@ fn ledger_at(dir: &Path, since: &str) -> Value {
             .unwrap_or_default()
         {
             if w.get("new").and_then(Value::as_bool) == Some(true) {
-                match w.get("kind").and_then(Value::as_str) {
+                match v_str(&w, &["kind"]) {
                     Some("stop") => stops += 1,
                     Some("resolution") => resolutions += 1,
                     _ => {}
@@ -2784,27 +2554,16 @@ fn ledger_at(dir: &Path, since: &str) -> Value {
             let cut = before.saturating_sub(after);
             saved += cut;
             *saved_by_tool
-                .entry(
-                    row.get("tool")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                )
+                .entry(v_str(&row, &["tool"]).unwrap_or("").to_string())
                 .or_default() += cut;
         }
-        let count = |k: &str| {
-            row.get(k)
-                .and_then(Value::as_array)
-                .map_or(0, |a| a.len() as u64)
-        };
         injected += count("injected");
         skipped += count("skipped");
         dropped += count("dropped");
         if row.get("duplicate").and_then(Value::as_bool) == Some(true) {
             duplicates += 1;
         }
-        if let Some(s) = row.get("session").and_then(Value::as_str)
-            && !s.is_empty()
+        if let Some(s) = v_str(&row, &["session"]).filter(|s| !s.is_empty())
             && !sessions.iter().any(|x| x == s)
         {
             sessions.push(s.to_string());
@@ -2867,7 +2626,6 @@ fn shape(inp: &Input, text: &str, decision: &enforce::HostDecision) -> Value {
     enforce::host_json(&inp.event, &inp.format, text, decision)
 }
 
-/// One hook firing, against the gate home at `$OPERATOR_HOME` or `~/.operator`.
 pub async fn execute(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -2879,8 +2637,6 @@ pub async fn execute(
     execute_with(storage, cognitive, output_config, conn, args, &home).await
 }
 
-/// One hook firing against an explicit gate home. Never fails the hook: an
-/// internal error is logged and answered with an empty object.
 pub async fn execute_with(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -2909,12 +2665,6 @@ pub async fn execute_with(
         if !inp.session.is_empty() {
             let now = Utc::now().timestamp();
             let s = g.session(&inp.session);
-            // One firing per event: a host that reads the same settings twice
-            // reports it twice, and the second copy is only ledgered.
-            // Stop continuations carry a new stop_hook_active / block count, so
-            // they are not the double-installed copy of the firing just answered.
-            // A repeated UserPromptSubmit is the same firing only when the
-            // prompt text is the same.
             let key = if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
                 format!(
                     "{}|{}|{}|{}|{}|{}",
@@ -2926,9 +2676,8 @@ pub async fn execute_with(
                     s.ledger.stop_blocks
                 )
             } else if inp.event == "UserPromptSubmit" {
-                let full_hash = sha256_hex(&inp.prompt);
-                let prompt_hash = full_hash.get(..12).unwrap_or(&full_hash);
-                let eff_turn = s.effective_turn_for_prompt(now, prompt_hash);
+                let prompt_hash = sha256_prefix(&inp.prompt, 12);
+                let eff_turn = s.effective_turn_for_prompt(now, &prompt_hash);
                 format!(
                     "{}|{}|{}|{}|{}|t{}",
                     inp.event, inp.call, inp.agent, inp.source, prompt_hash, eff_turn
@@ -2962,26 +2711,23 @@ pub async fn execute_with(
             }
             match inp.event.as_str() {
                 "UserPromptSubmit" => {
-                    let full_hash = sha256_hex(&inp.prompt);
-                    let prompt_hash = full_hash.get(..12).unwrap_or(&full_hash);
-                    s.start_turn_for_prompt(now, prompt_hash);
+                    let prompt_hash = sha256_prefix(&inp.prompt, 12);
+                    s.start_turn_for_prompt(now, &prompt_hash);
                 }
                 "SessionStart" if matches!(inp.source.as_str(), "clear" | "compact") => {
                     s.forget_all();
                 }
-                // A subagent starts blank and its context ends with it.
                 "SubagentStart" | "SubagentStop" if !inp.agent.is_empty() => {
                     s.contexts.remove(&inp.agent);
                 }
                 "PreToolUse" if !inp.call.is_empty() => {
                     let manifest = s.context(&inp.agent).ids();
-                    let snap = Snapshot {
+                    s.snapshots.push_back(Snapshot {
                         call: inp.call.clone(),
                         agent: inp.agent.clone(),
                         command: (!inp.command.is_empty()).then(|| command_hash(&inp.command)),
                         manifest,
-                    };
-                    s.snapshots.push_back(snap);
+                    });
                     while s.snapshots.len() > SNAPSHOT_KEEP {
                         s.snapshots.pop_front();
                     }
@@ -2992,9 +2738,6 @@ pub async fn execute_with(
         scan(&mut g, home);
         take_jobs(&mut g, &inp.session)
     };
-    // Only the calling session's rows are written before this hook answers.
-    // Everything else drains in one background task per store, so a backlog
-    // never slows a tool call.
     let (urgent, background): (Vec<Job>, Vec<Job>) = jobs
         .into_iter()
         .partition(|j| !inp.session.is_empty() && job_row(j).session == inp.session);
@@ -3023,11 +2766,6 @@ pub async fn execute_with(
     let paired = pairing::on_event(&global, &ctx, &inp).await;
     let witnessed = witness::on_event(&global, &ctx, &inp).await;
     let (compacted, restored) = compaction::on_event(&global, &ctx, &inp).await;
-    // GhostLink is part of the hook, not a tool the model has to remember.
-    // UserPromptSubmit and SessionStart name one never-composed pair.
-    // Stop names one hypothesis weave has not closed. A miss here is silence.
-    // The walk runs before the reflex lock so a large log cannot stall the ledger.
-    // A compaction restart is not a new session: the restore owns that firing.
     let ghost = if inp.event == "SessionStart" && inp.source == "compact" {
         None
     } else {
@@ -3035,12 +2773,10 @@ pub async fn execute_with(
     };
     let (text, decision, overdue) = {
         let mut g = global.lock().map_err(|e| e.to_string())?;
-        let mut wrote = Vec::new();
-        for o in outcomes {
-            if let Some(entry) = apply(&mut g, o) {
-                wrote.push(entry);
-            }
-        }
+        let mut wrote: Vec<Value> = outcomes
+            .into_iter()
+            .filter_map(|o| apply(&mut g, o))
+            .collect();
         wrote.extend(paired.wrote);
         wrote.extend(witnessed.wrote);
         wrote.extend(compacted);
@@ -3092,8 +2828,6 @@ pub async fn execute_with(
             started.elapsed().as_millis(),
             extra,
         );
-        // A turn's end and every compaction step are written down at once: the
-        // next firing may come from a new server process.
         let force = wrote
             .iter()
             .any(|w| w.get("new").and_then(Value::as_bool) == Some(true))
@@ -3139,7 +2873,3 @@ pub async fn execute_with(
     }
     Ok(shape(&inp, &text, &decision))
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------

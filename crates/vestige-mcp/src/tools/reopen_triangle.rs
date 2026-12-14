@@ -1,28 +1,25 @@
-//! Reopen triangle (#560). Rows are the week a Failure Pairing `closes`
-//! (`closed_by`) edge was written; a cell counts later failures on the same
-//! exact `fail-…` handle recorded as a `reopened` edge. Age-to-age factors
-//! come from the chain-ladder method. The expected reopen count for weeks
-//! that are still developing uses the Cape Cod / Bornhuetter-Ferguson form
-//! of those factors so a recent week with no reopens yet still gets a
-//! count from the developed frequency, from counts and time only.
+//! Reopen triangle (#560) — Chain-ladder age-to-age factors and Cape Cod expected remaining reopens.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use vestige_core::Storage;
 
-/// Seven 24-hour days, in milliseconds. Origin weeks and ages are counted
-/// from the Unix epoch with this width so the triangle does not read a clock.
 pub const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 fn week_of(ms: i64) -> i64 {
     ms.div_euclid(WEEK_MS)
 }
 
-fn edge_ms(created_at: DateTime<Utc>) -> i64 {
-    created_at.timestamp_millis()
+const fn is_zero_f64(v: f64) -> bool {
+    v.to_bits().trailing_zeros() >= 63
+}
+
+fn i64_to_f64(v: i64) -> f64 {
+    let hi = i32::try_from(v >> 32).unwrap_or(0);
+    let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
 }
 
 fn handle_of(tags: &[String]) -> Option<String> {
@@ -60,11 +57,7 @@ fn cwd_of(content: &str) -> Option<&str> {
         .split_once(". ")
         .map_or(first_line, |(head, _)| head);
     let value = sentence.trim().trim_end_matches('.');
-    if value.is_empty() || value == "unknown" {
-        None
-    } else {
-        Some(value)
-    }
+    (!value.is_empty() && value != "unknown").then_some(value)
 }
 
 fn path_matches(value: &str, repository: &str) -> bool {
@@ -85,28 +78,20 @@ fn path_matches(value: &str, repository: &str) -> bool {
 }
 
 fn in_repository(tags: &[String], content: &str, repository: &str) -> bool {
-    if tags
-        .iter()
-        .any(|tag| tag == repository || tag == &format!("repo:{repository}"))
-    {
-        return true;
-    }
-    if tags.iter().any(|tag| {
-        tag.strip_prefix("repo:")
-            .is_some_and(|root| path_matches(root, repository))
-    }) {
-        return true;
-    }
-    cwd_of(content).is_some_and(|cwd| path_matches(cwd, repository))
+    tags.iter().any(|tag| {
+        tag == repository
+            || tag == &format!("repo:{repository}")
+            || tag
+                .strip_prefix("repo:")
+                .is_some_and(|root| path_matches(root, repository))
+    }) || cwd_of(content).is_some_and(|cwd| path_matches(cwd, repository))
 }
 
 fn in_agent(tags: &[String], agent: Option<&str>) -> bool {
-    match agent {
-        None => true,
-        Some(name) => tags
-            .iter()
-            .any(|tag| tag == name || tag == &format!("agent:{name}")),
-    }
+    agent.is_none_or(|name| {
+        tags.iter()
+            .any(|tag| tag == name || tag == &format!("agent:{name}"))
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +116,19 @@ struct Matched {
     age: i64,
 }
 
+#[derive(Default)]
+struct HandleRow {
+    closes: i64,
+    reopens: i64,
+    failure_ids: Vec<String>,
+    fix_ids: Vec<String>,
+    last_close_ms: i64,
+    last_close_week: i64,
+    last_fix: String,
+    last_failure: String,
+    reopened_after_last: bool,
+}
+
 fn collect(
     storage: &Arc<Storage>,
     repository: &str,
@@ -140,32 +138,24 @@ fn collect(
     let mut closes = Vec::new();
     let mut reopens = Vec::new();
     for edge in edges {
-        let (kind, failure_id, fix_id) = match edge.link_type.as_str() {
-            "closed_by" => ("close", edge.source_id.clone(), edge.target_id.clone()),
-            "closes" => ("close", edge.target_id.clone(), edge.source_id.clone()),
-            "reopened" => ("reopen", edge.source_id.clone(), edge.target_id.clone()),
+        let (is_close, failure_id, fix_id) = match edge.link_type.as_str() {
+            "closed_by" => (true, edge.source_id, edge.target_id),
+            "closes" => (true, edge.target_id, edge.source_id),
+            "reopened" => (false, edge.source_id, edge.target_id),
             _ => continue,
         };
         let Some(failure) = storage.get_node(&failure_id).ok().flatten() else {
             continue;
         };
         let fix = storage.get_node(&fix_id).ok().flatten();
-        let tags = {
-            let mut tags = failure.tags.clone();
-            if let Some(fix) = &fix {
-                tags.extend(fix.tags.iter().cloned());
-            }
-            tags
-        };
-        let mut content = failure.content.clone();
-        if let Some(fix) = &fix {
+        let mut tags = failure.tags.clone();
+        let mut content = failure.content;
+        if let Some(fix_node) = &fix {
+            tags.extend(fix_node.tags.iter().cloned());
             content.push('\n');
-            content.push_str(&fix.content);
+            content.push_str(&fix_node.content);
         }
-        if !in_repository(&tags, &content, repository) {
-            continue;
-        }
-        if !in_agent(&tags, agent) {
+        if !in_repository(&tags, &content, repository) || !in_agent(&tags, agent) {
             continue;
         }
         let Some(handle) = handle_of(&failure.tags).or_else(|| {
@@ -175,8 +165,8 @@ fn collect(
         }) else {
             continue;
         };
-        let at_ms = edge_ms(edge.created_at);
-        if kind == "close" {
+        let at_ms = edge.created_at.timestamp_millis();
+        if is_close {
             closes.push(Close {
                 week: week_of(at_ms),
                 at_ms,
@@ -193,35 +183,30 @@ fn collect(
             });
         }
     }
-    closes.sort_by_key(|close| (close.at_ms, close.failure.clone(), close.fix.clone()));
-    reopens.sort_by_key(|reopen| (reopen.at_ms, reopen.failure.clone()));
+    closes.sort_by_key(|c| (c.at_ms, c.failure.clone(), c.fix.clone()));
+    reopens.sort_by_key(|r| (r.at_ms, r.failure.clone()));
     Ok((closes, reopens))
 }
 
 fn match_reopens(closes: &[Close], reopens: &[Reopen]) -> Vec<Matched> {
-    let mut out = Vec::new();
-    for reopen in reopens {
-        let Some(close) = closes
-            .iter()
-            .filter(|close| {
-                close.handle == reopen.handle
-                    && close.at_ms < reopen.at_ms
-                    && (reopen.fix.is_empty() || close.fix == reopen.fix)
+    reopens
+        .iter()
+        .filter_map(|reopen| {
+            let close = closes
+                .iter()
+                .filter(|c| {
+                    c.handle == reopen.handle
+                        && c.at_ms < reopen.at_ms
+                        && (reopen.fix.is_empty() || c.fix == reopen.fix)
+                })
+                .max_by_key(|c| c.at_ms)?;
+            let age = week_of(reopen.at_ms) - close.week;
+            (age >= 0).then(|| Matched {
+                close: close.clone(),
+                age,
             })
-            .max_by_key(|close| close.at_ms)
-        else {
-            continue;
-        };
-        let age = week_of(reopen.at_ms) - close.week;
-        if age < 0 {
-            continue;
-        }
-        out.push(Matched {
-            close: close.clone(),
-            age,
-        });
-    }
-    out
+        })
+        .collect()
 }
 
 struct Projection {
@@ -233,11 +218,9 @@ struct Projection {
     expected: f64,
 }
 
-/// Chain-ladder age-to-age factors on cumulative counts, plus Cape Cod
-/// expected remaining reopens.
 fn project(closes: &[Close], matched: &[Matched], as_of_ms: i64) -> Projection {
     let as_of_week = week_of(as_of_ms);
-    let mut weeks: Vec<i64> = closes.iter().map(|close| close.week).collect();
+    let mut weeks: Vec<i64> = closes.iter().map(|c| c.week).collect();
     weeks.sort_unstable();
     weeks.dedup();
     if weeks.is_empty() {
@@ -250,14 +233,9 @@ fn project(closes: &[Close], matched: &[Matched], as_of_ms: i64) -> Projection {
             expected: 0.0,
         };
     }
-    let i64_to_f64 = |v: i64| -> f64 {
-        let hi = i32::try_from(v >> 32).unwrap_or(0);
-        let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
-        f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
-    };
     let max_age = weeks
         .iter()
-        .map(|week| (as_of_week - week).max(0))
+        .map(|w| (as_of_week - w).max(0))
         .max()
         .unwrap_or(0);
     let max_age_usize = usize::try_from(max_age).unwrap_or(0);
@@ -296,8 +274,7 @@ fn project(closes: &[Close], matched: &[Matched], as_of_ms: i64) -> Projection {
         let mut den = 0i64;
         let age_i64 = i64::try_from(age).unwrap_or(i64::MAX);
         for (row, week) in weeks.iter().enumerate() {
-            let observed = as_of_week - week;
-            if observed > age_i64
+            if as_of_week - week > age_i64
                 && let Some(row_cum) = cumulative.get(row)
             {
                 num += row_cum.get(age + 1).copied().unwrap_or(0);
@@ -333,7 +310,11 @@ fn project(closes: &[Close], matched: &[Matched], as_of_ms: i64) -> Projection {
                 .unwrap_or(0),
         );
         let ldf_age = ldf.get(age).copied().unwrap_or(1.0);
-        let developed = if ldf_age == 0.0 { 1.0 } else { 1.0 / ldf_age };
+        let developed = if is_zero_f64(ldf_age) {
+            1.0
+        } else {
+            1.0 / ldf_age
+        };
         used_exposure += i64_to_f64(exposure.get(row).copied().unwrap_or(0)) * developed;
         observed_total += reported;
         let ult = reported * ldf_age;
@@ -344,7 +325,7 @@ fn project(closes: &[Close], matched: &[Matched], as_of_ms: i64) -> Projection {
             *r = (ult - reported).max(0.0);
         }
     }
-    let mu = if used_exposure == 0.0 {
+    let mu = if is_zero_f64(used_exposure) {
         0.0
     } else {
         observed_total / used_exposure
@@ -353,11 +334,13 @@ fn project(closes: &[Close], matched: &[Matched], as_of_ms: i64) -> Projection {
     for (row, week) in weeks.iter().enumerate() {
         let age = usize::try_from((as_of_week - week).clamp(0, max_age)).unwrap_or(0);
         let ldf_age = ldf.get(age).copied().unwrap_or(1.0);
-        let developed = if ldf_age == 0.0 { 1.0 } else { 1.0 / ldf_age };
+        let developed = if is_zero_f64(ldf_age) {
+            1.0
+        } else {
+            1.0 / ldf_age
+        };
         let cape =
             (i64_to_f64(exposure.get(row).copied().unwrap_or(0)) * mu * (1.0 - developed)).max(0.0);
-        // Prefer Cape Cod when the current week has no observed reopens yet;
-        // classic chain-ladder would project zero from a zero start.
         if cumulative
             .get(row)
             .and_then(|r| r.get(age))
@@ -390,24 +373,7 @@ fn likely_handles(
     remaining_by_week: &BTreeMap<i64, f64>,
     exposure_by_week: &BTreeMap<i64, i64>,
 ) -> Vec<Value> {
-    #[derive(Default)]
-    struct Row {
-        closes: i64,
-        reopens: i64,
-        failure_ids: Vec<String>,
-        fix_ids: Vec<String>,
-        last_close_ms: i64,
-        last_close_week: i64,
-        last_fix: String,
-        last_failure: String,
-        reopened_after_last: bool,
-    }
-    let i64_to_f64 = |v: i64| -> f64 {
-        let hi = i32::try_from(v >> 32).unwrap_or(0);
-        let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
-        f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
-    };
-    let mut by_handle: BTreeMap<String, Row> = BTreeMap::new();
+    let mut by_handle: BTreeMap<String, HandleRow> = BTreeMap::new();
     for close in closes {
         let row = by_handle.entry(close.handle.clone()).or_default();
         row.closes += 1;
@@ -428,15 +394,11 @@ fn likely_handles(
             row.reopened_after_last = true;
         }
     }
-    let mut rows: Vec<(String, Row, f64, f64)> = by_handle
+    let mut rows: Vec<(String, HandleRow, f64, f64)> = by_handle
         .into_iter()
         .filter(|(_, row)| !row.reopened_after_last && row.closes > 0)
         .map(|(handle, row)| {
-            let rate = if row.closes == 0 {
-                0.0
-            } else {
-                i64_to_f64(row.reopens) / i64_to_f64(row.closes)
-            };
+            let rate = i64_to_f64(row.reopens) / i64_to_f64(row.closes);
             let week_remaining = remaining_by_week
                 .get(&row.last_close_week)
                 .copied()
@@ -454,10 +416,9 @@ fn likely_handles(
         })
         .collect();
     rows.sort_by(|a, b| {
-        b.2.partial_cmp(&a.2)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        b.2.total_cmp(&a.2)
             .then(b.1.reopens.cmp(&a.1.reopens))
-            .then(b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+            .then(b.3.total_cmp(&a.3))
             .then(a.0.cmp(&b.0))
     });
     rows.into_iter()
@@ -481,7 +442,6 @@ fn round4(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
 }
 
-/// Render the reopen triangle for one repository, optionally one agent.
 pub fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let raw = args.unwrap_or_else(|| json!({}));
     let repository = raw
@@ -503,8 +463,8 @@ pub fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, Str
     let matched = match_reopens(&closes, &reopens);
     let as_of_ms = closes
         .iter()
-        .map(|close| close.at_ms)
-        .chain(reopens.iter().map(|reopen| reopen.at_ms))
+        .map(|c| c.at_ms)
+        .chain(reopens.iter().map(|r| r.at_ms))
         .max()
         .unwrap_or(0);
     let projection = project(&closes, &matched, as_of_ms);

@@ -1,22 +1,4 @@
-//! `vestige prove --check`: re-verify a report offline.
-//!
-//! What a report claims rests on its probes, and the probes are a hash
-//! chain: each entry carries the sha256 of the one before it. The check
-//! recomputes the chain, then holds everything else in the report against
-//! it and against what can be recomputed without running a test:
-//!
-//! * every probe hash and the chain head;
-//! * the first bad commit is recorded bad, and each of its parents is
-//!   recorded good or is an ancestor of a commit that is (looked up in the
-//!   report's repo when that is on this machine);
-//! * the frozen protocol still has the hash it was given and was frozen no
-//!   later than the first test;
-//! * each rung of the verdict card that says it holds is backed by the
-//!   recorded runs, and the verdicts the `why` section quotes are the ones
-//!   the probes recorded;
-//! * the undo patch beside the report is the one whose hash was recorded.
-//!
-//! It never runs a test and never opens the store.
+//! `vestige prove --check`: offline hash-chain, protocol, verdict-card, and undo-patch verification.
 
 use std::collections::HashMap;
 use std::fs;
@@ -31,68 +13,62 @@ use super::json::{ZERO_HASH, chain_hash, protocol_hash, sha256_hex};
 use super::stats::{REPEATED_P, fisher_p};
 use super::text::{Palette, abspath, head, py_display, write_stdout};
 
-/// Strength counts above this are taken as they are, not recomputed: the
-/// report is someone else's input, and it must not set how long this runs.
 const MOST_RUNS: u64 = 100_000;
 
 fn is_verdict(text: &str) -> bool {
     matches!(text, "good" | "bad" | "skip")
 }
 
-/// Whether the recorded runs back a rung that says it holds. `None` when
-/// that cannot be told from the probes alone.
+fn last_verdict_in_phase<'a>(probes: &'a [Value], phase: &str) -> Option<&'a str> {
+    probes
+        .iter()
+        .rev()
+        .find(|p| p.get("phase").and_then(Value::as_str) == Some(phase))
+        .and_then(|p| p.get("verdict").and_then(Value::as_str))
+}
+
 fn backed(rung: &str, rep: &Value, probes: &[Value]) -> Option<bool> {
-    let last_in = |phase: &str| {
-        probes
-            .iter()
-            .rev()
-            .find(|probe| probe.get("phase").and_then(Value::as_str) == Some(phase))
-            .and_then(|probe| probe.get("verdict").and_then(Value::as_str))
-    };
     match rung {
         "BOUNDARY" => {
             let first_bad = rep.get("first_bad_commit").and_then(Value::as_str)?;
-            Some(probes.iter().any(|probe| {
-                probe.get("commit").and_then(Value::as_str) == Some(first_bad)
-                    && probe.get("verdict").and_then(Value::as_str) == Some("bad")
+            Some(probes.iter().any(|p| {
+                p.get("commit").and_then(Value::as_str) == Some(first_bad)
+                    && p.get("verdict").and_then(Value::as_str) == Some("bad")
             }))
         }
-        // One change: the boundary is its proof, and that is checked above.
         "ISOLATED"
             if rep
                 .get("why")
-                .and_then(|why| why.get("changes_in_commit"))
+                .and_then(|w| w.get("changes_in_commit"))
                 .and_then(Value::as_u64)
                 == Some(1) =>
         {
             None
         }
         "ISOLATED" => Some(
-            last_in("without") == Some("good")
+            last_verdict_in_phase(probes, "without") == Some("good")
                 && rep
                     .get("why")
                     .and_then(|w| w.get("search_complete"))
                     .and_then(Value::as_bool)
                     != Some(false),
         ),
-        "REVERSED" => Some(last_in("undo") == Some("good")),
+        "REVERSED" => Some(last_verdict_in_phase(probes, "undo") == Some("good")),
         "REPEATED" => {
             let sides: Vec<(u64, u64)> = probes
                 .iter()
-                .filter(|probe| probe.get("phase").and_then(Value::as_str) == Some("strength"))
-                .filter_map(|probe| {
+                .filter(|p| p.get("phase").and_then(Value::as_str) == Some("strength"))
+                .filter_map(|p| {
                     Some((
-                        probe.get("fails").and_then(Value::as_u64)?,
-                        probe.get("runs").and_then(Value::as_u64)?,
+                        p.get("fails").and_then(Value::as_u64)?,
+                        p.get("runs").and_then(Value::as_u64)?,
                     ))
                 })
                 .collect();
             match sides.as_slice() {
-                // Counts no run could have produced are not recomputed.
                 [(_, n1), (_, n0)] if *n1 > MOST_RUNS || *n0 > MOST_RUNS => None,
                 [(f1, n1), (f0, n0)] if f1 <= n1 && f0 <= n0 => {
                     let p = fisher_p(*f1, *n1, *f0, *n0);
-                    // NaN: more runs than a float can count the splits of.
                     (!p.is_nan()).then_some(p < REPEATED_P)
                 }
                 _ => Some(false),
@@ -102,20 +78,16 @@ fn backed(rung: &str, rep: &Value, probes: &[Value]) -> Option<bool> {
     }
 }
 
-/// Whether `first` is no later than `second`. Both are the tool's own
-/// timestamps; text that is not a timestamp is compared as text.
 fn not_after(first: &str, second: &str) -> bool {
     match (
         DateTime::parse_from_rfc3339(first),
         DateTime::parse_from_rfc3339(second),
     ) {
-        (Ok(first), Ok(second)) => first <= second,
+        (Ok(a), Ok(b)) => a <= b,
         _ => first <= second,
     }
 }
 
-/// Re-verify a report offline. Returns the process exit code: 0 when every
-/// check in the module description passes, 1 otherwise.
 pub fn check(report: &Path) -> anyhow::Result<i32> {
     let Palette { r, o, .. } = Palette::detect();
     let text =
@@ -130,15 +102,10 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
     let mut prev = ZERO_HASH.to_string();
     for probe in probes {
         let entry = probe.as_object();
-        let want = entry.map(|entry| chain_hash(&prev, entry));
-        let linked = entry
-            .and_then(|entry| entry.get("prev"))
-            .and_then(Value::as_str)
-            == Some(prev.as_str());
-        let hashed = entry
-            .and_then(|entry| entry.get("hash"))
-            .and_then(Value::as_str)
-            == want.as_deref();
+        let want = entry.map(|e| chain_hash(&prev, e));
+        let linked =
+            entry.and_then(|e| e.get("prev")).and_then(Value::as_str) == Some(prev.as_str());
+        let hashed = entry.and_then(|e| e.get("hash")).and_then(Value::as_str) == want.as_deref();
         let Some(want) = want.filter(|_| linked && hashed) else {
             write_stdout(&format!(
                 "{r}probe {}: hash does not match. The report was changed after it was written.{o}",
@@ -152,15 +119,15 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
         write_stdout(&format!("{r}chain head does not match the last probe.{o}"));
         return Ok(1);
     }
-    let mut verdicts: HashMap<&str, &str> = HashMap::new();
-    for probe in probes {
-        if let (Some(commit), Some(verdict)) = (
-            probe.get("commit").and_then(Value::as_str),
-            probe.get("verdict").and_then(Value::as_str),
-        ) {
-            verdicts.insert(commit, verdict);
-        }
-    }
+    let verdicts: HashMap<&str, &str> = probes
+        .iter()
+        .filter_map(|p| {
+            Some((
+                p.get("commit").and_then(Value::as_str)?,
+                p.get("verdict").and_then(Value::as_str)?,
+            ))
+        })
+        .collect();
     write_stdout(&format!(
         "{} probes, hash chain intact, head {}",
         probes.len(),
@@ -181,17 +148,15 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
         if verdict != "bad" {
             fail("the first bad commit is not recorded as bad by a probe.");
         }
-        // The report is someone else's input, and a name git would read as
-        // an option (`--output=<file>`) must never reach it.
         if !is_sha(first_bad) {
             fail("the first bad commit is not a full commit name.");
         }
-        let repo = rep
+        let parents = rep
             .get("repo")
             .and_then(Value::as_str)
             .map(Path::new)
-            .filter(|repo| repo.is_dir() && is_sha(first_bad));
-        let parents = repo.and_then(|repo| Some((repo, parents_of(repo, first_bad).ok()?)));
+            .filter(|repo| repo.is_dir() && is_sha(first_bad))
+            .and_then(|repo| Some((repo, parents_of(repo, first_bad).ok()?)));
         match parents {
             Some((repo, parents)) => {
                 for parent in &parents {
@@ -207,10 +172,8 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
                             fail("a parent of the first bad commit is not recorded as good.");
                         }
                         None => {
-                            // git bisect never tests a commit a good one
-                            // already rules out: its ancestors.
-                            let implied = verdicts.iter().find(|(commit, verdict)| {
-                                **verdict == "good"
+                            let implied = verdicts.iter().find(|(commit, v)| {
+                                **v == "good"
                                     && is_sha(commit)
                                     && git_test(
                                         repo,
@@ -249,7 +212,7 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
             .unwrap_or_default();
         let first_at = probes
             .first()
-            .and_then(|probe| probe.get("at").and_then(Value::as_str))
+            .and_then(|p| p.get("at").and_then(Value::as_str))
             .unwrap_or_default();
         write_stdout(&format!(
             "protocol {}: {}, frozen {frozen_at}, first test {first_at}",
@@ -263,7 +226,6 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
         if !matches {
             fail("the protocol is not the one that was hashed.");
         }
-        // On record before any test, or it could have been chosen after one.
         if !first_at.is_empty() && !not_after(frozen_at, first_at) {
             fail("the protocol was frozen after the first test had run.");
         }
@@ -285,19 +247,15 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
     for line in contradictions.into_iter().flatten() {
         write_stdout(&format!("  contradiction, {}", py_display(Some(line))));
     }
-    // The recorded verdicts that contradict the named commit, recomputed
-    // from the chain the way the run computes them: a commit before it that
-    // tested bad, or one that contains it and tested good. `None` when the
-    // report's repo is not on this machine to answer the ancestry.
     let contradicted = rep
         .get("first_bad_commit")
         .and_then(Value::as_str)
-        .filter(|first_bad| is_sha(first_bad))
+        .filter(|fb| is_sha(fb))
         .zip(
             rep.get("repo")
                 .and_then(Value::as_str)
                 .map(Path::new)
-                .filter(|repo| repo.is_dir()),
+                .filter(|r| r.is_dir()),
         )
         .map(|(first_bad, repo)| {
             let ancestor = |older: &str, newer: &str| {
@@ -305,22 +263,19 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
             };
             probes
                 .iter()
-                .filter(|probe| {
-                    let commit = probe
-                        .get("commit")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if !is_sha(commit) || commit == first_bad {
-                        return false;
-                    }
-                    match probe.get("verdict").and_then(Value::as_str) {
-                        Some("bad") => ancestor(commit, first_bad),
-                        Some("good") => ancestor(first_bad, commit),
-                        _ => false,
-                    }
+                .filter(|p| {
+                    let commit = p.get("commit").and_then(Value::as_str).unwrap_or_default();
+                    is_sha(commit)
+                        && commit != first_bad
+                        && match p.get("verdict").and_then(Value::as_str) {
+                            Some("bad") => ancestor(commit, first_bad),
+                            Some("good") => ancestor(first_bad, commit),
+                            _ => false,
+                        }
                 })
                 .count()
         });
+
     for rung in rep
         .get("verdict_card")
         .and_then(Value::as_array)
@@ -356,13 +311,6 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
     }
 
     if let Some(why) = rep.get("why").and_then(Value::as_object) {
-        let last_in = |phase: &str| {
-            probes
-                .iter()
-                .rev()
-                .find(|probe| probe.get("phase").and_then(Value::as_str) == Some(phase))
-                .and_then(|probe| probe.get("verdict").and_then(Value::as_str))
-        };
         for change in why
             .get("minimal_failing_changes")
             .and_then(Value::as_array)
@@ -382,19 +330,17 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
                 write_stdout("the commit is a single change, covered by the parent run");
             }
             None if changes == Some(0) => write_stdout("the commit's changes were not searched"),
-            Some(verdict) => {
-                write_stdout(&format!(
-                    "the commit without it: recorded verdict {verdict}"
-                ));
-            }
+            Some(verdict) => write_stdout(&format!(
+                "the commit without it: recorded verdict {verdict}"
+            )),
             None => write_stdout("the commit without it: not tested"),
         }
-        if let Some(verdict) = without.filter(|verdict| is_verdict(verdict))
-            && last_in("without") != Some(verdict)
+        if let Some(verdict) = without.filter(|v| is_verdict(v))
+            && last_verdict_in_phase(probes, "without") != Some(verdict)
         {
             fail("no recorded run gives that verdict for the commit without it.");
         }
-        let bad_ref = py_display(rep.get("bad").and_then(|bad| bad.get("ref")));
+        let bad_ref = py_display(rep.get("bad").and_then(|b| b.get("ref")));
         let undo = why.get("undo_on_bad").and_then(Value::as_str);
         match (undo, why.get("undo_how").and_then(Value::as_str)) {
             (Some(verdict), Some(how)) => {
@@ -412,18 +358,17 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
                 verdict.unwrap_or("None")
             )),
         }
-        if let Some(verdict) = undo.filter(|verdict| is_verdict(verdict))
-            && last_in("undo") != Some(verdict)
+        if let Some(verdict) = undo.filter(|v| is_verdict(v))
+            && last_verdict_in_phase(probes, "undo") != Some(verdict)
         {
             fail("no recorded run gives that verdict for the undo.");
         }
         if let Some(patch) = why.get("undo_patch").and_then(Value::as_object) {
-            // Only ever a file beside the report, whatever the report says.
             let name = patch
                 .get("file")
                 .and_then(Value::as_str)
-                .and_then(|file| Path::new(file).file_name())
-                .map_or_default(|name| name.to_string_lossy().into_owned());
+                .and_then(|f| Path::new(f).file_name())
+                .map_or_default(|n| n.to_string_lossy().into_owned());
             let beside = abspath(report)?
                 .parent()
                 .map_or_default(|dir| dir.join(&name));
@@ -459,12 +404,12 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
         "script sha256 {} ({})",
         head(
             oracle
-                .and_then(|oracle| oracle.get("sha256"))
+                .and_then(|o| o.get("sha256"))
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
             16
         ),
-        py_display(oracle.and_then(|oracle| oracle.get("file")))
+        py_display(oracle.and_then(|o| o.get("file")))
     ));
     Ok(i32::from(!sound))
 }

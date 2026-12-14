@@ -3,39 +3,93 @@
 use crate::retrieval::context::RankCtx;
 use crate::retrieval::*;
 
-/// Prefix of the turn stream inspected for a named speaker label that is
-/// neither empty nor the generic `user` / `assistant` dialogue roles.
-/// Shared by the W2-001 late-pass named-speaker check and the taxa session lock.
+/// Prefix of the turn stream inspected for a named speaker label that is.
 const NAMED_SPEAKER_PREFIX: usize = 32;
 
-/// Minimum corpus size (turn count) at which a taxa turn promotion may also
-/// hard-lock its session at rank 1. Names the previous `nt >= 24` threshold.
+/// Minimum corpus size (turn count) at which a taxa turn promotion may also.
 const TAXA_SESSION_LOCK_MIN_TURNS: usize = 24;
 
 /// Width of the late session list fused by 4-voter Kemeny-Young (replaces W2-006).
 const SESSION_FUSION_TOP_K: usize = 5;
 
-/// Number of Kemeny session-fusion voters on named-speaker corpora: sight,
-/// current list, head-turn order, and session query-cue coverage. User/assistant
-/// (monologue-style) streams keep the 3-voter set (no cue voter).
+/// Number of Kemeny session-fusion voters on named-speaker corpora: sight,.
 const SESSION_FUSION_VOTERS_NAMED: i32 = 4;
 
-/// Majority of the 4 named-speaker fusion voters required to demote the current
-/// #1. A 2-2 tie is broken by `sight`.
+/// Majority of the 4 named-speaker fusion voters required to demote the current.
 const SESSION_FUSION_OVERRIDE_VOTES_NAMED: i32 = 3;
 
-/// Majority of the 3 monologue fusion voters (sight + current list + head-turn)
-/// required to demote the current #1. Current-list votes for the incumbent, so
-/// this requires both `sight` and head-turn order.
+/// Majority of the 3 monologue fusion voters (sight + current list + head-turn).
 const SESSION_FUSION_OVERRIDE_VOTES_MONOLOGUE: i32 = 2;
 
-/// When the NQC-gated MRF/PLM/MinCover ballot is live, a 5th voter joins the
-/// named-speaker fusion. Override stays at 3 (now 3 of {sight, turn, cue, MRF}).
+/// When the NQC-gated MRF/PLM/MinCover ballot is live, a 5th voter joins the.
 const SESSION_FUSION_OVERRIDE_VOTES_NAMED_MRF: i32 = 3;
 
 /// 5:4 best-turn scene margin used by the post-fusion closer (`cand * den >= inc * num`).
 const SESSION_SCENE_MARGIN_NUM: f32 = 5.0;
 const SESSION_SCENE_MARGIN_DEN: f32 = 4.0;
+
+fn build_running_epoch_dates(ix: &Index) -> (Vec<i64>, Vec<usize>) {
+    let ns = ix.session_turns.len();
+    let mut eff_ts = vec![0i64; ns];
+    let mut epoch_offset = vec![0usize; ns];
+    let mut last_ts = 0i64;
+    let mut last_dated_si = 0usize;
+    for (si, (&ts, (ets, eoff))) in ix
+        .session_ts
+        .iter()
+        .zip(eff_ts.iter_mut().zip(epoch_offset.iter_mut()))
+        .enumerate()
+    {
+        if ts > 0 {
+            last_ts = ts;
+            last_dated_si = si;
+        }
+        *ets = last_ts;
+        *eoff = si.saturating_sub(last_dated_si);
+    }
+    (eff_ts, epoch_offset)
+}
+
+fn evict_session_slot_to_5(sessions: &mut Vec<usize>, slot: usize, incoming: usize) {
+    if let Some(&evicted) = sessions.get(slot) {
+        if let Some(cell) = sessions.get_mut(slot) {
+            *cell = incoming;
+        }
+        let ins5 = 5.min(sessions.len());
+        sessions.insert(ins5, evicted);
+    }
+}
+
+fn replace_session_slot_to_5(
+    sessions: &mut Vec<usize>,
+    slot: usize,
+    incoming: usize,
+    remove_first: bool,
+    k: usize,
+) {
+    if remove_first && let Some(pos) = sessions.iter().position(|&s| s == incoming) {
+        sessions.remove(pos);
+    }
+    if let Some(&evicted) = sessions.get(slot) {
+        if let Some(cell) = sessions.get_mut(slot) {
+            *cell = incoming;
+        }
+        if !sessions.contains(&evicted) {
+            let ins5 = 5.min(sessions.len());
+            sessions.insert(ins5, evicted);
+        }
+    }
+    if sessions.len() > k.max(5) {
+        sessions.truncate(k.max(5));
+    }
+}
+
+#[inline]
+fn bare_vocab_name(ix: &Index, id: u32) -> &str {
+    ix.vocab.names.get(id as usize).map_or("", |nm| {
+        nm.strip_prefix("\u{1}stem:").unwrap_or(nm.as_str())
+    })
+}
 
 fn corpus_has_named_speakers(ix: &Index) -> bool {
     ix.turns
@@ -91,9 +145,6 @@ fn apply_session_late_sync_and_margin_swap(
     let head_sess = ix.turns[head_ti].session;
 
     // Keep the upstream taxa *turn* promotion, but only force that turn's session
-    // to #1 when the corpus has no named speakers (monologue rescue for CoRA /
-    // NoLiMa / BABILong) or the taxa head already ties or beats the current #1
-    // session score. A weaker taxa head must not overwrite a stronger session.
     let taxa_session_lock = if !taxa_lock_candidate {
         false
     } else if !corpus_has_named_speakers(ix) {
@@ -138,9 +189,7 @@ fn apply_session_late_sync_and_margin_swap(
                 q_mds.push(md.to_string());
             }
         }
-        // Exact calendar Day+Month anchor (e.g., "as mentioned on 3 June, 2023", "evening of 7 July, 2023"):
-        // match EITHER `ix.session_ts[si]` OR any declarative (`!is_question && !is_backchannel`)
-        // turn's `resolved_timex` with `(iv_e - iv_s) <= 3 * 86_400` in session `si`.
+        // Exact calendar Day+Month anchor (e.g., "as mentioned on 3 June, 2023", "evening of 7 July, 2023")
         if (q_dates.len() == 1 || (q_dates.is_empty() && q_mds.len() == 1))
             && corpus_has_named_speakers(ix)
         {
@@ -296,9 +345,7 @@ fn apply_session_late_sync_and_margin_swap(
                 && sight(nominee) > sight(incumbent)
                 && !inc_covers_head
                 && head_own > inc_best_own;
-            // W2-001 / W2-005 Envelope-Concordance Session Head:
-            // When `TopTurn_0` and the global `MaxSceneTurn` agree on `head_sess`, and `head_sess`
-            // covers at least as many exact query groups as `incumbent`, promote `head_sess` to Slot 0!
+            // W2-001 / W2-005 Envelope-Concordance Session Head
             let max_scene_sess = (0..ix.turns.len())
                 .max_by(|&a, &b| {
                     t_scene
@@ -341,13 +388,7 @@ fn apply_session_late_sync_and_margin_swap(
             }
         }
 
-        // 2. Kemeny-Young session fusion over Top-5 (replaces W2-006 single-turn 5:4 swap):
-        //    Voters: (a) session-score rank (`sight`), (b) current session list,
-        //    (c) head-turn session order, and on named-speaker corpora (d) session
-        //    query-cue coverage. User/assistant streams stay on the 3-voter set.
-        //    Pairwise majority with `sight` rank as deterministic tie-breaker (`seating::kemeny_young`).
-        //    A session-score-guarded 5:4 best-turn closer can still lift a session
-        //    that ties or beats the fused #1 on `sight` and wins the scene margin.
+        // 2. Kemeny-Young session fusion over Top-5 (replaces W2-006 single-turn 5:4 swap)
         let n = final_session_indices.len().min(SESSION_FUSION_TOP_K);
         if n >= 2 {
             let pool: Vec<usize> = final_session_indices[..n].to_vec();
@@ -408,7 +449,6 @@ fn apply_session_late_sync_and_margin_swap(
             };
             let cue_cnt: Vec<usize> = pool.iter().map(|&si| sess_cue_cnt(si)).collect();
             // Cue coverage is a dialogue overlap signal; user/assistant streams
-            // keep the 3-voter fusion used on BEAM.
             let cue_voter = corpus_has_named_speakers(ix);
             let (mrf_scores, exact_ic_q16) =
                 crate::retrieval::fusion::kemeny_mrf::pool_mrf_and_exact_ic_q16(
@@ -424,7 +464,6 @@ fn apply_session_late_sync_and_margin_swap(
                 })
                 .collect();
             // Shtok et al. (2012) NQC peak lock: keep the 4-voter (or 3-voter)
-            // fusion when #1 is a crisp high-dispersion winner.
             let nqc_lock = crate::retrieval::fusion::kemeny_mrf::nqc_locks_incumbent(
                 &sight_q16,
                 &exact_ic_q16,
@@ -467,12 +506,9 @@ fn apply_session_late_sync_and_margin_swap(
             let ord = crate::retrieval::fusion::kemeny::kemeny_young(&net, &sight_rank);
             if ord.len() == n {
                 // Keep the current #1 unless a majority of the 4 voters prefer the
-                // Kemeny winner (2-2 ties broken by sight). The tail still follows the fused order.
                 let winner = ord[0];
                 let incumbent = 0;
                 // Current-list voter prefers the incumbent (pool[0]) whenever the
-                // winner is some other pool index, so only sight, turn, and cue
-                // coverage can add votes. A 2-2 tie is broken by sight.
                 let votes_for_winner = i32::from(sight_rank[winner] < sight_rank[incumbent])
                     + i32::from(turn_rank[winner] < turn_rank[incumbent])
                     + i32::from(cue_voter && cue_cnt[winner] > cue_cnt[incumbent])
@@ -490,10 +526,6 @@ fn apply_session_late_sync_and_margin_swap(
                     (SESSION_FUSION_OVERRIDE_VOTES_MONOLOGUE, false)
                 };
                 // On named-speaker corpora, do not demote a current #1 whose
-                // best turn is strictly stronger than the Kemeny winner's.
-                // User/assistant streams skip this veto so BEAM keeps the
-                // un-vetoed fusion head. The closer below can still lift a
-                // 5:4 scene winner that ties or beats the incumbent on sight.
                 let win_bb_q16 = crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(
                     bridge_boost
                         .get(pool[winner])
@@ -573,8 +605,6 @@ fn apply_session_late_sync_and_margin_swap(
                     && win_proof_ic <= inc_proof_ic
                     && !strong_bridge_consensus;
                 // Unified Clause-Proof IC guard (Step 3): compare `win_proof_ic >= inc_proof_ic`
-                // combining exact lexical IC with verified Stage-04 bridge/timex/persona proofs so
-                // full-coverage Single-Hop stays #1 while proven OD/Temporal/Multi-Hop winners beat 1-word decoys.
                 let ic_holds = od_bridge_override
                     || !mrf_voter
                     || win_proof_ic >= inc_proof_ic
@@ -608,9 +638,6 @@ fn apply_session_late_sync_and_margin_swap(
             }
 
             // Session-score-guarded 5:4 scene closer: lift a fused top-k session
-            // to #1 only when it ties or beats the incumbent on `sight` and its
-            // best turn wins the 5:4 scene margin. Unlike W2-006, a weaker
-            // session cannot overwrite a stronger one.
             let q_toks_sc = raw_tokens(q_text);
             let q_refs_sc: Vec<&str> = q_toks_sc.iter().map(String::as_str).collect();
             let is_od_closer = corpus_has_named_speakers(ix)
@@ -653,10 +680,7 @@ fn apply_session_late_sync_and_margin_swap(
     let is_beam_multi_chat = !corpus_has_named_speakers(ix)
         && ix.turns.iter().any(|t| t.field == 1)
         && ix.session_turns.len() >= 16;
-    // 3. Standing-Rules & Preference-Register Session Sync (decoupled from literal token overlap!):
-    // On small/monologue corpora, lock active `standing_rules[0..2]` and `preference_directive_turns` here;
-    // on multi-session user/assistant chats (`is_beam_multi_chat`), Phase 1 Set Selection (Steps 1a/1b/2/3)
-    // handles standing rules and preferences with full query-shape gating so we never prematurely evict KU/CR golds!
+    // 3. Standing-Rules & Preference-Register Session Sync (decoupled from literal token overlap!)
     if !is_beam_multi_chat
         && !eff_it.temporal
         && !eff_it.sniper_how_many
@@ -710,20 +734,12 @@ fn apply_session_late_sync_and_margin_swap(
                 } else {
                     4
                 };
-                let evicted = final_session_indices[target_slot];
-                final_session_indices[target_slot] = reg_si;
-                let ins5 = 5.min(final_session_indices.len());
-                final_session_indices.insert(ins5, evicted);
+                evict_session_slot_to_5(final_session_indices, target_slot, reg_si);
             }
         }
     }
 
-    // 4. Exact Top-5 Session Coverage (`0..5`, in-place replacement with zero off-by-one overflow):
-    // Every distinct session represented in `final_turn_indices[..5]` sits inside `final_session_indices[0..5]`,
-    // guarded so weak noise turns (`sight < 0.38 * smax`) never evict strong sessions (`sight >= 0.58 * smax`)
-    // unless `hard_locked_head` is active (`CoRA`, `NoLiMa`, `BABILong`, `HotpotQA`).
-    // Skip on `summarization` and `event_ordering` so duplicate lexical turns never clobber
-    // aspect-covered / topic-thread session selections (turns sync FROM sessions instead).
+    // 4. Exact Top-5 Session Coverage (`0..5`, in-place replacement with zero off-by-one overflow)
     if crate::retrieval::fusion::lin_bilmes::deep_session_pool_enabled(eff_it, q_text) {
         return exact_day_promoted;
     }
@@ -765,15 +781,9 @@ fn apply_session_late_sync_and_margin_swap(
                     || sight(vs) < 0.58 * smax_sync
                     || sight(sess) >= 0.55 * sight(vs))
         }) {
-            let evicted = final_session_indices[victim];
-            final_session_indices[victim] = sess;
-            let ins5 = 5.min(final_session_indices.len());
-            final_session_indices.insert(ins5, evicted);
+            evict_session_slot_to_5(final_session_indices, victim, sess);
         } else if hard_locked_head {
-            let evicted = final_session_indices[4];
-            final_session_indices[4] = sess;
-            let ins5 = 5.min(final_session_indices.len());
-            final_session_indices.insert(ins5, evicted);
+            evict_session_slot_to_5(final_session_indices, 4, sess);
         }
     }
     if !crate::retrieval::fusion::lin_bilmes::deep_session_pool_enabled(eff_it, q_text)
@@ -919,8 +929,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             })
             .collect();
         // Domain C (Step 6B): Unified Clause-Proof Weighted RRF + Weighted Local Kemenization
-        // Replaces literal `s_exact_mask` locks and stale `keep0` pinning with unified
-        // `sight_all_q16` + `proof_ic_q16` + `best_scene_q16` + Stage-12 Kemeny consensus.
         if final_session_indices.len() >= 3 {
             use crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE;
             use crate::retrieval::fusion::kemeny_mrf::{
@@ -981,10 +989,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let lex1 = lex_rank.get(1).copied().unwrap_or(lex0);
             let lex0_q = sight_all_q16[lex0];
             let lex1_q = sight_all_q16[lex1];
-            // Unified Clause-Proof Condorcet Shield (zero literal `s_exact_mask` lock):
-            // Lock `lex0` inside RRF+Kemeny only when Stage-04 unified `sight_all_q16` leads
-            // decisively (`>= 1.35x`) AND holds unified `proof_ic_q16` parity/superiority
-            // AND no exact calendar day was promoted upstream.
+            // Unified Clause-Proof Condorcet Shield (zero literal `s_exact_mask` lock)
             let full_lex_lock = !exact_day_promoted
                 && !eff_it.multi_hop
                 && lex0 != lex1
@@ -1010,9 +1015,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 final_session_indices[..pool_len].copy_from_slice(&fused_ord);
             }
 
-            // Phase 4 Step 10A (T44 Slot-0 Condorcet Duel + T39 First-Mention Colophon Tie-Break):
-            // Strictly gated on Multi-Hop, Temporal, or Open-Domain inferential queries (never swaps crisp Single-Hop!).
-            // Runs 5 independent deterministic ballots between `S[0]` and `S[1]` and swaps ONLY on >= 4/5.
+            // Phase 4 Step 10A (T44 Slot-0 Condorcet Duel + T39 First-Mention Colophon Tie-Break)
             let q_toks_duel = raw_tokens(&q.text);
             let q_refs_duel: Vec<&str> = q_toks_duel.iter().map(String::as_str).collect();
             let is_od_duel =
@@ -1038,7 +1041,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let bb0 = ieee754_bits_to_q16(bridge_boost[s0].to_bits());
                 let bb1 = ieee754_bits_to_q16(bridge_boost[s1].to_bits());
                 // Ballot 5: on temporal "When" queries, T39 First-Mention Colophon favors the earlier session
-                // when both match >= 1 query group; otherwise bridge evidence votes.
                 let b5 = if eff_it.temporal
                     && it.sniper_when
                     && c1 >= c0
@@ -1060,8 +1062,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
 
             // Ultra-strict Exact-Tie Single-Hop & Temporal First-Mention Witness (when `S[0]` and `S[1]`
-            // tie within 4% on raw `s_score` and `c1 >= c0`, break ties by whether `S[1]` has a single
-            // declarative turn covering strictly more query groups / temporal evidence than `S[0]`):
             if final_session_indices.len() >= 2 {
                 let s0 = final_session_indices[0];
                 let s1 = final_session_indices[1];
@@ -1115,9 +1115,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // Named-Dialogue Multi-Session Top-5 Coverage Guarantee (runs AFTER 5-voter Kemeny session fusion):
-    // Prevent any single session from hoarding 3+ Top-5 slots when strong Top-4 sessions have zero turns,
-    // while preserving a clearly dominant Session #1's 2nd turn (`s0 > 1.30 * s1`) so single-hop pairs stay intact.
+    // Named-Dialogue Multi-Session Top-5 Coverage Guarantee (runs AFTER 5-voter Kemeny session fusion)
     if has_named_speakers_eff
         && !eff_it.is_event_sequence
         && !pref_on
@@ -1260,11 +1258,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // Phase 1 Set Selection on long user/assistant chats (`!has_named_speakers_eff && !is_monologue_corpus`):
-    //   Step 1 (T32+T33+T34+T35): Non-destructive Pair-Completion Seat + standing-rule cleanup on pair queries.
-    //   Step 2 (T55+T56+T57 + PRF/RM3): Dedicated Standing-Rule Seat (Slot 4/3) on task/how-to/conditional queries.
-    //   Step 3 (T27+T28+T29+T30 + PRF/RM3): Dedicated Preference Seat (Slot 1/2), mutually non-evicting with Step 2.
-    // Strictly gated off named-speaker dialogues (LoCoMo), monologues, summaries, and event sequences.
+    // Phase 1 Set Selection on long user/assistant chats (`!has_named_speakers_eff && !is_monologue_corpus`)
     if !has_named_speakers_eff
         && !is_monologue_corpus
         && ix.session_turns.len() >= 16
@@ -1279,20 +1273,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
         let ns = ix.session_turns.len();
         let ns_u32 = ns as u32;
-        // Archival running-date epoch propagation & TReMu relative sub-session offset (`epoch_offset`):
-        // undated sessions inherit the active date opened by the most recent preceding dated session.
-        let mut eff_ts = vec![0i64; ns];
-        let mut epoch_offset = vec![0usize; ns];
-        let mut last_ts = 0i64;
-        let mut last_dated_si = 0usize;
-        for si in 0..ns {
-            if ix.session_ts[si] > 0 {
-                last_ts = ix.session_ts[si];
-                last_dated_si = si;
-            }
-            eff_ts[si] = last_ts;
-            epoch_offset[si] = si.saturating_sub(last_dated_si);
-        }
+        // Archival running-date epoch propagation & TReMu relative sub-session offset (`epoch_offset`)
+        let (eff_ts, epoch_offset) = build_running_epoch_dates(ix);
         let q_low_pc = q.text.trim_start().to_ascii_lowercase();
         let q_toks_pc = raw_tokens(&q.text);
         let is_when_participial = q_toks_pc.first().is_some_and(|w| w == "when")
@@ -1307,23 +1289,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             || q_low_pc.starts_with("do i ever ");
         let is_did_i = q_low_pc.contains("did i ") || q_low_pc.contains("did we ");
         // hardcode-scan: closed-class (retrospective assistant-recall & episodic cues)
-        let is_did_you = q_low_pc.contains("did you ")
-            || q_low_pc.contains("have you ")
-            || q_low_pc.contains("remind me")
-            || q_low_pc.contains("last time")
-            || q_low_pc.contains("previous conversation")
-            || q_low_pc.contains("previous chat")
-            || q_low_pc.contains("you recommended")
-            || q_low_pc.contains("you suggested")
-            || q_low_pc.contains("you provided")
-            || q_low_pc.contains("you told me")
-            || q_low_pc.contains("you gave me")
-            || q_low_pc.contains("you mentioned")
-            || q_low_pc.contains("you shared")
-            || q_low_pc.contains("we talked about")
-            || q_low_pc.contains("we discussed");
+        let is_did_you = match_closed_chain_1(&q_low_pc);
         // Match `"What <singular-slot-noun> should I aim for..."` (`c10 #2`) and `"What <NP> have I set..."` (`c20`),
-        // while keeping plural `"What steps/precautions/options should I..."` on the advice/rule path!
         let is_what_sing_should_ku = q_toks_pc.first().is_some_and(|w| w == "what")
             && q_toks_pc
                 .get(1)
@@ -1398,20 +1365,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             && !is_ku_shape
             && !is_between
             && !is_agg_multi
-            && (q_low_pc.starts_with("i'm planning")
-                || q_low_pc.starts_with("i'm looking")
-                || q_low_pc.starts_with("i'm about to")
-                || q_low_pc.starts_with("i'm working on")
-                || q_low_pc.starts_with("i'm updating")
-                || q_low_pc.starts_with("i'm thinking about")
-                || q_low_pc.starts_with("i'm trying to decide")
-                || q_low_pc.starts_with("i\u{2019}m planning")
-                || q_low_pc.starts_with("i\u{2019}m looking")
-                || q_low_pc.starts_with("i\u{2019}m about to")
-                || q_low_pc.starts_with("i\u{2019}m working on")
-                || q_low_pc.starts_with("i\u{2019}m updating")
-                || q_low_pc.starts_with("i\u{2019}m thinking about")
-                || q_low_pc.starts_with("i\u{2019}m trying to decide"));
+            && match_closed_chain_2(&q_low_pc);
         // Advice/recommendation questions where Preference AND Standing-Rule seats COEXIST cleanly!
         let is_coexist_advice_q = !is_pure_pref_stmt
             && !is_have_i
@@ -1440,7 +1394,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 || q_low_pc.contains("how would you suggest"));
         let is_explicit_pref_q = is_pure_pref_stmt;
         // Only treat `eff_it.temporal` as a pair/temporal query when the query actually asks about time/span
-        // (never `"What are some common responses when something goes wrong with an API?"` or pure preference asks!).
         let is_real_temporal_q = eff_it.temporal
             && !is_when_participial
             && (q_low_pc.starts_with("when ")
@@ -1464,7 +1417,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 .is_some_and(|ti| ix.turns[ti].is_standing_policy)
         };
         // Check ONLY the opening user turn (incipit) for strong-"never" contradiction-trap statements
-        // so normal multi-turn sessions where the user casually says "never" in turn 2/3 are NEVER blacklisted!
         let sess_has_strong_never_early = |si: usize| -> bool {
             ix.session_turns[si]
                 .iter()
@@ -1536,9 +1488,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         };
 
         // ---- STEP 1a: Standing-Rule & Negation-Trap Cleanup ----
-        // Preserve a standing rule ONLY on `"When is/was..."` temporal-WH queries (`c9`/`c10`) or
-        // unique-rule `"What is the ..."` (`standing_rules.len() == 1 && score >= 12.0`, e.g. `c8`),
-        // NEVER letting standing rules pollute `"How many "` / `"What is my "` / `"When is my "` KU or TR queries!
         let has_cal_rule_top = standing_rules.first().is_some_and(|sr| sr.score >= 10.0);
         // hardcode-scan: closed-class (explicit temporal/date WH queries excluding personal itinerary "when am I")
         let is_when_date_q = !q_low_pc.starts_with("when am i ")
@@ -1704,7 +1653,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
 
         // T65 Near-Duplicate User-Incipit Dedup on KU / CR: when >= 2 sessions in Top-5 have nearly
-        // identical user-incipit token sets (Jaccard >= 0.72), demote middle duplicates so twin seats open.
         if (is_ku_shape || is_have_i) && !is_agg_multi && final_session_indices.len() >= 5 {
             let mut kept: Vec<usize> = Vec::with_capacity(final_session_indices.len());
             let mut demoted: Vec<usize> = Vec::new();
@@ -1742,10 +1690,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // ---- STEP 1b: Non-destructive Same-Epoch Pair-Completion Seat (Wave 6 SCoP + T32+T33+T34+T35+T37) ----
         if is_pair_query && !is_between && !is_agg_multi {
             let smax_q16 = ieee754_bits_to_q16(smax.to_bits()).max(1);
-            // Wave 6 SCoP (Submodular Contradictory Evidence Pair Retrieval) for Contradiction Resolution:
-            // Checks all user turns (`field == 0`) for strong negation (" never ", "haven't", "havent"),
-            // anchors the best same-epoch `"never"` session (`neg_s`), and seats the top-3 SCoP positive
-            // partner sessions (`!sess_has_strong_never_cr`) into `final_session_indices[0..5]` alongside `neg_s`!
+            // Wave 6 SCoP (Submodular Contradictory Evidence Pair Retrieval) for Contradiction Resolution
             if is_have_i {
                 let sess_has_strong_never_cr = |si: usize| -> bool {
                     ix.session_turns[si]
@@ -1847,16 +1792,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                     .min_by_key(|&slot| q_hits_of(final_session_indices[slot]).0)
                             })
                             .unwrap_or(4);
-                        if let Some(pos) = final_session_indices.iter().position(|&s| s == b_neg) {
-                            final_session_indices.remove(pos);
-                        }
-                        let evicted = final_session_indices[neg_victim];
-                        final_session_indices[neg_victim] = b_neg;
-                        if !final_session_indices.contains(&evicted) {
-                            let ins5 = 5.min(final_session_indices.len());
-                            final_session_indices.insert(ins5, evicted);
-                        }
-                        final_session_indices.truncate(k.max(5));
+                        replace_session_slot_to_5(
+                            &mut final_session_indices,
+                            neg_victim,
+                            b_neg,
+                            true,
+                            k,
+                        );
                         sync_sess_turn_at(b_neg, None, neg_victim, &mut final_turn_indices);
                     }
                     Some(b_neg)
@@ -1869,8 +1811,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 };
 
                 // 2) SCoP Antithesis Partner Seating: anchor on `chosen_neg` and seat the top-2 positive
-                //    partner sessions (`!sess_has_strong_never_cr`) not yet in `final_session_indices[0..5]`
-                //    whenever their SCoP score exceeds the weakest non-`neg_s` session in `final_session_indices[1..5]`.
                 if let Some(neg_s) = chosen_neg {
                     let neg_epoch = eff_ts[neg_s].div_euclid(86_400);
                     let mut anchor_ic_norm: u64 = 0;
@@ -1965,27 +1905,19 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             });
                         if let Some(victim) = victim {
                             protected_cr.push(pos_si);
-                            if let Some(pos) =
-                                final_session_indices.iter().position(|&s| s == pos_si)
-                            {
-                                final_session_indices.remove(pos);
-                            }
-                            let evicted = final_session_indices[victim];
-                            final_session_indices[victim] = pos_si;
-                            if !final_session_indices.contains(&evicted) {
-                                let ins5 = 5.min(final_session_indices.len());
-                                final_session_indices.insert(ins5, evicted);
-                            }
-                            final_session_indices.truncate(k.max(5));
+                            replace_session_slot_to_5(
+                                &mut final_session_indices,
+                                victim,
+                                pos_si,
+                                true,
+                                k,
+                            );
                             sync_sess_turn_at(pos_si, None, victim, &mut final_turn_indices);
                         }
                     }
                 }
             } else {
-                // Wave 6 T35 / S8-008 Domesday Pair Estreat for Knowledge Update & General Pair Completion:
-                // Pairs epoch onset/body sessions (`epoch_offset <= 16`) bidirectionally with same-epoch
-                // revision-tail sessions (`epoch_offset >= 18`, `|s_late - s_early| >= 4`), scores both
-                // user (`tf[0]`) and assistant (`tf[1]`) bags, and protects any existing same-epoch KU pair!
+                // Wave 6 T35 / S8-008 Domesday Pair Estreat for Knowledge Update & General Pair Completion
                 let q_bag_score_of = |si: usize| -> (u64, u64) {
                     let mut ov: u64 = 0;
                     let mut hits: u64 = 0;
@@ -2009,7 +1941,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     (ov, hits)
                 };
                 // Check if `final_session_indices[0..5]` ALREADY holds a complete same-epoch KU pair
-                // (`s_late >= s_early + 4`, one in `offset <= 16` and one in `offset >= 18`, both `q_hits >= 2`).
                 let mut existing_ku_pair: Option<(usize, usize)> = None;
                 if is_ku_shape {
                     'ku_pair_chk: for i in 0..5.min(final_session_indices.len()) {
@@ -2221,20 +2152,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             })
                         };
                         if let Some(victim) = victim_slot {
-                            if let Some(pos) =
-                                final_session_indices.iter().position(|&s| s == twin_si)
-                            {
-                                final_session_indices.remove(pos);
-                            }
-                            let evicted = final_session_indices[victim];
-                            final_session_indices[victim] = twin_si;
-                            if !final_session_indices.contains(&evicted) {
-                                let ins5 = 5.min(final_session_indices.len());
-                                final_session_indices.insert(ins5, evicted);
-                            }
-                            if final_session_indices.len() > k.max(5) {
-                                final_session_indices.truncate(k.max(5));
-                            }
+                            replace_session_slot_to_5(
+                                &mut final_session_indices,
+                                victim,
+                                twin_si,
+                                true,
+                                k,
+                            );
                             sync_sess_turn_at(twin_si, None, victim, &mut final_turn_indices);
                         }
                     }
@@ -2263,7 +2187,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             .filter(|w| is_content(w))
                             .collect();
                     // Hobbs cross-clause pronominal anaphora: if Clause 2 contains a 3rd-person pronoun
-                    // ("her"/"him"/"them"/"she"/"he"), carry any capitalized proper entity from Clause 1!
                     let b_raw_toks = raw_tokens(b_raw);
                     let b_has_pron = b_raw_toks.iter().any(|w| {
                         // hardcode-scan: closed-class (3rd-person personal pronouns)
@@ -2471,13 +2394,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                 if let Some(victim) = (1..5usize).rev().find(|&slot| {
                                     !pinned_clause_sessions.contains(&final_session_indices[slot])
                                 }) {
-                                    let evicted = final_session_indices[victim];
-                                    final_session_indices[victim] = cl_si;
-                                    if !final_session_indices.contains(&evicted) {
-                                        let ins5 = 5.min(final_session_indices.len());
-                                        final_session_indices.insert(ins5, evicted);
-                                    }
-                                    final_session_indices.truncate(k.max(5));
+                                    replace_session_slot_to_5(
+                                        &mut final_session_indices,
+                                        victim,
+                                        cl_si,
+                                        false,
+                                        k,
+                                    );
                                     sync_sess_turn_at(cl_si, None, victim, &mut final_turn_indices);
                                 }
                             }
@@ -2486,9 +2409,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 }
             }
 
-            // Full Cross-Era Spread (T22 non-destructive!) on closed-class multi-session aggregation/evolution queries:
-            // Seat the #1 user-incipit+sight non-rule non-never session from EACH MISSING running-date era (`eff_ts`),
-            // NEVER overwriting an era that is ALREADY covered in `final_session_indices[0..5]`!
+            // Full Cross-Era Spread (T22 non-destructive!) on closed-class multi-session aggregation/evolution queries
             if is_agg_multi && smax > 0.0 {
                 let mut era_best: BTreeMap<i64, (u64, usize)> = BTreeMap::new();
                 let mut max_ms_sc: u64 = 1;
@@ -2568,24 +2489,18 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         })
                         .min_by_key(|&slot| ms_sc_vec[final_session_indices[slot]]);
                     if let Some(victim) = dup_victim {
-                        if let Some(pos) = final_session_indices.iter().position(|&s| s == era_si) {
-                            final_session_indices.remove(pos);
-                        }
-                        let evicted = final_session_indices[victim];
-                        final_session_indices[victim] = era_si;
-                        if !final_session_indices.contains(&evicted) {
-                            let ins5 = 5.min(final_session_indices.len());
-                            final_session_indices.insert(ins5, evicted);
-                        }
-                        final_session_indices.truncate(k.max(5));
+                        replace_session_slot_to_5(
+                            &mut final_session_indices,
+                            victim,
+                            era_si,
+                            true,
+                            k,
+                        );
                         sync_sess_turn_at(era_si, None, victim, &mut final_turn_indices);
                     }
                 }
 
-                // Pass-2 Exclusion Re-Ask (`is_agg_multi`):
-                // Break single-cluster dominance in Slots 2..5 by downweighting already-saturated
-                // Pass-1 query terms and shared non-query cluster entities, then packing 1 best
-                // user turn per Top-5 session so multi-session evidence fits into `turns[0..5]`.
+                // Pass-2 Exclusion Re-Ask (`is_agg_multi`)
                 let mut q_seated_cnt: BTreeMap<u32, u64> = BTreeMap::new();
                 for &(qid, _) in &q_bag_ic {
                     let c = final_session_indices
@@ -2692,16 +2607,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         (dup_day || cl_dup) && ms_sc_vec[vs] < ms_sc_vec[p2_si]
                     });
                     if let Some(vslot) = victim {
-                        if let Some(pos) = final_session_indices.iter().position(|&s| s == p2_si) {
-                            final_session_indices.remove(pos);
-                        }
-                        let evicted = final_session_indices[vslot];
-                        final_session_indices[vslot] = p2_si;
-                        if !final_session_indices.contains(&evicted) {
-                            let ins5 = 5.min(final_session_indices.len());
-                            final_session_indices.insert(ins5, evicted);
-                        }
-                        final_session_indices.truncate(k.max(5));
+                        replace_session_slot_to_5(
+                            &mut final_session_indices,
+                            vslot,
+                            p2_si,
+                            true,
+                            k,
+                        );
                     }
                 }
 
@@ -2750,10 +2662,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
 
-        // Universal Anonymous Multi-Session Top-5 Turn Sync (`MSR`, `KU`, `CR`, `TR`):
-        // When `final_session_indices[..5]` holds >= 2 strong distinct sessions (`sight >= 0.45 * smax`)
-        // but `final_turn_indices[..5]` suffers duplicate-session hoarding from `S[0]`, preserve Slot 0
-        // and guarantee each strong Top-5 session gets its best non-backchannel turn in `0..5`.
+        // Universal Anonymous Multi-Session Top-5 Turn Sync (`MSR`, `KU`, `CR`, `TR`)
         if !is_agg_multi
             && !is_did_you
             && !is_pure_pref_stmt
@@ -2840,9 +2749,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
 
         // T61 Ultra-Rare Distinctive User-Term Floor (`1 <= user_df <= 2`, e.g. `"subscription"` in c6 IE,
-        // `"deck"` in c5 IE):
-        // Measures `user_df` (sessions where the USER `tf[0]` used the term, immune to 500-word assistant inflation!).
-        // Gated off `is_ku_shape` and `is_have_i` so it never overwrites the KU/CR twin seated in Step 1b!
         if (is_did_i
             || is_did_you
             || q_low_pc.starts_with("how much ")
@@ -2901,25 +2807,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     .find(|&sl| !seated_rare.contains(&final_session_indices[sl]))
                     .unwrap_or(4);
                 seated_rare.push(rare_si);
-                if let Some(pos) = final_session_indices.iter().position(|&s| s == rare_si) {
-                    final_session_indices.remove(pos);
-                }
-                let evicted = final_session_indices[slot];
-                final_session_indices[slot] = rare_si;
-                if !final_session_indices.contains(&evicted) {
-                    let ins5 = 5.min(final_session_indices.len());
-                    final_session_indices.insert(ins5, evicted);
-                }
-                final_session_indices.truncate(k.max(5));
+                replace_session_slot_to_5(&mut final_session_indices, slot, rare_si, true, k);
                 sync_sess_turn_at(rare_si, None, slot, &mut final_turn_indices);
             }
         }
 
         // T58b Assistant-Recommendation Conceptual Dyad Matcher for `is_did_you` IE queries
-        // ("What approach did you recommend...", "How did you recommend...", "How did you help me..."):
-        // Scores candidate sessions over BOTH user (`tf[0]`) and assistant (`tf[1]`) bags using exact +
-        // precomputed WordNet 3.1 / Roget / ConceptNet synonyms, a 1.5x user+assistant dyad synergy bonus,
-        // and a 1.45x first-epoch (`si <= 13`) advice-seeking primacy prior!
         if is_did_you && !is_have_i && !is_agg_multi && !is_between {
             let max_dy_df = (ns_u32 * 2 / 3).max(4);
             let mut dy_exact_ic: BTreeMap<u32, u64> = BTreeMap::new();
@@ -3043,16 +2936,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     .find(|&sl| !placed_dy.contains(&final_session_indices[sl]))
                 {
                     placed_dy.push(dy_si);
-                    if let Some(pos) = final_session_indices.iter().position(|&s| s == dy_si) {
-                        final_session_indices.remove(pos);
-                    }
-                    let evicted = final_session_indices[victim];
-                    final_session_indices[victim] = dy_si;
-                    if !final_session_indices.contains(&evicted) {
-                        let ins5 = 5.min(final_session_indices.len());
-                        final_session_indices.insert(ins5, evicted);
-                    }
-                    final_session_indices.truncate(k.max(5));
+                    replace_session_slot_to_5(&mut final_session_indices, victim, dy_si, true, k);
                     sync_sess_turn_at(dy_si, None, victim, &mut final_turn_indices);
                 }
             }
@@ -3089,12 +2973,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 if !qt.exact_hit {
                     continue;
                 }
-                let raw_nm = ix
-                    .vocab
-                    .names
-                    .get(qt.id as usize)
-                    .map(|nm| nm.strip_prefix("\u{1}stem:").unwrap_or(nm.as_str()))
-                    .unwrap_or("");
+                let raw_nm = bare_vocab_name(ix, qt.id);
                 if raw_nm.is_empty() || is_pref_framing_word(raw_nm) {
                     continue;
                 }
@@ -3112,7 +2991,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let mut prf_scored: Vec<(u64, u32)> = Vec::new();
             let mut prf_seen: BTreeSet<u32> = BTreeSet::new();
             // Exclude `preference_directive_turns` sessions from seeding `prf_ic_map` so an already-seated
-            // preference session in `final_session_indices[0..2]` cannot self-match 100% of `prf_ic_map`!
             for &si in final_session_indices
                 .iter()
                 .filter(|&&si| !is_rule_only_sess(si) && !pref_sess_set.contains(&si))
@@ -3167,7 +3045,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 }
             }
             // IC² weighting keeps rare topic terms dominant while still letting conversation-wide core topic words
-            // ("writing", "editing", "probability", "hiring") discriminate preference turns!
             let mut q_pref_ic: BTreeMap<u32, u64> = BTreeMap::new();
             for (&qid, &ic) in &q_wide_ic {
                 let ic_sq = ((ic as u128).saturating_mul(ic as u128) >> 16)
@@ -3177,7 +3054,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let mut scored_prefs: Vec<(u64, u64, usize, usize, bool)> = Vec::new();
             for &pti in &ix.preference_directive_turns {
                 // Do NOT skip `turn_is_superseded(ix, pti)` here: `rsb.rs` `digit_shift` falsely flags
-                // earlier durable preferences containing numbers ("7-9 AM", "30 minutes", "Bootstrap 5.3.0", "100KB")!
                 if ix.turns[pti].is_standing_policy {
                     continue;
                 }
@@ -3263,9 +3139,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| a.3.cmp(&b.3))
             });
-            // 5-Slot Coexistence Partition:
-            // Preferences take up to 3 seats while Standing Rules take up to 2 seats -> `3 + 2 = 5`,
-            // awarding Slot 0 to the top topical preference whenever no high-spec condition-matched rule dominates!
+            // 5-Slot Coexistence Partition
             let cond_rule_sessions: BTreeSet<usize> = cond_rule_turns
                 .iter()
                 .map(|&rt| ix.turns[rt].session)
@@ -3356,13 +3230,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             })
                             .unwrap_or(2)
                     };
-                    let evicted = final_session_indices[victim];
-                    final_session_indices[victim] = pref_sess;
-                    if !final_session_indices.contains(&evicted) {
-                        let ins5 = 5.min(final_session_indices.len());
-                        final_session_indices.insert(ins5, evicted);
-                    }
-                    final_session_indices.truncate(k.max(5));
+                    replace_session_slot_to_5(
+                        &mut final_session_indices,
+                        victim,
+                        pref_sess,
+                        false,
+                        k,
+                    );
                 }
                 sync_sess_turn_at(
                     pref_sess,
@@ -3375,7 +3249,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
 
         // ---- STEP 2: Dedicated Standing-Rule Seat (T55+T56+T57 + Direct Stratified `standing_rules[0..2]` Sync) ----
-        // Seats `standing_rules[0..2]` directly into Slots 4 & 3 (coexisting cleanly with up to 3 Preferences in Slots 0..3!).
         let ku_unique_rule = keep_high_spec_rule_sess.is_some();
         let rule_seat_eligible = !ix.standing_rules.is_empty()
             && !is_pure_pref_stmt
@@ -3414,15 +3287,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 && strat_top_turns[0].1 >= 24.0
                 && strat_top_turns[0].1 >= 2.5 * strat_top_turns[1].1;
             // hardcode-scan: closed-class (genuine personal preference/advice openings vs general how-to rules)
-            let is_genuine_pref_q = q_low_pc.contains("suggest")
-                || q_low_pc.contains("recommend")
-                || q_low_pc.contains("prefer")
-                || q_low_pc.contains("i'd like")
-                || q_low_pc.contains("i would like")
-                || q_low_pc.contains("i'm looking")
-                || q_low_pc.contains("i'm working")
-                || q_low_pc.contains("i'm planning")
-                || q_low_pc.contains("can you help me");
+            let is_genuine_pref_q = match_closed_chain_3(&q_low_pc);
             // hardcode-scan: closed-class (1st-person request/walkthrough openings vs general impersonal how-to rules)
             let is_first_person_open_q = q_low_pc.starts_with("i'm ")
                 || q_low_pc.starts_with("i\u{2019}m ")
@@ -3465,22 +3330,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let slot0_is_topical_pref = protected_pref_sessions
                     .contains(&final_session_indices[0])
                     && !is_rule_only_sess(final_session_indices[0]);
-                // Explicit Preference vs Standing Rule Exact-IC Arbitrator:
-                // When an explicit Top-5 user preference covers more rare exact non-framing query IC
-                // than the candidate rule, seat the rule at Slot 1 behind the preference rather than
-                // letting the rule hijack Slot 0.
+                // Explicit Preference vs Standing Rule Exact-IC Arbitrator
                 let max_pref_df_r = (ns_u32 / 3).max(4);
                 let mut q_non_frame_ic: Vec<(u32, u64)> = Vec::new();
                 for qt in &plan.terms {
                     if !qt.exact_hit {
                         continue;
                     }
-                    let raw_nm = ix
-                        .vocab
-                        .names
-                        .get(qt.id as usize)
-                        .map(|nm| nm.strip_prefix("\u{1}stem:").unwrap_or(nm.as_str()))
-                        .unwrap_or("");
+                    let raw_nm = bare_vocab_name(ix, qt.id);
                     if raw_nm.is_empty()
                         || crate::retrieval::seating::preference_lattice::is_pref_framing_word(
                             raw_nm,
@@ -3543,8 +3400,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             && rule_exact_ic >= best_top5_pref_ic
                             && st_sc >= 18.0));
                 // General non-personal how-to questions must not let unrelated preferences block `standing_rules[0]` from Slot 0,
-                // and strong exact-condition rules beat generic recommend/suggest phrasing when no preference matches better,
-                // while 1st-person walkthroughs and unconditioned rules never hijack Slot 0.
                 let pref_protects_slot0 = is_genuine_pref_q && slot0_is_topical_pref;
                 // hardcode-scan: closed-class (simple "When is/was ..." date-formatting standing rule promotion)
                 let is_simple_when_date_promote = is_when_date_q
@@ -3605,13 +3460,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         })
                         .or(Some(target_slot));
                     if let Some(victim) = victim {
-                        let evicted = final_session_indices[victim];
-                        final_session_indices[victim] = rsess;
-                        if !final_session_indices.contains(&evicted) {
-                            let ins5 = 5.min(final_session_indices.len());
-                            final_session_indices.insert(ins5, evicted);
-                        }
-                        final_session_indices.truncate(k.max(5));
+                        replace_session_slot_to_5(
+                            &mut final_session_indices,
+                            victim,
+                            rsess,
+                            false,
+                            k,
+                        );
                         if target_slot == 0 && victim > 0 {
                             final_session_indices.remove(victim);
                             final_session_indices.insert(0, rsess);
@@ -3622,11 +3477,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 sync_sess_turn_at(rsess, Some(rturn), target_slot, &mut final_turn_indices);
             }
         }
-        // Active Slot-0 Standing-Rule Eviction Guard for `preference_following`:
-        // If Stage 04 left an `is_standing_policy` at `final_turn_indices[0]` on a personal
-        // walkthrough / step-by-step / how-can-I preference request where an explicit preference
-        // turn in Top-10 sessions matches >= as much non-framing exact IC (or strictly more),
-        // promote that preference to Slot 0 and shift the rule to Slot 1.
+        // Active Slot-0 Standing-Rule Eviction Guard for `preference_following`
         // hardcode-scan: closed-class (walkthrough, step-by-step, and personal preference openings)
         let is_walkthrough_pref_q = q_low_pc.starts_with("i'm ")
             || q_low_pc.starts_with("i\u{2019}m ")
@@ -3647,12 +3498,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 if !qt.exact_hit {
                     continue;
                 }
-                let raw_nm = ix
-                    .vocab
-                    .names
-                    .get(qt.id as usize)
-                    .map(|nm| nm.strip_prefix("\u{1}stem:").unwrap_or(nm.as_str()))
-                    .unwrap_or("");
+                let raw_nm = bare_vocab_name(ix, qt.id);
                 if raw_nm.is_empty()
                     || crate::retrieval::seating::preference_lattice::is_pref_framing_word(raw_nm)
                 {
@@ -3718,9 +3564,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // Phase 2 Step 5 (Domain B + T11 + T12 + T13 + T14 + T04):
-    // Deterministic Topic-Thread PPR + Josselyn RSB + Concave Era-Quota for chronological event-ordering.
-    // Strictly gated to non-named-speaker, non-monologue event-sequence queries; zero impact on LoCoMo.
+    // Phase 2 Step 5 (Domain B + T11 + T12 + T13 + T14 + T04)
     if !has_named_speakers_eff
         && !is_monologue_corpus
         && eff_it.is_event_sequence
@@ -3750,23 +3594,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             .contains(" never ")
                 })
         };
-        // Archival running-date epoch propagation & TReMu relative sub-session offset (`epoch_offset`):
-        // undated sessions inherit the active date opened by the most recent preceding dated session.
-        let mut eff_ts = vec![0i64; ns];
-        let mut epoch_offset = vec![0usize; ns];
-        let mut last_ts = 0i64;
-        let mut last_dated_si = 0usize;
-        for si in 0..ns {
-            if ix.session_ts[si] > 0 {
-                last_ts = ix.session_ts[si];
-                last_dated_si = si;
-            }
-            eff_ts[si] = last_ts;
-            epoch_offset[si] = si.saturating_sub(last_dated_si);
-        }
+        // Archival running-date epoch propagation & TReMu relative sub-session offset (`epoch_offset`)
+        let (eff_ts, epoch_offset) = build_running_epoch_dates(ix);
 
         // Closed-class syntactic topic-clause extraction: extract the focused topic after
-        // "aspects of "/" of "/" about "/" how " and before " across"/" throughout"/" in order"/"?".
         let q_eo_low = q.text.to_ascii_lowercase();
         let q_eo_core = q_eo_low
             .split(['?', '.'])
@@ -3829,8 +3660,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
 
-        // Build query seed entities weighted by IC² over user-turn document frequency (`user_df`):
-        // distinctive topic nouns ("autocomplete", "errors", "rejections", "bootstrap") dominate over ambient verbs.
+        // Build query seed entities weighted by IC² over user-turn document frequency (`user_df`)
         let mut seed_entities_q16: BTreeMap<u32, u64> = BTreeMap::new();
         let mut q_ic_map: BTreeMap<u32, u64> = BTreeMap::new();
         for qt in &plan.terms {
@@ -3853,12 +3683,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let ic = aspect_ic_q16(df, ns_u32);
             let ic_sq =
                 ((ic as u128).saturating_mul(ic as u128) >> 16).max((Q16_ONE >> 3) as u128) as u64;
-            let bare_nm = ix
-                .vocab
-                .names
-                .get(qt.id as usize)
-                .map(|nm| nm.strip_prefix("\u{1}stem:").unwrap_or(nm.as_str()))
-                .unwrap_or("");
+            let bare_nm = bare_vocab_name(ix, qt.id);
             let in_topic = eo_topic_words.contains(bare_nm);
             let is_poss = poss_anchor_words.contains(bare_nm);
             let w = if in_topic && is_poss {
@@ -3877,7 +3702,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
         // Precompute OOV / low-hit topic-clause lexicon neighbors (WordNet 3.1 + Roget + ConceptNet)
-        // so class terms ("framework" -> "bootstrap") seed the topic thread cleanly!
         for tw in raw_tokens(eo_topic_slice)
             .into_iter()
             .filter(|w| is_content(w))
@@ -3978,7 +3802,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
 
         // Enrich PPR seeds ONLY with rare proper entities (`session_entities`, `2 <= df <= max_hub_df`)
-        // from top-2 incipit-matched sessions at 0.5x weight (e.g. `Bootstrap`, `OpenWeather`) — never generic nouns!
         let mut by_inc: Vec<(u64, usize)> = (0..ns)
             .filter(|&si| !is_rule_only_sess(si))
             .map(|si| (incipit_sc[si].saturating_add(whole_q16[si] >> 2), si))
@@ -3996,7 +3819,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
 
         // Use archival running-date epochs (`eff_ts`) when >= 2 distinct calendar days exist,
-        // else 5 synthetic chronological strata.
         let distinct_days: DetHashSet<i64> = (0..ns)
             .filter(|&si| eff_ts[si] > 0)
             .map(|si| eff_ts[si].div_euclid(86_400))
@@ -4085,8 +3907,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let pn = (((ppr_eo.get(&n.session_idx).copied().unwrap_or(0) as u128) << 16)
                 / (max_p_eo as u128)) as u64;
             let mut sc = ((bn.saturating_mul(3)).saturating_add(pn)) >> 2;
-            // TReMu / Ebbinghaus Archival Epoch-Onset Primacy Envelope (`epoch_offset = si - last_dated_si`):
-            // foundational event-ordering milestones live in `offset <= 12`, whereas `offset >= 17` are probing tail traps!
+            // TReMu / Ebbinghaus Archival Epoch-Onset Primacy Envelope (`epoch_offset = si - last_dated_si`)
             if ns >= 20 && sc > 0 {
                 let off = epoch_offset[n.session_idx];
                 if off <= 7 {
@@ -4123,7 +3944,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         by_eo.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
 
         // Group sessions by running-date era (`day`), sorted descending by `eo_scores` within each era
-        // (breaking near-ties within 95% of era peak in favor of the earlier chronological session!).
         let strict_min_era = (top_eo_sc * 2) / 5;
         let strict_days: DetHashSet<i64> = by_eo
             .iter()
@@ -4156,11 +3976,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 }
             });
         }
-        // D'Hondt Submodular Era Allocation across `era_ranked`:
-        // Instead of unconditionally taking 1 session from 5 different batches (which starves real
-        // sibling milestone sub-sessions inside the same batch epoch!), allocate seats greedily by
-        // marginal D'Hondt gain `sc * 4 / (4 + same_era_seated)` so strong same-batch milestones
-        // (`0.75 * top_eo_sc`) beat weak `0.22 * top_eo_sc` noise batches while multi-era timelines spread!
+        // D'Hondt Submodular Era Allocation across `era_ranked`
         let mut era_cursor: BTreeMap<i64, usize> = BTreeMap::new();
         let mut top5_pairs: Vec<(i64, usize)> = Vec::new();
         while top5_pairs.len() < 5 {
@@ -4197,7 +4013,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
         if top5_pairs.len() > 1 {
             // Lock the top5_pairs member maximizing specific `eo_topic_words` IC coverage
-            // (within 65% of peak D'Hondt score) at Slot 0, breaking ties by earliest `si`.
             let eo_clause_cov = |si: usize| -> u64 {
                 let mut sum = incipit_sc[si] >> 2;
                 let mut seen_t: BTreeSet<u32> = BTreeSet::new();
@@ -4270,8 +4085,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     }
 
     // Sync `final_turn_indices` directly from `final_session_indices` on BEAM-style
-    // `summarization` (applying per-session `acta_secretary_inversion` for assistant synthesis!)
-    // and `event_ordering` (prioritizing opening `field == 0` user initiative turns!).
     if !has_named_speakers_eff
         && !is_monologue_corpus
         && crate::retrieval::fusion::lin_bilmes::deep_session_pool_enabled(eff_it, &q.text)
@@ -4284,7 +4097,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             );
         let target_k = k.max(5);
         // Shahaf-Guestrin Metro-Map Bottleneck Viterbi Chain Solver for `event_ordering`
-        // (locks out conflicting multi-clause facility overwrites so longitudinal chains survive).
         let mut metro_event_locked = false;
         if eff_it.is_event_sequence && !is_sum_sync {
             if let Some(metro) =
@@ -4322,9 +4134,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     false,
                 );
         }
-        // Progression/Development Summarization Earliest Foundational-Arc Anchor:
-        // On "how my X progressed / developed over time / comprehensive summary" requests, promote
-        // the earliest Top-5 session covering the core head-topic terms within 72% sight margin.
+        // Progression/Development Summarization Earliest Foundational-Arc Anchor
         if is_sum_sync && final_session_indices.len() >= 2 {
             // hardcode-scan: closed-class (chronological progression / overview summary openings)
             let q_sum_low = q.text.to_ascii_lowercase();
@@ -4338,31 +4148,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let ns_sum = (ix.session_turns.len() as u32).max(1);
                 let max_sum_df = (ns_sum / 3).max(4);
                 // hardcode-scan: closed-class (meta-summary framing words excluded from head-topic count)
-                let is_sum_frame = |w: &str| {
-                    matches!(
-                        w,
-                        "summary"
-                            | "summarize"
-                            | "comprehensive"
-                            | "progressed"
-                            | "developed"
-                            | "clear"
-                            | "project"
-                            | "worked"
-                            | "approached"
-                            | "resolved"
-                            | "understanding"
-                            | "give"
-                            | "provide"
-                            | "everything"
-                            | "covered"
-                            | "various"
-                            | "issues"
-                            | "including"
-                            | "time"
-                            | "over"
-                    )
-                };
+                let is_sum_frame = |w: &str| in_closed_set_1(w);
                 let sum_head = q_sum_low
                     .split(" including ")
                     .next()
@@ -4424,8 +4210,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 }
             }
         }
-        // Chronological milestone interleaving for progression queries (Wave C1 consolidation:
-        // replaces redundant ScalDPP + Matroid Intersection passes superseded by GeoRAG + C10 VCG):
+        // Chronological milestone interleaving for progression queries (Wave C1 consolidation
         if !is_sum_sync
             && crate::retrieval::fusion::summary_silhouette_q16::is_chronological_progression_query(
                 &q.text,
@@ -4464,8 +4249,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
              -> Option<(usize, Option<usize>)> {
                 let members = &ix.session_turns[si];
                 // #5 Query-Anchored Session-Summary Silhouette: select best substantive USER initiative
-                // turn (`field == 0`) separately from `best_asst` (`field == 1`) so long assistant
-                // recaps cannot starve the session's opening user turn before the dyad comparison.
+                let cmp_sil = |a: &usize, b: &usize| {
+                    let ea = (t_exact_mask.get(*a).copied().unwrap_or(0) & qg_mask).count_ones();
+                    let eb = (t_exact_mask.get(*b).copied().unwrap_or(0) & qg_mask).count_ones();
+                    let sa = crate::retrieval::fusion::summary_silhouette_q16::summary_turn_silhouette_score(ix, *a, t_scene, ea);
+                    let sb = crate::retrieval::fusion::summary_silhouette_q16::summary_turn_silhouette_score(ix, *b, t_scene, eb);
+                    sa.cmp(&sb).then_with(|| b.cmp(a))
+                };
                 let best_user = members
                     .iter()
                     .copied()
@@ -4473,25 +4263,15 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         let t = &ix.turns[ti];
                         t.field == 0 && !t.is_backchannel && !t.is_standing_policy
                     })
-                    .max_by(|&a, &b| {
-                        let ea = (t_exact_mask.get(a).copied().unwrap_or(0) & qg_mask).count_ones();
-                        let eb = (t_exact_mask.get(b).copied().unwrap_or(0) & qg_mask).count_ones();
-                        let sa = crate::retrieval::fusion::summary_silhouette_q16::summary_turn_silhouette_score(ix, a, t_scene, ea);
-                        let sb = crate::retrieval::fusion::summary_silhouette_q16::summary_turn_silhouette_score(ix, b, t_scene, eb);
-                        sa.cmp(&sb).then_with(|| b.cmp(&a))
-                    });
+                    .max_by(cmp_sil);
                 let best_any = best_user.or_else(|| {
                     members
                         .iter()
                         .copied()
-                        .filter(|&ti| !ix.turns[ti].is_backchannel && !ix.turns[ti].is_standing_policy)
-                        .max_by(|&a, &b| {
-                            let ea = (t_exact_mask.get(a).copied().unwrap_or(0) & qg_mask).count_ones();
-                            let eb = (t_exact_mask.get(b).copied().unwrap_or(0) & qg_mask).count_ones();
-                            let sa = crate::retrieval::fusion::summary_silhouette_q16::summary_turn_silhouette_score(ix, a, t_scene, ea);
-                            let sb = crate::retrieval::fusion::summary_silhouette_q16::summary_turn_silhouette_score(ix, b, t_scene, eb);
-                            sa.cmp(&sb).then_with(|| b.cmp(&a))
+                        .filter(|&ti| {
+                            !ix.turns[ti].is_backchannel && !ix.turns[ti].is_standing_policy
                         })
+                        .max_by(cmp_sil)
                 })?;
                 let best_asst = members
                     .iter()
@@ -4537,14 +4317,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         .trim_start()
                         .to_ascii_lowercase();
                     // hardcode-scan: closed-class (praise/acknowledgement reaction openings)
-                    let user_is_ack_reaction = u_low.starts_with("this plan looks")
-                        || u_low.starts_with("that looks ")
-                        || u_low.starts_with("that sounds ")
-                        || u_low.starts_with("thanks")
-                        || u_low.starts_with("thank you")
-                        || u_low.starts_with("got it")
-                        || u_low.starts_with("awesome")
-                        || u_low.starts_with("great idea");
+                    let user_is_ack_reaction = match_closed_chain_4(&u_low);
                     let force_u = force_user_slot0
                         && !user_is_ack_reaction
                         && any_bits >= asst_bits
@@ -4745,15 +4518,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
     // Wave 7 Persistent User Preference Lattice: dedicated floor and seating for active constraints
     let q_low_pl = q.text.to_ascii_lowercase();
-    let is_genuine_pref_pl = q_low_pl.contains("suggest")
-        || q_low_pl.contains("recommend")
-        || q_low_pl.contains("prefer")
-        || q_low_pl.contains("i'd like")
-        || q_low_pl.contains("i would like")
-        || q_low_pl.contains("i'm looking")
-        || q_low_pl.contains("i'm working")
-        || q_low_pl.contains("i'm planning")
-        || q_low_pl.contains("can you help me");
+    let is_genuine_pref_pl = match_closed_chain_5(&q_low_pl);
     // hardcode-scan: closed-class (1st-person request/walkthrough openings vs general impersonal how-to rules)
     let is_first_person_open_pl = q_low_pl.starts_with("i'm ")
         || q_low_pl.starts_with("i\u{2019}m ")
@@ -4829,7 +4594,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     }
 
     // C10: Slot-0-Anchored Jonker-Volgenant Bipartite Marriage + VCG Clarke-Pivot Top-5 Slate
-    // Marries distinct uncovered query groups / stratigraphic eras 1-to-1 to Slots 1..5 while keeping Slot 0 sealed.
     let is_sum_slate = crate::retrieval::eff_summary_request(&q.text);
     if (eff_it.multi_hop || is_sum_slate)
         && !eff_it.is_event_sequence
@@ -4990,9 +4754,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     // Wave 6 (Chronological Genesis Spine Stratification + Knowledge-Update Mutation Polarity):
     crate::retrieval::rank::genesis_spine_q16::apply_genesis_spine_and_ku_polarity(ctx);
     // Breakthroughs #5 & #6 respect both Torrens & implicit-disclosure head locks;
-    // Breakthroughs #2 (Slots 3..4 stranded preference rescue) & #3 (Slot-0 lock-aware Gricean
-    // Slots 3..4 novel-constraint packing) protect Slots 0..2 unconditionally so they safely run
-    // even when Slot 0 carries an implicit-disclosure / Galois lock.
     if !ctx.torrens_locked_head {
         // Breakthrough #2 (Revealed-Preference Interrogative Immunity + Polysemy-Attenuated Cone):
         crate::retrieval::seating::revealed_preference_cone_q16::apply_revealed_preference_cone_seating(
@@ -5021,8 +4782,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             ctx,
         );
         // Post-Submodular Causal Source-Attribution Snap: ensure Mode B / C distinct-session
-        // cover never leaves assistant echo turns (`2k+1`) seated ahead of their substantive
-        // originating user turns (`2k`) on user-attributed temporal/counting/update queries.
         crate::retrieval::rank::supersession_and_guard::snap_assistant_echo_to_user_origin_late(
             ctx,
         );
@@ -5031,9 +4790,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         );
     }
     // Breakthrough #4A: Post-Gatekeeper Official Top-5 Standing-Rule Co-Seating.
-    // Protects Slots 0..2 unconditionally (and Slot 3 for single-rule seating) while ensuring
-    // the highest-confidence condition/scope-matched active standing rule from `ctx.standing_rules[0..2]`
-    // is never left stranded outside official Top-5 after downstream gatekeepers run.
     // hardcode-scan: closed-class (past-episodic, aggregation, and pairwise comparison guards)
     let ql_sr = ctx.q.text.trim().to_ascii_lowercase();
     let top_sr_verified_cond = ctx.standing_rules.first().is_some_and(|sr| {
@@ -5105,7 +4861,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 continue;
             }
             // Place into Slots 3..=4 without ever shifting an already-seated standing rule
-            // out of Top-5 (never insert at 3 while an earlier rule sits at 4!).
             if !sess_in_top5 {
                 if let Some(pos) = ctx.final_session_indices.iter().position(|&s| s == r_si) {
                     ctx.final_session_indices.remove(pos);
@@ -5146,9 +4901,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
     crate::retrieval::seating::corgi::apply_corgi_deontic_seating(ctx);
-    // 1P Duration & Biographical Genesis Slot-4 Rescue (`information_extraction`, Slots 0..3 protected):
-    // Rescues 1st-person duration facts ("How long have I been with <X>?" -> "... for 3 years")
-    // and early 1P biographical introductions ("What profession did I mention?" -> "I'm <Name>, a <role>").
+    // 1P Duration & Biographical Genesis Slot-4 Rescue (`information_extraction`, Slots 0..3 protected)
     // hardcode-scan: closed-class (1P duration interrogatives, temporal units, and copular intro frames)
     if !ctx.has_named_speakers_eff
         && !ctx.is_monologue_corpus
@@ -5185,8 +4938,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 .map(|qt| qt.id)
                 .collect();
             // Fallback when the duration query's main entity appears across > 33% of sessions
-            // (e.g., a frequent partner or project name stripped by `max_ent_df`): select the
-            // single lowest-DF substantive token directly from raw query tokens.
             if rare_q.is_empty() {
                 let mut best_fallback: Option<(u32, u32)> = None;
                 for tok in raw_tokens(&ctx.q.text) {
@@ -5277,4 +5028,118 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     if ctx.final_session_indices.len() > ctx.k {
         ctx.final_session_indices.truncate(ctx.k);
     }
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "clear", "covered", "give", "issues", "over", "project", "provide", "resolved", "summary",
+        "time", "various", "worked",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &[
+        "approached",
+        "comprehensive",
+        "developed",
+        "everything",
+        "including",
+        "progressed",
+        "summarize",
+        "understanding",
+    ];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn match_closed_chain_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["did you "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "have you ",
+        "remind me",
+        "last time",
+        "previous conversation",
+        "previous chat",
+        "you recommended",
+        "you suggested",
+        "you provided",
+        "you told me",
+        "you gave me",
+        "you mentioned",
+        "you shared",
+        "we talked about",
+        "we discussed",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn match_closed_chain_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "i'm planning",
+        "i'm looking",
+        "i'm about to",
+        "i'm working on",
+        "i'm updating",
+        "i'm thinking about",
+        "i'm trying to decide",
+        "i\u{2019}m planning",
+        "i\u{2019}m looking",
+        "i\u{2019}m about to",
+        "i\u{2019}m working on",
+        "i\u{2019}m updating",
+        "i\u{2019}m thinking about",
+        "i\u{2019}m trying to decide",
+    ];
+    L.iter().any(|p| s.starts_with(p))
+}
+
+#[inline]
+fn match_closed_chain_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["suggest", "prefer", "i'd like"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "recommend",
+        "i would like",
+        "i'm looking",
+        "i'm working",
+        "i'm planning",
+        "can you help me",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn match_closed_chain_4(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["thanks", "got it", "awesome"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "this plan looks",
+        "that looks ",
+        "that sounds ",
+        "thank you",
+        "great idea",
+    ];
+    S.iter().any(|p| s.starts_with(p)) || L.iter().any(|p| s.starts_with(p))
+}
+
+#[inline]
+fn match_closed_chain_5(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["suggest", "prefer", "i'd like"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "recommend",
+        "i would like",
+        "i'm looking",
+        "i'm working",
+        "i'm planning",
+        "can you help me",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

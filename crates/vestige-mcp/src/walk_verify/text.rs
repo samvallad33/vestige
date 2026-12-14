@@ -1,5 +1,4 @@
-//! Output colors, refusals, paths, and the text helpers that keep Python's
-//! meaning of "line", "strip", "[:n]" and "%g".
+//! Output colors, refusals, paths, and Python-compatible text/float formatting helpers.
 
 use std::fmt;
 use std::io::{IsTerminal, Write};
@@ -43,9 +42,8 @@ const PLAIN: Palette = Palette {
 };
 
 impl Palette {
-    /// Color on a terminal or under `FORCE_COLOR`; never under `NO_COLOR`.
     pub fn detect() -> Self {
-        let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
         if set("FORCE_COLOR") {
             COLOR
         } else if set("NO_COLOR") || !std::io::stdout().is_terminal() {
@@ -64,14 +62,12 @@ impl Palette {
     }
 }
 
-/// A refusal with its own exit code. The message is the whole output.
 #[derive(Debug)]
 pub(super) struct Stop {
     pub code: i32,
     pub message: String,
 }
 
-/// An error that ends the run with `code` after printing `message`.
 pub(super) fn stop(code: i32, message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(Stop {
         code,
@@ -87,30 +83,23 @@ impl fmt::Display for Stop {
 
 impl std::error::Error for Stop {}
 
-/// Write one line to stdout without triggering `clippy::print_stdout`.
 pub(super) fn write_stdout(s: &str) {
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{s}");
+    let _ = writeln!(std::io::stdout().lock(), "{s}");
 }
 
-/// Write one line to stderr without triggering `clippy::print_stderr`.
 pub(super) fn write_stderr(s: &str) {
-    let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "{s}");
+    let _ = writeln!(std::io::stderr().lock(), "{s}");
 }
 
-/// Now, to the second, in the form Python's
-/// `datetime.now(timezone.utc).isoformat(timespec="seconds")` writes.
 pub(super) fn now_stamp() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string()
 }
 
-/// The first `n` characters (not bytes) of `s`.
 pub(super) fn head(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((index, _)) => &s[..index],
-        None => s,
-    }
+    s.char_indices()
+        .nth(n)
+        .and_then(|(idx, _)| s.get(..idx))
+        .unwrap_or(s)
 }
 
 fn is_line_break(c: char) -> bool {
@@ -128,8 +117,6 @@ fn is_line_break(c: char) -> bool {
     )
 }
 
-/// `str.splitlines()`: every line boundary Python knows, `\r\n` as one, and
-/// no empty last line.
 pub(super) fn split_lines(s: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut start = 0;
@@ -138,7 +125,7 @@ pub(super) fn split_lines(s: &str) -> Vec<&str> {
         if !is_line_break(c) {
             continue;
         }
-        lines.push(&s[start..index]);
+        lines.push(s.get(start..index).unwrap_or_default());
         start = index + c.len_utf8();
         if c == '\r'
             && let Some(&(next, '\n')) = chars.peek()
@@ -147,18 +134,16 @@ pub(super) fn split_lines(s: &str) -> Vec<&str> {
             start = next + 1;
         }
     }
-    if start < s.len() {
-        lines.push(&s[start..]);
+    if let Some(tail) = s.get(start..).filter(|t| !t.is_empty()) {
+        lines.push(tail);
     }
     lines
 }
 
-/// `str.strip()`.
 pub(super) fn strip(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
 
-/// The last line a test printed, cut to 160 characters.
 pub(super) fn last_line(output: &[u8]) -> String {
     let text = String::from_utf8_lossy(output);
     split_lines(strip(&text))
@@ -166,7 +151,6 @@ pub(super) fn last_line(output: &[u8]) -> String {
         .map_or_default(|line| head(line, 160).to_string())
 }
 
-/// How Python prints a JSON value with `%s`: `None` for null or missing.
 pub(super) fn py_display(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => "None".to_string(),
@@ -181,10 +165,6 @@ pub(super) fn opt_display(value: Option<&str>) -> &str {
     value.unwrap_or("None")
 }
 
-/// C's `%.{precision}g`, which is Python's: `precision` significant digits,
-/// plain decimals for an exponent from -4 up to the precision and
-/// scientific notation with a two-digit exponent otherwise, trailing zeros
-/// dropped.
 pub(super) fn format_g(value: f64, precision: usize) -> String {
     if value.is_nan() {
         return "nan".to_string();
@@ -192,11 +172,10 @@ pub(super) fn format_g(value: f64, precision: usize) -> String {
     if value.is_infinite() {
         return if value > 0.0 { "inf" } else { "-inf" }.to_string();
     }
-    if value == 0.0 {
+    if (value.to_bits() & !(1u64 << 63)) == 0 {
         return if value.is_sign_negative() { "-0" } else { "0" }.to_string();
     }
     let precision = precision.max(1);
-    // The exponent of the value once it is rounded to `precision` digits.
     let scientific = format!("{value:.digits$e}", digits = precision - 1);
     let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
     let exponent: i64 = exponent.parse().unwrap_or(0);
@@ -225,7 +204,6 @@ pub(super) fn format_g(value: f64, precision: usize) -> String {
     }
 }
 
-/// `~` and `~/rest` under the home directory; anything else as given.
 pub(super) fn expand_user(path: &Path) -> PathBuf {
     if let Ok(rest) = path.strip_prefix("~") {
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
@@ -238,7 +216,6 @@ pub(super) fn expand_user(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// `os.path.abspath`: absolute and normalized, symlinks left alone.
 pub(super) fn abspath(path: &Path) -> anyhow::Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()

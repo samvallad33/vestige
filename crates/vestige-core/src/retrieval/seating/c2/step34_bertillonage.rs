@@ -3,30 +3,6 @@
 use crate::retrieval::*;
 
 /// Step 34 Bertillonage / Locard point threshold.
-///
-/// A turn agrees with the query on independent feature kinds. Each query
-/// token feeds at most one kind, so the measurements do not double-count:
-/// numeral shape (a token that contains an ASCII digit), speaker (an attested
-/// name the query mentions; user/assistant are roles, not names), title-case
-/// entity (orthographic proper-token, excluding that speaker and any numeral),
-/// and anchor (any other content token). Session match is the fifth kind: the
-/// turn sits in the same session as the strongest pool evidence, the turn with
-/// the greatest scene score (higher session time, then the earlier turn).
-///
-/// N is how many of the four query-side kinds the query actually has in the
-/// index vocabulary. Session is not one of them: the query does not carry a
-/// session. A card counts only the query-side kinds. Slot 1 is left alone when
-/// its card already meets N, and it is not a blank card when it matches the
-/// strongest session.
-///
-/// A slot-1 card below N yields to one top-5 turn that meets N, agrees on every
-/// kind slot 1 agrees on, is a strict superset, shares slot 1's session, and is
-/// strictly more on-scene. The witness must also be admissible: either slot 1
-/// is a question and the witness is not, and the witness is the same speaker or
-/// a speaker the query names; or slot 1's card is empty and slot 1 is not in
-/// the strongest session. Two witnesses with the same number of kinds are not
-/// an identification, so the seat stays. Top-5 membership does not change.
-/// `TurnIx.body` is never read. Does not touch `rsb_seat_behind`.
 pub(in crate::retrieval) const STEP34_ANCHOR: u8 = 1;
 pub(in crate::retrieval) const STEP34_ENTITY: u8 = 2;
 pub(in crate::retrieval) const STEP34_NUMERAL: u8 = 4;
@@ -152,8 +128,7 @@ pub(in crate::retrieval) fn step34_card(ix: &Index, ti: usize, q: &Step34Query) 
     bits
 }
 
-/// Session of the strongest positive scene score. Tie: later session time, then
-/// the earlier turn. Same order as `order`.
+/// Session of the strongest positive scene score.
 pub(in crate::retrieval) fn step34_leader_session(ix: &Index, t_scene: &[f32]) -> Option<usize> {
     let mut best: Option<(usize, f32, i64)> = None;
     for (ti, turn) in ix.turns.iter().enumerate() {

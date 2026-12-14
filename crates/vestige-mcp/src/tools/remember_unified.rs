@@ -1,23 +1,61 @@
-//! `remember` MCP tool — The Single Gated Write & Inline Backfill.
-//!
-//! Absorbs: `smart_ingest` + `codebase(remember_pattern | remember_decision)` + `backfill` + inline dedup.
-//! Upgrades:
-//! - If `repo_path` or `files` are passed, automatically anchors as a codebase record.
-//! - Runs Retroactive Salience Backfill inline on every save and returns `backfilled_handles: [...]` receipt in the response.
-//! - If tagged "pinned", automatically re-compiles the CLAUDE.md fence on save.
+//! `remember` MCP tool — Single Gated Write & Inline Salience Backfill.
 
 use chrono::Utc;
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::path::Path;
+use serde_json::{Map, Value, json};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command as ProcessCommand;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use vestige_core::Storage;
+use vestige_core::codebase::{
+    AnchorDraft, AnchorStatus, CodeAnchor, DecisionWhy, HAS_DECISION_WHY_TAG, capture_anchor,
+    symbol_handle, symbols_overlapping_lines,
+};
 use vestige_core::intention_graph::{Command, Priority};
 use vestige_core::retrieval::{standing_policy_id, utterance_is_standing_policy};
 
 use crate::cognitive::CognitiveEngine;
 use crate::tools;
+
+// hardcode-scan: protocol (closed memory node_type enum)
+const ALLOWED_NODE_TYPES: &[&str] = &[
+    "fact",
+    "pattern",
+    "decision",
+    "note",
+    "preference",
+    "event",
+    "rule",
+    "lesson",
+    "correction",
+    "bookmark",
+    "concept",
+    "state",
+    "intention",
+];
+
+// hardcode-scan: protocol — reserved authority and machine-receipt tag handles
+const UNCONDITIONAL_RESERVED_TAGS: &[&str] = &[
+    "owner-waiver",
+    "waiver",
+    "actor:human-git",
+    "reflex-witness",
+    "operator-stop",
+    "operator-rule",
+    "owner-directive",
+    "auto-reflex-directive",
+];
+const COMMIT_RECEIPT_TAGS: &[&str] = &["commit-receipt", "commit-receipt-auto"];
+
+// hardcode-scan: protocol (file extensions for source/config path:line anchor extraction)
+const CODE_EXTS: &[&str] = &[
+    ".rs", ".ts", ".tsx", ".js", ".mjs", ".jsx", ".svelte", ".py", ".go", ".c", ".h", ".cpp",
+    ".java", ".toml", ".json", ".sql", ".sh", ".md", ".yaml", ".yml",
+];
+
+const RESEARCH_WHY_HEADER: &str = "[RESEARCH-WHY]";
+const HAS_RESEARCH_WHY_TAG: &str = "has:research-why";
 
 pub fn schema() -> Value {
     let mut schema = json!({
@@ -29,16 +67,8 @@ pub fn schema() -> Value {
             "source_url": { "type": "string", "description": "Canonical URL or URI of the external research source." },
             "evidence": { "type": "string", "description": "Mandatory for research saves without decision_why: concrete observation, measurement, or quote." },
             "implication": { "type": "string", "description": "Mandatory for research saves without decision_why: why this finding matters and what choice or constraint it drives." },
-            "supersedes": {
-                "type": "array",
-                "items": { "type": "string" },
-                "description": "Existing memory IDs to atomically supersede and retire with this record."
-            },
-            "closes": {
-                "type": "array",
-                "items": { "type": "string" },
-                "description": "Open Operator stop, tangle, intention, or failure memory IDs closed by this verified record."
-            },
+            "supersedes": { "type": "array", "items": { "type": "string" }, "description": "Existing memory IDs to atomically supersede and retire with this record." },
+            "closes": { "type": "array", "items": { "type": "string" }, "description": "Open Operator stop, tangle, intention, or failure memory IDs closed by this verified record." },
             "outputProfile": { "type": "string", "enum": ["compact", "standard", "full"] },
             "items": {
                 "type": "array",
@@ -59,45 +89,20 @@ pub fn schema() -> Value {
                 },
                 "description": "Batch save of up to 20 memories (each validated individually)."
             },
-            "node_type": {
-                "type": "string",
-                "enum": ["fact", "pattern", "decision", "note", "preference"],
-                "default": "note",
-                "description": "Kind of knowledge record."
-            },
-            "tags": {
-                "type": "array",
-                "items": { "type": "string" },
-                "description": "Exact tag handles for retrieval (e.g. ['pinned', 'auth'])."
-            },
+            "node_type": { "type": "string", "enum": ["fact", "pattern", "decision", "note", "preference"], "default": "note", "description": "Kind of knowledge record." },
+            "tags": { "type": "array", "items": { "type": "string" }, "description": "Exact tag handles for retrieval (e.g. ['pinned', 'auth'])." },
             "repo_path": { "type": "string", "description": "Git repository path to anchor codebase memory." },
-            "files": {
-                "type": "array",
-                "items": { "type": "string" },
-                "description": "Source file anchors (e.g. ['src/auth.rs#verify_token'])."
-            },
-            "symbols": {
-                "type": "array",
-                "items": { "type": "string" },
-                "description": "Optional symbol handles (e.g. ['src/auth.rs::verify_token'])."
-            },
-            "decision_why": {
-                "type": "object",
-                "description": "Mandatory for engineering decision/pattern saves: root_cause, invariant, rejected_alternatives ([{alternative, why_rejected}]), verification."
-            },
+            "files": { "type": "array", "items": { "type": "string" }, "description": "Source file anchors (e.g. ['src/auth.rs#verify_token'])." },
+            "symbols": { "type": "array", "items": { "type": "string" }, "description": "Optional symbol handles (e.g. ['src/auth.rs::verify_token'])." },
+            "decision_why": { "type": "object", "description": "Mandatory for engineering decision/pattern saves: root_cause, invariant, rejected_alternatives ([{alternative, why_rejected}]), verification." },
             "root_cause": { "type": "string", "description": "Triggering failure or constraint." },
             "invariant": { "type": "string", "description": "Non-negotiable condition to preserve." },
-            "rejected_alternatives": {
-                "type": "array",
-                "description": "Counterfactual options and concrete failure reasons."
-            },
+            "rejected_alternatives": { "type": "array", "description": "Counterfactual options and concrete failure reasons." },
             "verification": { "type": "string", "description": "Test, command, or receipt proving invariant." },
             "allow_secrets": { "type": "boolean", "default": false, "description": "Override refusal for secret-shaped content." },
             "scope": { "type": "string", "default": "user", "description": "Project or user namespace." }
         }
     });
-    // Admission fields (entities, declared links, attributes, provenance, etc.)
-    // remain available through the single write tool, not just through an alias.
     if let Some(properties) = tools::smart_ingest::schema()
         .get("properties")
         .and_then(Value::as_object)
@@ -111,26 +116,6 @@ pub fn schema() -> Value {
     }
     schema
 }
-
-// hardcode-scan: protocol (closed memory node_type enum)
-const ALLOWED_NODE_TYPES: &[&str] = &[
-    "fact",
-    "pattern",
-    "decision",
-    "note",
-    "preference",
-    "event",
-    "rule",
-    "lesson",
-    "correction",
-    "bookmark",
-    "concept",
-    "state",
-    "intention",
-];
-
-const RESEARCH_WHY_HEADER: &str = "[RESEARCH-WHY]";
-const HAS_RESEARCH_WHY_TAG: &str = "has:research-why";
 
 #[derive(Debug, Deserialize)]
 struct RememberArgs {
@@ -150,11 +135,101 @@ struct RememberArgs {
     scope: Option<String>,
 }
 
+fn push_unique<T: PartialEq>(vec: &mut Vec<T>, item: T) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+fn push_unique_capped<T: PartialEq>(vec: &mut Vec<T>, item: T, cap: usize) {
+    if vec.len() < cap && !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+fn ensure_json_tags<I, S>(obj: &mut Map<String, Value>, tags: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let entry = obj.entry("tags".to_string()).or_insert_with(|| json!([]));
+    if let Some(arr) = entry.as_array_mut() {
+        for tag in tags {
+            let t = tag.as_ref();
+            if !arr.iter().any(|v| v.as_str() == Some(t)) {
+                arr.push(json!(t));
+            }
+        }
+    }
+}
+
+fn ensure_json_link(
+    obj: &mut Map<String, Value>,
+    kind: &str,
+    to: &str,
+    match_any_kind: bool,
+) -> bool {
+    let entry = obj.entry("links".to_string()).or_insert_with(|| json!([]));
+    let Some(arr) = entry.as_array_mut() else {
+        return false;
+    };
+    let exists = arr.iter().any(|v| {
+        if match_any_kind {
+            v.as_str() == Some(to) || v.get("to").and_then(Value::as_str) == Some(to)
+        } else {
+            v.get("kind").and_then(Value::as_str) == Some(kind)
+                && v.get("to").and_then(Value::as_str) == Some(to)
+        }
+    });
+    if !exists && arr.len() < 16 {
+        arr.push(json!({ "kind": kind, "to": to }));
+        return true;
+    }
+    false
+}
+
+fn first_trimmed_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+        val.get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn trimmed_nonempty_list(list: Option<&Vec<String>>) -> Vec<String> {
+    list.map_or_else(Vec::new, |items| {
+        items
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+fn requires_dw_node_type(nt: &str) -> bool {
+    matches!(
+        nt,
+        "decision" | "pattern" | "rule" | "lesson" | "correction"
+    )
+}
+
+fn has_code_ext(lower: &str) -> bool {
+    CODE_EXTS.iter().any(|ext| {
+        lower
+            .strip_suffix(ext)
+            .is_some_and(|stem| stem.bytes().any(|b| b.is_ascii_alphanumeric()))
+    })
+}
+
 pub(crate) fn scan_value_for_concealed_unicode(val: &Value, path: &str) -> Result<(), String> {
     match val {
         Value::String(s) => {
-            let hits = crate::tools::bot_fleet::scan_concealed_unicode(s);
-            if let Some(first) = hits.first() {
+            if let Some(first) = crate::tools::bot_fleet::scan_concealed_unicode(s).first() {
                 let where_label = if path.is_empty() { "input" } else { path };
                 return Err(format!(
                     "UNICODE_CONCEALMENT_REJECTED: refused invisible {} ({}) in {where_label} at char offset {} — nothing was written to Strata.",
@@ -176,8 +251,7 @@ pub(crate) fn scan_value_for_concealed_unicode(val: &Value, path: &str) -> Resul
         }
         Value::Object(map) => {
             for (k, v) in map {
-                let hits = crate::tools::bot_fleet::scan_concealed_unicode(k);
-                if let Some(first) = hits.first() {
+                if let Some(first) = crate::tools::bot_fleet::scan_concealed_unicode(k).first() {
                     return Err(format!(
                         "UNICODE_CONCEALMENT_REJECTED: refused invisible {} ({}) in key '{k}' at char offset {} — nothing was written to Strata.",
                         first.kind, first.codepoint, first.char_offset
@@ -208,25 +282,32 @@ fn has_unsafe_rel_components(rel_path: &str) -> bool {
     Path::new(rel_path).components().any(|c| {
         matches!(
             c,
-            std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
         )
     })
 }
 
-fn safe_existing_repo_file(repo_root: &Path, rel_path: &str) -> Option<std::path::PathBuf> {
+fn safe_existing_repo_file(repo_root: &Path, rel_path: &str) -> Option<PathBuf> {
     if has_unsafe_rel_components(rel_path) {
         return None;
     }
     let canon_root = std::fs::canonicalize(repo_root).ok()?;
-    let joined = repo_root.join(rel_path);
-    let canon_file = std::fs::canonicalize(&joined).ok()?;
-    if canon_file.starts_with(&canon_root) && canon_file.is_file() {
-        Some(canon_file)
-    } else {
-        None
+    let canon_file = std::fs::canonicalize(repo_root.join(rel_path)).ok()?;
+    (canon_file.starts_with(&canon_root) && canon_file.is_file()).then_some(canon_file)
+}
+
+fn check_reserved_tags(tags: &[String], allow_verified_commit_receipt: bool) -> Result<(), String> {
+    for tag in tags {
+        let low = tag.trim().to_ascii_lowercase();
+        if UNCONDITIONAL_RESERVED_TAGS.contains(&low.as_str())
+            || (!allow_verified_commit_receipt && COMMIT_RECEIPT_TAGS.contains(&low.as_str()))
+        {
+            return Err(format!(
+                "Reserved system/authority tag '{tag}' cannot be minted via public MCP remember."
+            ));
+        }
     }
+    Ok(())
 }
 
 pub async fn execute(
@@ -270,31 +351,11 @@ pub async fn execute_with_authority(
         }
     }
 
-    // Invisible Unicode Concealment & Trojan Source Firewall: recursively inspect every
-    // string field in raw_args (`content`, `items`, `tags`, `decision_why`, `source`, etc.)
-    // before writing any bytes.
     scan_value_for_concealed_unicode(&raw_args, "")?;
-
-    // Normalize and validate node_type case-insensitively on top-level and batch items.
     normalize_and_validate_node_types(&mut raw_args)?;
 
-    // Pre-validate `supersedes` targets and normalize shorthand string `links`.
-    let mut supersedes_ids: Vec<String> = parsed
-        .supersedes
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut closes_ids: Vec<String> = parsed
-        .closes
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut supersedes_ids = trimmed_nonempty_list(parsed.supersedes.as_ref());
+    let mut closes_ids = trimmed_nonempty_list(parsed.closes.as_ref());
     normalize_raw_links_and_collect(&mut raw_args, &mut supersedes_ids, &mut closes_ids);
 
     let mut supersedes_requires_decision_why = false;
@@ -307,13 +368,7 @@ pub async fn execute_with_authority(
                 format!("SUPERSESSION_TARGET_NOT_FOUND: memory '{old_id}' does not exist")
             })?;
         let old_nt = old_node.node_type.trim().to_ascii_lowercase();
-        if matches!(
-            old_nt.as_str(),
-            "decision" | "pattern" | "rule" | "lesson" | "correction"
-        ) || old_node
-            .tags
-            .iter()
-            .any(|t| t == vestige_core::codebase::HAS_DECISION_WHY_TAG)
+        if requires_dw_node_type(&old_nt) || old_node.tags.iter().any(|t| t == HAS_DECISION_WHY_TAG)
         {
             supersedes_requires_decision_why = true;
         }
@@ -343,38 +398,6 @@ pub async fn execute_with_authority(
         parsed.repo_path.is_some() || parsed.files.as_ref().is_some_and(|f| !f.is_empty());
     let machine_receipt = is_machine_receipt(&raw_args, &parsed, is_control_plane);
 
-    // Reject reserved system/authority tags on public MCP remember writes so an
-    // untrusted agent cannot self-mint waivers, human-git authority, or operator receipts.
-    // `commit-receipt` / `commit-receipt-auto` are permitted ONLY on top-level `event`
-    // writes that passed `is_machine_receipt` (`git rev-parse --verify <sha>^{commit}`)
-    // so `vestige hook post-commit` works over daemon-attach IPC while `vestige-mcp` runs.
-    // hardcode-scan: protocol — reserved authority and machine-receipt tag handles
-    let unconditional_reserved_tags: &[&str] = &[
-        "owner-waiver",
-        "waiver",
-        "actor:human-git",
-        "reflex-witness",
-        "operator-stop",
-        "operator-rule",
-        "owner-directive",
-        "auto-reflex-directive",
-    ];
-    let commit_receipt_tags: &[&str] = &["commit-receipt", "commit-receipt-auto"];
-    let check_reserved_tags = |tags: &[String],
-                               allow_verified_commit_receipt: bool|
-     -> Result<(), String> {
-        for tag in tags {
-            let low = tag.trim().to_ascii_lowercase();
-            if unconditional_reserved_tags.contains(&low.as_str())
-                || (!allow_verified_commit_receipt && commit_receipt_tags.contains(&low.as_str()))
-            {
-                return Err(format!(
-                    "Reserved system/authority tag '{tag}' cannot be minted via public MCP remember."
-                ));
-            }
-        }
-        Ok(())
-    };
     if let Some(tags) = parsed.tags.as_deref() {
         check_reserved_tags(tags, machine_receipt)?;
     }
@@ -390,33 +413,25 @@ pub async fn execute_with_authority(
             }
         }
     }
+
     let mut extra_tags = Vec::new();
     let mut extracted_file_anchors = Vec::new();
     let mut extracted_symbol_anchors: Vec<String> = Vec::new();
-    let mut anchor_drafts: Vec<vestige_core::codebase::AnchorDraft> = Vec::new();
+    let mut anchor_drafts: Vec<AnchorDraft> = Vec::new();
     let repo_dir_opt = fence_base_dir(&raw_args, &parsed);
 
     if is_codebase && let Some(files) = &parsed.files {
         for f in files {
             let norm = normalize_file_anchor(f);
             if !norm.is_empty() {
-                let tag = format!("file:{norm}");
-                if !extra_tags.contains(&tag) {
-                    extra_tags.push(tag);
-                }
-                let draft = vestige_core::codebase::AnchorDraft::parse(&f.replace('\\', "/"));
+                push_unique(&mut extra_tags, format!("file:{norm}"));
+                let draft = AnchorDraft::parse(&f.replace('\\', "/"));
                 if let Some(ref sym) = draft.symbol {
-                    let sh = vestige_core::codebase::symbol_handle(&norm, sym);
-                    if !extra_tags.contains(&sh) {
-                        extra_tags.push(sh.clone());
-                    }
-                    if !extracted_symbol_anchors.contains(&sh) {
-                        extracted_symbol_anchors.push(sh);
-                    }
+                    let sh = symbol_handle(&norm, sym);
+                    push_unique(&mut extra_tags, sh.clone());
+                    push_unique(&mut extracted_symbol_anchors, sh);
                 }
-                if !anchor_drafts.contains(&draft) && anchor_drafts.len() < 24 {
-                    anchor_drafts.push(draft);
-                }
+                push_unique_capped(&mut anchor_drafts, draft, 24);
             }
         }
     }
@@ -429,50 +444,35 @@ pub async fn execute_with_authority(
             let sh = if trimmed.starts_with("symbol:") {
                 trimmed.to_string()
             } else if let Some((file, sym)) = trimmed.split_once("::") {
-                vestige_core::codebase::symbol_handle(&normalize_file_anchor(file), sym.trim())
+                symbol_handle(&normalize_file_anchor(file), sym.trim())
             } else {
                 format!("symbol:{trimmed}")
             };
-            if !extra_tags.contains(&sh) {
-                extra_tags.push(sh.clone());
-            }
-            if !extracted_symbol_anchors.contains(&sh) {
-                extracted_symbol_anchors.push(sh);
-            }
+            push_unique(&mut extra_tags, sh.clone());
+            push_unique(&mut extracted_symbol_anchors, sh);
         }
     }
     if let Some(content) = raw_args.get("content").and_then(Value::as_str) {
         for (path, start_line, end_line) in extract_inline_file_spans(content) {
-            let tag = format!("file:{path}");
-            if !extra_tags.contains(&tag) {
-                extra_tags.push(tag);
-            }
-            if !extracted_file_anchors.contains(&path) {
-                extracted_file_anchors.push(path.clone());
-            }
-            let span_draft =
-                vestige_core::codebase::AnchorDraft::new(&path).with_lines(start_line, end_line);
-            if !anchor_drafts.contains(&span_draft) && anchor_drafts.len() < 24 {
-                anchor_drafts.push(span_draft);
-            }
+            push_unique(&mut extra_tags, format!("file:{path}"));
+            push_unique(&mut extracted_file_anchors, path.clone());
+            push_unique_capped(
+                &mut anchor_drafts,
+                AnchorDraft::new(&path).with_lines(start_line, end_line),
+                24,
+            );
             if let Some(repo_root) = repo_dir_opt
                 && let Some(safe_file) = safe_existing_repo_file(Path::new(repo_root), &path)
                 && let Ok(source) = std::fs::read_to_string(safe_file)
             {
-                for sym in vestige_core::codebase::symbols_overlapping_lines(
-                    &path, &source, start_line, end_line,
-                ) {
-                    if !extra_tags.contains(&sym.handle) {
-                        extra_tags.push(sym.handle.clone());
-                    }
-                    if !extracted_symbol_anchors.contains(&sym.handle) {
-                        extracted_symbol_anchors.push(sym.handle);
-                    }
-                    let sym_draft =
-                        vestige_core::codebase::AnchorDraft::new(&path).with_symbol(&sym.name);
-                    if !anchor_drafts.contains(&sym_draft) && anchor_drafts.len() < 24 {
-                        anchor_drafts.push(sym_draft);
-                    }
+                for sym in symbols_overlapping_lines(&path, &source, start_line, end_line) {
+                    push_unique(&mut extra_tags, sym.handle.clone());
+                    push_unique(&mut extracted_symbol_anchors, sym.handle);
+                    push_unique_capped(
+                        &mut anchor_drafts,
+                        AnchorDraft::new(&path).with_symbol(&sym.name),
+                        24,
+                    );
                 }
             }
         }
@@ -485,24 +485,18 @@ pub async fn execute_with_authority(
     let validated_decision_why = if machine_receipt {
         None
     } else {
-        vestige_core::codebase::DecisionWhy::from_args_or_content(&raw_args, raw_content_str)
+        DecisionWhy::from_args_or_content(&raw_args, raw_content_str)
     };
     if let Some(ref dw) = validated_decision_why {
         for dw_tag in dw.index_tags() {
-            if !extra_tags.contains(&dw_tag) {
-                extra_tags.push(dw_tag);
-            }
+            push_unique(&mut extra_tags, dw_tag);
         }
     }
 
-    // Auto-bind HEAD commit receipt lineage (`derived_from` + `commit:<short7>`) whenever a git
-    // repo path is supplied so every decision/failure/fix enters `causal_walk`'s full-depth
-    // lineage graph automatically instead of stopping behind the 1-`touched`-edge cap.
     let head_lineage = if machine_receipt {
         None
     } else {
-        fence_base_dir(&raw_args, &parsed)
-            .and_then(|repo| resolve_head_commit_lineage(storage.as_ref(), repo))
+        repo_dir_opt.and_then(|repo| resolve_head_commit_lineage(storage.as_ref(), repo))
     };
     let mut auto_linked_head_receipt: Option<String> = None;
 
@@ -512,7 +506,7 @@ pub async fn execute_with_authority(
             obj.insert("allowSecrets".into(), json!(true));
         }
         if let Some((ref sha, ref receipt_id)) = head_lineage {
-            let short_tag = format!("commit:{}", &sha[..sha.len().min(7)]);
+            let short_tag = format!("commit:{}", short_sha(sha));
             let caller_has_commit_tag =
                 obj.get("tags")
                     .and_then(Value::as_array)
@@ -521,77 +515,47 @@ pub async fn execute_with_authority(
                             .filter_map(Value::as_str)
                             .any(|t| t.starts_with("commit:"))
                     });
-            if !caller_has_commit_tag && !extra_tags.contains(&short_tag) {
-                extra_tags.push(short_tag);
+            if !caller_has_commit_tag {
+                push_unique(&mut extra_tags, short_tag);
             }
-            if let Some(rid) = receipt_id {
-                let links_val = obj.entry("links".to_string()).or_insert_with(|| json!([]));
-                if let Some(arr) = links_val.as_array_mut() {
-                    let already_linked = arr.iter().any(|item| {
-                        item.as_str() == Some(rid.as_str())
-                            || item.get("to").and_then(Value::as_str) == Some(rid.as_str())
-                    });
-                    if !already_linked && arr.len() < 16 {
-                        arr.push(json!({ "kind": "derived_from", "to": rid }));
-                        auto_linked_head_receipt = Some(rid.clone());
-                    }
-                }
+            if let Some(rid) = receipt_id
+                && ensure_json_link(obj, "derived_from", rid, true)
+            {
+                auto_linked_head_receipt = Some(rid.clone());
             }
         }
         if !extra_tags.is_empty() {
-            let existing_tags = obj.entry("tags".to_string()).or_insert_with(|| json!([]));
-            if let Some(arr) = existing_tags.as_array_mut() {
-                for t in extra_tags {
-                    if !arr.iter().any(|v| v.as_str() == Some(&t)) {
-                        arr.push(json!(t));
-                    }
-                }
-            }
+            ensure_json_tags(obj, &extra_tags);
         }
         if let Some(ref dw) = validated_decision_why
-            && let Some(cur_content) = obj
+            && let Some(cur) = obj
                 .get("content")
                 .and_then(Value::as_str)
                 .map(str::to_string)
         {
             obj.insert(
                 "content".to_string(),
-                Value::String(dw.embed_into_content(&cur_content)),
+                Value::String(dw.embed_into_content(&cur)),
             );
         }
-        // Bind top-level source_url -> source if source was omitted, and inject supersedes/closes edges.
         if obj
             .get("source")
             .and_then(Value::as_str)
             .is_none_or(|s| s.trim().is_empty())
-            && let Some(ref surl) = parsed.source_url
-            && !surl.trim().is_empty()
+            && let Some(surl) = parsed
+                .source_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
-            obj.insert("source".to_string(), Value::String(surl.trim().to_string()));
+            obj.insert("source".to_string(), Value::String(surl.to_string()));
         }
-        if !supersedes_ids.is_empty() || !closes_ids.is_empty() {
-            let links_val = obj.entry("links".to_string()).or_insert_with(|| json!([]));
-            if let Some(arr) = links_val.as_array_mut() {
-                for sid in &supersedes_ids {
-                    let exists = arr.iter().any(|v| {
-                        v.get("kind").and_then(Value::as_str) == Some("supersedes")
-                            && v.get("to").and_then(Value::as_str) == Some(sid.as_str())
-                    });
-                    if !exists && arr.len() < 16 {
-                        arr.push(json!({ "kind": "supersedes", "to": sid }));
-                    }
-                }
-                for cid in &closes_ids {
-                    if storage.get_node(cid).ok().flatten().is_some() {
-                        let exists = arr.iter().any(|v| {
-                            v.get("kind").and_then(Value::as_str) == Some("closes")
-                                && v.get("to").and_then(Value::as_str) == Some(cid.as_str())
-                        });
-                        if !exists && arr.len() < 16 {
-                            arr.push(json!({ "kind": "closes", "to": cid }));
-                        }
-                    }
-                }
+        for sid in &supersedes_ids {
+            ensure_json_link(obj, "supersedes", sid, false);
+        }
+        for cid in &closes_ids {
+            if storage.get_node(cid).ok().flatten().is_some() {
+                ensure_json_link(obj, "closes", cid, false);
             }
         }
         if validated_decision_why.is_none()
@@ -600,26 +564,16 @@ pub async fn execute_with_authority(
             && !src_txt.is_empty()
             && !ev_txt.is_empty()
             && !imp_txt.is_empty()
-            && let Some(cur_content) = obj
+            && let Some(cur) = obj
                 .get("content")
                 .and_then(Value::as_str)
                 .map(str::to_string)
         {
             obj.insert(
                 "content".to_string(),
-                Value::String(embed_research_why(
-                    &cur_content,
-                    &src_txt,
-                    &ev_txt,
-                    &imp_txt,
-                )),
+                Value::String(embed_research_why(&cur, &src_txt, &ev_txt, &imp_txt)),
             );
-            let existing_tags = obj.entry("tags".to_string()).or_insert_with(|| json!([]));
-            if let Some(arr) = existing_tags.as_array_mut()
-                && !arr.iter().any(|v| v.as_str() == Some(HAS_RESEARCH_WHY_TAG))
-            {
-                arr.push(json!(HAS_RESEARCH_WHY_TAG));
-            }
+            ensure_json_tags(obj, [HAS_RESEARCH_WHY_TAG]);
         }
         let batch_fallback_src = obj
             .get("source")
@@ -631,74 +585,12 @@ pub async fn execute_with_authority(
             .to_string();
         if !machine_receipt && let Some(items) = obj.get_mut("items").and_then(Value::as_array_mut)
         {
-            for item in items.iter_mut() {
-                let item_content = item
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let item_dw =
-                    vestige_core::codebase::DecisionWhy::validate_required(item, &item_content)
-                        .ok();
-                if let Some(ref dw) = item_dw
-                    && let Some(item_obj) = item.as_object_mut()
-                {
-                    item_obj.insert(
-                        "content".to_string(),
-                        Value::String(dw.embed_into_content(&item_content)),
-                    );
-                    let item_tags = item_obj
-                        .entry("tags".to_string())
-                        .or_insert_with(|| json!([]));
-                    if let Some(arr) = item_tags.as_array_mut() {
-                        for t in dw.index_tags() {
-                            if !arr.iter().any(|v| v.as_str() == Some(&t)) {
-                                arr.push(json!(t));
-                            }
-                        }
-                    }
-                } else if let Some((mut src_txt, ev_txt, imp_txt)) =
-                    extract_research_why_fields(item, &item_content)
-                    && let Some(item_obj) = item.as_object_mut()
-                {
-                    if src_txt.is_empty() && !batch_fallback_src.is_empty() {
-                        src_txt.clone_from(&batch_fallback_src);
-                    }
-                    if src_txt.is_empty() || ev_txt.is_empty() || imp_txt.is_empty() {
-                        continue;
-                    }
-                    if item_obj
-                        .get("source")
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty())
-                        && !src_txt.is_empty()
-                    {
-                        item_obj.insert("source".to_string(), Value::String(src_txt.clone()));
-                    }
-                    item_obj.insert(
-                        "content".to_string(),
-                        Value::String(embed_research_why(
-                            &item_content,
-                            &src_txt,
-                            &ev_txt,
-                            &imp_txt,
-                        )),
-                    );
-                    let item_tags = item_obj
-                        .entry("tags".to_string())
-                        .or_insert_with(|| json!([]));
-                    if let Some(arr) = item_tags.as_array_mut()
-                        && !arr.iter().any(|v| v.as_str() == Some(HAS_RESEARCH_WHY_TAG))
-                    {
-                        arr.push(json!(HAS_RESEARCH_WHY_TAG));
-                    }
-                }
+            for item in items {
+                embed_item_rationale(item, &batch_fallback_src);
             }
         }
     }
 
-    // Hard-Fail Causal & Research Completeness Gates: reject incomplete engineering/codebase
-    // OR bare un-explained research saves BEFORE writing to Strata.
     let needs_code_gate = if is_control_plane {
         parsed.repo_path.is_some()
             || raw_args.get("repoPath").is_some()
@@ -706,10 +598,11 @@ pub async fn execute_with_authority(
     } else {
         requires_causal_completeness(&raw_args, &parsed)
     };
+    let has_supersedes_or_closes = !supersedes_ids.is_empty() || !closes_ids.is_empty();
     if !machine_receipt {
         if needs_code_gate {
             let gate_repo_dir = if is_control_plane {
-                fence_base_dir(&raw_args, &parsed)
+                repo_dir_opt
             } else {
                 explicit_repo_dir(&raw_args, &parsed)
             };
@@ -720,7 +613,7 @@ pub async fn execute_with_authority(
                 extracted_file_anchors: &extracted_file_anchors,
                 head_lineage: head_lineage.as_ref(),
                 auto_linked_head_receipt: auto_linked_head_receipt.as_deref(),
-                has_supersedes_or_closes: !supersedes_ids.is_empty() || !closes_ids.is_empty(),
+                has_supersedes_or_closes,
                 is_control_plane,
             })?;
         } else {
@@ -729,7 +622,7 @@ pub async fn execute_with_authority(
                 &parsed,
                 supersedes_requires_decision_why,
                 supersedes_has_code_anchors,
-                !supersedes_ids.is_empty() || !closes_ids.is_empty(),
+                has_supersedes_or_closes,
                 is_control_plane,
             )?;
         }
@@ -749,24 +642,14 @@ pub async fn execute_with_authority(
                 .collect()
         });
 
-    // Pre-commit SubagentPassport capability gate & speculative branch quarantine.
-    let caller_subagent = raw_args
-        .get("agent_id")
-        .or_else(|| raw_args.get("agentId"))
-        .or_else(|| raw_args.get("subagent_id"))
-        .or_else(|| raw_args.get("agent"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let caller_subagent =
+        first_trimmed_str(&raw_args, &["agent_id", "agentId", "subagent_id", "agent"])
+            .unwrap_or("")
+            .to_string();
     let env_passport_tok = std::env::var(vestige_hook::passport::PASSPORT_ENV_VAR)
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let caller_passport_tok = raw_args
-        .get("vestige_passport")
-        .or_else(|| raw_args.get("passport"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+    let caller_passport_tok = first_trimmed_str(&raw_args, &["vestige_passport", "passport"])
         .map(str::to_string)
         .or(env_passport_tok);
     let caller_session = raw_args
@@ -774,7 +657,6 @@ pub async fn execute_with_authority(
         .or_else(|| raw_args.get("sessionId"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let scope_ns = parsed.scope.as_deref();
     if !caller_subagent.is_empty() || caller_passport_tok.is_some() {
         crate::cognitive_kernel::verify_subagent_tool_ext(
             storage.as_ref(),
@@ -785,7 +667,7 @@ pub async fn execute_with_authority(
             repo_dir_opt,
             &extracted_file_anchors,
             repo_dir_opt.map(Path::new),
-            scope_ns,
+            parsed.scope.as_deref(),
             true,
         )?;
     }
@@ -808,25 +690,19 @@ pub async fn execute_with_authority(
     if !effective_subagent.is_empty()
         && let Some(obj) = ingest_payload.as_object_mut()
     {
-        let existing_tags = obj.entry("tags".to_string()).or_insert_with(|| json!([]));
-        if let Some(arr) = existing_tags.as_array_mut()
-            && !arr.iter().any(|v| v.as_str() == Some("quarantined"))
-        {
-            arr.push(json!("quarantined"));
-        }
+        ensure_json_tags(obj, ["quarantined"]);
     }
 
-    let mut explicit_files: Vec<String> = parsed.files.clone().unwrap_or_default();
+    let explicit_files_for_intake = parsed.files.clone().unwrap_or_default();
+    let mut explicit_files = explicit_files_for_intake.clone();
     for path in &extracted_file_anchors {
-        if !explicit_files.contains(path) {
-            explicit_files.push(path.clone());
-        }
+        push_unique(&mut explicit_files, path.clone());
     }
     let passport_digest = decoded_passport.as_ref().map(|p| p.signature_tag);
 
-    // Step 1: Execute Smart Ingest
     let ingest_res = tools::smart_ingest::execute(storage, cognitive, Some(ingest_payload)).await?;
 
+    let scope = parsed.scope.as_deref().unwrap_or("user");
     let active_receipt_hash = ingest_res
         .get("receiptId")
         .and_then(Value::as_str)
@@ -838,16 +714,15 @@ pub async fn execute_with_authority(
             format!("subagent:{effective_subagent}")
         },
         passport_digest,
-        session_id: parsed.scope.as_deref().unwrap_or("user").to_string(),
+        session_id: scope.to_string(),
         prev_session_ts: None,
         session_ts: Utc::now().timestamp_millis().max(0).cast_unsigned(),
-        explicit_links: explicit_links.clone(),
-        explicit_files: explicit_files.clone(),
+        explicit_links,
+        explicit_files,
         active_tool_receipt: active_receipt_hash,
     });
     let prov_admitted = matches!(prov_outcome, strata::gate::ProvenanceOutcome::Admitted(_));
 
-    // Step 2: Extract created/reinforced node IDs
     let mut new_node_ids = Vec::new();
     if let Some(node_id) = ingest_res.get("nodeId").and_then(Value::as_str) {
         new_node_ids.push(node_id.to_string());
@@ -859,7 +734,6 @@ pub async fn execute_with_authority(
         }
     }
 
-    // Record self-verifying BLAKE3 AST symbol / line CodeAnchors in Strata when repo_dir exists.
     let mut captured_any_anchors = false;
     if let Some(repo_root) = repo_dir_opt
         && Path::new(repo_root).is_dir()
@@ -872,9 +746,9 @@ pub async fn execute_with_authority(
                 if safe_existing_repo_file(root_path, &draft.file_path).is_none() {
                     continue;
                 }
-                let mut anchor = vestige_core::codebase::capture_anchor(nid, root_path, draft);
+                let mut anchor = capture_anchor(nid, root_path, draft);
                 if anchor.is_verifiable() {
-                    anchor.last_status = Some(vestige_core::codebase::AnchorStatus::Verified);
+                    anchor.last_status = Some(AnchorStatus::Verified);
                     anchor.last_verified_at = Some(anchor.captured_at);
                     captured_anchors.push(anchor);
                 }
@@ -886,7 +760,6 @@ pub async fn execute_with_authority(
         }
     }
 
-    // Step 2A: First-class `supersedes` and `closes` execution.
     let mut explicitly_superseded_ids: Vec<String> = Vec::new();
     let mut explicitly_closed_ids: Vec<String> = Vec::new();
     if let Some(primary_new_id) = new_node_ids.first() {
@@ -897,7 +770,7 @@ pub async fn execute_with_authority(
             if !captured_any_anchors {
                 let prior_anchors = storage.code_anchors_for_node(old_id).unwrap_or_default();
                 if !prior_anchors.is_empty() {
-                    let migrated: Vec<vestige_core::codebase::CodeAnchor> = prior_anchors
+                    let migrated: Vec<CodeAnchor> = prior_anchors
                         .into_iter()
                         .enumerate()
                         .map(|(idx, mut a)| {
@@ -916,7 +789,7 @@ pub async fn execute_with_authority(
             }
         }
         for close_id in &closes_ids {
-            if let Ok(Some(_intent)) = storage.get_intention(close_id)
+            if let Ok(Some(_)) = storage.get_intention(close_id)
                 && storage
                     .update_intention_status(close_id, "fulfilled")
                     .is_ok()
@@ -928,12 +801,6 @@ pub async fn execute_with_authority(
         }
     }
 
-    // Step 2B: Strata Intake Compiler — compile exclusive slots, chiral bindings,
-    // verified auto-supersession, BLAKE3 file Anchor Watch, native 9h Synaptic Capture,
-    // and incremental ZSet delta updates automatically on every save.
-    let scope_for_intake = parsed.scope.as_deref().unwrap_or("user");
-    let explicit_files_for_intake = parsed.files.clone().unwrap_or_default();
-    let repo_for_intake = fence_base_dir(&raw_args, &parsed);
     let now_ms = Utc::now().timestamp_millis();
     let mut compiled_rule_ids: Vec<String> = Vec::new();
     let mut intake_reports = Vec::new();
@@ -972,7 +839,7 @@ pub async fn execute_with_authority(
                     snoozed_until: None,
                     source_type: "remember".to_string(),
                     source_data: node.source.clone(),
-                    scope: Some(scope_for_intake.to_string()),
+                    scope: Some(scope.to_string()),
                 };
                 let _ = storage.save_intention(&intent_rec);
             }
@@ -985,14 +852,12 @@ pub async fn execute_with_authority(
                     &node.content,
                     &node.node_type,
                     &node.tags,
-                    scope_for_intake,
+                    scope,
                     now_ms,
                 )
             {
                 for rule in compiled {
-                    if !compiled_rule_ids.contains(&rule.rule_id) {
-                        compiled_rule_ids.push(rule.rule_id);
-                    }
+                    push_unique(&mut compiled_rule_ids, rule.rule_id);
                 }
             }
             let report = crate::cognitive_kernel::compile_ingest_write(
@@ -1002,8 +867,8 @@ pub async fn execute_with_authority(
                     content: &node.content,
                     node_type: &node.node_type,
                     tags: &node.tags,
-                    scope: scope_for_intake,
-                    repo_path: repo_for_intake,
+                    scope,
+                    repo_path: repo_dir_opt,
                     files: &explicit_files_for_intake,
                 },
             );
@@ -1015,20 +880,12 @@ pub async fn execute_with_authority(
                 }));
             }
             for hold in &report.conflict_holds {
-                if !all_conflict_holds.contains(hold) {
-                    all_conflict_holds.push(hold.clone());
-                }
+                push_unique(&mut all_conflict_holds, hold.clone());
             }
-            intake_reports.push(json!({
-                "nodeId": nid,
-                "report": report,
-            }));
+            intake_reports.push(json!({ "nodeId": nid, "report": report }));
         }
     }
 
-    // The native planner is bounded. Keep all retrieval tags, but skip scans
-    // whose trigger cannot produce a change; never trim identities to fit.
-    let scope = parsed.scope.as_deref().unwrap_or("user");
     let mut backfill_skipped = 0;
     let mut backfill_errors = Vec::new();
     for nid in &new_node_ids {
@@ -1040,13 +897,14 @@ pub async fn execute_with_authority(
             backfill_skipped += 1;
             continue;
         }
-        // Automatic receipts consume trigger/target pairs, so this manual
-        // fallback cannot apply the same pair twice.
         if let Err(error) = tools::backfill::execute(
             storage,
             Some(json!({
-                "action": "run", "trigger_id": nid, "scope": scope,
-                "manual": true, "scan_limit": 500,
+                "action": "run",
+                "trigger_id": nid,
+                "scope": scope,
+                "manual": true,
+                "scan_limit": 500,
             })),
         )
         .await
@@ -1054,27 +912,27 @@ pub async fn execute_with_authority(
             backfill_errors.push(json!({"trigger_id": nid, "error": error}));
         }
     }
-    // Include automatic and manual deltas for this admission, with native
-    // receipt IDs so clients can deduplicate without inferring scores.
     let backfill_receipts: Vec<_> = storage
         .salience_receipts()
         .map_err(|e| e.to_string())?
         .into_iter()
         .filter(|row| {
-            row["trigger_id"]
-                .as_str()
+            row.get("trigger_id")
+                .and_then(Value::as_str)
                 .is_some_and(|id| new_node_ids.iter().any(|n| n == id))
         })
         .collect();
     let mut backfilled_handles: Vec<_> = backfill_receipts
         .iter()
-        .filter_map(|row| row["memory_id"].as_str().map(str::to_owned))
+        .filter_map(|row| {
+            row.get("memory_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .collect();
     backfilled_handles.sort();
     backfilled_handles.dedup();
 
-    // Step 4: If tagged "pinned", re-compile the rule fence. A relative path
-    // without `root` is refused by `project`, so the directory is resolved here.
     let has_pinned = parsed
         .tags
         .as_ref()
@@ -1083,22 +941,18 @@ pub async fn execute_with_authority(
     let mut recompiled_fence_error: Option<String> = None;
     if has_pinned {
         let (path, root) = fence_projection_target(&raw_args, &parsed);
-        let mut request = json!({
-            "action": "write",
-            "path": path,
-            "confirm": true,
-        });
+        let mut request = json!({ "action": "write", "path": path, "confirm": true });
         if let Some(obj) = request.as_object_mut() {
             if let Some(root) = root {
                 obj.insert("root".to_string(), json!(root));
             }
-            if let Some(scope) = parsed
+            if let Some(s) = parsed
                 .scope
                 .as_deref()
                 .map(str::trim)
-                .filter(|scope| !scope.is_empty())
+                .filter(|s| !s.is_empty())
             {
-                obj.insert("scope".to_string(), json!(scope));
+                obj.insert("scope".to_string(), json!(s));
             }
         }
         match tools::project::execute(storage, Some(request)).await {
@@ -1107,11 +961,7 @@ pub async fn execute_with_authority(
         }
     }
 
-    // Standing policies become active intention-graph nodes. The memory
-    // write already committed; a graph refusal is reported, not fatal.
     let standing_policies = register_standing_policies(storage, scope, &raw_args);
-
-    // Wave 14M (#774): Birth Certificate computed pre-rule-compilation above.
     let birth_cert_json = match prov_outcome {
         strata::gate::ProvenanceOutcome::Admitted(cert) => json!({
             "status": "admitted",
@@ -1132,7 +982,6 @@ pub async fn execute_with_authority(
         }),
     };
 
-    // Step 6: Format upgraded response
     let mut response = ingest_res;
     if let Some(obj) = response.as_object_mut() {
         obj.insert("birth_certificate".to_string(), birth_cert_json);
@@ -1201,53 +1050,82 @@ pub async fn execute_with_authority(
     Ok(response)
 }
 
-// hardcode-scan: protocol (file extensions for source/config path:line anchor extraction)
-const CODE_EXTS: &[&str] = &[
-    ".rs", ".ts", ".tsx", ".js", ".mjs", ".jsx", ".svelte", ".py", ".go", ".c", ".h", ".cpp",
-    ".java", ".toml", ".json", ".sql", ".sh", ".md", ".yaml", ".yml",
-];
+fn embed_item_rationale(item: &mut Value, batch_fallback_src: &str) {
+    let item_content = item
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Ok(dw) = DecisionWhy::validate_required(item, &item_content)
+        && let Some(item_obj) = item.as_object_mut()
+    {
+        item_obj.insert(
+            "content".to_string(),
+            Value::String(dw.embed_into_content(&item_content)),
+        );
+        ensure_json_tags(item_obj, dw.index_tags());
+    } else if let Some((mut src_txt, ev_txt, imp_txt)) =
+        extract_research_why_fields(item, &item_content)
+        && let Some(item_obj) = item.as_object_mut()
+    {
+        if src_txt.is_empty() && !batch_fallback_src.is_empty() {
+            src_txt = batch_fallback_src.to_string();
+        }
+        if src_txt.is_empty() || ev_txt.is_empty() || imp_txt.is_empty() {
+            return;
+        }
+        if item_obj
+            .get("source")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            item_obj.insert("source".to_string(), Value::String(src_txt.clone()));
+        }
+        item_obj.insert(
+            "content".to_string(),
+            Value::String(embed_research_why(
+                &item_content,
+                &src_txt,
+                &ev_txt,
+                &imp_txt,
+            )),
+        );
+        ensure_json_tags(item_obj, [HAS_RESEARCH_WHY_TAG]);
+    }
+}
 
 fn normalize_file_anchor(raw: &str) -> String {
     let trimmed = raw.trim().replace('\\', "/");
     let without_dot = trimmed.strip_prefix("./").unwrap_or(&trimmed);
     let before_sym = without_dot.split("::").next().unwrap_or(without_dot);
-    let draft = vestige_core::codebase::AnchorDraft::parse(before_sym);
-    draft.file_path.trim().to_string()
+    AnchorDraft::parse(before_sym).file_path.trim().to_string()
+}
+
+fn normalize_obj_node_type(obj: &mut Map<String, Value>, prefix: &str) -> Result<(), String> {
+    let nt = obj
+        .get("node_type")
+        .or_else(|| obj.get("nodeType"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if let Some(nt) = nt {
+        if !ALLOWED_NODE_TYPES.contains(&nt.as_str()) {
+            return Err(format!(
+                "INVALID_NODE_TYPE: {prefix}unsupported node_type '{nt}'; allowed: {ALLOWED_NODE_TYPES:?}"
+            ));
+        }
+        obj.remove("nodeType");
+        obj.insert("node_type".to_string(), Value::String(nt));
+    }
+    Ok(())
 }
 
 fn normalize_and_validate_node_types(raw: &mut Value) -> Result<(), String> {
     if let Some(obj) = raw.as_object_mut() {
-        let top_nt = obj
-            .get("node_type")
-            .or_else(|| obj.get("nodeType"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
-        if let Some(nt) = top_nt {
-            if !ALLOWED_NODE_TYPES.contains(&nt.as_str()) {
-                return Err(format!(
-                    "INVALID_NODE_TYPE: unsupported node_type '{nt}'; allowed: {ALLOWED_NODE_TYPES:?}"
-                ));
-            }
-            obj.remove("nodeType");
-            obj.insert("node_type".to_string(), Value::String(nt));
-        }
+        normalize_obj_node_type(obj, "")?;
         if let Some(items) = obj.get_mut("items").and_then(Value::as_array_mut) {
             for (idx, item) in items.iter_mut().enumerate() {
                 if let Some(iobj) = item.as_object_mut() {
-                    let int_opt = iobj
-                        .get("node_type")
-                        .or_else(|| iobj.get("nodeType"))
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase());
-                    if let Some(nt) = int_opt {
-                        if !ALLOWED_NODE_TYPES.contains(&nt.as_str()) {
-                            return Err(format!(
-                                "INVALID_NODE_TYPE: [item #{idx}] unsupported node_type '{nt}'; allowed: {ALLOWED_NODE_TYPES:?}"
-                            ));
-                        }
-                        iobj.remove("nodeType");
-                        iobj.insert("node_type".to_string(), Value::String(nt));
-                    }
+                    normalize_obj_node_type(iobj, &format!("[item #{idx}] "))?;
                 }
             }
         }
@@ -1260,49 +1138,45 @@ fn normalize_raw_links_and_collect(
     supersedes_ids: &mut Vec<String>,
     closes_ids: &mut Vec<String>,
 ) {
-    let Some(obj) = raw.as_object_mut() else {
+    let Some(links_arr) = raw
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("links"))
+        .and_then(Value::as_array_mut)
+    else {
         return;
     };
-    if let Some(links_arr) = obj.get_mut("links").and_then(Value::as_array_mut) {
-        for elem in links_arr.iter_mut() {
-            if let Some(s) = elem.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                *elem = json!({ "kind": "derived_from", "to": s });
-            } else if let Some(kind) = elem.get("kind").and_then(Value::as_str)
-                && let Some(to) = elem.get("to").and_then(Value::as_str).map(str::trim)
-                && !to.is_empty()
-            {
-                if kind == "supersedes" && !supersedes_ids.iter().any(|x| x == to) {
-                    supersedes_ids.push(to.to_string());
-                } else if kind == "closes" && !closes_ids.iter().any(|x| x == to) {
-                    closes_ids.push(to.to_string());
-                }
+    for elem in links_arr {
+        if let Some(s) = elem.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            *elem = json!({ "kind": "derived_from", "to": s });
+        } else if let Some(kind) = elem.get("kind").and_then(Value::as_str)
+            && let Some(to) = elem.get("to").and_then(Value::as_str).map(str::trim)
+            && !to.is_empty()
+        {
+            if kind == "supersedes" {
+                push_unique(supersedes_ids, to.to_string());
+            } else if kind == "closes" {
+                push_unique(closes_ids, to.to_string());
             }
         }
     }
 }
 
+fn has_item_force_flag(v: &Value) -> bool {
+    v.get("forceCreate").and_then(Value::as_bool) == Some(true)
+        || v.get("force_create").and_then(Value::as_bool) == Some(true)
+}
+
 fn has_force_create_flag(raw: &Value) -> bool {
-    if raw.get("forceCreate").and_then(Value::as_bool) == Some(true)
-        || raw.get("force_create").and_then(Value::as_bool) == Some(true)
-    {
-        return true;
-    }
-    if raw
-        .get("batchMergePolicy")
-        .or_else(|| raw.get("batch_merge_policy"))
-        .and_then(Value::as_str)
-        == Some("force_create")
-    {
-        return true;
-    }
-    raw.get("items")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                item.get("forceCreate").and_then(Value::as_bool) == Some(true)
-                    || item.get("force_create").and_then(Value::as_bool) == Some(true)
-            })
-        })
+    has_item_force_flag(raw)
+        || raw
+            .get("batchMergePolicy")
+            .or_else(|| raw.get("batch_merge_policy"))
+            .and_then(Value::as_str)
+            == Some("force_create")
+        || raw
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(has_item_force_flag))
 }
 
 fn is_substantive_tag(tag: &str) -> bool {
@@ -1311,40 +1185,26 @@ fn is_substantive_tag(tag: &str) -> bool {
 
 fn is_substantive_research_clause(s: &str, min_alnum_chars: usize, min_alnum_words: usize) -> bool {
     let trimmed = s.trim();
-    let alnum_chars = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
-    if alnum_chars < min_alnum_chars {
-        return false;
-    }
-    trimmed
-        .split_whitespace()
-        .filter(|w| w.chars().any(char::is_alphanumeric))
-        .count()
-        >= min_alnum_words
+    trimmed.chars().filter(|c| c.is_alphanumeric()).count() >= min_alnum_chars
+        && trimmed
+            .split_whitespace()
+            .filter(|w| w.chars().any(char::is_alphanumeric))
+            .count()
+            >= min_alnum_words
 }
 
 fn extract_research_why_fields(raw: &Value, content: &str) -> Option<(String, String, String)> {
-    let mut src = raw
-        .get("source_url")
-        .or_else(|| raw.get("sourceUrl"))
-        .or_else(|| raw.get("source"))
-        .and_then(Value::as_str)
+    let mut src = first_trimmed_str(raw, &["source_url", "sourceUrl", "source"])
         .unwrap_or("")
-        .trim()
         .to_string();
-    let mut ev = raw
-        .get("evidence")
-        .and_then(Value::as_str)
+    let mut ev = first_trimmed_str(raw, &["evidence"])
         .unwrap_or("")
-        .trim()
         .to_string();
-    let mut imp = raw
-        .get("implication")
-        .and_then(Value::as_str)
+    let mut imp = first_trimmed_str(raw, &["implication"])
         .unwrap_or("")
-        .trim()
         .to_string();
-    if let Some(idx) = content.find(RESEARCH_WHY_HEADER) {
-        for line in content[idx + RESEARCH_WHY_HEADER.len()..].lines() {
+    if let Some((_, after)) = content.split_once(RESEARCH_WHY_HEADER) {
+        for line in after.lines() {
             let t = line.trim();
             if src.is_empty()
                 && let Some(v) = t.strip_prefix("Source:")
@@ -1361,11 +1221,7 @@ fn extract_research_why_fields(raw: &Value, content: &str) -> Option<(String, St
             }
         }
     }
-    if ev.is_empty() && imp.is_empty() {
-        None
-    } else {
-        Some((src, ev, imp))
-    }
+    (!ev.is_empty() || !imp.is_empty()).then_some((src, ev, imp))
 }
 
 fn embed_research_why(
@@ -1375,10 +1231,9 @@ fn embed_research_why(
     implication: &str,
 ) -> String {
     let stripped_storage: String;
-    let prefix = match base_content.find(RESEARCH_WHY_HEADER) {
-        Some(idx) => {
-            let before = base_content[..idx].trim_end();
-            let after_hdr = &base_content[idx + RESEARCH_WHY_HEADER.len()..];
+    let prefix = match base_content.split_once(RESEARCH_WHY_HEADER) {
+        Some((before_raw, after_hdr)) => {
+            let before = before_raw.trim_end();
             let mut trailing = Vec::new();
             let mut past_fields = false;
             for line in after_hdr.lines() {
@@ -1451,14 +1306,9 @@ fn enforce_non_code_completeness(
             .get("content")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let must_have_dw = !is_control_plane
-            && (matches!(
-                nt,
-                "decision" | "pattern" | "rule" | "lesson" | "correction"
-            ) || supersedes_requires_decision_why);
-        if must_have_dw
-            && let Err(missing_why) =
-                vestige_core::codebase::DecisionWhy::validate_required(item_val, content)
+        let must_have_dw =
+            !is_control_plane && (requires_dw_node_type(nt) || supersedes_requires_decision_why);
+        if must_have_dw && let Err(missing_why) = DecisionWhy::validate_required(item_val, content)
         {
             for code in missing_why {
                 violations.push(format!(
@@ -1484,9 +1334,7 @@ fn enforce_non_code_completeness(
                 "{label}MISSING_TAGS: pass non-empty `tags: [\"...\"]` (at least 2 alphanumeric chars) for deterministic handle recall."
             ));
         }
-        if !must_have_dw
-            && vestige_core::codebase::DecisionWhy::validate_required(item_val, content).is_err()
-        {
+        if !must_have_dw && DecisionWhy::validate_required(item_val, content).is_err() {
             let (src_txt, ev_txt, imp_txt) =
                 extract_research_why_fields(item_val, content).unwrap_or_default();
             let eff_src = if src_txt.is_empty() {
@@ -1525,9 +1373,8 @@ fn enforce_non_code_completeness(
                 .get("node_type")
                 .and_then(Value::as_str)
                 .unwrap_or(top_nt);
-            let label = format!("[item #{idx}] ");
             validate_one(
-                &label,
+                &format!("[item #{idx}] "),
                 item,
                 item_nt,
                 parsed.tags.as_deref(),
@@ -1557,11 +1404,12 @@ fn enforce_non_code_completeness(
     }
 }
 
+fn is_hex_sha_prefix(s: &str) -> bool {
+    s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn is_machine_receipt(raw: &Value, parsed: &RememberArgs, is_control_plane: bool) -> bool {
-    if !is_control_plane || raw.get("items").is_some() {
-        return false;
-    }
-    if effective_node_type(raw) != "event" {
+    if !is_control_plane || raw.get("items").is_some() || effective_node_type(raw) != "event" {
         return false;
     }
     let source = raw.get("source").and_then(Value::as_str).unwrap_or("");
@@ -1570,52 +1418,49 @@ fn is_machine_receipt(raw: &Value, parsed: &RememberArgs, is_control_plane: bool
             t == crate::commit_receipt::AUTO_TAG || t == crate::commit_receipt::RECEIPT_TAG
         })
     });
-    if has_commit_receipt_tag || source.starts_with("vestige hook post-commit") {
-        let Some(repo_dir) = fence_base_dir(raw, parsed) else {
-            return false;
-        };
-        if !Path::new(repo_dir).is_dir() {
-            return false;
-        }
-        let sha_from_source = source
-            .strip_prefix("vestige hook post-commit")
-            .map(str::trim)
-            .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-        let sha_from_tag = parsed.tags.as_ref().and_then(|tags| {
-            tags.iter()
-                .filter_map(|t| t.strip_prefix("commit:"))
-                .find(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        });
-        let Some(sha) = sha_from_source.or(sha_from_tag) else {
-            return false;
-        };
-        let verified_commit = std::process::Command::new("git")
-            .args([
-                "-C",
-                repo_dir,
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{sha}^{{commit}}"),
-            ])
-            .output()
-            .is_ok_and(|out| out.status.success());
-        if !verified_commit {
-            return false;
-        }
-        let content_str = raw.get("content").and_then(Value::as_str).unwrap_or("");
-        return std::process::Command::new("git")
-            .args(["-C", repo_dir, "show", "-s", "--format=%s", sha])
-            .output()
-            .ok()
-            .and_then(|out| {
-                out.status
-                    .success()
-                    .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            })
-            .is_some_and(|subj| !subj.is_empty() && content_str.contains(&subj));
+    if !has_commit_receipt_tag && !source.starts_with("vestige hook post-commit") {
+        return false;
     }
-    false
+    let Some(repo_dir) = fence_base_dir(raw, parsed).filter(|d| Path::new(d).is_dir()) else {
+        return false;
+    };
+    let sha_from_source = source
+        .strip_prefix("vestige hook post-commit")
+        .map(str::trim)
+        .filter(|s| is_hex_sha_prefix(s));
+    let sha_from_tag = parsed.tags.as_ref().and_then(|tags| {
+        tags.iter()
+            .filter_map(|t| t.strip_prefix("commit:"))
+            .find(|s| is_hex_sha_prefix(s))
+    });
+    let Some(sha) = sha_from_source.or(sha_from_tag) else {
+        return false;
+    };
+    let verified_commit = ProcessCommand::new("git")
+        .args([
+            "-C",
+            repo_dir,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{sha}^{{commit}}"),
+        ])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !verified_commit {
+        return false;
+    }
+    let content_str = raw.get("content").and_then(Value::as_str).unwrap_or("");
+    ProcessCommand::new("git")
+        .args(["-C", repo_dir, "show", "-s", "--format=%s", sha])
+        .output()
+        .ok()
+        .and_then(|out| {
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        })
+        .is_some_and(|subj| !subj.is_empty() && content_str.contains(&subj))
 }
 
 fn split_path_candidates(text: &str) -> impl Iterator<Item = &str> {
@@ -1640,12 +1485,7 @@ fn token_is_source_file(raw: &str) -> bool {
         .split('#')
         .next()
         .unwrap_or(cleaned);
-    let lower = candidate.to_ascii_lowercase();
-    CODE_EXTS.iter().any(|ext| {
-        lower
-            .strip_suffix(ext)
-            .is_some_and(|stem| stem.bytes().any(|b| b.is_ascii_alphanumeric()))
-    })
+    has_code_ext(&candidate.to_ascii_lowercase())
 }
 
 fn content_mentions_source_file(content: &str) -> bool {
@@ -1667,82 +1507,56 @@ fn has_engineering_tag(tag: &str) -> bool {
         || tag == "git-commit"
 }
 
+fn value_has_code_signal(v: &Value, check_repo_path_key: bool) -> bool {
+    (check_repo_path_key && v.get("repo_path").is_some())
+        || v.get("repoPath").is_some()
+        || v.get("files")
+            .and_then(Value::as_array)
+            .is_some_and(|f| !f.is_empty())
+        || v.get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|ts| ts.iter().filter_map(Value::as_str).any(has_engineering_tag))
+        || v.get("node_type")
+            .or_else(|| v.get("nodeType"))
+            .and_then(Value::as_str)
+            .is_some_and(|nt| {
+                matches!(
+                    nt.trim().to_ascii_lowercase().as_str(),
+                    "decision" | "pattern"
+                )
+            })
+        || v.get("content")
+            .and_then(Value::as_str)
+            .is_some_and(content_mentions_source_file)
+}
+
 fn requires_causal_completeness(raw: &Value, parsed: &RememberArgs) -> bool {
-    if parsed.repo_path.is_some()
-        || raw.get("repoPath").is_some()
+    parsed.repo_path.is_some()
         || raw.get("cwd").is_some()
         || parsed.files.as_ref().is_some_and(|f| !f.is_empty())
-    {
-        return true;
-    }
-    if matches!(effective_node_type(raw), "decision" | "pattern") {
-        return true;
-    }
-    if parsed
-        .tags
-        .as_ref()
-        .is_some_and(|tags| tags.iter().any(|t| has_engineering_tag(t)))
-    {
-        return true;
-    }
-    if raw
-        .get("content")
-        .and_then(Value::as_str)
-        .is_some_and(content_mentions_source_file)
-    {
-        return true;
-    }
-    raw.get("items")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                item.get("repo_path").is_some()
-                    || item.get("repoPath").is_some()
-                    || item
-                        .get("files")
-                        .and_then(Value::as_array)
-                        .is_some_and(|f| !f.is_empty())
-                    || item
-                        .get("tags")
-                        .and_then(Value::as_array)
-                        .is_some_and(|ts| {
-                            ts.iter().filter_map(Value::as_str).any(has_engineering_tag)
-                        })
-                    || item
-                        .get("node_type")
-                        .or_else(|| item.get("nodeType"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|nt| {
-                            let low = nt.trim().to_ascii_lowercase();
-                            matches!(low.as_str(), "decision" | "pattern")
-                        })
-                    || item
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .is_some_and(content_mentions_source_file)
-            })
-        })
+        || parsed
+            .tags
+            .as_ref()
+            .is_some_and(|tags| tags.iter().any(|t| has_engineering_tag(t)))
+        || value_has_code_signal(raw, false)
+        || raw
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(|item| value_has_code_signal(item, true)))
 }
 
 fn explicit_repo_dir<'a>(raw: &'a Value, parsed: &'a RememberArgs) -> Option<&'a str> {
-    let from_raw = |key: &str| {
-        raw.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-    };
     parsed
         .repo_path
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .or_else(|| from_raw("repo_path"))
-        .or_else(|| from_raw("repoPath"))
+        .or_else(|| first_trimmed_str(raw, &["repo_path", "repoPath"]))
 }
 
 fn is_git_worktree(dir: &str) -> bool {
     Path::new(dir).join(".git").exists()
-        || std::process::Command::new("git")
+        || ProcessCommand::new("git")
             .args(["-C", dir, "rev-parse", "--is-inside-work-tree"])
             .output()
             .is_ok_and(|out| out.status.success())
@@ -1763,11 +1577,10 @@ fn file_exists_in_repo(repo_dir: &str, rel_path: &str) -> bool {
     if has_unsafe_rel_components(rel_path) {
         return false;
     }
-    let base = Path::new(repo_dir);
-    if safe_existing_repo_file(base, rel_path).is_some() {
+    if safe_existing_repo_file(Path::new(repo_dir), rel_path).is_some() {
         return true;
     }
-    std::process::Command::new("git")
+    ProcessCommand::new("git")
         .args([
             "-C",
             repo_dir,
@@ -1784,25 +1597,40 @@ fn has_explicit_causal_link(raw: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|arr| {
             arr.iter().any(|item| {
-                let kind_ok = item.get("kind").and_then(Value::as_str).is_some_and(|k| {
+                item.get("kind").and_then(Value::as_str).is_some_and(|k| {
                     matches!(
                         k,
                         "derived_from" | "evidence_of" | "closes" | "supersedes" | "reopened"
                     )
-                });
-                let to_ok = item
+                }) && item
                     .get("to")
                     .and_then(Value::as_str)
-                    .is_some_and(|t| !t.trim().is_empty());
-                kind_ok && to_ok
+                    .is_some_and(|t| !t.trim().is_empty())
             })
         })
+}
+
+fn decision_why_detail(code: &str) -> &'static str {
+    match code {
+        "MISSING_DECISION_WHY_ROOT_CAUSE" => {
+            "pass `decision_why.root_cause` (multi-word explanation, >= 8 alphanumeric chars) naming the concrete failure, bug, or constraint."
+        }
+        "MISSING_DECISION_WHY_INVARIANT" => {
+            "pass `decision_why.invariant` (multi-word explanation, >= 8 alphanumeric chars) stating the non-negotiable condition future edits must preserve."
+        }
+        "MISSING_DECISION_WHY_REJECTED_ALTERNATIVES" => {
+            "pass `decision_why.rejected_alternatives` (`[{\"alternative\": \"`bad_fn`\", \"why_rejected\": \"concrete multi-word failure reason\"}]`) with a concrete code identifier and failure reason."
+        }
+        "MISSING_DECISION_WHY_VERIFICATION" => {
+            "pass `decision_why.verification` naming the exact test, command, or receipt proving the invariant holds."
+        }
+        _ => "complete all structured Decision-Why fields.",
+    }
 }
 
 fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), String> {
     let mut violations: Vec<String> = Vec::new();
 
-    // 1. Existing git repository root directory (`repo_path`)
     let valid_repo = match ctx.repo_dir {
         Some(dir) if Path::new(dir).is_dir() && is_git_worktree(dir) => Some(dir),
         Some(dir) if Path::new(dir).is_dir() => {
@@ -1826,7 +1654,6 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
         }
     };
 
-    // 2. Explicit, non-empty, verified repo-relative `files=[...]`
     let normalized_files: Vec<String> = ctx
         .parsed
         .files
@@ -1848,8 +1675,7 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
                 let is_abs = has_unsafe_rel_components(f)
                     || Path::new(f).is_absolute()
                     || f.as_bytes().get(1).copied() == Some(b':');
-                let has_structure = f.contains('/') || token_is_source_file(f);
-                is_abs || !has_structure
+                is_abs || !(f.contains('/') || token_is_source_file(f))
             })
             .map(String::as_str)
             .collect();
@@ -1872,10 +1698,8 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
         }
     }
 
-    // 3. Exact `path/to/file.ext:line` frames inside `content` (or per batch item), line-range verified against disk
     let is_batch = ctx.raw.get("items").and_then(Value::as_array).is_some();
     let top_content = ctx.raw.get("content").and_then(Value::as_str).unwrap_or("");
-    let top_spans = extract_inline_file_spans(top_content);
     let check_spans_on_disk = |spans: &[(String, u32, u32)],
                                label: &str,
                                violations: &mut Vec<String>| {
@@ -1889,16 +1713,13 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
                         u32::try_from(text.lines().count().max(1)).unwrap_or(u32::MAX);
                     if *end_line > total_lines {
                         violations.push(format!(
-                            "{label}OUT_OF_RANGE_LINE_ANCHOR: `{rel_path}:{end_line}` exceeds file length ({total_lines} lines)."
-                        ));
+                                "{label}OUT_OF_RANGE_LINE_ANCHOR: `{rel_path}:{end_line}` exceeds file length ({total_lines} lines)."
+                            ));
                     }
                 }
             }
         }
     };
-    let has_non_doc_file = normalized_files
-        .iter()
-        .any(|f| !f.to_ascii_lowercase().ends_with(".md"));
 
     if !is_batch {
         if ctx.extracted_file_anchors.is_empty() {
@@ -1907,7 +1728,11 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
                     .to_string(),
             );
         } else {
+            let top_spans = extract_inline_file_spans(top_content);
             check_spans_on_disk(&top_spans, "", &mut violations);
+            let has_non_doc_file = normalized_files
+                .iter()
+                .any(|f| !f.to_ascii_lowercase().ends_with(".md"));
             if has_non_doc_file
                 && ctx
                     .extracted_file_anchors
@@ -1935,7 +1760,6 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
         }
     }
 
-    // 4. Explicit substantive domain/handle tags (`tags=[...]`, >= 2 alphanumeric chars)
     let caller_tags = ctx
         .parsed
         .tags
@@ -1951,7 +1775,6 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
         );
     }
 
-    // 5. Traversable upstream causal lineage (`links` / `supersedes` / `closes` OR Strata HEAD commit receipt)
     if !has_explicit_causal_link(ctx.raw)
         && !ctx.has_supersedes_or_closes
         && ctx.auto_linked_head_receipt.is_none()
@@ -1959,7 +1782,7 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
         let head_hint = match ctx.head_lineage {
             Some((sha, None)) => format!(
                 " (HEAD `{}` has no Strata commit receipt yet — run `vestige init --git-hooks`)",
-                &sha[..sha.len().min(7)]
+                short_sha(sha)
             ),
             _ => String::new(),
         };
@@ -1968,40 +1791,21 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
         ));
     }
 
-    // 6. Mandatory Decision-Why rationale
-    let decision_why_detail = |code: &str| -> &'static str {
-        match code {
-            "MISSING_DECISION_WHY_ROOT_CAUSE" => {
-                "pass `decision_why.root_cause` (multi-word explanation, >= 8 alphanumeric chars) naming the concrete failure, bug, or constraint."
+    let check_dw =
+        |label: &str, val: &Value, content: &str, nt: &str, violations: &mut Vec<String>| {
+            if (!ctx.is_control_plane || requires_dw_node_type(nt))
+                && let Err(missing_why) = DecisionWhy::validate_required_ext(val, content, true)
+            {
+                for code in missing_why {
+                    violations.push(format!("{label}{code}: {}", decision_why_detail(code)));
+                }
             }
-            "MISSING_DECISION_WHY_INVARIANT" => {
-                "pass `decision_why.invariant` (multi-word explanation, >= 8 alphanumeric chars) stating the non-negotiable condition future edits must preserve."
-            }
-            "MISSING_DECISION_WHY_REJECTED_ALTERNATIVES" => {
-                "pass `decision_why.rejected_alternatives` (`[{\"alternative\": \"`bad_fn`\", \"why_rejected\": \"concrete multi-word failure reason\"}]`) with a concrete code identifier and failure reason."
-            }
-            "MISSING_DECISION_WHY_VERIFICATION" => {
-                "pass `decision_why.verification` naming the exact test, command, or receipt proving the invariant holds."
-            }
-            _ => "complete all structured Decision-Why fields.",
-        }
-    };
+        };
+
     let top_node_type = effective_node_type(ctx.raw);
-    let top_requires_dw = !ctx.is_control_plane
-        || matches!(
-            top_node_type,
-            "decision" | "pattern" | "rule" | "lesson" | "correction"
-        );
-    if !is_batch
-        && top_requires_dw
-        && let Err(missing_why) =
-            vestige_core::codebase::DecisionWhy::validate_required_ext(ctx.raw, top_content, true)
-    {
-        for code in missing_why {
-            violations.push(format!("{code}: {}", decision_why_detail(code)));
-        }
-    }
-    if let Some(items) = ctx.raw.get("items").and_then(Value::as_array) {
+    if !is_batch {
+        check_dw("", ctx.raw, top_content, top_node_type, &mut violations);
+    } else if let Some(items) = ctx.raw.get("items").and_then(Value::as_array) {
         if items.is_empty() {
             violations.push("EMPTY_BATCH_ITEMS: `items` array must not be empty.".to_string());
         }
@@ -2031,22 +1835,7 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
                     "{label}MISSING_TAGS: pass substantive `tags` (>= 2 alphanumeric chars) on each batch item."
                 ));
             }
-            let item_requires_dw = !ctx.is_control_plane
-                || matches!(
-                    item_nt,
-                    "decision" | "pattern" | "rule" | "lesson" | "correction"
-                );
-            if item_requires_dw
-                && let Err(missing_why) = vestige_core::codebase::DecisionWhy::validate_required_ext(
-                    item,
-                    item_content,
-                    true,
-                )
-            {
-                for code in missing_why {
-                    violations.push(format!("{label}{code}: {}", decision_why_detail(code)));
-                }
-            }
+            check_dw(&label, item, item_content, item_nt, &mut violations);
         }
     }
 
@@ -2061,7 +1850,6 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
     }
 }
 
-/// Extract exact repo-relative `(path, start_line, end_line)` code frames written in `content`.
 fn extract_inline_file_spans(content: &str) -> Vec<(String, u32, u32)> {
     let mut out: Vec<(String, u32, u32)> = Vec::new();
     for raw in split_path_candidates(content) {
@@ -2085,23 +1873,13 @@ fn extract_inline_file_spans(content: &str) -> Vec<(String, u32, u32)> {
             || path_part.is_empty()
             || path_part.contains("://")
             || has_unsafe_rel_components(path_part)
+            || !has_code_ext(&path_part.to_ascii_lowercase())
         {
             continue;
         }
-        let lower = path_part.to_ascii_lowercase();
-        if !CODE_EXTS.iter().any(|ext| {
-            lower
-                .strip_suffix(ext)
-                .is_some_and(|stem| stem.bytes().any(|b| b.is_ascii_alphanumeric()))
-        }) {
-            continue;
-        }
-        let normalized = path_part.replace('\\', "/");
-        if !out
-            .iter()
-            .any(|(p, s, e)| p == &normalized && *s == start_line && *e == end_line)
-        {
-            out.push((normalized, start_line, end_line));
+        let span = (path_part.replace('\\', "/"), start_line, end_line);
+        if !out.contains(&span) {
+            out.push(span);
             if out.len() >= 16 {
                 break;
             }
@@ -2110,17 +1888,14 @@ fn extract_inline_file_spans(content: &str) -> Vec<(String, u32, u32)> {
     out
 }
 
-/// Resolve `HEAD` SHA for `repo_dir` and look up its exact Strata commit receipt memory
-/// (`commit:<sha>` / `commit:<short7>`) for automatic `derived_from` lineage chaining.
 fn resolve_head_commit_lineage(
     storage: &Storage,
     repo_dir: &str,
 ) -> Option<(String, Option<String>)> {
-    let dir = Path::new(repo_dir);
-    if !dir.exists() {
+    if !Path::new(repo_dir).exists() {
         return None;
     }
-    let output = std::process::Command::new("git")
+    let output = ProcessCommand::new("git")
         .args(["-C", repo_dir, "rev-parse", "HEAD"])
         .output()
         .ok()?;
@@ -2131,15 +1906,15 @@ fn resolve_head_commit_lineage(
         .ok()?
         .trim()
         .to_ascii_lowercase();
-    if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_hex_sha_prefix(&sha) {
         return None;
     }
-    let short = &sha[..7];
     let mut ids = storage.resolve_handle(&format!("commit:{sha}")).ids;
     if ids.is_empty() {
-        ids = storage.resolve_handle(&format!("commit:{short}")).ids;
+        ids = storage
+            .resolve_handle(&format!("commit:{}", short_sha(&sha)))
+            .ids;
     }
-    // Prefer the machine commit receipt node over secondary memories tagged with the same commit.
     let receipt_id = ids
         .iter()
         .find(|id| {
@@ -2154,33 +1929,10 @@ fn resolve_head_commit_lineage(
     Some((sha, receipt_id))
 }
 
-/// Directory a pinned save should project into: an explicit `cwd` or
-/// `repo_path` when the caller gave one, otherwise the process working directory.
 fn fence_base_dir<'a>(raw: &'a Value, parsed: &'a RememberArgs) -> Option<&'a str> {
-    let from_raw = |key: &str| {
-        raw.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-    };
-    from_raw("cwd")
-        .or_else(|| {
-            parsed
-                .repo_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-        })
-        .or_else(|| from_raw("repo_path"))
-        .or_else(|| from_raw("repoPath"))
+    first_trimmed_str(raw, &["cwd"]).or_else(|| explicit_repo_dir(raw, parsed))
 }
 
-/// `(file name, root)` for the fence write.
-///
-/// An explicit base prefers `AGENTS.md` when that file is already there, and
-/// otherwise `CLAUDE.md` in the same directory. With no base, an existing
-/// `CLAUDE.md` in the process cwd wins, then an existing `AGENTS.md`, then
-/// `CLAUDE.md`.
 fn fence_projection_target(raw: &Value, parsed: &RememberArgs) -> (String, Option<String>) {
     if let Some(base) = fence_base_dir(raw, parsed) {
         let name = if Path::new(base).join("AGENTS.md").is_file() {
@@ -2192,12 +1944,10 @@ fn fence_projection_target(raw: &Value, parsed: &RememberArgs) -> (String, Optio
     }
     match std::env::current_dir() {
         Ok(dir) => {
-            let name = if dir.join("CLAUDE.md").is_file() {
+            let name = if dir.join("CLAUDE.md").is_file() || !dir.join("AGENTS.md").is_file() {
                 "CLAUDE.md"
-            } else if dir.join("AGENTS.md").is_file() {
-                "AGENTS.md"
             } else {
-                "CLAUDE.md"
+                "AGENTS.md"
             };
             (name.to_string(), Some(dir.display().to_string()))
         }
@@ -2208,8 +1958,8 @@ fn fence_projection_target(raw: &Value, parsed: &RememberArgs) -> (String, Optio
 fn policy_utterances(raw: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |text: &str| {
-        if utterance_is_standing_policy(text) && !out.iter().any(|seen| seen == text) {
-            out.push(text.to_string());
+        if utterance_is_standing_policy(text) {
+            push_unique(&mut out, text.to_string());
         }
     };
     if let Some(content) = raw.get("content").and_then(Value::as_str) {
@@ -2229,10 +1979,7 @@ fn policy_description(text: &str) -> String {
     const MAX_BYTES: usize = 8_192;
     let mut desc: String = text.trim().chars().filter(|c| !c.is_control()).collect();
     if desc.len() > MAX_BYTES {
-        desc.truncate(MAX_BYTES);
-        while !desc.is_char_boundary(desc.len()) {
-            desc.pop();
-        }
+        desc.truncate(desc.floor_char_boundary(MAX_BYTES));
     }
     desc
 }

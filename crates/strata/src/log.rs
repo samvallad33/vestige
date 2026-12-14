@@ -1,10 +1,4 @@
-//! The log engine: open/recovery, the fail-stop commit pipeline, group
-//! commit, sealing, reads, and tail verification.
-//!
-//! Locking model: `group` (batch queue, watermarks, seqs) and `files` (the
-//! active segment handle) are separate mutexes. The commit path NEVER holds
-//! `group` while acquiring `files` — the leader drops `group` before doing
-//! I/O — so there is no lock-order cycle anywhere.
+//! Log engine: open/recovery, fail-stop group-commit pipeline, sealing, reads, and verification.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -38,9 +32,7 @@ const HEAD_SIG_TMP: &str = "head.sig.tmp";
 /// Domain separator for [`ActiveHeadSig`] Ed25519 signatures over the unsealed active segment.
 pub const ACTIVE_HEAD_SIG_DOMAIN: &[u8] = b"vestige.strata.active-head.v1\0";
 
-/// Ed25519 signature over the current unsealed active segment head, written atomically
-/// to `head.sig` on every acked commit and segment roll. Closes the unsealed-tail gap
-/// so `strata-verify` checks a live Ed25519 signature even before `seal()` runs.
+/// Ed25519 signature over the current unsealed active segment head (`head.sig`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct ActiveHeadSig {
     pub segment_no: u32,
@@ -62,7 +54,7 @@ impl ActiveHeadSig {
         last_frame_hash: &[u8; 32],
         merkle_root: &[u8; 32],
     ) -> Vec<u8> {
-        let mut msg = Vec::with_capacity(ACTIVE_HEAD_SIG_DOMAIN.len() + 4 + 16 + 8 + 8 + 32 + 32);
+        let mut msg = Vec::with_capacity(ACTIVE_HEAD_SIG_DOMAIN.len() + 92);
         msg.extend_from_slice(ACTIVE_HEAD_SIG_DOMAIN);
         msg.extend_from_slice(&segment_no.to_le_bytes());
         msg.extend_from_slice(segment_id);
@@ -90,7 +82,6 @@ impl ActiveHeadSig {
             &last_frame_hash,
             &merkle_root,
         );
-        let signature = signing.sign(&msg).to_bytes();
         Self {
             segment_no,
             segment_id,
@@ -98,7 +89,7 @@ impl ActiveHeadSig {
             segment_frame_count,
             last_frame_hash,
             merkle_root,
-            signature,
+            signature: signing.sign(&msg).to_bytes(),
         }
     }
 
@@ -115,13 +106,7 @@ impl ActiveHeadSig {
         verifying.verify_strict(&msg, &sig).is_ok()
     }
 
-    /// Verify `head.sig` against an active segment's scanned frames, allowing
-    /// `0..=MAX_BATCH_FRAMES` durable hash-chained frames beyond `head.sig`
-    /// that survived a crash between `.seg` sync and `head.sig` rename.
-    ///
-    /// `prev_sealed` carries `(segment_no, segment_id, frame_count, merkle_root)`
-    /// for the immediately preceding sealed segment when `active_no > 0`, covering
-    /// a crash right after `seal()` created `active_no` before `head.sig` rolled.
+    /// Verify `head.sig` against an active segment's scanned frames (`0..=MAX_BATCH_FRAMES` delta).
     #[allow(
         clippy::too_many_arguments,
         reason = "active segment header and scanned tail invariants verified atomically"
@@ -141,6 +126,12 @@ impl ActiveHeadSig {
         if !self.verify_strict(verifying) {
             return Err("head.sig: Ed25519 signature does not match strata.key".into());
         }
+        let mismatch = |op: &str| {
+            format!(
+                "head.sig mismatch on active segment {active_no}: signed (seg={}, seq={}, frames={}) {op} on-disk (seg={active_no}, seq={total_frames}, frames={active_frame_count})",
+                self.segment_no, self.total_seq, self.segment_frame_count,
+            )
+        };
         if self.segment_no == active_no {
             if &self.segment_id != active_id {
                 return Err(format!(
@@ -148,34 +139,18 @@ impl ActiveHeadSig {
                 ));
             }
             if active_frame_count < self.segment_frame_count || total_frames < self.total_seq {
-                return Err(format!(
-                    "head.sig mismatch on active segment {active_no}: signed (seg={}, seq={}, frames={}) exceeds on-disk (seg={}, seq={}, frames={})",
-                    self.segment_no,
-                    self.total_seq,
-                    self.segment_frame_count,
-                    active_no,
-                    total_frames,
-                    active_frame_count,
-                ));
+                return Err(mismatch("exceeds"));
             }
             let seg_delta = active_frame_count - self.segment_frame_count;
             let total_delta = total_frames - self.total_seq;
             if seg_delta != total_delta || seg_delta > MAX_BATCH_FRAMES as u64 {
-                return Err(format!(
-                    "head.sig mismatch on active segment {active_no}: signed (seg={}, seq={}, frames={}) != on-disk (seg={}, seq={}, frames={})",
-                    self.segment_no,
-                    self.total_seq,
-                    self.segment_frame_count,
-                    active_no,
-                    total_frames,
-                    active_frame_count,
-                ));
+                return Err(mismatch("!="));
             }
             let signed_n = usize::try_from(self.segment_frame_count)
                 .map_err(|_| "head.sig segment_frame_count overflows usize".to_string())?;
-            let Some(prefix_leaves) = active_leaves.get(..signed_n) else {
-                return Err("head.sig prefix leaves out of bounds".into());
-            };
+            let prefix_leaves = active_leaves
+                .get(..signed_n)
+                .ok_or_else(|| "head.sig prefix leaves out of bounds".to_string())?;
             let expected_hash = if signed_n == 0 {
                 *active_header_hash
             } else {
@@ -184,8 +159,9 @@ impl ActiveHeadSig {
                     .copied()
                     .ok_or_else(|| "head.sig prefix frame_hashes out of bounds".to_string())?
             };
-            let prefix_root = format::merkle_root(prefix_leaves);
-            if self.last_frame_hash != expected_hash || self.merkle_root != prefix_root {
+            if self.last_frame_hash != expected_hash
+                || self.merkle_root != format::merkle_root(prefix_leaves)
+            {
                 return Err(format!(
                     "head.sig mismatch on active segment {active_no}: signed digest/merkle root does not match committed prefix of {signed_n} frame(s)"
                 ));
@@ -211,38 +187,26 @@ impl ActiveHeadSig {
                 return Ok(());
             }
         }
-        Err(format!(
-            "head.sig mismatch on active segment {active_no}: signed (seg={}, seq={}, frames={}) != on-disk (seg={}, seq={}, frames={})",
-            self.segment_no,
-            self.total_seq,
-            self.segment_frame_count,
-            active_no,
-            total_frames,
-            active_frame_count,
-        ))
+        Err(mismatch("!="))
     }
 }
 
-/// Read the active segment head signature `head.sig`, or `None` for legacy logs
-/// written before active-head signing. A corrupt file is [`StrataError::Corrupt`].
-pub fn read_active_head_sig(dir: &Path) -> Result<Option<ActiveHeadSig>, StrataError> {
-    match fs::read(dir.join(HEAD_SIG)) {
-        Ok(b) => {
-            let sig: ActiveHeadSig = borsh::from_slice(&b)
-                .map_err(|e| StrataError::Corrupt(format!("{HEAD_SIG}: {e}")))?;
-            Ok(Some(sig))
-        }
+fn read_borsh_opt<T: BorshDeserialize>(dir: &Path, name: &str) -> Result<Option<T>, StrataError> {
+    match fs::read(dir.join(name)) {
+        Ok(b) => borsh::from_slice(&b)
+            .map(Some)
+            .map_err(|e| StrataError::Corrupt(format!("{name}: {e}"))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
-fn stage_active_head_sig(dir: &Path, sig: &ActiveHeadSig) -> io::Result<()> {
-    let tmp = dir.join(HEAD_SIG_TMP);
+fn stage_borsh<T: BorshSerialize>(dir: &Path, tmp_name: &str, value: &T) -> io::Result<()> {
+    let tmp = dir.join(tmp_name);
     let staged = (|| {
         sync::guard_space(Site::HeadState)?;
         let mut f = File::create(&tmp)?;
-        f.write_all(&borsh::to_vec(sig)?)?;
+        f.write_all(&borsh::to_vec(value)?)?;
         sync::sync_file(&f, SyncPurpose::Metadata)
     })();
     if staged.is_err() {
@@ -251,40 +215,59 @@ fn stage_active_head_sig(dir: &Path, sig: &ActiveHeadSig) -> io::Result<()> {
     staged
 }
 
-fn publish_active_head_sig(dir: &Path) -> io::Result<()> {
-    fs::rename(dir.join(HEAD_SIG_TMP), dir.join(HEAD_SIG))?;
-    sync::sync_dir(dir)?;
-    Ok(())
+fn publish_staged(dir: &Path, tmp_name: &str, live_name: &str) -> io::Result<()> {
+    fs::rename(dir.join(tmp_name), dir.join(live_name))?;
+    sync::sync_dir(dir)
+}
+
+/// Read the active segment head signature `head.sig`, or `None` if absent.
+pub fn read_active_head_sig(dir: &Path) -> Result<Option<ActiveHeadSig>, StrataError> {
+    read_borsh_opt(dir, HEAD_SIG)
 }
 
 fn write_active_head_sig(dir: &Path, sig: &ActiveHeadSig) -> io::Result<()> {
-    stage_active_head_sig(dir, sig)?;
-    publish_active_head_sig(dir)
+    stage_borsh(dir, HEAD_SIG_TMP, sig)?;
+    publish_staged(dir, HEAD_SIG_TMP, HEAD_SIG)
+}
+
+#[derive(BorshSerialize, BorshDeserialize)]
+struct HeadState {
+    last_acked_seq: u64,
+}
+
+/// Read the recorded acked watermark in `dir`, or `None` when `head.state` is absent.
+pub fn read_head_state(dir: &Path) -> Result<Option<u64>, StrataError> {
+    Ok(read_borsh_opt::<HeadState>(dir, HEAD_STATE)?.map(|s| s.last_acked_seq))
+}
+
+pub(crate) fn write_head_state(dir: &Path, seq: u64) -> io::Result<()> {
+    stage_borsh(
+        dir,
+        HEAD_STATE_TMP,
+        &HeadState {
+            last_acked_seq: seq,
+        },
+    )?;
+    publish_staged(dir, HEAD_STATE_TMP, HEAD_STATE)
 }
 
 /// Acknowledgement for one durably committed frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeqAck {
-    /// Global sequence number of the acked frame (first frame in the log is 1).
     pub seq: u64,
-    /// blake3 of the frame's full wire encoding — the chain hash.
     pub frame_hash: [u8; 32],
 }
 
 /// Point-in-time snapshot of log state (advisory; never holds both locks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeadInfo {
-    /// Highest seq whose frame is synced, verified, and watermark-recorded.
     pub last_acked_seq: u64,
-    /// Seq that the next appended frame will receive.
     pub next_seq: u64,
     pub segment_no: u32,
     pub segment_id: [u8; 16],
     pub prev_segment_hash: [u8; 32],
     pub frames_in_segment: u64,
-    /// Total frames across all segments.
     pub frames_total: u64,
-    /// Chain hash of the last frame in the active segment (header hash if none).
     pub last_frame_hash: [u8; 32],
 }
 
@@ -295,8 +278,6 @@ pub struct SealInfo {
     pub segment_id: [u8; 16],
     pub frame_count: u64,
     pub merkle_root: [u8; 32],
-    /// blake3 over the sealed segment file (header..=trailer); equals the new
-    /// active segment's `prev_segment_hash`.
     pub segment_hash: [u8; 32],
 }
 
@@ -312,27 +293,21 @@ pub struct TrailerCheck {
 pub struct TailReport {
     pub segment_no: u32,
     pub frames_verified: u64,
-    /// Seq of the first frame in the active segment (empty segment: last_seq + 1).
     pub first_seq: u64,
-    /// Seq of the last frame in the active segment (0 when frames_total is 0).
     pub last_seq: u64,
     pub last_frame_hash: [u8; 32],
-    /// Present when the active segment file ends in a valid trailer
-    /// (a sealed segment that was never rolled — recovery rolls it).
     pub trailer: Option<TrailerCheck>,
 }
 
 /// Result of [`StrataLog::verify_log`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogReport {
-    /// Segments scanned, sealed and active.
     pub segments: u32,
-    /// Sealed segments whose signed trailer was checked.
     pub sealed_segments: u32,
-    /// Frames read back and re-hashed across every segment.
     pub frames: u64,
 }
 
+#[derive(Clone)]
 pub struct StrataLog {
     inner: Arc<Inner>,
 }
@@ -345,21 +320,10 @@ impl std::fmt::Debug for StrataLog {
     }
 }
 
-impl Clone for StrataLog {
-    fn clone(&self) -> Self {
-        StrataLog {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
 struct Inner {
     dir: PathBuf,
     _lock: DirLock,
     signing: SigningKey,
-    /// Deterministic-log seed (`open_seeded`). `None` = ordinary random-key,
-    /// random-segment-id log. Present: the key and every segment id derive
-    /// from it, so two runs over identical frames produce identical bytes.
     seed: Option<[u8; 32]>,
     files: Mutex<WriterState>,
     group: Mutex<Group>,
@@ -369,26 +333,18 @@ struct Inner {
 impl Inner {
     #[allow(clippy::panic, reason = "fail-stop WAL abort when mutex poisoned")]
     fn lock_group(&self) -> MutexGuard<'_, Group> {
-        match self.group.lock() {
-            Ok(g) => g,
-            Err(poisoned) => {
-                panic!("strata: group lock poisoned after a fail-stop abort: {poisoned}")
-            }
-        }
+        self.group.lock().unwrap_or_else(|p| {
+            panic!("strata: group lock poisoned after a fail-stop abort: {p}");
+        })
     }
+
     #[allow(clippy::panic, reason = "fail-stop WAL abort when mutex poisoned")]
     fn lock_files(&self) -> MutexGuard<'_, WriterState> {
-        match self.files.lock() {
-            Ok(f) => f,
-            Err(poisoned) => {
-                panic!("strata: writer lock poisoned after a fail-stop abort: {poisoned}")
-            }
-        }
+        self.files.lock().unwrap_or_else(|p| {
+            panic!("strata: writer lock poisoned after a fail-stop abort: {p}");
+        })
     }
-    /// A commit was refused because the volume is full and its writes were
-    /// rolled back. Discard every queued frame (their seqs would otherwise
-    /// leave a hole), reopen the seq space at the log tail, and wake the
-    /// parked appenders so each sees the refusal.
+
     fn refuse_queued(&self, g: &mut Group, err: &io::Error, next_seq: u64) {
         g.queued.clear();
         g.epoch += 1;
@@ -400,23 +356,74 @@ impl Inner {
 
     #[allow(clippy::panic, reason = "fail-stop WAL abort when mutex poisoned")]
     fn wait_for_flush<'a>(&self, g: MutexGuard<'a, Group>) -> MutexGuard<'a, Group> {
-        match self.cv.wait(g) {
-            Ok(g) => g,
-            Err(poisoned) => {
-                panic!("strata: group lock poisoned after a fail-stop abort: {poisoned}")
-            }
-        }
+        self.cv.wait(g).unwrap_or_else(|p| {
+            panic!("strata: group lock poisoned after a fail-stop abort: {p}");
+        })
     }
+
     #[allow(clippy::panic, reason = "fail-stop WAL abort when mutex poisoned")]
     fn wait_until<'a>(&self, g: MutexGuard<'a, Group>, deadline: Instant) -> MutexGuard<'a, Group> {
         let timeout = deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
             return g;
         }
-        match self.cv.wait_timeout(g, timeout) {
-            Ok((g2, _)) => g2,
-            Err(poisoned) => {
-                panic!("strata: group lock poisoned after a fail-stop abort: {poisoned}")
+        self.cv
+            .wait_timeout(g, timeout)
+            .unwrap_or_else(|p| {
+                panic!("strata: group lock poisoned after a fail-stop abort: {p}");
+            })
+            .0
+    }
+
+    fn flush_one_batch<'a>(
+        &'a self,
+        mut g: MutexGuard<'a, Group>,
+        poison_msg: &str,
+        discard_on_refusal: &[u64],
+    ) -> Result<MutexGuard<'a, Group>, io::Error> {
+        let n = g.queued.len().min(MAX_BATCH_FRAMES);
+        let batch: Vec<PendingFrame> = g.queued.drain(..n).collect();
+        let watermark_before = g.last_acked_seq;
+        drop(g);
+
+        let (result, tail_seq) = {
+            let mut files = self.lock_files();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                commit_batch(
+                    &self.dir,
+                    &self.signing,
+                    &mut files,
+                    batch,
+                    watermark_before,
+                )
+            }));
+            (result, files.frames_total + 1)
+        };
+
+        match result {
+            Ok(Ok(acks)) => {
+                let mut g = self.lock_group();
+                let last = acks.last().map_or(watermark_before, |a| a.seq);
+                if last > g.last_acked_seq {
+                    g.last_acked_seq = last;
+                }
+                g.completed.extend(acks);
+                Ok(g)
+            }
+            Ok(Err(refused)) => {
+                let mut g = self.lock_group();
+                self.refuse_queued(&mut g, &refused, tail_seq);
+                if !discard_on_refusal.is_empty() {
+                    g.completed.retain(|a| !discard_on_refusal.contains(&a.seq));
+                }
+                Err(refused)
+            }
+            Err(payload) => {
+                let mut g = self.lock_group();
+                g.flushing = false;
+                g.poisoned = Some(poison_msg.to_string());
+                self.cv.notify_all();
+                std::panic::resume_unwind(payload);
             }
         }
     }
@@ -428,17 +435,9 @@ struct Group {
     queued: Vec<PendingFrame>,
     completed: Vec<SeqAck>,
     flushing: bool,
-    /// Fail-stop latch set when a commit panicked; later appends also panic.
     poisoned: Option<String>,
-    /// Set when a read of durable history found damage. Later appends and
-    /// seals return the halt instead of extending a log that no longer
-    /// verifies.
     halted: Option<HaltDetail>,
-    /// Bumped each time a commit is refused for lack of space. An appender
-    /// whose frames were queued under an older epoch and were not acked had
-    /// them discarded with the refused commit.
     epoch: u64,
-    /// The most recent refusal, reported to the appenders it discarded.
     refusal: Option<(io::ErrorKind, String)>,
 }
 
@@ -454,20 +453,12 @@ struct WriterState {
     segment_no: u32,
     segment_id: [u8; 16],
     prev_segment_hash: [u8; 32],
-    /// Next append position (end of valid frames).
     offset: u64,
     frame_count: u64,
-    /// Chain hash of the last frame in this segment (header hash if none).
     last_frame_hash: [u8; 32],
-    /// payload_blake3 per frame — merkle leaves, kept for seal().
     leaves: Vec<[u8; 32]>,
-    /// Total frames across all segments.
     frames_total: u64,
 }
-
-// ---------------------------------------------------------------------------
-// Fail-stop helpers
-// ---------------------------------------------------------------------------
 
 #[allow(
     clippy::panic,
@@ -506,15 +497,14 @@ fn halt_err(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Small file helpers
-// ---------------------------------------------------------------------------
-
 fn fill_random(buf: &mut [u8]) -> io::Result<()> {
-    // OS CSPRNG on every platform (getrandom(2)/getentropy/BCryptGenRandom).
-    // No weak fallback: a platform without entropy fails the open instead of
-    // minting a derivable log signing key.
     getrandom::fill(buf).map_err(|e| io::Error::other(e.to_string()))
+}
+
+fn cut_file_to(file: &mut File, len: u64) -> io::Result<()> {
+    file.set_len(len)?;
+    file.seek(SeekFrom::Start(len))?;
+    sync::sync_file(file, SyncPurpose::Segment)
 }
 
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
@@ -525,8 +515,6 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        // seek_read moves the file cursor on Windows (pread does not), and
-        // appends write at the cursor, so put it back where it was.
         use std::os::windows::fs::FileExt;
         let mut handle: &File = file;
         let resume = handle.stream_position()?;
@@ -565,8 +553,6 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     }
 }
 
-/// True when any segment already holds bytes past its header. That log
-/// has a key; open must not write a replacement into the log directory.
 fn existing_log_has_writes(dir: &Path) -> Result<bool, StrataError> {
     if !dir.exists() {
         return Ok(false);
@@ -582,106 +568,41 @@ fn existing_log_has_writes(dir: &Path) -> Result<bool, StrataError> {
 fn load_or_create_key(dir: &Path, log_seed: Option<&[u8; 32]>) -> Result<SigningKey, StrataError> {
     let path = dir.join(KEY_FILE);
     if path.exists() {
-        let bytes = fs::read(&path)?;
-        let seed: [u8; 32] = bytes
+        let seed: [u8; 32] = fs::read(&path)?
             .try_into()
             .map_err(|_| StrataError::Corrupt(format!("{KEY_FILE} is not 32 bytes")))?;
-        Ok(SigningKey::from_bytes(&seed))
-    } else if existing_log_has_writes(dir)? {
-        // Frames are already durable. A fresh key cannot attest them, and
-        // must not be minted into the log directory.
-        Err(StrataError::Corrupt(
+        return Ok(SigningKey::from_bytes(&seed));
+    }
+    if existing_log_has_writes(dir)? {
+        return Err(StrataError::Corrupt(
             "signing key missing for an existing log; refusing to mint a new key".into(),
-        ))
-    } else {
-        // Seeded logs derive the signing key from the caller-supplied seed so
-        // two seeded runs produce identical signatures and segment bytes.
-        let mut seed = [0u8; 32];
-        match log_seed {
-            Some(s) => seed.copy_from_slice(s),
-            None => fill_random(&mut seed)?,
-        }
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?
-        };
-        #[cfg(not(unix))]
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        let written = sync::guard_space(Site::Key)
-            .and_then(|()| f.write_all(&seed))
-            .and_then(|()| sync::sync_file(&f, SyncPurpose::Metadata))
-            .and_then(|()| sync::sync_dir(dir));
-        if let Err(e) = written {
-            // A key file that is empty or short would fail every later open.
-            drop(f);
-            let _ = fs::remove_file(&path);
-            return Err(e.into());
-        }
-        Ok(SigningKey::from_bytes(&seed))
+        ));
     }
-}
-
-#[derive(BorshSerialize, BorshDeserialize)]
-struct HeadState {
-    last_acked_seq: u64,
-}
-
-/// The recorded acked watermark in `dir`, or `None` when `head.state` does
-/// not exist. An unreadable file is [`StrataError::Corrupt`].
-pub fn read_head_state(dir: &Path) -> Result<Option<u64>, StrataError> {
-    match fs::read(dir.join(HEAD_STATE)) {
-        Ok(b) => {
-            let s: HeadState = borsh::from_slice(&b)
-                .map_err(|e| StrataError::Corrupt(format!("{HEAD_STATE}: {e}")))?;
-            Ok(Some(s.last_acked_seq))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+    let mut seed = [0u8; 32];
+    match log_seed {
+        Some(s) => seed.copy_from_slice(s),
+        None => fill_random(&mut seed)?,
     }
-}
-
-/// Atomic watermark replace: temp file + fsync + rename + dir fsync. The temp
-/// path is exclusive to the single writer; a leftover `head.state.tmp` after
-/// a crash is simply overwritten next time and ignored on open.
-pub(crate) fn write_head_state(dir: &Path, seq: u64) -> io::Result<()> {
-    stage_head_state(dir, seq)?;
-    publish_head_state(dir)
-}
-
-/// Write and sync the replacement watermark beside the live one. On failure
-/// the temp file is removed and the live watermark is untouched.
-fn stage_head_state(dir: &Path, seq: u64) -> io::Result<()> {
-    let tmp = dir.join(HEAD_STATE_TMP);
-    let staged = (|| {
-        sync::guard_space(Site::HeadState)?;
-        let mut f = File::create(&tmp)?;
-        f.write_all(&borsh::to_vec(&HeadState {
-            last_acked_seq: seq,
-        })?)?;
-        sync::sync_file(&f, SyncPurpose::Metadata)
-    })();
-    if staged.is_err() {
-        let _ = fs::remove_file(&tmp);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    staged
+    let mut f = opts.open(&path)?;
+    let written = sync::guard_space(Site::Key)
+        .and_then(|()| f.write_all(&seed))
+        .and_then(|()| sync::sync_file(&f, SyncPurpose::Metadata))
+        .and_then(|()| sync::sync_dir(dir));
+    if let Err(e) = written {
+        drop(f);
+        let _ = fs::remove_file(&path);
+        return Err(e.into());
+    }
+    Ok(SigningKey::from_bytes(&seed))
 }
 
-/// Atomically replace the live watermark with the staged one.
-fn publish_head_state(dir: &Path) -> io::Result<()> {
-    fs::rename(dir.join(HEAD_STATE_TMP), dir.join(HEAD_STATE))?;
-    sync::sync_dir(dir)?;
-    Ok(())
-}
-
-/// True when the volume (or the user's quota on it) has no room left.
 pub(crate) fn is_storage_full(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -689,17 +610,13 @@ pub(crate) fn is_storage_full(e: &io::Error) -> bool {
     )
 }
 
-fn hex32(bytes: &[u8; 16]) -> String {
+pub(crate) fn segment_filename(no: u32, id: &[u8; 16]) -> String {
     use std::fmt::Write;
-    let mut s = String::with_capacity(32);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
+    let mut hex = String::with_capacity(32);
+    for b in id {
+        let _ = write!(hex, "{b:02x}");
     }
-    s
-}
-
-fn segment_filename(no: u32, id: &[u8; 16]) -> String {
-    format!("{no:08}-{}.seg", hex32(id))
+    format!("{no:08}-{hex}.seg")
 }
 
 /// All `NNNNNNNN-<uuid>.seg` files, sorted by number, numbering validated dense.
@@ -707,10 +624,9 @@ pub(crate) fn list_segments(dir: &Path) -> Result<Vec<(u32, PathBuf)>, StrataErr
     let mut out = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy();
         if name.starts_with('.') {
-            // a file-manager or archive sidecar (`._…seg`, `.DS_Store`), never a segment
             continue;
         }
         let Some(stem) = name.strip_suffix(".seg") else {
@@ -742,16 +658,15 @@ pub(crate) fn list_segments(dir: &Path) -> Result<Vec<(u32, PathBuf)>, StrataErr
     Ok(out)
 }
 
-/// Deterministic segment id for seeded logs: derived from the log seed and
-/// the segment number so two seeded runs produce byte-identical segments.
 fn seeded_segment_id(seed: &[u8; 32], no: u32) -> [u8; 16] {
     let hash = blake3::Hasher::new_derive_key("vestige strata segment id v1")
         .update(seed)
         .update(&no.to_be_bytes())
         .finalize();
-    let full = *hash.as_bytes();
     let mut id = [0u8; 16];
-    id.copy_from_slice(&full[..16]);
+    if let Some(prefix) = hash.as_bytes().get(..16) {
+        id.copy_from_slice(prefix);
+    }
     id
 }
 
@@ -786,7 +701,6 @@ fn create_segment(
         .and_then(|()| sync::sync_file(&f, SyncPurpose::Segment))
         .and_then(|()| sync::sync_dir(dir));
     if let Err(e) = written {
-        // A segment without a complete header is not part of the log.
         drop(f);
         let _ = fs::remove_file(&path);
         return Err(e.into());
@@ -802,40 +716,39 @@ fn truncate_segment(path: &Path, len: u64) -> Result<(), StrataError> {
 }
 
 pub(crate) fn parse_header(bytes: &[u8]) -> Option<SegmentHeader> {
-    let head = bytes.get(..HEADER_WIRE_SIZE)?;
-    let h: SegmentHeader = borsh::from_slice(head).ok()?;
-    if h.magic != SEGMENT_MAGIC || h.version != SEGMENT_VERSION {
-        return None;
-    }
-    Some(h)
+    let h: SegmentHeader = borsh::from_slice(bytes.get(..HEADER_WIRE_SIZE)?).ok()?;
+    (h.magic == SEGMENT_MAGIC && h.version == SEGMENT_VERSION).then_some(h)
 }
-
-// ---------------------------------------------------------------------------
-// Recovery scan
-// ---------------------------------------------------------------------------
 
 pub(crate) struct ScanState {
     pub(crate) frame_count: u64,
     pub(crate) last_frame_hash: [u8; 32],
     pub(crate) leaves: Vec<[u8; 32]>,
     pub(crate) frame_hashes: Vec<[u8; 32]>,
-    /// End of the valid frame region (start of trailer / torn tail / EOF).
     pub(crate) end_offset: usize,
 }
 
 pub(crate) enum TailStop {
-    /// Frames run cleanly to EOF with no trailer.
     Clean,
-    /// Exactly TRAILER_WIRE_SIZE bytes remain and they parse as a trailer.
     Trailer {
         trailer: SegmentTrailer,
         offset: usize,
     },
-    /// First bad frame: torn, short, zero, blake3 mismatch, or chain break.
-    Torn { offset: usize, reason: String },
+    Torn {
+        offset: usize,
+        reason: String,
+    },
 }
 
 pub(crate) fn scan_frames(bytes: &[u8], header_hash: [u8; 32]) -> (TailStop, ScanState) {
+    scan_frames_with(bytes, header_hash, |_, _| {})
+}
+
+pub(crate) fn scan_frames_with(
+    bytes: &[u8],
+    header_hash: [u8; 32],
+    mut on_frame: impl FnMut(Frame, [u8; 32]),
+) -> (TailStop, ScanState) {
     let mut st = ScanState {
         frame_count: 0,
         last_frame_hash: header_hash,
@@ -855,47 +768,33 @@ pub(crate) fn scan_frames(bytes: &[u8], header_hash: [u8; 32]) -> (TailStop, Sca
             return (TailStop::Clean, st);
         }
         if rem == TRAILER_WIRE_SIZE {
-            // A frame with a 35-byte payload is also 104 bytes long. A frame
-            // that parses, hashes and chains is a frame; only otherwise are
-            // the bytes read as a trailer (a fixed-size trailer parses from
-            // any 104 bytes).
-            let chained = match format::parse_frame(tail) {
-                Ok((frame, used))
-                    if used <= rem
-                        && frame.payload_blake3
-                            == format::payload_blake3(frame.kind, &frame.payload)
-                        && frame.prev_frame_hash == st.last_frame_hash =>
-                {
-                    Some((frame, used))
-                }
-                _ => None,
-            };
-            if let Some((frame, used)) = chained {
+            // A frame with a 35-byte payload is also 104 bytes; valid chained frames take precedence.
+            if let Ok((frame, used)) = format::parse_frame(tail)
+                && used <= rem
+                && frame.payload_blake3 == format::payload_blake3(frame.kind, &frame.payload)
+                && frame.prev_frame_hash == st.last_frame_hash
+            {
                 let fh = format::frame_hash(&frame);
                 st.last_frame_hash = fh;
                 st.leaves.push(frame.payload_blake3);
                 st.frame_hashes.push(fh);
                 st.frame_count += 1;
+                on_frame(frame, fh);
                 off += used;
                 continue;
             }
             st.end_offset = off;
-            if let Ok(trailer) = borsh::from_slice::<SegmentTrailer>(tail) {
-                return (
-                    TailStop::Trailer {
-                        trailer,
-                        offset: off,
-                    },
-                    st,
-                );
-            }
-            return (
-                TailStop::Torn {
+            let stop = match borsh::from_slice::<SegmentTrailer>(tail) {
+                Ok(trailer) => TailStop::Trailer {
+                    trailer,
+                    offset: off,
+                },
+                Err(_) => TailStop::Torn {
                     offset: off,
                     reason: "trailer-sized tail failed to parse".into(),
                 },
-                st,
-            );
+            };
+            return (stop, st);
         }
         if rem < format::FRAME_FIXED_WIRE_SIZE {
             st.end_offset = off;
@@ -907,7 +806,8 @@ pub(crate) fn scan_frames(bytes: &[u8], header_hash: [u8; 32]) -> (TailStop, Sca
                 st,
             );
         }
-        match format::parse_frame(tail) {
+        let (frame, used) = match format::parse_frame(tail) {
+            Ok(parsed) => parsed,
             Err(e) => {
                 st.end_offset = off;
                 return (
@@ -918,46 +818,37 @@ pub(crate) fn scan_frames(bytes: &[u8], header_hash: [u8; 32]) -> (TailStop, Sca
                     st,
                 );
             }
-            Ok((frame, used)) => {
-                if frame.payload_blake3 != format::payload_blake3(frame.kind, &frame.payload) {
-                    st.end_offset = off;
-                    return (
-                        TailStop::Torn {
-                            offset: off,
-                            reason: "payload blake3 mismatch".into(),
-                        },
-                        st,
-                    );
-                }
-                if frame.prev_frame_hash != st.last_frame_hash {
-                    st.end_offset = off;
-                    return (
-                        TailStop::Torn {
-                            offset: off,
-                            reason: "frame chain link mismatch".into(),
-                        },
-                        st,
-                    );
-                }
-                let fh = format::frame_hash(&frame);
-                st.last_frame_hash = fh;
-                st.leaves.push(frame.payload_blake3);
-                st.frame_hashes.push(fh);
-                st.frame_count += 1;
-                off += used;
-            }
+        };
+        if frame.payload_blake3 != format::payload_blake3(frame.kind, &frame.payload) {
+            st.end_offset = off;
+            return (
+                TailStop::Torn {
+                    offset: off,
+                    reason: "payload blake3 mismatch".into(),
+                },
+                st,
+            );
         }
+        if frame.prev_frame_hash != st.last_frame_hash {
+            st.end_offset = off;
+            return (
+                TailStop::Torn {
+                    offset: off,
+                    reason: "frame chain link mismatch".into(),
+                },
+                st,
+            );
+        }
+        let fh = format::frame_hash(&frame);
+        st.last_frame_hash = fh;
+        st.leaves.push(frame.payload_blake3);
+        st.frame_hashes.push(fh);
+        st.frame_count += 1;
+        on_frame(frame, fh);
+        off += used;
     }
 }
 
-/// A torn final write ends mid-frame. A complete frame that fails blake3
-/// or the chain link is corruption, not a tear, and must not be truncated.
-///
-/// A damaged length prefix makes an intact frame look cut off. `chain_tip` is
-/// the hash the next frame must link to: when the tail holds a complete frame
-/// that hashes and links under some other length, the declared length is the
-/// damage, the frame (and anything after it) may have been acked, and the tail
-/// is not a tear.
 fn is_torn_final_write(tail: &[u8], chain_tip: &[u8; 32]) -> bool {
     let Some(head) = tail.get(..4) else {
         return !tail.is_empty();
@@ -969,32 +860,23 @@ fn is_torn_final_write(tail: &[u8], chain_tip: &[u8; 32]) -> bool {
         return true;
     };
     let declared = u64::from(u32::from_le_bytes(prefix));
-    let need = 4u64 + 1 + declared + 32 + 32;
-    if (tail.len() as u64) >= need {
+    if (tail.len() as u64) >= 4u64 + 1 + declared + 32 + 32 {
         return false;
     }
     !holds_intact_frame(tail, chain_tip)
 }
 
-/// True when `tail` begins with a complete frame, of any declared length,
-/// whose payload hash verifies and whose link is `chain_tip`. Frames end with
-/// `payload_blake3 || prev_frame_hash`, so candidate ends are found by looking
-/// for the chain tip in the link position and hashing only on a match.
 fn holds_intact_frame(tail: &[u8], chain_tip: &[u8; 32]) -> bool {
     let Some(&kind) = tail.get(4) else {
         return false;
     };
     for end in format::FRAME_FIXED_WIRE_SIZE..=tail.len() {
-        let Some(link_slice) = tail.get(end - 32..end) else {
-            continue;
-        };
-        if link_slice != chain_tip.as_slice() {
+        if tail.get(end - 32..end) != Some(chain_tip.as_slice()) {
             continue;
         }
-        let Some(payload) = tail.get(5..end - 64) else {
-            continue;
-        };
-        let Some(hash_slice) = tail.get(end - 64..end - 32) else {
+        let (Some(payload), Some(hash_slice)) =
+            (tail.get(5..end - 64), tail.get(end - 64..end - 32))
+        else {
             continue;
         };
         if hash_slice == format::payload_blake3(kind, payload).as_slice() {
@@ -1016,8 +898,7 @@ fn validate_trailer(
             trailer.frame_count, st.frame_count
         ));
     }
-    let merkle = format::merkle_root(&st.leaves);
-    if trailer.merkle_root != merkle {
+    if trailer.merkle_root != format::merkle_root(&st.leaves) {
         return Err("trailer merkle root mismatch".into());
     }
     let msg = format::signature_message(
@@ -1032,10 +913,6 @@ fn validate_trailer(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Whole-log verification
-// ---------------------------------------------------------------------------
-
 fn halted_for_writes(detail: &HaltDetail) -> StrataError {
     StrataError::Halt(HaltDetail {
         last_acked_seq: detail.last_acked_seq,
@@ -1048,9 +925,6 @@ fn halted_for_writes(detail: &HaltDetail) -> StrataError {
     })
 }
 
-/// Walk every segment in order, verifying as it goes, and hand each frame to
-/// `on_frame`. Damage anywhere, in a sealed segment or the active one, is a
-/// halt. `expected_frames` is the writer's own frame count.
 fn walk_segments(
     dir: &Path,
     signing: &SigningKey,
@@ -1066,6 +940,7 @@ fn walk_segments(
     let mut prev_hash_expected = GENESIS_PREV_SEGMENT_HASH;
     let mut seq: u64 = 0;
     let mut sealed_segments = 0u32;
+    let mut seg_frames = Vec::new();
     for (idx, (no, path)) in segs.iter().enumerate() {
         let is_last = idx == last_idx;
         let bytes = fs::read(path)?;
@@ -1085,7 +960,10 @@ fn walk_segments(
                 format!("segment chain: prev_segment_hash does not match segment {no}'s hash"),
             ));
         }
-        let (stop, st) = scan_frames(&bytes, format::header_hash(&header));
+        seg_frames.clear();
+        let (stop, st) = scan_frames_with(&bytes, format::header_hash(&header), |frame, fh| {
+            seg_frames.push((frame, fh));
+        });
         match stop {
             TailStop::Trailer { trailer, offset } => {
                 if let Err(reason) = validate_trailer(&trailer, &st, &header, signing) {
@@ -1120,21 +998,16 @@ fn walk_segments(
                 ));
             }
         }
-        let mut off = HEADER_WIRE_SIZE;
-        while off < st.end_offset {
-            let (frame, used) = format::parse_frame(bytes.get(off..).unwrap_or(&[]))
-                .map_err(|e| StrataError::Corrupt(format!("frame decode: {e}")))?;
+        for (frame, frame_hash) in seg_frames.drain(..) {
             seq += 1;
-            let fh = format::frame_hash(&frame);
             on_frame(FrameRecord {
                 seq,
                 kind: frame.kind,
                 payload: frame.payload,
                 payload_blake3: frame.payload_blake3,
                 prev_frame_hash: frame.prev_frame_hash,
-                frame_hash: fh,
+                frame_hash,
             });
-            off += used;
         }
     }
     if seq != expected_frames {
@@ -1152,8 +1025,6 @@ fn walk_segments(
     })
 }
 
-/// The active segment on disk must hold exactly the frames the writer
-/// committed, with no trailer and no stray bytes.
 fn check_active_segment_on_disk(w: &WriterState, wm: u64) -> Result<(), StrataError> {
     let bytes = fs::read(&w.path)?;
     let Some(header) = parse_header(&bytes) else {
@@ -1199,10 +1070,6 @@ fn check_active_segment_on_disk(w: &WriterState, wm: u64) -> Result<(), StrataEr
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// The commit pipeline: WRITING -> SYNCING -> VERIFYING -> DURABLE -> ACK
-// ---------------------------------------------------------------------------
-
 struct WrittenFrame {
     seq: u64,
     offset: u64,
@@ -1210,8 +1077,6 @@ struct WrittenFrame {
     frame_hash: [u8; 32],
 }
 
-/// Writer state at the start of a commit, kept so a refused commit can be
-/// undone exactly.
 struct WriterSnapshot {
     offset: u64,
     frame_count: u64,
@@ -1231,29 +1096,18 @@ impl WriterSnapshot {
         }
     }
 
-    /// Cut the segment back to the snapshot. Nothing in the undone range was
-    /// acked, and shrinking a file needs no free space. If the cut itself
-    /// fails the segment's state is unknown: fail-stop.
     fn restore(&self, w: &mut WriterState, last_acked_seq: u64) {
         w.offset = self.offset;
         w.frame_count = self.frame_count;
         w.frames_total = self.frames_total;
         w.leaves.truncate(self.leaves_len);
         w.last_frame_hash = self.last_frame_hash;
-        let cut = w
-            .file
-            .set_len(self.offset)
-            .and_then(|()| w.file.seek(SeekFrom::Start(self.offset)).map(|_| ()))
-            .and_then(|()| sync::sync_file(&w.file, SyncPurpose::Segment));
-        if let Err(e) = cut {
+        if let Err(e) = cut_file_to(&mut w.file, self.offset) {
             fail_stop_io(last_acked_seq, "rollback", &e);
         }
     }
 }
 
-/// Run one commit group. A full volume before the group is durable is
-/// returned as `Err` after the segment is restored; every other failure is
-/// fail-stop.
 fn commit_batch(
     dir: &Path,
     signing: &SigningKey,
@@ -1264,7 +1118,7 @@ fn commit_batch(
     let snapshot = WriterSnapshot::take(w);
     let mut written: Vec<WrittenFrame> = Vec::with_capacity(batch.len());
 
-    // WRITING: serialize and append each frame at the end of the segment.
+    // WRITING
     for pf in batch {
         let payload_blake3 = format::payload_blake3(pf.kind, &pf.payload);
         let frame = Frame {
@@ -1299,12 +1153,12 @@ fn commit_batch(
         });
     }
 
-    // SYNCING: one durability barrier for the whole group.
+    // SYNCING
     if let Err(e) = sync::sync_file(&w.file, SyncPurpose::Segment) {
         fail_stop_io(watermark_before, "sync", &e);
     }
 
-    // VERIFYING: pread every frame back, recompute blake3, compare.
+    // VERIFYING
     let mut readback: Vec<u8> = Vec::new();
     for wr in &written {
         readback.clear();
@@ -1342,7 +1196,7 @@ fn commit_batch(
         }
     }
 
-    // DURABLE: atomically replace the acked watermark.
+    // DURABLE
     let Some(last_written) = written.last() else {
         fail_stop_msg(
             watermark_before,
@@ -1360,28 +1214,31 @@ fn commit_batch(
         w.last_frame_hash,
         format::merkle_root(&w.leaves),
     );
-    if let Err(e) =
-        stage_head_state(dir, new_watermark).and_then(|()| stage_active_head_sig(dir, &head_sig))
-    {
+    let staged = stage_borsh(
+        dir,
+        HEAD_STATE_TMP,
+        &HeadState {
+            last_acked_seq: new_watermark,
+        },
+    )
+    .and_then(|()| stage_borsh(dir, HEAD_SIG_TMP, &head_sig));
+    if let Err(e) = staged {
         let _ = fs::remove_file(dir.join(HEAD_STATE_TMP));
         let _ = fs::remove_file(dir.join(HEAD_SIG_TMP));
         if is_storage_full(&e) {
-            // Nothing is published yet: the group was never acked, so it is
-            // undone like a refused write.
             snapshot.restore(w, watermark_before);
             return Err(e);
         }
         fail_stop_io(watermark_before, "watermark", &e);
     }
-    if let Err(e) = publish_head_state(dir) {
+    if let Err(e) = publish_staged(dir, HEAD_STATE_TMP, HEAD_STATE) {
         let _ = fs::remove_file(dir.join(HEAD_SIG_TMP));
         fail_stop_io(watermark_before, "watermark", &e);
     }
-    if let Err(e) = publish_active_head_sig(dir) {
+    if let Err(e) = publish_staged(dir, HEAD_SIG_TMP, HEAD_SIG) {
         fail_stop_io(new_watermark, "head-sig", &e);
     }
 
-    // ACK (returned to callers only after verify + watermark).
     Ok(written
         .into_iter()
         .map(|wr| SeqAck {
@@ -1392,20 +1249,18 @@ fn commit_batch(
 }
 
 fn take_completed(completed: &mut Vec<SeqAck>, mine: &[u64]) -> Option<Vec<SeqAck>> {
-    if mine.iter().all(|s| completed.iter().any(|a| a.seq == *s)) {
-        let mut out = Vec::with_capacity(mine.len());
-        for s in mine {
-            if let Some(pos) = completed.iter().position(|a| a.seq == *s) {
-                out.push(completed.remove(pos));
-            }
-        }
-        Some(out)
-    } else {
-        None
+    if !mine.iter().all(|s| completed.iter().any(|a| a.seq == *s)) {
+        return None;
     }
+    let mut out = Vec::with_capacity(mine.len());
+    for s in mine {
+        if let Some(pos) = completed.iter().position(|a| a.seq == *s) {
+            out.push(completed.remove(pos));
+        }
+    }
+    Some(out)
 }
 
-/// The error handed to an appender whose frames a refused commit discarded.
 fn refusal_error(g: &Group) -> StrataError {
     match &g.refusal {
         Some((kind, msg)) => StrataError::Io(io::Error::new(*kind, msg.clone())),
@@ -1424,39 +1279,18 @@ fn poisoned_panic(reason: &str, last_acked_seq: u64) -> ! {
     )
 }
 
-// ---------------------------------------------------------------------------
-// StrataLog
-// ---------------------------------------------------------------------------
-
 impl StrataLog {
-    /// Open (and recover) a log directory. Creates the directory, the signing
-    /// key, and segment 0 on first use.
-    ///
-    /// Recovery scans every segment. A sealed segment's trailer is verified
-    /// on open and any mismatch halts, whether or not `head.state` exists.
-    /// Only the unsealed active tail may be truncated, and only at a torn
-    /// final write above the acked watermark. Anything else returns
-    /// [`StrataError::Halt`] and leaves the bytes untouched.
+    /// Open (and recover) a log directory.
     pub fn open(dir: impl AsRef<Path>) -> Result<StrataLog, StrataError> {
         Self::open_inner(dir, None)
     }
 
-    /// Open a deterministic log: the signing key and every segment id derive
-    /// from `seed`, so two seeded runs over identical frames produce
-    /// byte-identical segments. Used by the migration tool (replay equality)
-    /// and by tests that pin log bytes.
-    ///
-    /// If the directory already carries a `strata.key`, that key wins and the
-    /// seed is ignored (existing logs are never re-keyed). If frames exist
-    /// and the key file is missing, open fails instead of minting one.
+    /// Open a deterministic log whose signing key and segment ids derive from `seed`.
     pub fn open_seeded(dir: impl AsRef<Path>, seed: [u8; 32]) -> Result<StrataLog, StrataError> {
         Self::open_inner(dir, Some(seed))
     }
 
     /// Open a replica of another writer's chain.
-    ///
-    /// The replica stores `writer_verifying_key` and never mints a signing
-    /// key. See [`crate::ReplicaLog`].
     pub fn open_replica(
         dir: impl AsRef<Path>,
         writer_verifying_key: ed25519_dalek::VerifyingKey,
@@ -1474,14 +1308,12 @@ impl StrataLog {
         &self.inner.dir
     }
 
-    /// Sign `message` with this log's key. The seed stays inside the log.
+    /// Sign `message` with this log's key.
     pub fn sign_bytes(&self, message: &[u8]) -> [u8; 64] {
-        use ed25519_dalek::Signer;
         self.inner.signing.sign(message).to_bytes()
     }
 
-    /// Sign a mesh head over the acked frames. The signature uses this log's
-    /// existing key; the bytes are the head message in [`crate::mesh_head`].
+    /// Sign a mesh head over the acked frames.
     pub fn sign_mesh_head(&self) -> Result<crate::SignedHead, StrataError> {
         let frames = self.read_frames(1)?;
         let hashes: Vec<[u8; 32]> = frames.iter().map(|frame| frame.payload_blake3).collect();
@@ -1512,8 +1344,6 @@ impl StrataLog {
         fs::create_dir_all(&dir)?;
         let lock = DirLock::acquire(&dir)?;
         let signing = load_or_create_key(&dir, seed.as_ref())?;
-        // Missing head.state reads as watermark 0, but only a recorded
-        // watermark lets recovery drop a damaged tail as never acked.
         let recorded_watermark = read_head_state(&dir)?;
         let existing_head_sig = read_active_head_sig(&dir)?;
         let watermark_known = recorded_watermark.is_some();
@@ -1539,7 +1369,6 @@ impl StrataLog {
         let mut prev_hash_expected = GENESIS_PREV_SEGMENT_HASH;
         let mut frames_total: u64 = 0;
         let mut prev_sealed_summary: Option<(u32, [u8; 16], u64, [u8; 32])> = None;
-
         let mut active: Option<ActiveSetup> = None;
 
         let last_idx = segs.len() - 1;
@@ -1550,12 +1379,6 @@ impl StrataLog {
 
             let Some(header) = parse_header(&bytes) else {
                 if is_last && frames_total >= last_acked_seq && bytes.len() <= HEADER_WIRE_SIZE {
-                    // Creation was cut off before any frame could follow
-                    // the header: no acked frame lives in this segment
-                    // and none of it is worth keeping. A file that holds
-                    // bytes beyond a header-sized prefix may hold acked
-                    // frames behind a damaged header, so it halts below
-                    // whatever the watermark says.
                     let _ = fs::remove_file(path);
                     active = Some(ActiveSetup::New {
                         no: *no,
@@ -1570,8 +1393,6 @@ impl StrataLog {
                     "segment header unreadable (bad magic/version/length)",
                 ));
             };
-            let hh = format::header_hash(&header);
-
             if header.prev_segment_hash != prev_hash_expected {
                 return Err(halt_err(
                     last_acked_seq,
@@ -1581,10 +1402,9 @@ impl StrataLog {
                 ));
             }
 
-            let (stop, st) = scan_frames(&bytes, hh);
+            let (stop, st) = scan_frames(&bytes, format::header_hash(&header));
 
             if !is_last {
-                // Sealed segments are history: any damage halts.
                 match stop {
                     TailStop::Trailer { trailer, .. } => {
                         if let Err(reason) = validate_trailer(&trailer, &st, &header, &signing) {
@@ -1624,7 +1444,11 @@ impl StrataLog {
                 continue;
             }
 
-            // Active (last) segment.
+            let wm_note = if watermark_known {
+                ""
+            } else {
+                ", head.state missing"
+            };
             match stop {
                 TailStop::Clean => {
                     frames_total += st.frame_count;
@@ -1637,12 +1461,6 @@ impl StrataLog {
                 }
                 TailStop::Trailer { trailer, offset } => {
                     if let Err(reason) = validate_trailer(&trailer, &st, &header, &signing) {
-                        // No segment follows this one, so the trailer was the
-                        // last write: a seal cut off by a crash, or a torn
-                        // unacked frame that happens to be trailer-sized.
-                        // Seal only runs after every frame before it is
-                        // acked, so with a recorded watermark covering those
-                        // frames, dropping these bytes loses nothing acked.
                         let last_seq_here = (first_seq_here + st.frame_count).saturating_sub(1);
                         if watermark_known && last_seq_here >= last_acked_seq {
                             truncate_segment(path, offset as u64)?;
@@ -1661,17 +1479,10 @@ impl StrataLog {
                             offset as u64,
                             format!(
                                 "last segment trailer: {reason} (frames through seq {last_seq_here}, \
-                                 acked watermark {last_acked_seq}{})",
-                                if watermark_known {
-                                    ""
-                                } else {
-                                    ", head.state missing"
-                                }
+                                 acked watermark {last_acked_seq}{wm_note})"
                             ),
                         ));
                     }
-                    // Sealed, but the follow-on segment was never created
-                    // (crash between trailer sync and segment create).
                     prev_sealed_summary = Some((
                         *no,
                         header.segment_id,
@@ -1687,11 +1498,6 @@ impl StrataLog {
                 }
                 TailStop::Torn { offset, reason } => {
                     let bad_seq = first_seq_here + st.frame_count;
-                    // A complete frame that fails its checks is a tear only
-                    // when it lies above a recorded watermark: never acked,
-                    // as when power fails inside a group commit before its
-                    // sync. At or below it, or with no watermark to trust,
-                    // halt and do not rebuild a shorter log.
                     let unacked = watermark_known && bad_seq > last_acked_seq;
                     if !is_torn_final_write(bytes.get(offset..).unwrap_or(&[]), &st.last_frame_hash)
                         && !unacked
@@ -1702,12 +1508,7 @@ impl StrataLog {
                             offset as u64,
                             format!(
                                 "segment damaged at seq {bad_seq}: {reason} (acked watermark \
-                                 {last_acked_seq}{})",
-                                if watermark_known {
-                                    ""
-                                } else {
-                                    ", head.state missing"
-                                }
+                                 {last_acked_seq}{wm_note})"
                             ),
                         ));
                     }
@@ -1719,7 +1520,6 @@ impl StrataLog {
                             format!("damage at/below acked watermark (seq {bad_seq}): {reason}"),
                         ));
                     }
-                    // Unacked torn tail only: truncate, fsync, continue.
                     truncate_segment(path, offset as u64)?;
                     frames_total += st.frame_count;
                     active = Some(ActiveSetup::Existing {
@@ -1768,39 +1568,35 @@ impl StrataLog {
                     &state.frame_hashes,
                     prev_sealed_summary,
                 ),
-                ActiveSetup::New { no, .. } => {
+                ActiveSetup::New { no, .. }
                     if *no == 0
                         && frames_total == 0
                         && sig.segment_no == 0
                         && sig.total_seq == 0
-                        && sig.segment_frame_count == 0
-                    {
-                        if sig.verify_strict(&verifying) {
-                            Ok(())
-                        } else {
-                            Err("head.sig: Ed25519 signature does not match strata.key".into())
-                        }
+                        && sig.segment_frame_count == 0 =>
+                {
+                    if sig.verify_strict(&verifying) {
+                        Ok(())
                     } else {
-                        // Before creating `no`, `head.sig` must match the sealed predecessor `no - 1`.
-                        sig.verify_active_tail(
-                            &verifying,
-                            *no,
-                            &[0u8; 16],
-                            &[0u8; 32],
-                            frames_total,
-                            0,
-                            &[],
-                            &[],
-                            prev_sealed_summary,
-                        )
+                        Err("head.sig: Ed25519 signature does not match strata.key".into())
                     }
                 }
+                ActiveSetup::New { no, .. } => sig.verify_active_tail(
+                    &verifying,
+                    *no,
+                    &[0u8; 16],
+                    &[0u8; 32],
+                    frames_total,
+                    0,
+                    &[],
+                    &[],
+                    prev_sealed_summary,
+                ),
             };
             if let Err(reason) = verify_res {
-                let seg_no = match &active_setup {
-                    ActiveSetup::Existing { no, .. } | ActiveSetup::New { no, .. } => *no,
-                };
-                return Err(halt_err(last_acked_seq, seg_no, 0, reason));
+                let (ActiveSetup::Existing { no, .. } | ActiveSetup::New { no, .. }) =
+                    &active_setup;
+                return Err(halt_err(last_acked_seq, *no, 0, reason));
             }
         }
         let (w_no, w_path, w_header, w_state, w_file) = match active_setup {
@@ -1881,16 +1677,15 @@ impl StrataLog {
         })
     }
 
-    /// Append one frame; the ack returns only after sync + verify + watermark.
+    /// Append one frame; returns [`SeqAck`] after sync, verify, and watermark update.
     pub fn append(&self, kind: u8, payload: &[u8]) -> Result<SeqAck, StrataError> {
-        let acks = self.append_batch(vec![(kind, payload.to_vec())])?;
-        acks.into_iter()
+        self.append_batch(vec![(kind, payload.to_vec())])?
+            .into_iter()
             .next()
             .ok_or_else(|| StrataError::Corrupt("append_batch returned empty ack vec".into()))
     }
 
-    /// Group-commit batch API: every frame in the call shares syncs (chunked
-    /// at [`MAX_BATCH_FRAMES`]); all acks return only after verify + watermark.
+    /// Group-commit batch append (chunked at [`MAX_BATCH_FRAMES`]).
     pub fn append_batch(&self, frames: Vec<(u8, Vec<u8>)>) -> Result<Vec<SeqAck>, StrataError> {
         if frames.is_empty() {
             return Ok(Vec::new());
@@ -1921,8 +1716,6 @@ impl StrataLog {
                     return Ok(acks);
                 }
                 if g.epoch != my_epoch {
-                    // A commit was refused for lack of space and took this
-                    // call's unacked frames with it.
                     g.completed.retain(|a| !mine.contains(&a.seq));
                     return Err(refusal_error(&g));
                 }
@@ -1934,18 +1727,12 @@ impl StrataLog {
                 g.flushing = true;
                 if first_round {
                     first_round = false;
-                    // Coalescing window: <=2ms or <=64 frames.
                     let deadline = Instant::now() + GROUP_COMMIT_WINDOW;
-                    while g.queued.len() < MAX_BATCH_FRAMES {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
+                    while g.queued.len() < MAX_BATCH_FRAMES && Instant::now() < deadline {
                         g = self.inner.wait_until(g, deadline);
                     }
                 }
             }
-            // Leader: flush one chunk of at most MAX_BATCH_FRAMES.
             if g.queued.is_empty() {
                 if let Some(acks) = take_completed(&mut g.completed, &mine) {
                     g.flushing = false;
@@ -1958,65 +1745,21 @@ impl StrataLog {
                     "no queued frames but pending appends are unacked",
                 );
             }
-            let n = g.queued.len().min(MAX_BATCH_FRAMES);
-            let batch: Vec<PendingFrame> = g.queued.drain(..n).collect();
-            let watermark_before = g.last_acked_seq;
-            drop(g); // followers may queue while the pipeline runs
-
-            let (result, tail_seq) = {
-                let mut files = self.inner.lock_files();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    commit_batch(
-                        &self.inner.dir,
-                        &self.inner.signing,
-                        &mut files,
-                        batch,
-                        watermark_before,
-                    )
-                }));
-                (result, files.frames_total + 1)
-            };
-
-            let acks = match result {
-                Ok(Ok(acks)) => acks,
-                Ok(Err(refused)) => {
-                    let mut g = self.inner.lock_group();
-                    self.inner.refuse_queued(&mut g, &refused, tail_seq);
-                    // Earlier chunks of this call were acked and stay durable;
-                    // their acks are not handed back for a failed call.
-                    g.completed.retain(|a| !mine.contains(&a.seq));
-                    return Err(refused.into());
-                }
-                Err(payload) => {
-                    // Latch the failure for followers, then keep panicking.
-                    let mut g = self.inner.lock_group();
-                    g.flushing = false;
-                    g.poisoned =
-                        Some("commit batch failed (see the sibling fail-stop panic)".to_string());
-                    self.inner.cv.notify_all();
-                    std::panic::resume_unwind(payload);
-                }
-            };
-            g = self.inner.lock_group();
-            let batch_last = acks.last().map_or(watermark_before, |a| a.seq);
-            if batch_last > g.last_acked_seq {
-                g.last_acked_seq = batch_last;
-            }
-            g.completed.extend(acks.iter().copied());
+            g = self.inner.flush_one_batch(
+                g,
+                "commit batch failed (see the sibling fail-stop panic)",
+                &mine,
+            )?;
             if let Some(acks) = take_completed(&mut g.completed, &mine) {
                 g.flushing = false;
                 self.inner.cv.notify_all();
                 return Ok(acks);
             }
-            // Still leader: more of this call's (or followers') frames remain.
         }
     }
 
-    /// Seal the active segment: flush pending frames, write + sync + verify
-    /// the signed trailer, then roll a fresh segment chained to the sealed
-    /// one's hash.
+    /// Seal the active segment with a signed trailer and roll a fresh chained segment.
     pub fn seal(&self) -> Result<SealInfo, StrataError> {
-        // Take leadership so no commit can interleave with the trailer.
         let mut g = self.inner.lock_group();
         if let Some(reason) = g.poisoned.clone() {
             poisoned_panic(&reason, g.last_acked_seq);
@@ -2028,84 +1771,41 @@ impl StrataLog {
             g = self.inner.wait_for_flush(g);
         }
         g.flushing = true;
-        loop {
-            if g.queued.is_empty() {
-                break;
-            }
-            let n = g.queued.len().min(MAX_BATCH_FRAMES);
-            let batch: Vec<PendingFrame> = g.queued.drain(..n).collect();
-            let watermark_before = g.last_acked_seq;
-            drop(g);
-            let (result, tail_seq) = {
-                let mut files = self.inner.lock_files();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    commit_batch(
-                        &self.inner.dir,
-                        &self.inner.signing,
-                        &mut files,
-                        batch,
-                        watermark_before,
-                    )
-                }));
-                (result, files.frames_total + 1)
-            };
-            match result {
-                Ok(Err(refused)) => {
-                    let mut g = self.inner.lock_group();
-                    self.inner.refuse_queued(&mut g, &refused, tail_seq);
-                    return Err(refused.into());
-                }
-                Err(payload) => {
-                    let mut g = self.inner.lock_group();
-                    g.flushing = false;
-                    g.poisoned =
-                        Some("seal flush failed (see the sibling fail-stop panic)".to_string());
-                    self.inner.cv.notify_all();
-                    std::panic::resume_unwind(payload);
-                }
-                Ok(Ok(acks)) => {
-                    g = self.inner.lock_group();
-                    let last = acks.last().map_or(g.last_acked_seq, |a| a.seq);
-                    if last > g.last_acked_seq {
-                        g.last_acked_seq = last;
-                    }
-                    g.completed.extend(acks.iter().copied());
-                }
-            }
+        while !g.queued.is_empty() {
+            g = self.inner.flush_one_batch(
+                g,
+                "seal flush failed (see the sibling fail-stop panic)",
+                &[],
+            )?;
         }
         let wm = g.last_acked_seq;
         drop(g);
 
-        // Trailer phase — files lock only (all appenders are parked on the cv).
-        let mut files = self.inner.lock_files();
-        // The trailer signs the in-memory merkle root. Sign it only over bytes
-        // that still match: a segment altered since its frames were acked is
-        // history that no longer verifies, and a fresh signature must not
-        // vouch for it.
-        if let Err(err) = check_active_segment_on_disk(&files, wm) {
-            drop(files);
-            self.latch_halt(&err);
+        let release_flushing = || {
             let mut g = self.inner.lock_group();
             g.flushing = false;
             self.inner.cv.notify_all();
+        };
+
+        let mut files = self.inner.lock_files();
+        if let Err(err) = check_active_segment_on_disk(&files, wm) {
+            drop(files);
+            self.latch_halt(&err);
+            release_flushing();
             return Err(err);
         }
         let merkle = format::merkle_root(&files.leaves);
         let msg = format::signature_message(&files.segment_id, &files.prev_segment_hash, &merkle);
-        let signature: Signature = self.inner.signing.sign(&msg);
         let trailer = SegmentTrailer {
             frame_count: files.frame_count,
             merkle_root: merkle,
-            signature: signature.to_bytes(),
+            signature: self.inner.signing.sign(&msg).to_bytes(),
         };
         let wire = match borsh::to_vec(&trailer) {
             Ok(wire) => wire,
             Err(err) => {
-                // Nothing written yet: release the writer so appends go on.
                 drop(files);
-                let mut g = self.inner.lock_group();
-                g.flushing = false;
-                self.inner.cv.notify_all();
+                release_flushing();
                 return Err(err.into());
             }
         };
@@ -2113,19 +1813,11 @@ impl StrataLog {
         if let Err(e) = sync::guard_space(Site::Trailer).and_then(|()| files.file.write_all(&wire))
         {
             if is_storage_full(&e) {
-                // Cut the partial trailer off and leave the segment open.
-                let cut = files
-                    .file
-                    .set_len(trailer_at)
-                    .and_then(|()| files.file.seek(SeekFrom::Start(trailer_at)).map(|_| ()))
-                    .and_then(|()| sync::sync_file(&files.file, SyncPurpose::Segment));
-                if let Err(cut_err) = cut {
+                if let Err(cut_err) = cut_file_to(&mut files.file, trailer_at) {
                     fail_stop_io(wm, "seal-rollback", &cut_err);
                 }
                 drop(files);
-                let mut g = self.inner.lock_group();
-                g.flushing = false;
-                self.inner.cv.notify_all();
+                release_flushing();
                 return Err(e.into());
             }
             fail_stop_io(wm, "seal-write", &e);
@@ -2151,7 +1843,7 @@ impl StrataLog {
             let mut pos = 0u64;
             while pos < files.offset {
                 let to_read = usize::try_from(files.offset - pos)
-                    .unwrap_or(buf.len())
+                    .unwrap_or(usize::MAX)
                     .min(buf.len());
                 let Some(chunk) = buf.get_mut(..to_read) else {
                     break;
@@ -2178,12 +1870,6 @@ impl StrataLog {
         ) {
             Ok(created) => created,
             Err(err) => {
-                // A full volume is not damage: take the trailer back off so
-                // the segment is open again and appends go on once there is
-                // room. Anything else, or an undo that cannot be shown exact,
-                // leaves the durable trailer in place and fail-stops like any
-                // other post-write failure; reopening rolls a fresh segment
-                // forward from the sealed one.
                 let still_sealed: Option<String> = if err.is_storage_full() {
                     self.undo_seal(sealed_no, trailer_at, wm)
                         .err()
@@ -2224,11 +1910,7 @@ impl StrataLog {
         write_active_head_sig(&self.inner.dir, &rolled_sig)?;
         drop(files);
 
-        let mut g = self.inner.lock_group();
-        g.flushing = false;
-        self.inner.cv.notify_all();
-        drop(g);
-
+        release_flushing();
         Ok(SealInfo {
             sealed_segment_no: sealed_no,
             segment_id: sealed_id,
@@ -2238,19 +1920,7 @@ impl StrataLog {
         })
     }
 
-    /// Undo a seal whose trailer is durable but whose follow-on segment could
-    /// not be created: cut the trailer off so segment `sealed_no` is the open
-    /// active segment again, exactly as before the seal. The trailer was the
-    /// only thing the seal appended, and no frame can have been committed
-    /// since (the caller still holds commit leadership).
-    ///
-    /// `Err` means the undo is not known to be exact and the caller must
-    /// fail-stop. Up to the cut the trailer is still in place, and a sealed
-    /// last segment is a state `open` already recovers from.
     fn undo_seal(&self, sealed_no: u32, trailer_at: u64, wm: u64) -> Result<(), StrataError> {
-        // An open segment followed by another file halts the next open, so
-        // nothing of the failed create may remain, now or after a crash:
-        // check for a leftover and make its removal durable before the cut.
         let segs = list_segments(&self.inner.dir)?;
         if segs.last().map(|(no, _)| *no) != Some(sealed_no) {
             return Err(StrataError::Corrupt(format!(
@@ -2260,21 +1930,12 @@ impl StrataLog {
         sync::sync_dir(&self.inner.dir)?;
 
         let mut files = self.inner.lock_files();
-        files.file.set_len(trailer_at)?;
-        files.file.seek(SeekFrom::Start(trailer_at))?;
-        sync::sync_file(&files.file, SyncPurpose::Segment)?;
+        cut_file_to(&mut files.file, trailer_at)?;
         files.offset = trailer_at;
-        // Prove it: the bytes on disk are again exactly the committed frames.
         check_active_segment_on_disk(&files, wm)
     }
 
-    /// Read frames with `seq >= from_seq`, oldest first, from the durable log.
-    /// Holds the writer lock, so it sees a consistent snapshot.
-    ///
-    /// Every segment is checked on the way: frame hashes, the frame chain,
-    /// the segment chain, and each sealed segment's signed trailer. Damage
-    /// anywhere is a [`StrataError::Halt`] and also stops further appends;
-    /// a damaged log never yields a shorter prefix.
+    /// Read frames with `seq >= from_seq`, oldest first, verifying every segment along the way.
     pub fn read_frames(&self, from_seq: u64) -> Result<Vec<FrameRecord>, StrataError> {
         let wm = self.inner.lock_group().last_acked_seq;
         let mut out = Vec::new();
@@ -2292,19 +1953,13 @@ impl StrataLog {
                 },
             )
         };
-        match result {
-            Ok(_) => Ok(out),
-            Err(err) => {
-                self.latch_halt(&err);
-                Err(err)
-            }
+        if let Err(err) = &result {
+            self.latch_halt(err);
         }
+        result.map(|_| out)
     }
 
-    /// Re-verify every segment from disk against this process's view of the
-    /// log: header and frame chains, payload hashes, each sealed segment's
-    /// signed trailer, and the frame count. Read-only. Damage returns
-    /// [`StrataError::Halt`] and stops further appends.
+    /// Re-verify every segment from disk against this writer's state.
     pub fn verify_log(&self) -> Result<LogReport, StrataError> {
         let wm = self.inner.lock_group().last_acked_seq;
         let result = {
@@ -2323,19 +1978,15 @@ impl StrataLog {
         result
     }
 
-    /// `Ok` while the log accepts writes; the recorded halt once a check has
-    /// found damage in durable history. Callers whose write path has no error
-    /// channel of its own use this to refuse before starting.
+    /// Returns `Ok(())` while the log accepts writes, or the latched halt error.
     pub fn ensure_writable(&self) -> Result<(), StrataError> {
-        match self.inner.lock_group().halted.as_ref() {
-            Some(detail) => Err(halted_for_writes(detail)),
-            None => Ok(()),
-        }
+        self.inner
+            .lock_group()
+            .halted
+            .as_ref()
+            .map_or(Ok(()), |detail| Err(halted_for_writes(detail)))
     }
 
-    /// Remember that durable history no longer verifies, so appends and seals
-    /// are refused. Only [`StrataError::Halt`] latches; an I/O error reading
-    /// the files says nothing about the bytes.
     fn latch_halt(&self, err: &StrataError) {
         if let StrataError::Halt(detail) = err {
             let mut g = self.inner.lock_group();
@@ -2347,7 +1998,6 @@ impl StrataLog {
 
     /// Advisory point-in-time head snapshot.
     pub fn head(&self) -> HeadInfo {
-        // Never hold both locks: snapshot group state, then writer state.
         let (next_seq, last_acked_seq) = {
             let g = self.inner.lock_group();
             (g.next_seq, g.last_acked_seq)
@@ -2365,10 +2015,7 @@ impl StrataLog {
         }
     }
 
-    /// Re-verify the active segment's tail from disk: recompute every frame's
-    /// blake3 and chain link, and validate the trailer if one is present.
-    /// Read-only — never truncates. Returns [`StrataError::Halt`] on any
-    /// damage found.
+    /// Re-verify the active segment's tail from disk without mutating files.
     pub fn verify_tail(&self) -> Result<TailReport, StrataError> {
         let result = self.verify_tail_inner();
         if let Err(err) = &result {
@@ -2389,8 +2036,7 @@ impl StrataLog {
                 "verify_tail: header unreadable",
             ));
         };
-        let hh = format::header_hash(&header);
-        let (stop, st) = scan_frames(&bytes, hh);
+        let (stop, st) = scan_frames(&bytes, format::header_hash(&header));
         let first_seq = f.frames_total.saturating_sub(st.frame_count) + 1;
         let last_seq = f.frames_total;
         match stop {
@@ -2403,26 +2049,28 @@ impl StrataLog {
                 trailer: None,
             }),
             TailStop::Trailer { trailer, offset } => {
-                match validate_trailer(&trailer, &st, &header, &self.inner.signing) {
-                    Ok(()) => Ok(TailReport {
-                        segment_no: f.segment_no,
-                        frames_verified: st.frame_count,
-                        first_seq,
-                        last_seq,
-                        last_frame_hash: st.last_frame_hash,
-                        trailer: Some(TrailerCheck {
-                            frame_count: trailer.frame_count,
-                            merkle_root: trailer.merkle_root,
-                            signature_valid: true,
-                        }),
+                validate_trailer(&trailer, &st, &header, &self.inner.signing).map_err(
+                    |reason| {
+                        halt_err(
+                            wm,
+                            f.segment_no,
+                            offset as u64,
+                            format!("verify_tail: trailer: {reason}"),
+                        )
+                    },
+                )?;
+                Ok(TailReport {
+                    segment_no: f.segment_no,
+                    frames_verified: st.frame_count,
+                    first_seq,
+                    last_seq,
+                    last_frame_hash: st.last_frame_hash,
+                    trailer: Some(TrailerCheck {
+                        frame_count: trailer.frame_count,
+                        merkle_root: trailer.merkle_root,
+                        signature_valid: true,
                     }),
-                    Err(reason) => Err(halt_err(
-                        wm,
-                        f.segment_no,
-                        offset as u64,
-                        format!("verify_tail: trailer: {reason}"),
-                    )),
-                }
+                })
             }
             TailStop::Torn { offset, reason } => Err(halt_err(
                 wm,

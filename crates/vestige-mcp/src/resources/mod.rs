@@ -1,6 +1,4 @@
-//! MCP Resources
-//!
-//! Resource implementations for the Vestige MCP server.
+//! MCP resource handlers for the Vestige server.
 
 pub mod codebase;
 pub mod memory;

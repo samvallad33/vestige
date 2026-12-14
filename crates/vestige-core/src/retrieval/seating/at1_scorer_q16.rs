@@ -1,19 +1,5 @@
-//! Unified deterministic `Q16.16` integer `@1` & `@5` turn/session gatekeeper scorer.
-//!
-//! Combines:
-//! 1. Deep candidate pool assembly (`pool@48`: pipeline turns + top-30 scene + top-20 own +
-//!    exchange dyads from top-6 sessions),
-//! 2. 36 pure-integer linguistic, discourse, temporal, lexical-specificity, and epistemic features:
-//!    - Spoken prose (`tf[0..2]`) vs photo-caption (`tf[2]` / `blip_feats`) disentanglement,
-//!    - Speaker-subject alignment + epistemic presupposition deficit shield (`F17`),
-//!    - Fine Li & Roth (COLING 2002) answer typing backed by SHA-256-pinned Princeton WordNet 3.1,
-//!      GeoNames gazetteer (`countryInfo`, `admin1CodesASCII`, `cities15000`), and Wikidata CC0,
-//!    - Session calendar year / month / season alignment (`dates.rs`),
-//!    - Partner-question adjacency at `t - 1` and `t - 2`, photo-opener continuation at `t + 2`,
-//!      and originating-turn primacy over anaphoric echoes,
-//!    - 5-ballot Copeland / Condorcet pairwise tournament (`F35`),
-//! 3. Frozen SHA-256-pinned integer GBDT / LambdaMART tree ensemble fitted strictly on a
-//!    disjoint conversation split with zero floating-point operations at inference time.
+//! Unified deterministic `Q16.16` integer `@1` & `@5` turn/session gatekeeper scorer
+//! (`pool@56`, 48 integer linguistic/discourse/Condorcet features, frozen SHA-256 GBDT).
 
 use crate::retrieval::fusion::kemeny_mrf::{ieee754_bits_to_q16, shannon_ic_q16};
 use crate::retrieval::*;
@@ -45,8 +31,17 @@ pub struct GbdtNode {
     pub thresh_or_leaf: i32,
 }
 
+const fn gn(feat: u8, left: u8, right: u8, thresh_or_leaf: i32) -> GbdtNode {
+    GbdtNode {
+        feat,
+        left,
+        right,
+        thresh_or_leaf,
+    }
+}
+
 // === BEGIN FROZEN GBDT WEIGHTS (fitted strictly on Convs 1-5 disjoint split, verified by SHA-256 test) ===
-//  SHA-256 hex digest of the canonical byte encoding of `AT1_TREE_ROOTS` + `AT1_TREE_NODES`.
+// SHA-256 hex digest of the canonical byte encoding of `AT1_TREE_ROOTS` + `AT1_TREE_NODES`.
 
 /// Start index of each tree inside `AT1_TREE_NODES`.
 pub const AT1_TREE_ROOTS: &[u16] = &[
@@ -58,11418 +53,1908 @@ pub const AT1_TREE_ROOTS: &[u16] = &[
 
 /// Frozen GBDT node table.
 pub const AT1_TREE_NODES: &[GbdtNode] = &[
-    GbdtNode {
-        feat: 0,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 46080,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 30902,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 52428,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 12384,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -6059,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -5263,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1942,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1905,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 44032,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 39084,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -4318,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -747,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2372,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2261,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 11770,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 18724,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 28086,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -4434,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1164,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2043,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2341,
-    },
-    GbdtNode {
-        feat: 1,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 300,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3872,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 43469,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1916,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 5976,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 34494,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 46080,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 30902,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -5203,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1732,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 18724,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3856,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 567,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 52428,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 40809,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3834,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1237,
-    },
-    GbdtNode {
-        feat: 46,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1044,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3922,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 23,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 12,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3701,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -76,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 47104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1020,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3295,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 46080,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 28086,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 321,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3241,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 8052,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2644,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 5106,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 45056,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 30902,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 49152,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 3,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -4704,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3026,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 59578,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3392,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -711,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 21,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3303,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -509,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 3190,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 149,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2809,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 11770,
-    },
-    GbdtNode {
-        feat: 7,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 5119,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -4296,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -592,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 18,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2459,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1794,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 43469,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 27038,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1484,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2248,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3772,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 4690,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 34494,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 32234,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 52428,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 3,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -4280,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2367,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1374,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1923,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 39321,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3411,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -697,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 7,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3000,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1961,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 23,
-    },
-    GbdtNode {
-        feat: 28,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 32768,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2931,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 987,
-    },
-    GbdtNode {
-        feat: 7,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1850,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1417,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 48128,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1944,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3901,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 53398,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2635,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 4302,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 34494,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 20319,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 11674,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -4124,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3442,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 40960,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2911,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -320,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 40809,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 54613,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2769,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1984,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -736,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3603,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 1,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -309,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2968,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 17711,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3138,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 639,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 48128,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1531,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2888,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2742,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 4023,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 46080,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 30902,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 76458,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3839,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1768,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 130,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2596,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -377,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 8900,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2819,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -302,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 61760,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2286,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3159,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 40809,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 8900,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 27038,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3453,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -949,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1286,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1965,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 40960,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -207,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2744,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 53398,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1546,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3810,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 30902,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 76458,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 46080,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3668,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1344,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 19787,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1922,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1143,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 326164,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 130,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3012,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -652,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 58868,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1708,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1999,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 40809,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 8900,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 27038,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3131,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -950,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 4,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1184,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2128,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 8900,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1357,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3120,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 53398,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1310,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3629,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 34494,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 16032,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 46811,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3564,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1039,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 3,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2460,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 698,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 40809,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 54613,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2163,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1580,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -819,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3042,
-    },
-    GbdtNode {
-        feat: 1,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 39084,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 18,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1382,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1018,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1831,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2756,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 53398,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 7016,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2697,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -597,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2106,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3499,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 34494,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 20319,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 46811,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 16032,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3461,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2341,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 2289,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2027,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1916,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 505534,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2626,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 766,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 58868,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -45,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2615,
-    },
-    GbdtNode {
-        feat: 1,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1816,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 493,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 29127,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 50,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2508,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 25,
-        right: 26,
-        thresh_or_leaf: 11770,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1398,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 27,
-        right: 28,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1930,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3349,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 34494,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 20319,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 46811,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 16032,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3356,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2163,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 2289,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1905,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1972,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 43008,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2672,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -310,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 37181,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -804,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1993,
-    },
-    GbdtNode {
-        feat: 1,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1652,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 510,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1675,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2153,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2774,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -61,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 53398,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1549,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3287,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 30902,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 27038,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 11674,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 52428,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3292,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 964,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2399,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -36,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 47104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2577,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -37,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 9,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1988,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2095,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 3,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 347262,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 898,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2144,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 181,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 58868,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1745,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1859,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 48128,
-    },
-    GbdtNode {
-        feat: 6,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 61440,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1589,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2138,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2366,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3190,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 13894,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 21372,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 46811,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3221,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -477,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1907,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1024,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 40960,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2854,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -961,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 8900,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -249,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1693,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 53398,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 40960,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 8975,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1847,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1919,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1399,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2043,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 48128,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1015,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2660,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1438,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3050,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 48022,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 10888,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 49152,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3246,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -878,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2960,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1438,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 1484,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 43008,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2338,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -612,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 40960,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -657,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1859,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 8052,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 1902,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2861,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 133,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 462211,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 413,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1710,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 48128,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1881,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1682,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 43469,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -261,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2919,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 20319,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 16032,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 46811,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 50572,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3136,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2203,
-    },
-    GbdtNode {
-        feat: 11,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2215,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2634,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 33148,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2426,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 661,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 130,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1326,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1013,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 8900,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 338,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2153,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 37449,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -29,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2508,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 61760,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 29491,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -5084,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1907,
-    },
-    GbdtNode {
-        feat: 45,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2954,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 504,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 21372,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 72089,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3106,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 957,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: -3,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2460,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -659,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 19,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -771,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2516,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 1936,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -640,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1503,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 8900,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 32623,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1968,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 406,
-    },
-    GbdtNode {
-        feat: 6,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 63488,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 39,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2318,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 61760,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3750,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1645,
-    },
-    GbdtNode {
-        feat: 45,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2845,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 405,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 21372,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 46811,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3049,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2143,
-    },
-    GbdtNode {
-        feat: 11,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1849,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2078,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 47104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2106,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -56,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 2289,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -547,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1442,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 28086,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2168,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -268,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1412,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -839,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 61760,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1022,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1815,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 25206,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 316,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2769,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 21372,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 46811,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2989,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2021,
-    },
-    GbdtNode {
-        feat: 46,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1750,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1173,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 45056,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2192,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -430,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -12,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2466,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 43286,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 44470,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2032,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 89,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 111,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 113,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1724,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 838221,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1299,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2910,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 53398,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2425,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2842,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 13894,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 28086,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1411,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3030,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 217823,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1614,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1544,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 2517,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1998,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 256,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1137,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1134,
-    },
-    GbdtNode {
-        feat: 1,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2335,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 188,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 32,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1629,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1451,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 52428,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2033,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2894,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -148,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 21372,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 45511,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2918,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1757,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 58254,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 872,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1298,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 48,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2119,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -364,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 1936,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -460,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1433,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 49796,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 65,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -537,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 837,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 52428,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1838,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1804,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 24576,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -4850,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1000,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -372,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2470,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 13894,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 28086,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1088,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2932,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 217823,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1649,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1379,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: -5,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 6601,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2079,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 949,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -986,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 811,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 40960,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1624,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 181,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1577,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -886,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 838221,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 813,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2729,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 53398,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2347,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2625,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 20319,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 10888,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 4,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2843,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -15,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 4,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 368,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1864,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 130,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1702,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1246,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 18,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -583,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1272,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 24576,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -709,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3614,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2942,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 852,
-    },
-    GbdtNode {
-        feat: 45,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 24576,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 23,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2210,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2378,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1515,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 13894,
-    },
-    GbdtNode {
-        feat: 6,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 63488,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 11674,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2875,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1880,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 1936,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1777,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 283,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 43008,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 24576,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1651,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 92,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -574,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1685,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 8900,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 36,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2008,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -238,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1823,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 838221,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 47104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -365,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1436,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 53398,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2152,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2461,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 7495,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3109,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1691,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 14620,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2888,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -252,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 17711,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1715,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1271,
-    },
-    GbdtNode {
-        feat: 46,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1476,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 892,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 5,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 1484,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1479,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 45,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 1621,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -510,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1721,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 47104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -374,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1737,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 21845,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 496,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2923,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 7495,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 3028,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1596,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 54613,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2826,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 361,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 27983,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1651,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1126,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 34494,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1165,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -982,
-    },
-    GbdtNode {
-        feat: 7,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 39321,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2412,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 346,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2916,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 560,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 467,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2161,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -72,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2708,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 10123,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 52,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2057,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1617,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 54613,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2764,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 638,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 20480,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 474,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2444,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 551235,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 700,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1235,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1621,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 21845,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 17711,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1091,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -4552,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -884,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1122,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: -524288,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 695,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2218,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 45875,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1012,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2042,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 10888,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 52,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 54613,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2749,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 801,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1614,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1938,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 217823,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -18,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2516,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2124,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 405,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 39321,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -145,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2502,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1757,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1283,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 48022,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 49152,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 483,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1816,
-    },
-    GbdtNode {
-        feat: 3,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 25,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -919,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2478,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 6966,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2767,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1327,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 14620,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2710,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 259,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 37449,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2134,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -61,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 29,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -583,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1264,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -922,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 382,
-    },
-    GbdtNode {
-        feat: 45,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1954,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1942,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 53398,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 44470,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1310,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1986,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 32,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2665,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 794,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 10123,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2954,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1268,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 4,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2550,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 399,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 3,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 4857,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 366,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2320,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 362495,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1228,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -644,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 762999,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2074,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 39,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 65,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2189,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 6,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2222,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 899,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 24576,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -996,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1809,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 8777,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 48022,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 45511,
-    },
-    GbdtNode {
-        feat: 28,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 96,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2556,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -290,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 3774,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1432,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 703,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 439998,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1804,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -269,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 5100,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2122,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -694,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 675518,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2576,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 405,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 70,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1776,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 56341,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2113,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1122,
-    },
-    GbdtNode {
-        feat: 3,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 25,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -918,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2402,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 8777,
-    },
-    GbdtNode {
-        feat: 3,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 48,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 13,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 44032,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2738,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -243,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 4007,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -140,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 624,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 48022,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -452,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2222,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 439998,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -480,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1194,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2043,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 25,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 48128,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 192,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1956,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 48022,
-    },
-    GbdtNode {
-        feat: 14,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1194,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1619,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 32,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2397,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 611,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 8777,
-    },
-    GbdtNode {
-        feat: 3,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 48,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 13,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 44032,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2702,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -219,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 4007,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -135,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 625,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 3,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 24496,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2467,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 710,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1715,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -131,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1930,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 16,
-    },
-    GbdtNode {
-        feat: 45,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1592,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1540,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 1106,
-    },
-    GbdtNode {
-        feat: 14,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1558,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1595,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 2517,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1481,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2846,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 8777,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 23058,
-    },
-    GbdtNode {
-        feat: 7,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2814,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1120,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 16384,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1258,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -386,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 43690,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2299,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1174,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1630,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1004,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -15,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1626,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 24576,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2103,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1470,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 56341,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2048,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 931,
-    },
-    GbdtNode {
-        feat: 47,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 75,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -417,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2235,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 8777,
-    },
-    GbdtNode {
-        feat: 3,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 48,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: 46,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -144,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2805,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 7,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1434,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 485,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 837,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2208,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1165,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 352,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 40960,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 447363,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1838,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1429,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 1106,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -702,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 815,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 255,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1370,
-    },
-    GbdtNode {
-        feat: 3,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 43,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -444,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2269,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 38914,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 6966,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2821,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -777,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 52,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2560,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -843,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 20480,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 494,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2183,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 551235,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 681,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1125,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 56173,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -339,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2457,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 45,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1384,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 48022,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 49152,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 564,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1960,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 1621,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 505,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2127,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 6481,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 48022,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 52,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1502,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2619,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1229,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 439998,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: -127048,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -99,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1633,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2233,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -452,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 40960,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -708,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 673,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 17711,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1832,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1420,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 61760,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -885,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 432,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1092,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1437,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 21845,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 19260,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -991,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1954,
-    },
-    GbdtNode {
-        feat: 36,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 26214,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2682,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 370,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 46811,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1652,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1212,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 33148,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 267,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -4955,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 675518,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2164,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 672,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -652,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 634,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 32,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 4,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1127,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2560,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1285,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 837,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 45511,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 25486,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 55804,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -800,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1263,
-    },
-    GbdtNode {
-        feat: 13,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 888425,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 201,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2727,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 130,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 7,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1127,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 445,
-    },
-    GbdtNode {
-        feat: 6,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 51200,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -597,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1836,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 22754,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 627,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -508,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 3,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -316,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2551,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 25746,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 898,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1148,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1174,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 32,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2090,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 599,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 14,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 45511,
-    },
-    GbdtNode {
-        feat: 13,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 888425,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 1760,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1714,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1184,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 25486,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 288,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2680,
-    },
-    GbdtNode {
-        feat: 6,
-        left: 10,
-        right: 11,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -906,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 12,
-        right: 13,
-        thresh_or_leaf: -440012,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -490,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1532,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 15,
-        right: 22,
-        thresh_or_leaf: 898,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 16,
-        right: 19,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 17,
-        right: 18,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1202,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 138,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 20,
-        right: 21,
-        thresh_or_leaf: 84,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2734,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 829,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 23,
-        right: 26,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 24,
-        right: 25,
-        thresh_or_leaf: 14131,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 706,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -273,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 27,
-        right: 28,
-        thresh_or_leaf: 32,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1942,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -17,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 36044,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: 30,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1548,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1270,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 28086,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2823,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 108,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 130,
-    },
-    GbdtNode {
-        feat: 21,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 461,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1632,
-    },
-    GbdtNode {
-        feat: 6,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 47104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -960,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1773,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 675518,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1973,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 624,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -505,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 466,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 21845,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 473,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1563,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 32,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1881,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 315,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 6481,
-    },
-    GbdtNode {
-        feat: 3,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 55,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 13,
-    },
-    GbdtNode {
-        feat: 46,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 141,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2352,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 898,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -78,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 656,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 46,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1076,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1763,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1781,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 341,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 40960,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 53699,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -491,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2479,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 17711,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -513,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1653,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1001,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 281,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 587,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1704,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 21845,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 19260,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1276,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2286,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 17711,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 139,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2989,
-    },
-    GbdtNode {
-        feat: 6,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 63488,
-    },
-    GbdtNode {
-        feat: 46,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 294,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2893,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 48,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1727,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1681,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 52428,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -381,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3615,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 838221,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 190,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1679,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 4,
-    },
-    GbdtNode {
-        feat: 30,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -554,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1869,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 32,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2244,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 213,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 898,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 6864,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: 46,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1160,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1522,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 43690,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2058,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 418,
-    },
-    GbdtNode {
-        feat: 19,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 6,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 541,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1435,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1106,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1251,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 19260,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 36044,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2206,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 101,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -351,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 558,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 2517,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -196,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1601,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 643,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2446,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -46,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 36044,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 25486,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 42819,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -673,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1274,
-    },
-    GbdtNode {
-        feat: 13,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 888425,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 411,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2664,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 130,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 838221,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1475,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 158,
-    },
-    GbdtNode {
-        feat: 6,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 47104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -873,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1739,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 61760,
-    },
-    GbdtNode {
-        feat: 36,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 18724,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2166,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1270,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 44438,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -623,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1077,
-    },
-    GbdtNode {
-        feat: 40,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 29,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -198,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 765,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 1573,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2503,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 37,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 37449,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 29127,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 233,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2487,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 36700,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1272,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -860,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 2289,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 7,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1051,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 261,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 20856,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -332,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1805,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 17,
-        right: 22,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 18,
-        right: 19,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3120,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 20,
-        right: 21,
-        thresh_or_leaf: 26214,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1072,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1098,
-    },
-    GbdtNode {
-        feat: 45,
-        left: 23,
-        right: 26,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 24,
-        right: 25,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -385,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 566,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 27,
-        right: 28,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -658,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3049,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 36044,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 25486,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 8507,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -632,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1226,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 1760,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 411,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2578,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 36700,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 863,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1137,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 510509,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1578,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -330,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 17,
-        right: 22,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 18,
-        right: 19,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3073,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 20,
-        right: 21,
-        thresh_or_leaf: 26214,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1056,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1045,
-    },
-    GbdtNode {
-        feat: 45,
-        left: 23,
-        right: 26,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 24,
-        right: 25,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -116,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 675,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 27,
-        right: 28,
-        thresh_or_leaf: 56173,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 440,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2651,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 898,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 39084,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -719,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3434,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 4885,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 604,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1217,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 6601,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2488,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 345,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2785,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -719,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 47,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 16807,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 483,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1001,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1770,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 516,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 2517,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -238,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1550,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 643,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2210,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -132,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 36044,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: 3,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 62,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -987,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1334,
-    },
-    GbdtNode {
-        feat: 39,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 26214,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2504,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -186,
-    },
-    GbdtNode {
-        feat: 6,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 762999,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1282,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 56,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 551235,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1404,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -694,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1106,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 52395,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 675518,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -354,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1141,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 3207,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2268,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1812,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 84,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 230535,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 367,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1543,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 43008,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1663,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 473,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 61760,
-    },
-    GbdtNode {
-        feat: 36,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 19660,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 27983,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2244,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 356,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: -4,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -412,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1618,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 44438,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 33148,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1391,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 880,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 27979,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -647,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1237,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 7939,
-    },
-    GbdtNode {
-        feat: 40,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 29,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -509,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 387,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 1573,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2292,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -327,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 43008,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -776,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2658,
-    },
-    GbdtNode {
-        feat: 33,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1210,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -891,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 36044,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 25486,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 42819,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -580,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1341,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 1760,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 491,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2472,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 130,
-    },
-    GbdtNode {
-        feat: 21,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 268,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1414,
-    },
-    GbdtNode {
-        feat: 6,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 47104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -755,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1678,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 178,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2891,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -415,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 425,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 56341,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 42850,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1595,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1924,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 57344,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2329,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -658,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 1,
-        right: 8,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 3,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3010,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 4,
-        right: 7,
-        thresh_or_leaf: 26214,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 5,
-        right: 6,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -51,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1139,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 949,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 9,
-        right: 16,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 36044,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 475,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2256,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 130,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1078,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1060,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 20,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 46,
-        left: 18,
-        right: 19,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1256,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 20,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 21,
-        right: 22,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -296,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 837,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 1,
-        right: 10,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 2,
-        right: 7,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 838221,
-    },
-    GbdtNode {
-        feat: 40,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2988,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -239,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 394,
-    },
-    GbdtNode {
-        feat: 39,
-        left: 8,
-        right: 9,
-        thresh_or_leaf: 32768,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -505,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1011,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 11,
-        right: 18,
-        thresh_or_leaf: 39,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 12,
-        right: 15,
-        thresh_or_leaf: 43008,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 13,
-        right: 14,
-        thresh_or_leaf: 6601,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2121,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 332,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 16,
-        right: 17,
-        thresh_or_leaf: 56173,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1558,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -866,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 19,
-        right: 22,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 47,
-        left: 20,
-        right: 21,
-        thresh_or_leaf: 16807,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 475,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -617,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 23,
-        right: 24,
-        thresh_or_leaf: 36548,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 861,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 1,
-        right: 8,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 3,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2920,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 4,
-        right: 7,
-        thresh_or_leaf: 26214,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 5,
-        right: 6,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -15,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1101,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 875,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 9,
-        right: 16,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 49152,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 35338,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1244,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1575,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: -512899,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -207,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1963,
-    },
-    GbdtNode {
-        feat: 40,
-        left: 17,
-        right: 20,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 18,
-        right: 19,
-        thresh_or_leaf: 61760,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2543,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -109,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 21,
-        right: 22,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -234,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 542,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 1,
-        right: 10,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 2,
-        right: 7,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 838221,
-    },
-    GbdtNode {
-        feat: 40,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2896,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -235,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 411,
-    },
-    GbdtNode {
-        feat: 39,
-        left: 8,
-        right: 9,
-        thresh_or_leaf: 32768,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -487,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 944,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 11,
-        right: 18,
-        thresh_or_leaf: 7939,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 12,
-        right: 15,
-        thresh_or_leaf: 898,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 13,
-        right: 14,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -780,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1625,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 16,
-        right: 17,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 17,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1055,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 19,
-        right: 22,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 18,
-        left: 20,
-        right: 21,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 727,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1477,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 23,
-        right: 24,
-        thresh_or_leaf: 45056,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2161,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 455,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 1,
-        right: 8,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 3,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2824,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -979,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 6,
-        right: 7,
-        thresh_or_leaf: 45056,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -290,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1018,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 9,
-        right: 16,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 40,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1347,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 123,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 6601,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2046,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1820,
-    },
-    GbdtNode {
-        feat: 19,
-        left: 17,
-        right: 20,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 18,
-        right: 19,
-        thresh_or_leaf: 28086,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1411,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 748,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 21,
-        right: 22,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 113,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1691,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 14,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 47,
-        left: 2,
-        right: 7,
-        thresh_or_leaf: 46687,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 49152,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 12430,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2482,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -160,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 354,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 8,
-        right: 11,
-        thresh_or_leaf: 52428,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 9,
-        right: 10,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1555,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1062,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 12,
-        right: 13,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2080,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 914,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 15,
-        right: 22,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 16,
-        right: 19,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 17,
-        right: 18,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2670,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 15,
-    },
-    GbdtNode {
-        feat: 6,
-        left: 20,
-        right: 21,
-        thresh_or_leaf: 55296,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1313,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -37,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 23,
-        right: 26,
-        thresh_or_leaf: 18,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 24,
-        right: 25,
-        thresh_or_leaf: 10888,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -75,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1928,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 27,
-        right: 28,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1210,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2383,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 1621,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 4885,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 7939,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -41,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1762,
-    },
-    GbdtNode {
-        feat: 47,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 40,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1377,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1975,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 6601,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2033,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 983,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2692,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -749,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 111,
-    },
-    GbdtNode {
-        feat: 40,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 56173,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 234,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -689,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1621,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1839,
-    },
-    GbdtNode {
-        feat: 30,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 43690,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -488,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1313,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1386,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1235,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 1,
-        right: 8,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 3,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2741,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -979,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 6,
-        right: 7,
-        thresh_or_leaf: 45056,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -300,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 938,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 9,
-        right: 16,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 47,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 46687,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 49152,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2363,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 354,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 52428,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 959,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1145,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 17,
-        right: 20,
-        thresh_or_leaf: 30256,
-    },
-    GbdtNode {
-        feat: 45,
-        left: 18,
-        right: 19,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 264,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1185,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 21,
-        right: 22,
-        thresh_or_leaf: 33148,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2049,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 423,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 1,
-        right: 8,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 3,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2692,
-    },
-    GbdtNode {
-        feat: 20,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -926,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 6,
-        right: 7,
-        thresh_or_leaf: 51641,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -362,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 861,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 9,
-        right: 16,
-        thresh_or_leaf: 7939,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: 3,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 38104,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 45,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -915,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 3,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1866,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1068,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 17,
-        right: 20,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 18,
-        right: 19,
-        thresh_or_leaf: 61680,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1403,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 865,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 21,
-        right: 22,
-        thresh_or_leaf: 34494,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2180,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 545,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 16212,
-    },
-    GbdtNode {
-        feat: 39,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 26214,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: -65536,
-    },
-    GbdtNode {
-        feat: 30,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1543,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1010,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 11845,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2167,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -190,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: -440012,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 16693,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -873,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 396,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 18854,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -302,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1624,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 34494,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 285,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -641,
-    },
-    GbdtNode {
-        feat: 39,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 43690,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -264,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1258,
-    },
-    GbdtNode {
-        feat: 19,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 26214,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1358,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 844,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 62805,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1505,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -71,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 1,
-        right: 14,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 2,
-        right: 7,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 3,
-        right: 4,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2665,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 5,
-        right: 6,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -941,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 539,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 8,
-        right: 11,
-        thresh_or_leaf: 39,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 9,
-        right: 10,
-        thresh_or_leaf: -5,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2023,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 193,
-    },
-    GbdtNode {
-        feat: 15,
-        left: 12,
-        right: 13,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -480,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 208,
-    },
-    GbdtNode {
-        feat: 14,
-        left: 15,
-        right: 20,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 35,
-        left: 16,
-        right: 17,
-        thresh_or_leaf: -7,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -661,
-    },
-    GbdtNode {
-        feat: 28,
-        left: 18,
-        right: 19,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2223,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -290,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 21,
-        right: 24,
-        thresh_or_leaf: 46052,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 40809,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -553,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1717,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 25,
-        right: 26,
-        thresh_or_leaf: 63195,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2064,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 803,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 1,
-        right: 10,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 2,
-        right: 7,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 3,
-        right: 4,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -781,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 5,
-        right: 6,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -289,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 763,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 8,
-        right: 9,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2705,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -102,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 11,
-        right: 18,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: 42,
-        left: 12,
-        right: 15,
-        thresh_or_leaf: 130,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 13,
-        right: 14,
-        thresh_or_leaf: 34492,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 957,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -767,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 16,
-        right: 17,
-        thresh_or_leaf: 30256,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 233,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1774,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 19,
-        right: 22,
-        thresh_or_leaf: 61760,
-    },
-    GbdtNode {
-        feat: 14,
-        left: 20,
-        right: 21,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 931,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1560,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 23,
-        right: 24,
-        thresh_or_leaf: 57344,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2152,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1288,
-    },
-    GbdtNode {
-        feat: 22,
-        left: 1,
-        right: 8,
-        thresh_or_leaf: -2,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 2,
-        right: 3,
-        thresh_or_leaf: 65325,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2597,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 4,
-        right: 7,
-        thresh_or_leaf: 26214,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 5,
-        right: 6,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -8,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1018,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 646,
-    },
-    GbdtNode {
-        feat: 40,
-        left: 9,
-        right: 16,
-        thresh_or_leaf: -1,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 61760,
-    },
-    GbdtNode {
-        feat: 39,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 43690,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2662,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 380,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 207080,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 813,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1750,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 17,
-        right: 20,
-        thresh_or_leaf: 47,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 18,
-        right: 19,
-        thresh_or_leaf: 43008,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1830,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 806,
-    },
-    GbdtNode {
-        feat: 45,
-        left: 21,
-        right: 22,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 265,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1254,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: 38,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 838221,
-    },
-    GbdtNode {
-        feat: 9,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 1025798,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 51641,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 31,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1055,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 3,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2179,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 890,
-    },
-    GbdtNode {
-        feat: 7,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 21845,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2928,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 623,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1937,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -923,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 18,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 53398,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 137,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1224,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 927,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 49152,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 2296,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -197,
-    },
-    GbdtNode {
-        feat: 4,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 5947,
-    },
-    GbdtNode {
-        feat: 27,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 643,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -384,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1528,
-    },
-    GbdtNode {
-        feat: 17,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: -493567,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 109,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2597,
-    },
-    GbdtNode {
-        feat: 29,
-        left: 1,
-        right: 16,
-        thresh_or_leaf: 13163,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 2,
-        right: 9,
-        thresh_or_leaf: 40960,
-    },
-    GbdtNode {
-        feat: 43,
-        left: 3,
-        right: 6,
-        thresh_or_leaf: 48485,
-    },
-    GbdtNode {
-        feat: 24,
-        left: 4,
-        right: 5,
-        thresh_or_leaf: 1,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 65,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1267,
-    },
-    GbdtNode {
-        feat: 0,
-        left: 7,
-        right: 8,
-        thresh_or_leaf: 46080,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -525,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -3590,
-    },
-    GbdtNode {
-        feat: 26,
-        left: 10,
-        right: 13,
-        thresh_or_leaf: 1484,
-    },
-    GbdtNode {
-        feat: 34,
-        left: 11,
-        right: 12,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -822,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 261,
-    },
-    GbdtNode {
-        feat: 8,
-        left: 14,
-        right: 15,
-        thresh_or_leaf: 58982,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1120,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -790,
-    },
-    GbdtNode {
-        feat: 16,
-        left: 17,
-        right: 24,
-        thresh_or_leaf: 0,
-    },
-    GbdtNode {
-        feat: 37,
-        left: 18,
-        right: 21,
-        thresh_or_leaf: 24576,
-    },
-    GbdtNode {
-        feat: 12,
-        left: 19,
-        right: 20,
-        thresh_or_leaf: 62805,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -2121,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 510,
-    },
-    GbdtNode {
-        feat: 44,
-        left: 22,
-        right: 23,
-        thresh_or_leaf: 2,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -481,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1289,
-    },
-    GbdtNode {
-        feat: 5,
-        left: 25,
-        right: 28,
-        thresh_or_leaf: 45453,
-    },
-    GbdtNode {
-        feat: 2,
-        left: 26,
-        right: 27,
-        thresh_or_leaf: 17143,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 879,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: -1858,
-    },
-    GbdtNode {
-        feat: 31,
-        left: 29,
-        right: 30,
-        thresh_or_leaf: 46811,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 1975,
-    },
-    GbdtNode {
-        feat: u8::MAX,
-        left: 0,
-        right: 0,
-        thresh_or_leaf: 193,
-    },
+    gn(0, 1, 16, 46080),
+    gn(2, 2, 9, 30902),
+    gn(8, 3, 6, 52428),
+    gn(2, 4, 5, 12384),
+    gn(u8::MAX, 0, 0, -6059),
+    gn(u8::MAX, 0, 0, -5263),
+    gn(15, 7, 8, -1),
+    gn(u8::MAX, 0, 0, -1942),
+    gn(u8::MAX, 0, 0, 1905),
+    gn(0, 10, 13, 44032),
+    gn(4, 11, 12, 39084),
+    gn(u8::MAX, 0, 0, -4318),
+    gn(u8::MAX, 0, 0, -747),
+    gn(35, 14, 15, -1),
+    gn(u8::MAX, 0, 0, -2372),
+    gn(u8::MAX, 0, 0, 2261),
+    gn(4, 17, 24, 11770),
+    gn(37, 18, 21, 18724),
+    gn(8, 19, 20, 28086),
+    gn(u8::MAX, 0, 0, -4434),
+    gn(u8::MAX, 0, 0, 1164),
+    gn(18, 22, 23, 0),
+    gn(u8::MAX, 0, 0, -2043),
+    gn(u8::MAX, 0, 0, 2341),
+    gn(1, 25, 28, 0),
+    gn(35, 26, 27, 1),
+    gn(u8::MAX, 0, 0, 300),
+    gn(u8::MAX, 0, 0, 3872),
+    gn(2, 29, 30, 43469),
+    gn(u8::MAX, 0, 0, 1916),
+    gn(u8::MAX, 0, 0, 5976),
+    gn(2, 1, 16, 34494),
+    gn(16, 2, 9, 58982),
+    gn(0, 3, 6, 46080),
+    gn(2, 4, 5, 30902),
+    gn(u8::MAX, 0, 0, -5203),
+    gn(u8::MAX, 0, 0, -1732),
+    gn(8, 7, 8, 18724),
+    gn(u8::MAX, 0, 0, -3856),
+    gn(u8::MAX, 0, 0, 567),
+    gn(31, 10, 13, 52428),
+    gn(5, 11, 12, 40809),
+    gn(u8::MAX, 0, 0, -3834),
+    gn(u8::MAX, 0, 0, 1237),
+    gn(46, 14, 15, 0),
+    gn(u8::MAX, 0, 0, -1044),
+    gn(u8::MAX, 0, 0, 3922),
+    gn(35, 17, 24, 1),
+    gn(26, 18, 21, 23),
+    gn(29, 19, 20, 12),
+    gn(u8::MAX, 0, 0, -3701),
+    gn(u8::MAX, 0, 0, -76),
+    gn(0, 22, 23, 47104),
+    gn(u8::MAX, 0, 0, -1020),
+    gn(u8::MAX, 0, 0, 3295),
+    gn(0, 25, 28, 46080),
+    gn(31, 26, 27, 28086),
+    gn(u8::MAX, 0, 0, 321),
+    gn(u8::MAX, 0, 0, 3241),
+    gn(4, 29, 30, 8052),
+    gn(u8::MAX, 0, 0, -2644),
+    gn(u8::MAX, 0, 0, 5106),
+    gn(0, 1, 16, 45056),
+    gn(2, 2, 9, 30902),
+    gn(8, 3, 6, 49152),
+    gn(35, 4, 5, 3),
+    gn(u8::MAX, 0, 0, -4704),
+    gn(u8::MAX, 0, 0, -3026),
+    gn(12, 7, 8, 59578),
+    gn(u8::MAX, 0, 0, 3392),
+    gn(u8::MAX, 0, 0, -711),
+    gn(35, 10, 13, 1),
+    gn(29, 11, 12, 21),
+    gn(u8::MAX, 0, 0, -3303),
+    gn(u8::MAX, 0, 0, -509),
+    gn(42, 14, 15, 3190),
+    gn(u8::MAX, 0, 0, 149),
+    gn(u8::MAX, 0, 0, 2809),
+    gn(4, 17, 24, 11770),
+    gn(7, 18, 21, 0),
+    gn(29, 19, 20, 5119),
+    gn(u8::MAX, 0, 0, -4296),
+    gn(u8::MAX, 0, 0, -592),
+    gn(26, 22, 23, 18),
+    gn(u8::MAX, 0, 0, -2459),
+    gn(u8::MAX, 0, 0, 1794),
+    gn(2, 25, 28, 43469),
+    gn(4, 26, 27, 27038),
+    gn(u8::MAX, 0, 0, -1484),
+    gn(u8::MAX, 0, 0, 2248),
+    gn(35, 29, 30, 5),
+    gn(u8::MAX, 0, 0, 3772),
+    gn(u8::MAX, 0, 0, 4690),
+    gn(2, 1, 16, 34494),
+    gn(4, 2, 9, 32234),
+    gn(8, 3, 6, 52428),
+    gn(35, 4, 5, 3),
+    gn(u8::MAX, 0, 0, -4280),
+    gn(u8::MAX, 0, 0, -2367),
+    gn(16, 7, 8, 0),
+    gn(u8::MAX, 0, 0, -1374),
+    gn(u8::MAX, 0, 0, 1923),
+    gn(35, 10, 13, 1),
+    gn(31, 11, 12, 39321),
+    gn(u8::MAX, 0, 0, -3411),
+    gn(u8::MAX, 0, 0, -697),
+    gn(44, 14, 15, 7),
+    gn(u8::MAX, 0, 0, 3000),
+    gn(u8::MAX, 0, 0, -1961),
+    gn(35, 17, 24, 1),
+    gn(26, 18, 21, 23),
+    gn(28, 19, 20, 32768),
+    gn(u8::MAX, 0, 0, -2931),
+    gn(u8::MAX, 0, 0, 987),
+    gn(7, 22, 23, 0),
+    gn(u8::MAX, 0, 0, -1850),
+    gn(u8::MAX, 0, 0, 1417),
+    gn(0, 25, 28, 48128),
+    gn(35, 26, 27, 5),
+    gn(u8::MAX, 0, 0, 1944),
+    gn(u8::MAX, 0, 0, 3901),
+    gn(5, 29, 30, 53398),
+    gn(u8::MAX, 0, 0, 2635),
+    gn(u8::MAX, 0, 0, 4302),
+    gn(2, 1, 16, 34494),
+    gn(16, 2, 9, 58982),
+    gn(4, 3, 6, 20319),
+    gn(2, 4, 5, 11674),
+    gn(u8::MAX, 0, 0, -4124),
+    gn(u8::MAX, 0, 0, -3442),
+    gn(0, 7, 8, 40960),
+    gn(u8::MAX, 0, 0, -2911),
+    gn(u8::MAX, 0, 0, -320),
+    gn(5, 10, 13, 40809),
+    gn(8, 11, 12, 54613),
+    gn(u8::MAX, 0, 0, -2769),
+    gn(u8::MAX, 0, 0, 1984),
+    gn(35, 14, 15, 2),
+    gn(u8::MAX, 0, 0, -736),
+    gn(u8::MAX, 0, 0, 3603),
+    gn(35, 17, 24, 1),
+    gn(24, 18, 21, 0),
+    gn(1, 19, 20, 0),
+    gn(u8::MAX, 0, 0, -309),
+    gn(u8::MAX, 0, 0, 2968),
+    gn(26, 22, 23, 17711),
+    gn(u8::MAX, 0, 0, -3138),
+    gn(u8::MAX, 0, 0, 639),
+    gn(0, 25, 28, 48128),
+    gn(18, 26, 27, -1),
+    gn(u8::MAX, 0, 0, -1531),
+    gn(u8::MAX, 0, 0, 2888),
+    gn(18, 29, 30, -1),
+    gn(u8::MAX, 0, 0, 2742),
+    gn(u8::MAX, 0, 0, 4023),
+    gn(35, 1, 16, 2),
+    gn(0, 2, 9, 46080),
+    gn(2, 3, 6, 30902),
+    gn(16, 4, 5, 76458),
+    gn(u8::MAX, 0, 0, -3839),
+    gn(u8::MAX, 0, 0, 1768),
+    gn(42, 7, 8, 130),
+    gn(u8::MAX, 0, 0, -2596),
+    gn(u8::MAX, 0, 0, -377),
+    gn(26, 10, 13, 8900),
+    gn(18, 11, 12, 0),
+    gn(u8::MAX, 0, 0, -2819),
+    gn(u8::MAX, 0, 0, -302),
+    gn(5, 14, 15, 61760),
+    gn(u8::MAX, 0, 0, -2286),
+    gn(u8::MAX, 0, 0, 3159),
+    gn(5, 17, 24, 40809),
+    gn(26, 18, 21, 8900),
+    gn(4, 19, 20, 27038),
+    gn(u8::MAX, 0, 0, -3453),
+    gn(u8::MAX, 0, 0, -949),
+    gn(29, 22, 23, 104),
+    gn(u8::MAX, 0, 0, -1286),
+    gn(u8::MAX, 0, 0, 1965),
+    gn(35, 25, 28, 5),
+    gn(0, 26, 27, 40960),
+    gn(u8::MAX, 0, 0, -207),
+    gn(u8::MAX, 0, 0, 2744),
+    gn(5, 29, 30, 53398),
+    gn(u8::MAX, 0, 0, 1546),
+    gn(u8::MAX, 0, 0, 3810),
+    gn(35, 1, 16, 2),
+    gn(2, 2, 9, 30902),
+    gn(16, 3, 6, 76458),
+    gn(0, 4, 5, 46080),
+    gn(u8::MAX, 0, 0, -3668),
+    gn(u8::MAX, 0, 0, -1344),
+    gn(2, 7, 8, 19787),
+    gn(u8::MAX, 0, 0, 1922),
+    gn(u8::MAX, 0, 0, -1143),
+    gn(38, 10, 13, 326164),
+    gn(42, 11, 12, 130),
+    gn(u8::MAX, 0, 0, -3012),
+    gn(u8::MAX, 0, 0, -652),
+    gn(5, 14, 15, 58868),
+    gn(u8::MAX, 0, 0, -1708),
+    gn(u8::MAX, 0, 0, 1999),
+    gn(5, 17, 24, 40809),
+    gn(26, 18, 21, 8900),
+    gn(4, 19, 20, 27038),
+    gn(u8::MAX, 0, 0, -3131),
+    gn(u8::MAX, 0, 0, -950),
+    gn(35, 22, 23, 4),
+    gn(u8::MAX, 0, 0, -1184),
+    gn(u8::MAX, 0, 0, 2128),
+    gn(35, 25, 28, 5),
+    gn(26, 26, 27, 8900),
+    gn(u8::MAX, 0, 0, 1357),
+    gn(u8::MAX, 0, 0, 3120),
+    gn(5, 29, 30, 53398),
+    gn(u8::MAX, 0, 0, 1310),
+    gn(u8::MAX, 0, 0, 3629),
+    gn(2, 1, 16, 34494),
+    gn(16, 2, 9, 58982),
+    gn(2, 3, 6, 16032),
+    gn(37, 4, 5, 46811),
+    gn(u8::MAX, 0, 0, -3564),
+    gn(u8::MAX, 0, 0, -1039),
+    gn(35, 7, 8, 3),
+    gn(u8::MAX, 0, 0, -2460),
+    gn(u8::MAX, 0, 0, 698),
+    gn(5, 10, 13, 40809),
+    gn(8, 11, 12, 54613),
+    gn(u8::MAX, 0, 0, -2163),
+    gn(u8::MAX, 0, 0, 1580),
+    gn(35, 14, 15, 2),
+    gn(u8::MAX, 0, 0, -819),
+    gn(u8::MAX, 0, 0, 3042),
+    gn(1, 17, 24, 0),
+    gn(4, 18, 21, 39084),
+    gn(26, 19, 20, 18),
+    gn(u8::MAX, 0, 0, -1382),
+    gn(u8::MAX, 0, 0, 1018),
+    gn(18, 22, 23, -1),
+    gn(u8::MAX, 0, 0, -1831),
+    gn(u8::MAX, 0, 0, 2756),
+    gn(5, 25, 28, 53398),
+    gn(42, 26, 27, 7016),
+    gn(u8::MAX, 0, 0, 2697),
+    gn(u8::MAX, 0, 0, -597),
+    gn(18, 29, 30, -1),
+    gn(u8::MAX, 0, 0, 2106),
+    gn(u8::MAX, 0, 0, 3499),
+    gn(2, 1, 16, 34494),
+    gn(4, 2, 9, 20319),
+    gn(37, 3, 6, 46811),
+    gn(2, 4, 5, 16032),
+    gn(u8::MAX, 0, 0, -3461),
+    gn(u8::MAX, 0, 0, -2341),
+    gn(42, 7, 8, 2289),
+    gn(u8::MAX, 0, 0, -2027),
+    gn(u8::MAX, 0, 0, 1916),
+    gn(35, 10, 13, 0),
+    gn(17, 11, 12, 505534),
+    gn(u8::MAX, 0, 0, -2626),
+    gn(u8::MAX, 0, 0, 766),
+    gn(5, 14, 15, 58868),
+    gn(u8::MAX, 0, 0, -45),
+    gn(u8::MAX, 0, 0, 2615),
+    gn(1, 17, 24, 0),
+    gn(35, 18, 21, 2),
+    gn(18, 19, 20, 0),
+    gn(u8::MAX, 0, 0, -1816),
+    gn(u8::MAX, 0, 0, 493),
+    gn(31, 22, 23, 29127),
+    gn(u8::MAX, 0, 0, 50),
+    gn(u8::MAX, 0, 0, 2508),
+    gn(4, 25, 26, 11770),
+    gn(u8::MAX, 0, 0, -1398),
+    gn(18, 27, 28, -1),
+    gn(u8::MAX, 0, 0, 1930),
+    gn(u8::MAX, 0, 0, 3349),
+    gn(2, 1, 16, 34494),
+    gn(4, 2, 9, 20319),
+    gn(37, 3, 6, 46811),
+    gn(2, 4, 5, 16032),
+    gn(u8::MAX, 0, 0, -3356),
+    gn(u8::MAX, 0, 0, -2163),
+    gn(42, 7, 8, 2289),
+    gn(u8::MAX, 0, 0, -1905),
+    gn(u8::MAX, 0, 0, 1972),
+    gn(35, 10, 13, 0),
+    gn(0, 11, 12, 43008),
+    gn(u8::MAX, 0, 0, -2672),
+    gn(u8::MAX, 0, 0, -310),
+    gn(5, 14, 15, 37181),
+    gn(u8::MAX, 0, 0, -804),
+    gn(u8::MAX, 0, 0, 1993),
+    gn(1, 17, 24, 0),
+    gn(35, 18, 21, 2),
+    gn(18, 19, 20, 0),
+    gn(u8::MAX, 0, 0, -1652),
+    gn(u8::MAX, 0, 0, 510),
+    gn(18, 22, 23, -1),
+    gn(u8::MAX, 0, 0, -1675),
+    gn(u8::MAX, 0, 0, 2153),
+    gn(35, 25, 28, 5),
+    gn(24, 26, 27, 0),
+    gn(u8::MAX, 0, 0, 2774),
+    gn(u8::MAX, 0, 0, -61),
+    gn(5, 29, 30, 53398),
+    gn(u8::MAX, 0, 0, 1549),
+    gn(u8::MAX, 0, 0, 3287),
+    gn(2, 1, 16, 30902),
+    gn(4, 2, 9, 27038),
+    gn(2, 3, 6, 11674),
+    gn(8, 4, 5, 52428),
+    gn(u8::MAX, 0, 0, -3292),
+    gn(u8::MAX, 0, 0, 964),
+    gn(35, 7, 8, 2),
+    gn(u8::MAX, 0, 0, -2399),
+    gn(u8::MAX, 0, 0, -36),
+    gn(35, 10, 13, 0),
+    gn(0, 11, 12, 47104),
+    gn(u8::MAX, 0, 0, -2577),
+    gn(u8::MAX, 0, 0, -37),
+    gn(44, 14, 15, 9),
+    gn(u8::MAX, 0, 0, 1988),
+    gn(u8::MAX, 0, 0, -2095),
+    gn(35, 17, 24, 3),
+    gn(38, 18, 21, 347262),
+    gn(42, 19, 20, 898),
+    gn(u8::MAX, 0, 0, -2144),
+    gn(u8::MAX, 0, 0, 181),
+    gn(5, 22, 23, 58868),
+    gn(u8::MAX, 0, 0, -1745),
+    gn(u8::MAX, 0, 0, 1859),
+    gn(0, 25, 28, 48128),
+    gn(6, 26, 27, 61440),
+    gn(u8::MAX, 0, 0, -1589),
+    gn(u8::MAX, 0, 0, 2138),
+    gn(5, 29, 30, 65325),
+    gn(u8::MAX, 0, 0, 2366),
+    gn(u8::MAX, 0, 0, 3190),
+    gn(35, 1, 16, 2),
+    gn(4, 2, 9, 13894),
+    gn(2, 3, 6, 21372),
+    gn(37, 4, 5, 46811),
+    gn(u8::MAX, 0, 0, -3221),
+    gn(u8::MAX, 0, 0, -477),
+    gn(34, 7, 8, 1),
+    gn(u8::MAX, 0, 0, -1907),
+    gn(u8::MAX, 0, 0, 1024),
+    gn(0, 10, 13, 40960),
+    gn(16, 11, 12, 0),
+    gn(u8::MAX, 0, 0, -2854),
+    gn(u8::MAX, 0, 0, -961),
+    gn(26, 14, 15, 8900),
+    gn(u8::MAX, 0, 0, -249),
+    gn(u8::MAX, 0, 0, 1693),
+    gn(5, 17, 24, 53398),
+    gn(31, 18, 21, 40960),
+    gn(27, 19, 20, 8975),
+    gn(u8::MAX, 0, 0, -1847),
+    gn(u8::MAX, 0, 0, 1919),
+    gn(17, 22, 23, 0),
+    gn(u8::MAX, 0, 0, 1399),
+    gn(u8::MAX, 0, 0, -2043),
+    gn(0, 25, 28, 48128),
+    gn(35, 26, 27, 5),
+    gn(u8::MAX, 0, 0, 1015),
+    gn(u8::MAX, 0, 0, 2660),
+    gn(18, 29, 30, -1),
+    gn(u8::MAX, 0, 0, 1438),
+    gn(u8::MAX, 0, 0, 3050),
+    gn(35, 1, 16, 1),
+    gn(5, 2, 9, 48022),
+    gn(4, 3, 6, 10888),
+    gn(31, 4, 5, 49152),
+    gn(u8::MAX, 0, 0, -3246),
+    gn(u8::MAX, 0, 0, -878),
+    gn(16, 7, 8, 0),
+    gn(u8::MAX, 0, 0, -2960),
+    gn(u8::MAX, 0, 0, -1438),
+    gn(26, 10, 13, 1484),
+    gn(0, 11, 12, 43008),
+    gn(u8::MAX, 0, 0, -2338),
+    gn(u8::MAX, 0, 0, -612),
+    gn(31, 14, 15, 40960),
+    gn(u8::MAX, 0, 0, -657),
+    gn(u8::MAX, 0, 0, 1859),
+    gn(5, 17, 24, 38914),
+    gn(4, 18, 21, 8052),
+    gn(27, 19, 20, 1902),
+    gn(u8::MAX, 0, 0, -2861),
+    gn(u8::MAX, 0, 0, 133),
+    gn(9, 22, 23, 462211),
+    gn(u8::MAX, 0, 0, 413),
+    gn(u8::MAX, 0, 0, -1710),
+    gn(0, 25, 28, 48128),
+    gn(18, 26, 27, -1),
+    gn(u8::MAX, 0, 0, -1881),
+    gn(u8::MAX, 0, 0, 1682),
+    gn(2, 29, 30, 43469),
+    gn(u8::MAX, 0, 0, -261),
+    gn(u8::MAX, 0, 0, 2919),
+    gn(4, 1, 16, 20319),
+    gn(2, 2, 9, 16032),
+    gn(37, 3, 6, 46811),
+    gn(5, 4, 5, 50572),
+    gn(u8::MAX, 0, 0, -3136),
+    gn(u8::MAX, 0, 0, -2203),
+    gn(11, 7, 8, 0),
+    gn(u8::MAX, 0, 0, -2215),
+    gn(u8::MAX, 0, 0, 2634),
+    gn(16, 10, 13, 0),
+    gn(26, 11, 12, 33148),
+    gn(u8::MAX, 0, 0, -2426),
+    gn(u8::MAX, 0, 0, 661),
+    gn(42, 14, 15, 130),
+    gn(u8::MAX, 0, 0, -1326),
+    gn(u8::MAX, 0, 0, 1013),
+    gn(35, 17, 24, 5),
+    gn(26, 18, 21, 8900),
+    gn(24, 19, 20, 1),
+    gn(u8::MAX, 0, 0, 338),
+    gn(u8::MAX, 0, 0, -2153),
+    gn(31, 22, 23, 37449),
+    gn(u8::MAX, 0, 0, -29),
+    gn(u8::MAX, 0, 0, 2508),
+    gn(5, 25, 28, 61760),
+    gn(16, 26, 27, 29491),
+    gn(u8::MAX, 0, 0, -5084),
+    gn(u8::MAX, 0, 0, 1907),
+    gn(45, 29, 30, 0),
+    gn(u8::MAX, 0, 0, 2954),
+    gn(u8::MAX, 0, 0, 504),
+    gn(35, 1, 16, 1),
+    gn(2, 2, 9, 21372),
+    gn(5, 3, 6, 38914),
+    gn(16, 4, 5, 72089),
+    gn(u8::MAX, 0, 0, -3106),
+    gn(u8::MAX, 0, 0, 957),
+    gn(35, 7, 8, -3),
+    gn(u8::MAX, 0, 0, -2460),
+    gn(u8::MAX, 0, 0, -659),
+    gn(16, 10, 13, 0),
+    gn(19, 11, 12, 0),
+    gn(u8::MAX, 0, 0, -771),
+    gn(u8::MAX, 0, 0, -2516),
+    gn(42, 14, 15, 1936),
+    gn(u8::MAX, 0, 0, -640),
+    gn(u8::MAX, 0, 0, 1503),
+    gn(35, 17, 24, 5),
+    gn(26, 18, 21, 8900),
+    gn(5, 19, 20, 32623),
+    gn(u8::MAX, 0, 0, -1968),
+    gn(u8::MAX, 0, 0, 406),
+    gn(6, 22, 23, 63488),
+    gn(u8::MAX, 0, 0, 39),
+    gn(u8::MAX, 0, 0, 2318),
+    gn(5, 25, 28, 61760),
+    gn(15, 26, 27, -1),
+    gn(u8::MAX, 0, 0, -3750),
+    gn(u8::MAX, 0, 0, 1645),
+    gn(45, 29, 30, 0),
+    gn(u8::MAX, 0, 0, 2845),
+    gn(u8::MAX, 0, 0, 405),
+    gn(35, 1, 16, 1),
+    gn(2, 2, 9, 21372),
+    gn(37, 3, 6, 46811),
+    gn(5, 4, 5, 38914),
+    gn(u8::MAX, 0, 0, -3049),
+    gn(u8::MAX, 0, 0, -2143),
+    gn(11, 7, 8, 0),
+    gn(u8::MAX, 0, 0, -1849),
+    gn(u8::MAX, 0, 0, 2078),
+    gn(15, 10, 13, 0),
+    gn(0, 11, 12, 47104),
+    gn(u8::MAX, 0, 0, -2106),
+    gn(u8::MAX, 0, 0, -56),
+    gn(42, 14, 15, 2289),
+    gn(u8::MAX, 0, 0, -547),
+    gn(u8::MAX, 0, 0, 1442),
+    gn(35, 17, 24, 5),
+    gn(5, 18, 21, 38914),
+    gn(8, 19, 20, 28086),
+    gn(u8::MAX, 0, 0, -2168),
+    gn(u8::MAX, 0, 0, -268),
+    gn(27, 22, 23, 0),
+    gn(u8::MAX, 0, 0, 1412),
+    gn(u8::MAX, 0, 0, -839),
+    gn(5, 25, 28, 61760),
+    gn(34, 26, 27, 0),
+    gn(u8::MAX, 0, 0, -1022),
+    gn(u8::MAX, 0, 0, 1815),
+    gn(31, 29, 30, 25206),
+    gn(u8::MAX, 0, 0, 316),
+    gn(u8::MAX, 0, 0, 2769),
+    gn(35, 1, 16, 1),
+    gn(2, 2, 9, 21372),
+    gn(37, 3, 6, 46811),
+    gn(5, 4, 5, 38914),
+    gn(u8::MAX, 0, 0, -2989),
+    gn(u8::MAX, 0, 0, -2021),
+    gn(46, 7, 8, 0),
+    gn(u8::MAX, 0, 0, -1750),
+    gn(u8::MAX, 0, 0, 1173),
+    gn(16, 10, 13, 0),
+    gn(0, 11, 12, 45056),
+    gn(u8::MAX, 0, 0, -2192),
+    gn(u8::MAX, 0, 0, -430),
+    gn(34, 14, 15, 1),
+    gn(u8::MAX, 0, 0, -12),
+    gn(u8::MAX, 0, 0, 2466),
+    gn(35, 17, 24, 5),
+    gn(5, 18, 21, 43286),
+    gn(16, 19, 20, 44470),
+    gn(u8::MAX, 0, 0, -2032),
+    gn(u8::MAX, 0, 0, 89),
+    gn(26, 22, 23, 111),
+    gn(u8::MAX, 0, 0, 113),
+    gn(u8::MAX, 0, 0, 1724),
+    gn(9, 25, 28, 838221),
+    gn(34, 26, 27, 1),
+    gn(u8::MAX, 0, 0, 1299),
+    gn(u8::MAX, 0, 0, 2910),
+    gn(5, 29, 30, 53398),
+    gn(u8::MAX, 0, 0, -2425),
+    gn(u8::MAX, 0, 0, 2842),
+    gn(4, 1, 16, 13894),
+    gn(5, 2, 9, 38914),
+    gn(8, 3, 6, 28086),
+    gn(16, 4, 5, -65536),
+    gn(u8::MAX, 0, 0, -1411),
+    gn(u8::MAX, 0, 0, -3030),
+    gn(9, 7, 8, 217823),
+    gn(u8::MAX, 0, 0, 1614),
+    gn(u8::MAX, 0, 0, -1544),
+    gn(35, 10, 13, -2),
+    gn(26, 11, 12, 2517),
+    gn(u8::MAX, 0, 0, -1998),
+    gn(u8::MAX, 0, 0, 256),
+    gn(18, 14, 15, 0),
+    gn(u8::MAX, 0, 0, -1137),
+    gn(u8::MAX, 0, 0, 1134),
+    gn(1, 17, 24, 0),
+    gn(5, 18, 21, 65325),
+    gn(16, 19, 20, 0),
+    gn(u8::MAX, 0, 0, -2335),
+    gn(u8::MAX, 0, 0, 188),
+    gn(27, 22, 23, 32),
+    gn(u8::MAX, 0, 0, 1629),
+    gn(u8::MAX, 0, 0, -1451),
+    gn(37, 25, 28, 52428),
+    gn(9, 26, 27, 1025798),
+    gn(u8::MAX, 0, 0, 2033),
+    gn(u8::MAX, 0, 0, 2894),
+    gn(u8::MAX, 0, 0, -148),
+    gn(35, 1, 16, 1),
+    gn(2, 2, 9, 21372),
+    gn(16, 3, 6, 45511),
+    gn(5, 4, 5, 38914),
+    gn(u8::MAX, 0, 0, -2918),
+    gn(u8::MAX, 0, 0, -1757),
+    gn(12, 7, 8, 58254),
+    gn(u8::MAX, 0, 0, 872),
+    gn(u8::MAX, 0, 0, -1298),
+    gn(16, 10, 13, 0),
+    gn(26, 11, 12, 48),
+    gn(u8::MAX, 0, 0, -2119),
+    gn(u8::MAX, 0, 0, -364),
+    gn(42, 14, 15, 1936),
+    gn(u8::MAX, 0, 0, -460),
+    gn(u8::MAX, 0, 0, 1433),
+    gn(4, 17, 24, 49796),
+    gn(2, 18, 21, 58982),
+    gn(29, 19, 20, 65),
+    gn(u8::MAX, 0, 0, -537),
+    gn(u8::MAX, 0, 0, 837),
+    gn(37, 22, 23, 52428),
+    gn(u8::MAX, 0, 0, 1838),
+    gn(u8::MAX, 0, 0, -1804),
+    gn(31, 25, 28, 24576),
+    gn(34, 26, 27, 0),
+    gn(u8::MAX, 0, 0, -4850),
+    gn(u8::MAX, 0, 0, 1000),
+    gn(18, 29, 30, -1),
+    gn(u8::MAX, 0, 0, -372),
+    gn(u8::MAX, 0, 0, 2470),
+    gn(4, 1, 16, 13894),
+    gn(5, 2, 9, 38914),
+    gn(8, 3, 6, 28086),
+    gn(16, 4, 5, -65536),
+    gn(u8::MAX, 0, 0, -1088),
+    gn(u8::MAX, 0, 0, -2932),
+    gn(9, 7, 8, 217823),
+    gn(u8::MAX, 0, 0, 1649),
+    gn(u8::MAX, 0, 0, -1379),
+    gn(35, 10, 13, -5),
+    gn(26, 11, 12, 6601),
+    gn(u8::MAX, 0, 0, -2079),
+    gn(u8::MAX, 0, 0, 949),
+    gn(18, 14, 15, 0),
+    gn(u8::MAX, 0, 0, -986),
+    gn(u8::MAX, 0, 0, 811),
+    gn(35, 17, 24, 5),
+    gn(31, 18, 21, 40960),
+    gn(15, 19, 20, -1),
+    gn(u8::MAX, 0, 0, -1624),
+    gn(u8::MAX, 0, 0, 181),
+    gn(27, 22, 23, 0),
+    gn(u8::MAX, 0, 0, 1577),
+    gn(u8::MAX, 0, 0, -886),
+    gn(9, 25, 28, 838221),
+    gn(34, 26, 27, 1),
+    gn(u8::MAX, 0, 0, 813),
+    gn(u8::MAX, 0, 0, 2729),
+    gn(5, 29, 30, 53398),
+    gn(u8::MAX, 0, 0, -2347),
+    gn(u8::MAX, 0, 0, 2625),
+    gn(4, 1, 16, 20319),
+    gn(5, 2, 9, 38914),
+    gn(4, 3, 6, 10888),
+    gn(35, 4, 5, 4),
+    gn(u8::MAX, 0, 0, -2843),
+    gn(u8::MAX, 0, 0, -15),
+    gn(44, 7, 8, 4),
+    gn(u8::MAX, 0, 0, 368),
+    gn(u8::MAX, 0, 0, -1864),
+    gn(42, 10, 13, 130),
+    gn(34, 11, 12, 2),
+    gn(u8::MAX, 0, 0, -1702),
+    gn(u8::MAX, 0, 0, 1246),
+    gn(26, 14, 15, 18),
+    gn(u8::MAX, 0, 0, -583),
+    gn(u8::MAX, 0, 0, 1272),
+    gn(5, 17, 24, 65325),
+    gn(16, 18, 21, 24576),
+    gn(20, 19, 20, 1),
+    gn(u8::MAX, 0, 0, -709),
+    gn(u8::MAX, 0, 0, -3614),
+    gn(22, 22, 23, -2),
+    gn(u8::MAX, 0, 0, -2942),
+    gn(u8::MAX, 0, 0, 852),
+    gn(45, 25, 28, 0),
+    gn(31, 26, 27, 24576),
+    gn(u8::MAX, 0, 0, 23),
+    gn(u8::MAX, 0, 0, 2210),
+    gn(2, 29, 30, 58982),
+    gn(u8::MAX, 0, 0, -2378),
+    gn(u8::MAX, 0, 0, 1515),
+    gn(4, 1, 16, 13894),
+    gn(6, 2, 9, 63488),
+    gn(2, 3, 6, 11674),
+    gn(35, 4, 5, -2),
+    gn(u8::MAX, 0, 0, -2875),
+    gn(u8::MAX, 0, 0, -1880),
+    gn(42, 7, 8, 1936),
+    gn(u8::MAX, 0, 0, -1777),
+    gn(u8::MAX, 0, 0, 283),
+    gn(0, 10, 13, 43008),
+    gn(16, 11, 12, 24576),
+    gn(u8::MAX, 0, 0, -1651),
+    gn(u8::MAX, 0, 0, 92),
+    gn(18, 14, 15, 0),
+    gn(u8::MAX, 0, 0, -574),
+    gn(u8::MAX, 0, 0, 1685),
+    gn(35, 17, 24, 5),
+    gn(26, 18, 21, 8900),
+    gn(24, 19, 20, 1),
+    gn(u8::MAX, 0, 0, 36),
+    gn(u8::MAX, 0, 0, -2008),
+    gn(5, 22, 23, 65325),
+    gn(u8::MAX, 0, 0, -238),
+    gn(u8::MAX, 0, 0, 1823),
+    gn(9, 25, 28, 838221),
+    gn(0, 26, 27, 47104),
+    gn(u8::MAX, 0, 0, -365),
+    gn(u8::MAX, 0, 0, 1436),
+    gn(5, 29, 30, 53398),
+    gn(u8::MAX, 0, 0, -2152),
+    gn(u8::MAX, 0, 0, 2461),
+    gn(4, 1, 16, 7495),
+    gn(5, 2, 9, 38914),
+    gn(16, 3, 6, -65536),
+    gn(15, 4, 5, 1),
+    gn(u8::MAX, 0, 0, 3109),
+    gn(u8::MAX, 0, 0, -1691),
+    gn(27, 7, 8, 14620),
+    gn(u8::MAX, 0, 0, -2888),
+    gn(u8::MAX, 0, 0, -252),
+    gn(35, 10, 13, -2),
+    gn(26, 11, 12, 17711),
+    gn(u8::MAX, 0, 0, -1715),
+    gn(u8::MAX, 0, 0, 1271),
+    gn(46, 14, 15, 0),
+    gn(u8::MAX, 0, 0, -1476),
+    gn(u8::MAX, 0, 0, 892),
+    gn(35, 17, 24, 5),
+    gn(26, 18, 21, 1484),
+    gn(16, 19, 20, 0),
+    gn(u8::MAX, 0, 0, -1479),
+    gn(u8::MAX, 0, 0, 45),
+    gn(42, 22, 23, 1621),
+    gn(u8::MAX, 0, 0, -510),
+    gn(u8::MAX, 0, 0, 1721),
+    gn(34, 25, 28, 1),
+    gn(0, 26, 27, 47104),
+    gn(u8::MAX, 0, 0, -374),
+    gn(u8::MAX, 0, 0, 1737),
+    gn(31, 29, 30, 21845),
+    gn(u8::MAX, 0, 0, 496),
+    gn(u8::MAX, 0, 0, 2923),
+    gn(4, 1, 16, 7495),
+    gn(5, 2, 9, 38914),
+    gn(16, 3, 6, -65536),
+    gn(15, 4, 5, 1),
+    gn(u8::MAX, 0, 0, 3028),
+    gn(u8::MAX, 0, 0, -1596),
+    gn(31, 7, 8, 54613),
+    gn(u8::MAX, 0, 0, -2826),
+    gn(u8::MAX, 0, 0, 361),
+    gn(35, 10, 13, -2),
+    gn(29, 11, 12, 27983),
+    gn(u8::MAX, 0, 0, -1651),
+    gn(u8::MAX, 0, 0, 1126),
+    gn(2, 14, 15, 34494),
+    gn(u8::MAX, 0, 0, 1165),
+    gn(u8::MAX, 0, 0, -982),
+    gn(7, 17, 24, 0),
+    gn(16, 18, 21, 0),
+    gn(37, 19, 20, 39321),
+    gn(u8::MAX, 0, 0, -2412),
+    gn(u8::MAX, 0, 0, 346),
+    gn(22, 22, 23, -2),
+    gn(u8::MAX, 0, 0, -2916),
+    gn(u8::MAX, 0, 0, 560),
+    gn(34, 25, 28, 1),
+    gn(9, 26, 27, 1025798),
+    gn(u8::MAX, 0, 0, 467),
+    gn(u8::MAX, 0, 0, 2161),
+    gn(35, 29, 30, 0),
+    gn(u8::MAX, 0, 0, -72),
+    gn(u8::MAX, 0, 0, 2708),
+    gn(5, 1, 16, 38914),
+    gn(4, 2, 9, 10123),
+    gn(44, 3, 6, 1),
+    gn(29, 4, 5, 52),
+    gn(u8::MAX, 0, 0, -2057),
+    gn(u8::MAX, 0, 0, 1617),
+    gn(31, 7, 8, 54613),
+    gn(u8::MAX, 0, 0, -2764),
+    gn(u8::MAX, 0, 0, 638),
+    gn(15, 10, 13, -1),
+    gn(12, 11, 12, 20480),
+    gn(u8::MAX, 0, 0, 474),
+    gn(u8::MAX, 0, 0, -2444),
+    gn(9, 14, 15, 551235),
+    gn(u8::MAX, 0, 0, 700),
+    gn(u8::MAX, 0, 0, -1235),
+    gn(42, 17, 24, 1621),
+    gn(31, 18, 21, 21845),
+    gn(26, 19, 20, 17711),
+    gn(u8::MAX, 0, 0, -1091),
+    gn(u8::MAX, 0, 0, -4552),
+    gn(34, 22, 23, 0),
+    gn(u8::MAX, 0, 0, -884),
+    gn(u8::MAX, 0, 0, 1122),
+    gn(18, 25, 28, -1),
+    gn(17, 26, 27, -524288),
+    gn(u8::MAX, 0, 0, 695),
+    gn(u8::MAX, 0, 0, -2218),
+    gn(31, 29, 30, 45875),
+    gn(u8::MAX, 0, 0, 1012),
+    gn(u8::MAX, 0, 0, 2042),
+    gn(5, 1, 16, 38914),
+    gn(4, 2, 9, 10888),
+    gn(29, 3, 6, 52),
+    gn(31, 4, 5, 54613),
+    gn(u8::MAX, 0, 0, -2749),
+    gn(u8::MAX, 0, 0, 801),
+    gn(44, 7, 8, 1),
+    gn(u8::MAX, 0, 0, 1614),
+    gn(u8::MAX, 0, 0, -1938),
+    gn(15, 10, 13, -1),
+    gn(9, 11, 12, 217823),
+    gn(u8::MAX, 0, 0, -18),
+    gn(u8::MAX, 0, 0, -2516),
+    gn(22, 14, 15, -2),
+    gn(u8::MAX, 0, 0, -2124),
+    gn(u8::MAX, 0, 0, 405),
+    gn(34, 17, 24, 1),
+    gn(31, 18, 21, 39321),
+    gn(24, 19, 20, 1),
+    gn(u8::MAX, 0, 0, -145),
+    gn(u8::MAX, 0, 0, -2502),
+    gn(18, 22, 23, -1),
+    gn(u8::MAX, 0, 0, -1757),
+    gn(u8::MAX, 0, 0, 1283),
+    gn(5, 25, 28, 48022),
+    gn(12, 26, 27, 49152),
+    gn(u8::MAX, 0, 0, 483),
+    gn(u8::MAX, 0, 0, -1816),
+    gn(3, 29, 30, 25),
+    gn(u8::MAX, 0, 0, -919),
+    gn(u8::MAX, 0, 0, 2478),
+    gn(4, 1, 16, 6966),
+    gn(5, 2, 9, 38914),
+    gn(16, 3, 6, -65536),
+    gn(15, 4, 5, 1),
+    gn(u8::MAX, 0, 0, 2767),
+    gn(u8::MAX, 0, 0, -1327),
+    gn(27, 7, 8, 14620),
+    gn(u8::MAX, 0, 0, -2710),
+    gn(u8::MAX, 0, 0, 259),
+    gn(15, 10, 13, -1),
+    gn(37, 11, 12, 37449),
+    gn(u8::MAX, 0, 0, -2134),
+    gn(u8::MAX, 0, 0, -61),
+    gn(26, 14, 15, 29),
+    gn(u8::MAX, 0, 0, -583),
+    gn(u8::MAX, 0, 0, 1264),
+    gn(34, 17, 24, 1),
+    gn(9, 18, 21, 1025798),
+    gn(15, 19, 20, 1),
+    gn(u8::MAX, 0, 0, -922),
+    gn(u8::MAX, 0, 0, 382),
+    gn(45, 22, 23, 0),
+    gn(u8::MAX, 0, 0, 1954),
+    gn(u8::MAX, 0, 0, -1942),
+    gn(5, 25, 28, 53398),
+    gn(16, 26, 27, 44470),
+    gn(u8::MAX, 0, 0, -1310),
+    gn(u8::MAX, 0, 0, 1986),
+    gn(27, 29, 30, 32),
+    gn(u8::MAX, 0, 0, 2665),
+    gn(u8::MAX, 0, 0, 794),
+    gn(5, 1, 16, 38914),
+    gn(4, 2, 9, 10123),
+    gn(16, 3, 6, -65536),
+    gn(15, 4, 5, 1),
+    gn(u8::MAX, 0, 0, 2954),
+    gn(u8::MAX, 0, 0, -1268),
+    gn(35, 7, 8, 4),
+    gn(u8::MAX, 0, 0, -2550),
+    gn(u8::MAX, 0, 0, 399),
+    gn(15, 10, 13, -1),
+    gn(3, 11, 12, 4857),
+    gn(u8::MAX, 0, 0, 366),
+    gn(u8::MAX, 0, 0, -2320),
+    gn(9, 14, 15, 362495),
+    gn(u8::MAX, 0, 0, 1228),
+    gn(u8::MAX, 0, 0, -644),
+    gn(9, 17, 24, 762999),
+    gn(34, 18, 21, 1),
+    gn(18, 19, 20, -1),
+    gn(u8::MAX, 0, 0, -2074),
+    gn(u8::MAX, 0, 0, 39),
+    gn(16, 22, 23, 0),
+    gn(u8::MAX, 0, 0, 65),
+    gn(u8::MAX, 0, 0, 2189),
+    gn(18, 25, 28, -1),
+    gn(35, 26, 27, 6),
+    gn(u8::MAX, 0, 0, -2222),
+    gn(u8::MAX, 0, 0, 899),
+    gn(8, 29, 30, 24576),
+    gn(u8::MAX, 0, 0, -996),
+    gn(u8::MAX, 0, 0, 1809),
+    gn(2, 1, 16, 8777),
+    gn(5, 2, 9, 48022),
+    gn(16, 3, 6, 45511),
+    gn(28, 4, 5, 96),
+    gn(u8::MAX, 0, 0, -2556),
+    gn(u8::MAX, 0, 0, -290),
+    gn(2, 7, 8, 3774),
+    gn(u8::MAX, 0, 0, -1432),
+    gn(u8::MAX, 0, 0, 703),
+    gn(9, 10, 13, 439998),
+    gn(18, 11, 12, 0),
+    gn(u8::MAX, 0, 0, -1804),
+    gn(u8::MAX, 0, 0, -269),
+    gn(2, 14, 15, 5100),
+    gn(u8::MAX, 0, 0, 2122),
+    gn(u8::MAX, 0, 0, -694),
+    gn(34, 17, 24, 1),
+    gn(18, 18, 21, -1),
+    gn(38, 19, 20, 675518),
+    gn(u8::MAX, 0, 0, -2576),
+    gn(u8::MAX, 0, 0, 405),
+    gn(9, 22, 23, 1025798),
+    gn(u8::MAX, 0, 0, 70),
+    gn(u8::MAX, 0, 0, 1776),
+    gn(5, 25, 28, 56341),
+    gn(15, 26, 27, -1),
+    gn(u8::MAX, 0, 0, -2113),
+    gn(u8::MAX, 0, 0, 1122),
+    gn(3, 29, 30, 25),
+    gn(u8::MAX, 0, 0, -918),
+    gn(u8::MAX, 0, 0, 2402),
+    gn(2, 1, 16, 8777),
+    gn(3, 2, 9, 48),
+    gn(44, 3, 6, 13),
+    gn(0, 4, 5, 44032),
+    gn(u8::MAX, 0, 0, -2738),
+    gn(u8::MAX, 0, 0, -243),
+    gn(2, 7, 8, 4007),
+    gn(u8::MAX, 0, 0, -140),
+    gn(u8::MAX, 0, 0, 624),
+    gn(5, 10, 13, 48022),
+    gn(44, 11, 12, 2),
+    gn(u8::MAX, 0, 0, -452),
+    gn(u8::MAX, 0, 0, -2222),
+    gn(9, 14, 15, 439998),
+    gn(u8::MAX, 0, 0, -480),
+    gn(u8::MAX, 0, 0, 1194),
+    gn(34, 17, 24, 1),
+    gn(9, 18, 21, 1025798),
+    gn(18, 19, 20, -1),
+    gn(u8::MAX, 0, 0, -2043),
+    gn(u8::MAX, 0, 0, 25),
+    gn(0, 22, 23, 48128),
+    gn(u8::MAX, 0, 0, 192),
+    gn(u8::MAX, 0, 0, 1956),
+    gn(5, 25, 28, 48022),
+    gn(14, 26, 27, 0),
+    gn(u8::MAX, 0, 0, 1194),
+    gn(u8::MAX, 0, 0, -1619),
+    gn(27, 29, 30, 32),
+    gn(u8::MAX, 0, 0, 2397),
+    gn(u8::MAX, 0, 0, 611),
+    gn(2, 1, 16, 8777),
+    gn(3, 2, 9, 48),
+    gn(44, 3, 6, 13),
+    gn(0, 4, 5, 44032),
+    gn(u8::MAX, 0, 0, -2702),
+    gn(u8::MAX, 0, 0, -219),
+    gn(2, 7, 8, 4007),
+    gn(u8::MAX, 0, 0, -135),
+    gn(u8::MAX, 0, 0, 625),
+    gn(15, 10, 13, -1),
+    gn(3, 11, 12, 24496),
+    gn(u8::MAX, 0, 0, -2467),
+    gn(u8::MAX, 0, 0, 710),
+    gn(5, 14, 15, 16212),
+    gn(u8::MAX, 0, 0, -1715),
+    gn(u8::MAX, 0, 0, -131),
+    gn(34, 17, 24, 1),
+    gn(9, 18, 21, 1025798),
+    gn(18, 19, 20, -1),
+    gn(u8::MAX, 0, 0, -1930),
+    gn(u8::MAX, 0, 0, 16),
+    gn(45, 22, 23, 0),
+    gn(u8::MAX, 0, 0, 1592),
+    gn(u8::MAX, 0, 0, -1540),
+    gn(42, 25, 28, 1106),
+    gn(14, 26, 27, 0),
+    gn(u8::MAX, 0, 0, 1558),
+    gn(u8::MAX, 0, 0, -1595),
+    gn(26, 29, 30, 2517),
+    gn(u8::MAX, 0, 0, 1481),
+    gn(u8::MAX, 0, 0, 2846),
+    gn(2, 1, 16, 8777),
+    gn(15, 2, 9, -1),
+    gn(4, 3, 6, 23058),
+    gn(7, 4, 5, 0),
+    gn(u8::MAX, 0, 0, -2814),
+    gn(u8::MAX, 0, 0, -1120),
+    gn(31, 7, 8, 16384),
+    gn(u8::MAX, 0, 0, 1258),
+    gn(u8::MAX, 0, 0, -386),
+    gn(5, 10, 13, 16212),
+    gn(37, 11, 12, 43690),
+    gn(u8::MAX, 0, 0, -2299),
+    gn(u8::MAX, 0, 0, 1174),
+    gn(15, 14, 15, 1),
+    gn(u8::MAX, 0, 0, 1630),
+    gn(u8::MAX, 0, 0, -1004),
+    gn(34, 17, 24, 1),
+    gn(9, 18, 21, 1025798),
+    gn(24, 19, 20, 1),
+    gn(u8::MAX, 0, 0, -15),
+    gn(u8::MAX, 0, 0, -1626),
+    gn(8, 22, 23, 24576),
+    gn(u8::MAX, 0, 0, -2103),
+    gn(u8::MAX, 0, 0, 1470),
+    gn(5, 25, 28, 56341),
+    gn(15, 26, 27, -1),
+    gn(u8::MAX, 0, 0, -2048),
+    gn(u8::MAX, 0, 0, 931),
+    gn(47, 29, 30, 75),
+    gn(u8::MAX, 0, 0, -417),
+    gn(u8::MAX, 0, 0, 2235),
+    gn(2, 1, 16, 8777),
+    gn(3, 2, 9, 48),
+    gn(5, 3, 6, 65325),
+    gn(46, 4, 5, -1),
+    gn(u8::MAX, 0, 0, -144),
+    gn(u8::MAX, 0, 0, -2805),
+    gn(44, 7, 8, 7),
+    gn(u8::MAX, 0, 0, -1434),
+    gn(u8::MAX, 0, 0, 485),
+    gn(5, 10, 13, 16212),
+    gn(16, 11, 12, -65536),
+    gn(u8::MAX, 0, 0, 837),
+    gn(u8::MAX, 0, 0, -2208),
+    gn(18, 14, 15, 0),
+    gn(u8::MAX, 0, 0, -1165),
+    gn(u8::MAX, 0, 0, 352),
+    gn(31, 17, 24, 40960),
+    gn(16, 18, 21, 0),
+    gn(17, 19, 20, 447363),
+    gn(u8::MAX, 0, 0, -1838),
+    gn(u8::MAX, 0, 0, 1429),
+    gn(42, 22, 23, 1106),
+    gn(u8::MAX, 0, 0, -702),
+    gn(u8::MAX, 0, 0, 815),
+    gn(34, 25, 28, 1),
+    gn(9, 26, 27, 1025798),
+    gn(u8::MAX, 0, 0, 255),
+    gn(u8::MAX, 0, 0, 1370),
+    gn(3, 29, 30, 43),
+    gn(u8::MAX, 0, 0, -444),
+    gn(u8::MAX, 0, 0, 2269),
+    gn(5, 1, 16, 38914),
+    gn(4, 2, 9, 6966),
+    gn(16, 3, 6, -65536),
+    gn(15, 4, 5, 1),
+    gn(u8::MAX, 0, 0, 2821),
+    gn(u8::MAX, 0, 0, -777),
+    gn(29, 7, 8, 52),
+    gn(u8::MAX, 0, 0, -2560),
+    gn(u8::MAX, 0, 0, -843),
+    gn(15, 10, 13, -1),
+    gn(12, 11, 12, 20480),
+    gn(u8::MAX, 0, 0, 494),
+    gn(u8::MAX, 0, 0, -2183),
+    gn(9, 14, 15, 551235),
+    gn(u8::MAX, 0, 0, 681),
+    gn(u8::MAX, 0, 0, -1125),
+    gn(34, 17, 24, 1),
+    gn(18, 18, 21, -1),
+    gn(12, 19, 20, 56173),
+    gn(u8::MAX, 0, 0, -339),
+    gn(u8::MAX, 0, 0, -2457),
+    gn(9, 22, 23, 1025798),
+    gn(u8::MAX, 0, 0, 45),
+    gn(u8::MAX, 0, 0, 1384),
+    gn(5, 25, 28, 48022),
+    gn(12, 26, 27, 49152),
+    gn(u8::MAX, 0, 0, 564),
+    gn(u8::MAX, 0, 0, -1960),
+    gn(42, 29, 30, 1621),
+    gn(u8::MAX, 0, 0, 505),
+    gn(u8::MAX, 0, 0, 2127),
+    gn(2, 1, 16, 6481),
+    gn(5, 2, 9, 48022),
+    gn(44, 3, 6, 1),
+    gn(29, 4, 5, 52),
+    gn(u8::MAX, 0, 0, -1325),
+    gn(u8::MAX, 0, 0, 1502),
+    gn(20, 7, 8, 0),
+    gn(u8::MAX, 0, 0, -2619),
+    gn(u8::MAX, 0, 0, -1229),
+    gn(9, 10, 13, 439998),
+    gn(17, 11, 12, -127048),
+    gn(u8::MAX, 0, 0, -99),
+    gn(u8::MAX, 0, 0, -1633),
+    gn(12, 14, 15, 58982),
+    gn(u8::MAX, 0, 0, 2233),
+    gn(u8::MAX, 0, 0, -452),
+    gn(15, 17, 24, 1),
+    gn(24, 18, 21, 0),
+    gn(31, 19, 20, 40960),
+    gn(u8::MAX, 0, 0, -708),
+    gn(u8::MAX, 0, 0, 673),
+    gn(26, 22, 23, 17711),
+    gn(u8::MAX, 0, 0, -1832),
+    gn(u8::MAX, 0, 0, 1420),
+    gn(34, 25, 28, 0),
+    gn(5, 26, 27, 61760),
+    gn(u8::MAX, 0, 0, -885),
+    gn(u8::MAX, 0, 0, 432),
+    gn(18, 29, 30, -1),
+    gn(u8::MAX, 0, 0, -1092),
+    gn(u8::MAX, 0, 0, 1437),
+    gn(31, 1, 16, 21845),
+    gn(5, 2, 9, 19260),
+    gn(16, 3, 6, -65536),
+    gn(4, 4, 5, 104),
+    gn(u8::MAX, 0, 0, -991),
+    gn(u8::MAX, 0, 0, 1954),
+    gn(36, 7, 8, 26214),
+    gn(u8::MAX, 0, 0, -2682),
+    gn(u8::MAX, 0, 0, 370),
+    gn(16, 10, 13, 0),
+    gn(37, 11, 12, 46811),
+    gn(u8::MAX, 0, 0, -1652),
+    gn(u8::MAX, 0, 0, 1212),
+    gn(26, 14, 15, 33148),
+    gn(u8::MAX, 0, 0, 267),
+    gn(u8::MAX, 0, 0, -4955),
+    gn(34, 17, 24, 1),
+    gn(18, 18, 21, -1),
+    gn(38, 19, 20, 675518),
+    gn(u8::MAX, 0, 0, -2164),
+    gn(u8::MAX, 0, 0, 672),
+    gn(20, 22, 23, -1),
+    gn(u8::MAX, 0, 0, -652),
+    gn(u8::MAX, 0, 0, 634),
+    gn(27, 25, 28, 32),
+    gn(35, 26, 27, 4),
+    gn(u8::MAX, 0, 0, 1127),
+    gn(u8::MAX, 0, 0, 2560),
+    gn(15, 29, 30, 0),
+    gn(u8::MAX, 0, 0, -1285),
+    gn(u8::MAX, 0, 0, 837),
+    gn(5, 1, 16, 16212),
+    gn(16, 2, 9, 45511),
+    gn(12, 3, 6, 25486),
+    gn(43, 4, 5, 55804),
+    gn(u8::MAX, 0, 0, -800),
+    gn(u8::MAX, 0, 0, 1263),
+    gn(13, 7, 8, 888425),
+    gn(u8::MAX, 0, 0, 201),
+    gn(u8::MAX, 0, 0, -2727),
+    gn(42, 10, 13, 130),
+    gn(44, 11, 12, 7),
+    gn(u8::MAX, 0, 0, -1127),
+    gn(u8::MAX, 0, 0, 445),
+    gn(6, 14, 15, 51200),
+    gn(u8::MAX, 0, 0, -597),
+    gn(u8::MAX, 0, 0, 1836),
+    gn(34, 17, 24, 1),
+    gn(24, 18, 21, 1),
+    gn(43, 19, 20, 22754),
+    gn(u8::MAX, 0, 0, 627),
+    gn(u8::MAX, 0, 0, -508),
+    gn(44, 22, 23, 3),
+    gn(u8::MAX, 0, 0, -316),
+    gn(u8::MAX, 0, 0, -2551),
+    gn(16, 25, 28, 25746),
+    gn(42, 26, 27, 898),
+    gn(u8::MAX, 0, 0, -1148),
+    gn(u8::MAX, 0, 0, 1174),
+    gn(27, 29, 30, 32),
+    gn(u8::MAX, 0, 0, 2090),
+    gn(u8::MAX, 0, 0, 599),
+    gn(5, 1, 14, 16212),
+    gn(16, 2, 9, 45511),
+    gn(13, 3, 6, 888425),
+    gn(5, 4, 5, 1760),
+    gn(u8::MAX, 0, 0, 1714),
+    gn(u8::MAX, 0, 0, -1184),
+    gn(12, 7, 8, 25486),
+    gn(u8::MAX, 0, 0, 288),
+    gn(u8::MAX, 0, 0, -2680),
+    gn(6, 10, 11, 0),
+    gn(u8::MAX, 0, 0, -906),
+    gn(17, 12, 13, -440012),
+    gn(u8::MAX, 0, 0, -490),
+    gn(u8::MAX, 0, 0, 1532),
+    gn(42, 15, 22, 898),
+    gn(24, 16, 19, 1),
+    gn(15, 17, 18, 0),
+    gn(u8::MAX, 0, 0, -1202),
+    gn(u8::MAX, 0, 0, 138),
+    gn(26, 20, 21, 84),
+    gn(u8::MAX, 0, 0, -2734),
+    gn(u8::MAX, 0, 0, 829),
+    gn(34, 23, 26, 1),
+    gn(43, 24, 25, 14131),
+    gn(u8::MAX, 0, 0, 706),
+    gn(u8::MAX, 0, 0, -273),
+    gn(27, 27, 28, 32),
+    gn(u8::MAX, 0, 0, 1942),
+    gn(u8::MAX, 0, 0, -17),
+    gn(5, 1, 16, 16212),
+    gn(16, 2, 9, 36044),
+    gn(16, 3, 6, -65536),
+    gn(30, 4, 5, 0),
+    gn(u8::MAX, 0, 0, 1548),
+    gn(u8::MAX, 0, 0, -1270),
+    gn(37, 7, 8, 28086),
+    gn(u8::MAX, 0, 0, -2823),
+    gn(u8::MAX, 0, 0, 108),
+    gn(42, 10, 13, 130),
+    gn(21, 11, 12, -1),
+    gn(u8::MAX, 0, 0, 461),
+    gn(u8::MAX, 0, 0, -1632),
+    gn(6, 14, 15, 47104),
+    gn(u8::MAX, 0, 0, -960),
+    gn(u8::MAX, 0, 0, 1773),
+    gn(34, 17, 24, 1),
+    gn(18, 18, 21, -1),
+    gn(38, 19, 20, 675518),
+    gn(u8::MAX, 0, 0, -1973),
+    gn(u8::MAX, 0, 0, 624),
+    gn(15, 22, 23, 1),
+    gn(u8::MAX, 0, 0, -505),
+    gn(u8::MAX, 0, 0, 466),
+    gn(31, 25, 28, 21845),
+    gn(2, 26, 27, 58982),
+    gn(u8::MAX, 0, 0, 473),
+    gn(u8::MAX, 0, 0, -1563),
+    gn(27, 29, 30, 32),
+    gn(u8::MAX, 0, 0, 1881),
+    gn(u8::MAX, 0, 0, 315),
+    gn(2, 1, 16, 6481),
+    gn(3, 2, 9, 55),
+    gn(44, 3, 6, 13),
+    gn(46, 4, 5, -1),
+    gn(u8::MAX, 0, 0, 141),
+    gn(u8::MAX, 0, 0, -2352),
+    gn(42, 7, 8, 898),
+    gn(u8::MAX, 0, 0, -78),
+    gn(u8::MAX, 0, 0, 656),
+    gn(44, 10, 13, 1),
+    gn(46, 11, 12, 0),
+    gn(u8::MAX, 0, 0, -1076),
+    gn(u8::MAX, 0, 0, 1763),
+    gn(20, 14, 15, 0),
+    gn(u8::MAX, 0, 0, -1781),
+    gn(u8::MAX, 0, 0, 341),
+    gn(15, 17, 24, 1),
+    gn(31, 18, 21, 40960),
+    gn(43, 19, 20, 53699),
+    gn(u8::MAX, 0, 0, -491),
+    gn(u8::MAX, 0, 0, -2479),
+    gn(26, 22, 23, 17711),
+    gn(u8::MAX, 0, 0, -513),
+    gn(u8::MAX, 0, 0, 1653),
+    gn(34, 25, 28, 0),
+    gn(20, 26, 27, -1),
+    gn(u8::MAX, 0, 0, -1001),
+    gn(u8::MAX, 0, 0, 281),
+    gn(20, 29, 30, 0),
+    gn(u8::MAX, 0, 0, 587),
+    gn(u8::MAX, 0, 0, 1704),
+    gn(31, 1, 16, 21845),
+    gn(24, 2, 9, 1),
+    gn(5, 3, 6, 19260),
+    gn(16, 4, 5, -65536),
+    gn(u8::MAX, 0, 0, 1276),
+    gn(u8::MAX, 0, 0, -2286),
+    gn(26, 7, 8, 17711),
+    gn(u8::MAX, 0, 0, 139),
+    gn(u8::MAX, 0, 0, -2989),
+    gn(6, 10, 13, 63488),
+    gn(46, 11, 12, -1),
+    gn(u8::MAX, 0, 0, 294),
+    gn(u8::MAX, 0, 0, -2893),
+    gn(26, 14, 15, 48),
+    gn(u8::MAX, 0, 0, -1727),
+    gn(u8::MAX, 0, 0, 1681),
+    gn(34, 17, 24, 1),
+    gn(20, 18, 21, -1),
+    gn(8, 19, 20, 52428),
+    gn(u8::MAX, 0, 0, -381),
+    gn(u8::MAX, 0, 0, -3615),
+    gn(38, 22, 23, 838221),
+    gn(u8::MAX, 0, 0, 190),
+    gn(u8::MAX, 0, 0, 1679),
+    gn(35, 25, 28, 4),
+    gn(30, 26, 27, 0),
+    gn(u8::MAX, 0, 0, -554),
+    gn(u8::MAX, 0, 0, 1869),
+    gn(27, 29, 30, 32),
+    gn(u8::MAX, 0, 0, 2244),
+    gn(u8::MAX, 0, 0, 213),
+    gn(42, 1, 16, 898),
+    gn(2, 2, 9, 6864),
+    gn(16, 3, 6, -65536),
+    gn(46, 4, 5, 0),
+    gn(u8::MAX, 0, 0, -1160),
+    gn(u8::MAX, 0, 0, 1522),
+    gn(37, 7, 8, 43690),
+    gn(u8::MAX, 0, 0, -2058),
+    gn(u8::MAX, 0, 0, 418),
+    gn(19, 10, 13, 0),
+    gn(35, 11, 12, 6),
+    gn(u8::MAX, 0, 0, 541),
+    gn(u8::MAX, 0, 0, -1435),
+    gn(34, 14, 15, 2),
+    gn(u8::MAX, 0, 0, -1106),
+    gn(u8::MAX, 0, 0, 1251),
+    gn(34, 17, 24, 1),
+    gn(5, 18, 21, 19260),
+    gn(16, 19, 20, 36044),
+    gn(u8::MAX, 0, 0, -2206),
+    gn(u8::MAX, 0, 0, 101),
+    gn(15, 22, 23, 1),
+    gn(u8::MAX, 0, 0, -351),
+    gn(u8::MAX, 0, 0, 558),
+    gn(26, 25, 28, 2517),
+    gn(20, 26, 27, 0),
+    gn(u8::MAX, 0, 0, -196),
+    gn(u8::MAX, 0, 0, 1601),
+    gn(27, 29, 30, 643),
+    gn(u8::MAX, 0, 0, 2446),
+    gn(u8::MAX, 0, 0, -46),
+    gn(5, 1, 16, 16212),
+    gn(16, 2, 9, 36044),
+    gn(12, 3, 6, 25486),
+    gn(43, 4, 5, 42819),
+    gn(u8::MAX, 0, 0, -673),
+    gn(u8::MAX, 0, 0, 1274),
+    gn(13, 7, 8, 888425),
+    gn(u8::MAX, 0, 0, 411),
+    gn(u8::MAX, 0, 0, -2664),
+    gn(42, 10, 13, 130),
+    gn(9, 11, 12, 838221),
+    gn(u8::MAX, 0, 0, -1475),
+    gn(u8::MAX, 0, 0, 158),
+    gn(6, 14, 15, 47104),
+    gn(u8::MAX, 0, 0, -873),
+    gn(u8::MAX, 0, 0, 1739),
+    gn(15, 17, 24, -1),
+    gn(5, 18, 21, 61760),
+    gn(36, 19, 20, 18724),
+    gn(u8::MAX, 0, 0, -2166),
+    gn(u8::MAX, 0, 0, 1270),
+    gn(17, 22, 23, 44438),
+    gn(u8::MAX, 0, 0, -623),
+    gn(u8::MAX, 0, 0, 1077),
+    gn(40, 25, 28, 0),
+    gn(26, 26, 27, 29),
+    gn(u8::MAX, 0, 0, -198),
+    gn(u8::MAX, 0, 0, 765),
+    gn(43, 29, 30, 1573),
+    gn(u8::MAX, 0, 0, 2503),
+    gn(u8::MAX, 0, 0, 37),
+    gn(5, 1, 16, 16212),
+    gn(31, 2, 9, 37449),
+    gn(8, 3, 6, 29127),
+    gn(16, 4, 5, -65536),
+    gn(u8::MAX, 0, 0, 233),
+    gn(u8::MAX, 0, 0, -2487),
+    gn(12, 7, 8, 36700),
+    gn(u8::MAX, 0, 0, 1272),
+    gn(u8::MAX, 0, 0, -860),
+    gn(42, 10, 13, 2289),
+    gn(44, 11, 12, 7),
+    gn(u8::MAX, 0, 0, -1051),
+    gn(u8::MAX, 0, 0, 261),
+    gn(43, 14, 15, 20856),
+    gn(u8::MAX, 0, 0, -332),
+    gn(u8::MAX, 0, 0, 1805),
+    gn(22, 17, 22, -2),
+    gn(5, 18, 19, 65325),
+    gn(u8::MAX, 0, 0, -3120),
+    gn(31, 20, 21, 26214),
+    gn(u8::MAX, 0, 0, -1072),
+    gn(u8::MAX, 0, 0, 1098),
+    gn(45, 23, 26, 0),
+    gn(15, 24, 25, -1),
+    gn(u8::MAX, 0, 0, -385),
+    gn(u8::MAX, 0, 0, 566),
+    gn(27, 27, 28, 0),
+    gn(u8::MAX, 0, 0, -658),
+    gn(u8::MAX, 0, 0, -3049),
+    gn(5, 1, 16, 16212),
+    gn(16, 2, 9, 36044),
+    gn(12, 3, 6, 25486),
+    gn(5, 4, 5, 8507),
+    gn(u8::MAX, 0, 0, -632),
+    gn(u8::MAX, 0, 0, 1226),
+    gn(5, 7, 8, 1760),
+    gn(u8::MAX, 0, 0, 411),
+    gn(u8::MAX, 0, 0, -2578),
+    gn(20, 10, 13, 1),
+    gn(12, 11, 12, 36700),
+    gn(u8::MAX, 0, 0, 863),
+    gn(u8::MAX, 0, 0, -1137),
+    gn(9, 14, 15, 510509),
+    gn(u8::MAX, 0, 0, 1578),
+    gn(u8::MAX, 0, 0, -330),
+    gn(22, 17, 22, -2),
+    gn(5, 18, 19, 65325),
+    gn(u8::MAX, 0, 0, -3073),
+    gn(31, 20, 21, 26214),
+    gn(u8::MAX, 0, 0, -1056),
+    gn(u8::MAX, 0, 0, 1045),
+    gn(45, 23, 26, 0),
+    gn(34, 24, 25, 0),
+    gn(u8::MAX, 0, 0, -116),
+    gn(u8::MAX, 0, 0, 675),
+    gn(12, 27, 28, 56173),
+    gn(u8::MAX, 0, 0, 440),
+    gn(u8::MAX, 0, 0, -2651),
+    gn(42, 1, 16, 898),
+    gn(24, 2, 9, 0),
+    gn(20, 3, 6, -1),
+    gn(4, 4, 5, 39084),
+    gn(u8::MAX, 0, 0, -719),
+    gn(u8::MAX, 0, 0, -3434),
+    gn(26, 7, 8, 4885),
+    gn(u8::MAX, 0, 0, 604),
+    gn(u8::MAX, 0, 0, -1217),
+    gn(26, 10, 13, 6601),
+    gn(18, 11, 12, 0),
+    gn(u8::MAX, 0, 0, -2488),
+    gn(u8::MAX, 0, 0, 345),
+    gn(44, 14, 15, 2),
+    gn(u8::MAX, 0, 0, 2785),
+    gn(u8::MAX, 0, 0, -719),
+    gn(34, 17, 24, 1),
+    gn(15, 18, 21, 1),
+    gn(47, 19, 20, 16807),
+    gn(u8::MAX, 0, 0, 483),
+    gn(u8::MAX, 0, 0, -1001),
+    gn(18, 22, 23, -1),
+    gn(u8::MAX, 0, 0, -1770),
+    gn(u8::MAX, 0, 0, 516),
+    gn(26, 25, 28, 2517),
+    gn(20, 26, 27, 0),
+    gn(u8::MAX, 0, 0, -238),
+    gn(u8::MAX, 0, 0, 1550),
+    gn(27, 29, 30, 643),
+    gn(u8::MAX, 0, 0, 2210),
+    gn(u8::MAX, 0, 0, -132),
+    gn(5, 1, 16, 16212),
+    gn(16, 2, 9, 36044),
+    gn(16, 3, 6, -65536),
+    gn(3, 4, 5, 62),
+    gn(u8::MAX, 0, 0, -987),
+    gn(u8::MAX, 0, 0, 1334),
+    gn(39, 7, 8, 26214),
+    gn(u8::MAX, 0, 0, -2504),
+    gn(u8::MAX, 0, 0, -186),
+    gn(6, 10, 13, 0),
+    gn(9, 11, 12, 762999),
+    gn(u8::MAX, 0, 0, -1282),
+    gn(u8::MAX, 0, 0, 56),
+    gn(9, 14, 15, 551235),
+    gn(u8::MAX, 0, 0, 1404),
+    gn(u8::MAX, 0, 0, -694),
+    gn(42, 17, 24, 1106),
+    gn(43, 18, 21, 52395),
+    gn(38, 19, 20, 675518),
+    gn(u8::MAX, 0, 0, -354),
+    gn(u8::MAX, 0, 0, 1141),
+    gn(29, 22, 23, 3207),
+    gn(u8::MAX, 0, 0, -2268),
+    gn(u8::MAX, 0, 0, 1812),
+    gn(26, 25, 28, 84),
+    gn(38, 26, 27, 230535),
+    gn(u8::MAX, 0, 0, 367),
+    gn(u8::MAX, 0, 0, -1543),
+    gn(0, 29, 30, 43008),
+    gn(u8::MAX, 0, 0, 1663),
+    gn(u8::MAX, 0, 0, 473),
+    gn(15, 1, 16, -1),
+    gn(5, 2, 9, 61760),
+    gn(36, 3, 6, 19660),
+    gn(29, 4, 5, 27983),
+    gn(u8::MAX, 0, 0, -2244),
+    gn(u8::MAX, 0, 0, 356),
+    gn(35, 7, 8, -4),
+    gn(u8::MAX, 0, 0, -412),
+    gn(u8::MAX, 0, 0, 1618),
+    gn(17, 10, 13, 44438),
+    gn(26, 11, 12, 33148),
+    gn(u8::MAX, 0, 0, -1391),
+    gn(u8::MAX, 0, 0, 880),
+    gn(2, 14, 15, 27979),
+    gn(u8::MAX, 0, 0, -647),
+    gn(u8::MAX, 0, 0, 1237),
+    gn(29, 17, 24, 7939),
+    gn(40, 18, 21, 0),
+    gn(26, 19, 20, 29),
+    gn(u8::MAX, 0, 0, -509),
+    gn(u8::MAX, 0, 0, 387),
+    gn(43, 22, 23, 1573),
+    gn(u8::MAX, 0, 0, 2292),
+    gn(u8::MAX, 0, 0, -327),
+    gn(0, 25, 28, 43008),
+    gn(4, 26, 27, 104),
+    gn(u8::MAX, 0, 0, -776),
+    gn(u8::MAX, 0, 0, 2658),
+    gn(33, 29, 30, 0),
+    gn(u8::MAX, 0, 0, 1210),
+    gn(u8::MAX, 0, 0, -891),
+    gn(5, 1, 16, 16212),
+    gn(16, 2, 9, 36044),
+    gn(12, 3, 6, 25486),
+    gn(43, 4, 5, 42819),
+    gn(u8::MAX, 0, 0, -580),
+    gn(u8::MAX, 0, 0, 1341),
+    gn(5, 7, 8, 1760),
+    gn(u8::MAX, 0, 0, 491),
+    gn(u8::MAX, 0, 0, -2472),
+    gn(42, 10, 13, 130),
+    gn(21, 11, 12, -1),
+    gn(u8::MAX, 0, 0, 268),
+    gn(u8::MAX, 0, 0, -1414),
+    gn(6, 14, 15, 47104),
+    gn(u8::MAX, 0, 0, -755),
+    gn(u8::MAX, 0, 0, 1678),
+    gn(34, 17, 24, 2),
+    gn(22, 18, 21, -2),
+    gn(43, 19, 20, 0),
+    gn(u8::MAX, 0, 0, 178),
+    gn(u8::MAX, 0, 0, -2891),
+    gn(18, 22, 23, 0),
+    gn(u8::MAX, 0, 0, -415),
+    gn(u8::MAX, 0, 0, 425),
+    gn(5, 25, 28, 56341),
+    gn(12, 26, 27, 42850),
+    gn(u8::MAX, 0, 0, 1595),
+    gn(u8::MAX, 0, 0, -1924),
+    gn(31, 29, 30, 57344),
+    gn(u8::MAX, 0, 0, 2329),
+    gn(u8::MAX, 0, 0, -658),
+    gn(22, 1, 8, -2),
+    gn(5, 2, 3, 65325),
+    gn(u8::MAX, 0, 0, -3010),
+    gn(31, 4, 7, 26214),
+    gn(43, 5, 6, 0),
+    gn(u8::MAX, 0, 0, -51),
+    gn(u8::MAX, 0, 0, -1139),
+    gn(u8::MAX, 0, 0, 949),
+    gn(5, 9, 16, 16212),
+    gn(16, 10, 13, 36044),
+    gn(16, 11, 12, -65536),
+    gn(u8::MAX, 0, 0, 475),
+    gn(u8::MAX, 0, 0, -2256),
+    gn(42, 14, 15, 130),
+    gn(u8::MAX, 0, 0, -1078),
+    gn(u8::MAX, 0, 0, 1060),
+    gn(34, 17, 20, 0),
+    gn(46, 18, 19, 0),
+    gn(u8::MAX, 0, 0, -1256),
+    gn(u8::MAX, 0, 0, 20),
+    gn(15, 21, 22, 0),
+    gn(u8::MAX, 0, 0, -296),
+    gn(u8::MAX, 0, 0, 837),
+    gn(22, 1, 10, -2),
+    gn(9, 2, 7, 1025798),
+    gn(38, 3, 6, 838221),
+    gn(40, 4, 5, 1),
+    gn(u8::MAX, 0, 0, -2988),
+    gn(u8::MAX, 0, 0, -239),
+    gn(u8::MAX, 0, 0, 394),
+    gn(39, 8, 9, 32768),
+    gn(u8::MAX, 0, 0, -505),
+    gn(u8::MAX, 0, 0, 1011),
+    gn(4, 11, 18, 39),
+    gn(0, 12, 15, 43008),
+    gn(26, 13, 14, 6601),
+    gn(u8::MAX, 0, 0, -2121),
+    gn(u8::MAX, 0, 0, 332),
+    gn(12, 16, 17, 56173),
+    gn(u8::MAX, 0, 0, 1558),
+    gn(u8::MAX, 0, 0, -866),
+    gn(34, 19, 22, 0),
+    gn(47, 20, 21, 16807),
+    gn(u8::MAX, 0, 0, 475),
+    gn(u8::MAX, 0, 0, -617),
+    gn(16, 23, 24, 36548),
+    gn(u8::MAX, 0, 0, 0),
+    gn(u8::MAX, 0, 0, 861),
+    gn(22, 1, 8, -2),
+    gn(5, 2, 3, 65325),
+    gn(u8::MAX, 0, 0, -2920),
+    gn(31, 4, 7, 26214),
+    gn(43, 5, 6, 0),
+    gn(u8::MAX, 0, 0, -15),
+    gn(u8::MAX, 0, 0, -1101),
+    gn(u8::MAX, 0, 0, 875),
+    gn(18, 9, 16, -1),
+    gn(12, 10, 13, 49152),
+    gn(5, 11, 12, 35338),
+    gn(u8::MAX, 0, 0, -1244),
+    gn(u8::MAX, 0, 0, 1575),
+    gn(17, 14, 15, -512899),
+    gn(u8::MAX, 0, 0, -207),
+    gn(u8::MAX, 0, 0, -1963),
+    gn(40, 17, 20, -1),
+    gn(5, 18, 19, 61760),
+    gn(u8::MAX, 0, 0, -2543),
+    gn(u8::MAX, 0, 0, -109),
+    gn(15, 21, 22, 1),
+    gn(u8::MAX, 0, 0, -234),
+    gn(u8::MAX, 0, 0, 542),
+    gn(22, 1, 10, -2),
+    gn(9, 2, 7, 1025798),
+    gn(38, 3, 6, 838221),
+    gn(40, 4, 5, 1),
+    gn(u8::MAX, 0, 0, -2896),
+    gn(u8::MAX, 0, 0, -235),
+    gn(u8::MAX, 0, 0, 411),
+    gn(39, 8, 9, 32768),
+    gn(u8::MAX, 0, 0, -487),
+    gn(u8::MAX, 0, 0, 944),
+    gn(29, 11, 18, 7939),
+    gn(42, 12, 15, 898),
+    gn(9, 13, 14, 1025798),
+    gn(u8::MAX, 0, 0, -780),
+    gn(u8::MAX, 0, 0, 1625),
+    gn(34, 16, 17, 1),
+    gn(u8::MAX, 0, 0, 17),
+    gn(u8::MAX, 0, 0, 1055),
+    gn(15, 19, 22, -1),
+    gn(18, 20, 21, 0),
+    gn(u8::MAX, 0, 0, 727),
+    gn(u8::MAX, 0, 0, -1477),
+    gn(0, 23, 24, 45056),
+    gn(u8::MAX, 0, 0, 2161),
+    gn(u8::MAX, 0, 0, 455),
+    gn(22, 1, 8, -2),
+    gn(5, 2, 3, 65325),
+    gn(u8::MAX, 0, 0, -2824),
+    gn(12, 4, 5, 58982),
+    gn(u8::MAX, 0, 0, -979),
+    gn(0, 6, 7, 45056),
+    gn(u8::MAX, 0, 0, -290),
+    gn(u8::MAX, 0, 0, 1018),
+    gn(34, 9, 16, 1),
+    gn(24, 10, 13, 1),
+    gn(40, 11, 12, -1),
+    gn(u8::MAX, 0, 0, -1347),
+    gn(u8::MAX, 0, 0, 123),
+    gn(26, 14, 15, 6601),
+    gn(u8::MAX, 0, 0, -2046),
+    gn(u8::MAX, 0, 0, 1820),
+    gn(19, 17, 20, 0),
+    gn(8, 18, 19, 28086),
+    gn(u8::MAX, 0, 0, -1411),
+    gn(u8::MAX, 0, 0, 748),
+    gn(15, 21, 22, -1),
+    gn(u8::MAX, 0, 0, 113),
+    gn(u8::MAX, 0, 0, 1691),
+    gn(5, 1, 14, 16212),
+    gn(47, 2, 7, 46687),
+    gn(37, 3, 6, 49152),
+    gn(26, 4, 5, 12430),
+    gn(u8::MAX, 0, 0, -2482),
+    gn(u8::MAX, 0, 0, -160),
+    gn(u8::MAX, 0, 0, 354),
+    gn(12, 8, 11, 52428),
+    gn(17, 9, 10, 0),
+    gn(u8::MAX, 0, 0, 1555),
+    gn(u8::MAX, 0, 0, -1062),
+    gn(20, 12, 13, 1),
+    gn(u8::MAX, 0, 0, -2080),
+    gn(u8::MAX, 0, 0, 914),
+    gn(34, 15, 22, 2),
+    gn(22, 16, 19, -2),
+    gn(5, 17, 18, 65325),
+    gn(u8::MAX, 0, 0, -2670),
+    gn(u8::MAX, 0, 0, 15),
+    gn(6, 20, 21, 55296),
+    gn(u8::MAX, 0, 0, 1313),
+    gn(u8::MAX, 0, 0, -37),
+    gn(27, 23, 26, 18),
+    gn(4, 24, 25, 10888),
+    gn(u8::MAX, 0, 0, -75),
+    gn(u8::MAX, 0, 0, 1928),
+    gn(35, 27, 28, 1),
+    gn(u8::MAX, 0, 0, 1210),
+    gn(u8::MAX, 0, 0, -2383),
+    gn(42, 1, 16, 1621),
+    gn(24, 2, 9, 0),
+    gn(26, 3, 6, 4885),
+    gn(29, 4, 5, 7939),
+    gn(u8::MAX, 0, 0, -41),
+    gn(u8::MAX, 0, 0, 1762),
+    gn(47, 7, 8, 40),
+    gn(u8::MAX, 0, 0, 1377),
+    gn(u8::MAX, 0, 0, -1975),
+    gn(26, 10, 13, 6601),
+    gn(34, 11, 12, 2),
+    gn(u8::MAX, 0, 0, -2033),
+    gn(u8::MAX, 0, 0, 983),
+    gn(44, 14, 15, 2),
+    gn(u8::MAX, 0, 0, 2692),
+    gn(u8::MAX, 0, 0, -749),
+    gn(26, 17, 24, 111),
+    gn(40, 18, 21, 0),
+    gn(12, 19, 20, 56173),
+    gn(u8::MAX, 0, 0, 234),
+    gn(u8::MAX, 0, 0, -689),
+    gn(15, 22, 23, 0),
+    gn(u8::MAX, 0, 0, -1621),
+    gn(u8::MAX, 0, 0, 1839),
+    gn(30, 25, 28, 0),
+    gn(8, 26, 27, 43690),
+    gn(u8::MAX, 0, 0, -488),
+    gn(u8::MAX, 0, 0, 1313),
+    gn(8, 29, 30, 58982),
+    gn(u8::MAX, 0, 0, 1386),
+    gn(u8::MAX, 0, 0, -1235),
+    gn(22, 1, 8, -2),
+    gn(5, 2, 3, 65325),
+    gn(u8::MAX, 0, 0, -2741),
+    gn(12, 4, 5, 58982),
+    gn(u8::MAX, 0, 0, -979),
+    gn(0, 6, 7, 45056),
+    gn(u8::MAX, 0, 0, -300),
+    gn(u8::MAX, 0, 0, 938),
+    gn(5, 9, 16, 16212),
+    gn(47, 10, 13, 46687),
+    gn(37, 11, 12, 49152),
+    gn(u8::MAX, 0, 0, -2363),
+    gn(u8::MAX, 0, 0, 354),
+    gn(12, 14, 15, 52428),
+    gn(u8::MAX, 0, 0, 959),
+    gn(u8::MAX, 0, 0, -1145),
+    gn(27, 17, 20, 30256),
+    gn(45, 18, 19, 0),
+    gn(u8::MAX, 0, 0, 264),
+    gn(u8::MAX, 0, 0, -1185),
+    gn(26, 21, 22, 33148),
+    gn(u8::MAX, 0, 0, -2049),
+    gn(u8::MAX, 0, 0, 423),
+    gn(22, 1, 8, -2),
+    gn(5, 2, 3, 65325),
+    gn(u8::MAX, 0, 0, -2692),
+    gn(20, 4, 5, -1),
+    gn(u8::MAX, 0, 0, -926),
+    gn(2, 6, 7, 51641),
+    gn(u8::MAX, 0, 0, -362),
+    gn(u8::MAX, 0, 0, 861),
+    gn(29, 9, 16, 7939),
+    gn(9, 10, 13, 1025798),
+    gn(3, 11, 12, 38104),
+    gn(u8::MAX, 0, 0, 45),
+    gn(u8::MAX, 0, 0, -915),
+    gn(44, 14, 15, 3),
+    gn(u8::MAX, 0, 0, -1866),
+    gn(u8::MAX, 0, 0, 1068),
+    gn(15, 17, 20, -1),
+    gn(12, 18, 19, 61680),
+    gn(u8::MAX, 0, 0, -1403),
+    gn(u8::MAX, 0, 0, 865),
+    gn(2, 21, 22, 34494),
+    gn(u8::MAX, 0, 0, 2180),
+    gn(u8::MAX, 0, 0, 545),
+    gn(5, 1, 16, 16212),
+    gn(39, 2, 9, 26214),
+    gn(16, 3, 6, -65536),
+    gn(30, 4, 5, 0),
+    gn(u8::MAX, 0, 0, 1543),
+    gn(u8::MAX, 0, 0, -1010),
+    gn(42, 7, 8, 11845),
+    gn(u8::MAX, 0, 0, -2167),
+    gn(u8::MAX, 0, 0, -190),
+    gn(17, 10, 13, -440012),
+    gn(4, 11, 12, 16693),
+    gn(u8::MAX, 0, 0, -873),
+    gn(u8::MAX, 0, 0, 396),
+    gn(43, 14, 15, 18854),
+    gn(u8::MAX, 0, 0, -302),
+    gn(u8::MAX, 0, 0, 1624),
+    gn(34, 17, 24, 1),
+    gn(9, 18, 21, 1025798),
+    gn(2, 19, 20, 34494),
+    gn(u8::MAX, 0, 0, 285),
+    gn(u8::MAX, 0, 0, -641),
+    gn(39, 22, 23, 43690),
+    gn(u8::MAX, 0, 0, -264),
+    gn(u8::MAX, 0, 0, 1258),
+    gn(19, 25, 28, 0),
+    gn(8, 26, 27, 26214),
+    gn(u8::MAX, 0, 0, -1358),
+    gn(u8::MAX, 0, 0, 844),
+    gn(12, 29, 30, 62805),
+    gn(u8::MAX, 0, 0, 1505),
+    gn(u8::MAX, 0, 0, -71),
+    gn(34, 1, 14, 2),
+    gn(22, 2, 7, -2),
+    gn(5, 3, 4, 65325),
+    gn(u8::MAX, 0, 0, -2665),
+    gn(12, 5, 6, 58982),
+    gn(u8::MAX, 0, 0, -941),
+    gn(u8::MAX, 0, 0, 539),
+    gn(4, 8, 11, 39),
+    gn(35, 9, 10, -5),
+    gn(u8::MAX, 0, 0, -2023),
+    gn(u8::MAX, 0, 0, 193),
+    gn(15, 12, 13, -1),
+    gn(u8::MAX, 0, 0, -480),
+    gn(u8::MAX, 0, 0, 208),
+    gn(14, 15, 20, 0),
+    gn(35, 16, 17, -7),
+    gn(u8::MAX, 0, 0, -661),
+    gn(28, 18, 19, 0),
+    gn(u8::MAX, 0, 0, 2223),
+    gn(u8::MAX, 0, 0, -290),
+    gn(12, 21, 24, 46052),
+    gn(5, 22, 23, 40809),
+    gn(u8::MAX, 0, 0, -553),
+    gn(u8::MAX, 0, 0, 1717),
+    gn(12, 25, 26, 63195),
+    gn(u8::MAX, 0, 0, -2064),
+    gn(u8::MAX, 0, 0, 803),
+    gn(22, 1, 10, -2),
+    gn(43, 2, 7, 0),
+    gn(5, 3, 4, 65325),
+    gn(u8::MAX, 0, 0, -781),
+    gn(12, 5, 6, 58982),
+    gn(u8::MAX, 0, 0, -289),
+    gn(u8::MAX, 0, 0, 763),
+    gn(9, 8, 9, 1025798),
+    gn(u8::MAX, 0, 0, -2705),
+    gn(u8::MAX, 0, 0, -102),
+    gn(34, 11, 18, 2),
+    gn(42, 12, 15, 130),
+    gn(12, 13, 14, 34492),
+    gn(u8::MAX, 0, 0, 957),
+    gn(u8::MAX, 0, 0, -767),
+    gn(27, 16, 17, 30256),
+    gn(u8::MAX, 0, 0, 233),
+    gn(u8::MAX, 0, 0, -1774),
+    gn(5, 19, 22, 61760),
+    gn(14, 20, 21, 0),
+    gn(u8::MAX, 0, 0, 931),
+    gn(u8::MAX, 0, 0, -1560),
+    gn(31, 23, 24, 57344),
+    gn(u8::MAX, 0, 0, 2152),
+    gn(u8::MAX, 0, 0, -1288),
+    gn(22, 1, 8, -2),
+    gn(5, 2, 3, 65325),
+    gn(u8::MAX, 0, 0, -2597),
+    gn(31, 4, 7, 26214),
+    gn(43, 5, 6, 0),
+    gn(u8::MAX, 0, 0, -8),
+    gn(u8::MAX, 0, 0, -1018),
+    gn(u8::MAX, 0, 0, 646),
+    gn(40, 9, 16, -1),
+    gn(5, 10, 13, 61760),
+    gn(39, 11, 12, 43690),
+    gn(u8::MAX, 0, 0, -2662),
+    gn(u8::MAX, 0, 0, 380),
+    gn(38, 14, 15, 207080),
+    gn(u8::MAX, 0, 0, 813),
+    gn(u8::MAX, 0, 0, -1750),
+    gn(4, 17, 20, 47),
+    gn(0, 18, 19, 43008),
+    gn(u8::MAX, 0, 0, -1830),
+    gn(u8::MAX, 0, 0, 806),
+    gn(45, 21, 22, 0),
+    gn(u8::MAX, 0, 0, 265),
+    gn(u8::MAX, 0, 0, -1254),
+    gn(34, 1, 16, 2),
+    gn(38, 2, 9, 838221),
+    gn(9, 3, 6, 1025798),
+    gn(2, 4, 5, 51641),
+    gn(u8::MAX, 0, 0, 31),
+    gn(u8::MAX, 0, 0, -1055),
+    gn(44, 7, 8, 3),
+    gn(u8::MAX, 0, 0, -2179),
+    gn(u8::MAX, 0, 0, 890),
+    gn(7, 10, 13, 0),
+    gn(8, 11, 12, 21845),
+    gn(u8::MAX, 0, 0, -2928),
+    gn(u8::MAX, 0, 0, 623),
+    gn(27, 14, 15, 0),
+    gn(u8::MAX, 0, 0, 1937),
+    gn(u8::MAX, 0, 0, -923),
+    gn(27, 17, 24, 18),
+    gn(5, 18, 21, 53398),
+    gn(29, 19, 20, 137),
+    gn(u8::MAX, 0, 0, -1224),
+    gn(u8::MAX, 0, 0, 927),
+    gn(31, 22, 23, 49152),
+    gn(u8::MAX, 0, 0, 2296),
+    gn(u8::MAX, 0, 0, -197),
+    gn(4, 25, 28, 5947),
+    gn(27, 26, 27, 643),
+    gn(u8::MAX, 0, 0, -384),
+    gn(u8::MAX, 0, 0, 1528),
+    gn(17, 29, 30, -493567),
+    gn(u8::MAX, 0, 0, 109),
+    gn(u8::MAX, 0, 0, -2597),
+    gn(29, 1, 16, 13163),
+    gn(31, 2, 9, 40960),
+    gn(43, 3, 6, 48485),
+    gn(24, 4, 5, 1),
+    gn(u8::MAX, 0, 0, 65),
+    gn(u8::MAX, 0, 0, -1267),
+    gn(0, 7, 8, 46080),
+    gn(u8::MAX, 0, 0, -525),
+    gn(u8::MAX, 0, 0, -3590),
+    gn(26, 10, 13, 1484),
+    gn(34, 11, 12, 0),
+    gn(u8::MAX, 0, 0, -822),
+    gn(u8::MAX, 0, 0, 261),
+    gn(8, 14, 15, 58982),
+    gn(u8::MAX, 0, 0, 1120),
+    gn(u8::MAX, 0, 0, -790),
+    gn(16, 17, 24, 0),
+    gn(37, 18, 21, 24576),
+    gn(12, 19, 20, 62805),
+    gn(u8::MAX, 0, 0, -2121),
+    gn(u8::MAX, 0, 0, 510),
+    gn(44, 22, 23, 2),
+    gn(u8::MAX, 0, 0, -481),
+    gn(u8::MAX, 0, 0, 1289),
+    gn(5, 25, 28, 45453),
+    gn(2, 26, 27, 17143),
+    gn(u8::MAX, 0, 0, 879),
+    gn(u8::MAX, 0, 0, -1858),
+    gn(31, 29, 30, 46811),
+    gn(u8::MAX, 0, 0, 1975),
+    gn(u8::MAX, 0, 0, 193),
 ];
 
 /// Minimum integer GBDT margin required for top-turn session concordance to promote `sessions[0]`.
@@ -11511,7 +1996,7 @@ pub fn eval_at1_gbdt_q16(feats: &[i32; N_AT1_FEATS]) -> i64 {
     sum
 }
 
-//  Canonical byte serialization of the frozen GBDT parameters for cryptographic pinning.
+// Canonical byte serialization of the frozen GBDT parameters for cryptographic pinning.
 
 fn at1_feat_dump_path() -> Option<&'static str> {
     static PATH: OnceLock<Option<String>> = OnceLock::new();
@@ -11593,77 +2078,32 @@ impl QueryAt1Spec {
     }
 }
 
-// hardcode-scan: closed-class (English cardinal, ordinal, and frequency function words)
-const CLOSED_NUMBER_WORDS: &[&str] = &[
-    "zero",
-    "one",
-    "two",
-    "three",
-    "four",
-    "five",
-    "six",
-    "seven",
-    "eight",
-    "nine",
-    "ten",
-    "eleven",
-    "twelve",
-    "thirteen",
-    "fourteen",
-    "fifteen",
-    "sixteen",
-    "seventeen",
-    "eighteen",
-    "nineteen",
-    "twenty",
-    "thirty",
-    "forty",
-    "fifty",
-    "sixty",
-    "seventy",
-    "eighty",
-    "ninety",
-    "hundred",
-    "thousand",
-    "million",
-    "once",
-    "twice",
-    "thrice",
-    "couple",
-    "few",
-    "several",
-    "single",
-    "double",
-    "triple",
-    "half",
-    "daily",
-    "weekly",
-    "monthly",
-    "yearly",
-    "annually",
-];
+#[inline]
+fn is_closed_number_word(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class number/duration tokens)
+    const S: &[&str] = &[
+        "annually", "couple", "daily", "double", "eight", "eighteen", "eighty", "eleven", "few",
+        "fifteen", "fifty", "five", "forty", "four", "fourteen", "half", "hundred", "million",
+        "monthly", "nine", "nineteen", "ninety", "once", "one", "seven", "seventy", "several",
+        "single", "six", "sixteen", "sixty", "ten", "thirteen", "thirty", "thousand", "three",
+        "thrice", "triple", "twelve", "twenty", "twice", "two", "weekly", "yearly", "zero",
+    ];
+    // hardcode-scan: closed-class (closed-class number/duration tokens)
+    const L: &[&str] = &["seventeen"];
+    S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
+}
 
-// hardcode-scan: closed-class (temporal duration unit nouns for how-long queries)
-const CLOSED_DURATION_UNITS: &[&str] = &[
-    "second",
-    "seconds",
-    "minute",
-    "minutes",
-    "hour",
-    "hours",
-    "day",
-    "days",
-    "week",
-    "weeks",
-    "month",
-    "months",
-    "year",
-    "years",
-    "decade",
-    "decades",
-    "semester",
-    "semesters",
-];
+#[inline]
+fn is_closed_duration_unit(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class number/duration tokens)
+    const S: &[&str] = &[
+        "day", "days", "decade", "decades", "hour", "hours", "minute", "minutes", "month",
+        "months", "second", "seconds", "semester", "week", "weeks", "year", "years",
+    ];
+    // hardcode-scan: closed-class (closed-class number/duration tokens)
+    const L: &[&str] = &["semesters"];
+    S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
+}
 
 // hardcode-scan: closed-class (first-person pronouns for speaker self-report attribution)
 const FIRST_PERSON_TOKS: &[&str] = &[
@@ -11830,35 +2270,7 @@ pub(in crate::retrieval) fn build_query_at1_spec(
             }
             for cand in q_toks.iter().skip(j).take(2) {
                 // hardcode-scan: closed-class (English auxiliaries and determiners terminating WH NP)
-                if matches!(
-                    cand.as_str(),
-                    "did"
-                        | "does"
-                        | "do"
-                        | "is"
-                        | "are"
-                        | "was"
-                        | "were"
-                        | "will"
-                        | "would"
-                        | "could"
-                        | "should"
-                        | "might"
-                        | "may"
-                        | "has"
-                        | "have"
-                        | "had"
-                        | "a"
-                        | "an"
-                        | "the"
-                        | "to"
-                        | "in"
-                        | "on"
-                        | "at"
-                        | "for"
-                        | "from"
-                        | "with"
-                ) {
+                if in_closed_set_1(cand.as_str()) {
                     break;
                 }
                 if !corpus_speakers
@@ -12080,11 +2492,10 @@ pub(in crate::retrieval) fn build_at1_candidate_pool(
         push_cand(ti);
     }
 
-    // 2. Top-28 turns globally by `t_scene` (`Q16`) — D'Hondt session-dispersed on `is_multi_hop`
-    //    so aggregation queries ("What activities does Melanie partake in?") pull across 5+ sessions!
+    // 2. Top-28 turns globally by `t_scene` (`Q16`) — D'Hondt session-dispersed on `is_multi_hop` so aggregation queries ("What activities does Melanie partake in?") pull across 5+ sessions!
     let mut by_scene: Vec<(u64, usize)> = (0..nt)
         .filter_map(|ti| {
-            let sc = ieee754_bits_to_q16(t_scene.get(ti).copied().unwrap_or(0.0).to_bits());
+            let sc = f32_at_q16(t_scene, ti);
             (sc > 0).then_some((sc, ti))
         })
         .collect();
@@ -12119,7 +2530,7 @@ pub(in crate::retrieval) fn build_at1_candidate_pool(
     // 3. Top-16 turns globally by uncarried `t_own` (`Q16`)
     let mut by_own: Vec<(u64, usize)> = (0..nt)
         .filter_map(|ti| {
-            let ow = ieee754_bits_to_q16(t_own.get(ti).copied().unwrap_or(0.0).to_bits());
+            let ow = f32_at_q16(t_own, ti);
             (ow > 0).then_some((ow, ti))
         })
         .collect();
@@ -12146,7 +2557,7 @@ pub(in crate::retrieval) fn build_at1_candidate_pool(
             .iter()
             .enumerate()
             .map(|(pos, &ti)| {
-                let sc = ieee754_bits_to_q16(t_scene.get(ti).copied().unwrap_or(0.0).to_bits());
+                let sc = f32_at_q16(t_scene, ti);
                 (sc, pos, ti)
             })
             .filter(|&(sc, _, _)| sc > 0)
@@ -12176,7 +2587,7 @@ pub(in crate::retrieval) fn build_at1_candidate_pool(
             if ix.turns[ti].is_backchannel {
                 return None;
             }
-            let br = ieee754_bits_to_q16(t_bridge.get(ti).copied().unwrap_or(0.0).to_bits());
+            let br = f32_at_q16(t_bridge, ti);
             (br > 0).then_some((br, ti))
         })
         .collect();
@@ -12206,17 +2617,15 @@ pub(in crate::retrieval) fn eval_li_roth_turn(
     let prose = t.body_for_headers.as_str();
     let prose_toks = raw_tokens(prose);
 
-    let has_cardinal = prose_toks
-        .iter()
-        .any(|w| CLOSED_NUMBER_WORDS.contains(&w.as_str()));
+    let has_cardinal = prose_toks.iter().any(|w| is_closed_number_word(w.as_str()));
     let has_num_any = t.form_digit || t.has_numeric || has_cardinal;
     let mut dur_exact = 0i32;
     match spec.num_kind {
         NumKind::HowLongDuration => {
             let has_unit_pair = prose_toks.windows(2).any(|p| {
                 let n_ok = p[0].bytes().all(|b| b.is_ascii_digit())
-                    || CLOSED_NUMBER_WORDS.contains(&p[0].as_str());
-                n_ok && CLOSED_DURATION_UNITS.contains(&p[1].as_str())
+                    || is_closed_number_word(p[0].as_str());
+                n_ok && is_closed_duration_unit(p[1].as_str())
             }) || prose_toks.iter().any(|w| w == "since");
             dur_exact = if has_unit_pair {
                 2
@@ -12384,18 +2793,9 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
         sess_rank_map.entry(si).or_insert(sr);
     }
 
-    let scene_q16: Vec<u64> = pool
-        .iter()
-        .map(|&ti| ieee754_bits_to_q16(t_scene.get(ti).copied().unwrap_or(0.0).to_bits()))
-        .collect();
-    let own_q16: Vec<u64> = pool
-        .iter()
-        .map(|&ti| ieee754_bits_to_q16(t_own.get(ti).copied().unwrap_or(0.0).to_bits()))
-        .collect();
-    let raw_q16: Vec<u64> = pool
-        .iter()
-        .map(|&ti| ieee754_bits_to_q16(t_turn_raw.get(ti).copied().unwrap_or(0.0).to_bits()))
-        .collect();
+    let scene_q16: Vec<u64> = pool.iter().map(|&ti| f32_at_q16(t_scene, ti)).collect();
+    let own_q16: Vec<u64> = pool.iter().map(|&ti| f32_at_q16(t_own, ti)).collect();
+    let raw_q16: Vec<u64> = pool.iter().map(|&ti| f32_at_q16(t_turn_raw, ti)).collect();
     let sess_q16: Vec<u64> = pool
         .iter()
         .map(|&ti| {
@@ -12405,15 +2805,12 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
             ieee754_bits_to_q16(s.to_bits())
         })
         .collect();
-    let t_bridge_q16: Vec<u64> = pool
-        .iter()
-        .map(|&ti| ieee754_bits_to_q16(t_bridge.get(ti).copied().unwrap_or(0.0).to_bits()))
-        .collect();
+    let t_bridge_q16: Vec<u64> = pool.iter().map(|&ti| f32_at_q16(t_bridge, ti)).collect();
     let s_bridge_q16: Vec<u64> = pool
         .iter()
         .map(|&ti| {
             let si = ix.turns[ti].session;
-            ieee754_bits_to_q16(bridge_boost.get(si).copied().unwrap_or(0.0).to_bits())
+            f32_at_q16(bridge_boost, si)
         })
         .collect();
 
@@ -12524,10 +2921,7 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
             union_other_sp_decl_rare_mask |= prose_masks[idx] & rare_q_mask;
         }
     }
-    // C13 Presupposition-Conflict Detector (corpus/pool-wide):
-    // When the queried speaker has ZERO asserted hits on the query's rare non-speaker predicates
-    // (`df <= 8`) across the entire corpus while a non-queried declarative turn attests them,
-    // neutralize `f[15] = 0` BEFORE GBDT evaluation so tree splits on `f[15]` never bury Cat 5 gold.
+    // C13 Presupposition-Conflict Detector (corpus/pool-wide)
     let mut corpus_queried_sp_rare_asserted = union_queried_sp_rare_mask != 0;
     if !corpus_queried_sp_rare_asserted && rare_q_mask != 0 && !spec.queried_speakers.is_empty() {
         'rare_scan: for (ti_c, tr_c) in ix.turns.iter().enumerate() {
@@ -12589,9 +2983,7 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
                 .get(s)
                 .map(|ms| {
                     ms.iter()
-                        .map(|&m| {
-                            ieee754_bits_to_q16(t_own.get(m).copied().unwrap_or(0.0).to_bits())
-                        })
+                        .map(|&m| f32_at_q16(t_own, m))
                         .max()
                         .unwrap_or(1)
                         .max(1)
@@ -12701,15 +3093,14 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
                     if ix.turns[prv1].is_pure_info_question {
                         partner_q_pm1 = pm1 & spec.non_sp_mask;
                     }
-                    let ow1 =
-                        ieee754_bits_to_q16(t_own.get(prv1).copied().unwrap_or(0.0).to_bits());
+                    let ow1 = f32_at_q16(t_own, prv1);
                     f[26] = ((ow1.saturating_mul(65_536)) / max_own).min(65_536) as i32;
                 }
             }
             if pos >= 2 {
                 let prv2 = members[pos - 2];
                 let (pm2, bm2) = turn_prose_and_blip_masks(prv2);
-                let ow2 = ieee754_bits_to_q16(t_own.get(prv2).copied().unwrap_or(0.0).to_bits());
+                let ow2 = f32_at_q16(t_own, prv2);
                 let ow2_norm = ((ow2.saturating_mul(65_536)) / max_own).min(65_536) as i32;
                 if ix.turns[prv2].is_question {
                     f[27] = ow2_norm;
@@ -12742,8 +3133,7 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
             if !t.is_question && pos + 2 < members.len() {
                 let nxt2 = members[pos + 2];
                 if ix.turns[nxt2].anaphoric {
-                    let own_n2 =
-                        ieee754_bits_to_q16(t_own.get(nxt2).copied().unwrap_or(0.0).to_bits());
+                    let own_n2 = f32_at_q16(t_own, nxt2);
                     f[29] = ((own_n2.saturating_mul(65_536)) / max_own).min(65_536) as i32;
                 }
             }
@@ -12755,8 +3145,7 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
         }
 
         let sp_st = sp_states[idx];
-        // C13 Pre-GBDT Neutralizer: on presupposition conflict (`presup_conflict`), neutralize
-        // `f[15] = 0` so the tree splits on `f[15]` never bury Cat 5 Adversarial refutation turns.
+        // C13 Pre-GBDT Neutralizer: on presupposition conflict (`presup_conflict`), neutralize `f[15] = 0` so the tree splits on `f[15]` never bury Cat 5 Adversarial refutation turns.
         f[15] = if presup_conflict { 0 } else { sp_st };
         let inherited_partner_topic = !t.is_question && !t.is_backchannel && partner_q_pm1 != 0;
         let eff_topic_mask = p_non_sp
@@ -12894,9 +3283,6 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
             0
         };
         // f[37]: max non-speaker query coverage (`prose | caption`) of any same-session `[caption]`
-        // neighbor within `+-2` turns of `ti` (captures photo-sharing + reply dyads).
-        // f[38]: `stimulus_ref_ic_q16` — partner question / `answers` stimulus IC projected onto
-        // declarative reply `t` without length damping.
         let mut cap_nb_cov_q16 = 0i32;
         let mut stim_ic_q16 = 0u64;
         if let Some(members) = ix.session_turns.get(sess)
@@ -12980,8 +3366,7 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
         } else {
             0
         };
-        // f[41]: C13 presupposition-conflict refuter signal (`+2` for non-queried declarative
-        // holding unattested rare predicate, `-1` for queried speaker lacking it, `0` otherwise).
+        // f[41]: C13 presupposition-conflict refuter signal (`+2` for non-queried declarative holding unattested rare predicate, `-1` for queried speaker lacking it, `0` otherwise).
         f[41] = if presup_conflict {
             if sp_st < 0 && !t.is_question && !t.is_backchannel && (p_non_sp & rare_q_mask) != 0 {
                 2
@@ -13084,6 +3469,72 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
     out
 }
 
+#[inline]
+fn f32_at_q16(v: &[f32], idx: usize) -> u64 {
+    ieee754_bits_to_q16(v.get(idx).copied().unwrap_or(0.0).to_bits())
+}
+
+fn seat_known_slot0(turns: &mut Vec<usize>, win_slot: usize, k: usize) {
+    if win_slot < 5 {
+        if let Some(sub) = turns.get_mut(..=win_slot) {
+            sub.rotate_right(1);
+        }
+    } else {
+        let win_ti = turns.remove(win_slot);
+        turns.insert(0, win_ti);
+        turns.truncate(k.max(5));
+    }
+}
+
+fn seat_turn_at_slot0(turns: &mut Vec<usize>, win_ti: usize, k: usize) {
+    if let Some(win_slot) = turns.iter().position(|&x| x == win_ti) {
+        seat_known_slot0(turns, win_slot, k);
+    } else {
+        turns.insert(0, win_ti);
+        turns.truncate(k.max(5));
+    }
+}
+
+fn sync_top5_session_rotate(sessions: &mut [usize], win_sess: usize, s0: usize) {
+    if win_sess != s0 {
+        let sw = sessions.len().min(5);
+        if let Some(spos) = sessions
+            .get(..sw)
+            .and_then(|sl| sl.iter().position(|&s| s == win_sess))
+            && spos > 0
+            && let Some(sub) = sessions.get_mut(..=spos)
+        {
+            sub.rotate_right(1);
+        }
+    }
+}
+
+fn collect_top_user_cands(
+    ix: &Index,
+    turns: &[usize],
+    sessions: &[usize],
+    t0: usize,
+    n_sess: usize,
+) -> Vec<usize> {
+    let mut out: Vec<usize> = turns.iter().copied().skip(1).take(9).collect();
+    for &si in sessions.iter().take(n_sess) {
+        if let Some(st) = ix.session_turns.get(si) {
+            for &ti in st {
+                if let Some(tr) = ix.turns.get(ti)
+                    && ti != t0
+                    && tr.field == 0
+                    && !tr.is_backchannel
+                    && !tr.is_standing_policy
+                    && !out.contains(&ti)
+                {
+                    out.push(ti);
+                }
+            }
+        }
+    }
+    out
+}
+
 struct AnonCondorcetCtx<'a> {
     ix: &'a Index,
     plan: &'a QueryPlan,
@@ -13096,25 +3547,6 @@ struct AnonCondorcetCtx<'a> {
     bridge_boost: &'a [f32],
 }
 
-// hardcode-scan: closed-class (revision, state-update, and correction markers)
-const CLOSED_REVISION_CUES: &[&str] = &[
-    "actually",
-    "instead",
-    "anymore",
-    "switched",
-    "changed",
-    "updated",
-    "updating",
-    "revised",
-    "adjusted",
-    "increased",
-    "decreased",
-    "extended",
-    "replaced",
-    "postponed",
-    "rescheduled",
-];
-
 fn turn_has_revision_cue(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     if low.contains("no longer") || low.contains("instead of") || low.contains("rather than") {
@@ -13122,7 +3554,7 @@ fn turn_has_revision_cue(text: &str) -> bool {
     }
     raw_tokens(&low)
         .iter()
-        .any(|w| CLOSED_REVISION_CUES.contains(&w.as_str()))
+        .any(|w| in_closed_toks_1(w.as_str()))
 }
 
 fn turns_share_rare_slot_anchor(ix: &Index, t_a: usize, t_b: usize) -> bool {
@@ -13142,8 +3574,6 @@ fn turns_share_rare_slot_anchor(ix: &Index, t_a: usize, t_b: usize) -> bool {
 }
 
 /// Deterministic 5-ballot Condorcet `@1` verifier for anonymous User/Assistant dialogues.
-/// Strictly reorders within `0..5` (or inserts a latest-leaf revision ahead while keeping `@5`
-/// intact) and preserves `@5` membership on Rank-1 user-source recovery.
 fn apply_anonymous_dialogue_at1_condorcet_q16(
     ctx: &AnonCondorcetCtx<'_>,
     final_turn_indices: &mut Vec<usize>,
@@ -13170,8 +3600,8 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         }
     };
     let self_share_of = |ti: usize| -> u64 {
-        let own = ieee754_bits_to_q16(ctx.t_own.get(ti).copied().unwrap_or(0.0).to_bits());
-        let scn = ieee754_bits_to_q16(ctx.t_scene.get(ti).copied().unwrap_or(0.0).to_bits()).max(1);
+        let own = f32_at_q16(ctx.t_own, ti);
+        let scn = f32_at_q16(ctx.t_scene, ti).max(1);
         own.saturating_mul(65_536) / scn
     };
 
@@ -13198,8 +3628,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             )
         });
 
-    // Protect a condition-matched StandingRule OR an active user preference directive already
-    // seated at Slot 0 on procedural/advice queries so downstream Condorcet never undoes Wave 3!
+    // Protect a condition-matched StandingRule OR an active user preference directive already seated at Slot 0 on procedural/advice queries so downstream Condorcet never undoes Wave 3!
     {
         let t0_guard = final_turn_indices[0];
         let t0_cond_rule = ix.turns[t0_guard].is_standing_policy
@@ -13233,10 +3662,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         }
     }
 
-    // 0. Session-to-Turn Slot-0 Coherence Sync (`!has_named_speakers_eff`):
-    //    When Rank-1 turn `t0` is a stray standing-policy rule on a non-rule query OR belongs
-    //    to a lower-ranked session while `final_session_indices[0]`'s turn sits in Slots `1..5`
-    //    with comparable/better coverage, seat `final_session_indices[0]`'s turn at Rank 1.
+    // 0. Session-to-Turn Slot-0 Coherence Sync (`!has_named_speakers_eff`)
     if let Some(&s_head) = final_session_indices.first() {
         let t0_cur = final_turn_indices[0];
         let t0_is_stray_rule = ix.turns[t0_cur].is_standing_policy
@@ -13246,8 +3672,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 .iter()
                 .any(|r| r.turn == t0_cur && rule_condition_matches(ix, r, ctx.plan, &q_toks));
         if t0_is_stray_rule || ix.turns[t0_cur].session != s_head {
-            let own0_c =
-                ieee754_bits_to_q16(ctx.t_own.get(t0_cur).copied().unwrap_or(0.0).to_bits());
+            let own0_c = f32_at_q16(ctx.t_own, t0_cur);
             let ex0_c =
                 (ctx.t_exact_mask.get(t0_cur).copied().unwrap_or(0) & q_mask_full).count_ones();
             let mut head_slot: Option<(usize, u32, u64)> = None;
@@ -13264,7 +3689,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 {
                     continue;
                 }
-                let ownc = ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+                let ownc = f32_at_q16(ctx.t_own, tc);
                 let exc =
                     (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
                 let sync_ok = t0_is_stray_rule
@@ -13293,8 +3718,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                     {
                         continue;
                     }
-                    let ownc =
-                        ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+                    let ownc = f32_at_q16(ctx.t_own, tc);
                     let exc =
                         (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
                     if exc == 0 {
@@ -13317,13 +3741,9 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
     let t0 = final_turn_indices[0];
     let s0 = ix.turns[t0].session;
 
-    // 1. User-Source Recovery over Assistant Echo (`!assistant_attribution`):
-    //    When Rank 1 is an assistant turn (`field == 1`) and its preceding same-session user
-    //    source (`field == 0`, declarative or substantive multi-clause question) sits inside Top-5,
-    //    preferring non-superseded user turns (`>= 28%` own score on immediate parent `pc+1 == p0`),
-    //    restore the originating user turn to Rank 1 while preserving Top-5 membership.
+    // 1. User-Source Recovery over Assistant Echo (`!assistant_attribution`)
     if !ctx.eff_it.assistant_attribution && ix.turns[t0].field == 1 {
-        let own0 = ieee754_bits_to_q16(ctx.t_own.get(t0).copied().unwrap_or(0.0).to_bits());
+        let own0 = f32_at_q16(ctx.t_own, t0);
         let ex0 = ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & q_mask_full;
         let pos0 = turn_pos(ix, t0);
         let mut user_src_slot: Option<(usize, bool, u32, u64)> = None;
@@ -13336,20 +3756,16 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             if trc.session != s0 && tc + 1 != t0 {
                 continue;
             }
-            let direct_parent = tc + 1 == t0
-                || match (turn_pos(ix, tc), pos0) {
-                    (Some(pc), Some(p0)) => pc < p0 && p0 - pc == 1,
-                    _ => false,
-                };
-            let near_prev = direct_parent
-                || match (turn_pos(ix, tc), pos0) {
-                    (Some(pc), Some(p0)) => pc < p0 && p0 - pc <= 2,
-                    _ => false,
-                };
+            let pos_gap = turn_pos(ix, tc)
+                .zip(pos0)
+                .filter(|&(pc, p0)| pc < p0)
+                .map(|(pc, p0)| p0 - pc);
+            let direct_parent = tc + 1 == t0 || pos_gap == Some(1);
+            let near_prev = direct_parent || pos_gap.is_some_and(|g| g <= 2);
             if !near_prev {
                 continue;
             }
-            let ownc = ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+            let ownc = f32_at_q16(ctx.t_own, tc);
             if ownc == 0 {
                 continue;
             }
@@ -13373,10 +3789,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         }
     }
 
-    // 2. Closed-Class Revision-Cue + Latest-Leaf Override at Rank 1 (current-state updates):
-    //    When the query asks for current state (`!past_override && !is_history_or_agg`), if a newer
-    //    non-superseded user declarative in Top-10 shares the entity/slot signature with `t0` and
-    //    either carries a closed-class revision cue or supersedes `t0`, seat the newest leaf at #1.
+    // 2. Closed-Class Revision-Cue + Latest-Leaf Override at Rank 1 (current-state updates)
     let t0_now = final_turn_indices[0];
     let s0_now = ix.turns[t0_now].session;
     let ts0_now = ix.session_ts.get(s0_now).copied().unwrap_or(0);
@@ -13386,7 +3799,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         && !is_history_or_agg
         && final_turn_indices.len() >= 2
     {
-        let own0_now = ieee754_bits_to_q16(ctx.t_own.get(t0_now).copied().unwrap_or(0.0).to_bits());
+        let own0_now = f32_at_q16(ctx.t_own, t0_now);
         let sight0_now = sight_of(s0_now);
         let ex0_now = ctx.t_exact_mask.get(t0_now).copied().unwrap_or(0) & q_mask_full;
         let sup0_now = turn_is_superseded(ix, t0_now)
@@ -13411,7 +3824,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             if sight_of(sc).saturating_mul(100) < sight0_now.saturating_mul(75) {
                 continue;
             }
-            let ownc = ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+            let ownc = f32_at_q16(ctx.t_own, tc);
             if ownc == 0 || ownc.saturating_mul(100) < own0_now.saturating_mul(65) {
                 continue;
             }
@@ -13427,9 +3840,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                     .get(sc)
                     .is_some_and(|v| v.contains(&s0_now))
                 || sup0_now;
-            // #5 Cellular Sheaf Cohomology H^1 + #6 Dempster-Shafer Conflict Mass `K`:
-            // When two turns share a rare entity/slot anchor across epochs and yield non-zero
-            // sheaf residual + DS conflict (`pair_sheaf_conflict_q16 > Q16/2`), promote the newer gluer.
+            // #5 Cellular Sheaf Cohomology H^1 + #6 Dempster-Shafer Conflict Mass `K`
             let sheaf_ds_conflict =
                 crate::retrieval::graph::sheaf_dempster_q16::pair_sheaf_conflict_q16(
                     ix, t0_now, tc,
@@ -13446,33 +3857,13 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         }
         if let Some((_, win_ti, win_slot)) = best_rev {
             let win_sess = ix.turns[win_ti].session;
-            if win_slot < 5 {
-                final_turn_indices[..=win_slot].rotate_right(1);
-            } else {
-                // Keep Top-4 incumbents (Slots 0..4) inside Top-5 so All@5 on pairs is preserved.
-                final_turn_indices.remove(win_slot);
-                final_turn_indices.insert(0, win_ti);
-                final_turn_indices.truncate(k.max(5));
-            }
-            if win_sess != s0_now {
-                let sw = final_session_indices.len().min(5);
-                if let Some(spos) = final_session_indices[..sw]
-                    .iter()
-                    .position(|&s| s == win_sess)
-                    && spos > 0
-                {
-                    final_session_indices[..=spos].rotate_right(1);
-                }
-            }
+            seat_known_slot0(final_turn_indices, win_slot, k);
+            sync_top5_session_rotate(final_session_indices, win_sess, s0_now);
             return;
         }
     }
 
-    // 1b. Strict Assistant-Attribution & "did I" User-Attribution Enforcement:
-    //     When the query asks `"did you recommend/suggest/..."` (`eff_it.assistant_attribution`)
-    //     and a User turn sits at Slot 0, promote a matching Assistant reply from Top-7.
-    //     Conversely when the query asks `"did i ..."` and an Assistant turn sits at Slot 0,
-    //     promote a matching substantive User turn from Top-6.
+    // 1b. Strict Assistant-Attribution & "did I" User-Attribution Enforcement
     // hardcode-scan: closed-class (assistant recommendation/suggestion speech-act openings)
     let asst_has_rec_act = |body: &str| -> bool {
         let bl = body.to_ascii_lowercase();
@@ -13488,7 +3879,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             || bl.contains("my recommendation")
     };
     if ctx.eff_it.assistant_attribution && ix.turns[t0].field == 0 {
-        let own0_a = ieee754_bits_to_q16(ctx.t_own.get(t0).copied().unwrap_or(0.0).to_bits());
+        let own0_a = f32_at_q16(ctx.t_own, t0);
         let scan = final_turn_indices.len().min(10);
         let mut best_asst: Option<(bool, u32, u64, usize)> = None;
         for (slot, &tc) in final_turn_indices.iter().enumerate().take(scan).skip(1) {
@@ -13499,7 +3890,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             if sight_of(trc.session).saturating_mul(100) < sight_of(s0).saturating_mul(75) {
                 continue;
             }
-            let ownc = ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+            let ownc = f32_at_q16(ctx.t_own, tc);
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
             let in_top2_sess = final_session_indices
                 .iter()
@@ -13517,17 +3908,10 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             }
         }
         if let Some((_, _, _, win_slot)) = best_asst {
-            if win_slot < 5 {
-                final_turn_indices[..=win_slot].rotate_right(1);
-            } else {
-                let win_ti = final_turn_indices.remove(win_slot);
-                final_turn_indices.insert(0, win_ti);
-                final_turn_indices.truncate(k.max(5));
-            }
+            seat_known_slot0(final_turn_indices, win_slot, k);
             return;
         }
-        // Check immediate adjacent same-session `field == 1` replies (`t0 - 1` or `t0 + 1`)
-        // before broad lexical scan (handles user gratitude/follow-up turns like "Oh, that's perfect!").
+        // Check immediate adjacent same-session `field == 1` replies (`t0 - 1` or `t0 + 1`) before broad lexical scan (handles user gratitude/follow-up turns like "Oh, that's perfect!").
         let members_s0 = &ix.session_turns[s0];
         if let Some(pos_t0) = members_s0.iter().position(|&m| m == t0) {
             let mut adj_pick: Option<(bool, u32, u64, usize)> = None;
@@ -13544,8 +3928,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 }
                 let exc =
                     (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
-                let scnc =
-                    ieee754_bits_to_q16(ctx.t_scene.get(tc).copied().unwrap_or(0.0).to_bits());
+                let scnc = f32_at_q16(ctx.t_scene, tc);
                 let rec_act = asst_has_rec_act(&trc.body_for_headers);
                 if exc >= 1 || rec_act {
                     let key = (rec_act, exc, scnc, tc);
@@ -13561,8 +3944,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 return;
             }
         }
-        // Fallback: scan substantive `field == 1` replies inside Top-2 sessions with WordNet/ConceptNet
-        // lexical expansion so paraphrased assistant recommendations ("flow of requests" <-> "rate limits") promote.
+        // Fallback: scan substantive `field == 1` replies inside Top-2 sessions with WordNet/ConceptNet lexical expansion so paraphrased assistant recommendations ("flow of requests" <-> "rate limits") promote.
         let mut q_lex_asst: Vec<u32> = Vec::new();
         for qw in &ctx.plan.groups {
             if qw.starts_with('\u{1}') || !is_content(qw) {
@@ -13586,7 +3968,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 }
             }
         }
-        let scn0_a = ieee754_bits_to_q16(ctx.t_scene.get(t0).copied().unwrap_or(0.0).to_bits());
+        let scn0_a = f32_at_q16(ctx.t_scene, t0);
         let mut sess_asst: Option<(bool, u32, usize, u64, usize)> = None;
         for &si in final_session_indices.iter().take(2) {
             if sight_of(si).saturating_mul(100) < sight_of(s0).saturating_mul(65) {
@@ -13600,9 +3982,8 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 if trc.field != 1 || trc.is_question || trc.is_backchannel {
                     continue;
                 }
-                let ownc = ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
-                let scnc =
-                    ieee754_bits_to_q16(ctx.t_scene.get(tc).copied().unwrap_or(0.0).to_bits());
+                let ownc = f32_at_q16(ctx.t_own, tc);
+                let scnc = f32_at_q16(ctx.t_scene, tc);
                 let exc =
                     (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
                 let lex_h = q_lex_asst
@@ -13635,13 +4016,13 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         && !ix.turns[t0].body_for_headers.contains('"')
     {
         let ex0_a = (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & q_mask_full).count_ones();
-        let own0_a = ieee754_bits_to_q16(ctx.t_own.get(t0).copied().unwrap_or(0.0).to_bits());
+        let own0_a = f32_at_q16(ctx.t_own, t0);
         let scan = final_turn_indices.len().min(5);
         if let Some(win_slot) = (1..scan).find(|&slot| {
             let tc = final_turn_indices[slot];
             let trc = &ix.turns[tc];
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
-            let ownc = ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+            let ownc = f32_at_q16(ctx.t_own, tc);
             trc.field == 1
                 && trc.session == s0
                 && !trc.is_question
@@ -13654,17 +4035,10 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             return;
         }
     } else if !ctx.eff_it.assistant_attribution
-        && (q_low.contains("did i ")
-            || q_low.contains("did we ")
-            || q_low.contains("have i ")
-            || q_low.contains("was i ")
-            || q_low.contains("i mentioned")
-            || q_low.contains("i told you")
-            || q_low.contains("i said ")
-            || q_low.contains("i shared"))
+        && match_closed_chain_2(&q_low)
         && ix.turns[t0].field == 1
     {
-        let own0_u = ieee754_bits_to_q16(ctx.t_own.get(t0).copied().unwrap_or(0.0).to_bits());
+        let own0_u = f32_at_q16(ctx.t_own, t0);
         let scan = final_turn_indices.len().min(10);
         let mut best_u: Option<(u32, u64, usize)> = None;
         for (slot, &tc) in final_turn_indices.iter().enumerate().take(scan).skip(1) {
@@ -13672,7 +4046,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             if trc.field != 0 || trc.is_backchannel || turn_is_superseded(ix, tc) {
                 continue;
             }
-            let ownc = ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+            let ownc = f32_at_q16(ctx.t_own, tc);
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
             if ownc.saturating_mul(100) >= own0_u.saturating_mul(50) {
                 let key = (exc, ownc, slot);
@@ -13682,13 +4056,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             }
         }
         if let Some((_, _, win_slot)) = best_u {
-            if win_slot < 5 {
-                final_turn_indices[..=win_slot].rotate_right(1);
-            } else {
-                let win_ti = final_turn_indices.remove(win_slot);
-                final_turn_indices.insert(0, win_ti);
-                final_turn_indices.truncate(k.max(5));
-            }
+            seat_known_slot0(final_turn_indices, win_slot, k);
             return;
         }
     }
@@ -13697,16 +4065,12 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
     let t0 = final_turn_indices[0];
     let s0 = ix.turns[t0].session;
 
-    // Protect a condition-matched standing rule already seated at Slot 0 by Stage 12 Step 2
-    // from being evicted by downstream rare-anchor or habitus tie-breakers.
+    // Protect a condition-matched standing rule already seated at Slot 0 by Stage 12 Step 2 from being evicted by downstream rare-anchor or habitus tie-breakers.
     if ix.turns[t0].is_standing_policy {
         return;
     }
 
-    // 1c. Closed-Class Quantitative Answer-Type Gate (`information_extraction`):
-    //     When a quantitative query ("how much/how long/how old/what probability/percentage") seats a
-    //     Slot-0 turn lacking digits (or lacking expected currency/duration units), promote the strongest
-    //     unit/digit-bearing exact-hit turn from Top-10 or Top-10 sessions (`field == 0`) to Slot 0.
+    // 1c. Closed-Class Quantitative Answer-Type Gate (`information_extraction`)
     // hardcode-scan: closed-class (quantitative WH interrogatives & currency/percent/duration format cues)
     let is_quant_ie_q = !ctx.eff_it.is_event_sequence
         && !eff_summary_request(&ctx.q.text)
@@ -13736,22 +4100,9 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         || (want_unit_sym && !(t0_body_q.contains('$') || t0_body_q.contains('%')))
         || (want_dur_unit && !has_dur_unit(&t0_low_q));
     if is_quant_ie_q && !ix.turns[t0].is_standing_policy && t0_missing_quant {
-        let own0_q = ieee754_bits_to_q16(ctx.t_own.get(t0).copied().unwrap_or(0.0).to_bits());
-        let mut quant_cands: Vec<usize> =
-            final_turn_indices.iter().copied().skip(1).take(9).collect();
-        for &si in final_session_indices.iter().take(10) {
-            for &ti in &ix.session_turns[si] {
-                let tr = &ix.turns[ti];
-                if ti != t0
-                    && tr.field == 0
-                    && !tr.is_backchannel
-                    && !tr.is_standing_policy
-                    && !quant_cands.contains(&ti)
-                {
-                    quant_cands.push(ti);
-                }
-            }
-        }
+        let own0_q = f32_at_q16(ctx.t_own, t0);
+        let quant_cands =
+            collect_top_user_cands(ix, final_turn_indices, final_session_indices, t0, 10);
         let mut best_quant: Option<(bool, u32, u64, usize)> = None;
         for tc in quant_cands {
             let trc = &ix.turns[tc];
@@ -13764,7 +4115,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             }
             let body_low = body.to_ascii_lowercase();
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
-            let ownc = ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+            let ownc = f32_at_q16(ctx.t_own, tc);
             let unit_hit = (want_unit_sym && (body.contains('$') || body.contains('%')))
                 || (want_dur_unit && has_dur_unit(&body_low));
             let min_own_pct = if unit_hit { 20u64 } else { 45u64 };
@@ -13777,36 +4128,13 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         }
         if let Some((_, _, _, win_ti)) = best_quant {
             let win_sess = ix.turns[win_ti].session;
-            if let Some(win_slot) = final_turn_indices.iter().position(|&x| x == win_ti) {
-                if win_slot < 5 {
-                    final_turn_indices[..=win_slot].rotate_right(1);
-                } else {
-                    final_turn_indices.remove(win_slot);
-                    final_turn_indices.insert(0, win_ti);
-                    final_turn_indices.truncate(k.max(5));
-                }
-            } else {
-                final_turn_indices.insert(0, win_ti);
-                final_turn_indices.truncate(k.max(5));
-            }
-            if win_sess != s0 {
-                let sw = final_session_indices.len().min(5);
-                if let Some(spos) = final_session_indices[..sw]
-                    .iter()
-                    .position(|&s| s == win_sess)
-                    && spos > 0
-                {
-                    final_session_indices[..=spos].rotate_right(1);
-                }
-            }
+            seat_turn_at_slot0(final_turn_indices, win_ti, k);
+            sync_top5_session_rotate(final_session_indices, win_sess, s0);
             return;
         }
     }
 
-    // 1d. Closed-Class Episodic Entity-Rich Extraction Gate (`"what ... did I say/mention/outline"`):
-    //     When a factual "did I say/mention" query lands on a low-entity Slot-0 turn (`<= 2` entities)
-    //     while a Top-10 or Top-3 session user turn packs rich explicit technologies/entities with strong exact IC,
-    //     promote it to Slot 0.
+    // 1d. Closed-Class Episodic Entity-Rich Extraction Gate (`"what ... did I say/mention/outline"`)
     // hardcode-scan: closed-class (first-person past episodic mention interrogatives)
     let is_entity_ie_q = !ctx.eff_it.temporal
         && !ctx.eff_it.is_event_sequence
@@ -13817,22 +4145,9 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             || q_low.contains("did i outline")
             || q_low.contains("did i use"));
     if is_entity_ie_q && ix.turns[t0].slot_entities_clean <= 2 {
-        let own0_e = ieee754_bits_to_q16(ctx.t_own.get(t0).copied().unwrap_or(0.0).to_bits());
-        let mut ent_cands: Vec<usize> =
-            final_turn_indices.iter().copied().skip(1).take(9).collect();
-        for &si in final_session_indices.iter().take(3) {
-            for &ti in &ix.session_turns[si] {
-                let tr = &ix.turns[ti];
-                if ti != t0
-                    && tr.field == 0
-                    && !tr.is_backchannel
-                    && !tr.is_standing_policy
-                    && !ent_cands.contains(&ti)
-                {
-                    ent_cands.push(ti);
-                }
-            }
-        }
+        let own0_e = f32_at_q16(ctx.t_own, t0);
+        let ent_cands =
+            collect_top_user_cands(ix, final_turn_indices, final_session_indices, t0, 3);
         let min_ents = ix.turns[t0].slot_entities_clean.saturating_add(2);
         let mut best_ent: Option<(u32, u16, u64, usize)> = None;
         for tc in ent_cands {
@@ -13845,7 +4160,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 continue;
             }
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
-            let ownc = ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+            let ownc = f32_at_q16(ctx.t_own, tc);
             if exc >= 2 && ownc.saturating_mul(100) >= own0_e.saturating_mul(60) {
                 let key = (exc, trc.slot_entities_clean, ownc, tc);
                 if best_ent.is_none_or(|b| (key.0, key.1, key.2) > (b.0, b.1, b.2)) {
@@ -13855,36 +4170,15 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         }
         if let Some((_, _, _, win_ti)) = best_ent {
             let win_sess = ix.turns[win_ti].session;
-            if let Some(win_slot) = final_turn_indices.iter().position(|&x| x == win_ti) {
-                if win_slot < 5 {
-                    final_turn_indices[..=win_slot].rotate_right(1);
-                } else {
-                    final_turn_indices.remove(win_slot);
-                    final_turn_indices.insert(0, win_ti);
-                    final_turn_indices.truncate(k.max(5));
-                }
-            } else {
-                final_turn_indices.insert(0, win_ti);
-                final_turn_indices.truncate(k.max(5));
-            }
-            if win_sess != s0 {
-                let sw = final_session_indices.len().min(5);
-                if let Some(spos) = final_session_indices[..sw]
-                    .iter()
-                    .position(|&s| s == win_sess)
-                    && spos > 0
-                {
-                    final_session_indices[..=spos].rotate_right(1);
-                }
-            }
+            seat_turn_at_slot0(final_turn_indices, win_ti, k);
+            sync_top5_session_rotate(final_session_indices, win_sess, s0);
             return;
         }
     }
 
-    // 2b. Closed-Class Constraint & Directive Density Promotion (#3) + Short Ack-Question Demotion (#6)
-    //     + Chronological Latest-State Tie-Break (#9):
+    // 2b.
     {
-        let own0_c = ieee754_bits_to_q16(ctx.t_own.get(t0).copied().unwrap_or(0.0).to_bits());
+        let own0_c = f32_at_q16(ctx.t_own, t0);
         let ex0_c = (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & q_mask_full).count_ones();
         let is_adv =
             crate::retrieval::seating::constraint_density_q16::is_advice_or_preference_query(
@@ -13922,7 +4216,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             if trc.is_backchannel || trc.is_standing_policy || turn_is_superseded(ix, tc) {
                 continue;
             }
-            let ownc = ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+            let ownc = f32_at_q16(ctx.t_own, tc);
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
             if ownc == 0
                 || sight_of(trc.session).saturating_mul(100) < sight_of(s0).saturating_mul(75)
@@ -13973,9 +4267,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 }
                 continue;
             }
-            // Priority 0 (#9 + Pillar 7a IA-RAG Directional Allen Cone):
-            // On temporal directional queries ("before/after/during"), prefer Top-5 turns inside
-            // the matching Allen cone; on current-state queries, let fresher assertions break ties.
+            // Priority 0 (#9 + Pillar 7a IA-RAG Directional Allen Cone)
             let allen_cone =
                 crate::retrieval::graph::temporal_allen::detect_ia_rag_cone(&ctx.q.text);
             if allen_cone != crate::retrieval::graph::temporal_allen::AllenDirCone::None
@@ -14012,16 +4304,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         if let Some((_, _, _, win_slot)) = promo_slot {
             let win_sess = ix.turns[final_turn_indices[win_slot]].session;
             final_turn_indices[..=win_slot].rotate_right(1);
-            if win_sess != s0 {
-                let sw = final_session_indices.len().min(5);
-                if let Some(spos) = final_session_indices[..sw]
-                    .iter()
-                    .position(|&s| s == win_sess)
-                    && spos > 0
-                {
-                    final_session_indices[..=spos].rotate_right(1);
-                }
-            }
+            sync_top5_session_rotate(final_session_indices, win_sess, s0);
             return;
         }
     }
@@ -14034,7 +4317,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
     let (lr0, dur0) = eval_li_roth_turn(ix, &spec, t0);
     let r0 = role_ok(t0);
     let sup0 = turn_is_superseded(ix, t0);
-    let own0 = ieee754_bits_to_q16(ctx.t_own.get(t0).copied().unwrap_or(0.0).to_bits());
+    let own0 = f32_at_q16(ctx.t_own, t0);
     let share0 = self_share_of(t0);
     let ent0 = ix.turns[t0].slot_entities_clean;
     let num0 = ix.turns[t0].has_numeric;
@@ -14057,7 +4340,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             continue;
         }
         let (lrc, durc) = eval_li_roth_turn(ix, &spec, tc);
-        let ownc = ieee754_bits_to_q16(ctx.t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+        let ownc = f32_at_q16(ctx.t_own, tc);
         if ownc == 0 {
             continue;
         }
@@ -14095,21 +4378,11 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
     if let Some((_, _, _, win_slot)) = best {
         let win_sess = ix.turns[final_turn_indices[win_slot]].session;
         final_turn_indices[..=win_slot].rotate_right(1);
-        if win_sess != s0 {
-            let sw = final_session_indices.len().min(5);
-            if let Some(spos) = final_session_indices[..sw]
-                .iter()
-                .position(|&s| s == win_sess)
-                && spos > 0
-            {
-                final_session_indices[..=spos].rotate_right(1);
-            }
-        }
+        sync_top5_session_rotate(final_session_indices, win_sess, s0);
     }
 }
 
-/// Runs the unified `@1` & `@5` gatekeeper scorer over the deep candidate pool on named-speaker
-/// episodic dialogues (and dumps exact integer features when `VESTIGE_AT1_FEAT_DUMP` is set).
+/// Runs the unified `@1` & `@5` gatekeeper scorer over the deep candidate pool on named-speaker episodic dialogues (and dumps exact integer features when `VESTIGE_AT1_FEAT_DUMP` is set).
 pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
     ix: &Index,
     plan: &QueryPlan,
@@ -14136,22 +4409,12 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
     {
         return;
     }
-    // Pillar 6 (HabitusMem `2611.25855` + MINDSET `2610.08586` Scope Energy Rank-1 Re-Seating):
-    // Unlocked specifically on anonymous dialogue `pref_on || task_under_rules` queries where
-    // Top-5 near-misses previously stalled because transient debug / assistant turns stole Slot 0.
+    // Pillar 6 (HabitusMem `2611.25855` + MINDSET `2610.08586` Scope Energy Rank-1 Re-Seating)
     if pref_on || eff_it.task_under_rules {
         if !has_named_speakers_eff && final_turn_indices.len() >= 2 {
             let q_low_h = q.text.to_ascii_lowercase();
             // hardcode-scan: closed-class (genuine personal preference/advice openings vs general how-to rules)
-            let is_genuine_pref_q = q_low_h.contains("suggest")
-                || q_low_h.contains("recommend")
-                || q_low_h.contains("prefer")
-                || q_low_h.contains("i'd like")
-                || q_low_h.contains("i would like")
-                || q_low_h.contains("i'm looking")
-                || q_low_h.contains("i'm working")
-                || q_low_h.contains("i'm planning")
-                || q_low_h.contains("can you help me");
+            let is_genuine_pref_q = match_closed_chain_3(&q_low_h);
             let w = final_turn_indices.len().min(6);
             let t0 = final_turn_indices[0];
             let s0 = ix.turns[t0].session;
@@ -14162,7 +4425,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                 crate::retrieval::seating::constraint_density_q16::deontic_directive_density_q16(
                     &ix.turns[t0].body_for_headers,
                 );
-            let own0 = ieee754_bits_to_q16(t_own.get(t0).copied().unwrap_or(0.0).to_bits());
+            let own0 = f32_at_q16(t_own, t0);
             let mut q_mask_h = 0u64;
             for qt in &plan.terms {
                 if qt.exact_hit
@@ -14226,7 +4489,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                     let dc = crate::retrieval::seating::constraint_density_q16::deontic_directive_density_q16(
                         &trc.body_for_headers,
                     );
-                    let ownc = ieee754_bits_to_q16(t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+                    let ownc = f32_at_q16(t_own, tc);
                     let exc = (t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_h).count_ones();
                     let min_pct = if beats_stray_policy || t0_is_decoy || tc_is_pref {
                         45
@@ -14253,8 +4516,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                 }
                 if let Some((_, _, win_exc, win_slot)) = best_h {
                     let win_sess = ix.turns[final_turn_indices[win_slot]].session;
-                    // Two-Tier Co-Seating Shield: if Slot 0 holds strong multi-group episodic hits
-                    // (`ex0 >= 2`) and winner has 0 exact hits, co-seat at Slot 1 instead of replacing Slot 0.
+                    // Two-Tier Co-Seating Shield: if Slot 0 holds strong multi-group episodic hits (`ex0 >= 2`) and winner has 0 exact hits, co-seat at Slot 1 instead of replacing Slot 0.
                     let target_slot =
                         if ex0 >= 2 && win_exc == 0 && !t0_is_decoy && ix.turns[t0].field == 0 {
                             1usize.min(final_turn_indices.len().saturating_sub(1))
@@ -14280,8 +4542,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                 }
             }
         }
-        // Unlock anonymous dialogue Condorcet & IE gates (`1b` Assistant-Attribution, `1c` Quantitative,
-        // `1d` Entity-Rich Extraction) when the Slot-0 turn is NOT a protected standing policy.
+        // Unlock anonymous dialogue Condorcet & IE gates (`1b` Assistant-Attribution, `1c` Quantitative, `1d` Entity-Rich Extraction) when the Slot-0 turn is NOT a protected standing policy.
         // hardcode-scan: closed-class (factual IE quantitative/attribution triggers)
         let q_low_ie = q.text.trim_start().to_ascii_lowercase();
         let run_ie_after_habitus = !has_named_speakers_eff
@@ -14395,8 +4656,6 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
     }
 
     // #6 Co-Hyponym Sibling Mismatch Penalty (guarded by `any_cand_matches_qw` so
-    // false-premise Adversarial source passages are NEVER penalized when the queried
-    // sibling does not exist in the candidate pool):
     {
         const COHYP_MISMATCH_PENALTY_Q16: i64 = 18_000;
         let q_toks_ch = raw_tokens(&q.text);
@@ -14451,8 +4710,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             .then_with(|| feats[b][0].cmp(&feats[a][0]))
             .then_with(|| pool[a].cmp(&pool[b]))
     });
-    // C14: Schulze Clone-Independent Widest-Path Beatpath @1 Election + Lambek Pregroup QUD
-    // Elliptical Answer Binding + Karttunen-Beaver Presupposition & Horn Scalar Implicature.
+    // C14: Schulze Clone-Independent Widest-Path Beatpath @1 Election + Lambek Pregroup QUD Elliptical Answer Binding + Karttunen-Beaver Presupposition & Horn Scalar Implicature.
     if !eff_it.is_event_sequence && !crate::retrieval::eff_summary_request(&q.text) {
         order = crate::retrieval::seating::schulze_lambek_qud_q16::schulze_beatpath_order_topm(
             ix, &q.text, &pool, &feats, &scores, &order,
@@ -14508,10 +4766,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             new_turns.push(ti);
         }
     }
-    // Post-GBDT Partner Q -> Queried Speaker Answer Promotion:
-    // When Slot 0 is an unqueried partner's question (`is_question && feats[i0][15] < 0`)
-    // and the immediately following turn in the same session is a declarative, non-backchannel,
-    // non-superseded reply by a queried speaker, promote that direct answer to Slot 0.
+    // Post-GBDT Partner Q -> Queried Speaker Answer Promotion
     if new_turns.len() >= 2 {
         let t0 = new_turns[0];
         if ix.turns[t0].is_pure_info_question
@@ -14545,15 +4800,13 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             }
         }
     }
-    // Post-GBDT Same-Session Self-Payload Arbiter on Named Dialogues:
-    // When Rank 1 (`t0`) and a same-session nearby declarative (`tc`, `|pos| <= 2`) are within
-    // `<= 24_576` Q16 GBDT margin, prefer the originating self-payload turn over a question/echo opener.
+    // Post-GBDT Same-Session Self-Payload Arbiter on Named Dialogues
     if new_turns.len() >= 2 {
         let t0 = new_turns[0];
         if let Some(i0) = pool.iter().position(|&x| x == t0) {
             let p0 = turn_pos(ix, t0);
             let s0_t = ix.turns[t0].session;
-            let own0 = ieee754_bits_to_q16(t_own.get(t0).copied().unwrap_or(0.0).to_bits());
+            let own0 = f32_at_q16(t_own, t0);
             let mut flip_slot: Option<usize> = None;
             let pure_zero_decoy = ix.turns[t0].slot_entities_clean == 0 && feats[i0][9] == 0;
             let scan_self = if pure_zero_decoy {
@@ -14584,7 +4837,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                 if feats[ic][32] > 0 || scores[i0].saturating_sub(scores[ic]) > max_gap_self {
                     continue;
                 }
-                let ownc = ieee754_bits_to_q16(t_own.get(tc).copied().unwrap_or(0.0).to_bits());
+                let ownc = f32_at_q16(t_own, tc);
                 let cond_a = (ix.turns[t0].is_question
                     || own0.saturating_mul(100) < ownc.saturating_mul(85))
                     && feats[ic][9] >= feats[i0][9];
@@ -14606,14 +4859,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             }
         }
     }
-    // Post-GBDT Speaker-Subject Alignment & Lexical WH Answer-Type Hard Gate (`0..5` invariant):
-    // 1. When the query targets a single non-conjoined speaker (`feats[ic][15] == 2`) without `WH_PERSON`,
-    //    if Rank 1 is spoken by an unqueried speaker (`feats[i0][15] < 0`) and a Top-5 declarative by
-    //    the queried speaker covers strong non-speaker IC (or `t0` is a question / adjacent reply),
-    //    rotate the queried speaker's declarative to Rank 1.
-    // 2. When Rank 1 is a question (`is_question`) or fails the WH-type check (`feats[i0][20] < 0`)
-    //    while a Top-5 declarative satisfies it (`feats[ic][20] > feats[i0][20]`) without speaker
-    //    regression, rotate it to Rank 1.
+    // Post-GBDT Speaker-Subject Alignment & Lexical WH Answer-Type Hard Gate (`0..5` invariant)
     if new_turns.len() >= 2 && (wh_slots(&q.text) & WH_PERSON) == 0 {
         let t0 = new_turns[0];
         if let Some(i0) = pool.iter().position(|&x| x == t0) {
@@ -14653,8 +4899,8 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                     );
                 let p0 = turn_pos(ix, t0);
                 let s0_t = ix.turns[t0].session;
-                let own0 = ieee754_bits_to_q16(t_own.get(t0).copied().unwrap_or(0.0).to_bits());
-                let scn0 = ieee754_bits_to_q16(t_scene.get(t0).copied().unwrap_or(0.0).to_bits());
+                let own0 = f32_at_q16(t_own, t0);
+                let scn0 = f32_at_q16(t_scene, t0);
                 let sp_scan = if is_od_infer_sp {
                     new_turns.len().min(8)
                 } else {
@@ -14678,9 +4924,8 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                             (Some(a), Some(b)) => a.abs_diff(b) <= 2,
                             _ => false,
                         };
-                    let ownc = ieee754_bits_to_q16(t_own.get(tc).copied().unwrap_or(0.0).to_bits());
-                    let scnc =
-                        ieee754_bits_to_q16(t_scene.get(tc).copied().unwrap_or(0.0).to_bits());
+                    let ownc = f32_at_q16(t_own, tc);
+                    let scnc = f32_at_q16(t_scene, tc);
                     let od_sp_ok = is_od_infer_sp
                         && scores[i0].saturating_sub(scores[ic]) <= 95_000
                         && (adj_same_sess
@@ -14688,8 +4933,6 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                             || scnc.saturating_mul(100) >= scn0.saturating_mul(35)
                             || feats[ic][9] * 10 >= feats[i0][9] * 5);
                     // Vocative / 2nd-person praise flip: only flip non-OD `feats[i0][15] < 0` with relaxed IC
-                    // when `t0` exclusively references the queried terms in 2nd-person (`turn_only_other(t0)`),
-                    // preventing false-premise Adversarial queries from evicting Speaker B's 1st-person gold fact.
                     let vocative_sp_ok = turn_only_other(t0)
                         && !turn_only_other(tc)
                         && feats[ic][9] * 10 >= feats[i0][9] * 8
@@ -14720,139 +4963,114 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             if let Some((slot, _, _)) = sp_win {
                 new_turns[..=slot].rotate_right(1);
             }
-            // Pass 2 (unchained C13): Strict Speaker-Attributed Predicate Guard (`turn_only_other`).
-            let t0 = new_turns[0];
-            if let Some(i0) = pool.iter().position(|&x| x == t0)
-                && feats[i0][15] == 2
-                && turn_only_other(t0)
-            {
-                let mut own_win: Option<(usize, i32, i64)> = None;
-                for slot in 1..new_turns.len().min(5) {
-                    let tc = new_turns[slot];
-                    let trc = &ix.turns[tc];
-                    if trc.is_question || trc.is_backchannel || turn_only_other(tc) {
-                        continue;
-                    }
-                    let Some(ic) = pool.iter().position(|&x| x == tc) else {
-                        continue;
+            let rotate_c13 =
+                |turns: &mut Vec<usize>,
+                 check_t0: &dyn Fn(usize, usize) -> bool,
+                 eval_cand: &dyn Fn(usize, &TurnIx, usize, usize) -> Option<i32>| {
+                    let Some(&t0) = turns.first() else {
+                        return;
                     };
-                    if feats[ic][32] == 0
+                    let Some(i0) = pool.iter().position(|&x| x == t0) else {
+                        return;
+                    };
+                    if !check_t0(t0, i0) {
+                        return;
+                    }
+                    let mut win: Option<(usize, i32, i64)> = None;
+                    for slot in 1..turns.len().min(5) {
+                        let Some(&tc) = turns.get(slot) else {
+                            continue;
+                        };
+                        let Some(trc) = ix.turns.get(tc) else {
+                            continue;
+                        };
+                        if trc.is_question || trc.is_backchannel {
+                            continue;
+                        }
+                        let Some(ic) = pool.iter().position(|&x| x == tc) else {
+                            continue;
+                        };
+                        let Some(&sc_ic) = scores.get(ic) else {
+                            continue;
+                        };
+                        if feats.get(ic).is_some_and(|f| f.get(32) == Some(&0))
+                            && let Some(metric) = eval_cand(tc, trc, ic, i0)
+                            && win.is_none_or(|(_, bm, bs)| (metric, sc_ic) > (bm, bs))
+                        {
+                            win = Some((slot, metric, sc_ic));
+                        }
+                    }
+                    if let Some((slot, _, _)) = win
+                        && let Some(sub) = turns.get_mut(..=slot)
+                    {
+                        sub.rotate_right(1);
+                    }
+                };
+            // Pass 2: Speaker-attributed predicate guard (`turn_only_other`).
+            rotate_c13(
+                &mut new_turns,
+                &|t0, i0| feats[i0][15] == 2 && turn_only_other(t0),
+                &|tc, _, ic, i0| {
+                    (!turn_only_other(tc)
                         && feats[ic][15] == 2
                         && feats[ic][9] * 10 >= feats[i0][9] * 8
-                        && scores[i0].saturating_sub(scores[ic]) <= 36_000
-                    {
-                        let key = (slot, feats[ic][9], scores[ic]);
-                        if own_win.is_none_or(|(_, bic, bsc)| (key.1, key.2) > (bic, bsc)) {
-                            own_win = Some(key);
-                        }
-                    }
-                }
-                if let Some((slot, _, _)) = own_win {
-                    new_turns[..=slot].rotate_right(1);
-                }
-            }
-            // Pass 3 (unchained C13): #7 Cross-Speaker Self-Disclosure Tie-Break (`self_win`).
-            let t0 = new_turns[0];
-            if let Some(i0) = pool.iter().position(|&x| x == t0)
-                && ((feats[i0][15] == 2 && ix.turns[t0].is_question)
-                    || (feats[i0][15] == -1
-                        && feats[i0][41] <= 0
-                        && (ix.turns[t0].is_question || turn_only_other(t0))))
-            {
-                let mut self_win: Option<(usize, i32, i64)> = None;
-                for slot in 1..new_turns.len().min(5) {
-                    let tc = new_turns[slot];
-                    let trc = &ix.turns[tc];
-                    if trc.is_question || trc.is_backchannel || turn_only_other(tc) {
-                        continue;
-                    }
-                    let Some(ic) = pool.iter().position(|&x| x == tc) else {
-                        continue;
-                    };
-                    if feats[ic][32] == 0
+                        && scores[i0].saturating_sub(scores[ic]) <= 36_000)
+                        .then_some(feats[ic][9])
+                },
+            );
+            // Pass 3: Cross-speaker self-disclosure tie-break.
+            rotate_c13(
+                &mut new_turns,
+                &|t0, i0| {
+                    (feats[i0][15] == 2 && ix.turns[t0].is_question)
+                        || (feats[i0][15] == -1
+                            && feats[i0][41] <= 0
+                            && (ix.turns[t0].is_question || turn_only_other(t0)))
+                },
+                &|tc, _, ic, i0| {
+                    (!turn_only_other(tc)
                         && feats[ic][15] == 2
                         && feats[ic][9] >= feats[i0][9]
-                        && scores[i0].saturating_sub(scores[ic]) <= 24_000
-                    {
-                        let key = (slot, feats[ic][9], scores[ic]);
-                        if self_win.is_none_or(|(_, bic, bsc)| (key.1, key.2) > (bic, bsc)) {
-                            self_win = Some(key);
-                        }
-                    }
-                }
-                if let Some((slot, _, _)) = self_win {
-                    new_turns[..=slot].rotate_right(1);
-                }
-            }
-            // Pass 4 (unchained C13): 4-Bit ModalityMask Guard (`0x04 = HYPOTHETICAL`).
-            let t0 = new_turns[0];
-            if let Some(i0) = pool.iter().position(|&x| x == t0)
-                && (ix.turns[t0].modality_mask & 0x04) != 0
-            {
-                let q_low_mod = q.text.to_ascii_lowercase();
-                let is_past_q_m = q_low_mod.starts_with("what did ")
-                    || q_low_mod.starts_with("when did ")
-                    || q_low_mod.starts_with("where has ")
-                    || q_low_mod.starts_with("where did ")
-                    || q_low_mod.starts_with("what has ");
-                let ic_num = if is_past_q_m { 7 } else { 10 };
-                let max_gap = if is_past_q_m { 48_000 } else { 28_000 };
-                let mut mod_win: Option<(usize, i32, i64)> = None;
-                for slot in 1..new_turns.len().min(5) {
-                    let tc = new_turns[slot];
-                    let trc = &ix.turns[tc];
-                    if trc.is_question || trc.is_backchannel || (trc.modality_mask & 0x01) == 0 {
-                        continue;
-                    }
-                    let Some(ic) = pool.iter().position(|&x| x == tc) else {
-                        continue;
-                    };
-                    if feats[ic][32] == 0
+                        && scores[i0].saturating_sub(scores[ic]) <= 24_000)
+                        .then_some(feats[ic][9])
+                },
+            );
+            // Pass 4: 4-bit ModalityMask guard (`0x04 = HYPOTHETICAL`).
+            let q_low_mod = q.text.to_ascii_lowercase();
+            let is_past_q_m = [
+                "what did ",
+                "when did ",
+                "where has ",
+                "where did ",
+                "what has ",
+            ]
+            .iter()
+            .any(|p| q_low_mod.starts_with(p));
+            let ic_num = if is_past_q_m { 7 } else { 10 };
+            let max_gap = if is_past_q_m { 48_000 } else { 28_000 };
+            rotate_c13(
+                &mut new_turns,
+                &|t0, _| (ix.turns[t0].modality_mask & 0x04) != 0,
+                &|_, trc, ic, i0| {
+                    ((trc.modality_mask & 0x01) != 0
                         && feats[ic][15] >= feats[i0][15]
                         && feats[ic][9] * 10 >= feats[i0][9] * ic_num
-                        && scores[i0].saturating_sub(scores[ic]) <= max_gap
-                    {
-                        let key = (slot, feats[ic][9], scores[ic]);
-                        if mod_win.is_none_or(|(_, bic, bsc)| (key.1, key.2) > (bic, bsc)) {
-                            mod_win = Some(key);
-                        }
-                    }
-                }
-                if let Some((slot, _, _)) = mod_win {
-                    new_turns[..=slot].rotate_right(1);
-                }
-            }
-            // Pass 5 (unchained C13): Lexical WH Answer-Type Hard Gate (`feats[i0][20] < 0`).
-            let t0 = new_turns[0];
-            if let Some(i0) = pool.iter().position(|&x| x == t0)
-                && feats[i0][20] < 0
-            {
-                let mut wh_win: Option<(usize, i32, i64)> = None;
-                for slot in 1..new_turns.len().min(5) {
-                    let tc = new_turns[slot];
-                    let trc = &ix.turns[tc];
-                    if trc.is_question || trc.is_backchannel {
-                        continue;
-                    }
-                    let Some(ic) = pool.iter().position(|&x| x == tc) else {
-                        continue;
-                    };
-                    if feats[ic][32] == 0
-                        && feats[ic][20] > 0
+                        && scores[i0].saturating_sub(scores[ic]) <= max_gap)
+                        .then_some(feats[ic][9])
+                },
+            );
+            // Pass 5: Lexical WH answer-type hard gate (`feats[i0][20] < 0`).
+            rotate_c13(
+                &mut new_turns,
+                &|_, i0| feats[i0][20] < 0,
+                &|_, _, ic, i0| {
+                    (feats[ic][20] > 0
                         && feats[ic][15] >= feats[i0][15]
                         && feats[ic][9] * 10 >= feats[i0][9] * 9
-                        && scores[i0].saturating_sub(scores[ic]) <= 26_000
-                    {
-                        let key = (slot, feats[ic][20], scores[ic]);
-                        if wh_win.is_none_or(|(_, blr, bsc)| (key.1, key.2) > (blr, bsc)) {
-                            wh_win = Some(key);
-                        }
-                    }
-                }
-                if let Some((slot, _, _)) = wh_win {
-                    new_turns[..=slot].rotate_right(1);
-                }
-            }
+                        && scores[i0].saturating_sub(scores[ic]) <= 26_000)
+                        .then_some(feats[ic][20])
+                },
+            );
         }
     }
     let q_toks_sync = raw_tokens(&q.text);
@@ -14872,10 +5090,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             || q_low_od.contains(" might "))
         && new_turns.len() >= 2;
     if is_strong_od_infer {
-        // Dedicated Open-Domain Inferential Rank-1 Arbiter:
-        // Fuses KITE Upward-Cone Typed Meet + Discrete Sinkhorn OT + SYNAPSE Spreading Activation
-        // + exact/compound-suffix IC + `is_habitual` + `t_scene` over candidate turns by the
-        // queried speaker(s), rescuing turns where generic polysemous decoys stole Slot 0.
+        // Dedicated Open-Domain Inferential Rank-1 Arbiter
         let mut queried_sp_od: BTreeSet<String> = BTreeSet::new();
         for (idx, &ti) in pool.iter().enumerate() {
             if feats[idx][15] > 0 && !ix.turns[ti].speaker.is_empty() {
@@ -15023,8 +5238,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             }
         }
     }
-    // Forward GeoNames (City -> Country/US-State), WordNet Forward Hypernym-Category,
-    // and Single-Speaker Possessive Alignment Arbiter for named-speaker dialogues.
+    // Forward GeoNames (City -> Country/US-State), WordNet Forward Hypernym-Category, and Single-Speaker Possessive Alignment Arbiter for named-speaker dialogues.
     if has_named_speakers_eff && !new_turns.is_empty() {
         let mut sp_set_w17: Vec<String> = Vec::new();
         for (idx, &ti) in pool.iter().enumerate() {
@@ -15304,8 +5518,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             }
         }
     }
-    // Unified Intra-Session Discourse Pinpointer (`SDRT-QUD` + Centering Slot-Hole + DeepQA TyCor)
-    // Pure intra-top-10 rotation strictly inside `s0` (0% session drift, 0% top-10 eviction).
+    // Unified Intra-Session Discourse Pinpointer (`SDRT-QUD` + Centering Slot-Hole + DeepQA TyCor) Pure intra-top-10 rotation strictly inside `s0` (0% session drift, 0% top-10 eviction).
     if has_named_speakers_eff {
         crate::retrieval::seating::intra_session_pinpoint_q16::apply_intra_session_pragmatic_pinpoint_q16(
             ix,
@@ -15348,4 +5561,54 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             }
         }
     }
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "a", "an", "are", "at", "could", "did", "do", "does", "for", "from", "had", "has", "have",
+        "in", "is", "may", "might", "on", "should", "the", "to", "was", "were", "will", "with",
+        "would",
+    ];
+    S.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn in_closed_toks_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "actually", "adjusted", "anymore", "changed", "extended", "instead", "replaced", "revised",
+        "switched", "updated", "updating",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["decreased", "increased", "postponed", "rescheduled"];
+    S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
+}
+
+#[inline]
+fn match_closed_chain_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "did i ", "did we ", "have i ", "was i ", "i said ", "i shared",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &["i mentioned", "i told you"];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn match_closed_chain_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["suggest", "prefer", "i'd like"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "recommend",
+        "i would like",
+        "i'm looking",
+        "i'm working",
+        "i'm planning",
+        "can you help me",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

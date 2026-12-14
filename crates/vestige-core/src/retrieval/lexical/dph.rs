@@ -1,13 +1,4 @@
-//! Parameter-free Craig Macdonald DPH (Divergence From Randomness,
-//! hypergeometric / Popper normalization) in Q16.16 fixed-point integer
-//! arithmetic. Zero floats in this module, zero free parameters, zero word lists.
-//!
-//! Reference: Amati (2006), Macdonald & Ounis (2008) / Terrier `DPH`:
-//!   f     = clamp(tf / dl, 1/dl .. (dl-1)/dl)
-//!   norm  = (1 - f)^2 / (tf + 1)
-//!   info1 = tf * max(0, log2((tf * avdl / dl) * (N / df)))
-//!   info2 = 0.5 * max(0, log2(2 * pi * tf * (1 - f)))
-//!   w     = norm * (info1 + info2)
+//! Parameter-free Craig Macdonald DPH (Divergence From Randomness, hypergeometric / Popper normalization) in Q16.16 fixed-point integer arithmetic.
 
 use crate::retrieval::QueryPlan;
 use crate::retrieval::index::{Bag, Stats};
@@ -34,7 +25,6 @@ pub(in crate::retrieval) fn log2_q16(x_q16: u64) -> i64 {
 }
 
 /// Compute parameter-free DPH term weight in Q16.16 for one `(tf, dl, avdl, N, df)`.
-/// Inputs `tf_q8`, `dl_q8`, `avdl_q8` are scaled by `256` (Q8).
 pub(in crate::retrieval) fn dph_term_q16(
     tf_q8: u64,
     dl_q8: u64,
@@ -67,8 +57,7 @@ pub(in crate::retrieval) fn dph_term_q16(
     ((norm_q16 as u128 * total_info_q16 as u128) >> 16) as u64
 }
 
-/// Score a turn bag against `plan` using parameter-free DPH across all 3 fields,
-/// returning Q16.16 fixed-point total score.
+/// Score a turn bag against `plan` using parameter-free DPH across all 3 fields, returning Q16.16 fixed-point total score.
 pub(in crate::retrieval) fn dph_bag_q16(bag: &Bag, plan: &QueryPlan, st: &Stats) -> u64 {
     let n_docs = (st.n as u64).max(1);
     let mut total_q16 = 0u64;

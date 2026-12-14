@@ -2,27 +2,9 @@
 //!
 //! Enforces owner-issued execution bounds inside Reflex hooks (`PreToolUse`,
 //! `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `UserPromptSubmit`)
-//! with zero LLM calls and fail-closed semantics:
-//!
-//! 1. **Emergency Halt (`vestige lease halt`)**: Immediately stops any active
-//!    agent loop on the very next hook firing (`permissionDecision: "deny"` +
-//!    top-level `continue: false` + `stopReason`).
-//! 2. **File-Scope Lock (`allowed_paths` / `denied_paths`)**: Hard-denies file
-//!    edits outside the granted scope or inside protected/disjoint paths before
-//!    a byte is written.
-//! 3. **Command / Benchmark Gate (`denied_command_patterns`)**: Hard-denies
-//!    unauthorized shell commands (e.g., long benchmarks or forbidden runners)
-//!    before execution.
-//! 4. **Exclusive Heavy-Command Mutex (`mutex_command_patterns`)**: Prevents
-//!    two concurrent agents from running heavy commands simultaneously via an
-//!    atomic TTL lockfile (`<data_dir>/reflex/cmd_mutex.json`) acquired on
-//!    `PreToolUse` and released on `PostToolUse` / `PostToolUseFailure`.
-//! 5. **Turn Tool-Call Budget & Spin-Loop Circuit Breaker**: Halts runaway
-//!    turns (`max_tool_calls_per_turn`) or repeated identical failures without
-//!    an intervening edit (`max_identical_failures`) using `continue: false`.
-//! 6. **Mid-Session Owner Steering (`vestige steer`)**: Injects a one-shot
-//!    owner directive into the very next mid-turn hook firing (`additionalContext`)
-//!    or hard-pauses the loop when `--halt` is set.
+//! with zero LLM calls and fail-closed semantics: emergency halt, file-scope
+//! lock, shell command gate, exclusive heavy-command TTL mutex, turn budget &
+//! spin-loop circuit breaker, and mid-session owner steering.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,13 +12,14 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use super::cap_vec_tail;
+
 const LEASE_FILE: &str = "lease.json";
 const STEER_FILE: &str = "steer.json";
 const MUTEX_FILE: &str = "cmd_mutex.json";
 const DEFAULT_MUTEX_TTL_SECS: i64 = 15 * 60;
 const MAX_STEER_HISTORY: usize = 32;
 
-/// Active execution contract persisted under `<data_dir>/reflex/lease.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecutionLease {
     pub id: String,
@@ -45,31 +28,22 @@ pub struct ExecutionLease {
     pub halted: bool,
     #[serde(default)]
     pub halt_reason: Option<String>,
-    /// Optional session id filter; `None` governs all sessions on this store.
     #[serde(default)]
     pub session_filter: Option<String>,
-    /// Optional path allowlist for file edits (normalized prefix/substring match).
     #[serde(default)]
     pub allowed_paths: Vec<String>,
-    /// Protected/disjoint paths that edits may never touch while leased.
     #[serde(default)]
     pub denied_paths: Vec<String>,
-    /// Shell command substrings that are forbidden while this lease is active.
     #[serde(default)]
     pub denied_command_patterns: Vec<String>,
-    /// Shell command substrings requiring the exclusive command mutex.
     #[serde(default)]
     pub mutex_command_patterns: Vec<String>,
-    /// Mutex lock TTL in seconds (defaults to 900s).
     #[serde(default)]
     pub mutex_ttl_secs: Option<i64>,
-    /// Maximum tool calls allowed in a single turn before halting the loop.
     #[serde(default)]
     pub max_tool_calls_per_turn: Option<u32>,
-    /// Maximum consecutive identical failures allowed without an intervening edit.
     #[serde(default)]
     pub max_identical_failures: Option<u32>,
-    /// Unix timestamp (seconds) when this lease automatically expires.
     #[serde(default)]
     pub expires_at: Option<i64>,
     #[serde(default)]
@@ -78,25 +52,15 @@ pub struct ExecutionLease {
 
 impl ExecutionLease {
     pub fn is_live(&self, now: i64, session: &str) -> bool {
-        if !self.active {
-            return false;
-        }
-        if let Some(exp) = self.expires_at
-            && now >= exp
-        {
-            return false;
-        }
-        if let Some(ref filter) = self.session_filter
-            && !filter.is_empty()
-            && filter != session
-        {
-            return false;
-        }
-        true
+        self.active
+            && self.expires_at.is_none_or(|exp| now < exp)
+            && self
+                .session_filter
+                .as_deref()
+                .is_none_or(|f| f.is_empty() || f == session)
     }
 }
 
-/// One-shot owner steering message persisted under `<data_dir>/reflex/steer.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SteerDirective {
     pub id: String,
@@ -110,13 +74,28 @@ pub struct SteerDirective {
     pub delivered_sessions: Vec<String>,
 }
 
+impl SteerDirective {
+    fn pending_for(&self, session: &str) -> bool {
+        self.session_filter
+            .as_deref()
+            .is_none_or(|f| f.is_empty() || f == session)
+            && !self.delivered_sessions.iter().any(|s| s == session)
+    }
+
+    fn halt_line(&self) -> String {
+        format!(
+            "Vestige Execution Lease [OWNER HALT {}]: {}",
+            self.id, self.message
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SteerQueue {
     #[serde(default)]
     pub items: Vec<SteerDirective>,
 }
 
-/// Exclusive heavy-command mutex state under `<data_dir>/reflex/cmd_mutex.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommandMutex {
     pub session: String,
@@ -126,14 +105,21 @@ pub struct CommandMutex {
     pub expires_at: i64,
 }
 
-/// Outcome of evaluating an active lease against a `PreToolUse` or `PostToolBatch`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeaseVerdict {
     pub deny_reason: Option<String>,
     pub halt_loop: bool,
 }
 
-/// Context passed into `check_pre_tool` so enforcement stays cleanly typed.
+impl LeaseVerdict {
+    fn deny(reason: impl Into<String>, halt_loop: bool) -> Self {
+        Self {
+            deny_reason: Some(reason.into()),
+            halt_loop,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PreToolCheck<'a> {
     pub data_dir: &'a Path,
@@ -148,7 +134,6 @@ pub struct PreToolCheck<'a> {
     pub current_fail_key: &'a str,
 }
 
-/// Context passed into `check_post_batch`.
 #[derive(Clone, Copy, Debug)]
 pub struct PostBatchCheck<'a> {
     pub data_dir: &'a Path,
@@ -158,20 +143,16 @@ pub struct PostBatchCheck<'a> {
     pub last_fail_key: &'a str,
 }
 
-fn reflex_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("reflex")
-}
-
 pub fn lease_path(data_dir: &Path) -> PathBuf {
-    reflex_dir(data_dir).join(LEASE_FILE)
+    data_dir.join("reflex").join(LEASE_FILE)
 }
 
 pub fn steer_path(data_dir: &Path) -> PathBuf {
-    reflex_dir(data_dir).join(STEER_FILE)
+    data_dir.join("reflex").join(STEER_FILE)
 }
 
 pub fn mutex_path(data_dir: &Path) -> PathBuf {
-    reflex_dir(data_dir).join(MUTEX_FILE)
+    data_dir.join("reflex").join(MUTEX_FILE)
 }
 
 fn lease_io_lock() -> &'static std::sync::Mutex<()> {
@@ -183,13 +164,10 @@ fn is_corrupt_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    let Ok(raw) = fs::read_to_string(path) else {
-        return true;
-    };
-    serde_json::from_str::<T>(&raw).is_err()
+    meta.file_type().is_symlink()
+        || fs::read_to_string(path)
+            .ok()
+            .is_none_or(|raw| serde_json::from_str::<T>(&raw).is_err())
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
@@ -210,8 +188,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
 }
 
 pub fn load_lease(data_dir: &Path) -> Option<ExecutionLease> {
-    let raw = fs::read_to_string(lease_path(data_dir)).ok()?;
-    serde_json::from_str(&raw).ok()
+    serde_json::from_str(&fs::read_to_string(lease_path(data_dir)).ok()?).ok()
 }
 
 pub fn save_lease(data_dir: &Path, lease: &ExecutionLease) -> Result<(), String> {
@@ -253,10 +230,10 @@ pub fn set_emergency_halt(
 }
 
 pub fn load_steer_queue(data_dir: &Path) -> SteerQueue {
-    let Ok(raw) = fs::read_to_string(steer_path(data_dir)) else {
-        return SteerQueue::default();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
+    fs::read_to_string(steer_path(data_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
 }
 
 pub fn push_steer(
@@ -279,50 +256,31 @@ pub fn push_steer(
         delivered_sessions: Vec::new(),
     };
     q.items.push(item.clone());
-    if q.items.len() > MAX_STEER_HISTORY {
-        let drop_n = q.items.len() - MAX_STEER_HISTORY;
-        q.items.drain(..drop_n);
-    }
+    cap_vec_tail(&mut q.items, MAX_STEER_HISTORY);
     write_json_atomic(&steer_path(data_dir), &q)?;
     Ok(item)
 }
 
-/// Drain any undelivered owner steering directives for `session`.
-/// Returns `(lines_to_inject, halt_reason_if_any)`.
 pub fn consume_steers_for_session(data_dir: &Path, session: &str) -> (Vec<String>, Option<String>) {
-    if session.is_empty() {
-        return (Vec::new(), None);
-    }
     let path = steer_path(data_dir);
-    if !path.exists() {
+    if session.is_empty() || !path.exists() {
         return (Vec::new(), None);
     }
     let mut q = load_steer_queue(data_dir);
     let mut lines = Vec::new();
-    let mut halt_reason: Option<String> = None;
+    let mut halt_reason = None;
     let mut changed = false;
 
     for item in &mut q.items {
-        if let Some(ref f) = item.session_filter
-            && !f.is_empty()
-            && f != session
-        {
-            continue;
-        }
-        if item.delivered_sessions.iter().any(|s| s == session) {
+        if !item.pending_for(session) {
             continue;
         }
         item.delivered_sessions.push(session.to_string());
         changed = true;
         if item.halt {
-            lines.push(format!(
-                "Vestige Execution Lease [OWNER HALT {}]: {}",
-                item.id, item.message
-            ));
-            halt_reason = Some(format!(
-                "Vestige Execution Lease [OWNER HALT {}]: {}",
-                item.id, item.message
-            ));
+            let line = item.halt_line();
+            lines.push(line.clone());
+            halt_reason = Some(line);
         } else {
             lines.push(format!(
                 "Vestige Execution Lease [OWNER STEER {}]: {}",
@@ -330,57 +288,36 @@ pub fn consume_steers_for_session(data_dir: &Path, session: &str) -> (Vec<String
             ));
         }
     }
-
     if changed {
         let _ = write_json_atomic(&path, &q);
     }
     (lines, halt_reason)
 }
 
-/// Peek whether an undelivered `halt == true` owner steer exists for `session`
-/// without mutating disk (used by `PreToolUse` / `PostToolBatch` decisions).
 pub fn pending_halt_steer(data_dir: &Path, session: &str) -> Option<String> {
     if session.is_empty() || !steer_path(data_dir).exists() {
         return None;
     }
-    let q = load_steer_queue(data_dir);
-    q.items.iter().rev().find_map(|item| {
-        if !item.halt {
-            return None;
-        }
-        if let Some(ref f) = item.session_filter
-            && !f.is_empty()
-            && f != session
-        {
-            return None;
-        }
-        if item.delivered_sessions.iter().any(|s| s == session) {
-            return None;
-        }
-        Some(format!(
-            "Vestige Execution Lease [OWNER HALT {}]: {}",
-            item.id, item.message
-        ))
-    })
+    load_steer_queue(data_dir)
+        .items
+        .iter()
+        .rev()
+        .find(|item| item.halt && item.pending_for(session))
+        .map(SteerDirective::halt_line)
 }
 
 pub fn load_mutex(data_dir: &Path) -> Option<CommandMutex> {
-    let raw = fs::read_to_string(mutex_path(data_dir)).ok()?;
-    serde_json::from_str(&raw).ok()
+    serde_json::from_str(&fs::read_to_string(mutex_path(data_dir)).ok()?).ok()
 }
 
-/// Release the exclusive command mutex if `session` holds it (or if expired).
 pub fn release_mutex_for_session(data_dir: &Path, session: &str) {
     let _guard = lease_io_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mp = mutex_path(data_dir);
-    let Some(cur) = load_mutex(data_dir) else {
-        return;
-    };
-    let now = Utc::now().timestamp();
-    if cur.session == session || now >= cur.expires_at {
-        let _ = fs::remove_file(mp);
+    if let Some(cur) = load_mutex(data_dir)
+        && (cur.session == session || Utc::now().timestamp() >= cur.expires_at)
+    {
+        let _ = fs::remove_file(mutex_path(data_dir));
     }
 }
 
@@ -397,10 +334,8 @@ fn path_matches_rule(target_norm: &str, rule: &str) -> bool {
         return false;
     }
     let r_trimmed = r.trim_end_matches('*').trim_end_matches('/');
-    if r_trimmed.is_empty() {
-        return true;
-    }
-    target_norm == r_trimmed
+    r_trimmed.is_empty()
+        || target_norm == r_trimmed
         || target_norm.starts_with(&format!("{r_trimmed}/"))
         || target_norm.ends_with(&format!("/{r_trimmed}"))
         || target_norm.contains(&format!("/{r_trimmed}/"))
@@ -408,13 +343,9 @@ fn path_matches_rule(target_norm: &str, rule: &str) -> bool {
 
 fn command_matches_pattern(command: &str, pattern: &str) -> bool {
     let pat = pattern.trim().to_ascii_lowercase();
-    if pat.is_empty() {
-        return false;
-    }
-    command.to_ascii_lowercase().contains(&pat)
+    !pat.is_empty() && command.to_ascii_lowercase().contains(&pat)
 }
 
-/// Compute a compact canonical failure key for spin-loop detection.
 pub fn failure_key(tool: &str, file: &str, command: &str) -> String {
     let t = tool.trim().to_ascii_lowercase();
     if !command.trim().is_empty() {
@@ -433,22 +364,20 @@ pub fn failure_key(tool: &str, file: &str, command: &str) -> String {
     t
 }
 
-/// Evaluate the Execution Lease before a tool call executes (`PreToolUse`).
-pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
-    if is_corrupt_json_file::<ExecutionLease>(&lease_path(ctx.data_dir))
-        || is_corrupt_json_file::<SteerQueue>(&steer_path(ctx.data_dir))
+fn evaluate_common_gates(
+    data_dir: &Path,
+    session: &str,
+    now: i64,
+) -> Result<Option<ExecutionLease>, LeaseVerdict> {
+    if is_corrupt_json_file::<ExecutionLease>(&lease_path(data_dir))
+        || is_corrupt_json_file::<SteerQueue>(&steer_path(data_dir))
     {
-        return LeaseVerdict {
-            deny_reason: Some(
-                "Vestige Execution Lease [CORRUPT-STATE]: lease.json or steer.json is corrupt on disk; failing closed until repaired or cleared.".to_string()
-            ),
-            halt_loop: true,
-        };
+        return Err(LeaseVerdict::deny(
+            "Vestige Execution Lease [CORRUPT-STATE]: lease.json or steer.json is corrupt on disk; failing closed until repaired or cleared.",
+            true,
+        ));
     }
-    let now = Utc::now().timestamp();
-    let live_lease = load_lease(ctx.data_dir).filter(|l| l.is_live(now, ctx.session));
-
-    // 1. Emergency halt overrides everything immediately (including older steers).
+    let live_lease = load_lease(data_dir).filter(|l| l.is_live(now, session));
     if let Some(ref lease) = live_lease
         && lease.halted
     {
@@ -457,41 +386,38 @@ pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("owner halted execution via `vestige lease halt`");
-        return LeaseVerdict {
-            deny_reason: Some(format!(
-                "Vestige Execution Lease [HALT {}]: {msg}",
-                lease.id
-            )),
-            halt_loop: true,
-        };
+        return Err(LeaseVerdict::deny(
+            format!("Vestige Execution Lease [HALT {}]: {msg}", lease.id),
+            true,
+        ));
     }
-
-    if let Some(reason) = pending_halt_steer(ctx.data_dir, ctx.session) {
-        return LeaseVerdict {
-            deny_reason: Some(reason),
-            halt_loop: true,
-        };
+    if let Some(reason) = pending_halt_steer(data_dir, session) {
+        return Err(LeaseVerdict::deny(reason, true));
     }
+    Ok(live_lease)
+}
 
-    let Some(lease) = live_lease else {
-        return LeaseVerdict::default();
+pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
+    let now = Utc::now().timestamp();
+    let lease = match evaluate_common_gates(ctx.data_dir, ctx.session, now) {
+        Ok(Some(l)) => l,
+        Ok(None) => return LeaseVerdict::default(),
+        Err(v) => return v,
     };
 
-    // 2. Turn tool-call budget fuse.
     if let Some(limit) = lease.max_tool_calls_per_turn
         && limit > 0
         && ctx.tool_calls_this_turn >= limit
     {
-        return LeaseVerdict {
-            deny_reason: Some(format!(
+        return LeaseVerdict::deny(
+            format!(
                 "Vestige Execution Lease [BUDGET {}]: turn reached {}/{} tool calls; halting loop for owner check-in.",
                 lease.id, ctx.tool_calls_this_turn, limit
-            )),
-            halt_loop: true,
-        };
+            ),
+            true,
+        );
     }
 
-    // 3. Spin-loop circuit breaker on identical repeated failure without intervening edit.
     if let Some(max_fail) = lease.max_identical_failures
         && max_fail > 0
         && ctx.consecutive_same_fail >= max_fail
@@ -499,32 +425,33 @@ pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
         && ctx.last_fail_key == ctx.current_fail_key
     {
         let est_cents = ctx.consecutive_same_fail.saturating_mul(70);
-        return LeaseVerdict {
-            deny_reason: Some(format!(
+        return LeaseVerdict::deny(
+            format!(
                 "Vestige Execution Lease [CIRCUIT-BREAKER {}]: `{}` failed {} consecutive times without an intervening edit; halting spin loop (saved ~${}.{:02} in retry burn).",
                 lease.id,
                 ctx.current_fail_key,
                 ctx.consecutive_same_fail,
                 est_cents / 100,
                 est_cents % 100
-            )),
-            halt_loop: true,
-        };
+            ),
+            true,
+        );
     }
 
-    // 4. File-scope lock (`denied_paths` then `allowed_paths`).
     if ctx.is_edit && !ctx.file.trim().is_empty() {
         let norm = normalize_path_key(ctx.file);
-        for denied in &lease.denied_paths {
-            if path_matches_rule(&norm, denied) {
-                return LeaseVerdict {
-                    deny_reason: Some(format!(
-                        "Vestige Execution Lease [SCOPE-DENY {}]: editing `{}` is forbidden by protected path rule `{denied}`.",
-                        lease.id, ctx.file
-                    )),
-                    halt_loop: false,
-                };
-            }
+        if let Some(denied) = lease
+            .denied_paths
+            .iter()
+            .find(|d| path_matches_rule(&norm, d))
+        {
+            return LeaseVerdict::deny(
+                format!(
+                    "Vestige Execution Lease [SCOPE-DENY {}]: editing `{}` is forbidden by protected path rule `{denied}`.",
+                    lease.id, ctx.file
+                ),
+                false,
+            );
         }
         if !lease.allowed_paths.is_empty()
             && !lease
@@ -532,131 +459,98 @@ pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
                 .iter()
                 .any(|allowed| path_matches_rule(&norm, allowed))
         {
-            return LeaseVerdict {
-                deny_reason: Some(format!(
+            return LeaseVerdict::deny(
+                format!(
                     "Vestige Execution Lease [SCOPE-LOCK {}]: editing `{}` is outside allowed scope [{}].",
                     lease.id,
                     ctx.file,
                     lease.allowed_paths.join(", ")
-                )),
-                halt_loop: false,
-            };
+                ),
+                false,
+            );
         }
     }
 
-    // 5. Shell command gate (`denied_command_patterns`) & exclusive mutex (`mutex_command_patterns`).
     if ctx.is_shell && !ctx.command.trim().is_empty() {
-        for pat in &lease.denied_command_patterns {
-            if command_matches_pattern(ctx.command, pat) {
-                return LeaseVerdict {
-                    deny_reason: Some(format!(
-                        "Vestige Execution Lease [CMD-DENY {}]: shell command matches forbidden pattern `{pat}`. Ask the owner or update the lease before running it.",
-                        lease.id
-                    )),
-                    halt_loop: false,
-                };
-            }
+        if let Some(pat) = lease
+            .denied_command_patterns
+            .iter()
+            .find(|p| command_matches_pattern(ctx.command, p))
+        {
+            return LeaseVerdict::deny(
+                format!(
+                    "Vestige Execution Lease [CMD-DENY {}]: shell command matches forbidden pattern `{pat}`. Ask the owner or update the lease before running it.",
+                    lease.id
+                ),
+                false,
+            );
         }
-        for pat in &lease.mutex_command_patterns {
-            if command_matches_pattern(ctx.command, pat) {
-                let _guard = lease_io_lock()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if is_corrupt_json_file::<CommandMutex>(&mutex_path(ctx.data_dir)) {
-                    return LeaseVerdict {
-                        deny_reason: Some(format!(
-                            "Vestige Execution Lease [CORRUPT-MUTEX {}]: cmd_mutex.json is corrupt on disk; failing closed.",
-                            lease.id
-                        )),
-                        halt_loop: false,
-                    };
-                }
-                if let Some(existing) = load_mutex(ctx.data_dir)
-                    && now < existing.expires_at
-                    && existing.session != ctx.session
-                {
-                    return LeaseVerdict {
-                        deny_reason: Some(format!(
-                            "Vestige Execution Lease [CMD-MUTEX {}]: `{pat}` is already running under session `{}` (`{}`). Wait for it to finish before launching another run.",
-                            lease.id, existing.session, existing.command_preview
-                        )),
-                        halt_loop: false,
-                    };
-                }
-                let ttl = lease
-                    .mutex_ttl_secs
-                    .filter(|&t| t > 0)
-                    .unwrap_or(DEFAULT_MUTEX_TTL_SECS);
-                let lock = CommandMutex {
-                    session: ctx.session.to_string(),
-                    pattern: pat.clone(),
-                    command_preview: ctx.command.chars().take(120).collect(),
-                    acquired_at: now,
-                    expires_at: now + ttl,
-                };
-                let _ = write_json_atomic(&mutex_path(ctx.data_dir), &lock);
-                break;
+        if let Some(pat) = lease
+            .mutex_command_patterns
+            .iter()
+            .find(|p| command_matches_pattern(ctx.command, p))
+        {
+            let _guard = lease_io_lock()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if is_corrupt_json_file::<CommandMutex>(&mutex_path(ctx.data_dir)) {
+                return LeaseVerdict::deny(
+                    format!(
+                        "Vestige Execution Lease [CORRUPT-MUTEX {}]: cmd_mutex.json is corrupt on disk; failing closed.",
+                        lease.id
+                    ),
+                    false,
+                );
             }
+            if let Some(existing) = load_mutex(ctx.data_dir)
+                && now < existing.expires_at
+                && existing.session != ctx.session
+            {
+                return LeaseVerdict::deny(
+                    format!(
+                        "Vestige Execution Lease [CMD-MUTEX {}]: `{pat}` is already running under session `{}` (`{}`). Wait for it to finish before launching another run.",
+                        lease.id, existing.session, existing.command_preview
+                    ),
+                    false,
+                );
+            }
+            let ttl = lease
+                .mutex_ttl_secs
+                .filter(|&t| t > 0)
+                .unwrap_or(DEFAULT_MUTEX_TTL_SECS);
+            let lock = CommandMutex {
+                session: ctx.session.to_string(),
+                pattern: pat.clone(),
+                command_preview: ctx.command.chars().take(120).collect(),
+                acquired_at: now,
+                expires_at: now + ttl,
+            };
+            let _ = write_json_atomic(&mutex_path(ctx.data_dir), &lock);
         }
     }
 
     LeaseVerdict::default()
 }
 
-/// Evaluate loop-level halt conditions after a parallel tool batch (`PostToolBatch`).
 pub fn check_post_batch(ctx: &PostBatchCheck<'_>) -> LeaseVerdict {
-    if is_corrupt_json_file::<ExecutionLease>(&lease_path(ctx.data_dir))
-        || is_corrupt_json_file::<SteerQueue>(&steer_path(ctx.data_dir))
-    {
-        return LeaseVerdict {
-            deny_reason: Some(
-                "Vestige Execution Lease [CORRUPT-STATE]: lease.json or steer.json is corrupt on disk; failing closed until repaired or cleared.".to_string()
-            ),
-            halt_loop: true,
-        };
-    }
     let now = Utc::now().timestamp();
-    let live_lease = load_lease(ctx.data_dir).filter(|l| l.is_live(now, ctx.session));
-
-    if let Some(ref lease) = live_lease
-        && lease.halted
-    {
-        let msg = lease
-            .halt_reason
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("owner halted execution via `vestige lease halt`");
-        return LeaseVerdict {
-            deny_reason: Some(format!(
-                "Vestige Execution Lease [HALT {}]: {msg}",
-                lease.id
-            )),
-            halt_loop: true,
-        };
-    }
-
-    if let Some(reason) = pending_halt_steer(ctx.data_dir, ctx.session) {
-        return LeaseVerdict {
-            deny_reason: Some(reason),
-            halt_loop: true,
-        };
-    }
-
-    let Some(lease) = live_lease else {
-        return LeaseVerdict::default();
+    let lease = match evaluate_common_gates(ctx.data_dir, ctx.session, now) {
+        Ok(Some(l)) => l,
+        Ok(None) => return LeaseVerdict::default(),
+        Err(v) => return v,
     };
 
     if let Some(limit) = lease.max_tool_calls_per_turn
         && limit > 0
         && ctx.tool_calls_this_turn >= limit
     {
-        return LeaseVerdict {
-            deny_reason: Some(format!(
+        return LeaseVerdict::deny(
+            format!(
                 "Vestige Execution Lease [BUDGET {}]: turn reached {}/{} tool calls; halting loop before next model turn.",
                 lease.id, ctx.tool_calls_this_turn, limit
-            )),
-            halt_loop: true,
-        };
+            ),
+            true,
+        );
     }
 
     if let Some(max_fail) = lease.max_identical_failures
@@ -664,13 +558,13 @@ pub fn check_post_batch(ctx: &PostBatchCheck<'_>) -> LeaseVerdict {
         && ctx.consecutive_same_fail >= max_fail
         && !ctx.last_fail_key.is_empty()
     {
-        return LeaseVerdict {
-            deny_reason: Some(format!(
+        return LeaseVerdict::deny(
+            format!(
                 "Vestige Execution Lease [CIRCUIT-BREAKER {}]: `{}` failed {} consecutive times without an intervening edit; stopping batch loop.",
                 lease.id, ctx.last_fail_key, ctx.consecutive_same_fail
-            )),
-            halt_loop: true,
-        };
+            ),
+            true,
+        );
     }
 
     LeaseVerdict::default()

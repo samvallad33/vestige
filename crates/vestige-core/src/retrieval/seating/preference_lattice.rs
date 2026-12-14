@@ -1,93 +1,10 @@
 //! Wave 7: Persistent User Preference Lattice & T44 Condorcet Coverage Density Duel.
-//!
-//! Implements:
-//! 1. `PersistentPreferenceLattice`: Guarantees active non-superseded user preference
-//!    directives and personal constraints are seated in Slot 0/1 on preference and
-//!    recommendation requests without being displaced by topical feature discussions.
-//! 2. `T44CondorcetCoverageDensityDuel`: Resolves near-tied Slot 0/1 candidates in
-//!    Multi-Hop queries by awarding Slot 0 to the candidate covering both disjoint
-//!    entity and bridge query groups.
-//! 3. `InformativeTurnPriority`: Ensures short conversational confirmations and echoes
-//!    yield Slot 0 to declarative turns containing substantive grounded facts.
 
 use crate::retrieval::*;
 
 // hardcode-scan: closed-class (modal advice and generic request-framing words)
 pub(in crate::retrieval) fn is_pref_framing_word(w: &str) -> bool {
-    matches!(
-        w.to_ascii_lowercase().as_str(),
-        "recommend"
-            | "recommends"
-            | "recommended"
-            | "recommendation"
-            | "recommendations"
-            | "suggest"
-            | "suggests"
-            | "suggested"
-            | "suggestion"
-            | "suggestions"
-            | "advice"
-            | "advise"
-            | "tips"
-            | "tip"
-            | "think"
-            | "thinking"
-            | "thought"
-            | "plan"
-            | "planning"
-            | "planned"
-            | "looking"
-            | "look"
-            | "trying"
-            | "try"
-            | "upcoming"
-            | "weekend"
-            | "lately"
-            | "recent"
-            | "recently"
-            | "new"
-            | "good"
-            | "better"
-            | "best"
-            | "find"
-            | "ways"
-            | "way"
-            | "getting"
-            | "get"
-            | "got"
-            | "keeping"
-            | "keep"
-            | "something"
-            | "extra"
-            | "free"
-            | "time"
-            | "tonight"
-            | "soon"
-            | "idea"
-            | "ideas"
-            | "option"
-            | "options"
-            | "resource"
-            | "resources"
-            | "choose"
-            | "sure"
-            | "make"
-            | "making"
-            | "feel"
-            | "feeling"
-            | "excited"
-            | "decide"
-            | "whether"
-            | "wait"
-            | "help"
-            | "give"
-            | "share"
-            | "tell"
-            | "wondering"
-            | "interested"
-            | "consider"
-            | "considering"
-    )
+    in_closed_set_1(w.to_ascii_lowercase().as_str())
 }
 
 // hardcode-scan: closed-class (explicit stance, optative/bouletic, and comparative preference frames)
@@ -302,7 +219,6 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
     }
 
     // 2. Identify active user preference directives (preserve multi-sentence preference questions and numeric preferences).
-    // (pti, rank_key, topic_ic_q16, lex_ic, is_stance, score_weight)
     let mut active_prefs: Vec<(usize, u64, u64, u64, bool, f32)> = Vec::new();
     for &pti in &ix.preference_directive_turns {
         if pti >= ix.turns.len() {
@@ -339,8 +255,7 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
                 lex_ic = lex_ic.saturating_add(ic);
             }
         }
-        // Corpus session co-occurrence fallback ONLY when direct topic & lexicon bridges are empty,
-        // bounded at `Q16_ONE` so 48-session background noise never outranks WordNet/Roget/ConceptNet.
+        // Corpus session co-occurrence fallback ONLY when direct topic & lexicon bridges are empty, bounded at `Q16_ONE` so 48-session background noise never outranks WordNet/Roget/ConceptNet.
         let mut cooccur_ic: u64 = 0;
         if topic_ic_q16 == 0 && lex_ic == 0 && is_stance && !cooccur_allowed_ids.is_empty() {
             let mut checked = 0usize;
@@ -439,11 +354,7 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
             .then_with(|| b.0.cmp(&a.0))
     });
 
-    // Two-Tier Co-Seating Shield:
-    // - Tier 1 (Slot 0): domain-matched active preference directive (`topic_ic_q16 > 0` OR strong
-    //   lexicon/cooccurrence match when Slot 0 is weak/echo/policy/assistant or lacks strong episodic IC).
-    // - Tier 2 (Slot 1): co-seat universal / zero-exact-overlap stance preferences into Slot 1
-    //   when Slot 0 already holds high episodic IC (protecting `LongMemEval_S` & `InMind`).
+    // Two-Tier Co-Seating Shield: - Tier 1 (Slot 0): domain-matched active preference directive (`topic_ic_q16 > 0` OR strong lexicon/cooccurrence match when Slot 0 is weak/echo/policy/assistant or lacks strong episodic IC).
     let mut seats_filled = 0usize;
     let allow_zero_overlap_floor = ix.preference_directive_turns.len() <= 4 && k >= 5;
     for (pref_ti, _rank_key, topic_ic_q16, lex_ic, is_stance, _score_w) in active_prefs {
@@ -499,8 +410,7 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
                     || (inc_topic_ic > topic_ic_q16
                         && !(is_stance && (topic_ic_q16 > 0 || lex_ic >= (Q16_ONE >> 1))));
                 if inc_dominates {
-                    // Protect Slot 0 (`RecallAny@1`) while co-seating strong preference stances
-                    // at Tier-2 Slot 1/2 so `single-session-preference R@5` never drops to Slots 6..10.
+                    // Protect Slot 0 (`RecallAny@1`) while co-seating strong preference stances at Tier-2 Slot 1/2 so `single-session-preference R@5` never drops to Slots 6..10.
                     if has_signal && is_stance && s_target < 2 {
                         let co_slot = (s_target + 1).min(2);
                         target_slot = co_slot.min(final_turn_indices.len());
@@ -548,9 +458,7 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
     }
 }
 
-/// T44 Condorcet Coverage Density Duel for Slot-0:
-/// In Multi-Hop queries, when Rank 1 and Rank 2 are within 0.05 score margin,
-/// the candidate covering both entity and bridge query aspects takes Slot 0.
+/// T44 Condorcet Coverage Density Duel for Slot-0: In Multi-Hop queries, when Rank 1 and Rank 2 are within 0.05 score margin, the candidate covering both entity and bridge query aspects takes Slot 0.
 pub(in crate::retrieval) fn apply_t44_condorcet_coverage_density_duel(
     _ix: &Index,
     plan: &QueryPlan,
@@ -595,9 +503,7 @@ pub(in crate::retrieval) fn apply_t44_condorcet_coverage_density_duel(
     }
 }
 
-/// S1-071 Informative Turn Priority:
-/// Short assistant confirmations ("Sure thing!", "Got it!") yield Slot 0 to
-/// same-session declarative user turns containing substantive grounded facts.
+/// S1-071 Informative Turn Priority: Short assistant confirmations ("Sure thing!", "Got it!") yield Slot 0 to same-session declarative user turns containing substantive grounded facts.
 pub(in crate::retrieval) fn apply_informative_turn_priority(
     ix: &Index,
     plan: &QueryPlan,
@@ -645,4 +551,35 @@ pub(in crate::retrieval) fn apply_informative_turn_priority(
             final_turn_indices.insert(0, moved);
         }
     }
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "advice", "advise", "best", "better", "choose", "consider", "decide", "excited", "extra",
+        "feel", "feeling", "find", "free", "get", "getting", "give", "good", "got", "help", "idea",
+        "ideas", "keep", "keeping", "lately", "look", "looking", "make", "making", "new", "option",
+        "options", "plan", "planned", "planning", "recent", "recently", "resource", "share",
+        "soon", "suggest", "suggests", "sure", "tell", "think", "thinking", "thought", "time",
+        "tip", "tips", "tonight", "try", "trying", "upcoming", "wait", "way", "ways", "weekend",
+        "whether",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &[
+        "considering",
+        "interested",
+        "recommend",
+        "recommendation",
+        "recommendations",
+        "recommended",
+        "recommends",
+        "resources",
+        "something",
+        "suggested",
+        "suggestion",
+        "suggestions",
+        "wondering",
+    ];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }

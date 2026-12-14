@@ -10,9 +10,7 @@ use vestige_core::{
 
 pub const COGNITIVE_MODULE_COUNT: usize = 14 + 7;
 
-/// Stateful cognitive engine holding neuroscience and lifecycle modules.
 pub struct CognitiveEngine {
-    // -- Neuroscience --
     pub activation_network: ActivationNetwork,
     pub synaptic_tagging: SynapticTaggingSystem,
     pub importance_signals: ImportanceSignals,
@@ -20,8 +18,6 @@ pub struct CognitiveEngine {
     pub reward_signal: RewardSignal,
     pub attention_signal: AttentionSignal,
     pub prospective_memory: ProspectiveMemory,
-
-    // -- Advanced --
     pub importance_tracker: ImportanceTracker,
     pub reconsolidation: ReconsolidationManager,
     pub intent_detector: IntentDetector,
@@ -38,7 +34,6 @@ impl Default for CognitiveEngine {
 }
 
 impl CognitiveEngine {
-    /// Load persisted source-of-truth state into in-memory cognitive modules.
     pub fn hydrate(&mut self, storage: &Arc<Storage>) {
         match storage.get_all_connections() {
             Ok(connections) => {
@@ -61,9 +56,7 @@ impl CognitiveEngine {
                     "Hydrated cognitive modules from persisted connections"
                 );
             }
-            Err(e) => {
-                tracing::warn!("Failed to hydrate cognitive modules: {}", e);
-            }
+            Err(e) => tracing::warn!("Failed to hydrate cognitive modules: {e}"),
         }
 
         match storage.load_active_synaptic_tags() {
@@ -74,13 +67,10 @@ impl CognitiveEngine {
                 }
                 tracing::info!(count, "Hydrated active synaptic tags from durable storage");
             }
-            Err(e) => {
-                tracing::warn!("Failed to hydrate synaptic tags: {}", e);
-            }
+            Err(e) => tracing::warn!("Failed to hydrate synaptic tags: {e}"),
         }
     }
 
-    /// Initialize all cognitive modules with default configurations.
     pub fn new() -> Self {
         Self {
             activation_network: ActivationNetwork::new(),

@@ -2,9 +2,7 @@
 
 use crate::retrieval::*;
 
-// =========================================================================
 // DATE PARSING + DEICTIC TIME COMPILER
-// =========================================================================
 
 /// Parse the free-form date strings used by real conversation logs into Unix seconds (UTC).
 pub fn parse_date(s: &str) -> i64 {
@@ -187,8 +185,7 @@ pub(in crate::retrieval) fn parse_day_token(tok: &str) -> Option<u32> {
     }
 }
 
-/// Extract explicit calendar dates written directly inside prose/queries
-/// (e.g. "1 May, 2022", "May 1st, 2022", "the 15th of March", "in May", "summer of 2023", "2022-05-01").
+/// Extract explicit calendar dates written directly inside prose/queries (e.g.
 pub(in crate::retrieval) fn inline_date_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let lower = text.to_lowercase();
@@ -215,8 +212,7 @@ pub(in crate::retrieval) fn inline_date_tokens(text: &str) -> Vec<String> {
         .collect();
     let toks: Vec<String> = orig_toks.iter().map(|s| s.to_lowercase()).collect();
 
-    // Closed-class temporal scaffold. Not a domain vocabulary: these are the
-    // function words a calendar expression uses to attach a month name.
+    // Closed-class temporal scaffold.
     // hardcode-scan: closed-class (temporal prepositions)
     const TEMP_PREPS: &[&str] = &[
         "in", "on", "of", "during", "since", "before", "after", "until", "by", "from", "through",
@@ -340,7 +336,6 @@ pub(in crate::retrieval) fn inline_date_tokens(text: &str) -> Vec<String> {
             out.push(format!("__MONTH__{m:02}"));
         } else if band.is_none() {
             // Bare month in prose/query ("in May", "during July", "last October").
-            // Guard ambiguous "may"/"march" with preposition or capitalization + non-modal context.
             let prev1 = i.checked_sub(1).map(|k| toks[k].as_str()).unwrap_or("");
             let is_cap = orig_toks
                 .get(i)

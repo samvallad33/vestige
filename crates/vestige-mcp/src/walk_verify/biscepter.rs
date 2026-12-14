@@ -1,21 +1,4 @@
 //! Strata-Weighted `BISCEPTER` Probability-Mass Bisection (`Q16.16`).
-//!
-//! Standard `git bisect` splits a commit range at the 50/50 commit-count
-//! midpoint, ignoring empirical bug-inducing commit (BIC) latency priors and
-//! Strata's recorded causal signals. Inspired by BISCEPTER (arXiv:2610.02995),
-//! this module replaces uniform count midpoints with deterministic `Q16.16`
-//! weighted-median probability-mass pivots combining:
-//!
-//! 1. **Power-law recency latency prior** (empirical BIC mass concentrates heavily
-//!    in the newest commits of `good..bad`).
-//! 2. **Exact file/hunk overlap** with `causal_walk` leads (`4.0x`).
-//! 3. **Unwitnessed commit risk** — commits with no signed Reflex test witness (`2.0x`).
-//! 4. **Revert / oscillation adjacency** — commits linked by `corrects` (`2.0x`).
-//! 5. **Self-plasticizing Strata outcome conductance (`#854`)** — commits with
-//!    historical `outcome:bad` vs `outcome:good` feedback (`0.25x..4.0x`).
-//!
-//! Zero floating-point nondeterminism, zero external dependencies, bit-exact
-//! across platforms.
 
 use vestige_core::composition::{CONDUCTANCE_Q16_ONE, outcome_conductance_multiplier_q16};
 
@@ -23,37 +6,22 @@ use vestige_core::composition::{CONDUCTANCE_Q16_ONE, outcome_conductance_multipl
 pub const Q16_ONE: u64 = CONDUCTANCE_Q16_ONE;
 
 /// Deterministic Strata risk signals for a single commit in `good..bad`.
-///
-/// `age_from_bad` is `0` for the newest commit (`bad`) and `n - 1` for the oldest
-/// candidate right after `good`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommitRiskSignals {
-    /// Distance in commits from `bad` (`0` = newest / `bad` itself).
     pub age_from_bad: usize,
-    /// True if the commit touched an exact `file:` or hunk named by `causal_walk`.
     pub touches_failing_anchor: bool,
-    /// True if Strata holds zero passing Reflex witnesses for this commit.
     pub unwitnessed: bool,
-    /// True if this commit participates in a `corrects` / revert oscillation chain.
     pub oscillation_neighbor: bool,
-    /// Recorded Strata outcome counts `(bad_outcomes, good_outcomes)` for this commit/file.
     pub bad_outcomes: u32,
-    /// Positive outcome counts (`outcome:good`) reducing failure prior.
     pub good_outcomes: u32,
 }
 
-/// Deterministic `Q16.16` probability-mass weight for one commit.
-///
-/// Never returns zero so every commit in `good..bad` retains strictly positive
-/// probability mass and bisection always terminates in finite probes.
+/// Deterministic `Q16.16` probability-mass weight for one commit (strictly positive).
 pub fn score_commit_prior_q16(signals: &CommitRiskSignals) -> u64 {
-    // Power-law recency kernel: 1 / (age + 1), scaled in Q16.16 with a 1/16 floor
-    // so ancient commits still keep positive mass while recent commits dominate
-    // (mirroring BISCEPTER's heavy-tailed BIC latency distribution).
-    let denom = (signals.age_from_bad as u64).saturating_add(1);
-    let recency_q16 = (Q16_ONE / denom).max(Q16_ONE >> 4);
-
-    let mut weight = recency_q16;
+    let denom = u64::try_from(signals.age_from_bad)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut weight = (Q16_ONE / denom).max(Q16_ONE >> 4);
     if signals.touches_failing_anchor {
         weight = weight.saturating_mul(4);
     }
@@ -63,38 +31,26 @@ pub fn score_commit_prior_q16(signals: &CommitRiskSignals) -> u64 {
     if signals.oscillation_neighbor {
         weight = weight.saturating_mul(2);
     }
-
-    // Apply #854 self-plasticizing outcome conductance: recorded bad/proved-bug
-    // outcomes reinforce suspect probability mass ("causal_walk_proved" -> up to 2.0x),
-    // while verified-good outcomes damp suspect mass ("dead_end" -> down to 0.20x).
-    let bad_n = signals.bad_outcomes.min(16) as usize;
-    let good_n = signals.good_outcomes.min(16) as usize;
-    let mut prior_outcomes: Vec<&'static str> = Vec::with_capacity(bad_n + good_n);
+    let bad_n = usize::try_from(signals.bad_outcomes.min(16)).unwrap_or(0);
+    let good_n = usize::try_from(signals.good_outcomes.min(16)).unwrap_or(0);
+    let mut prior_outcomes = Vec::with_capacity(bad_n + good_n);
     prior_outcomes.extend(std::iter::repeat_n("causal_walk_proved", bad_n));
     prior_outcomes.extend(std::iter::repeat_n("dead_end", good_n));
-    let outcome_mult_q16 = outcome_conductance_multiplier_q16(&prior_outcomes);
-    let adjusted = u64::try_from((u128::from(weight) * u128::from(outcome_mult_q16)) >> 16)
-        .unwrap_or(u64::MAX);
-    adjusted.max(1)
+    let mult_q16 = outcome_conductance_multiplier_q16(&prior_outcomes);
+    u64::try_from((u128::from(weight) * u128::from(mult_q16)) >> 16)
+        .unwrap_or(u64::MAX)
+        .max(1)
 }
 
 /// Choose the weighted-median pivot index over a slice of non-zero `Q16.16` weights.
-///
-/// Given oldest-to-newest candidate weights `weights[0..n]`, returns the index `i`
-/// that minimizes `|mass(0..=i) - mass(i+1..n)|`, breaking exact ties toward the
-/// higher-mass (newer) side. Returns `None` only when `weights` is empty.
 pub fn weighted_median_pivot(weights: &[u64]) -> Option<usize> {
-    if weights.is_empty() {
-        return None;
+    match weights.len() {
+        0 => return None,
+        1 => return Some(0),
+        _ => {}
     }
-    if weights.len() == 1 {
-        return Some(0);
-    }
-    let total: u128 = weights.iter().map(|&w| u128::from(w.max(1))).sum();
-    let half = total / 2;
-    let mut prefix: u128 = 0;
-    let mut best_idx = 0usize;
-    let mut best_gap = u128::MAX;
+    let half = weights.iter().map(|&w| u128::from(w.max(1))).sum::<u128>() / 2;
+    let (mut prefix, mut best_idx, mut best_gap) = (0u128, 0usize, u128::MAX);
     for (idx, &w) in weights.iter().enumerate() {
         prefix += u128::from(w.max(1));
         let gap = prefix.abs_diff(half);
@@ -106,27 +62,19 @@ pub fn weighted_median_pivot(weights: &[u64]) -> Option<usize> {
     Some(best_idx)
 }
 
-/// Simulate deterministic BISCEPTER weighted bisection over an oldest-to-newest
-/// commit slice `weights`, returning the number of probes needed to isolate
-/// `first_bad_idx` (where `0..first_bad_idx` are good and `first_bad_idx..n` are bad).
-pub fn simulate_weighted_probes(weights: &[u64], first_bad_idx: usize) -> usize {
-    if weights.len() <= 1 || first_bad_idx >= weights.len() {
+fn simulate_probes_with(
+    n: usize,
+    first_bad_idx: usize,
+    mut pick_mid: impl FnMut(usize, usize) -> Option<usize>,
+) -> usize {
+    if n <= 1 || first_bad_idx >= n {
         return 0;
     }
-    let mut lo = 0usize;
-    let mut hi = weights.len() - 1;
-    let mut probes = 0usize;
+    let (mut lo, mut hi, mut probes) = (0usize, n - 1, 0usize);
     while lo < hi {
-        let Some(slice) = weights.get(lo..=hi) else {
+        let Some(mid) = pick_mid(lo, hi) else {
             break;
         };
-        // Pick an interior pivot strictly inside [lo, hi - 1] so the interval
-        // always strictly shrinks on both good and bad verdicts.
-        let mut rel = weighted_median_pivot(slice).unwrap_or(slice.len() / 2);
-        if rel >= slice.len() - 1 {
-            rel = slice.len() - 2;
-        }
-        let mid = lo + rel;
         probes += 1;
         if mid >= first_bad_idx {
             hi = mid;
@@ -137,22 +85,18 @@ pub fn simulate_weighted_probes(weights: &[u64], first_bad_idx: usize) -> usize 
     probes
 }
 
+/// Simulate deterministic BISCEPTER weighted bisection over an oldest-to-newest commit slice.
+pub fn simulate_weighted_probes(weights: &[u64], first_bad_idx: usize) -> usize {
+    simulate_probes_with(weights.len(), first_bad_idx, |lo, hi| {
+        let slice = weights.get(lo..=hi)?;
+        let rel = weighted_median_pivot(slice)
+            .unwrap_or(slice.len() / 2)
+            .min(slice.len().saturating_sub(2));
+        Some(lo + rel)
+    })
+}
+
 /// Standard uniform 50/50 midpoint probe count for the same `[0..n)` range.
 pub fn simulate_uniform_probes(n: usize, first_bad_idx: usize) -> usize {
-    if n <= 1 || first_bad_idx >= n {
-        return 0;
-    }
-    let mut lo = 0usize;
-    let mut hi = n - 1;
-    let mut probes = 0usize;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        probes += 1;
-        if mid >= first_bad_idx {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    probes
+    simulate_probes_with(n, first_bad_idx, |lo, hi| Some(lo + (hi - lo) / 2))
 }

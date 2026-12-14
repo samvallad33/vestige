@@ -1,28 +1,4 @@
-//! On-disk store layout for `strata-verify`: byte-exact framing, the writer,
-//! and the decoders. This module IS the contract the sibling `strata-store`
-//! crate must emit; the differential harness uses the writer to materialize
-//! stores from the gate/kernel crates directly.
-//!
-//! # Layout
-//!
-//! ```text
-//! <dir>/kernel.log          framed kernel records:
-//!                            magic:"STVFv1\0\0" then per record
-//!                            seq:u64le | event_hash:[u8;32] | len:u32le | payload
-//! <dir>/kernel.checkpoints  borsh(Vec<Checkpoint>)
-//! <dir>/kernel.head         32 bytes = checkpoint_hash(head checkpoint)
-//! <dir>/gate.log            framed gate records:
-//!                            magic:"STVFv1\0\0" then per record
-//!                            seq:u64le | kind:u8 | len:u32le | payload
-//! <dir>/gate.policy         borsh(Policy)
-//! <dir>/gate.head           32 bytes = blake3(kind_u8 || seq_le_8 || payload)
-//!                            of the LAST gate frame (the anchor recipe
-//!                            mirrors strata::gate::log::MemLog::append)
-//! ```
-//!
-//! The length prefix is 4 bytes little-endian ([`FRAME_LEN_BYTES`]). Payloads
-//! are stored and re-hashed as raw bytes, so tampering flips a recomputed
-//! hash instead of being re-serialized away.
+//! On-disk store layout framing, writer, and decoders for `strata-verify`.
 
 use std::path::{Path, PathBuf};
 
@@ -32,25 +8,24 @@ use strata::kernel::checkpoint::Checkpoint;
 
 /// Length-prefix width of every frame (u32 LE).
 pub const FRAME_LEN_BYTES: usize = 4;
-/// Magic bytes at the start of `kernel.log` and `gate.log`, binding the
-/// framing format.
+/// Magic bytes at the start of `kernel.log` and `gate.log`.
 pub const MAGIC_BYTES: [u8; 8] = *b"STVFv1\0\0";
-/// File names inside a store dir.
+/// Kernel log file name.
 pub const KERNEL_LOG: &str = "kernel.log";
-/// File names inside a store dir.
+/// Kernel checkpoints file name.
 pub const KERNEL_CHECKPOINTS: &str = "kernel.checkpoints";
-/// File names inside a store dir.
+/// Kernel head anchor file name.
 pub const KERNEL_HEAD: &str = "kernel.head";
-/// File names inside a store dir.
+/// Gate log file name.
 pub const GATE_LOG: &str = "gate.log";
-/// File names inside a store dir.
+/// Gate policy file name.
 pub const GATE_POLICY: &str = "gate.policy";
-/// File names inside a store dir.
+/// Gate head anchor file name.
 pub const GATE_HEAD: &str = "gate.head";
 
-/// Kernel frame header size: `seq:u64le | event_hash:32 | len:u32le`.
+/// Kernel frame header size (`seq:u64le | event_hash:32 | len:u32le`).
 pub const KERNEL_HEADER_LEN: usize = 8 + 32 + FRAME_LEN_BYTES;
-/// Gate frame header size: `seq:u64le | kind:u8 | len:u32le`.
+/// Gate frame header size (`seq:u64le | kind:u8 | len:u32le`).
 pub const GATE_HEADER_LEN: usize = 8 + 1 + FRAME_LEN_BYTES;
 
 /// Resolved paths of one store directory.
@@ -103,12 +78,11 @@ pub struct GateFrame {
     pub seq: u64,
     /// Record kind.
     pub kind: RecordKind,
-    /// Raw payload bytes (borsh of the kind-specific record).
+    /// Raw payload bytes.
     pub payload: Vec<u8>,
 }
 
-/// Frame hash recipe, identical to `strata::gate::log::MemLog::append`:
-/// `blake3(kind_u8 || seq_le_8 || payload)`.
+/// Frame hash recipe: `blake3(kind_u8 || seq_le_8 || payload)`.
 pub fn gate_frame_hash(seq: u64, kind: RecordKind, payload: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&[kind.to_u8()]);
@@ -117,8 +91,7 @@ pub fn gate_frame_hash(seq: u64, kind: RecordKind, payload: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// Everything needed to materialize one store directory. The differential
-/// harness and the tamper tests build this; [`write_store`] serializes it.
+/// Artifacts needed to materialize one store directory via [`write_store`].
 #[derive(Debug, Clone)]
 pub struct StoreFiles {
     /// Kernel records in seq order.
@@ -129,10 +102,19 @@ pub struct StoreFiles {
     pub kernel_head: [u8; 32],
     /// Gate frames in seq order (dense from 0).
     pub gate_frames: Vec<GateFrame>,
-    /// The pinned policy the gates were decided under.
+    /// Policy the gates were decided under.
     pub policy: Policy,
     /// Anchor: frame hash of the last gate frame.
     pub gate_head: [u8; 32],
+}
+
+fn push_len_payload(out: &mut Vec<u8>, payload: &[u8]) {
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(payload);
 }
 
 /// Encode one kernel frame: `seq:u64le | hash:32 | len:u32le | payload`.
@@ -140,12 +122,7 @@ pub fn encode_kernel_frame(seq: u64, event_hash: &[u8; 32], payload: &[u8]) -> V
     let mut out = Vec::with_capacity(KERNEL_HEADER_LEN + payload.len());
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(event_hash);
-    out.extend_from_slice(
-        &u32::try_from(payload.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    out.extend_from_slice(payload);
+    push_len_payload(&mut out, payload);
     out
 }
 
@@ -154,24 +131,15 @@ pub fn encode_gate_frame(seq: u64, kind: RecordKind, payload: &[u8]) -> Vec<u8> 
     let mut out = Vec::with_capacity(GATE_HEADER_LEN + payload.len());
     out.extend_from_slice(&seq.to_le_bytes());
     out.push(kind.to_u8());
-    out.extend_from_slice(
-        &u32::try_from(payload.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    out.extend_from_slice(payload);
+    push_len_payload(&mut out, payload);
     out
 }
 
-/// One decoded frame span: `(body_start, body_end, seq)`.
 type FrameSpan = (usize, usize, u64);
 
-/// Decode failure: the offending frame's seq (when the header decoded) and
-/// a description.
+/// Decode failure: offending frame seq (when header decoded) and description.
 pub type FrameError = (Option<u64>, String);
 
-/// Split a framed stream into [`FrameSpan`]s after the magic, walking to
-/// EOF. `header_len` is per stream kind.
 fn split_frames(bytes: &[u8], header_len: usize) -> Result<Vec<FrameSpan>, FrameError> {
     if !bytes.starts_with(&MAGIC_BYTES) {
         return Err((None, "missing framing magic".to_string()));
@@ -179,27 +147,22 @@ fn split_frames(bytes: &[u8], header_len: usize) -> Result<Vec<FrameSpan>, Frame
     let mut out = Vec::new();
     let mut cursor = MAGIC_BYTES.len();
     while cursor < bytes.len() {
-        let Some(header_slice) = bytes.get(cursor..cursor + header_len) else {
-            return Err((None, "truncated frame header".to_string()));
-        };
-        let Some(seq_bytes) = header_slice.get(..8) else {
-            return Err((None, "truncated frame header".to_string()));
-        };
-        let Ok(seq_arr): Result<[u8; 8], _> = seq_bytes.try_into() else {
-            return Err((None, "truncated frame header".to_string()));
-        };
+        let header_slice = bytes
+            .get(cursor..cursor + header_len)
+            .ok_or_else(|| (None, "truncated frame header".to_string()))?;
+        let seq_arr: [u8; 8] = header_slice
+            .get(..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| (None, "truncated frame header".to_string()))?;
         let seq = u64::from_le_bytes(seq_arr);
         let len_at = header_len - FRAME_LEN_BYTES;
-        let Some(len_bytes) = header_slice.get(len_at..len_at + FRAME_LEN_BYTES) else {
-            return Err((Some(seq), "truncated frame length".to_string()));
-        };
-        let Ok(len_arr): Result<[u8; FRAME_LEN_BYTES], _> = len_bytes.try_into() else {
-            return Err((Some(seq), "truncated frame length".to_string()));
-        };
-        let len = u32::from_le_bytes(len_arr) as usize;
+        let len_arr: [u8; FRAME_LEN_BYTES] = header_slice
+            .get(len_at..len_at + FRAME_LEN_BYTES)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| (Some(seq), "truncated frame length".to_string()))?;
         let body_start = cursor + header_len;
         let body_end = body_start
-            .checked_add(len)
+            .checked_add(u32::from_le_bytes(len_arr) as usize)
             .ok_or_else(|| (Some(seq), "frame length overflow".to_string()))?;
         if body_end > bytes.len() {
             return Err((Some(seq), "truncated frame body".to_string()));
@@ -210,51 +173,45 @@ fn split_frames(bytes: &[u8], header_len: usize) -> Result<Vec<FrameSpan>, Frame
     Ok(out)
 }
 
-/// Decode a full `kernel.log` byte stream. On failure returns the offending
-/// frame's seq (when the header decoded) and a description.
+/// Decode a full `kernel.log` byte stream.
 pub fn decode_kernel_records(bytes: &[u8]) -> Result<Vec<KernelRecord>, FrameError> {
-    let frames = split_frames(bytes, KERNEL_HEADER_LEN)?;
-    let mut out = Vec::with_capacity(frames.len());
-    for (start, end, seq) in frames {
-        // Header layout: [cursor..cursor+8) seq, [cursor+8..cursor+40) hash,
-        // [cursor+40..cursor+44) len; body starts at cursor+44 = start.
-        let hash_slice = bytes
-            .get(start - 36..start - 4)
-            .ok_or_else(|| (Some(seq), "hash slice misaligned".to_string()))?;
-        let hash: [u8; 32] = hash_slice
-            .try_into()
-            .map_err(|_| (Some(seq), "hash slice misaligned".to_string()))?;
-        let payload = bytes
-            .get(start..end)
-            .ok_or_else(|| (Some(seq), "truncated frame body".to_string()))?
-            .to_vec();
-        out.push(KernelRecord {
-            seq,
-            event_hash: hash,
-            payload,
-        });
-    }
-    Ok(out)
+    split_frames(bytes, KERNEL_HEADER_LEN)?
+        .into_iter()
+        .map(|(start, end, seq)| {
+            let event_hash: [u8; 32] = bytes
+                .get(start - 36..start - 4)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| (Some(seq), "hash slice misaligned".to_string()))?;
+            let payload = bytes
+                .get(start..end)
+                .ok_or_else(|| (Some(seq), "truncated frame body".to_string()))?
+                .to_vec();
+            Ok(KernelRecord {
+                seq,
+                event_hash,
+                payload,
+            })
+        })
+        .collect()
 }
 
 /// Decode a full `gate.log` byte stream.
 pub fn decode_gate_frames(bytes: &[u8]) -> Result<Vec<GateFrame>, FrameError> {
-    let frames = split_frames(bytes, GATE_HEADER_LEN)?;
-    let mut out = Vec::with_capacity(frames.len());
-    for (start, end, seq) in frames {
-        let kind_byte = *bytes
-            .get(start - FRAME_LEN_BYTES - 1)
-            .ok_or_else(|| (Some(seq), "missing gate record kind".to_string()))?;
-        let Some(kind) = RecordKind::from_u8(kind_byte) else {
-            return Err((Some(seq), format!("unknown record kind byte {kind_byte}")));
-        };
-        let payload = bytes
-            .get(start..end)
-            .ok_or_else(|| (Some(seq), "truncated gate frame body".to_string()))?
-            .to_vec();
-        out.push(GateFrame { seq, kind, payload });
-    }
-    Ok(out)
+    split_frames(bytes, GATE_HEADER_LEN)?
+        .into_iter()
+        .map(|(start, end, seq)| {
+            let kind_byte = *bytes
+                .get(start - FRAME_LEN_BYTES - 1)
+                .ok_or_else(|| (Some(seq), "missing gate record kind".to_string()))?;
+            let kind = RecordKind::from_u8(kind_byte)
+                .ok_or_else(|| (Some(seq), format!("unknown record kind byte {kind_byte}")))?;
+            let payload = bytes
+                .get(start..end)
+                .ok_or_else(|| (Some(seq), "truncated gate frame body".to_string()))?
+                .to_vec();
+            Ok(GateFrame { seq, kind, payload })
+        })
+        .collect()
 }
 
 /// Write a complete store directory (creates `dir` if needed).
@@ -262,37 +219,33 @@ pub fn write_store(dir: &Path, files: &StoreFiles) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let paths = store_paths(dir);
 
-    let mut kernel = Vec::new();
-    kernel.extend_from_slice(&MAGIC_BYTES);
-    for record in &files.kernel_records {
-        kernel.extend_from_slice(&encode_kernel_frame(
-            record.seq,
-            &record.event_hash,
-            &record.payload,
-        ));
+    let mut kernel = Vec::from(MAGIC_BYTES);
+    for r in &files.kernel_records {
+        kernel.extend_from_slice(&encode_kernel_frame(r.seq, &r.event_hash, &r.payload));
     }
     std::fs::write(&paths.kernel_log, &kernel)?;
-
-    let checkpoints_bytes = borsh::to_vec(&files.checkpoints).map_err(std::io::Error::other)?;
-    std::fs::write(&paths.kernel_checkpoints, checkpoints_bytes)?;
+    std::fs::write(
+        &paths.kernel_checkpoints,
+        borsh::to_vec(&files.checkpoints).map_err(std::io::Error::other)?,
+    )?;
     std::fs::write(&paths.kernel_head, files.kernel_head)?;
 
-    let mut gate = Vec::new();
-    gate.extend_from_slice(&MAGIC_BYTES);
-    for frame in &files.gate_frames {
-        gate.extend_from_slice(&encode_gate_frame(frame.seq, frame.kind, &frame.payload));
+    let mut gate = Vec::from(MAGIC_BYTES);
+    for f in &files.gate_frames {
+        gate.extend_from_slice(&encode_gate_frame(f.seq, f.kind, &f.payload));
     }
     std::fs::write(&paths.gate_log, &gate)?;
-    let policy_bytes = borsh::to_vec(&files.policy).map_err(std::io::Error::other)?;
-    std::fs::write(&paths.gate_policy, policy_bytes)?;
-    std::fs::write(&paths.gate_head, files.gate_head)?;
-    Ok(())
+    std::fs::write(
+        &paths.gate_policy,
+        borsh::to_vec(&files.policy).map_err(std::io::Error::other)?,
+    )?;
+    std::fs::write(&paths.gate_head, files.gate_head)
 }
 
 /// Read a file that must hold exactly 32 bytes.
 pub fn read_bytes_exact_32(path: &Path) -> Result<[u8; 32], String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    bytes
+    std::fs::read(path)
+        .map_err(|e| e.to_string())?
         .try_into()
         .map_err(|b: Vec<u8>| format!("expected 32 bytes, found {}", b.len()))
 }

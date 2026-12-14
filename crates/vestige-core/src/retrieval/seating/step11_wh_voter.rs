@@ -2,14 +2,9 @@
 
 use crate::retrieval::*;
 
-// ---- moved verbatim from former `src/steps11_20.rs` (was `include!()`d into retrieval.rs) ----
-// Wave 2: Steps 11-20 helpers (included from retrieval.rs right after steps7_10.rs).
-// All ranking helpers use `DetHashMap`/`DetHashSet`/`BTreeMap`/`BTreeSet` and never read
-// `TurnIx.body` (empty under `--no-dump`). Closed-class grammar only; zero domain word lists.
+// ---- moved verbatim from former `src/steps11_20.rs` (was `include!()`d into retrieval.rs) ---- Wave 2: Steps 11-20 helpers (included from retrieval.rs right after steps7_10.rs).
 
 /// Step 11: closed-class WH quantity vs person intent for the Kemeny-Young QA-slot voter.
-/// Elapsed-time queries (`temporal`, `"ago"`, `"since"`) are excluded from `how_qty` because
-/// their answers come from session date arithmetic rather than an Arabic digit inside the turn.
 pub(in crate::retrieval) fn step11_wh_qa_mode(q_text: &str, temporal: bool) -> (bool, bool) {
     let slots = wh_slots(q_text);
     let how_qty = !temporal && (slots & WH_QTY) != 0;
@@ -17,11 +12,7 @@ pub(in crate::retrieval) fn step11_wh_qa_mode(q_text: &str, temporal: bool) -> (
     (how_qty, who_person)
 }
 
-/// Step 11 (v6): Kemeny-Young Condorcet QA-Slot Agreement Voter over top-5 same-session,
-/// same-speaker cohorts (`head.session`, `head.speaker`). Keeps all unrelated-session top-5 slots
-/// fixed so intervening distractors never outvote a same-speaker QA-slot improvement, while letting
-/// multi-sentence non-short-question turns carrying Arabic digits (`how_qty`) or named-referent
-/// markers (`who_person`) win the head seat within `>= 0.70 * scene`.
+/// Step 11 (v6): Kemeny-Young Condorcet QA-Slot Agreement Voter over top-5 same-session, same-speaker cohorts (`head.session`, `head.speaker`).
 pub(in crate::retrieval) fn apply_step11_kemeny_wh_slot_voter(
     ix: &Index,
     q_text: &str,

@@ -2,10 +2,7 @@
 
 use crate::retrieval::*;
 
-/// Content-token anchors of the query. Each anchor is the vocab ids of the
-/// surface token and, when it differs, its stem. Closed-class tokens are not
-/// anchors. A token the index never interned is not an anchor. No turn body
-/// is read.
+/// Content-token anchors of the query.
 pub(in crate::retrieval) fn step36_anchors(ix: &Index, query: &str) -> Vec<Vec<u32>> {
     let mut seen: DetHashSet<String> = DetHashSet::default();
     let mut anchors = Vec::new();
@@ -37,21 +34,7 @@ pub(in crate::retrieval) fn step36_posts(turn: &TurnIx, ids: &[u32]) -> bool {
         .any(|id| turn.content.contains(id) || turn.feats.iter().any(|f| f.id == *id))
 }
 
-/// Antaranga-bahiranga (Step 36). The internal operation precedes the external
-/// one. Internal evidence is `t_own`, the turn's uncarried lexical score.
-/// External evidence on the turn is everything in `t_scene` above `t_own`
-/// (neighbour carry and later scene operations). `bridge_boost` is not part of
-/// `t_scene`; it is added only to the session rank score, and that sum is the
-/// session sightline.
-///
-/// Slot 1 yields only when it is a question and its external residual strictly
-/// exceeds its own score. The witness is a top-5 turn that is not a question,
-/// whose own score strictly exceeds slot 1's own score and is a strict majority
-/// of its own scene score, that attests every query anchor slot 1 attests, and
-/// whose session score (`s_score + bridge_boost`) strictly exceeds slot 1's.
-/// Two witnesses with the same own score are not a unique internal reading, so
-/// the seat stays. Top-5 membership does not change. Does not read turn bodies
-/// and does not touch `rsb_seat_behind`.
+/// Antaranga-bahiranga (Step 36).
 pub(in crate::retrieval) fn apply_c2_step36_antaranga(
     ix: &Index,
     query: &str,
@@ -128,18 +111,6 @@ pub(in crate::retrieval) fn apply_c2_step36_antaranga(
 }
 
 /// Kalevala parallelism (Step 37).
-///
-/// Adjacent lines of one singer restate one another and count as a single
-/// line. Two turns are that line when they are successive utterances of the
-/// same speaker, at most one other turn sits between them, the shared content
-/// outnumbers half of the shorter line, and they agree on numeral shape
-/// (`form_digit`). The following line takes slot 1 when its content query
-/// cues strictly cover the head's. Closed-class query tokens are not cues
-/// here: a following line that only adds "which" or "the" is the same line,
-/// not a richer variant. An earlier line never takes the seat. Exactly one
-/// following variant may qualify, and it must already sit in the top 5.
-/// Top-5 membership does not change. `TurnIx.body` is never read. Does not
-/// touch `rsb_seat_behind`.
 pub(in crate::retrieval) fn apply_c2_step37_kalevala(
     ix: &Index,
     query: &str,
@@ -176,9 +147,7 @@ pub(in crate::retrieval) fn apply_c2_step37_kalevala(
     true
 }
 
-/// Query cues that are content words. Closed-class tokens stay in
-/// `query_cues` for the other seats; a parallel line is not richer for
-/// adding one of them.
+/// Query cues that are content words.
 pub(in crate::retrieval) fn step37_content_query_cues(ix: &Index, query: &str) -> Vec<u32> {
     let q_cues = query_cues(ix, query);
     let mut keep: Vec<u32> = ix
@@ -192,8 +161,7 @@ pub(in crate::retrieval) fn step37_content_query_cues(ix: &Index, query: &str) -
     keep
 }
 
-/// One Kalevala line: successive same-speaker turns, at most one turn between
-/// them, shared numeral shape, and a short-line restatement.
+/// One Kalevala line: successive same-speaker turns, at most one turn between them, shared numeral shape, and a short-line restatement.
 pub(in crate::retrieval) fn step37_one_line(ix: &Index, a: usize, b: usize) -> bool {
     let ta = &ix.turns[a];
     let tb = &ix.turns[b];
@@ -215,8 +183,7 @@ pub(in crate::retrieval) fn step37_one_line(ix: &Index, a: usize, b: usize) -> b
     step37_short_restatement(&ta.content, &tb.content)
 }
 
-/// The shorter line is mostly the words the two lines share. Equal content
-/// is the same line twice, not a variant.
+/// The shorter line is mostly the words the two lines share.
 pub(in crate::retrieval) fn step37_short_restatement(
     a: &DetHashSet<u32>,
     b: &DetHashSet<u32>,
@@ -229,23 +196,7 @@ pub(in crate::retrieval) fn step37_short_restatement(
     inter * 2 > short
 }
 
-/// Hermeneutic circle (Step 38). A part is read by the whole it sits in.
-///
-/// Surface anchors are the query's content tokens (`step36_anchors`): closed
-/// class is already excluded, and a token the index never interned is not an
-/// anchor. A turn posts an anchor from its own content or features
-/// (`TurnIx.body` is never read). The session posts an anchor when any turn
-/// in it does. The part is the set of anchors the turn itself posts. The rest
-/// is the anchors it does not post.
-///
-/// Slot 1 yields only when it is a question, its part is a nonempty proper
-/// subset of the anchors, and exactly one other top-5 turn is the same part:
-/// not a question, a different session, a strictly stronger own lexical score,
-/// and a session that posts every rest anchor while slot 1's session misses
-/// at least one. Two such turns are not one reading, so the seat stays.
-/// Top-5 membership does not change. No new constant: the window is the
-/// existing top-5. Does not touch `rsb_seat_behind` and does not rewrite the
-/// session list. Speaker is not consulted.
+/// Hermeneutic circle (Step 38).
 pub(in crate::retrieval) fn apply_c2_step38_hermeneutic(
     ix: &Index,
     query: &str,

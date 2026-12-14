@@ -1,9 +1,4 @@
-//! GhostLink Edge-Physics Core (`Q16.16` integer arithmetic, zero floats):
-//!
-//! Preserves the shared fixed-point math primitives (`Q16`, `ALPHA_Q16`,
-//! `ONE_MINUS_ALPHA_Q16`, `integer_sqrt`, `ochiai_divergence_q16`) used by
-//! `ghostcurrent_mdl_q16`, `pit_commensuration_q16`, `taxa`,
-//! `temporal_allen`, and `torrens`.
+//! GhostLink Edge-Physics Core (`Q16.16` integer arithmetic, zero floats): Preserves the shared fixed-point math primitives (`Q16`, `ALPHA_Q16`, `ONE_MINUS_ALPHA_Q16`, `integer_sqrt`, `ochiai_divergence_q16`) used by `ghostcurrent_mdl_q16`, `pit_commensuration_q16`, `taxa`, `temporal_allen`, and `torrens`.
 
 pub(in crate::retrieval) const Q16: u64 = 1 << 16;
 
@@ -22,7 +17,6 @@ pub fn integer_sqrt(n: u64) -> u64 {
 }
 
 /// Integer Ochiai graph divergence `1 - inter / sqrt(|a| * |b|)` in Q16.16 `[0, 65536]`.
-/// Maximal (`Q16`) when `(phi_i, phi_j)` has never co-occurred (edge in complement graph G_bar).
 pub fn ochiai_divergence_q16(a: &[u32], b: &[u32]) -> u64 {
     if a.is_empty() || b.is_empty() {
         return Q16;

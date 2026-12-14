@@ -1,80 +1,5 @@
-//! `codebase action=ingest_repo`: the repo connector.
-//!
-//! Each commit of a local git checkout becomes one change record: an `event`
-//! memory whose content is the commit's touched files, modules, hunk-header
-//! symbols and changed-line identifiers (the same record format the legacy
-//! `ingest-git` wrote, from `git_records::record_content`). What makes it a
-//! record the log can reason about:
-//!
-//! * **Exact handles.** Tags `git-commit`, `codebase:<name>` and
-//!   `commit:<sha>`, so a commit is found by `recall(handle="commit:<sha>")`
-//!   and nothing is found by text.
-//! * **Provenance.** The source envelope is `(git, <codebase>, <sha>)`, which
-//!   is what `memory_status view=provenance` reports and what makes a re-run
-//!   idempotent: a commit already in the scope is skipped, not duplicated.
-//! * **Valid time.** `valid_from` is the commit's author time (clamped to now,
-//!   so a future-dated commit is not hidden as "not yet valid"). The log's own
-//!   write time stays the real write time.
-//! * **Anchors.** Every hunk-header symbol the commit touched, and every
-//!   touched file, that exists in the checkout is anchored with the same schema
-//!   `remember_decision` uses, so `codebase action=verify` re-checks the change
-//!   record against the working tree and reports drift for as long as it runs.
-//!   A record's status is only "fresh" when *all* its anchors are, and a
-//!   path-only anchor (or a symbol that no longer exists) can only ever read
-//!   "unverifiable". So when a commit has any verifiable anchor, only the
-//!   verifiable ones are recorded and the rest are counted, not recorded; a
-//!   commit with none keeps its path-only anchors, so a deleted file still shows.
-//!
-//! `repoPath` must be the top of a working tree. git reports history paths
-//! relative to that top while anchors resolve against `repoPath`, so a
-//! subdirectory would anchor the wrong files; it is refused with the path to
-//! pass instead, and so is a bare repository, which has no files to anchor.
-//!
-//! Git is run local-only: lazy fetching from a partial clone's remote is turned
-//! off, so reading history never reaches the network. The checkout may be
-//! untrusted, so settings in its own config that would make a read run a
-//! program (a signature check's `gpg.program`, an fsmonitor hook, an external
-//! diff or textconv) are overridden on the command line. If git dies partway
-//! (a blobless clone whose older blobs are not on disk), the commits read
-//! before the failure are kept and the stop is reported.
-//!
-//! Re-running is always safe and always continues: a commit already recorded is
-//! skipped, and one whose anchors never landed (an interrupted run, a failed
-//! anchor write) gets them on the next run. A write phase is bounded in time;
-//! hitting the bound stops cleanly and says how much is left. Two writes of the
-//! same codebase into the same scope would both read the recorded set before
-//! either wrote, so a second one is refused while the first runs; previews are
-//! never refused.
-//!
-//! Preview is the default. The log is append-only: a bulk write cannot be
-//! undone, so the first call says what it would write and nothing else. The
-//! records go to their own scope (the codebase name unless one is given), so a
-//! third-party repository never lands in the shared `user` scope. Merge
-//! commits are skipped unless the message carries git's own
-//! `This reverts commit <sha>.` trailer, which is how a merge lands a revert.
-//! The revision the caller named (`rev`) is recorded even when that commit is
-//! a merge, so a failure can be `derived_from` the revision where it was observed.
-//!
-//! Each recorded commit also gets the causal edges git itself recorded:
-//! `touched` to the file and hunk anchors it changed, `derived_from` to each
-//! parent that is already in the scope, and `corrects` from a revert to the
-//! commit named by that trailer. A reverted commit that is reachable locally
-//! but outside this page is ingested too, so the edge has both ends.
-//! `(cherry picked from commit <sha>)` is `derived_from` the named commit.
-//! `Fixes: <40-hex sha>` is `corrects` only when that exact object is a
-//! commit. A shorter hex token is not read and is not expanded.
-//! A commit whose reverse diff has the same `git patch-id --stable` as an
-//! older commit's diff `corrects` that commit, and two commits with the same
-//! forward patch-id are the same change: the later `derived_from` the earlier.
-//! Equality is exact. A missing object is skipped and never fetched.
-//!
-//! A lockfile diff (Cargo.lock, uv.lock, poetry.lock, package-lock.json,
-//! go.sum) that moves one package from exactly one old version to exactly one
-//! new version records `touched` on `pkg:<ecosystem>:<name>@<new>` and
-//! `supersedes` on `pkg:<ecosystem>:<name>@<old>`. When that crate's
-//! `.cargo_vcs_info.json` `sha1` or npm `gitHead` is already in the local
-//! tree at both versions, the commit also gets `anchored_to`
-//! `upstream:<oldsha>..<newsha>`. Nothing is fetched.
+//! `codebase action=ingest_repo`: local git commit history -> Strata change records,
+//! self-verifying BLAKE3 code anchors, and recorded causal git edges.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -93,30 +18,30 @@ use vestige_core::codebase::{
 };
 use vestige_core::{ConnectionRecord, IngestInput, SourceEnvelope, Storage, StorageError};
 
-/// Commits read per call unless the caller says otherwise.
 pub const DEFAULT_LIMIT: usize = 100;
-/// Hard cap per call; page deeper with `rev` or `until`. Every record is one
-/// durable log write (about 80 ms each), so a page stays well inside a client's
-/// request timeout.
 pub const MAX_LIMIT: usize = 500;
-/// A write phase that runs past this stops cleanly; a rerun continues.
+pub const GIT_ROOT_PREFIX: &str = "git-root:";
+
 const WRITE_BUDGET: Duration = Duration::from_secs(45);
-/// Anchors queued before one log write records them all.
 const ANCHOR_BATCH: usize = 200;
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_GIT_OUTPUT: u64 = 256 * 1024 * 1024;
-/// Anchors kept per commit; the overflow is counted, not silently dropped.
 const MAX_ANCHORS_PER_COMMIT: usize = 24;
-/// Commits pulled from outside the page per call (revert, cherry-pick and
-/// `Fixes:` targets). The trailers that name them are capped at parse time
-/// (git_records `MAX_FIXES`), and this bounds the pulls whatever names them.
 const MAX_PULLED_COMMITS: usize = 64;
 const SAMPLE_COMMITS: usize = 5;
 const IDS_SHOWN: usize = 20;
-/// Longest value accepted for a ref, date or name handed to git or the log.
 const MAX_ARG_LEN: usize = 200;
+const LOCK_FILES: [&str; 5] = [
+    "Cargo.lock",
+    "uv.lock",
+    "poetry.lock",
+    "package-lock.json",
+    "go.sum",
+];
+const PARTIAL_CLONE_HINT: &str = "Git could not read objects this repository does not have on disk. A partial (blobless) clone keeps only some file contents locally, and this tool never fetches. Fetch the history first (for example `git -C <repo> backfill`, or `git -C <repo> fetch --refetch`), or clone without --filter, then ingest again: the commits already recorded are skipped.";
 
-/// What to ingest and where it goes.
+static ACTIVE_WRITES: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
 pub struct Request {
     pub repo_path: PathBuf,
     pub codebase: Option<String>,
@@ -126,18 +51,14 @@ pub struct Request {
     pub until: Option<String>,
     pub limit: Option<usize>,
     pub dry_run: bool,
-    /// Write-phase time budget; `None` is [`WRITE_BUDGET`]. Tests shrink it.
     pub budget: Option<Duration>,
 }
 
-/// Ingest (or preview) the commits of `req.repo_path`. Blocking git and log
-/// work runs off the async executor.
 pub async fn execute(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
     let storage = Arc::clone(storage);
-    // A background caller (gather) stays background on the blocking thread.
     let background = crate::strata_memory::current_background();
     tokio::task::spawn_blocking(move || {
-        crate::strata_memory::run_as_background(background, || run(&storage, req))
+        crate::strata_memory::run_as_background(background, || run(&storage, &req))
     })
     .await
     .map_err(|e| format!("ingest_repo task failed: {e}"))?
@@ -158,11 +79,7 @@ fn git_null_config_path() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "Request owns parsed ingest options"
-)]
-fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
+fn run(storage: &Arc<Storage>, req: &Request) -> Result<Value, String> {
     let root = std::fs::canonicalize(&req.repo_path).map_err(|_| {
         format!(
             "repoPath '{}' is not an available directory",
@@ -195,15 +112,13 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
         }
     }
     check_top_of_work_tree(&root)?;
-    // Held until this call returns. A preview writes nothing, so it is never
-    // refused for a write in flight.
     let _claim = if req.dry_run {
         None
     } else {
         Some(claim_write(storage, &scope, &codebase)?)
     };
 
-    let history = read_commits(&root, &req, limit)?;
+    let history = read_commits(&root, req, limit)?;
     let commits = history.commits;
     let stopped_early = history.stopped_early;
     let page_len = history.page_len;
@@ -215,7 +130,6 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
 
     let ingested = ingested_commits(storage, &scope, &codebase)?;
     let mut sha_to_id = ingested.clone();
-    // git lists newest first; write oldest first so memory ids follow history.
     let fresh: Vec<&GitCommit> = commits
         .iter()
         .rev()
@@ -223,8 +137,6 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
         .collect();
     let already = commits.len() - fresh.len();
 
-    // Commits recorded earlier whose anchors never landed: an interrupted run,
-    // or an anchor write that failed. They get their anchors now.
     let recorded: Vec<(&GitCommit, &String)> = commits
         .iter()
         .filter_map(|commit| ingested.get(&commit.sha).map(|id| (commit, id)))
@@ -244,8 +156,6 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
 
     let now = Utc::now();
     let started = Instant::now();
-    // Time spent yielding the store to foreground callers is not write time:
-    // a background run fits the same commits in its budget as one alone.
     let yielded_before = crate::strata_memory::background_yielded();
     let spent = || {
         started.elapsed().saturating_sub(
@@ -266,8 +176,6 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
         if commit.time > now {
             stats.future_dates_clamped += 1;
         }
-        // Preview and write take the same path, so the preview's anchor
-        // numbers are the numbers a write would produce.
         let captured = capture_anchors(commit, &root, "");
         stats.note(&captured);
         if req.dry_run {
@@ -349,19 +257,24 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
         .iter()
         .rev()
         .take(SAMPLE_COMMITS)
-        .map(|commit| {
+        .map(|c| {
             json!({
-                "sha": short(&commit.sha),
-                "date": commit.time.to_rfc3339(),
-                "subject": commit.subject,
-                "files": commit.files.len(),
-                "symbols": commit.symbols.len(),
+                "sha": short(&c.sha),
+                "date": c.time.to_rfc3339(),
+                "subject": c.subject,
+                "files": c.files.len(),
+                "symbols": c.symbols.len(),
             })
         })
         .collect();
 
+    let count_key = if req.dry_run {
+        "wouldRecord"
+    } else {
+        "recorded"
+    };
     let anchors = json!({
-        (if req.dry_run { "wouldRecord" } else { "recorded" }): stats.anchors.total,
+        count_key: stats.anchors.total,
         "verifiable": stats.anchors.verifiable,
         "unverifiableKept": stats.anchors.total - stats.anchors.verifiable,
         "droppedUnverifiable": stats.dropped_unverifiable,
@@ -395,11 +308,7 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
             "rev": req.rev.as_deref().unwrap_or("HEAD"),
             "since": req.since,
             "until": req.until,
-            "mergeCommits": if history.revert_merges == 0 {
-                "skipped"
-            } else {
-                "revertTrailersKept"
-            },
+            "mergeCommits": if history.revert_merges == 0 { "skipped" } else { "revertTrailersKept" },
             "revertMerges": history.revert_merges,
         },
         "commits": {
@@ -415,15 +324,7 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
             "pulledNamed": history.pulled_named,
         },
         "edges": {
-            (if req.dry_run { "wouldRecord" } else { "recorded" }): edges.touched
-                + edges.symbols
-                + edges.parents
-                + edges.reverts
-                + edges.packages
-                + edges.upstream
-                + edges.cherry_picks
-                + edges.fixes
-                + edges.patch_ids,
+            count_key: edges.total(),
             "touched": edges.touched,
             "symbols": edges.symbols,
             "parents": edges.parents,
@@ -451,14 +352,6 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
     }))
 }
 
-/// Write ingests running in this process, keyed by store, scope and codebase.
-/// Every agent on a machine shares one server process, and two writes for the
-/// same key would both read the recorded set before either writes, then both
-/// write every commit.
-static ACTIVE_WRITES: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
-
-/// One write ingest's hold on its key. Dropping it, on any exit path, frees
-/// the key.
 struct WriteClaim {
     key: String,
 }
@@ -472,9 +365,6 @@ impl Drop for WriteClaim {
     }
 }
 
-/// Claim the right to write `codebase` into `scope` of this store, or refuse
-/// while another write holds it. Labels carry no control characters, so NUL
-/// separates the key's parts unambiguously.
 fn claim_write(storage: &Arc<Storage>, scope: &str, codebase: &str) -> Result<WriteClaim, String> {
     let key = format!(
         "{}\u{0}{scope}\u{0}{codebase}",
@@ -489,16 +379,10 @@ fn claim_write(storage: &Arc<Storage>, scope: &str, codebase: &str) -> Result<Wr
     Ok(WriteClaim { key })
 }
 
-/// What went wrong while writing. A commit the log refused stops the run; a
-/// failed anchor write does not (its commits stay recorded, only their anchors
-/// are missing), so the two lead to different next steps.
 #[derive(Default)]
 struct Failures {
-    /// The first failure message, whichever kind came first.
     first: Option<String>,
-    /// The log refused a commit, and the run stopped there.
     commit_refused: bool,
-    /// An anchor write failed; its commits are recorded without anchors.
     anchors_failed: bool,
 }
 
@@ -514,54 +398,43 @@ impl Failures {
     }
 }
 
-/// How a call ended, which decides the next step it suggests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ending {
-    /// Nothing was written.
     Preview,
-    /// The write budget ran out with commits left to write.
     Budget,
-    /// The log refused a commit, so the run stopped there.
     RefusedCommit,
-    /// Every commit was written, but some anchor writes failed.
     AnchorsMissing,
-    /// Everything was written.
     Complete,
 }
 
 impl Ending {
     fn of(dry_run: bool, stopped_by_budget: bool, failures: &Failures) -> Self {
         if dry_run {
-            Ending::Preview
+            Self::Preview
         } else if stopped_by_budget {
-            Ending::Budget
+            Self::Budget
         } else if failures.commit_refused {
-            Ending::RefusedCommit
+            Self::RefusedCommit
         } else if failures.anchors_failed {
-            Ending::AnchorsMissing
+            Self::AnchorsMissing
         } else {
-            Ending::Complete
+            Self::Complete
         }
     }
 }
 
-/// The facts a next step names.
 struct Outcome<'a> {
     ending: Ending,
-    /// New commits a preview would write.
     to_write: usize,
-    /// Commits a budget stop left unwritten.
     remaining: usize,
     skipped_secret: usize,
     budget: Duration,
     codebase: &'a str,
     scope: &'a str,
-    /// The canonical checkout, so the suggested `verify` call runs as written.
     root: &'a Path,
 }
 
-/// The `nextStep` of an ingest response.
-fn suggest_next_step(outcome: &Outcome) -> String {
+fn suggest_next_step(outcome: &Outcome<'_>) -> String {
     let Outcome {
         codebase, scope, ..
     } = outcome;
@@ -633,22 +506,20 @@ impl AnchorCounts {
     }
 }
 
-/// Extract canonical `symbol:<file>::<name>` handles touched by `commit` using both
-/// git diff hunk-header contexts and deterministic AST span overlap on `commit.hunks`.
-fn commit_symbol_handles(commit: &GitCommit, root: &Path) -> Vec<String> {
-    fn push_unique(handles: &mut Vec<String>, h: String) {
-        if !handles.contains(&h) && handles.len() < MAX_ANCHORS_PER_COMMIT {
-            handles.push(h);
-        }
+fn push_unique_handle(handles: &mut Vec<String>, h: String) {
+    if !handles.contains(&h) && handles.len() < MAX_ANCHORS_PER_COMMIT {
+        handles.push(h);
     }
+}
 
+fn commit_symbol_handles(commit: &GitCommit, root: &Path) -> Vec<String> {
     let mut handles: Vec<String> = Vec::new();
     for qualified in &commit.symbols {
         if let Some((file, sym)) = qualified.rsplit_once('/')
             && !file.is_empty()
             && !sym.is_empty()
         {
-            push_unique(&mut handles, symbol_handle(file, sym));
+            push_unique_handle(&mut handles, symbol_handle(file, sym));
         }
     }
     let mut source_cache: HashMap<&str, Option<String>> = HashMap::new();
@@ -659,7 +530,7 @@ fn commit_symbol_handles(commit: &GitCommit, root: &Path) -> Vec<String> {
         if let Some(ref sym) = hunk.symbol
             && !sym.is_empty()
         {
-            push_unique(&mut handles, symbol_handle(&hunk.file, sym));
+            push_unique_handle(&mut handles, symbol_handle(&hunk.file, sym));
         }
         let cached = source_cache.entry(hunk.file.as_str()).or_insert_with(|| {
             if presence_of(root, &hunk.file) != Presence::Present {
@@ -678,21 +549,19 @@ fn commit_symbol_handles(commit: &GitCommit, root: &Path) -> Vec<String> {
                 .saturating_add(hunk.len.saturating_sub(1))
                 .max(hunk.start);
             for sym in symbols_overlapping_lines(&hunk.file, source, hunk.start, end_line) {
-                push_unique(&mut handles, sym.handle);
+                push_unique_handle(&mut handles, sym.handle);
             }
         }
     }
     handles
 }
 
-/// The change record for one commit.
 fn change_record(
     commit: &GitCommit,
     codebase: &str,
     root: &Path,
     now: chrono::DateTime<Utc>,
 ) -> IngestInput {
-    // non_exhaustive: default-then-mutate is the only cross-crate construction
     let content = git_records::record_content(commit);
     let mut envelope = SourceEnvelope::default();
     envelope.source_system = Some(git_records::SOURCE_SYSTEM.to_string());
@@ -723,7 +592,6 @@ fn change_record(
         sentiment_score: 0.0,
         sentiment_magnitude: 0.0,
         tags,
-        // A future author date would make the record "not yet valid" and hide it.
         valid_from: Some(commit.time.min(now)),
         valid_until: None,
         validity_inferred: false,
@@ -731,27 +599,18 @@ fn change_record(
     }
 }
 
-/// The exact tag that finds one commit record.
 pub fn commit_tag(sha: &str) -> String {
     format!("commit:{sha}")
 }
 
-/// Tag prefix storing the checkout the commit was read from, so a later
-/// blame can run against that tree without the caller passing a path.
-pub const GIT_ROOT_PREFIX: &str = "git-root:";
-
-/// Stable id of the touched-file anchor a commit edge points at.
 pub fn file_anchor_id(path: &str) -> String {
     format!("file:{path}")
 }
 
-/// Stable id of one diff hunk anchor (`file:start+len` on the new side).
 pub fn hunk_anchor_id(file: &str, start: u32, len: u32) -> String {
     format!("hunk:{file}:{start}+{len}")
 }
 
-/// Commits already recorded in `scope` for `codebase`, by exact `commit:` tag:
-/// sha to the id of its change record.
 fn ingested_commits(
     storage: &Arc<Storage>,
     scope: &str,
@@ -763,18 +622,13 @@ fn ingested_commits(
         .map_err(|e| format!("could not list the commits already recorded: {e}"))?;
     let mut recorded = HashMap::new();
     for node in &nodes {
-        for sha in node
-            .tags
-            .iter()
-            .filter_map(|tag| tag.strip_prefix("commit:"))
-        {
+        for sha in node.tags.iter().filter_map(|t| t.strip_prefix("commit:")) {
             recorded.insert(sha.to_string(), node.id.clone());
         }
     }
     Ok(recorded)
 }
 
-/// Point captured anchors at their record.
 fn bind(anchors: Vec<CodeAnchor>, node_id: &str) -> impl Iterator<Item = CodeAnchor> {
     let node_id = node_id.to_string();
     anchors.into_iter().map(move |mut anchor| {
@@ -783,9 +637,6 @@ fn bind(anchors: Vec<CodeAnchor>, node_id: &str) -> impl Iterator<Item = CodeAnc
     })
 }
 
-/// Record every queued anchor in one log write. A commit's anchors are queued
-/// together, so a failed write leaves whole commits without anchors, which a
-/// rerun repairs.
 fn flush_anchors(
     storage: &Arc<Storage>,
     queue: &mut Vec<CodeAnchor>,
@@ -808,27 +659,19 @@ fn flush_anchors(
     queue.clear();
 }
 
-/// One history read: the limited page, plus revert merges and any reverted
-/// commit the page names that was not already on the page.
 struct History {
-    /// Newest page commit first, then kept merges and pulled revert targets.
     commits: Vec<GitCommit>,
-    /// How many of `commits` came from the limited page (not extras).
     page_len: usize,
     stopped_early: Option<String>,
     pulled_reverts: usize,
-    /// Cherry-pick and full-sha `Fixes:` targets pulled from outside the page.
     pulled_named: usize,
     revert_merges: usize,
 }
 
-/// Commits from `git log`, newest first, and why git stopped early if it did.
 fn read_commits(root: &Path, req: &Request, limit: usize) -> Result<History, String> {
     let run = run_git(root, &log_args(req, limit, "--no-merges", false))?;
     let mut commits = git_records::parse_git_log(&String::from_utf8_lossy(&run.stdout));
     let stopped_early = if let Some(failure) = run.failure {
-        // git streams commit by commit and died partway. The last record may
-        // be cut mid-diff, so it is not trusted; everything before it is whole.
         commits.pop();
         if commits.is_empty() {
             return Err(git_failure(&failure));
@@ -844,11 +687,10 @@ fn read_commits(root: &Path, req: &Request, limit: usize) -> Result<History, Str
         && run.failure.is_none()
     {
         for commit in git_records::parse_git_log(&String::from_utf8_lossy(&run.stdout)) {
-            if commit.reverts.is_none() || commits.iter().any(|seen| seen.sha == commit.sha) {
-                continue;
+            if commit.reverts.is_some() && !commits.iter().any(|seen| seen.sha == commit.sha) {
+                revert_merges += 1;
+                commits.push(commit);
             }
-            revert_merges += 1;
-            commits.push(commit);
         }
     }
 
@@ -865,9 +707,7 @@ fn read_commits(root: &Path, req: &Request, limit: usize) -> Result<History, Str
         if let Some(sha) = &commit.cherry_picked_from {
             named_targets.insert(sha.clone());
         }
-        for sha in &commit.fixes {
-            named_targets.insert(sha.clone());
-        }
+        named_targets.extend(commit.fixes.iter().cloned());
     }
     let mut pending: Vec<String> = revert_targets
         .iter()
@@ -877,14 +717,10 @@ fn read_commits(root: &Path, req: &Request, limit: usize) -> Result<History, Str
         .collect();
     pending.sort();
     pending.dedup();
-    // A commit message names its targets; the page is what the caller asked
-    // for. Pulls are a bonus, so they are bounded however many are named.
     for sha in pending.into_iter().take(MAX_PULLED_COMMITS) {
         if !commit_object_exists(root, &sha) {
             continue;
         }
-        // One commit, even if it is a merge and even if it sits outside the
-        // caller's rev/since/until window. `-m` gives a merge a diff.
         let Some(commit) = read_one_commit(root, &sha) else {
             continue;
         };
@@ -900,8 +736,6 @@ fn read_commits(root: &Path, req: &Request, limit: usize) -> Result<History, Str
     }
     resolve_fix_shas(root, &mut commits, &mut verified);
 
-    // The revision the caller named is the one a failure is observed at. A
-    // release commit is often a merge, and `--no-merges` would drop it.
     if let Some(rev) = req.rev.as_deref()
         && let Some(sha) = resolve_commit_sha(root, rev)
         && commits.iter().all(|seen| seen.sha != sha)
@@ -920,15 +754,8 @@ fn read_commits(root: &Path, req: &Request, limit: usize) -> Result<History, Str
     })
 }
 
-/// Keep a `Fixes:` token only when it is already a 40-hex sha and
-/// `git rev-parse --verify <sha>^{commit}` returns that same sha.
-/// A shorter token is dropped. It is never expanded, so a unique 12-hex
-/// prefix cannot pull a commit that was outside the page. Nothing is fetched.
-/// `verified` carries answers across commits and across the two passes of
-/// [`read_commits`], so a page of messages naming the same targets asks git
-/// once per distinct sha, not once per mention.
 fn resolve_fix_shas(root: &Path, commits: &mut [GitCommit], verified: &mut HashSet<String>) {
-    for commit in commits.iter_mut() {
+    for commit in commits {
         let mut full = Vec::new();
         for token in commit.fixes.drain(..) {
             if !is_exact_full_sha(&token) {
@@ -939,7 +766,6 @@ fn resolve_fix_shas(root: &Path, commits: &mut [GitCommit], verified: &mut HashS
                     Some(sha) if sha == token => {
                         verified.insert(sha);
                     }
-                    // not a commit object, or not the commit it names
                     _ => continue,
                 }
             }
@@ -955,14 +781,11 @@ fn is_exact_full_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// `git log -p` arguments. `merges` is `--no-merges` or `--merges`.
-///
-/// `--first-parent` is only for the merge pass. On the main log it would
-/// hide commits that reached the branch through a merge's second parent.
-fn log_args(req: &Request, limit: usize, merges: &str, first_parent: bool) -> Vec<String> {
-    // Nothing the checkout's own config names may run: no external diff, no
-    // textconv filter, and no signature check (log.showSignature would run
-    // gpg.program, a path the repository chooses).
+fn is_nonzero_full_sha(sha: &str) -> bool {
+    is_exact_full_sha(sha) && sha.bytes().any(|b| b != b'0')
+}
+
+fn base_git_log_args(first_parent: bool) -> Vec<String> {
     let mut args = vec![
         "log".to_string(),
         "-p".into(),
@@ -976,6 +799,11 @@ fn log_args(req: &Request, limit: usize, merges: &str, first_parent: bool) -> Ve
         args.push("-m".into());
         args.push("--first-parent".into());
     }
+    args
+}
+
+fn log_args(req: &Request, limit: usize, merges: &str, first_parent: bool) -> Vec<String> {
+    let mut args = base_git_log_args(first_parent);
     args.push(merges.to_string());
     args.push(format!("--pretty=format:{}", git_records::GIT_LOG_PRETTY));
     args.push("-n".into());
@@ -992,22 +820,11 @@ fn log_args(req: &Request, limit: usize, merges: &str, first_parent: bool) -> Ve
     args
 }
 
-/// One commit by SHA, including a merge (`-m --first-parent` gives it a diff).
 fn read_one_commit(root: &Path, sha: &str) -> Option<GitCommit> {
-    let args = vec![
-        "log".into(),
-        "-1".into(),
-        "-p".into(),
-        "-m".into(),
-        "--first-parent".into(),
-        "--unified=0".into(),
-        "--no-color".into(),
-        "--no-ext-diff".into(),
-        "--no-textconv".into(),
-        "--no-show-signature".into(),
-        format!("--pretty=format:{}", git_records::GIT_LOG_PRETTY),
-        sha.to_string(),
-    ];
+    let mut args = base_git_log_args(true);
+    args.push("-1".into());
+    args.push(format!("--pretty=format:{}", git_records::GIT_LOG_PRETTY));
+    args.push(sha.to_string());
     let run = run_git(root, &args).ok()?;
     if run.failure.is_some() {
         return None;
@@ -1033,7 +850,7 @@ fn resolve_commit_sha(root: &Path, rev: &str) -> Option<String> {
     let sha = String::from_utf8_lossy(&run.stdout)
         .trim()
         .to_ascii_lowercase();
-    (sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())).then_some(sha)
+    is_exact_full_sha(&sha).then_some(sha)
 }
 
 fn commit_object_exists(root: &Path, sha: &str) -> bool {
@@ -1057,6 +874,20 @@ struct EdgeStats {
     patch_ids: usize,
 }
 
+impl EdgeStats {
+    fn total(&self) -> usize {
+        self.touched
+            + self.symbols
+            + self.parents
+            + self.reverts
+            + self.packages
+            + self.upstream
+            + self.cherry_picks
+            + self.fixes
+            + self.patch_ids
+    }
+}
+
 struct EdgeCtx<'a> {
     storage: &'a Arc<Storage>,
     root: &'a Path,
@@ -1064,7 +895,30 @@ struct EdgeCtx<'a> {
     dry_run: bool,
 }
 
-/// Write (or, on a preview, count) the git-recorded edges for `commits`.
+fn note_known_commit_edge(
+    ctx: &EdgeCtx<'_>,
+    known: &HashSet<&str>,
+    source: Option<&String>,
+    target_sha: &str,
+    kind: &str,
+    count: &mut usize,
+) {
+    if !known.contains(target_sha) {
+        return;
+    }
+    let target = ctx.sha_to_id.get(target_sha);
+    if target.is_some() || ctx.dry_run {
+        note_edge(
+            ctx.storage,
+            source,
+            target.map_or(target_sha, String::as_str),
+            kind,
+            ctx.dry_run,
+            count,
+        );
+    }
+}
+
 fn record_git_edges(
     ctx: &EdgeCtx<'_>,
     commits: &[GitCommit],
@@ -1118,75 +972,32 @@ fn record_git_edges(
             );
         }
         for parent in &commit.parents {
-            if !known.contains(parent.as_str()) {
-                continue;
-            }
-            let target = ctx.sha_to_id.get(parent);
-            if target.is_none() && !ctx.dry_run {
-                continue;
-            }
-            note_edge(
-                ctx.storage,
+            note_known_commit_edge(
+                ctx,
+                &known,
                 source,
-                target.map_or(parent, String::as_str),
+                parent,
                 "derived_from",
-                ctx.dry_run,
                 &mut out.parents,
             );
         }
         if let Some(reverted) = &commit.reverts {
-            if !known.contains(reverted.as_str()) {
-                continue;
-            }
-            let target = ctx.sha_to_id.get(reverted);
-            if target.is_none() && !ctx.dry_run {
-                continue;
-            }
-            note_edge(
-                ctx.storage,
-                source,
-                target.map_or(reverted, String::as_str),
-                "corrects",
-                ctx.dry_run,
-                &mut out.reverts,
-            );
+            note_known_commit_edge(ctx, &known, source, reverted, "corrects", &mut out.reverts);
         }
-        if let Some(original) = &commit.cherry_picked_from
-            && known.contains(original.as_str())
-        {
-            let target = ctx.sha_to_id.get(original);
-            if target.is_some() || ctx.dry_run {
-                note_edge(
-                    ctx.storage,
-                    source,
-                    target.map_or(original, String::as_str),
-                    "derived_from",
-                    ctx.dry_run,
-                    &mut out.cherry_picks,
-                );
-            }
+        if let Some(original) = &commit.cherry_picked_from {
+            note_known_commit_edge(
+                ctx,
+                &known,
+                source,
+                original,
+                "derived_from",
+                &mut out.cherry_picks,
+            );
         }
         for fixed in &commit.fixes {
-            if !known.contains(fixed.as_str()) {
-                continue;
-            }
-            let target = ctx.sha_to_id.get(fixed);
-            if target.is_none() && !ctx.dry_run {
-                continue;
-            }
-            note_edge(
-                ctx.storage,
-                source,
-                target.map_or(fixed, String::as_str),
-                "corrects",
-                ctx.dry_run,
-                &mut out.fixes,
-            );
+            note_known_commit_edge(ctx, &known, source, fixed, "corrects", &mut out.fixes);
         }
-        let bumps = lock_bumps_with_context(ctx.root, commit);
-        for bump in &bumps {
-            // The budget is checked between commits; one commit's lockfile
-            // churn must not run past it unexamined.
+        for bump in &lock_bumps_with_context(ctx.root, commit) {
             if !ctx.dry_run && started.elapsed() >= budget {
                 stats.stopped_by_budget = true;
                 break;
@@ -1223,30 +1034,25 @@ fn record_git_edges(
             }
         }
     }
-    record_patch_identities(ctx, commits, started, budget, stats, &mut out);
+    record_patch_identities(ctx, commits, &known, started, budget, stats, &mut out);
     out
 }
 
-/// Exact `git patch-id --stable` matches inside this page.
-///
-/// The reverse diff is `git diff SHA PARENT` (the change undone). When that
-/// id equals an older commit's forward diff, the newer commit `corrects` the
-/// older one. Two commits with the same forward id are the same change: the
-/// later `derived_from` the earlier. A commit that already carries git's
-/// revert trailer is left to that trailer. Merges and empty diffs are skipped.
+struct PatchFacts {
+    index: usize,
+    forward: String,
+    reverse: String,
+}
+
 fn record_patch_identities(
     ctx: &EdgeCtx<'_>,
     commits: &[GitCommit],
+    known: &HashSet<&str>,
     started: Instant,
     budget: Duration,
     stats: &mut Stats,
     out: &mut EdgeStats,
 ) {
-    struct PatchFacts {
-        index: usize,
-        forward: String,
-        reverse: String,
-    }
     let mut facts: Vec<PatchFacts> = Vec::new();
     for (index, commit) in commits.iter().enumerate() {
         if !ctx.dry_run && started.elapsed() >= budget {
@@ -1259,10 +1065,10 @@ fn record_patch_identities(
         let Some(parent) = commit.parents.first() else {
             continue;
         };
-        let Some(forward) = commit_patch_id(ctx.root, parent, &commit.sha) else {
-            continue;
-        };
-        let Some(reverse) = commit_patch_id(ctx.root, &commit.sha, parent) else {
+        let (Some(forward), Some(reverse)) = (
+            commit_patch_id(ctx.root, parent, &commit.sha),
+            commit_patch_id(ctx.root, &commit.sha, parent),
+        ) else {
             continue;
         };
         facts.push(PatchFacts {
@@ -1283,30 +1089,20 @@ fn record_patch_identities(
             continue;
         }
         for other in &facts {
-            if other.index == fact.index || other.forward != fact.reverse {
-                continue;
+            if other.index != fact.index
+                && other.forward == fact.reverse
+                && commit_is_newer(commits, fact.index, other.index)
+                && let Some(older) = commits.get(other.index)
+            {
+                note_known_commit_edge(
+                    ctx,
+                    known,
+                    source,
+                    &older.sha,
+                    "corrects",
+                    &mut out.patch_ids,
+                );
             }
-            if !commit_is_newer(commits, fact.index, other.index) {
-                continue;
-            }
-            let Some(older) = commits.get(other.index) else {
-                continue;
-            };
-            if !known_sha(ctx, commits, &older.sha) {
-                continue;
-            }
-            let target = ctx.sha_to_id.get(&older.sha);
-            if target.is_none() && !ctx.dry_run {
-                continue;
-            }
-            note_edge(
-                ctx.storage,
-                source,
-                target.map_or(older.sha.as_str(), String::as_str),
-                "corrects",
-                ctx.dry_run,
-                &mut out.patch_ids,
-            );
         }
     }
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1334,56 +1130,38 @@ fn record_patch_identities(
         let Some(older) = commits.get(oldest) else {
             continue;
         };
-        if !known_sha(ctx, commits, &older.sha) {
-            continue;
-        }
-        let target = ctx.sha_to_id.get(&older.sha);
-        if target.is_none() && !ctx.dry_run {
-            continue;
-        }
         for &index in group {
-            if index == oldest {
-                continue;
+            if index != oldest
+                && commit_is_newer(commits, index, oldest)
+                && let Some(commit) = commits.get(index)
+            {
+                let source = ctx.sha_to_id.get(&commit.sha);
+                if source.is_some() || ctx.dry_run {
+                    note_known_commit_edge(
+                        ctx,
+                        known,
+                        source,
+                        &older.sha,
+                        "derived_from",
+                        &mut out.patch_ids,
+                    );
+                }
             }
-            if !commit_is_newer(commits, index, oldest) {
-                continue;
-            }
-            let Some(commit) = commits.get(index) else {
-                continue;
-            };
-            let source = ctx.sha_to_id.get(&commit.sha);
-            if source.is_none() && !ctx.dry_run {
-                continue;
-            }
-            note_edge(
-                ctx.storage,
-                source,
-                target.map_or(older.sha.as_str(), String::as_str),
-                "derived_from",
-                ctx.dry_run,
-                &mut out.patch_ids,
-            );
         }
     }
-}
-
-fn known_sha(ctx: &EdgeCtx<'_>, commits: &[GitCommit], sha: &str) -> bool {
-    commits.iter().any(|commit| commit.sha == sha) || ctx.sha_to_id.contains_key(sha)
 }
 
 fn commit_is_newer(commits: &[GitCommit], newer: usize, older: usize) -> bool {
     let (Some(left), Some(right)) = (commits.get(newer), commits.get(older)) else {
         return false;
     };
-    if left.time != right.time {
-        return left.time > right.time;
+    if left.time == right.time {
+        newer < older
+    } else {
+        left.time > right.time
     }
-    newer < older
 }
 
-/// Stable patch-id of `git diff FROM TO`. `None` when the diff is empty or
-/// git cannot read it. The id is the first token; a missing commit header
-/// makes the second token zeros, which is not the id.
 fn commit_patch_id(root: &Path, from: &str, to: &str) -> Option<String> {
     check_git_arg("from", from).ok()?;
     check_git_arg("to", to).ok()?;
@@ -1448,12 +1226,9 @@ fn patch_id_of(diff: &[u8]) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let id = text.split_whitespace().next()?.to_ascii_lowercase();
-    (id.len() == 40 && id.chars().all(|c| c.is_ascii_hexdigit()) && id.chars().any(|c| c != '0'))
-        .then_some(id)
+    is_nonzero_full_sha(&id).then_some(id)
 }
 
-/// `git merge-base --is-ancestor ANCESTOR DESCENDANT`. `Ok(false)` is a clean
-/// "not an ancestor". `Err` means the objects are not available locally.
 pub fn git_is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
     check_git_arg("ancestor", ancestor)?;
     check_git_arg("descendant", descendant)?;
@@ -1479,10 +1254,8 @@ pub fn git_is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> Result<
     }
 }
 
-/// The history log is `--unified=0`, so a lockfile version line has no
-/// `name =` context. Re-read just those paths with context. No network.
 fn lock_bumps_with_context(root: &Path, commit: &GitCommit) -> Vec<git_records::LockBump> {
-    if !touches_lockfile(commit) {
+    if commit.extra_files == 0 && !commit.files.iter().any(|path| is_lock_path(path)) {
         return commit.lock_bumps.clone();
     }
     let Some(diff) = lockfile_diff(root, commit) else {
@@ -1496,25 +1269,13 @@ fn lock_bumps_with_context(root: &Path, commit: &GitCommit) -> Vec<git_records::
     }
 }
 
-fn touches_lockfile(commit: &GitCommit) -> bool {
-    commit.extra_files > 0 || commit.files.iter().any(|path| is_lock_path(path))
-}
-
 fn is_lock_path(path: &str) -> bool {
-    matches!(
-        path.rsplit(['/', '\\']).next(),
-        Some("Cargo.lock" | "uv.lock" | "poetry.lock" | "package-lock.json" | "go.sum")
-    )
+    path.rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| LOCK_FILES.contains(&name))
 }
 
 fn lockfile_diff(root: &Path, commit: &GitCommit) -> Option<String> {
-    let paths = [
-        "Cargo.lock",
-        "uv.lock",
-        "poetry.lock",
-        "package-lock.json",
-        "go.sum",
-    ];
     let mut args = vec![
         "diff".to_string(),
         "--unified=8".into(),
@@ -1522,27 +1283,22 @@ fn lockfile_diff(root: &Path, commit: &GitCommit) -> Option<String> {
         "--no-textconv".into(),
         "--no-color".into(),
     ];
+    check_git_arg("rev", &commit.sha).ok()?;
     if let Some(parent) = commit.parents.first() {
         check_git_arg("parent", parent).ok()?;
-        check_git_arg("rev", &commit.sha).ok()?;
         args.push(parent.clone());
-        args.push(commit.sha.clone());
     } else {
-        check_git_arg("rev", &commit.sha).ok()?;
         args.push(format!("{}^", commit.sha));
-        args.push(commit.sha.clone());
     }
+    args.push(commit.sha.clone());
     args.push("--".into());
-    args.extend(paths.into_iter().map(str::to_string));
+    args.extend(LOCK_FILES.into_iter().map(str::to_string));
     let run = run_git(root, &args).ok()?;
-    if run.failure.is_some() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&run.stdout).into_owned())
+    run.failure
+        .is_none()
+        .then(|| String::from_utf8_lossy(&run.stdout).into_owned())
 }
 
-/// `upstream:<oldsha>..<newsha>` when both published commits are already in
-/// the local tree. A missing file skips the edge; it is never fetched.
 fn upstream_range(root: &Path, commit: &GitCommit, bump: &git_records::LockBump) -> Option<String> {
     let parent = commit.parents.first()?;
     let new_sha = published_sha(root, &commit.sha, bump, &bump.new_version)?;
@@ -1556,35 +1312,32 @@ fn published_sha(
     bump: &git_records::LockBump,
     version: &str,
 ) -> Option<String> {
-    let path = match bump.ecosystem.as_str() {
-        "cargo" => format!("vendor/{}-{version}/.cargo_vcs_info.json", bump.package),
-        "npm" => format!("node_modules/{}/package.json", bump.package),
+    let (path, key) = match bump.ecosystem.as_str() {
+        "cargo" => (
+            format!("vendor/{}-{version}/.cargo_vcs_info.json", bump.package),
+            "sha1",
+        ),
+        "npm" => (
+            format!("node_modules/{}/package.json", bump.package),
+            "gitHead",
+        ),
         _ => return None,
     };
     if path.starts_with('-') || path.contains('\0') {
         return None;
     }
     let text = git_show_path(root, rev, &path)?;
-    match bump.ecosystem.as_str() {
-        "cargo" => json_sha(&text, "sha1"),
-        "npm" => json_sha(&text, "gitHead"),
-        _ => None,
-    }
-}
-
-fn json_sha(text: &str, key: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(text).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
     let sha = value.get(key)?.as_str()?.to_ascii_lowercase();
-    (sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())).then_some(sha)
+    is_exact_full_sha(&sha).then_some(sha)
 }
 
 fn git_show_path(root: &Path, rev: &str, path: &str) -> Option<String> {
     check_git_arg("rev", rev).ok()?;
     let run = run_git(root, &["show".into(), format!("{rev}:{path}")]).ok()?;
-    if run.failure.is_some() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&run.stdout).into_owned())
+    run.failure
+        .is_none()
+        .then(|| String::from_utf8_lossy(&run.stdout).into_owned())
 }
 
 fn note_edge(
@@ -1599,7 +1352,14 @@ fn note_edge(
         *count += 1;
         return;
     };
-    if edge_recorded(storage, source, target, kind) {
+    let already = storage
+        .get_connections_for_memory(source)
+        .is_ok_and(|edges| {
+            edges
+                .iter()
+                .any(|e| e.source_id == *source && e.target_id == target && e.link_type == kind)
+        });
+    if already {
         return;
     }
     if dry_run {
@@ -1623,19 +1383,6 @@ fn note_edge(
     }
 }
 
-fn edge_recorded(storage: &Arc<Storage>, source: &str, target: &str, kind: &str) -> bool {
-    storage
-        .get_connections_for_memory(source)
-        .is_ok_and(|edges| {
-            edges.iter().any(|edge| {
-                edge.source_id == source && edge.target_id == target && edge.link_type == kind
-            })
-        })
-}
-
-/// Commits in `git rev-list --first-parent GOOD..BAD` (GOOD exclusive, BAD
-/// inclusive). Both ends are resolved to full SHAs. Missing objects are an
-/// error; nothing is fetched.
 pub struct FirstParentRange {
     pub good: String,
     pub bad: String,
@@ -1667,18 +1414,22 @@ pub fn first_parent_rev_list(
             root.display()
         )
     })?;
-    let spec = format!("{good_sha}..{bad_sha}");
-    let run = run_git(root, &["rev-list".into(), "--first-parent".into(), spec])?;
+    let run = run_git(
+        root,
+        &[
+            "rev-list".into(),
+            "--first-parent".into(),
+            format!("{good_sha}..{bad_sha}"),
+        ],
+    )?;
     if let Some(failure) = run.failure {
         return Err(format!("git rev-list --first-parent failed: {failure}"));
     }
-    let mut shas = HashSet::new();
-    for line in String::from_utf8_lossy(&run.stdout).lines() {
-        let sha = line.trim().to_ascii_lowercase();
-        if sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
-            shas.insert(sha);
-        }
-    }
+    let shas = String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|s| is_exact_full_sha(s))
+        .collect();
     Ok(FirstParentRange {
         good: good_sha,
         bad: bad_sha,
@@ -1686,8 +1437,6 @@ pub fn first_parent_rev_list(
     })
 }
 
-/// Blame one line at `rev` in `root`. `Ok(None)` is an unresolvable line, not
-/// a git failure the caller should guess past. The SHA is the porcelain header.
 pub fn blame_line(root: &Path, rev: &str, path: &str, line: u32) -> Result<Option<String>, String> {
     if line == 0 || path.is_empty() {
         return Ok(None);
@@ -1710,35 +1459,22 @@ pub fn blame_line(root: &Path, rev: &str, path: &str, line: u32) -> Result<Optio
         return Ok(None);
     }
     let text = String::from_utf8_lossy(&run.stdout);
-    let Some(sha) = text.split_whitespace().next() else {
+    let Some(sha) = text
+        .split_whitespace()
+        .next()
+        .map(str::to_ascii_lowercase)
+        .filter(|s| is_nonzero_full_sha(s))
+    else {
         return Ok(None);
     };
-    let sha = sha.to_ascii_lowercase();
-    if sha.len() == 40
-        && sha.chars().all(|c| c.is_ascii_hexdigit())
-        && sha.chars().any(|c| c != '0')
-    {
-        Ok(Some(sha))
-    } else {
-        Ok(None)
-    }
+    Ok(Some(sha))
 }
 
-/// What a git run produced. A non-zero exit is `failure` (stderr), not an
-/// error: git may have written whole commits before it died.
 struct GitRun {
     stdout: Vec<u8>,
     failure: Option<String>,
 }
 
-/// Run git in `root`, local-only, bounded in time and output size, never
-/// prompting. `Err` is for failing to run git at all, a timeout, or output
-/// over the cap.
-///
-/// The checkout may be untrusted, and its `.git/config` can name programs for
-/// git to run. Settings given with `-c` win over that file, so the ones that
-/// would run a program on a read are pinned off here: `log.showSignature`
-/// (which runs `gpg.program`) and `core.fsmonitor` (a hook command).
 fn run_git(root: &Path, args: &[String]) -> Result<GitRun, String> {
     let mut child = Command::new("git")
         .arg("-C")
@@ -1755,7 +1491,6 @@ fn run_git(root: &Path, args: &[String]) -> Result<GitRun, String> {
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        // a partial clone must not fetch missing objects from its remote
         .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1793,7 +1528,7 @@ fn run_git(root: &Path, args: &[String]) -> Result<GitRun, String> {
             ));
         }
     };
-    if out.len() as u64 > MAX_GIT_OUTPUT {
+    if u64::try_from(out.len()).unwrap_or(u64::MAX) > MAX_GIT_OUTPUT {
         let _ = child.kill();
         let _ = child.wait();
         return Err(format!(
@@ -1811,10 +1546,6 @@ fn run_git(root: &Path, args: &[String]) -> Result<GitRun, String> {
     })
 }
 
-/// Refuse a `root` that is not the top of a working tree. git reports history
-/// paths relative to the top, while anchors resolve against `root`, so from a
-/// subdirectory every anchor would name the wrong file (in a monorepo, often a
-/// file that exists). A bare repository has no files at all.
 fn check_top_of_work_tree(root: &Path) -> Result<(), String> {
     let run = run_git(root, &["rev-parse".into(), "--show-toplevel".into()])?;
     if let Some(stderr) = run.failure {
@@ -1845,9 +1576,6 @@ fn check_top_of_work_tree(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-const PARTIAL_CLONE_HINT: &str = "Git could not read objects this repository does not have on disk. A partial (blobless) clone keeps only some file contents locally, and this tool never fetches. Fetch the history first (for example `git -C <repo> backfill`, or `git -C <repo> fetch --refetch`), or clone without --filter, then ingest again: the commits already recorded are skipped.";
-
-/// A git failure in one line, with the common causes named.
 fn git_failure(stderr: &str) -> String {
     let first = stderr
         .lines()
@@ -1879,12 +1607,10 @@ fn git_failure(stderr: &str) -> String {
     }
 }
 
-/// The anchors one commit's record keeps, and what was left out and why.
 struct Captured {
     anchors: Vec<CodeAnchor>,
     not_in_checkout: usize,
     outside_checkout: usize,
-    /// Captured but not kept: unverifiable beside a verifiable anchor.
     dropped_unverifiable: usize,
     truncated: bool,
 }
@@ -1896,10 +1622,7 @@ enum Presence {
     Outside,
 }
 
-/// Capture the anchors a commit's record keeps. `node_id` is stamped on each;
-/// pass an empty id when the node does not exist yet and bind it later.
 fn capture_anchors(commit: &GitCommit, root: &Path, node_id: &str) -> Captured {
-    // every touched file, looked at once
     let presence: HashMap<&str, Presence> = commit
         .files
         .iter()
@@ -1909,17 +1632,14 @@ fn capture_anchors(commit: &GitCommit, root: &Path, node_id: &str) -> Captured {
 
     let mut drafts: Vec<AnchorDraft> = Vec::new();
     let mut anchored_with_symbol: HashSet<&str> = HashSet::new();
-    // `<file>/<symbol>`: the symbol is one identifier, so the last `/` splits it
     for qualified in &commit.symbols {
-        let Some((file, symbol)) = qualified.rsplit_once('/') else {
-            continue;
-        };
-        if present(file) {
+        if let Some((file, symbol)) = qualified.rsplit_once('/')
+            && present(file)
+        {
             drafts.push(AnchorDraft::new(file).with_symbol(symbol));
             anchored_with_symbol.insert(file);
         }
     }
-    // a file with no symbol is anchored by path, so its removal still shows
     for file in &commit.files {
         if !anchored_with_symbol.contains(file.as_str()) && present(file) {
             drafts.push(AnchorDraft::new(file.as_str()));
@@ -1930,9 +1650,7 @@ fn capture_anchors(commit: &GitCommit, root: &Path, node_id: &str) -> Captured {
         .iter()
         .map(|draft| capture_anchor(node_id, root, draft))
         .collect();
-    // Hashed from the tree a moment ago, so it matches the tree: say so, and
-    // the first `verify` has no verdict to write for it.
-    for anchor in anchors.iter_mut().filter(|anchor| anchor.is_verifiable()) {
+    for anchor in anchors.iter_mut().filter(|a| a.is_verifiable()) {
         anchor.last_status = Some(AnchorStatus::Verified);
         anchor.last_verified_at = Some(anchor.captured_at);
     }
@@ -1955,8 +1673,6 @@ fn capture_anchors(commit: &GitCommit, root: &Path, node_id: &str) -> Captured {
     }
 }
 
-/// Is `file` a regular file inside the canonical checkout `root`? A path that
-/// resolves outside it (a symlink, `..`) is never read.
 fn presence_of(root: &Path, file: &str) -> Presence {
     let relative = Path::new(file);
     if relative.is_absolute()
@@ -1977,14 +1693,13 @@ fn presence_of(root: &Path, file: &str) -> Presence {
 }
 
 fn trimmed(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| !value.is_empty())
+    value.map(str::trim).filter(|v| !v.is_empty())
 }
 
 fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
+    sha.get(..12).unwrap_or(sha)
 }
 
-/// A codebase or scope name: visible text the log accepts.
 fn check_label(name: &str, value: &str) -> Result<(), String> {
     if value.trim().is_empty() || value.len() > MAX_ARG_LEN || value.chars().any(char::is_control) {
         return Err(format!(
@@ -1994,7 +1709,6 @@ fn check_label(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A value handed to git: no option injection, no control characters.
 fn check_git_arg(name: &str, value: &str) -> Result<(), String> {
     let value = value.trim();
     if value.is_empty() {

@@ -1,42 +1,45 @@
-//! Commit receipts: the facts a commit receipt must carry, read from git.
-//!
-//! One source for three callers: the Reflex Stop invariant (an agent's
-//! receipt must name these facts), `vestige hook post-commit` (writes the
-//! machine receipt into Strata on every commit), and `vestige hook
-//! pre-commit` (secret scan, open stops, witness for the staged tree).
-//! Everything is read from git plumbing. No word lists, no LLM.
+//! Commit receipts: deterministic commit facts, pre-commit gates, and post-commit Strata receipts read from git plumbing.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// Tag on every machine-written receipt. An agent's own receipt does not
-/// carry it, so the Stop invariant can tell the two apart.
 pub const AUTO_TAG: &str = "commit-receipt-auto";
-/// Tag on every commit receipt, machine or agent.
 pub const RECEIPT_TAG: &str = "commit-receipt";
-/// Largest number of files a receipt is required to name.
 pub const MAX_FILES: usize = 64;
 
-/// Changed line ranges of one file, from `git diff -U0` (new side).
+const HOOK_MARK: &str = "# vestige-git-hook v1";
+const DIFF_CACHED_FLAGS: &[&str] = &[
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.noprefix=false",
+    "diff",
+    "--cached",
+    "--no-ext-diff",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileRanges {
     pub path: String,
-    /// Inclusive `(start, end)` on the new side. A pure deletion is `(n, n-1)`
-    /// and prints as `n-0`.
     pub ranges: Vec<(u32, u32)>,
 }
 
-/// What git says about one commit.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CommitFacts {
     pub sha: String,
     pub parents: Vec<String>,
-    /// `None` on a detached HEAD.
     pub branch: Option<String>,
     pub author: String,
     pub subject: String,
     pub files: Vec<FileRanges>,
+}
+
+fn prefix_str(s: &str, max: usize) -> &str {
+    s.get(..s.len().min(max)).unwrap_or(s)
 }
 
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
@@ -68,11 +71,9 @@ pub fn parse_unified_zero(diff: &str) -> Vec<FileRanges> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("+++ ") {
-            let path = match rest.strip_prefix("b/") {
-                Some(p) => p.to_string(),
-                // Deleted file: the new side is /dev/null.
-                None => minus_path.clone().unwrap_or_default(),
-            };
+            let path = rest
+                .strip_prefix("b/")
+                .map_or_else(|| minus_path.clone().unwrap_or_default(), str::to_string);
             if !path.is_empty() {
                 files.push(FileRanges {
                     path,
@@ -81,13 +82,12 @@ pub fn parse_unified_zero(diff: &str) -> Vec<FileRanges> {
             }
             continue;
         }
-        let Some(rest) = line.strip_prefix("@@ ") else {
+        let Some(spec) = line
+            .strip_prefix("@@ ")
+            .and_then(|rest| rest.split_whitespace().find_map(|w| w.strip_prefix('+')))
+        else {
             continue;
         };
-        let Some(plus) = rest.split_whitespace().find(|w| w.starts_with('+')) else {
-            continue;
-        };
-        let spec = &plus[1..];
         let (start, count) = match spec.split_once(',') {
             Some((a, b)) => (a.parse::<u32>().ok(), b.parse::<u32>().ok()),
             None => (spec.parse::<u32>().ok(), Some(1)),
@@ -107,13 +107,11 @@ pub fn read(repo: &Path, rev: &str) -> Option<CommitFacts> {
     let sha = ids.next().filter(|s| is_hex(s))?;
     let parents: Vec<String> = ids.filter(|s| is_hex(s)).collect();
     let head = git(repo, &["rev-parse", "HEAD"]).unwrap_or_default();
-    let branch = if head.trim() == sha {
-        git(repo, &["symbolic-ref", "--short", "-q", "HEAD"])
-            .map(|b| b.trim().to_string())
-            .filter(|b| !b.is_empty())
-    } else {
-        None
-    };
+    let branch = (head.trim() == sha)
+        .then(|| git(repo, &["symbolic-ref", "--short", "-q", "HEAD"]))
+        .flatten()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
     let meta = git(repo, &["show", "-s", "--format=%an <%ae>%n%s", &sha])?;
     let mut meta = meta.lines();
     let author = meta.next().unwrap_or("").trim().to_string();
@@ -141,8 +139,6 @@ pub fn read(repo: &Path, rev: &str) -> Option<CommitFacts> {
     })
 }
 
-/// Ranges written right after `path:` in a receipt, as `12-30,41,50-52`.
-/// A bare number `n` is the one-line range `n-n`.
 fn listed_ranges(text: &str, path: &str) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     if path.is_empty() {
@@ -150,9 +146,14 @@ fn listed_ranges(text: &str, path: &str) -> Vec<(u32, u32)> {
     }
     let key = format!("{path}:");
     let mut from = 0;
-    while let Some(i) = text[from..].find(&key) {
+    while let Some(sub) = text.get(from..) {
+        let Some(i) = sub.find(&key) else {
+            break;
+        };
         let start = from + i + key.len();
-        let list: String = text[start..]
+        let list: String = text
+            .get(start..)
+            .unwrap_or("")
             .chars()
             .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == ',')
             .collect();
@@ -177,8 +178,6 @@ fn contains_ci(hay: &str, needle: &str) -> bool {
             .contains(&needle.to_ascii_lowercase())
 }
 
-/// Process-cached non-secret `rustc` semantic version (e.g. `1.86.0`) for OOM-RL II
-/// environment-drift anchors on commit receipts. Never reads or stores secret values.
 fn cached_rustc_version() -> Option<&'static str> {
     static VER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     VER.get_or_init(|| {
@@ -192,7 +191,6 @@ fn cached_rustc_version() -> Option<&'static str> {
             return None;
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        // `rustc 1.86.0 (hash date)` -> `1.86.0`
         let ver = text.split_whitespace().nth(1)?;
         (!ver.is_empty()
             && ver
@@ -203,9 +201,6 @@ fn cached_rustc_version() -> Option<&'static str> {
     .as_deref()
 }
 
-/// Deterministic actor provenance tag distinguishing automated agent sessions from
-/// manual human git commits (`actor:agent-mcp` vs `actor:human-git`). Checks only
-/// presence of non-secret session marker env vars — never stores values.
 fn detect_actor_tag() -> &'static str {
     // hardcode-scan: protocol (standard agent session marker env-var names for actor provenance)
     const AGENT_SESSION_VARS: &[&str] = &[
@@ -226,10 +221,9 @@ fn detect_actor_tag() -> &'static str {
 
 impl CommitFacts {
     pub fn short(&self) -> &str {
-        &self.sha[..self.sha.len().min(12)]
+        prefix_str(&self.sha, 12)
     }
 
-    /// `path:12-30,41-41` per file.
     pub fn file_lines(&self) -> Vec<String> {
         self.files
             .iter()
@@ -245,18 +239,14 @@ impl CommitFacts {
             .collect()
     }
 
-    /// The facts a receipt `text` leaves out. A receipt names the full SHA,
-    /// each parent (7+ hex prefix), the branch, the author, every changed
-    /// file (up to [`MAX_FILES`]) with its `git diff -U0` ranges, and every
-    /// gate command `gates` lists.
     pub fn missing_in(&self, text: &str, gates: &[String]) -> Vec<String> {
         let mut missing = Vec::new();
         if !contains_ci(text, &self.sha) {
             missing.push(format!("SHA {}", self.sha));
         }
         for p in &self.parents {
-            if !contains_ci(text, &p[..p.len().min(7)]) {
-                missing.push(format!("parent {}", &p[..p.len().min(12)]));
+            if !contains_ci(text, prefix_str(p, 7)) {
+                missing.push(format!("parent {}", prefix_str(p, 12)));
             }
         }
         if let Some(b) = &self.branch
@@ -273,9 +263,6 @@ impl CommitFacts {
         if !name.is_empty() && !text.contains(name) {
             missing.push(format!("author {name}"));
         }
-        // Each file with its `git diff -U0` ranges: the path and every
-        // `start-end` must appear. A one-line range may also be written as
-        // its single line number in the file's own list (`a.txt:2`).
         for (f, line) in self.files.iter().zip(self.file_lines()).take(MAX_FILES) {
             let listed = listed_ranges(text, &f.path);
             let ranged = f
@@ -294,12 +281,10 @@ impl CommitFacts {
         missing
     }
 
-    /// Tags for a receipt: `commit:<sha>`, its short form, the branch, non-secret
-    /// environment fingerprints (`env:os:...`, `env:rustc:...`), and signed actor provenance.
     pub fn tags(&self, auto: bool) -> Vec<String> {
         let mut tags = vec![
             format!("commit:{}", self.sha),
-            format!("commit:{}", &self.sha[..self.sha.len().min(7)]),
+            format!("commit:{}", prefix_str(&self.sha, 7)),
             RECEIPT_TAG.to_string(),
         ];
         if auto {
@@ -320,8 +305,6 @@ impl CommitFacts {
         tags
     }
 
-    /// The machine receipt body. `gate_output` is what the caller captured
-    /// (a post-commit hook has none unless the owner points it at a file).
     pub fn receipt_text(&self, gate_output: Option<&str>) -> String {
         let parents = if self.parents.is_empty() {
             "none (root commit)".to_string()
@@ -337,10 +320,9 @@ impl CommitFacts {
             );
         format!(
             "COMMIT RECEIPT, written by the Vestige post-commit hook.\n\
-             SHA: {}\nParent(s): {}\nBranch: {}\nAuthor: {}\nSubject: {}\n\
-             Files (git diff -U0 new-side ranges):\n{}\nGate output: {}",
+             SHA: {}\nParent(s): {parents}\nBranch: {}\nAuthor: {}\nSubject: {}\n\
+             Files (git diff -U0 new-side ranges):\n{}\nGate output: {gates}",
             self.sha,
-            parents,
             self.branch.as_deref().unwrap_or("(detached HEAD)"),
             self.author,
             self.subject,
@@ -349,31 +331,15 @@ impl CommitFacts {
                 .map(|l| format!("- {l}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            gates,
         )
     }
 }
 
-/// Added lines of the staged change, per file, for the pre-commit secret
-/// scan. Lines are returned as written; callers never print them.
+/// Added lines of the staged change, per file, for the pre-commit secret scan.
 pub fn staged_added_lines(repo: &Path) -> Vec<(String, String)> {
-    let diff = git(
-        repo,
-        &[
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.noprefix=false",
-            "diff",
-            "--cached",
-            "-U0",
-            "--no-ext-diff",
-            "--no-color",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-        ],
-    )
-    .unwrap_or_default();
+    let mut args = DIFF_CACHED_FLAGS.to_vec();
+    args.push("-U0");
+    let diff = git(repo, &args).unwrap_or_default();
     let mut out: Vec<(String, String)> = Vec::new();
     let mut current = String::new();
     for line in diff.lines() {
@@ -381,21 +347,21 @@ pub fn staged_added_lines(repo: &Path) -> Vec<(String, String)> {
             current = rest.strip_prefix("b/").unwrap_or("").to_string();
             continue;
         }
-        if line.starts_with('+') && !current.is_empty() {
+        if let Some(added) = line.strip_prefix('+')
+            && !current.is_empty()
+        {
             match out.last_mut() {
                 Some((p, body)) if *p == current => {
-                    body.push_str(&line[1..]);
+                    body.push_str(added);
                     body.push('\n');
                 }
-                _ => out.push((current.clone(), format!("{}\n", &line[1..]))),
+                _ => out.push((current.clone(), format!("{added}\n"))),
             }
         }
     }
     out
 }
 
-/// Where a git hook reads and writes: the server that owns the store, or the
-/// log opened in this process when no server holds it.
 pub enum ReceiptStore {
     Owner(std::path::PathBuf),
     Local(std::sync::Arc<vestige_core::Storage>),
@@ -422,7 +388,6 @@ fn collect_ids(v: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 impl ReceiptStore {
-    /// Save one memory through the same gate `remember` uses.
     pub fn remember(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
         match self {
             ReceiptStore::Owner(dir) => {
@@ -446,7 +411,6 @@ impl ReceiptStore {
         }
     }
 
-    /// Ids of the memories carrying an exact tag.
     pub fn tag_ids(&self, tag: &str) -> Vec<String> {
         match self {
             ReceiptStore::Owner(dir) => {
@@ -462,16 +426,14 @@ impl ReceiptStore {
     }
 }
 
-fn head_tree_oid(repo: &Path) -> Option<String> {
-    git(repo, &["rev-parse", "HEAD^{tree}"])
+fn git_hex_rev(repo: &Path, args: &[&str]) -> Option<String> {
+    git(repo, args)
         .map(|t| t.trim().to_string())
         .filter(|t| is_hex(t))
 }
 
-/// Look up any signed Reflex test witness memories already recorded for the
-/// committed tree (`tree-<oid>`), returning `(summary, witness_ids)`.
 fn tree_witness_fallback(store: &ReceiptStore, repo: &Path) -> (Option<String>, Vec<String>) {
-    let Some(tree) = head_tree_oid(repo) else {
+    let Some(tree) = git_hex_rev(repo, &["rev-parse", "HEAD^{tree}"]) else {
         return (None, Vec::new());
     };
     let mut ids = store.tag_ids(&format!("tree-{tree}"));
@@ -480,7 +442,7 @@ fn tree_witness_fallback(store: &ReceiptStore, repo: &Path) -> (Option<String>, 
     if ids.is_empty() {
         return (None, Vec::new());
     }
-    let short_tree = &tree[..tree.len().min(12)];
+    let short_tree = prefix_str(&tree, 12);
     let listed: Vec<&str> = ids.iter().take(6).map(String::as_str).collect();
     let summary = format!(
         "witnessed on tree {short_tree}: {} signed Reflex test witness(es) [{}]",
@@ -490,7 +452,6 @@ fn tree_witness_fallback(store: &ReceiptStore, repo: &Path) -> (Option<String>, 
     (Some(summary), ids)
 }
 
-/// `vestige hook post-commit`: write the machine commit receipt into Strata.
 pub fn post_commit(
     store: &ReceiptStore,
     repo: &Path,
@@ -510,15 +471,15 @@ pub fn post_commit(
         "repo_path": repo.display().to_string(),
         "files": file_paths,
     });
-    if !witness_ids.is_empty() {
+    if !witness_ids.is_empty()
+        && let Some(obj) = args.as_object_mut()
+    {
         let links: Vec<serde_json::Value> = witness_ids
             .iter()
             .take(8)
             .map(|wid| serde_json::json!({ "kind": "derived_from", "to": wid }))
             .collect();
-        if let Some(obj) = args.as_object_mut() {
-            obj.insert("links".to_string(), serde_json::Value::Array(links));
-        }
+        obj.insert("links".to_string(), serde_json::Value::Array(links));
     }
     let value = store.remember(args)?;
     let mut ids = Vec::new();
@@ -530,8 +491,6 @@ pub fn post_commit(
     Ok((facts, id))
 }
 
-/// Open Operator STOPs for this repository: a STOP whose action has no
-/// later ALLOW in the receipts window.
 pub fn open_stops(repo: &Path, window: &str) -> Vec<String> {
     let cwd = repo.display().to_string();
     let out = match crate::tools::precedent::execute_wide(
@@ -550,17 +509,13 @@ pub fn open_stops(repo: &Path, window: &str) -> Vec<String> {
         .and_then(serde_json::Value::as_array)
         .cloned()
         .unwrap_or_default();
-    // Items arrive newest first. The newest decision per action wins.
     let mut seen: Vec<String> = Vec::new();
     let mut open = Vec::new();
     for item in items {
         let key = item
             .get("action_digest")
+            .or_else(|| item.get("action_preview"))
             .and_then(serde_json::Value::as_str)
-            .or_else(|| {
-                item.get("action_preview")
-                    .and_then(serde_json::Value::as_str)
-            })
             .unwrap_or("")
             .to_string();
         if key.is_empty() || seen.contains(&key) {
@@ -578,21 +533,13 @@ pub fn open_stops(repo: &Path, window: &str) -> Vec<String> {
                 .unwrap_or("");
             open.push(format!(
                 "{rule} (recall handle op-receipt-{})",
-                &digest[..digest.len().min(16)]
+                prefix_str(digest, 16)
             ));
         }
     }
     open
 }
 
-fn staged_tree(repo: &Path) -> Option<String> {
-    git(repo, &["write-tree"])
-        .map(|t| t.trim().to_string())
-        .filter(|t| is_hex(t))
-}
-
-/// `vestige hook pre-commit`: every reason the staged change may not land.
-/// Secret findings name the pattern and file only, never the value.
 pub fn pre_commit(
     store: Option<&ReceiptStore>,
     data_dir: &Path,
@@ -614,21 +561,8 @@ pub fn pre_commit(
     for stop in open_stops(repo, window) {
         problems.push(format!("open Operator stop: {stop}"));
     }
-    if let Some(staged_diff) = git(
-        repo,
-        &[
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.noprefix=false",
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-color",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-        ],
-    ) && !staged_diff.trim().is_empty()
+    if let Some(staged_diff) = git(repo, DIFF_CACHED_FLAGS)
+        && !staged_diff.trim().is_empty()
     {
         let (_, zombies) =
             crate::tools::causal_frontier::git_native_zombie_matches(repo, &staged_diff);
@@ -641,16 +575,16 @@ pub fn pre_commit(
                 .get("reverted_by_commit")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("?");
-            let short_rev = &rev[..rev.len().min(8)];
-            let short_by = &by[..by.len().min(8)];
             problems.push(format!(
-                "zombie regression: staged diff matches canonical git patch-id of reverted commit {short_rev} (reverted by {short_by})"
+                "zombie regression: staged diff matches canonical git patch-id of reverted commit {} (reverted by {})",
+                prefix_str(rev, 8),
+                prefix_str(by, 8)
             ));
         }
     }
     let cfg = crate::tools::reflex::config_for(data_dir, Some(repo));
     if !cfg.commands.is_empty() {
-        let tree = staged_tree(repo);
+        let tree = git_hex_rev(repo, &["write-tree"]);
         let witnessed = match (store, tree.as_deref()) {
             (Some(store), Some(t)) => !store.tag_ids(&format!("tree-{t}")).is_empty(),
             _ => false,
@@ -666,8 +600,6 @@ pub fn pre_commit(
     problems
 }
 
-const HOOK_MARK: &str = "# vestige-git-hook v1";
-
 fn is_rfc822_git_trailer(line: &str) -> bool {
     let Some((key, val)) = line.split_once(':') else {
         return false;
@@ -678,7 +610,6 @@ fn is_rfc822_git_trailer(line: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// Validate that every commit message explains what changed and why.
 pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
     let Ok(raw) = std::fs::read_to_string(msg_file) else {
         return vec![format!(
@@ -692,10 +623,9 @@ pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
         if t.starts_with("# ------------------------ >8 ------------------------") {
             break;
         }
-        if t.is_empty() || t.starts_with('#') {
-            continue;
+        if !t.is_empty() && !t.starts_with('#') {
+            trimmed_lines.push(t);
         }
-        trimmed_lines.push(t);
     }
     while trimmed_lines.len() > 1
         && trimmed_lines
@@ -753,15 +683,12 @@ pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
 fn hook_script(kind: &str, exe: &Path) -> String {
     let exe = exe.display().to_string().replace('\'', "'\\''");
     let tail = match kind {
-        // Fail closed: a commit cannot land without Vestige checking it.
         "pre-commit" => {
             "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige pre-commit: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\" hook pre-commit --repo \"$(git rev-parse --show-toplevel)\"\n"
         }
-        // Fail closed: every commit or patch must carry an explanatory message.
         "commit-msg" | "applypatch-msg" => {
             "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige commit-msg: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\" hook commit-msg --file \"$1\" --repo \"$(git rev-parse --show-toplevel)\"\n"
         }
-        // Post-commit and post-rewrite record receipts for the new HEAD without undoing git history.
         _ => {
             "[ -x \"$VESTIGE_BIN\" ] || exit 0\n\"$VESTIGE_BIN\" hook post-commit --repo \"$(git rev-parse --show-toplevel)\" || true\n"
         }
@@ -771,10 +698,6 @@ fn hook_script(kind: &str, exe: &Path) -> String {
     )
 }
 
-/// Install `pre-commit` and `post-commit` into the repository's hooks
-/// directory (`core.hooksPath` respected). A foreign hook is kept unless
-/// `force`, which moves it to `<name>.pre-vestige`. Installing twice is a
-/// no-op.
 pub fn install_git_hooks(repo: &Path, exe: &Path, force: bool) -> Result<Vec<String>, String> {
     let hooks = git(repo, &["rev-parse", "--git-path", "hooks"])
         .map(|p| p.trim().to_string())

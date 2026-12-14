@@ -1,99 +1,75 @@
-//! FSRS-6 Scheduler
-//!
-//! High-level scheduler that manages review state and produces
-//! optimal scheduling decisions.
+//! High-level FSRS-6 review scheduler and state transitions.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::algorithm::{
-    DEFAULT_RETENTION, FSRS6_WEIGHTS, MAX_STABILITY, apply_sentiment_boost, fuzz_interval,
-    initial_difficulty_with_weights, initial_stability_with_weights, next_difficulty_with_weights,
+    DEFAULT_RETENTION, FSRS6_WEIGHTS, MAX_STABILITY, MAX_STABILITY_DAYS, apply_sentiment_boost,
+    fuzz_interval, initial_difficulty, initial_difficulty_with_weights, initial_stability,
+    initial_stability_with_weights, next_difficulty_with_weights,
     next_forget_stability_with_weights, next_interval_with_decay,
     next_recall_stability_with_weights, retrievability_with_decay, same_day_stability_with_weights,
 };
 
-// ============================================================================
-// TYPES
-// ============================================================================
-
-/// Review ratings (1-4 scale)
+/// Review ratings (1-4 scale).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Rating {
-    /// Complete failure to recall
     Again = 1,
-    /// Recalled with significant difficulty
     Hard = 2,
-    /// Recalled with some effort
     Good = 3,
-    /// Instant, effortless recall
     Easy = 4,
 }
 
 impl Rating {
-    /// Convert to i32
     pub fn as_i32(&self) -> i32 {
         *self as i32
     }
 
-    /// Create from i32
     pub fn from_i32(value: i32) -> Option<Self> {
         match value {
-            1 => Some(Rating::Again),
-            2 => Some(Rating::Hard),
-            3 => Some(Rating::Good),
-            4 => Some(Rating::Easy),
+            1 => Some(Self::Again),
+            2 => Some(Self::Hard),
+            3 => Some(Self::Good),
+            4 => Some(Self::Easy),
             _ => None,
         }
     }
 
-    /// Get 0-indexed position (for accessing weights array)
     pub fn as_index(&self) -> usize {
         (*self as usize) - 1
     }
 }
 
-/// Learning states in the FSRS state machine
+/// Learning states in the FSRS state machine.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LearningState {
-    /// Never reviewed
     #[default]
     New,
-    /// In initial learning phase
     Learning,
-    /// Graduated to review phase
     Review,
-    /// Failed review, relearning
     Relearning,
 }
 
-/// FSRS-6 card state
+/// FSRS-6 card state.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FSRSState {
-    /// Memory difficulty (1.0 to 10.0)
     pub difficulty: f64,
-    /// Memory stability in days
     pub stability: f64,
-    /// Current learning state
     pub state: LearningState,
-    /// Number of successful reviews
     pub reps: i32,
-    /// Number of lapses
     pub lapses: i32,
-    /// Last review timestamp
     pub last_review: DateTime<Utc>,
-    /// Days until next review
     pub scheduled_days: i32,
 }
 
 impl Default for FSRSState {
     fn default() -> Self {
         Self {
-            difficulty: super::algorithm::initial_difficulty(Rating::Good),
-            stability: super::algorithm::initial_stability(Rating::Good),
+            difficulty: initial_difficulty(Rating::Good),
+            stability: initial_stability(Rating::Good),
             state: LearningState::New,
             reps: 0,
             lapses: 0,
@@ -103,72 +79,49 @@ impl Default for FSRSState {
     }
 }
 
-/// Result of a review operation
+/// Result of a review operation.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewResult {
-    /// Updated state after review
     pub state: FSRSState,
-    /// Current retrievability before review
     pub retrievability: f64,
-    /// Scheduled interval in days
     pub interval: i32,
-    /// Whether this was a lapse (forgotten after learning)
     pub is_lapse: bool,
 }
 
-/// Preview results for all grades
+/// Preview results across all four ratings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewResults {
-    /// Result if rated Again
     pub again: ReviewResult,
-    /// Result if rated Hard
     pub hard: ReviewResult,
-    /// Result if rated Good
     pub good: ReviewResult,
-    /// Result if rated Easy
     pub easy: ReviewResult,
 }
 
-/// User-personalizable FSRS parameters
+/// User-personalizable FSRS parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FSRSParameters {
-    /// FSRS-6 weights (21 parameters)
     pub weights: [f64; 21],
-    /// Target retention rate (default 0.9)
     pub desired_retention: f64,
-    /// Maximum interval in days
     pub max_interval: i32,
-    /// Enable interval fuzzing
     pub enable_fuzz: bool,
 }
 
 impl Default for FSRSParameters {
     fn default() -> Self {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "MAX_STABILITY (36500.0) fits cleanly in i32"
-        )]
-        let max_interval = MAX_STABILITY as i32;
         Self {
             weights: FSRS6_WEIGHTS,
             desired_retention: DEFAULT_RETENTION,
-            max_interval,
+            max_interval: MAX_STABILITY_DAYS,
             enable_fuzz: true,
         }
     }
 }
 
-// ============================================================================
-// SCHEDULER
-// ============================================================================
-
-/// FSRS-6 Scheduler
-///
-/// Manages spaced repetition scheduling using the FSRS-6 algorithm.
+/// FSRS-6 scheduler.
 pub struct FSRSScheduler {
     params: FSRSParameters,
     enable_sentiment_boost: bool,
@@ -177,16 +130,11 @@ pub struct FSRSScheduler {
 
 impl Default for FSRSScheduler {
     fn default() -> Self {
-        Self {
-            params: FSRSParameters::default(),
-            enable_sentiment_boost: true,
-            max_sentiment_boost: 2.0,
-        }
+        Self::new(FSRSParameters::default())
     }
 }
 
 impl FSRSScheduler {
-    /// Create a new scheduler with custom parameters
     pub fn new(params: FSRSParameters) -> Self {
         Self {
             params,
@@ -195,25 +143,16 @@ impl FSRSScheduler {
         }
     }
 
-    /// Configure sentiment boost settings
     pub fn with_sentiment_boost(mut self, enable: bool, max_boost: f64) -> Self {
         self.enable_sentiment_boost = enable;
         self.max_sentiment_boost = max_boost;
         self
     }
 
-    /// Create a new card in the initial state
     pub fn new_card(&self) -> FSRSState {
         FSRSState::default()
     }
 
-    /// Process a review and return the updated state
-    ///
-    /// # Arguments
-    /// * `state` - Current card state
-    /// * `grade` - User's rating of the review
-    /// * `elapsed_days` - Days since last review
-    /// * `sentiment_boost` - Optional sentiment intensity for emotional memories
     pub fn review(
         &self,
         state: &FSRSState,
@@ -221,7 +160,8 @@ impl FSRSScheduler {
         elapsed_days: f64,
         sentiment_boost: Option<f64>,
     ) -> ReviewResult {
-        let w20 = self.params.weights[20];
+        let w20 = self.get_decay();
+        let weights = &self.params.weights;
 
         let r = if state.state == LearningState::New {
             1.0
@@ -229,25 +169,84 @@ impl FSRSScheduler {
             retrievability_with_decay(state.stability, elapsed_days.max(0.0), w20)
         };
 
-        // Check if this is a same-day review (less than 1 day elapsed)
         let is_same_day = elapsed_days < 1.0 && state.state != LearningState::New;
-
         let (mut new_state, is_lapse) = if state.state == LearningState::New {
-            (self.handle_first_review(state, grade), false)
+            let next_learning = match grade {
+                Rating::Again | Rating::Hard => LearningState::Learning,
+                Rating::Good | Rating::Easy => LearningState::Review,
+            };
+            (
+                FSRSState {
+                    difficulty: initial_difficulty_with_weights(grade, weights),
+                    stability: initial_stability_with_weights(grade, weights),
+                    state: next_learning,
+                    reps: 1,
+                    lapses: i32::from(grade == Rating::Again),
+                    last_review: state.last_review,
+                    scheduled_days: state.scheduled_days,
+                },
+                false,
+            )
         } else if is_same_day {
-            (self.handle_same_day_review(state, grade), false)
+            (
+                FSRSState {
+                    difficulty: next_difficulty_with_weights(state.difficulty, grade, weights),
+                    stability: same_day_stability_with_weights(state.stability, grade, weights),
+                    state: state.state,
+                    reps: state.reps + 1,
+                    lapses: state.lapses,
+                    last_review: state.last_review,
+                    scheduled_days: state.scheduled_days,
+                },
+                false,
+            )
         } else if grade == Rating::Again {
-            let is_lapse =
-                state.state == LearningState::Review || state.state == LearningState::Relearning;
-            (self.handle_lapse(state, r), is_lapse)
+            let is_lapse = matches!(
+                state.state,
+                LearningState::Review | LearningState::Relearning
+            );
+            (
+                FSRSState {
+                    difficulty: next_difficulty_with_weights(
+                        state.difficulty,
+                        Rating::Again,
+                        weights,
+                    ),
+                    stability: next_forget_stability_with_weights(
+                        state.difficulty,
+                        state.stability,
+                        r,
+                        weights,
+                    ),
+                    state: LearningState::Relearning,
+                    reps: state.reps + 1,
+                    lapses: state.lapses + 1,
+                    last_review: state.last_review,
+                    scheduled_days: state.scheduled_days,
+                },
+                is_lapse,
+            )
         } else {
-            (self.handle_recall(state, grade, r), false)
+            (
+                FSRSState {
+                    difficulty: next_difficulty_with_weights(state.difficulty, grade, weights),
+                    stability: next_recall_stability_with_weights(
+                        state.stability,
+                        state.difficulty,
+                        r,
+                        grade,
+                        weights,
+                    ),
+                    state: LearningState::Review,
+                    reps: state.reps + 1,
+                    lapses: state.lapses,
+                    last_review: state.last_review,
+                    scheduled_days: state.scheduled_days,
+                },
+                false,
+            )
         };
 
-        // Apply sentiment boost. Clamped: the boost multiplies the PERSISTED
-        // stability on every review, and unclamped compounding was measured
-        // driving real memories to stability 1.4e24 days (issue #121) —
-        // beyond any horizon the forgetting curve can express.
         if self.enable_sentiment_boost
             && let Some(sentiment) = sentiment_boost
             && sentiment > 0.0
@@ -260,11 +259,8 @@ impl FSRSScheduler {
         let mut interval =
             next_interval_with_decay(new_state.stability, self.params.desired_retention, w20)
                 .min(self.params.max_interval);
-
-        // Apply fuzzing
         if self.params.enable_fuzz && interval > 2 {
-            let seed = state.last_review.timestamp().cast_unsigned();
-            interval = fuzz_interval(interval, seed);
+            interval = fuzz_interval(interval, state.last_review.timestamp().cast_unsigned());
         }
 
         new_state.scheduled_days = interval;
@@ -278,83 +274,6 @@ impl FSRSScheduler {
         }
     }
 
-    fn handle_first_review(&self, state: &FSRSState, grade: Rating) -> FSRSState {
-        let weights = &self.params.weights;
-        let d = initial_difficulty_with_weights(grade, weights);
-        let s = initial_stability_with_weights(grade, weights);
-
-        let new_state = match grade {
-            Rating::Again | Rating::Hard => LearningState::Learning,
-            _ => LearningState::Review,
-        };
-
-        FSRSState {
-            difficulty: d,
-            stability: s,
-            state: new_state,
-            reps: 1,
-            lapses: i32::from(grade == Rating::Again),
-            last_review: state.last_review,
-            scheduled_days: state.scheduled_days,
-        }
-    }
-
-    fn handle_same_day_review(&self, state: &FSRSState, grade: Rating) -> FSRSState {
-        let weights = &self.params.weights;
-        let new_s = same_day_stability_with_weights(state.stability, grade, weights);
-        let new_d = next_difficulty_with_weights(state.difficulty, grade, weights);
-
-        FSRSState {
-            difficulty: new_d,
-            stability: new_s,
-            state: state.state,
-            reps: state.reps + 1,
-            lapses: state.lapses,
-            last_review: state.last_review,
-            scheduled_days: state.scheduled_days,
-        }
-    }
-
-    fn handle_lapse(&self, state: &FSRSState, r: f64) -> FSRSState {
-        let weights = &self.params.weights;
-        let new_s =
-            next_forget_stability_with_weights(state.difficulty, state.stability, r, weights);
-        let new_d = next_difficulty_with_weights(state.difficulty, Rating::Again, weights);
-
-        FSRSState {
-            difficulty: new_d,
-            stability: new_s,
-            state: LearningState::Relearning,
-            reps: state.reps + 1,
-            lapses: state.lapses + 1,
-            last_review: state.last_review,
-            scheduled_days: state.scheduled_days,
-        }
-    }
-
-    fn handle_recall(&self, state: &FSRSState, grade: Rating, r: f64) -> FSRSState {
-        let weights = &self.params.weights;
-        let new_s = next_recall_stability_with_weights(
-            state.stability,
-            state.difficulty,
-            r,
-            grade,
-            weights,
-        );
-        let new_d = next_difficulty_with_weights(state.difficulty, grade, weights);
-
-        FSRSState {
-            difficulty: new_d,
-            stability: new_s,
-            state: LearningState::Review,
-            reps: state.reps + 1,
-            lapses: state.lapses,
-            last_review: state.last_review,
-            scheduled_days: state.scheduled_days,
-        }
-    }
-
-    /// Preview what would happen for each rating
     pub fn preview_reviews(&self, state: &FSRSState, elapsed_days: f64) -> PreviewResults {
         PreviewResults {
             again: self.review(state, Rating::Again, elapsed_days, None),
@@ -364,32 +283,24 @@ impl FSRSScheduler {
         }
     }
 
-    /// Calculate days since last review
     pub fn days_since_review(&self, last_review: &DateTime<Utc>) -> f64 {
-        let now = Utc::now();
-        let diff = now.signed_duration_since(*last_review);
+        let diff = Utc::now().signed_duration_since(*last_review);
         let secs = f64::from(
             i32::try_from(diff.num_seconds().clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX),
         );
         (secs / 86400.0).max(0.0)
     }
 
-    /// Get the personalized forgetting curve decay parameter
     pub fn get_decay(&self) -> f64 {
-        self.params.weights[20]
+        let [.., w20] = self.params.weights;
+        w20
     }
 
-    /// Update weights for personalization (after training on user data)
     pub fn set_weights(&mut self, weights: [f64; 21]) {
         self.params.weights = weights;
     }
 
-    /// Get current parameters
     pub fn params(&self) -> &FSRSParameters {
         &self.params
     }
 }
-
-// ============================================================================
-// TESTS
-// ============================================================================

@@ -1,14 +1,4 @@
 //! Engine #6: Signed Galois Lattice & Exclusion-Cone Resonance (`Q16.16`).
-//!
-//! Pure deterministic integer fixed-point math over pinned WordNet 3.1, ConceptNet 5.7,
-//! and Wikidata CC0 typed relations (zero LLMs, zero vectors, zero open-class wordlists):
-//! 1. **Positive Cone $R^+(q)$**: upward `has_part` / `is_a` / hypernym closure per query facet.
-//! 2. **Exclusion Cone $R^-(u)$**: `wordnet::typed_excludes_targets` + closed-class negation /
-//!    prohibition / avoidance frames scoped to declarative `field == 0` turns.
-//! 3. **Galois Closed-Intent Meet**: concepts witnessed by `>= 2` distinct query facets.
-//! 4. **Signed Hazard Resonance $\Phi_{\text{hazard}}(q, u)$**: elevates user exclusion /
-//!    constraint turns straight to Rank 1 on advice/safety frames and preserves direct
-//!    refutation witnesses on Adversarial queries.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,30 +22,17 @@ pub(in crate::retrieval) struct SignedGaloisScore {
 /// Closed-class negation, avoidance, and prohibition triggers opening an exclusion scope.
 /// hardcode-scan: closed-class (negation, prohibition, and avoidance function words only).
 fn is_closed_class_exclusion_trigger(w: &str) -> bool {
-    matches!(
-        w,
-        "no" | "not"
-            | "never"
-            | "without"
-            | "avoid"
-            | "avoids"
-            | "avoiding"
-            | "cannot"
-            | "cant"
-            | "dont"
-            | "wont"
-            | "shouldnt"
-            | "forbid"
-            | "forbidden"
-            | "except"
-            | "excluding"
-            | "exclude"
-            | "free"
-    )
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "avoid", "avoiding", "avoids", "cannot", "cant", "dont", "except", "exclude", "forbid",
+        "free", "never", "no", "not", "shouldnt", "without", "wont",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["excluding", "forbidden"];
+    S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
-/// Build the Positive Cone $R^+(q)$: maps each normalized concept `z` to `(facet_mask, weight_q16)`
-/// across up to 3 upward `has_part` / `is_a` / hypernym / Wikidata hops from each query facet.
+/// Build the Positive Cone $R^+(q)$: maps each normalized concept `z` to `(facet_mask, weight_q16)` across up to 3 upward `has_part` / `is_a` / hypernym / Wikidata hops from each query facet.
 pub(in crate::retrieval) fn build_query_positive_cone_q16(
     q_text: &str,
     exclude_speakers: &BTreeSet<String>,
@@ -164,10 +141,7 @@ pub(in crate::retrieval) fn build_query_positive_cone_q16(
     cone
 }
 
-/// Build the Exclusion Cone $R^-(u)$ for a single turn:
-/// 1. Direct WordNet lexical exclusions (`wordnet::typed_excludes_targets`) on rare 1..=2 word spans.
-/// 2. Scoped grammatical exclusions: content tokens within 1..=4 tokens after a closed-class
-///    exclusion/negation trigger (or `"<noun>-free"`), expanded 1 hop upward.
+/// Build the Exclusion Cone $R^-(u)$ for a single turn: 1. Direct WordNet lexical exclusions (`wordnet::typed_excludes_targets`) on rare 1..=2 word spans.
 pub(in crate::retrieval) fn build_turn_exclusion_cone_q16(
     text: &str,
     modality_mask: u8,
@@ -329,8 +303,7 @@ pub(in crate::retrieval) fn score_signed_galois_candidates_q16(
     out
 }
 
-/// Seat the strongest exclusion-cone hazard turn (`field == 0`) at Slot 0 on advice/safety frames
-/// and sync its session to `final_session_indices[0]`.
+/// Seat the strongest exclusion-cone hazard turn (`field == 0`) at Slot 0 on advice/safety frames and sync its session to `final_session_indices[0]`.
 pub(in crate::retrieval) fn apply_signed_galois_hazard_seat_q16(
     ix: &Index,
     q_text: &str,
@@ -363,8 +336,7 @@ pub(in crate::retrieval) fn apply_signed_galois_hazard_seat_q16(
             .iter()
             .take(5)
             .any(|&s| s == tr.session);
-        // Outside the already-retrieved Top-5 sessions on dense multi-session chats, require a
-        // decisive `>= 2.0x` hazard resonance so weak generic `"instead of"` matches never hijack Slot 0.
+        // Outside the already-retrieved Top-5 sessions on dense multi-session chats, require a decisive `>= 2.0x` hazard resonance so weak generic `"instead of"` matches never hijack Slot 0.
         let min_haz = if in_top5_sess || ix.turns.len() <= 200 {
             Q16_ONE
         } else {

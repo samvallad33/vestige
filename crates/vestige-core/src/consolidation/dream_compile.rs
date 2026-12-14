@@ -1,24 +1,17 @@
-//! Dream Compile — report and configuration structures for Strata edge replay.
+//! Dream Compile report and configuration structures for Strata edge replay.
 
 use serde::Serialize;
 
-/// Replay strengthens a co-hit edge by this much (capped at 1.0 by the
-/// storage layer). Small by design: a single dream is one vote, not a verdict.
+/// Replay strengthens a co-hit edge by this delta (capped at 1.0 by storage).
 pub const REPLAY_STRENGTHEN_BOOST: f64 = 0.1;
-
-/// An edge weaker than this is "weak" for synaptic downscaling. Strong edges
-/// are protected even when unreplayed — downscaling targets unused synapses,
-/// not established ones.
+/// Edges weaker than this threshold are eligible for synaptic downscaling.
 pub const WEAK_EDGE_FLOOR: f64 = 0.5;
 
 /// Configuration for dream compile.
 #[derive(Debug, Clone)]
 pub struct DreamCompileConfig {
-    /// Namespace to dream over.
     pub scope: String,
-    /// How many top-retention memories enter the dream (5..=500).
     pub memory_count: usize,
-    /// Review-PR budget per run. 0 runs the phases but files nothing.
     pub max_prs: usize,
 }
 
@@ -32,7 +25,7 @@ impl Default for DreamCompileConfig {
     }
 }
 
-/// One phase of the executed dream, for the report.
+/// One phase of an executed dream compile.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DreamCompilePhase {
@@ -42,7 +35,7 @@ pub struct DreamCompilePhase {
     pub actions: Vec<String>,
 }
 
-/// A Memory PR filed by the run.
+/// Memory PR filed by a dream compile run.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DreamCompilePr {
@@ -52,11 +45,10 @@ pub struct DreamCompilePr {
     pub source_ids: Vec<String>,
 }
 
-/// What one dream compile did. Serialized straight onto the MCP wire.
+/// Wire report for a completed dream compile run.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DreamCompileReport {
-    /// `"compiled"` or `"insufficient_memories"`.
     pub status: String,
     pub scope: String,
     pub memories_selected: usize,

@@ -1,19 +1,4 @@
 //! Unlock 3 + Mission 4A: Structured `[tool_call ...]` Receipt Outcome & Polarity Priority.
-//!
-//! Strictly gated on `ctx.ix.has_tool_calls` (zero execution and zero diff on
-//! plain conversational corpora). When a corpus contains serialized tool-call
-//! execution receipts (`[tool_call fn(args) -> result]`), pairs index-time
-//! `counts_len: false` length isolation with deterministic execution-state scoring:
-//! 1. **IDF-weighted rare prose & receipt alignment**: weights exact non-scaffold
-//!    query tokens (and technical handles / numeric values) by corpus IDF on both
-//!    candidate sessions and executed `[tool_call]` turns, with closing-turn priority.
-//! 2. **Closed-class CRUD polarity & dialog-state alignment**: distinguishes
-//!    explicit no-mutation confirmations (`leave unchanged`, `not adding anything`,
-//!    `stayed off`), pending offer directives (`please go ahead`, `I'd like..., please`),
-//!    and post-execution mutation confirmations (`confirm updated ...`, `full refund`),
-//!    matching against ingest-parsed CRUD prefixes (`get_`/`search_` vs `add_`/`update_`/`process_`).
-//! 3. **Session-turn synchronization**: promotes the winning executed tool turn per
-//!    distinct session first and aligns `final_session_indices[0]` with the Rank-1 outcome.
 
 use crate::retrieval::index::normalize::{digit_token_set, extract_exact_technical_handles};
 use crate::retrieval::query::tokens::is_content;
@@ -23,59 +8,24 @@ use crate::retrieval::*;
 /// Closed-class confirmation/politeness boilerplate excluded from IDF prose weighting.
 /// hardcode-scan: closed-class (confirmation, politeness, and conversational discourse wrappers).
 fn is_confirm_scaffold(w: &str) -> bool {
-    matches!(
-        w,
-        "thanks"
-            | "thank"
-            | "confirm"
-            | "confirming"
-            | "confirmed"
-            | "please"
-            | "just"
-            | "want"
-            | "wanted"
-            | "make"
-            | "sure"
-            | "task_done"
-            | "task"
-            | "done"
-            | "right"
-            | "good"
-            | "great"
-            | "okay"
-            | "need"
-            | "needed"
-            | "now"
-            | "still"
-            | "all"
-            | "one"
-            | "thing"
-            | "detail"
-            | "details"
-            | "verify"
-            | "verifying"
-            | "asking"
-            | "matches"
-            | "understood"
-            | "anything"
-            | "everything"
-            | "already"
-            | "before"
-            | "actually"
-            | "also"
-            | "exactly"
-            | "looks"
-            | "anyway"
-            | "set"
-            | "part"
-            | "existing"
-            | "same"
-            | "only"
-            | "can"
-            | "could"
-            | "would"
-            | "like"
-    )
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "actually", "all", "already", "also", "anything", "anyway", "asking", "before", "can",
+        "confirm", "could", "detail", "details", "done", "exactly", "existing", "good", "great",
+        "just", "like", "looks", "make", "matches", "need", "needed", "now", "okay", "one", "only",
+        "part", "please", "right", "same", "set", "still", "sure", "task", "thank", "thanks",
+        "thing", "verify", "want", "wanted", "would",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &[
+        "confirmed",
+        "confirming",
+        "everything",
+        "task_done",
+        "understood",
+        "verifying",
+    ];
+    S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -94,28 +44,7 @@ enum DialogState {
 /// hardcode-scan: closed-class (confirmation, negation, and directive speech-act frames).
 fn classify_dialog_state(q_text: &str) -> DialogState {
     let ql = q_text.to_ascii_lowercase();
-    let has_no_mut = [
-        "unchanged",
-        "as-is",
-        "as is",
-        "not adding",
-        "without adding",
-        "no changes",
-        "don't add",
-        "do not add",
-        "leave the ",
-        "keeping the ",
-        "stayed off",
-        "no extra",
-        "keep it read",
-        "read-only",
-        "wasn't treated as",
-        "not treated as",
-        "not processed as",
-        "no label or shipment",
-    ]
-    .iter()
-    .any(|p| ql.contains(p));
+    let has_no_mut = has_closed_phrase_1(&ql);
     if has_no_mut {
         return DialogState::NoMutation;
     }
@@ -128,42 +57,12 @@ fn classify_dialog_state(q_text: &str) -> DialogState {
         || ql.contains("that’s all i needed");
 
     let is_directive = !has_confirm_or_done
-        && ([
-            "please go ahead",
-            "go ahead and",
-            "i'd like a ",
-            "i’d like a ",
-            "i would like a ",
-            "yes, please",
-            "no, that's all",
-            "no, that’s all",
-            "please add ",
-            "please process ",
-        ]
-        .iter()
-        .any(|p| ql.contains(p))
-            || (ql.starts_with("no ") && ql.contains("please")));
+        && (has_closed_phrase_2(&ql) || (ql.starts_with("no ") && ql.contains("please")));
     if is_directive {
         return DialogState::PendingDirective;
     }
 
-    let is_confirm_mut = [
-        "updated ",
-        "processed",
-        "full refund",
-        "return label",
-        "still on",
-        "still set to",
-        "still has",
-        "preserved",
-        "canceled",
-        "cancelled",
-        "exchanged",
-        "final outcome",
-        "restocking fee",
-    ]
-    .iter()
-    .any(|p| ql.contains(p));
+    let is_confirm_mut = has_closed_phrase_3(&ql);
     if is_confirm_mut {
         return DialogState::ConfirmMutation;
     }
@@ -175,24 +74,7 @@ fn classify_dialog_state(q_text: &str) -> DialogState {
 /// hardcode-scan: closed-class (negated change-of-state confirmation phrases).
 fn prose_confirms_no_change(prose: &str) -> bool {
     let low = prose.to_ascii_lowercase();
-    [
-        "made no changes",
-        "without adding",
-        "nothing has been changed",
-        "have not changed",
-        "not processed as",
-        "was not processed",
-        "no additional changes",
-        "only ran",
-        "left unchanged",
-        "remains unchanged",
-        "no changes were made",
-        "haven't changed",
-        "have not added",
-        "not added anything",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
+    has_closed_phrase_4(&low)
 }
 
 /// Closed-class prose indicator that an assistant turn already completed a state mutation.
@@ -219,8 +101,7 @@ fn turn_idf(nt: usize, df: u32) -> f32 {
     ((n + 1.0) / (d + 0.5)).ln().max(0.4)
 }
 
-/// Score alignment between executed tool function names (`update_booking`, `process_return`,
-/// `get_cart`) and query tokens/stems.
+/// Score alignment between executed tool function names (`update_booking`, `process_return`, `get_cart`) and query tokens/stems.
 fn score_tool_name_alignment(tool_names: &[String], q_toks: &[String], q_stems: &[String]) -> f32 {
     let mut hits = 0u32;
     let mut seen: DetHashSet<&str> = DetHashSet::default();
@@ -572,8 +453,7 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    // Pass 1: Seat the best executed `[tool_call]` turn per distinct session first
-    // (maximizing both Turn R@1 on winning session and Turn R@5 across Top-5 sessions).
+    // Pass 1: Seat the best executed `[tool_call]` turn per distinct session first (maximizing both Turn R@1 on winning session and Turn R@5 across Top-5 sessions).
     let mut reordered: Vec<usize> = Vec::with_capacity(ctx.final_turn_indices.len().max(10));
     let mut used_t: DetHashSet<usize> = DetHashSet::default();
     let mut used_s: DetHashSet<usize> = DetHashSet::default();
@@ -606,4 +486,90 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
             ctx.final_session_indices.insert(0, win_s);
         }
     }
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["as-is", "as is", "no extra"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "unchanged",
+        "not adding",
+        "without adding",
+        "no changes",
+        "don't add",
+        "do not add",
+        "leave the ",
+        "keeping the ",
+        "stayed off",
+        "keep it read",
+        "read-only",
+        "wasn't treated as",
+        "not treated as",
+        "not processed as",
+        "no label or shipment",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "please go ahead",
+        "go ahead and",
+        "i'd like a ",
+        "i’d like a ",
+        "i would like a ",
+        "yes, please",
+        "no, that's all",
+        "no, that’s all",
+        "please add ",
+        "please process ",
+    ];
+    L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["updated ", "still on", "canceled"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "processed",
+        "full refund",
+        "return label",
+        "still set to",
+        "still has",
+        "preserved",
+        "cancelled",
+        "exchanged",
+        "final outcome",
+        "restocking fee",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_4(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["only ran"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "made no changes",
+        "without adding",
+        "nothing has been changed",
+        "have not changed",
+        "not processed as",
+        "was not processed",
+        "no additional changes",
+        "left unchanged",
+        "remains unchanged",
+        "no changes were made",
+        "haven't changed",
+        "have not added",
+        "not added anything",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

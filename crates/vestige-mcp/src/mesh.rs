@@ -1,17 +1,10 @@
 //! Strata Mesh CLI and maintain actions.
-//!
-//! Pairing, unpairing, fork, export and import run in the process that holds
-//! the log and set the human-confirmed grant context. `mesh_status` and
-//! `mesh_sync` do not. An unpaired store never reaches [`open_session`], so
-//! it opens no socket.
 
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vestige_core::Storage;
 
-/// Dispatch a mesh command. `action` is `status`, `sync`, `pair`, `join`,
-/// `unpair`, `fork`, `export`, `import`, or `pull`.
 #[allow(
     clippy::unused_async,
     reason = "public async API; awaits enabled::dispatch when mesh feature is enabled"
@@ -31,12 +24,10 @@ pub async fn dispatch(storage: &Arc<Storage>, args: &Value) -> Result<Value, Str
     }
 }
 
-/// Status for an already-open store. Does not bind.
 pub async fn status(storage: &Arc<Storage>) -> Result<Value, String> {
     dispatch(storage, &json!({"action": "status"})).await
 }
 
-/// Sync already-paired peers. `listen` accepts one connection when `once` is set.
 pub async fn sync(
     storage: &Arc<Storage>,
     listen: bool,
@@ -64,8 +55,8 @@ mod enabled {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    use crate::capsule::hex;
     use crate::strata_memory::with_store;
-
     use strata::mesh::{
         IrohSession, RelaySetting, accept_response, apply_export, load_peers, offer_ticket,
         pack_export, peer_addr, respond_ticket, serve, unpair,
@@ -75,12 +66,16 @@ mod enabled {
     const TICKET_WAIT: Duration = Duration::from_secs(90);
 
     pub async fn dispatch(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
-        let action = args
+        let confirm = args
+            .get("confirm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match args
             .get("action")
             .and_then(Value::as_str)
-            .unwrap_or("status");
-        match action {
-            "status" => Ok(status_of(storage)?),
+            .unwrap_or("status")
+        {
+            "status" => status_of(storage),
             "sync" | "pull" => {
                 let listen = args.get("listen").and_then(Value::as_bool).unwrap_or(false);
                 let once = args.get("once").and_then(Value::as_bool).unwrap_or(listen);
@@ -97,9 +92,7 @@ mod enabled {
                     args.get("bind").and_then(Value::as_str),
                     path_arg(args, "ticket_file"),
                     path_arg(args, "wait_file"),
-                    args.get("confirm")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    confirm,
                 )
                 .await
             }
@@ -113,22 +106,14 @@ mod enabled {
                     args.get("ticket")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    args.get("confirm")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    confirm,
                 )
                 .await
             }
             "unpair" => unpair_peer(storage, required(args, "did")?),
             "fork" => fork(storage),
             "export" => export_chain(storage, Path::new(required(args, "dir")?)),
-            "import" => import_chain(
-                storage,
-                Path::new(required(args, "dir")?),
-                args.get("confirm")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            ),
+            "import" => import_chain(storage, Path::new(required(args, "dir")?), confirm),
             other => Err(format!("unknown mesh action {other}")),
         }
     }
@@ -136,15 +121,15 @@ mod enabled {
     fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         args.get(key)
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
+            .filter(|v| !v.is_empty())
             .ok_or_else(|| format!("mesh requires {key}"))
     }
 
     fn path_arg(args: &Value, key: &str) -> Option<PathBuf> {
-        match args.get(key).and_then(Value::as_str) {
-            Some(value) if !value.is_empty() => Some(PathBuf::from(value)),
-            _ => None,
-        }
+        args.get(key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
     }
 
     fn data_dir(storage: &Arc<Storage>) -> Result<PathBuf, String> {
@@ -174,7 +159,11 @@ mod enabled {
                 "discovery": "off",
                 "merges": merges,
                 "conflicts": store.mesh_conflict_receipts().len(),
-                "quarantine": store.mesh_grants().into_iter().filter(|did| store.mesh_quarantined(did)).collect::<Vec<_>>(),
+                "quarantine": store
+                    .mesh_grants()
+                    .into_iter()
+                    .filter(|did| store.mesh_quarantined(did))
+                    .collect::<Vec<_>>(),
                 "paired": !peers.is_empty(),
             })
         })
@@ -225,7 +214,7 @@ mod enabled {
             for peer in &peers {
                 let addr = peer_addr(&peer.endpoint_id, &peer.addresses)
                     .map_err(|err| format!("peer {}: {err}", peer.writer_did))?;
-                let bytes = with_store(storage.as_ref(), |store| pack_export(store))?
+                let bytes = with_store(storage.as_ref(), |s| pack_export(s))?
                     .map_err(|err| err.to_string())?;
                 let response = session
                     .roundtrip(addr, &bytes)
@@ -241,16 +230,7 @@ mod enabled {
             if let Some(handle) = handle {
                 obj.insert("pull".to_string(), json!(handle));
             }
-            obj.insert(
-                "bound".to_string(),
-                json!(
-                    session
-                        .bound
-                        .iter()
-                        .map(std::string::ToString::to_string)
-                        .collect::<Vec<_>>()
-                ),
-            );
+            obj.insert("bound".to_string(), json!(addresses_of(&session)));
             obj.insert("relay".to_string(), json!(session.relay().as_str()));
         }
         Ok(status)
@@ -308,11 +288,9 @@ mod enabled {
         ticket: Option<String>,
         confirm: bool,
     ) -> Result<Value, String> {
-        let ticket = if let Some(ticket) = ticket {
-            ticket
-        } else {
-            let path = ticket_file.ok_or("join needs --ticket or --ticket-file")?;
-            wait_text(&path).await?
+        let ticket = match ticket {
+            Some(t) => t,
+            None => wait_text(&ticket_file.ok_or("join needs --ticket or --ticket-file")?).await?,
         };
         let dir = data_dir(storage)?;
         let session = open_session(&dir, bind_addr(bind)?).await?;
@@ -397,37 +375,41 @@ mod enabled {
     }
 
     fn addresses_of(session: &IrohSession) -> Vec<String> {
-        session
-            .bound
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect()
+        session.bound.iter().map(ToString::to_string).collect()
+    }
+
+    fn parse_ipv4(text: &str, bad_socket: &str, bad_v6: &str) -> Result<SocketAddrV4, String> {
+        match text
+            .trim()
+            .parse::<SocketAddr>()
+            .map_err(|_| bad_socket.to_string())?
+        {
+            SocketAddr::V4(addr) => Ok(addr),
+            SocketAddr::V6(_) => Err(bad_v6.to_string()),
+        }
     }
 
     fn bind_addr(text: Option<&str>) -> Result<Option<SocketAddrV4>, String> {
-        let Some(text) = text else {
-            return Ok(None);
-        };
-        let socket: SocketAddr = text
-            .parse()
-            .map_err(|_| format!("bind address {text} is not a socket"))?;
-        match socket {
-            SocketAddr::V4(addr) => Ok(Some(addr)),
-            SocketAddr::V6(_) => Err("mesh binds an ipv4 loopback address".into()),
-        }
+        text.map(|t| {
+            parse_ipv4(
+                t,
+                &format!("bind address {t} is not a socket"),
+                "mesh binds an ipv4 loopback address",
+            )
+        })
+        .transpose()
     }
 
     async fn open_session(dir: &Path, bind: Option<SocketAddrV4>) -> Result<IrohSession, String> {
         let secret = load_secret(dir)?;
-        let saved = saved_bind(dir)?;
         let addr = bind
-            .or(saved)
+            .or(saved_bind(dir)?)
             .unwrap_or(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0));
         let session = IrohSession::bind(relay_setting(), Some(addr), secret)
             .await
             .map_err(|err| err.to_string())?;
         store_secret(dir, &session.secret_bytes())?;
-        if let Some(bound) = session.bound.iter().find(|addr| addr.is_ipv4()) {
+        if let Some(bound) = session.bound.iter().find(|a| a.is_ipv4()) {
             write_text(&dir.join("mesh/bind.txt"), &bound.to_string())?;
         }
         Ok(session)
@@ -439,14 +421,12 @@ mod enabled {
             return Ok(None);
         }
         let text = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
-        let socket: SocketAddr = text
-            .trim()
-            .parse()
-            .map_err(|_| "mesh/bind.txt is not a socket address".to_string())?;
-        match socket {
-            SocketAddr::V4(addr) => Ok(Some(addr)),
-            SocketAddr::V6(_) => Err("mesh/bind.txt is not ipv4".into()),
-        }
+        parse_ipv4(
+            &text,
+            "mesh/bind.txt is not a socket address",
+            "mesh/bind.txt is not ipv4",
+        )
+        .map(Some)
     }
 
     fn load_secret(dir: &Path) -> Result<Option<[u8; 32]>, String> {
@@ -454,11 +434,11 @@ mod enabled {
         if !path.is_file() {
             return Ok(None);
         }
-        let bytes = std::fs::read(&path).map_err(|err| err.to_string())?;
-        let bytes: [u8; 32] = bytes
+        std::fs::read(&path)
+            .map_err(|err| err.to_string())?
             .try_into()
-            .map_err(|_| "mesh transport key has the wrong length".to_string())?;
-        Ok(Some(bytes))
+            .map(Some)
+            .map_err(|_| "mesh transport key has the wrong length".to_string())
     }
 
     fn store_secret(dir: &Path, secret: &[u8; 32]) -> Result<(), String> {
@@ -466,19 +446,13 @@ mod enabled {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
-        let mut file = {
-            let mut options = OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options.open(&path).map_err(|err| err.to_string())?
-        };
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path).map_err(|err| err.to_string())?;
         file.write_all(secret).map_err(|err| err.to_string())?;
-        file.sync_all().map_err(|err| err.to_string())?;
-        Ok(())
+        file.sync_all().map_err(|err| err.to_string())
     }
 
     fn write_text(path: &Path, text: &str) -> Result<(), String> {
@@ -502,14 +476,5 @@ mod enabled {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }
-
-    fn hex(bytes: &[u8]) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
     }
 }

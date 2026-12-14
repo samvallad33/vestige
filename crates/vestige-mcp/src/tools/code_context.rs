@@ -1,7 +1,10 @@
 //! Shared current-code retrieval and evidence contract for MCP delivery paths.
-use serde_json::{Value, json};
-use std::path::PathBuf;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Arc;
+
+use serde_json::{Value, json};
 use vestige_core::codebase::{AnchorStatus, AnchorVerification, verify_anchor};
 use vestige_core::{KnowledgeNode, Storage};
 
@@ -26,24 +29,18 @@ pub(super) fn current_nodes(
         .map_err(|e| format!("Cannot read current code context: {e}"))
 }
 
-/// Code memories held in one scope: the advice `get_context` lists (patterns
-/// and decisions) and the change records `verify` also checks (events).
 pub(super) struct ScopeCounts {
     pub(super) scope: String,
     pub(super) patterns: usize,
     pub(super) decisions: usize,
-    /// `event` memories tagged `codebase:<name>`, such as `ingest_repo` change
-    /// records. Counted only for a named codebase.
     pub(super) events: usize,
 }
 
 impl ScopeCounts {
-    /// Any pattern or decision, the kinds `get_context` returns.
     pub(super) fn has_advice(&self) -> bool {
         self.patterns + self.decisions > 0
     }
 
-    /// The row as `get_context` and `session_start` list it.
     pub(super) fn json(&self) -> Value {
         json!({
             "scope": self.scope,
@@ -54,11 +51,6 @@ impl ScopeCounts {
     }
 }
 
-/// Every scope that holds code memories for `codebase`, with exact totals,
-/// ordered by scope name. Events are counted only when a codebase is named:
-/// without its exact tag, `event` would match every event in the store.
-/// `Err` only when the backend cannot list scopes; callers report that
-/// instead of an empty list.
 pub(super) fn code_scopes(
     storage: &Arc<Storage>,
     codebase: Option<&str>,
@@ -69,8 +61,7 @@ pub(super) fn code_scopes(
     } else {
         &["pattern", "decision"]
     };
-    let mut by_scope: std::collections::BTreeMap<String, ScopeCounts> =
-        std::collections::BTreeMap::new();
+    let mut by_scope: BTreeMap<String, ScopeCounts> = BTreeMap::new();
     for kind in kinds {
         let counts = storage
             .current_code_context_scope_counts(kind, tag.as_deref())
@@ -92,7 +83,6 @@ pub(super) fn code_scopes(
     Ok(by_scope.into_values().collect())
 }
 
-/// Skip the generated title so a startup summary contains the actual advice.
 pub(super) fn summary(content: &str) -> String {
     let body = content
         .lines()
@@ -100,10 +90,11 @@ pub(super) fn summary(content: &str) -> String {
         .unwrap_or(content)
         .trim();
     let end = body.find(". ").map_or(body.len(), |i| i + 1).min(240);
-    body[..body.floor_char_boundary(end)].to_string()
+    body.get(..body.floor_char_boundary(end))
+        .unwrap_or(body)
+        .to_string()
 }
 
-/// Reads require an explicit checkout. A missing root never means deleted code.
 pub(super) fn annotate(
     storage: &Arc<Storage>,
     items: &mut [Value],
@@ -113,9 +104,6 @@ pub(super) fn annotate(
     annotate_with(storage, items, repo_path, enabled, true)
 }
 
-/// [`annotate`], choosing whether fresh verdicts are persisted. A read-only
-/// tool (`session_start`) passes `persist: false`: it reports the live
-/// verdicts and writes nothing.
 pub(super) fn annotate_with(
     storage: &Arc<Storage>,
     items: &mut [Value],
@@ -124,10 +112,10 @@ pub(super) fn annotate_with(
     persist: bool,
 ) -> Result<Value, String> {
     let root = repo_path
+        .filter(|_| enabled)
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| std::fs::canonicalize(s.trim()).ok())
         .filter(|p| p.is_dir());
-    let root = if enabled { root } else { None };
     let Some(root) = root else {
         let reason = if enabled {
             "Pass repoPath for an available checkout; source evidence was not checked"
@@ -135,32 +123,44 @@ pub(super) fn annotate_with(
             "Source verification disabled by caller"
         };
         for item in items {
-            item["anchorStatus"] = json!("unverifiable");
-            item["evidence"] = json!({"state":"unavailable", "reason":reason, "checkedAnchors":0, "totalAnchors":null, "claimVerified":false});
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("anchorStatus".into(), json!("unverifiable"));
+                obj.insert(
+                    "evidence".into(),
+                    json!({
+                        "state": "unavailable",
+                        "reason": reason,
+                        "checkedAnchors": 0,
+                        "totalAnchors": null,
+                        "claimVerified": false
+                    }),
+                );
+            }
         }
-        return Ok(json!({"enabled":false, "reason":reason, "repoPath":null}));
+        return Ok(json!({"enabled": false, "reason": reason, "repoPath": null}));
     };
     let ids: Vec<String> = items
         .iter()
-        .filter_map(|v| v["id"].as_str().map(str::to_owned))
+        .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
     let verified = verify_nodes_with(storage, &root, &ids, persist)?;
     annotate_items(items, &verified);
     let fresh = verified.values().filter(|(s, _)| s.is_fresh()).count();
     let stale = verified.values().filter(|(s, _)| s.is_stale()).count();
-    // Canonical checkout identity is explicit; no shared verification cache is used.
-    let repo: PathBuf = root;
-    Ok(
-        json!({"enabled":true,"repoPath":repo,"checked":ids.len(),"fresh":fresh,"stale":stale,
-        "unverifiable":ids.len() - fresh - stale,
-        "warning": if stale > 0 { Some(format!("{stale} code memories need rechecking; inspect staleReason before acting")) } else { None },
-        "basis":"live checkout; source-span matches do not prove natural-language claims"}),
-    )
+    Ok(json!({
+        "enabled": true,
+        "repoPath": root,
+        "checked": ids.len(),
+        "fresh": fresh,
+        "stale": stale,
+        "unverifiable": ids.len() - fresh - stale,
+        "warning": (stale > 0).then(|| format!("{stale} code memories need rechecking; inspect staleReason before acting")),
+        "basis": "live checkout; source-span matches do not prove natural-language claims"
+    }))
 }
 
-/// One anchor verdict, rendered for the tool response.
 pub(super) fn verification_json(v: &AnchorVerification) -> Value {
-    serde_json::json!({
+    json!({
         "anchorId": v.anchor_id,
         "checkedAt": v.checked_at.to_rfc3339(),
         "path": v.file_path,
@@ -172,12 +172,6 @@ pub(super) fn verification_json(v: &AnchorVerification) -> Value {
     })
 }
 
-/// Roll several anchor verdicts for one memory into a single status.
-///
-/// Staleness wins over freshness: if any anchor of a memory no longer matches,
-/// the memory is flagged. A memory whose anchors are all unverifiable is
-/// "unverifiable", never "stale" - this is the legacy path, and accusing a
-/// correct memory of being wrong would be worse than the bug being fixed.
 fn worst_status(verifications: &[AnchorVerification]) -> AnchorStatus {
     if verifications
         .iter()
@@ -190,7 +184,6 @@ fn worst_status(verifications: &[AnchorVerification]) -> AnchorStatus {
     {
         AnchorStatus::Drifted
     } else if !verifications.is_empty() && verifications.iter().all(|v| v.status.is_fresh()) {
-        // Some anchor positively matched and none contradicted it.
         if verifications
             .iter()
             .any(|v| v.status == AnchorStatus::Moved)
@@ -204,39 +197,41 @@ fn worst_status(verifications: &[AnchorVerification]) -> AnchorStatus {
     }
 }
 
-/// Verify every anchor belonging to `node_ids` and return, per node, the rolled
-/// up status plus the individual verdicts.
-///
-/// Each fresh verdict is also persisted as the anchor's last-known state
-/// (`last_status` / `last_verified_at`). The retrieval path still re-verifies
-/// against the live tree on every read - the cached column is informational,
-/// feeding recall's `codeEvidence` hint between explicit checks. Writes are
-/// change-only so read paths do not churn the writer lock.
 pub(super) fn verify_nodes(
     storage: &Arc<Storage>,
-    repo_root: &std::path::Path,
+    repo_root: &Path,
     node_ids: &[String],
-) -> Result<std::collections::HashMap<String, (AnchorStatus, Vec<AnchorVerification>)>, String> {
+) -> Result<HashMap<String, (AnchorStatus, Vec<AnchorVerification>)>, String> {
     verify_nodes_with(storage, repo_root, node_ids, true)
 }
 
-/// [`verify_nodes`], choosing whether changed verdicts are persisted.
 pub(super) fn verify_nodes_with(
     storage: &Arc<Storage>,
-    repo_root: &std::path::Path,
+    repo_root: &Path,
     node_ids: &[String],
     persist: bool,
-) -> Result<std::collections::HashMap<String, (AnchorStatus, Vec<AnchorVerification>)>, String> {
-    let mut out = std::collections::HashMap::new();
+) -> Result<HashMap<String, (AnchorStatus, Vec<AnchorVerification>)>, String> {
+    let mut out = HashMap::new();
     let mut by_node = storage
         .code_anchors_for_nodes(node_ids)
         .map_err(|e| format!("Cannot read code anchors: {e}"))?;
-    // Not in the map's hash order: each changed verdict below appends a frame
-    // to the log, and the same call on the same store must append them in the
-    // same order every time.
-    for node_id in verification_order(node_ids, &by_node) {
+    let mut seen = BTreeSet::new();
+    let mut order: Vec<String> = node_ids
+        .iter()
+        .filter(|id| by_node.contains_key(*id) && seen.insert(id.as_str()))
+        .cloned()
+        .collect();
+    let mut rest: Vec<String> = by_node
+        .keys()
+        .filter(|id| !seen.contains(id.as_str()))
+        .cloned()
+        .collect();
+    rest.sort();
+    order.extend(rest);
+
+    for node_id in order {
         let anchors = by_node.remove(&node_id).unwrap_or_default();
-        let mut verdicts: Vec<AnchorVerification> = Vec::with_capacity(anchors.len());
+        let mut verdicts = Vec::with_capacity(anchors.len());
         for anchor in &anchors {
             let v = verify_anchor(anchor, repo_root);
             if persist
@@ -251,38 +246,13 @@ pub(super) fn verify_nodes_with(
     Ok(out)
 }
 
-/// The order memories are verified and their verdicts written in: the ids as
-/// the caller gave them (the first mention of a repeated id), then any other
-/// id the store returned, by id.
-fn verification_order<V>(
-    node_ids: &[String],
-    by_node: &std::collections::HashMap<String, V>,
-) -> Vec<String> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut order: Vec<String> = node_ids
-        .iter()
-        .filter(|id| by_node.contains_key(*id) && seen.insert(id.as_str()))
-        .cloned()
-        .collect();
-    let mut rest: Vec<String> = by_node
-        .keys()
-        .filter(|id| !seen.contains(id.as_str()))
-        .cloned()
-        .collect();
-    rest.sort();
-    order.extend(rest);
-    order
-}
-
-/// Annotate already-formatted memory items with their verification verdict.
-/// Returns the ids of the memories that are visibly stale.
 pub(super) fn annotate_items(
     items: &mut [Value],
-    verified: &std::collections::HashMap<String, (AnchorStatus, Vec<AnchorVerification>)>,
+    verified: &HashMap<String, (AnchorStatus, Vec<AnchorVerification>)>,
 ) -> Vec<String> {
     let mut stale_ids = Vec::new();
     for item in items.iter_mut() {
-        let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_string) else {
             continue;
         };
         let Some(obj) = item.as_object_mut() else {
@@ -303,13 +273,21 @@ pub(super) fn annotate_items(
                 .iter()
                 .filter(|v| v.status != AnchorStatus::Unverifiable)
                 .count();
+            let state = if status.is_stale() {
+                "needs_recheck"
+            } else if matching == verdicts.len() && matching > 0 {
+                "unchanged_evidence"
+            } else if checked > 0 {
+                "partial"
+            } else {
+                "unavailable"
+            };
             obj.insert(
                 "evidence".into(),
-                serde_json::json!({
-                    "state": if status.is_stale() { "needs_recheck" }
-                        else if matching == verdicts.len() && matching > 0 { "unchanged_evidence" }
-                        else if checked > 0 { "partial" } else { "unavailable" },
-                    "checkedAnchors": checked, "matchingAnchors": matching,
+                json!({
+                    "state": state,
+                    "checkedAnchors": checked,
+                    "matchingAnchors": matching,
                     "totalAnchors": verdicts.len(),
                     "claimVerified": false,
                 }),
@@ -328,13 +306,14 @@ pub(super) fn annotate_items(
         } else {
             obj.insert(
                 "evidence".into(),
-                serde_json::json!({
-                    "state": "unanchored", "checkedAnchors": 0, "matchingAnchors": 0,
-                    "totalAnchors": 0, "claimVerified": false,
+                json!({
+                    "state": "unanchored",
+                    "checkedAnchors": 0,
+                    "matchingAnchors": 0,
+                    "totalAnchors": 0,
+                    "claimVerified": false,
                 }),
             );
-            // No anchor row at all: every memory written before anchoring
-            // existed lands here. Unverifiable, explicitly not stale.
             obj.insert(
                 "anchorStatus".to_string(),
                 Value::String("unanchored".to_string()),
@@ -342,12 +321,11 @@ pub(super) fn annotate_items(
             obj.insert(
                 "anchorNote".to_string(),
                 Value::String(
-                    "This memory has no source anchor, so Vestige cannot check it against the code. It may be perfectly correct - it just cannot prove it.".to_string(),
+                    "This memory has no source anchor, so Vestige cannot check it against the code. It may be perfectly correct - it just cannot prove it."
+                        .to_string(),
                 ),
             );
         }
     }
     stale_ids
 }
-
-// Anchor verification on a Strata log (the default build's store).

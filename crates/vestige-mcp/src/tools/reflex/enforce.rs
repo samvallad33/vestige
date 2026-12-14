@@ -1,47 +1,22 @@
 //! Ledger enforcement for one hook firing.
 //!
-//! Host contract, checked against `https://code.claude.com/docs/en/hooks`
-//! on 2026-11-16:
-//!
-//! - `additionalContext` lives in `hookSpecificOutput` and is capped at
-//!   10,000 characters per string. Over that, the host spills to a file.
-//! - Injected text is phrased as a ledger fact. Imperative banners are not
-//!   used.
-//! - `Stop` and `SubagentStop` block with top-level `decision: "block"` and
-//!   `reason`. `onFailure` has no effect on those events (verified: "The
-//!   field has no effect on these hooks: Stop, SubagentStop, TaskCompleted,
-//!   and TeammateIdle").
-//! - `PreToolUse` blocks with `hookSpecificOutput.permissionDecision:
-//!   "deny"`. Top-level `decision` on this event is deprecated.
-//! - `PermissionRequest` uses `hookSpecificOutput.decision.behavior`. Exit
-//!   code 2 is not honored. A one-use allow never includes `updatedPermissions`.
-//! - `PreModelSwitch` accepts top-level `decision: "block"` and
-//!   `permissionDecision` of allow/deny/ask. It does not accept
-//!   `additionalContext`.
-//! - `PostToolBatch` `decision: "block"` stops the loop before the next
-//!   model call.
-//! - `WorktreeRemove` discards JSON. A command hook must exit non-zero.
-//!   `exitCode` in this JSON is for the shim and for tests. Whether an MCP
-//!   tool error counts as that non-zero exit is **unverified**.
-//! - `StopFailure` ignores output. Reflex only records a snapshot.
-//!
-//! Unverified, and not relied on: the `Setup` matchers `--init` /
-//! `--maintenance`, and the default `CLAUDE_CODE_HOOK_HEARTBEAT_INTERVAL_MS`.
+//! Host contract (`https://code.claude.com/docs/en/hooks`):
+//! - `additionalContext` in `hookSpecificOutput` is capped at 10,000 chars.
+//! - `Stop` / `SubagentStop` / `PostToolBatch` block via top-level `decision: "block"` + `reason`.
+//! - `PreToolUse` denies via `hookSpecificOutput.permissionDecision: "deny"`.
+//! - `PermissionRequest` uses `hookSpecificOutput.decision.behavior` (never `updatedPermissions` for one-use permits).
+//! - `PreModelSwitch` uses top-level `decision: "block"` + `permissionDecision` (no `additionalContext`).
+//! - `WorktreeRemove` sets advisory `exitCode: 2`; `StopFailure` records snapshot only.
 
 use super::*;
 
-/// Host cap for one `additionalContext` string. Verified 2026-11-16.
 pub(super) const CONTEXT_CAP: usize = 10_000;
 const STOP_BLOCK_CAP: u32 = 2;
 const PERMIT_TTL_SECS: i64 = 15 * 60;
 const MAX_CITATIONS: usize = 32;
 
-/// Literal directive markers. Editable JSON, matched with `contains` and a
-/// token boundary, never a regex and never a domain lexicon.
 const DIRECTIVE_PHRASES_JSON: &str = r#"["remember this","remember that","never","always","rule:","from now on","going forward","don't ever","decision:"]"#;
 
-/// StopFailure `error` values the host documents. Anything else is stored as
-/// `unknown` so a raw provider string cannot land in the ledger.
 const STOP_ERRORS: &[&str] = &[
     "rate_limit",
     "overloaded",
@@ -58,6 +33,33 @@ const STOP_ERRORS: &[&str] = &[
 ];
 
 const SENSITIVE_TAGS: &[&str] = &["auth", "migration", "security"];
+
+const WEB_INTENT: &[&str] = &[
+    "http://",
+    "https://",
+    "scour the web",
+    "search the web",
+    "arxiv",
+    "github.com",
+    "latest docs",
+    "leaderboard",
+    "pricing",
+];
+
+const HANDLE_KEYS: &[&str] = &[
+    "id",
+    "memoryId",
+    "memory_id",
+    "node_id",
+    "from_handle",
+    "handle",
+    "to",
+    "source",
+    "source_id",
+    "target",
+    "target_id",
+    "supersedes",
+];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Permit {
@@ -104,80 +106,54 @@ pub(super) struct TurnLedger {
     pub saved: Vec<String>,
     pub intentions: Vec<Intention>,
     pub stop_failure: Option<StopSnap>,
-    /// Allowlisted witness commands that passed this turn: a commit receipt
-    /// must carry each one as its gate output.
     #[serde(default)]
     pub gates: Vec<String>,
-    /// What git says about each commit made this turn.
     #[serde(default)]
     pub commits: Vec<crate::commit_receipt::CommitFacts>,
-    /// A receipt named the SHA but left facts out: `(sha, missing)`.
     #[serde(default)]
     pub receipt_gaps: Vec<(String, Vec<String>)>,
-    /// Whether `SessionStart` has already audited instruction files in `cwd`.
     #[serde(default)]
     pub instruction_checked: bool,
-    /// Last user prompt text observed this turn (for Output Operator false-abstention check).
     #[serde(default)]
     pub last_prompt: String,
-    /// Tool calls executed in the current turn (for Execution Lease budget fuse).
     #[serde(default)]
     pub tool_calls_this_turn: u32,
-    /// Canonical key of the most recent tool failure in this turn (for spin-loop breaker).
     #[serde(default)]
     pub last_fail_key: String,
-    /// Consecutive identical failures without an intervening file edit.
     #[serde(default)]
     pub consecutive_same_fail: u32,
-    /// Canonical failure signature tracked by Anti-Spiral across blind edits (cleared only on passing shell rerun or new turn).
     #[serde(default)]
     pub spiral_fail_key: String,
-    /// Total identical failures in the current unresolved Anti-Spiral cycle, surviving blind edits.
     #[serde(default)]
     pub spiral_fail_count: u32,
-    /// Mid-conversation anti-spiral stage (0=normal, 1=must call recall/causal_walk, 2=must call search_web/invoke_subagent).
     #[serde(default)]
     pub spiral_stage: u8,
-    /// Canonical failure signature that triggered `spiral_stage`.
     #[serde(default)]
     pub spiral_sig: String,
-    /// True once `causal_walk` or `recall` ran after the current failure cycle.
     #[serde(default)]
     pub spiral_investigated: bool,
-    /// True once `search_web` or `invoke_subagent` ran after escalating to stage 2.
     #[serde(default)]
     pub spiral_escalated: bool,
-    /// True when the active Stage-2 failure requires external web/UI inspection (`browser`/`search_web`).
     #[serde(default)]
     pub spiral_requires_web: bool,
-    /// CLI binaries locked after an invalid `--flag` error until `--help` or source inspection runs.
     #[serde(default)]
     pub invalid_flag_locks: Vec<String>,
-    /// Files whose Chesterton's Fence / Labile anchors have been explicitly inspected via `causal_walk`/`recall`.
     #[serde(default)]
     pub fenced_files: Vec<String>,
-    /// Normalized hashes of user prompts already auto-captured as owner directives this session (prevents duplicates on multi-step PreInvocation).
     #[serde(default)]
     pub captured_prompt_hashes: Vec<String>,
-    /// Canonical tool names completed during the current turn for ToolOrder checks.
     #[serde(default)]
     pub completed_tools: Vec<String>,
-    /// Transient one-shot owner HALT directive captured in `observe` for `decide`.
     #[serde(skip)]
     pub pending_steer_halt: Option<String>,
-    /// Quarantined subagent branch merge error persisted across subprocess calls to hard-block completion until resolved.
     #[serde(default)]
     pub quarantined_subagent_error: Option<String>,
-    /// Exact unverified handles holding `quarantined_subagent_error` active until suppressed or superseded.
     #[serde(default)]
     pub quarantined_subagent_ids: Vec<String>,
-    /// External research/web lookups performed this turn requiring a `[RESEARCH-WHY]` `remember` receipt.
     #[serde(default)]
     pub researched: Vec<String>,
-    /// True once `remember(...)` persisted an explicit receipt after external research this turn.
     #[serde(default)]
     pub research_saved: bool,
-    /// Git HEAD SHA observed before shell commands in this turn so non-standard git history writes cannot evade receipts.
     #[serde(default)]
     pub head_before_turn: String,
 }
@@ -198,6 +174,16 @@ impl TurnLedger {
         self.receipt_gaps.clear();
         self.last_prompt.clear();
         self.tool_calls_this_turn = 0;
+        self.reset_spiral_state();
+        self.invalid_flag_locks.clear();
+        self.completed_tools.clear();
+        self.pending_steer_halt = None;
+        if self.quarantined_subagent_ids.is_empty() {
+            self.quarantined_subagent_error = None;
+        }
+    }
+
+    fn reset_spiral_state(&mut self) {
         self.last_fail_key.clear();
         self.consecutive_same_fail = 0;
         self.spiral_fail_key.clear();
@@ -207,12 +193,48 @@ impl TurnLedger {
         self.spiral_investigated = false;
         self.spiral_escalated = false;
         self.spiral_requires_web = false;
-        self.invalid_flag_locks.clear();
-        self.completed_tools.clear();
-        self.pending_steer_halt = None;
-        if self.quarantined_subagent_ids.is_empty() {
-            self.quarantined_subagent_error = None;
+    }
+
+    fn bump_failure_counters(&mut self, fail_key: &str, reset_on_new_key: bool) {
+        if self.last_fail_key == fail_key {
+            self.consecutive_same_fail = self.consecutive_same_fail.saturating_add(1);
+        } else {
+            self.last_fail_key.clear();
+            self.last_fail_key.push_str(fail_key);
+            self.consecutive_same_fail = 1;
         }
+        if self.spiral_fail_key == fail_key {
+            self.spiral_fail_count = self.spiral_fail_count.saturating_add(1);
+        } else {
+            self.spiral_fail_key.clear();
+            self.spiral_fail_key.push_str(fail_key);
+            self.spiral_fail_count = 1;
+            if reset_on_new_key {
+                self.spiral_escalated = false;
+                self.spiral_investigated = false;
+                self.spiral_stage = 0;
+                self.spiral_sig.clear();
+                self.spiral_requires_web = false;
+            }
+        }
+    }
+
+    pub(super) fn has_persisted_state(&self) -> bool {
+        !self.pending.is_empty()
+            || !self.unpaired.is_empty()
+            || !self.unreceipted.is_empty()
+            || !self.edited.is_empty()
+            || !self.saved.is_empty()
+            || self.spiral_stage > 0
+            || self.spiral_fail_count > 0
+            || self.consecutive_same_fail > 0
+            || !self.last_fail_key.is_empty()
+            || !self.fenced_files.is_empty()
+            || !self.invalid_flag_locks.is_empty()
+            || !self.completed_tools.is_empty()
+            || self.spiral_investigated
+            || self.spiral_escalated
+            || self.stop_failure.is_some()
     }
 }
 
@@ -225,13 +247,27 @@ pub(super) struct HostDecision {
     pub permit_message: Option<String>,
     pub updated_input: Option<Value>,
     pub retry: Option<bool>,
-    /// Hard-stop the agentic loop (`continue: false` + `stopReason`).
     pub halt_loop: bool,
     pub stop_reason: Option<String>,
-    /// Advisory process status for hosts that honor exit codes.
     pub exit_code: Option<i32>,
     pub overdue_item: Option<Value>,
     pub ledger: Value,
+}
+
+impl HostDecision {
+    fn deny_pre_tool(&mut self, reason: impl Into<String>) {
+        self.permission_decision = Some("deny".into());
+        self.permission_reason = Some(reason.into());
+    }
+
+    fn deny_pre_tool_with_halt(&mut self, reason: String, halt: bool) {
+        self.permission_decision = Some("deny".into());
+        self.permission_reason = Some(reason.clone());
+        if halt {
+            self.halt_loop = true;
+            self.stop_reason = Some(reason);
+        }
+    }
 }
 
 pub(super) fn cap_context(text: &str) -> String {
@@ -240,7 +276,7 @@ pub(super) fn cap_context(text: &str) -> String {
     }
     let note = "… [Vestige ledger: context truncated to 10000 characters]";
     let room = CONTEXT_CAP.saturating_sub(note.chars().count());
-    let mut out: String = text.chars().take(room).collect();
+    let mut out = trim_chars(text, room);
     out.push_str(note);
     out
 }
@@ -254,7 +290,6 @@ pub(super) fn host_json(event: &str, format: &str, text: &str, d: &HostDecision)
             v.insert("event".into(), json!(event));
         }
         write_top_level(&mut v, event, d);
-        // The command shim maps these to each host's own deny shape.
         if let Some(p) = &d.permission_decision {
             v.insert("permissionDecision".into(), json!(p));
             if let Some(r) = &d.permission_reason {
@@ -314,8 +349,6 @@ fn write_top_level(v: &mut serde_json::Map<String, Value>, event: &str, d: &Host
 
 fn specific_output(event: &str, text: &str, d: &HostDecision) -> Option<Value> {
     let mut spec = serde_json::Map::new();
-    // PreModelSwitch does not accept additionalContext (verified).
-    // StopFailure, and the observation-only events, ignore output.
     let context_ok = !matches!(
         event,
         "PreModelSwitch"
@@ -374,33 +407,37 @@ pub(super) fn register_single_use(g: &mut Global, row: &GateRow, stop_d16: &str)
             .iter()
             .rev()
             .find(|r| r.d16 == stop_d16)
-            .map(|r| r.preview.clone())
+            .map(|r| normalize_command(&r.preview))
+            .filter(|c| !c.is_empty())
     else {
         return;
     };
-    let command = normalize_command(&preview);
-    if command.is_empty() {
-        return;
-    }
     let id = row.d16();
     if g.p.permits.iter().any(|p| p.id == id) {
         return;
     }
     g.p.permits.push(Permit {
         id,
-        command,
+        command: preview,
         session: row.session.clone(),
         expires: Utc::now().timestamp() + PERMIT_TTL_SECS,
         consumed: false,
     });
-    if g.p.permits.len() > 100 {
-        let drop_n = g.p.permits.len() - 100;
-        g.p.permits.drain(..drop_n);
-    }
+    cap_vec_tail(&mut g.p.permits, 100);
     g.dirty = true;
 }
 
-/// Record what this firing changed and return factual lines for the turn budget.
+fn find_valid_permit_pos(
+    permits: &[Permit],
+    session: &str,
+    norm_cmd: &str,
+    now: i64,
+) -> Option<usize> {
+    permits.iter().position(|p| {
+        !p.consumed && p.session == session && p.command == norm_cmd && p.expires > now
+    })
+}
+
 pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     if inp.session.is_empty() {
         return Vec::new();
@@ -453,310 +490,9 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
             ));
-            // Pre-edit Chesterton's Fence & Labile anchor checks are enforced as hard
-            // `PreToolUse` `deny` verdicts in `pre_tool_use(...)` (never passive warnings).
         }
-        "PostToolUse" => {
-            note_gate(g, inp, storage);
-            note_success(g, inp);
-            note_store_receipts(g, inp, storage);
-            let anomaly_reason = detect_exit0_output_anomaly(inp);
-            let mut auto_escalated_msg: Option<String> = None;
-            {
-                let s = g.session(&inp.session);
-                s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
-                // Intervening file edit resets the Execution Lease spin-loop counter,
-                // while preserving Anti-Spiral (`spiral_fail_key` / `spiral_fail_count`)
-                // so blind edits without `causal_walk`/`recall` still escalate on repeat failure.
-                if is_edit_tool(&inp.tool) {
-                    s.ledger.last_fail_key.clear();
-                    s.ledger.consecutive_same_fail = 0;
-                }
-                if let Some(reason) = anomaly_reason {
-                    let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
-                    if s.ledger.last_fail_key == fail_key {
-                        s.ledger.consecutive_same_fail =
-                            s.ledger.consecutive_same_fail.saturating_add(1);
-                    } else {
-                        s.ledger.last_fail_key.clone_from(&fail_key);
-                        s.ledger.consecutive_same_fail = 1;
-                    }
-                    if s.ledger.spiral_fail_key == fail_key {
-                        s.ledger.spiral_fail_count = s.ledger.spiral_fail_count.saturating_add(1);
-                    } else {
-                        s.ledger.spiral_fail_key.clone_from(&fail_key);
-                        s.ledger.spiral_fail_count = 1;
-                    }
-                    if s.ledger.spiral_investigated && !s.ledger.spiral_escalated {
-                        let (route_hint, needs_web) =
-                            classify_spiral_escalation(&fail_key, &inp.command, &inp.stderr);
-                        s.ledger.spiral_stage = 2;
-                        s.ledger.spiral_sig.clone_from(&fail_key);
-                        s.ledger.spiral_requires_web = needs_web;
-                        auto_escalated_msg = Some(format!(
-                            "Vestige Anti-Spiral [Stage 2 / Exit-0 Anomaly]: `{fail_key}` reported `{reason}` even after local recall/walk. Stop local guesses — {route_hint}"
-                        ));
-                    } else {
-                        if s.ledger.spiral_stage < 1 {
-                            s.ledger.spiral_stage = 1;
-                            s.ledger.spiral_sig.clone_from(&fail_key);
-                        }
-                        auto_escalated_msg = Some(format!(
-                            "Vestige Anti-Spiral [Stage 1 / Exit-0 Anomaly]: `{fail_key}` exited 0 but output contains `{reason}`. Call `causal_walk` or `recall` before retrying or editing."
-                        ));
-                    }
-                }
-                let mcp_has_error = inp.tool_response.get("error").is_some()
-                    || inp.tool_response.get("isError").and_then(Value::as_bool) == Some(true);
-                if !mcp_has_error
-                    && !inp.tool.is_empty()
-                    && !s.ledger.completed_tools.iter().any(|t| t == &inp.tool)
-                {
-                    s.ledger.completed_tools.push(inp.tool.clone());
-                    if s.ledger.completed_tools.len() > 128 {
-                        s.ledger.completed_tools.remove(0);
-                    }
-                }
-                if is_causal_walk_only(inp) && !mcp_has_error {
-                    record_fenced_files(&mut s.ledger.fenced_files, inp);
-                }
-                if pairing::is_shell(&inp.tool)
-                    && is_cli_help_command(&inp.command)
-                    && let Some(bin) = extract_cli_binary(&inp.command)
-                {
-                    s.ledger.invalid_flag_locks.retain(|b| b != &bin);
-                }
-                if is_recall_or_walk(inp)
-                    && !mcp_has_error
-                    && (s.ledger.spiral_stage >= 1
-                        || !s.ledger.unpaired.is_empty()
-                        || s.ledger.consecutive_same_fail >= 1
-                        || s.ledger.spiral_fail_count >= 1)
-                {
-                    s.ledger.spiral_investigated = true;
-                    // If local Strata investigation returned 0 hits for an active failure,
-                    // auto-escalate directly to Stage 2 so the agent searches the web / delegates
-                    // instead of looping back into blind edits.
-                    if response_has_zero_investigation_hits(&inp.tool_response)
-                        && !s.ledger.spiral_escalated
-                    {
-                        let (route_hint, needs_web) = classify_spiral_escalation(
-                            &s.ledger.spiral_sig,
-                            &s.ledger.spiral_fail_key,
-                            "",
-                        );
-                        s.ledger.spiral_stage = 2;
-                        s.ledger.spiral_requires_web = needs_web;
-                        auto_escalated_msg = Some(format!(
-                            "Vestige Anti-Spiral [Stage 2 Auto-Escalation]: local `causal_walk`/`recall` returned 0 matching causes. {route_hint}"
-                        ));
-                    }
-                }
-                if is_web_or_subagent_for_lock(inp, s.ledger.spiral_requires_web)
-                    && (s.ledger.spiral_stage >= 1 || !s.ledger.unpaired.is_empty())
-                {
-                    s.ledger.spiral_escalated = true;
-                }
-            }
-            if let Some(msg) = auto_escalated_msg {
-                lines.push(msg);
-            }
-            if pairing::is_shell(&inp.tool) {
-                super::lease::release_mutex_for_session(storage.data_dir(), &inp.session);
-            }
-            if is_edit_tool(&inp.tool)
-                || (pairing::is_shell(&inp.tool)
-                    && (is_git_commit(&inp.command)
-                        || inp.command.contains("git checkout")
-                        || inp.command.contains("git merge")))
-            {
-                let touched = (!inp.file.is_empty()).then_some(inp.file.as_str());
-                let _ = crate::cognitive_kernel::sweep_anchor_watch(storage.as_ref(), touched);
-            }
-            if tool_leaf(&inp.tool) == "curate" {
-                let act = inp
-                    .tool_input
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if matches!(act, "suppress" | "edit" | "link" | "focus") {
-                    let target_opt = inp
-                        .tool_input
-                        .get("id")
-                        .or_else(|| inp.tool_input.get("memoryId"))
-                        .or_else(|| inp.tool_input.get("target_id"))
-                        .or_else(|| inp.tool_input.pointer("/params/referent_handle"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let s = g.session(&inp.session);
-                    if let Some(tid) = target_opt {
-                        s.ledger.quarantined_subagent_ids.retain(|q| q != &tid);
-                    }
-                    if s.ledger.quarantined_subagent_ids.is_empty() {
-                        s.ledger.quarantined_subagent_error = None;
-                    }
-                }
-            } else if tool_leaf(&inp.tool) == "remember" && receipt_present(&inp.tool_response) {
-                let mut cleared = Vec::new();
-                for key in ["supersedes", "closes"] {
-                    match inp.tool_input.get(key) {
-                        Some(Value::String(st)) if !st.trim().is_empty() => {
-                            cleared.push(st.trim().to_string());
-                        }
-                        Some(Value::Array(arr)) => {
-                            for v in arr.iter().filter_map(Value::as_str) {
-                                if !v.trim().is_empty() {
-                                    cleared.push(v.trim().to_string());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if !cleared.is_empty() {
-                    let s = g.session(&inp.session);
-                    s.ledger
-                        .quarantined_subagent_ids
-                        .retain(|q| !cleared.iter().any(|c| c == q));
-                    if s.ledger.quarantined_subagent_ids.is_empty() {
-                        s.ledger.quarantined_subagent_error = None;
-                    }
-                }
-            }
-            if !inp.agent.is_empty() && is_memory_write(inp) {
-                let mut written_ids: Vec<String> = Vec::new();
-                if let Some(nid) = inp
-                    .tool_response
-                    .get("nodeId")
-                    .and_then(Value::as_str)
-                    .filter(|id| is_memory_id(id))
-                {
-                    written_ids.push(nid.to_string());
-                }
-                if let Some(rows) = inp.tool_response.get("results").and_then(Value::as_array) {
-                    for row in rows {
-                        if let Some(nid) = row
-                            .get("nodeId")
-                            .and_then(Value::as_str)
-                            .filter(|id| is_memory_id(id))
-                            && !written_ids.iter().any(|x| x == nid)
-                        {
-                            written_ids.push(nid.to_string());
-                        }
-                    }
-                }
-                let input_content = inp
-                    .tool_input
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let input_tags_unverified = inp
-                    .tool_input
-                    .get("tags")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .any(|t| t.eq_ignore_ascii_case("unverified"))
-                    });
-                let input_unverified = input_content.to_ascii_uppercase().contains("UNVERIFIED:")
-                    || input_tags_unverified;
-                for nid in written_ids {
-                    let stored_unverified =
-                        storage.get_node(&nid).ok().flatten().is_some_and(|m| {
-                            m.content.to_ascii_uppercase().contains("UNVERIFIED:")
-                                || m.tags.iter().any(|t| t.eq_ignore_ascii_case("unverified"))
-                        });
-                    let staged_entry = if input_unverified || stored_unverified {
-                        format!("UNVERIFIED:{nid}")
-                    } else {
-                        nid
-                    };
-                    crate::cognitive_kernel::stage_subagent_write(
-                        storage.as_ref(),
-                        &inp.agent,
-                        &staged_entry,
-                    );
-                }
-            }
-        }
-        "PostToolUseFailure" => {
-            let spiral_eligible = spiral_counts_failure(inp);
-            if spiral_eligible {
-                note_failure(g, inp);
-            }
-            let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
-            let spiral_msg = {
-                let s = g.session(&inp.session);
-                s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
-                if spiral_eligible
-                    && pairing::is_shell(&inp.tool)
-                    && is_invalid_cli_flag_error(&inp.stderr, &inp.error)
-                    && let Some(bin) = extract_cli_binary(&inp.command)
-                    && !s.ledger.invalid_flag_locks.iter().any(|b| b == &bin)
-                {
-                    s.ledger.invalid_flag_locks.push(bin);
-                }
-                if spiral_eligible {
-                    if s.ledger.last_fail_key == fail_key {
-                        s.ledger.consecutive_same_fail =
-                            s.ledger.consecutive_same_fail.saturating_add(1);
-                    } else {
-                        s.ledger.last_fail_key.clone_from(&fail_key);
-                        s.ledger.consecutive_same_fail = 1;
-                    }
-                    if s.ledger.spiral_fail_key == fail_key {
-                        s.ledger.spiral_fail_count = s.ledger.spiral_fail_count.saturating_add(1);
-                    } else {
-                        s.ledger.spiral_fail_key.clone_from(&fail_key);
-                        s.ledger.spiral_fail_count = 1;
-                        // A brand-new failure key starts a fresh spiral. An investigation or an
-                        // escalation of an earlier, different failure does not carry over: carrying
-                        // `spiral_investigated` forward made the first failure of an unrelated
-                        // command jump straight to Stage 2 and lock every shell, read, and edit
-                        // behind search_web.
-                        s.ledger.spiral_escalated = false;
-                        s.ledger.spiral_investigated = false;
-                        s.ledger.spiral_stage = 0;
-                        s.ledger.spiral_sig.clear();
-                        s.ledger.spiral_requires_web = false;
-                    }
-                    let already_failed_once = s.ledger.spiral_fail_count >= 2;
-                    let failed_after_investigation =
-                        s.ledger.spiral_investigated && !s.ledger.spiral_escalated;
-                    if failed_after_investigation {
-                        let (route_hint, needs_web) =
-                            classify_spiral_escalation(&fail_key, &inp.command, &inp.stderr);
-                        s.ledger.spiral_stage = 2;
-                        s.ledger.spiral_sig.clone_from(&fail_key);
-                        s.ledger.spiral_requires_web = needs_web;
-                        Some(format!(
-                            "Vestige Anti-Spiral [Stage 2]: `{fail_key}` failed again even after `causal_walk`/`recall`. Stop editing or retrying locally — {route_hint}"
-                        ))
-                    } else if already_failed_once {
-                        if s.ledger.spiral_stage < 1 {
-                            s.ledger.spiral_stage = 1;
-                            s.ledger.spiral_sig.clone_from(&fail_key);
-                        }
-                        Some(format!(
-                            "Vestige Anti-Spiral [Stage 1]: `{fail_key}` failed {} consecutive times. Do not retry blindly — call `causal_walk` or `recall` first.",
-                            s.ledger.spiral_fail_count
-                        ))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            lines.extend(failure_causal_walk_lines(g, inp, storage));
-            if let Some(msg) = spiral_msg {
-                lines.push(msg);
-            }
-            if pairing::is_shell(&inp.tool) {
-                super::lease::release_mutex_for_session(storage.data_dir(), &inp.session);
-            }
-        }
+        "PostToolUse" => observe_post_tool_use(g, inp, storage, &mut lines),
+        "PostToolUseFailure" => observe_post_tool_failure(g, inp, storage, &mut lines),
         "PostModelSwitch" => {
             lines.extend(crate::cognitive_kernel::anchor_watch_lines(
                 storage.as_ref(),
@@ -792,14 +528,13 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                     parent_held,
                     &inp.tool_input,
                 );
-                let encoded_tok = passport.encode_token();
                 lines.push(format!(
                     "SubagentPassport issued: `{}` (caveats={}, branch=`{}`). Export `{}`={}",
                     passport.passport_id,
                     passport.caveats.len(),
                     branch,
                     vestige_hook::passport::PASSPORT_ENV_VAR,
-                    encoded_tok
+                    passport.encode_token()
                 ));
             }
         }
@@ -841,6 +576,259 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
     lines
 }
 
+fn observe_post_tool_use(
+    g: &mut Global,
+    inp: &Input,
+    storage: &Arc<Storage>,
+    lines: &mut Vec<String>,
+) {
+    note_gate(g, inp, storage);
+    note_success(g, inp);
+    note_store_receipts(g, inp, storage);
+    let anomaly_reason = detect_exit0_output_anomaly(inp);
+    let mut auto_escalated_msg: Option<String> = None;
+    {
+        let s = g.session(&inp.session);
+        s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
+        if is_edit_tool(&inp.tool) {
+            s.ledger.last_fail_key.clear();
+            s.ledger.consecutive_same_fail = 0;
+        }
+        if let Some(reason) = anomaly_reason {
+            let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
+            s.ledger.bump_failure_counters(&fail_key, false);
+            if s.ledger.spiral_investigated && !s.ledger.spiral_escalated {
+                let (route_hint, needs_web) =
+                    classify_spiral_escalation(&fail_key, &inp.command, &inp.stderr);
+                s.ledger.spiral_stage = 2;
+                s.ledger.spiral_sig.clone_from(&fail_key);
+                s.ledger.spiral_requires_web = needs_web;
+                auto_escalated_msg = Some(format!(
+                    "Vestige Anti-Spiral [Stage 2 / Exit-0 Anomaly]: `{fail_key}` reported `{reason}` even after local recall/walk. Stop local guesses — {route_hint}"
+                ));
+            } else {
+                if s.ledger.spiral_stage < 1 {
+                    s.ledger.spiral_stage = 1;
+                    s.ledger.spiral_sig.clone_from(&fail_key);
+                }
+                auto_escalated_msg = Some(format!(
+                    "Vestige Anti-Spiral [Stage 1 / Exit-0 Anomaly]: `{fail_key}` exited 0 but output contains `{reason}`. Call `causal_walk` or `recall` before retrying or editing."
+                ));
+            }
+        }
+        let mcp_has_error = response_has_mcp_error(&inp.tool_response);
+        if !mcp_has_error
+            && !inp.tool.is_empty()
+            && !s.ledger.completed_tools.iter().any(|t| t == &inp.tool)
+        {
+            s.ledger.completed_tools.push(inp.tool.clone());
+            cap_vec_tail(&mut s.ledger.completed_tools, 128);
+        }
+        if is_causal_walk_only(inp) && !mcp_has_error {
+            record_fenced_files(&mut s.ledger.fenced_files, inp);
+        }
+        if pairing::is_shell(&inp.tool)
+            && is_cli_help_command(&inp.command)
+            && let Some(bin) = extract_cli_binary(&inp.command)
+        {
+            s.ledger.invalid_flag_locks.retain(|b| b != &bin);
+        }
+        if is_recall_or_walk(inp)
+            && !mcp_has_error
+            && (s.ledger.spiral_stage >= 1
+                || !s.ledger.unpaired.is_empty()
+                || s.ledger.consecutive_same_fail >= 1
+                || s.ledger.spiral_fail_count >= 1)
+        {
+            s.ledger.spiral_investigated = true;
+            if response_has_zero_investigation_hits(&inp.tool_response)
+                && !s.ledger.spiral_escalated
+            {
+                let (route_hint, needs_web) =
+                    classify_spiral_escalation(&s.ledger.spiral_sig, &s.ledger.spiral_fail_key, "");
+                s.ledger.spiral_stage = 2;
+                s.ledger.spiral_requires_web = needs_web;
+                auto_escalated_msg = Some(format!(
+                    "Vestige Anti-Spiral [Stage 2 Auto-Escalation]: local `causal_walk`/`recall` returned 0 matching causes. {route_hint}"
+                ));
+            }
+        }
+        if is_web_or_subagent_for_lock(inp, s.ledger.spiral_requires_web)
+            && (s.ledger.spiral_stage >= 1 || !s.ledger.unpaired.is_empty())
+        {
+            s.ledger.spiral_escalated = true;
+        }
+    }
+    if let Some(msg) = auto_escalated_msg {
+        lines.push(msg);
+    }
+    if pairing::is_shell(&inp.tool) {
+        super::lease::release_mutex_for_session(storage.data_dir(), &inp.session);
+    }
+    if is_edit_tool(&inp.tool)
+        || (pairing::is_shell(&inp.tool)
+            && (is_git_commit(&inp.command)
+                || inp.command.contains("git checkout")
+                || inp.command.contains("git merge")))
+    {
+        let touched = (!inp.file.is_empty()).then_some(inp.file.as_str());
+        let _ = crate::cognitive_kernel::sweep_anchor_watch(storage.as_ref(), touched);
+    }
+    clear_resolved_quarantine_on_post_tool(g, inp);
+    if !inp.agent.is_empty() && is_memory_write(inp) {
+        stage_subagent_memory_writes(inp, storage);
+    }
+}
+
+fn clear_resolved_quarantine_on_post_tool(g: &mut Global, inp: &Input) {
+    let leaf = tool_leaf(&inp.tool);
+    if leaf == "curate" {
+        let act = v_str(&inp.tool_input, &["action"]).unwrap_or("");
+        if matches!(act, "suppress" | "edit" | "link" | "focus") {
+            let target_opt = v_str(&inp.tool_input, &["id", "memoryId", "target_id"])
+                .or_else(|| {
+                    inp.tool_input
+                        .pointer("/params/referent_handle")
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_string);
+            let s = g.session(&inp.session);
+            if let Some(tid) = target_opt {
+                s.ledger.quarantined_subagent_ids.retain(|q| q != &tid);
+            }
+            if s.ledger.quarantined_subagent_ids.is_empty() {
+                s.ledger.quarantined_subagent_error = None;
+            }
+        }
+    } else if leaf == "remember" && receipt_present(&inp.tool_response) {
+        let mut cleared = Vec::new();
+        for key in ["supersedes", "closes"] {
+            match inp.tool_input.get(key) {
+                Some(Value::String(st)) if !st.trim().is_empty() => {
+                    cleared.push(st.trim().to_string());
+                }
+                Some(Value::Array(arr)) => {
+                    cleared.extend(
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if !cleared.is_empty() {
+            let s = g.session(&inp.session);
+            s.ledger
+                .quarantined_subagent_ids
+                .retain(|q| !cleared.iter().any(|c| c == q));
+            if s.ledger.quarantined_subagent_ids.is_empty() {
+                s.ledger.quarantined_subagent_error = None;
+            }
+        }
+    }
+}
+
+fn stage_subagent_memory_writes(inp: &Input, storage: &Arc<Storage>) {
+    let mut written_ids: Vec<String> = Vec::new();
+    if let Some(nid) = v_str(&inp.tool_response, &["nodeId"]).filter(|id| is_memory_id(id)) {
+        written_ids.push(nid.to_string());
+    }
+    if let Some(rows) = inp.tool_response.get("results").and_then(Value::as_array) {
+        for row in rows {
+            if let Some(nid) = v_str(row, &["nodeId"]).filter(|id| is_memory_id(id))
+                && !written_ids.iter().any(|x| x == nid)
+            {
+                written_ids.push(nid.to_string());
+            }
+        }
+    }
+    let input_content = v_str(&inp.tool_input, &["content"]).unwrap_or("");
+    let input_tags_unverified = inp
+        .tool_input
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|t| t.eq_ignore_ascii_case("unverified"))
+        });
+    let input_unverified =
+        input_content.to_ascii_uppercase().contains("UNVERIFIED:") || input_tags_unverified;
+    for nid in written_ids {
+        let stored_unverified = storage.get_node(&nid).ok().flatten().is_some_and(|m| {
+            m.content.to_ascii_uppercase().contains("UNVERIFIED:")
+                || m.tags.iter().any(|t| t.eq_ignore_ascii_case("unverified"))
+        });
+        let staged_entry = if input_unverified || stored_unverified {
+            format!("UNVERIFIED:{nid}")
+        } else {
+            nid
+        };
+        crate::cognitive_kernel::stage_subagent_write(storage.as_ref(), &inp.agent, &staged_entry);
+    }
+}
+
+fn observe_post_tool_failure(
+    g: &mut Global,
+    inp: &Input,
+    storage: &Arc<Storage>,
+    lines: &mut Vec<String>,
+) {
+    let spiral_eligible = spiral_counts_failure(inp);
+    if spiral_eligible {
+        note_failure(g, inp);
+    }
+    let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
+    let spiral_msg = {
+        let s = g.session(&inp.session);
+        s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
+        if spiral_eligible
+            && pairing::is_shell(&inp.tool)
+            && is_invalid_cli_flag_error(&inp.stderr, &inp.error)
+            && let Some(bin) = extract_cli_binary(&inp.command)
+            && !s.ledger.invalid_flag_locks.iter().any(|b| b == &bin)
+        {
+            s.ledger.invalid_flag_locks.push(bin);
+        }
+        if spiral_eligible {
+            s.ledger.bump_failure_counters(&fail_key, true);
+            if s.ledger.spiral_investigated && !s.ledger.spiral_escalated {
+                let (route_hint, needs_web) =
+                    classify_spiral_escalation(&fail_key, &inp.command, &inp.stderr);
+                s.ledger.spiral_stage = 2;
+                s.ledger.spiral_sig.clone_from(&fail_key);
+                s.ledger.spiral_requires_web = needs_web;
+                Some(format!(
+                    "Vestige Anti-Spiral [Stage 2]: `{fail_key}` failed again even after `causal_walk`/`recall`. Stop editing or retrying locally — {route_hint}"
+                ))
+            } else if s.ledger.spiral_fail_count >= 2 {
+                if s.ledger.spiral_stage < 1 {
+                    s.ledger.spiral_stage = 1;
+                    s.ledger.spiral_sig.clone_from(&fail_key);
+                }
+                Some(format!(
+                    "Vestige Anti-Spiral [Stage 1]: `{fail_key}` failed {} consecutive times. Do not retry blindly — call `causal_walk` or `recall` first.",
+                    s.ledger.spiral_fail_count
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    lines.extend(failure_causal_walk_lines(g, inp, storage));
+    if let Some(msg) = spiral_msg {
+        lines.push(msg);
+    }
+    if pairing::is_shell(&inp.tool) {
+        super::lease::release_mutex_for_session(storage.data_dir(), &inp.session);
+    }
+}
+
 pub(super) fn decide(
     g: &mut Global,
     inp: &Input,
@@ -854,7 +842,6 @@ pub(super) fn decide(
     if inp.event == "UserPromptSubmit" {
         let s = g.session(&inp.session);
         if !s.ledger.pending.is_empty() {
-            // The matched phrases only, never the prompt.
             d.ledger =
                 json!({"pending_save": {"turn": s.turn, "phrases": s.ledger.pending.clone()}});
         }
@@ -872,8 +859,8 @@ pub(super) fn decide(
         "PostToolBatch" => batch_decision(g, inp, storage, &mut d),
         _ => {}
     }
-    let blocks = g.session(&inp.session).ledger.stop_blocks;
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
+        let blocks = g.session(&inp.session).ledger.stop_blocks;
         d.ledger = json!({
             "enforce": {
                 "decision": if d.block_reason.is_some() { "block" } else { "allow" },
@@ -891,8 +878,8 @@ fn note_intentions(g: &mut Global, inp: &Input) {
     };
     let s = g.session(&inp.session);
     for row in rows {
-        let id = row.get("id").and_then(Value::as_str).unwrap_or("").trim();
-        if id.is_empty() || id.len() > 80 {
+        let id = v_str(row, &["id"]).unwrap_or("").trim();
+        if id.is_empty() || id.len() > 80 || s.ledger.intentions.iter().any(|i| i.id == id) {
             continue;
         }
         let tags = row
@@ -901,17 +888,15 @@ fn note_intentions(g: &mut Global, inp: &Input) {
             .map_or_default(|a| {
                 a.iter()
                     .filter_map(Value::as_str)
-                    .map(str::to_string)
                     .filter(|t| t.len() <= 64)
                     .take(8)
-                    .collect::<Vec<_>>()
+                    .map(str::to_string)
+                    .collect()
             });
-        if !s.ledger.intentions.iter().any(|i| i.id == id) {
-            s.ledger.intentions.push(Intention {
-                id: id.to_string(),
-                tags,
-            });
-        }
+        s.ledger.intentions.push(Intention {
+            id: id.to_string(),
+            tags,
+        });
     }
 }
 
@@ -978,15 +963,7 @@ fn is_conversational_venting_or_question(prompt: &str) -> bool {
         "lied to me",
         "zero progress",
     ];
-    let trimmed = prompt.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let starts_with_rule_spec = lower
-        .lines()
-        .any(|l| l.trim_start_matches(['-', '*', ' ']).starts_with("rule:"));
-    if !starts_with_rule_spec && VENTING_OR_CONVERSATIONAL.iter().any(|p| lower.contains(p)) {
-        return true;
-    }
-    let has_explicit_marker = [
+    const EXPLICIT_MARKERS: &[&str] = &[
         "rule:",
         "owner directive",
         "invariant:",
@@ -995,24 +972,18 @@ fn is_conversational_venting_or_question(prompt: &str) -> bool {
         "going forward",
         "remember this",
         "remember that",
-    ]
-    .iter()
-    .any(|m| lower.contains(m));
-    if has_explicit_marker {
-        return false;
-    }
-    trimmed.contains('?')
-}
-
-fn is_standing_directive_prompt(prompt: &str) -> bool {
+    ];
     let trimmed = prompt.trim();
-    !is_conversational_venting_or_question(trimmed)
-        && vestige_hook::rules::is_imperative_directive_prompt(trimmed)
+    let lower = trimmed.to_ascii_lowercase();
+    let starts_with_rule_spec = lower
+        .lines()
+        .any(|l| l.trim_start_matches(['-', '*', ' ']).starts_with("rule:"));
+    if !starts_with_rule_spec && VENTING_OR_CONVERSATIONAL.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    !EXPLICIT_MARKERS.iter().any(|m| lower.contains(m)) && trimmed.contains('?')
 }
 
-/// Autonomic pre-turn directive capture: persists standing directives into Strata
-/// BEFORE token #1 and compiles them into active `O(1)` rules in `<data_dir>/rules/compiled_rules.json`
-/// (never passive, never waiting for Stop).
 fn capture_and_surface_directives(
     g: &mut Global,
     inp: &Input,
@@ -1022,118 +993,103 @@ fn capture_and_surface_directives(
     if inp.prompt.is_empty() || is_conversational_venting_or_question(&inp.prompt) {
         return lines;
     }
-    let is_imperative = vestige_hook::rules::is_imperative_directive_prompt(&inp.prompt);
+    let trimmed = inp.prompt.trim();
+    let is_imperative = vestige_hook::rules::is_imperative_directive_prompt(trimmed);
     let matched: Vec<String> = directive_phrases()
         .into_iter()
         .filter(|phrase| contains_phrase(&inp.prompt, phrase))
         .collect();
-
-    if !matched.is_empty() || is_imperative {
-        if !inp.no_enforce && is_standing_directive_prompt(&inp.prompt) {
-            let trimmed = inp.prompt.trim();
-            let norm_for_hash = trimmed
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase();
-            let digest = sha2::Sha256::digest(norm_for_hash.as_bytes());
-            let mut prompt_hash = String::with_capacity(16);
-            for b in digest.iter().take(8) {
-                let _ = std::fmt::Write::write_fmt(&mut prompt_hash, format_args!("{b:02x}"));
-            }
-            if g.session(&inp.session)
-                .ledger
-                .captured_prompt_hashes
-                .contains(&prompt_hash)
-            {
-                return lines;
-            }
-            let content = trim_chars(trimmed, 1200);
-            let mut tags = vec![
-                "pinned".to_string(),
-                "owner-directive".to_string(),
-                "auto-reflex-directive".to_string(),
-            ];
-            for path in file_handles(trimmed).into_iter().take(4) {
-                let tag = format!("file:{}", path.replace('\\', "/"));
-                if !tags.contains(&tag) {
-                    tags.push(tag);
-                }
-            }
-            let node_type = "decision".to_string();
-            match storage.ingest_in_scope(
-                vestige_core::IngestInput {
-                    content,
-                    node_type,
-                    tags,
-                    ..Default::default()
-                },
-                "user",
-            ) {
-                Ok(node) => {
-                    crate::circuit_index::mark_zset_delta(storage.as_ref(), &node.id, 1);
-                    let compiled_count = vestige_hook::rules::upsert_memory_rules(
-                        storage.data_dir(),
-                        &node.id,
-                        &node.content,
-                        &node.node_type,
-                        &node.tags,
-                        "user",
-                        Utc::now().timestamp_millis(),
-                    )
-                    .map_or(0, |v| v.len());
-                    let _ = crate::cognitive_kernel::compile_ingest_write(
-                        storage.as_ref(),
-                        &crate::cognitive_kernel::IntakeWriteRequest {
-                            node_id: &node.id,
-                            content: &node.content,
-                            node_type: &node.node_type,
-                            tags: &node.tags,
-                            scope: "user",
-                            repo_path: (!inp.cwd.is_empty()).then_some(inp.cwd.as_str()),
-                            files: &[],
-                        },
-                    );
-                    let s = g.session(&inp.session);
-                    if !s.ledger.captured_prompt_hashes.contains(&prompt_hash) {
-                        s.ledger.captured_prompt_hashes.push(prompt_hash);
-                        if s.ledger.captured_prompt_hashes.len() > 32 {
-                            s.ledger.captured_prompt_hashes.remove(0);
-                        }
-                    }
-                    let turn = s.turn;
-                    s.context(&inp.agent)
-                        .hold(&node.id, turn, "reflex:auto-directive", None);
-                    let mut preview_phrases: Vec<&str> =
-                        matched.iter().take(3).map(String::as_str).collect();
-                    if preview_phrases.is_empty() {
-                        preview_phrases.push("imperative");
-                    }
-                    let compiled_suffix = if compiled_count > 0 {
-                        format!(" ({compiled_count} active enforcement rule(s) compiled)")
-                    } else {
-                        String::new()
-                    };
-                    lines.push(format!(
-                        "Vestige ledger: auto-saved owner directive (\"{}\") as {} [pinned, owner-directive]{} before response.",
-                        preview_phrases.join("\", \""),
-                        node.id,
-                        compiled_suffix
-                    ));
-                }
-                Err(_) => {
-                    // Fail closed: if store write was refused (e.g. secret policy), keep Stop block active.
-                    note_directives(g, inp);
-                }
-            }
-        } else if !matched.is_empty()
-            && (is_imperative
-                || matched
-                    .iter()
-                    .any(|m| !matches!(m.as_str(), "never" | "always")))
+    if matched.is_empty() && !is_imperative {
+        return lines;
+    }
+    if !inp.no_enforce && is_imperative {
+        let norm_for_hash = trimmed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let prompt_hash = sha256_prefix(&norm_for_hash, 16);
+        if g.session(&inp.session)
+            .ledger
+            .captured_prompt_hashes
+            .contains(&prompt_hash)
         {
-            note_directives(g, inp);
+            return lines;
         }
+        let mut tags = vec![
+            "pinned".to_string(),
+            "owner-directive".to_string(),
+            "auto-reflex-directive".to_string(),
+        ];
+        for path in file_handles(trimmed).into_iter().take(4) {
+            push_unique(&mut tags, &format!("file:{}", path.replace('\\', "/")));
+        }
+        match storage.ingest_in_scope(
+            vestige_core::IngestInput {
+                content: trim_chars(trimmed, 1200),
+                node_type: "decision".to_string(),
+                tags,
+                ..Default::default()
+            },
+            "user",
+        ) {
+            Ok(node) => {
+                crate::circuit_index::mark_zset_delta(storage.as_ref(), &node.id, 1);
+                let compiled_count = vestige_hook::rules::upsert_memory_rules(
+                    storage.data_dir(),
+                    &node.id,
+                    &node.content,
+                    &node.node_type,
+                    &node.tags,
+                    "user",
+                    Utc::now().timestamp_millis(),
+                )
+                .map_or(0, |v| v.len());
+                let _ = crate::cognitive_kernel::compile_ingest_write(
+                    storage.as_ref(),
+                    &crate::cognitive_kernel::IntakeWriteRequest {
+                        node_id: &node.id,
+                        content: &node.content,
+                        node_type: &node.node_type,
+                        tags: &node.tags,
+                        scope: "user",
+                        repo_path: (!inp.cwd.is_empty()).then_some(inp.cwd.as_str()),
+                        files: &[],
+                    },
+                );
+                let s = g.session(&inp.session);
+                if !s.ledger.captured_prompt_hashes.contains(&prompt_hash) {
+                    s.ledger.captured_prompt_hashes.push(prompt_hash);
+                    cap_vec_tail(&mut s.ledger.captured_prompt_hashes, 32);
+                }
+                let turn = s.turn;
+                s.context(&inp.agent)
+                    .hold(&node.id, turn, "reflex:auto-directive", None);
+                let mut preview_phrases: Vec<&str> =
+                    matched.iter().take(3).map(String::as_str).collect();
+                if preview_phrases.is_empty() {
+                    preview_phrases.push("imperative");
+                }
+                let compiled_suffix = if compiled_count > 0 {
+                    format!(" ({compiled_count} active enforcement rule(s) compiled)")
+                } else {
+                    String::new()
+                };
+                lines.push(format!(
+                    "Vestige ledger: auto-saved owner directive (\"{}\") as {} [pinned, owner-directive]{compiled_suffix} before response.",
+                    preview_phrases.join("\", \""),
+                    node.id
+                ));
+            }
+            Err(_) => note_directives(g, inp),
+        }
+    } else if !matched.is_empty()
+        && (is_imperative
+            || matched
+                .iter()
+                .any(|m| !matches!(m.as_str(), "never" | "always")))
+    {
+        note_directives(g, inp);
     }
     lines
 }
@@ -1154,14 +1110,12 @@ fn handle_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<Stri
         let [id] = resolution.ids.as_slice() else {
             continue;
         };
-        if held.contains(id) {
-            s.ledger.handles_told.push(handle);
-            continue;
-        }
-        lines.push(format!("Vestige ledger: {handle} is on the log as {id}."));
-        s.ledger.handles_told.push(handle);
-        if lines.len() == 4 {
-            break;
+        s.ledger.handles_told.push(handle.clone());
+        if !held.contains(id) {
+            lines.push(format!("Vestige ledger: {handle} is on the log as {id}."));
+            if lines.len() == 4 {
+                break;
+            }
         }
     }
     lines
@@ -1176,8 +1130,7 @@ fn scope_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<Strin
             continue;
         }
         s.ledger.scopes_seen.push(scope.clone());
-        let tag = format!("scope:{scope}");
-        let resolution = storage.resolve_handle(&tag);
+        let resolution = storage.resolve_handle(&format!("scope:{scope}"));
         let [id] = resolution.ids.as_slice() else {
             continue;
         };
@@ -1208,12 +1161,14 @@ fn instruction_file_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -
     if inp.cwd.is_empty() {
         return Vec::new();
     }
-    let already = g.session(&inp.session).ledger.instruction_checked;
-    if already && !matches!(inp.source.as_str(), "compact" | "clear") {
+    if g.session(&inp.session).ledger.instruction_checked
+        && !matches!(inp.source.as_str(), "compact" | "clear")
+    {
         return Vec::new();
     }
     g.session(&inp.session).ledger.instruction_checked = true;
     let retired = g.p.retired.clone();
+    let sup = SupersessionIndex::load(storage);
     let cwd = Path::new(&inp.cwd);
     let mut issues = Vec::new();
     for rel in FILES {
@@ -1228,7 +1183,7 @@ fn instruction_file_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -
             continue;
         };
         for handle in memory_handles(&text) {
-            match classify_handle(storage, &retired, &handle) {
+            match classify_handle_with_index(storage, &retired, &handle, &sup) {
                 HandleDisposition::Live(_) => {}
                 HandleDisposition::Replaced(target) => {
                     issues.push(format!("{rel}: {handle} -> {target}"));
@@ -1263,12 +1218,9 @@ fn instruction_file_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -
 
 fn resume_lines(g: &mut Global, inp: &Input) -> Vec<String> {
     let s = g.session(&inp.session);
-    let Some(snap) = s.ledger.stop_failure.clone() else {
+    let Some(snap) = s.ledger.stop_failure.clone().filter(|sf| !sf.told) else {
         return Vec::new();
     };
-    if snap.told {
-        return Vec::new();
-    }
     if let Some(sf) = s.ledger.stop_failure.as_mut() {
         sf.told = true;
     }
@@ -1284,32 +1236,35 @@ fn resume_lines(g: &mut Global, inp: &Input) -> Vec<String> {
 }
 
 fn subagent_lines(g: &mut Global) -> Vec<String> {
-    let rules: Vec<&str> =
+    let rules: Vec<String> =
         g.p.rules
             .iter()
             .rev()
             .take(6)
-            .map(|(_, id)| id.as_str())
+            .map(|(_, id)| id.clone())
             .collect();
-    let session_ids: Vec<String> = g.sessions.keys().cloned().collect();
     let mut debts = Vec::new();
     let mut intents = Vec::new();
-    for id in &session_ids {
-        if let Some(s) = g.sessions.get(id) {
-            debts.extend(s.ledger.pending.iter().cloned());
-            intents.extend(s.ledger.intentions.iter().map(|i| i.id.clone()));
-        }
+    for s in g.sessions.values() {
+        debts.extend(s.ledger.pending.iter().cloned());
+        intents.extend(s.ledger.intentions.iter().map(|i| i.id.clone()));
     }
     if rules.is_empty() && debts.is_empty() && intents.is_empty() {
         return Vec::new();
     }
-    let line = format!(
-        "Vestige ledger: parent rulebook {}; open debts {}; intentions {}.",
-        list_or_none(&rules.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()),
-        list_or_none(&debts),
-        list_or_none(&intents)
-    );
-    vec![trim_chars(&line, 1500)]
+    vec![trim_chars(
+        &format!(
+            "Vestige ledger: parent rulebook {}; open debts {}; intentions {}.",
+            list_or_none(&rules),
+            list_or_none(&debts),
+            list_or_none(&intents)
+        ),
+        1500,
+    )]
+}
+
+fn response_has_mcp_error(resp: &Value) -> bool {
+    resp.get("error").is_some() || resp.get("isError").and_then(Value::as_bool) == Some(true)
 }
 
 fn note_success(g: &mut Global, inp: &Input) {
@@ -1327,8 +1282,8 @@ fn note_success(g: &mut Global, inp: &Input) {
     if is_prove(inp) {
         s.ledger.unpaired.retain(|u| u.agent != agent);
     }
-    let mcp_has_error = inp.tool_response.get("error").is_some()
-        || inp.tool_response.get("isError").and_then(Value::as_bool) == Some(true);
+    let mcp_has_error = response_has_mcp_error(&inp.tool_response);
+    let cur_fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
     let matches_locked_shell = pairing::is_shell(&inp.tool)
         && !is_cli_help_command(&inp.command)
         && !inp.command.to_ascii_lowercase().contains(" --version")
@@ -1339,8 +1294,7 @@ fn note_success(g: &mut Global, inp: &Input) {
             &inp.stderr,
         )
         && (s.ledger.spiral_fail_key.is_empty()
-            || super::lease::failure_key(&inp.tool, &inp.file, &inp.command)
-                == s.ledger.spiral_fail_key
+            || cur_fail_key == s.ledger.spiral_fail_key
             || extract_cli_binary(&inp.command).is_some_and(|b| {
                 s.ledger
                     .spiral_fail_key
@@ -1350,8 +1304,7 @@ fn note_success(g: &mut Global, inp: &Input) {
     let matches_locked_non_shell = !pairing::is_shell(&inp.tool)
         && !mcp_has_error
         && !s.ledger.spiral_fail_key.is_empty()
-        && super::lease::failure_key(&inp.tool, &inp.file, &inp.command)
-            == s.ledger.spiral_fail_key;
+        && cur_fail_key == s.ledger.spiral_fail_key;
     if !s
         .ledger
         .unpaired
@@ -1359,23 +1312,12 @@ fn note_success(g: &mut Global, inp: &Input) {
         .any(|u| u.agent == agent && u.turn == s.turn)
         && (is_prove(inp) || matches_locked_shell || matches_locked_non_shell)
     {
-        s.ledger.last_fail_key.clear();
-        s.ledger.consecutive_same_fail = 0;
-        s.ledger.spiral_fail_key.clear();
-        s.ledger.spiral_fail_count = 0;
-        s.ledger.spiral_stage = 0;
-        s.ledger.spiral_sig.clear();
-        s.ledger.spiral_investigated = false;
-        s.ledger.spiral_escalated = false;
-        s.ledger.spiral_requires_web = false;
+        s.ledger.reset_spiral_state();
     }
     if is_edit_tool(&inp.tool) {
         let declared = extract_all_candidate_paths(&inp.file, &inp.tool_input);
         for d in &declared {
-            let norm = normalize_repo_path(d, &inp.cwd);
-            if !norm.is_empty() && !s.ledger.edited.iter().any(|f| f == &norm) {
-                s.ledger.edited.push(norm);
-            }
+            push_unique(&mut s.ledger.edited, &normalize_repo_path(d, &inp.cwd));
         }
         let mut observed: Vec<String> = Vec::new();
         for key in [
@@ -1386,40 +1328,31 @@ fn note_success(g: &mut Global, inp: &Input) {
             "editedFiles",
         ] {
             if let Some(arr) = inp.tool_response.get(key).and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(p) = item.as_str() {
-                        observed.push(p.to_string());
-                    }
-                }
+                observed.extend(arr.iter().filter_map(Value::as_str).map(str::to_string));
             }
         }
         for single_key in ["filePath", "file_path", "path"] {
-            if let Some(p) = inp.tool_response.get(single_key).and_then(Value::as_str)
-                && !p.trim().is_empty()
+            if let Some(p) =
+                v_str(&inp.tool_response, &[single_key]).filter(|p| !p.trim().is_empty())
             {
                 observed.push(p.to_string());
             }
         }
         for collateral in isolate_unexpected_efference_diff(&declared, &observed, &inp.cwd) {
-            if !s.ledger.edited.iter().any(|f| f == &collateral) {
-                s.ledger.edited.push(collateral);
-            }
+            push_unique(&mut s.ledger.edited, &collateral);
         }
     }
     if !mcp_has_error && is_external_research_tool(&inp.tool) {
         let target = extract_research_descriptor(inp);
         if !target.is_empty() && !s.ledger.researched.iter().any(|r| r == &target) {
             s.ledger.researched.push(target);
-            if s.ledger.researched.len() > 32 {
-                s.ledger.researched.remove(0);
-            }
+            cap_vec_tail(&mut s.ledger.researched, 32);
         }
         s.ledger.research_saved = false;
     }
-    let git_created_commit = pairing::is_shell(&inp.tool)
-        && (is_git_commit(&inp.command) || is_git_history_write(&inp.command));
-    if git_created_commit
-        && let Some(sha) = pairing::git_head(&inp.cwd)
+    if pairing::is_shell(&inp.tool)
+        && (is_git_commit(&inp.command) || is_git_history_write(&inp.command))
+        && let Some(mut sha) = pairing::git_head(&inp.cwd)
         && (is_git_commit(&inp.command)
             || s.ledger.head_before_turn.is_empty()
             || !sha.eq_ignore_ascii_case(&s.ledger.head_before_turn))
@@ -1429,9 +1362,6 @@ fn note_success(g: &mut Global, inp: &Input) {
             .iter()
             .any(|x| x.eq_ignore_ascii_case(&sha))
     {
-        // The ledger keeps the full SHA git reports, so a receipt and the
-        // `commit:<sha>` tag match exactly.
-        let mut sha = sha;
         if let Some(facts) = crate::commit_receipt::read(Path::new(&inp.cwd), &sha) {
             sha.clone_from(&facts.sha);
             s.ledger.commits.retain(|c| c.sha != facts.sha);
@@ -1468,20 +1398,16 @@ fn note_success(g: &mut Global, inp: &Input) {
                         || path.ends_with(&format!("/{c}"))
                         || c.ends_with(&format!("/{path}"))
                 });
-            if matches_covered && !s.ledger.saved.iter().any(|p| p == &path) {
-                s.ledger.saved.push(path);
+            if matches_covered {
+                push_unique(&mut s.ledger.saved, &path);
             }
         }
     }
 }
 
-/// A memory write that names a commit's SHA settles that commit only when it
-/// also names every fact git reports (parents, branch, author, files) and
-/// every gate this turn ran. Otherwise the gap is recorded for the reason.
 fn settle_receipts(ledger: &mut TurnLedger, blob: &str) {
     let lower = blob.to_ascii_lowercase();
-    let shas = ledger.unreceipted.clone();
-    for sha in shas {
+    for sha in ledger.unreceipted.clone() {
         if !lower.contains(&sha.to_ascii_lowercase()) {
             continue;
         }
@@ -1501,7 +1427,6 @@ fn settle_receipts(ledger: &mut TurnLedger, blob: &str) {
     }
 }
 
-/// An allowlisted witness command that passed is a gate this turn ran.
 fn note_gate(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
     let command = inp.command.trim();
     if command.is_empty() || inp.cwd.is_empty() || !pairing::is_shell(&inp.tool) {
@@ -1510,31 +1435,26 @@ fn note_gate(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
     let Some(root) = witness::repo_root(Path::new(&inp.cwd)) else {
         return;
     };
-    if !witness::config_for(storage.data_dir(), Some(&root)).is_allowed(command) {
-        return;
-    }
-    let s = g.session(&inp.session);
-    if !s.ledger.gates.iter().any(|x| x == command) {
-        s.ledger.gates.push(command.to_string());
+    if witness::config_for(storage.data_dir(), Some(&root)).is_allowed(command) {
+        push_unique(&mut g.session(&inp.session).ledger.gates, command);
     }
 }
 
-/// A receipt the host did not echo back (an MCP response the hook could not
-/// read) still counts when the store holds it: an agent receipt tagged
-/// `commit:<sha>` that is not the machine receipt.
 fn note_store_receipts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
-    if !is_memory_write_tool(inp) {
-        return;
+    if matches!(tool_leaf(&inp.tool), "remember" | "curate") {
+        settle_from_store(g, &inp.session, storage);
     }
-    settle_from_store(g, &inp.session, storage);
 }
 
 fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
-    let shas = g.session(session).ledger.unreceipted.clone();
-    for sha in shas {
-        let ids = storage.resolve_handle(&format!("commit:{sha}")).ids;
+    for sha in g.session(session).ledger.unreceipted.clone() {
         let mut texts = Vec::new();
-        for id in ids.iter().take(16) {
+        for id in storage
+            .resolve_handle(&format!("commit:{sha}"))
+            .ids
+            .iter()
+            .take(16)
+        {
             if let Some(node) = storage.get_node(id).ok().flatten()
                 && !node.tags.iter().any(|t| {
                     t == crate::commit_receipt::AUTO_TAG
@@ -1545,12 +1465,11 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
                 texts.push(node.content);
             }
         }
-        if texts.is_empty() {
-            continue;
-        }
-        let s = g.session(session);
-        for text in texts {
-            settle_receipts(&mut s.ledger, &format!("{sha} {text}"));
+        if !texts.is_empty() {
+            let s = g.session(session);
+            for text in texts {
+                settle_receipts(&mut s.ledger, &format!("{sha} {text}"));
+            }
         }
     }
 }
@@ -1565,35 +1484,31 @@ fn note_failure(g: &mut Global, inp: &Input) {
         pairing::redact(&inp.command)
     };
     let current_words = pairing::words_of(&inp.tool, &inp.command);
-    let fresh: Vec<Unpaired> = {
-        let s = g.session(&inp.session);
-        s.open_failures
-            .iter()
-            .filter(|o| o.agent == agent)
-            .filter(|o| current_words.is_empty() || o.words == current_words)
-            .filter(|o| {
-                !s.ledger
-                    .unpaired
-                    .iter()
-                    .any(|u| u.sig == o.sig && u.agent == agent)
-            })
-            .map(|o| Unpaired {
-                sig: o.sig.clone(),
-                agent: agent.clone(),
-                command: if !command.is_empty()
-                    && !current_words.is_empty()
-                    && o.words == current_words
-                {
-                    command.clone()
-                } else {
-                    o.words.clone()
-                },
-                exit_code: exit,
-                turn,
-            })
-            .collect()
-    };
-    g.session(&inp.session).ledger.unpaired.extend(fresh);
+    let s = g.session(&inp.session);
+    let fresh: Vec<Unpaired> = s
+        .open_failures
+        .iter()
+        .filter(|o| o.agent == agent && (current_words.is_empty() || o.words == current_words))
+        .filter(|o| {
+            !s.ledger
+                .unpaired
+                .iter()
+                .any(|u| u.sig == o.sig && u.agent == agent)
+        })
+        .map(|o| Unpaired {
+            sig: o.sig.clone(),
+            agent: agent.clone(),
+            command: if !command.is_empty() && !current_words.is_empty() && o.words == current_words
+            {
+                command.clone()
+            } else {
+                o.words.clone()
+            },
+            exit_code: exit,
+            turn,
+        })
+        .collect();
+    s.ledger.unpaired.extend(fresh);
 }
 
 fn extract_failure_paths(text: &str) -> Vec<String> {
@@ -1609,22 +1524,20 @@ fn extract_failure_paths(text: &str) -> Vec<String> {
         if trimmed.is_empty() || trimmed.len() > 260 || !trimmed.contains(['/', '\\']) {
             continue;
         }
-        // Strip trailing :line or :line:col from stack frames and compiler diagnostics.
         let norm = trimmed.replace('\\', "/");
         let base = if let Some((path_part, rest)) = norm.split_once(':') {
-            // Preserve Windows drive prefix like C:/...
             if path_part.len() == 1 && path_part.bytes().all(|b| b.is_ascii_alphabetic()) {
                 if let Some((win_path, win_rest)) = rest.split_once(':')
                     && win_rest.chars().next().is_some_and(|c| c.is_ascii_digit())
                 {
                     format!("{path_part}:{win_path}")
                 } else {
-                    norm.clone()
+                    norm
                 }
             } else if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 path_part.to_string()
             } else {
-                norm.clone()
+                norm
             }
         } else {
             norm
@@ -1642,8 +1555,6 @@ fn extract_failure_paths(text: &str) -> Vec<String> {
     out
 }
 
-/// Invoke the real Strata `causal_walk` engine directly on `PostToolUseFailure`
-/// so the agent receives ranked recorded causes BEFORE its next turn.
 fn failure_causal_walk_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     let mut anchors: Vec<String> = Vec::new();
     let mut push_anchor = |raw: &str| {
@@ -1655,14 +1566,21 @@ fn failure_causal_walk_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>
     if !inp.file.is_empty() {
         push_anchor(&inp.file);
     }
-    for path in extract_failure_paths(&inp.error) {
+    for path in extract_failure_paths(&inp.error)
+        .into_iter()
+        .chain(extract_failure_paths(&inp.command))
+    {
         push_anchor(&path);
     }
-    for path in extract_failure_paths(&inp.command) {
-        push_anchor(&path);
-    }
-    let edited_recent: Vec<String> = g.session(&inp.session).ledger.edited.clone();
-    for path in edited_recent.iter().rev().take(4) {
+    for path in g
+        .session(&inp.session)
+        .ledger
+        .edited
+        .clone()
+        .iter()
+        .rev()
+        .take(4)
+    {
         push_anchor(path);
     }
 
@@ -1674,40 +1592,25 @@ fn failure_causal_walk_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>
         .to_string();
     let mut start_points: Vec<Value> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
-    for mid in memory_handles(&inp.error) {
-        for id in storage.resolve_handle(&mid).ids.into_iter().take(2) {
-            if seen_ids.insert(id.clone()) && start_points.len() < 12 {
-                start_points.push(json!({"kind": "logged_write", "node_id": id}));
+    let mut push_resolved = |out: &mut Vec<Value>, handle: &str, limit: usize| {
+        for id in storage.resolve_handle(handle).ids.into_iter().take(limit) {
+            if seen_ids.insert(id.clone()) && out.len() < 12 {
+                out.push(json!({"kind": "logged_write", "node_id": id}));
             }
         }
+    };
+    for mid in memory_handles(&inp.error) {
+        push_resolved(&mut start_points, &mid, 2);
     }
     for path in &anchors {
-        for id in storage
-            .resolve_handle(&format!("file:{path}"))
-            .ids
-            .into_iter()
-            .take(4)
-        {
-            if seen_ids.insert(id.clone()) && start_points.len() < 12 {
-                start_points.push(json!({"kind": "logged_write", "node_id": id}));
-            }
-        }
+        push_resolved(&mut start_points, &format!("file:{path}"), 4);
         if !cwd_norm.is_empty()
             && let Some(rel) = path
                 .strip_prefix(&cwd_norm)
                 .map(|s| s.trim_start_matches('/'))
                 .filter(|s| !s.is_empty() && *s != path.as_str())
         {
-            for id in storage
-                .resolve_handle(&format!("file:{rel}"))
-                .ids
-                .into_iter()
-                .take(4)
-            {
-                if seen_ids.insert(id.clone()) && start_points.len() < 12 {
-                    start_points.push(json!({"kind": "logged_write", "node_id": id}));
-                }
-            }
+            push_resolved(&mut start_points, &format!("file:{rel}"), 4);
         }
         if start_points.len() < 12 {
             start_points.push(json!({"kind": "failing_test", "name": path}));
@@ -1718,32 +1621,22 @@ fn failure_causal_walk_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>
     if !start_points.is_empty()
         && let Ok(walk) = crate::tools::causal_walk::recorded_backward_walk(
             storage,
-            Some(json!({
-                "start_points": start_points,
-                "scan_limit": 25
-            })),
+            Some(json!({"start_points": start_points, "scan_limit": 25})),
         )
         && let Some(causes) = walk.get("causes").and_then(Value::as_array)
     {
         let held = held_ids(g, &inp.session, &inp.agent);
         let turn = g.session(&inp.session).turn;
         for cause in causes {
-            let Some(id) = cause.get("id").and_then(Value::as_str) else {
+            let Some(id) = v_str(cause, &["id"]) else {
                 continue;
             };
             if held.contains(id) {
                 continue;
             }
-            let snippet = cause
-                .get("content_preview")
-                .or_else(|| cause.get("content"))
-                .and_then(Value::as_str)
+            let snippet = v_str(cause, &["content_preview", "content"])
                 .map_or_default(|s| s.split_whitespace().collect::<Vec<_>>().join(" "));
-            let node_type = cause
-                .get("node_type")
-                .or_else(|| cause.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("record");
+            let node_type = v_str(cause, &["node_type", "type"]).unwrap_or("record");
             g.session(&inp.session).context(&inp.agent).hold(
                 id,
                 turn,
@@ -1769,12 +1662,10 @@ fn note_stop_failure(g: &mut Global, inp: &Input) {
         "unknown".to_string()
     };
     let s = g.session(&inp.session);
-    let files = s.ledger.edited.clone();
-    let turn = s.turn;
     s.ledger.stop_failure = Some(StopSnap {
         error,
-        files,
-        turn,
+        files: s.ledger.edited.clone(),
+        turn: s.turn,
         told: false,
     });
 }
@@ -1791,28 +1682,20 @@ fn stop_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut Ho
 }
 
 fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut HostDecision) {
-    // Owner Execution Lease & instant mid-session HALT gate (highest priority).
     if let Some(reason) = g.session(&inp.session).ledger.pending_steer_halt.take() {
-        d.permission_decision = Some("deny".into());
-        d.permission_reason = Some(reason.clone());
-        d.halt_loop = true;
-        d.stop_reason = Some(reason);
+        d.deny_pre_tool_with_halt(reason, true);
         return;
     }
-    // Hard Deny: repeating an exact command that Operator already stopped while the stop remains open and unpermitted.
     if !inp.no_enforce && !inp.command.is_empty() {
         let cmd_hash = super::command_hash(&inp.command);
         let norm_cmd = normalize_command(&inp.command);
         let now = Utc::now().timestamp();
-        let has_valid_permit = g.p.permits.iter().any(|p| {
-            !p.consumed && p.session == inp.session && p.command == norm_cmd && p.expires > now
-        });
-        if !has_valid_permit
+        if find_valid_permit_pos(&g.p.permits, &inp.session, &norm_cmd, now).is_none()
             && let Some(d16) = super::lookup(&g.p.commands, &cmd_hash).cloned()
             && g.p.open.iter().any(|o| o.d16 == d16)
         {
             let node = super::lookup(&g.p.done, &d16).cloned().unwrap_or_default();
-            let rule_meta =
+            let (rule, ts) =
                 g.p.recent
                     .iter()
                     .find(|r| r.d16 == d16)
@@ -1822,15 +1705,14 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                             .iter()
                             .find(|o| o.d16 == d16)
                             .map(|o| (o.rule.clone(), o.ts.clone()))
-                    });
-            let (rule, ts) = rule_meta.unwrap_or_default();
+                    })
+                    .unwrap_or_default();
             let when = if rule.is_empty() {
                 String::new()
             } else {
                 format!(" under {rule} at {}", super::hhmm(&ts))
             };
-            d.permission_decision = Some("deny".into());
-            d.permission_reason = Some(format!(
+            d.deny_pre_tool(format!(
                 "Operator already stopped this exact command{when} (receipt {d16}, memory {node}). Call precedent(handle=\"op-receipt-{d16}\") and take the safe path it named, or ask the owner for a one-time permit."
             ));
             return;
@@ -1858,23 +1740,13 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         current_fail_key: &current_fail_key,
     });
     if let Some(reason) = verdict.deny_reason {
-        d.permission_decision = Some("deny".into());
-        d.permission_reason = Some(reason.clone());
-        if verdict.halt_loop {
-            d.halt_loop = true;
-            d.stop_reason = Some(reason);
-        }
+        d.deny_pre_tool_with_halt(reason, verdict.halt_loop);
         return;
     }
-    // Cryptographic SubagentPassport capability gate: enforced BEFORE any tool executes across all touched paths.
     let env_pass_tok = std::env::var(vestige_hook::passport::PASSPORT_ENV_VAR)
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let inp_pass_tok = inp
-        .tool_input
-        .get("vestige_passport")
-        .or_else(|| inp.tool_input.get("passport"))
-        .and_then(Value::as_str)
+    let inp_pass_tok = v_str(&inp.tool_input, &["vestige_passport", "passport"])
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .or(env_pass_tok);
@@ -1890,24 +1762,14 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             .cloned()
             .collect();
         let cwd_opt = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
-        let ns = inp
-            .tool_input
-            .get("scope")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let pre_mem_mut = {
-            let leaf = tool_leaf(&inp.tool);
-            let act = inp
-                .tool_input
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("save");
-            (leaf == "remember"
-                && (act.is_empty()
-                    || act.eq_ignore_ascii_case("save")
-                    || act.eq_ignore_ascii_case("backfill")))
-                || (leaf == "curate" && !matches!(act, "list" | "get" | "status" | "inspect"))
-        };
+        let ns = v_str(&inp.tool_input, &["scope"]).filter(|s| !s.is_empty());
+        let leaf = tool_leaf(&inp.tool);
+        let act = v_str(&inp.tool_input, &["action"]).unwrap_or("save");
+        let pre_mem_mut = (leaf == "remember"
+            && (act.is_empty()
+                || act.eq_ignore_ascii_case("save")
+                || act.eq_ignore_ascii_case("backfill")))
+            || (leaf == "curate" && !matches!(act, "list" | "get" | "status" | "inspect"));
         let is_mutation = is_edit_tool(&inp.tool)
             || pre_mem_mut
             || is_memory_write(inp)
@@ -1917,15 +1779,14 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             &inp.session,
             &inp.agent,
             inp_pass_tok.as_deref(),
-            tool_leaf(&inp.tool),
+            leaf,
             primary_target,
             &extra_targets,
             cwd_opt,
             ns,
             is_mutation,
         ) {
-            d.permission_decision = Some("deny".into());
-            d.permission_reason = Some(deny_reason);
+            d.deny_pre_tool(deny_reason);
             return;
         }
     }
@@ -1936,49 +1797,43 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             let engine = vestige_hook::rules::RuleEngine::new(&snap);
             let write_text = extract_write_payload_text(&inp.tool_input);
             let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+            let cmd_opt = (!inp.command.is_empty()).then_some(inp.command.as_str());
             let candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
-            let mut violations = Vec::new();
-            if candidate_paths.is_empty() {
-                violations = engine.evaluate_tool_payload(
+            let mut violations = if candidate_paths.is_empty() {
+                engine.evaluate_tool_payload(
                     &inp.tool,
                     None,
                     write_text.as_deref(),
-                    (!inp.command.is_empty()).then_some(inp.command.as_str()),
+                    cmd_opt,
                     cwd_path,
-                );
+                )
             } else {
-                for p in &candidate_paths {
-                    violations = engine.evaluate_tool_payload(
-                        &inp.tool,
-                        Some(p.as_str()),
-                        write_text.as_deref(),
-                        (!inp.command.is_empty()).then_some(inp.command.as_str()),
-                        cwd_path,
-                    );
-                    if !violations.is_empty() {
-                        break;
-                    }
-                }
-            }
+                candidate_paths
+                    .iter()
+                    .find_map(|p| {
+                        let v = engine.evaluate_tool_payload(
+                            &inp.tool,
+                            Some(p.as_str()),
+                            write_text.as_deref(),
+                            cmd_opt,
+                            cwd_path,
+                        );
+                        (!v.is_empty()).then_some(v)
+                    })
+                    .unwrap_or_default()
+            };
             if violations.is_empty() {
                 let mut completed = g
                     .sessions
                     .get(&inp.session)
                     .map_or_default(|s| s.ledger.completed_tools.clone());
                 for t in &inp.completed_tools {
-                    if !completed.iter().any(|existing| existing == t) {
-                        completed.push(t.clone());
-                    }
+                    push_unique(&mut completed, t);
                 }
-                violations = engine.evaluate_tool_order(
-                    &inp.tool,
-                    (!inp.command.is_empty()).then_some(inp.command.as_str()),
-                    &completed,
-                );
+                violations = engine.evaluate_tool_order(&inp.tool, cmd_opt, &completed);
             }
             if let Some(v) = violations.first() {
-                d.permission_decision = Some("deny".into());
-                d.permission_reason = Some(format!(
+                d.deny_pre_tool(format!(
                     "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). {}",
                     v.source_memory_id, v.summary, v.matched_snippet, v.remediation
                 ));
@@ -1990,8 +1845,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         && pairing::is_shell(&inp.tool)
         && let Some(bypass_reason) = detect_shell_control_or_git_bypass(&inp.command)
     {
-        d.permission_decision = Some("deny".into());
-        d.permission_reason = Some(bypass_reason);
+        d.deny_pre_tool(bypass_reason);
         return;
     }
     if pairing::is_shell(&inp.tool)
@@ -1999,18 +1853,13 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     {
         let missing = unsaved(g, &inp.session);
         if !missing.is_empty() {
-            let reason = format!(
+            d.deny_pre_tool(format!(
                 "Vestige ledger: files [{}] have no remember(...) receipt this turn.",
                 missing.join(", ")
-            );
-            d.permission_decision = Some("deny".into());
-            d.permission_reason = Some(reason);
+            ));
             return;
         }
     }
-    // Hard Pre-Edit Gate + Organ 2 (Matzinger Danger Co-Stimulation): block editing files with active
-    // Chesterton's Fence, Labile drifted anchors, or co-stimulated conflict/danger tissue signals
-    // strictly until `causal_walk` has inspected them (recall alone never unlocks a fence).
     if !inp.no_enforce && is_edit_tool(&inp.tool) {
         let candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
         let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
@@ -2022,6 +1871,8 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     .as_deref()
                     .is_some_and(|e| !e.is_empty())
         });
+        let new_write_text = extract_write_payload_text(&inp.tool_input);
+        let old_write_text = extract_old_payload_text(&inp.tool_input);
         for candidate in candidate_paths {
             let norm_file = normalize_repo_path(&candidate, &inp.cwd);
             let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
@@ -2037,8 +1888,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     cwd_path,
                     has_open_danger,
                 ) {
-                    d.permission_decision = Some("deny".into());
-                    d.permission_reason = Some(danger_deny);
+                    d.deny_pre_tool(danger_deny);
                     return;
                 }
                 let report = crate::cognitive_kernel::simulate_edit_blast_radius(
@@ -2062,16 +1912,13 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                             report.labile_drifted_memories.join(", ")
                         ));
                     }
-                    d.permission_decision = Some("deny".into());
-                    d.permission_reason = Some(format!(
+                    d.deny_pre_tool(format!(
                         "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call `causal_walk(action=\"fence\", ...)` on `{norm_file}` before editing.",
                         detail.join("; ")
                     ));
                     return;
                 }
             }
-            let new_write_text = extract_write_payload_text(&inp.tool_input);
-            let old_write_text = extract_old_payload_text(&inp.tool_input);
             if let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
                 storage.as_ref(),
                 &norm_file,
@@ -2079,13 +1926,11 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 old_write_text.as_deref(),
                 new_write_text.as_deref(),
             ) {
-                d.permission_decision = Some("deny".into());
-                d.permission_reason = Some(rejected_deny);
+                d.deny_pre_tool(rejected_deny);
                 return;
             }
         }
     }
-    // Call Coach [CC-013]: block retrying a CLI binary that failed with an invalid `--flag` until `--help` runs.
     if pairing::is_shell(&inp.tool)
         && !is_cli_help_command(&inp.command)
         && let Some(bin) = extract_cli_binary(&inp.command)
@@ -2093,27 +1938,23 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             .get(&inp.session)
             .is_some_and(|s| s.ledger.invalid_flag_locks.iter().any(|b| b == &bin))
     {
-        d.permission_decision = Some("deny".into());
-        d.permission_reason = Some(format!(
+        d.deny_pre_tool(format!(
             "Call Coach [CC-013]: `{bin}` failed with an invalid CLI flag earlier this turn. Run `{bin} --help` or inspect its argument parser before retrying."
         ));
         return;
     }
-    // Mid-Conversation Anti-Spiral Interrupt (Level 1: recall/causal_walk -> Level 2: search_web/invoke_subagent).
     if let Some(deny_reason) = anti_spiral_pre_tool_check(g, inp, &current_fail_key) {
-        d.permission_decision = Some("deny".into());
-        d.permission_reason = Some(deny_reason);
+        d.deny_pre_tool(deny_reason);
         return;
     }
     if let Err(deny_reason) = coach_check_limits(inp) {
-        d.permission_decision = Some("deny".into());
-        d.permission_reason = Some(deny_reason);
+        d.deny_pre_tool(deny_reason);
         return;
     }
     let mut current_input = inp.tool_input.clone();
     let mut rewritten = false;
     let mut notes = Vec::new();
-    if let Some((coached, _coach_note)) = coach_rewrite_input(&inp.tool, &current_input) {
+    if let Some((coached, _)) = coach_rewrite_input(&inp.tool, &current_input) {
         current_input = coached;
         rewritten = true;
     }
@@ -2133,15 +1974,6 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     }
 }
 
-/// Whether a failed call is a real build, test, or runtime failure that Anti-Spiral
-/// should count. The same fixed table that Failure Pairing uses decides it, so a
-/// probe that answers by failing (`where.exe`, `rg` with no match or no binary,
-/// `git diff --quiet`, `Test-Path`), an interrupt, a refusal, or a gate stop is not
-/// a spiral. An argument error on Vestige's own MCP tools is not one either: it is
-/// not a build or test failure, and counting it made `causal_walk` itself lock the
-/// shell behind `causal_walk`. Antigravity reports a failed command only as the
-/// header `Command exited with code N.` in `error`, with the output in `stderr`,
-/// so both are classified together.
 fn spiral_counts_failure(inp: &Input) -> bool {
     if is_vestige_tool_name(&inp.tool) {
         return false;
@@ -2181,32 +2013,14 @@ fn coach_check_limits(inp: &Input) -> Result<(), String> {
     if matches!(
         leaf.to_ascii_lowercase().as_str(),
         "invoke_subagent" | "task" | "agent"
-    ) && let Some(obj) = inp.tool_input.as_object()
+    ) && inp.tool_input.is_object()
     {
-        let kind = obj
-            .get("TypeName")
-            .or_else(|| obj.get("type_name"))
-            .or_else(|| obj.get("subagent_type"))
-            .and_then(Value::as_str)
+        let kind = v_str(&inp.tool_input, &["TypeName", "type_name", "subagent_type"])
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
         if kind == "research" {
-            const WEB_INTENT: &[&str] = &[
-                "http://",
-                "https://",
-                "scour the web",
-                "search the web",
-                "arxiv",
-                "github.com",
-                "latest docs",
-                "leaderboard",
-                "pricing",
-            ];
-            let prompt = obj
-                .get("Prompt")
-                .or_else(|| obj.get("prompt"))
-                .and_then(Value::as_str)
+            let prompt = v_str(&inp.tool_input, &["Prompt", "prompt"])
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if WEB_INTENT.iter().any(|k| prompt.contains(k)) {
@@ -2226,35 +2040,28 @@ fn coach_check_limits(inp: &Input) -> Result<(), String> {
     };
     if matches!(leaf, "curate" | "memory")
         && matches!(
-            obj.get("action").and_then(Value::as_str),
+            v_str(&inp.tool_input, &["action"]),
             Some("delete" | "purge")
         )
     {
         return Err("Call Coach [CC-010]: Strata is append-only; delete/purge are unavailable_in_4_0. Use curate(action=\"suppress\", ...) to hide a record permanently or curate(action=\"supersede\", ...) to replace a belief.".to_string());
     }
     if leaf == "remember"
-        && obj
-            .get("action")
-            .and_then(Value::as_str)
-            .is_none_or(|a| a == "save")
+        && v_str(&inp.tool_input, &["action"]).is_none_or(|a| a == "save")
         && !obj.contains_key("items")
-        && let Some(content) = obj.get("content").and_then(Value::as_str)
+        && let Some(content) = v_str(&inp.tool_input, &["content"])
         && content.trim().is_empty()
     {
         return Err("Call Coach [CC-011]: remember `content` is empty or whitespace-only. Provide non-empty `content` or `items`.".to_string());
     }
     let is_weave = (leaf == "ghostlink"
-        && obj
-            .get("mode")
-            .and_then(Value::as_str)
-            .is_none_or(|m| m == "weave"))
-        || (leaf == "curate" && obj.get("action").and_then(Value::as_str) == Some("weave"));
-    if is_weave && let Some(note) = obj.get("note").and_then(Value::as_str) {
+        && v_str(&inp.tool_input, &["mode"]).is_none_or(|m| m == "weave"))
+        || (leaf == "curate" && v_str(&inp.tool_input, &["action"]) == Some("weave"));
+    if is_weave && let Some(note) = v_str(&inp.tool_input, &["note"]) {
         let count = note.chars().count();
         if count > 500 {
             let mut fixed = obj.clone();
-            let shortened: String = note.chars().take(500).collect();
-            fixed.insert("note".into(), Value::String(shortened));
+            fixed.insert("note".into(), Value::String(trim_chars(note, 500)));
             return Err(format!(
                 "Call Coach [CC-002]: weave note is {count} characters (limit: 500). Shorten `note` to <= 500 chars; corrected call: {}",
                 Value::Object(fixed)
@@ -2270,21 +2077,12 @@ fn coach_rewrite_input(tool: &str, tool_input: &Value) -> Option<(Value, String)
         "invoke_subagent" | "task" | "agent"
     ) && let Some(obj) = tool_input.as_object()
     {
-        let kind = obj
-            .get("TypeName")
-            .or_else(|| obj.get("type_name"))
-            .or_else(|| obj.get("subagent_type"))
-            .and_then(Value::as_str)
+        let kind = v_str(tool_input, &["TypeName", "type_name", "subagent_type"])
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
         if kind == "browser" {
-            let model = obj
-                .get("Model")
-                .or_else(|| obj.get("model"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let model = v_str(tool_input, &["Model", "model"]).unwrap_or("").trim();
             if model.is_empty() || model.eq_ignore_ascii_case("inherit") {
                 let mut updated = obj.clone();
                 updated.insert("Model".into(), Value::String("flash".into()));
@@ -2299,6 +2097,31 @@ fn coach_rewrite_input(tool: &str, tool_input: &Value) -> Option<(Value, String)
     Some((updated, note))
 }
 
+fn rename_first_present(
+    next: &mut serde_json::Map<String, Value>,
+    target: &str,
+    candidates: &[&str],
+    code: &'static str,
+    notes: &mut Vec<String>,
+    rules: &mut Vec<&'static str>,
+) -> bool {
+    let has = |m: &serde_json::Map<String, Value>, k: &str| m.get(k).is_some_and(|v| !v.is_null());
+    if has(next, target) {
+        return false;
+    }
+    for &k in candidates {
+        if has(next, k)
+            && let Some(val) = next.remove(k)
+        {
+            next.insert(target.into(), val);
+            notes.push(format!("[{code}] renamed {k} -> {target}"));
+            rules.push(code);
+            return true;
+        }
+    }
+    false
+}
+
 fn coach_rewrite_detailed(
     tool: &str,
     tool_input: &Value,
@@ -2307,8 +2130,7 @@ fn coach_rewrite_detailed(
         return None;
     }
     let leaf = tool_leaf(tool);
-    let obj = tool_input.as_object()?;
-    let mut next = obj.clone();
+    let mut next = tool_input.as_object()?.clone();
     let mut notes = Vec::new();
     let mut rules = Vec::new();
     let mut saved_chars = 0u64;
@@ -2325,72 +2147,59 @@ fn coach_rewrite_detailed(
         notes.push("[CC-016] renamed curate action update -> edit".to_string());
         rules.push("CC-016");
     }
-    if matches!(leaf, "memory" | "curate" | "ghostlink" | "remember") && !has(&next, "memoryId") {
-        if let Some(val) = next.remove("memory_id").filter(|v| !v.is_null()) {
-            next.insert("memoryId".into(), val);
-            notes.push("[CC-001] renamed memory_id -> memoryId".to_string());
-            rules.push("CC-001");
-        } else if leaf == "curate"
-            && matches!(
-                next.get("action").and_then(Value::as_str),
-                Some("demote" | "promote" | "suppress")
-            )
-            && let Some(val) = next.remove("node_id").filter(|v| !v.is_null())
-        {
-            next.insert("memoryId".into(), val);
-            notes.push("[CC-001] renamed node_id -> memoryId".to_string());
-            rules.push("CC-001");
-        }
-    }
-    if leaf == "recall" && !has(&next, "handle") && !has(&next, "query") {
-        let src_key = if has(&next, "id") {
-            Some("id")
-        } else if has(&next, "tag") {
-            Some("tag")
-        } else {
-            None
-        };
-        if let Some(k) = src_key
-            && let Some(val) = next.remove(k)
-        {
-            next.insert("handle".into(), val);
-            notes.push(format!("[CC-006] renamed {k} -> handle"));
-            rules.push("CC-006");
-        }
-    }
-    if leaf == "remember"
-        && !has(&next, "content")
-        && !has(&next, "items")
-        && let Some(k) = if has(&next, "text") {
-            Some("text")
-        } else if has(&next, "message") {
-            Some("message")
-        } else {
-            None
-        }
-        && let Some(val) = next.remove(k)
+    if matches!(leaf, "memory" | "curate" | "ghostlink" | "remember")
+        && !rename_first_present(
+            &mut next,
+            "memoryId",
+            &["memory_id"],
+            "CC-001",
+            &mut notes,
+            &mut rules,
+        )
+        && leaf == "curate"
+        && matches!(
+            next.get("action").and_then(Value::as_str),
+            Some("demote" | "promote" | "suppress")
+        )
     {
-        next.insert("content".into(), val);
-        notes.push(format!("[CC-007] renamed {k} -> content"));
-        rules.push("CC-007");
+        rename_first_present(
+            &mut next,
+            "memoryId",
+            &["node_id"],
+            "CC-001",
+            &mut notes,
+            &mut rules,
+        );
     }
-    if leaf == "causal_walk"
-        && !has(&next, "from_handle")
-        && !has(&next, "start_points")
-        && let Some(k) = if has(&next, "handle") {
-            Some("handle")
-        } else if has(&next, "memory_id") {
-            Some("memory_id")
-        } else if has(&next, "memoryId") {
-            Some("memoryId")
-        } else {
-            None
-        }
-        && let Some(val) = next.remove(k)
-    {
-        next.insert("from_handle".into(), val);
-        notes.push(format!("[CC-008] renamed {k} -> from_handle"));
-        rules.push("CC-008");
+    if leaf == "recall" && !has(&next, "query") {
+        rename_first_present(
+            &mut next,
+            "handle",
+            &["id", "tag"],
+            "CC-006",
+            &mut notes,
+            &mut rules,
+        );
+    }
+    if leaf == "remember" && !has(&next, "items") {
+        rename_first_present(
+            &mut next,
+            "content",
+            &["text", "message"],
+            "CC-007",
+            &mut notes,
+            &mut rules,
+        );
+    }
+    if leaf == "causal_walk" && !has(&next, "start_points") {
+        rename_first_present(
+            &mut next,
+            "from_handle",
+            &["handle", "memory_id", "memoryId"],
+            "CC-008",
+            &mut notes,
+            &mut rules,
+        );
     }
     if leaf == "precedent"
         && (!has(&next, "action")
@@ -2402,19 +2211,15 @@ fn coach_rewrite_detailed(
                 next.get("query").and_then(Value::as_str),
                 Some("receipt" | "replay")
             ))
-        && !has(&next, "receipt_id")
-        && let Some(k) = if has(&next, "id") {
-            Some("id")
-        } else if has(&next, "digest") {
-            Some("digest")
-        } else {
-            None
-        }
-        && let Some(val) = next.remove(k)
     {
-        next.insert("receipt_id".into(), val);
-        notes.push(format!("[CC-009] renamed {k} -> receipt_id"));
-        rules.push("CC-009");
+        rename_first_present(
+            &mut next,
+            "receipt_id",
+            &["id", "digest"],
+            "CC-009",
+            &mut notes,
+            &mut rules,
+        );
     }
     if leaf == "session" {
         let mut session_touched = false;
@@ -2464,20 +2269,16 @@ fn coach_rewrite_detailed(
         saved_chars += 2000;
     }
 
-    if notes.is_empty() {
-        None
-    } else {
-        Some((
+    (!notes.is_empty()).then(|| {
+        (
             Value::Object(next),
             format!("Vestige Call Coach: {}.", notes.join("; ")),
             rules,
             saved_chars,
-        ))
-    }
+        )
+    })
 }
 
-/// Offline Call Coach replay (#520): evaluates recorded tool calls against
-/// CC-001..CC-012 and reports prevented failures, rewrites, saved chars, and receipts.
 pub fn coach_replay_jsonl(paths: &[PathBuf]) -> Value {
     #[derive(Default)]
     struct Tally {
@@ -2486,37 +2287,24 @@ pub fn coach_replay_jsonl(paths: &[PathBuf]) -> Value {
         saved_chars: u64,
         receipts: Vec<String>,
     }
-    let mut by_rule: std::collections::BTreeMap<String, Tally> = std::collections::BTreeMap::new();
+    let mut by_rule: BTreeMap<String, Tally> = BTreeMap::new();
     let mut total_calls = 0u64;
     for path in paths {
         let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(row) = serde_json::from_str::<Value>(trimmed) else {
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let Ok(row) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
             total_calls += 1;
-            let tool = row
-                .get("tool_name")
-                .or_else(|| row.get("tool"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let tool = v_str(&row, &["tool_name", "tool"]).unwrap_or("");
             let tool_input = row
                 .get("tool_input")
                 .or_else(|| row.get("arguments"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            let receipt = row
-                .get("receipt_id")
-                .or_else(|| row.get("receipt"))
-                .or_else(|| row.get("call_id"))
-                .or_else(|| row.get("tool_use_id"))
-                .and_then(Value::as_str)
+            let receipt = v_str(&row, &["receipt_id", "receipt", "call_id", "tool_use_id"])
                 .unwrap_or("unreceipted")
                 .to_string();
             let inp = Input {
@@ -2578,11 +2366,7 @@ fn permit_decision(g: &mut Global, inp: &Input, d: &mut HostDecision) {
         return;
     }
     let now = Utc::now().timestamp();
-    let session = inp.session.clone();
-    let pos = g.p.permits.iter().position(|p| {
-        !p.consumed && p.session == session && p.command == command && p.expires > now
-    });
-    let Some(pos) = pos else {
+    let Some(pos) = find_valid_permit_pos(&g.p.permits, &inp.session, &command, now) else {
         return;
     };
     let Some(permit) = g.p.permits.get_mut(pos) else {
@@ -2592,25 +2376,17 @@ fn permit_decision(g: &mut Global, inp: &Input, d: &mut HostDecision) {
     permit.consumed = true;
     g.dirty = true;
     d.permit_behavior = Some("allow".into());
-    // behavior allow only. updatedPermissions is never set, so the permit
-    // cannot become a standing permission rule.
     d.permit_message = Some(format!(
         "Vestige ledger: one-use permit {id} covered this exact command once."
     ));
 }
 
-/// Recover from false auto-mode denials on `PermissionDenied` when an active,
-/// unconsumed one-use owner permit explicitly covers this exact command.
 fn permission_denied_decision(g: &mut Global, inp: &Input, d: &mut HostDecision) {
     let command = normalize_command(&inp.command);
-    if command.is_empty() {
-        return;
-    }
-    let now = Utc::now().timestamp();
-    let has_permit = g.p.permits.iter().any(|p| {
-        !p.consumed && p.session == inp.session && p.command == command && p.expires > now
-    });
-    if has_permit {
+    if !command.is_empty()
+        && find_valid_permit_pos(&g.p.permits, &inp.session, &command, Utc::now().timestamp())
+            .is_some()
+    {
         d.retry = Some(true);
     }
 }
@@ -2642,19 +2418,14 @@ fn model_decision(g: &mut Global, inp: &Input, d: &mut HostDecision) {
         inp.from_model, inp.to_model, hit.id
     );
     d.block_reason = Some(reason.clone());
-    d.permission_decision = Some("deny".into());
-    d.permission_reason = Some(reason);
+    d.deny_pre_tool(reason);
 }
 
 fn worktree_decision(inp: &Input, d: &mut HostDecision) {
-    let Some(reason) = dirty_worktree(&inp.worktree_path) else {
-        return;
-    };
-    d.block_reason = Some(reason);
-    // Verified: a WorktreeRemove command hook's JSON is discarded. Non-zero
-    // exit fails removal when the directory still exists. MCP mapping of this
-    // exitCode is unverified.
-    d.exit_code = Some(2);
+    if let Some(reason) = dirty_worktree(&inp.worktree_path) {
+        d.block_reason = Some(reason);
+        d.exit_code = Some(2);
+    }
 }
 
 fn batch_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut HostDecision) {
@@ -2687,10 +2458,9 @@ fn batch_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut H
         }
         return;
     }
-    let Some(path) = colliding_path(&inp.tool_calls) else {
-        return;
-    };
-    d.block_reason = Some(format!("Vestige ledger: parallel edits collide on {path}."));
+    if let Some(path) = colliding_path(&inp.tool_calls) {
+        d.block_reason = Some(format!("Vestige ledger: parallel edits collide on {path}."));
+    }
 }
 
 fn extract_patch_paths_from_text(text: &str) -> Vec<String> {
@@ -2701,76 +2471,62 @@ fn extract_patch_paths_from_text(text: &str) -> Vec<String> {
             p = rest;
         }
         p = p.trim();
-        if !p.is_empty() && p != "/dev/null" && !out.iter().any(|existing| existing == p) {
-            out.push(p.to_string());
+        if !p.is_empty() && p != "/dev/null" {
+            push_unique(&mut out, p);
         }
     };
-    for line in text.lines() {
-        let trimmed = line.trim();
+    for line in text.lines().map(str::trim) {
         for prefix in [
             "*** Update File:",
             "*** Add File:",
             "*** Delete File:",
             "*** Move to:",
         ] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if let Some(rest) = line.strip_prefix(prefix) {
                 push(rest);
             }
         }
-        if let Some(rest) = trimmed.strip_prefix("diff --git ") {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
             for tok in rest.split_whitespace().take(2) {
                 push(tok);
             }
-        } else if let Some(rest) = trimmed
+        } else if let Some(rest) = line
             .strip_prefix("+++ ")
-            .or_else(|| trimmed.strip_prefix("--- "))
+            .or_else(|| line.strip_prefix("--- "))
         {
-            let path_part = rest.split('\t').next().unwrap_or(rest);
-            push(path_part);
+            push(rest.split('\t').next().unwrap_or(rest));
         }
     }
     out
 }
 
 fn extract_all_candidate_paths(primary: &str, tool_input: &Value) -> Vec<String> {
+    const SINGLE_KEYS: &[&str] = &[
+        "file_path",
+        "path",
+        "Path",
+        "TargetFile",
+        "target_file",
+        "file",
+        "notebook_path",
+    ];
     let mut out = Vec::new();
-    let mut push = |raw: &str| {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-            out.push(trimmed.to_string());
-        }
-    };
-    push(primary);
+    push_unique(&mut out, primary.trim());
     if let Some(obj) = tool_input.as_object() {
-        for key in [
-            "file_path",
-            "path",
-            "Path",
-            "TargetFile",
-            "target_file",
-            "file",
-            "notebook_path",
-        ] {
-            if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                push(s);
+        for key in SINGLE_KEYS {
+            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+                push_unique(&mut out, s.trim());
             }
         }
         for arr_key in ["paths", "files", "targets", "edits", "ReplacementChunks"] {
             if let Some(arr) = obj.get(arr_key).and_then(Value::as_array) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
-                        push(s);
+                        push_unique(&mut out, s.trim());
                     } else if let Some(sub) = item.as_object() {
-                        for k in [
-                            "file_path",
-                            "path",
-                            "Path",
-                            "TargetFile",
-                            "target_file",
-                            "file",
-                        ] {
-                            if let Some(s) = sub.get(k).and_then(Value::as_str) {
-                                push(s);
+                        for k in SINGLE_KEYS {
+                            if let Some(s) = sub.get(*k).and_then(Value::as_str) {
+                                push_unique(&mut out, s.trim());
                             }
                         }
                     }
@@ -2782,7 +2538,7 @@ fn extract_all_candidate_paths(primary: &str, tool_input: &Value) -> Vec<String>
                 && (text.contains("*** ") || text.contains("diff --git ") || text.contains("+++ "))
             {
                 for p in extract_patch_paths_from_text(text) {
-                    push(&p);
+                    push_unique(&mut out, &p);
                 }
             }
         }
@@ -2790,31 +2546,29 @@ fn extract_all_candidate_paths(primary: &str, tool_input: &Value) -> Vec<String>
     out
 }
 
-fn extract_write_payload_text(tool_input: &Value) -> Option<String> {
+fn extract_payload_text(
+    tool_input: &Value,
+    top_keys: &[&str],
+    chunk_key: &str,
+    edit_keys: &[&str],
+) -> Option<String> {
     let obj = tool_input.as_object()?;
     let mut parts: Vec<String> = Vec::new();
-    for key in [
-        "new_text",
-        "new_string",
-        "content",
-        "Content",
-        "Replacement",
-        "CodeContent",
-        "ReplacementContent",
-        "patch",
-        "diff",
-        "input",
-    ] {
-        if let Some(s) = obj.get(key).and_then(Value::as_str)
-            && !s.is_empty()
+    for key in top_keys {
+        if let Some(s) = obj
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
         {
             parts.push(s.to_string());
         }
     }
     if let Some(chunks) = obj.get("ReplacementChunks").and_then(Value::as_array) {
         for c in chunks {
-            if let Some(s) = c.get("ReplacementContent").and_then(Value::as_str)
-                && !s.is_empty()
+            if let Some(s) = c
+                .get(chunk_key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
             {
                 parts.push(s.to_string());
             }
@@ -2826,68 +2580,50 @@ fn extract_write_payload_text(tool_input: &Value) -> Option<String> {
         .and_then(Value::as_array)
     {
         for e in edits {
-            for k in [
-                "new_string",
-                "new_text",
-                "content",
-                "Content",
-                "Replacement",
-                "ReplacementContent",
-            ] {
-                if let Some(s) = e.get(k).and_then(Value::as_str)
-                    && !s.is_empty()
-                {
+            for k in edit_keys {
+                if let Some(s) = e.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     parts.push(s.to_string());
                 }
             }
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn extract_write_payload_text(tool_input: &Value) -> Option<String> {
+    extract_payload_text(
+        tool_input,
+        &[
+            "new_text",
+            "new_string",
+            "content",
+            "Content",
+            "Replacement",
+            "CodeContent",
+            "ReplacementContent",
+            "patch",
+            "diff",
+            "input",
+        ],
+        "ReplacementContent",
+        &[
+            "new_string",
+            "new_text",
+            "content",
+            "Content",
+            "Replacement",
+            "ReplacementContent",
+        ],
+    )
 }
 
 fn extract_old_payload_text(tool_input: &Value) -> Option<String> {
-    let obj = tool_input.as_object()?;
-    let mut parts: Vec<String> = Vec::new();
-    for key in ["old_text", "old_string", "Target", "TargetContent"] {
-        if let Some(s) = obj.get(key).and_then(Value::as_str)
-            && !s.is_empty()
-        {
-            parts.push(s.to_string());
-        }
-    }
-    if let Some(chunks) = obj.get("ReplacementChunks").and_then(Value::as_array) {
-        for c in chunks {
-            if let Some(s) = c.get("TargetContent").and_then(Value::as_str)
-                && !s.is_empty()
-            {
-                parts.push(s.to_string());
-            }
-        }
-    }
-    if let Some(edits) = obj
-        .get("edits")
-        .or_else(|| obj.get("Edits"))
-        .and_then(Value::as_array)
-    {
-        for e in edits {
-            for k in ["old_string", "old_text", "Target", "TargetContent"] {
-                if let Some(s) = e.get(k).and_then(Value::as_str)
-                    && !s.is_empty()
-                {
-                    parts.push(s.to_string());
-                }
-            }
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
+    extract_payload_text(
+        tool_input,
+        &["old_text", "old_string", "Target", "TargetContent"],
+        "TargetContent",
+        &["old_string", "old_text", "Target", "TargetContent"],
+    )
 }
 
 fn check_counterfactual_rejected_alternatives(
@@ -2904,9 +2640,8 @@ fn check_counterfactual_rejected_alternatives(
     let retired = storage.superseded_node_ids().unwrap_or_default();
     let mut handles = vec![format!("file:{norm_file}")];
     let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
-    let cand_handle = format!("file:{cand_clean}");
-    if !cand_clean.is_empty() && !handles.contains(&cand_handle) {
-        handles.push(cand_handle);
+    if !cand_clean.is_empty() {
+        push_unique(&mut handles, &format!("file:{cand_clean}"));
     }
     let mut seen_ids = HashSet::new();
     for h in handles {
@@ -2920,11 +2655,9 @@ fn check_counterfactual_rejected_alternatives(
             if node.suppression_count > 0 || !node.is_currently_valid() {
                 continue;
             }
-            let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
-            else {
-                continue;
-            };
-            if let Some((tok, why)) = dw.check_counterfactual_violation(old_text, new_body) {
+            if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
+                && let Some((tok, why)) = dw.check_counterfactual_violation(old_text, new_body)
+            {
                 return Some(format!(
                     "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Edit to `{norm_file}` re-introduces rejected mechanism `{tok}` forbidden by active Decision-Why `{}` (Invariant: {} | Why rejected: {}). Obey the invariant or supersede `{}` via `remember(..., supersedes=['...'])` with new verification proof.",
                     node.id, dw.invariant, why, node.id
@@ -2935,7 +2668,6 @@ fn check_counterfactual_rejected_alternatives(
     None
 }
 
-/// Cold-start snapshot builder using exact tag index lookups (never a full linear scan).
 pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     // hardcode-scan: protocol — indexed rule/directive tag handles queried via exact resolve_handle
     const BOOTSTRAP_TAGS: &[&str] = &[
@@ -2954,8 +2686,7 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     }
     let mut candidate_ids = Vec::new();
     for tag in BOOTSTRAP_TAGS {
-        let res = storage.resolve_handle(tag);
-        for id in res.ids {
+        for id in storage.resolve_handle(tag).ids {
             if !candidate_ids.contains(&id) {
                 candidate_ids.push(id);
             }
@@ -2967,10 +2698,8 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     let retired = storage.superseded_node_ids().unwrap_or_default();
     let mut records: Vec<(String, String, String, Vec<String>, String, i64)> = Vec::new();
     for id in candidate_ids {
-        if retired.contains(&id) {
-            continue;
-        }
-        if let Ok(Some(node)) = storage.get_node(&id)
+        if !retired.contains(&id)
+            && let Ok(Some(node)) = storage.get_node(&id)
             && node.suppression_count == 0
         {
             records.push((
@@ -2999,16 +2728,13 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
 }
 
 fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::CompiledRuleSet {
-    let mut extra_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(raw) = std::env::var("VESTIGE_EXTRA_DATA_DIRS") {
         let sep = if cfg!(windows) { ';' } else { ':' };
-        for part in raw.split(sep) {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                let p = std::path::PathBuf::from(trimmed);
-                if p != primary_dir && !extra_dirs.contains(&p) {
-                    extra_dirs.push(p);
-                }
+        for trimmed in raw.split(sep).map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(trimmed);
+            if p != primary_dir && !extra_dirs.contains(&p) {
+                extra_dirs.push(p);
             }
         }
     }
@@ -3016,7 +2742,7 @@ fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::Com
         .or_else(|_| std::env::var("USERPROFILE"))
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .or_else(|| directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()));
     if let Some(h) = home {
         for p in vestige_hook::rules::discover_registered_store_dirs(&h) {
@@ -3044,9 +2770,14 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
         }
     }
     let agent = inp.agent.clone();
-    let turn = g.session(&inp.session).turn;
-    let pending = g.session(&inp.session).ledger.pending.clone();
-    let pending_agent = g.session(&inp.session).ledger.pending_agent.clone();
+    let (turn, pending, pending_agent) = {
+        let s = g.session(&inp.session);
+        (
+            s.turn,
+            s.ledger.pending.clone(),
+            s.ledger.pending_agent.clone(),
+        )
+    };
     if pending_agent == agent {
         for phrase in &pending {
             reasons.push(format!(
@@ -3099,8 +2830,10 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
         }
     }
     settle_from_store(g, &inp.session, storage);
-    let shas = g.session(&inp.session).ledger.unreceipted.clone();
-    let gaps = g.session(&inp.session).ledger.receipt_gaps.clone();
+    let (shas, gaps) = {
+        let s = g.session(&inp.session);
+        (s.ledger.unreceipted.clone(), s.ledger.receipt_gaps.clone())
+    };
     for sha in shas {
         match gaps.iter().find(|(s, _)| s.eq_ignore_ascii_case(&sha)) {
             Some((_, missing)) => reasons.push(format!(
@@ -3114,9 +2847,14 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     }
     let held = held_ids(g, &inp.session, &inp.agent);
     reasons.extend(citation_reasons(storage, &g.p.retired, &held, inp));
-    let edited = g.session(&inp.session).ledger.edited.clone();
-    let gates = g.session(&inp.session).ledger.gates.clone();
-    let last_prompt = g.session(&inp.session).ledger.last_prompt.clone();
+    let (edited, gates, last_prompt) = {
+        let s = g.session(&inp.session);
+        (
+            s.ledger.edited.clone(),
+            s.ledger.gates.clone(),
+            s.ledger.last_prompt.clone(),
+        )
+    };
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
         let retired_ids = storage.superseded_node_ids().unwrap_or_default();
         let s = g.session(&inp.session);
@@ -3125,7 +2863,7 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
                 if !is_memory_id(qid) {
                     return true;
                 }
-                let explicitly_retired_or_suppressed = retired_ids.contains(qid)
+                let retired_or_suppressed = retired_ids.contains(qid)
                     || crate::strata_memory::read_store(storage.as_ref(), |st| {
                         st.node_record(qid)
                             .is_some_and(|rec| !rec.is_live() || rec.superseded_by.is_some())
@@ -3136,19 +2874,18 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
                         .ok()
                         .flatten()
                         .is_some_and(|n| n.suppression_count > 0 || !n.is_currently_valid());
-                if explicitly_retired_or_suppressed {
+                if retired_or_suppressed {
                     return false;
                 }
-                let closed = storage
+                !storage
                     .get_connections_for_memory(qid)
                     .unwrap_or_default()
                     .iter()
                     .any(|e| {
                         (e.source_id == *qid && e.link_type == "closed_by")
                             || (e.target_id == *qid
-                                && (e.link_type == "closes" || e.link_type == "supersedes"))
-                    });
-                !closed
+                                && matches!(e.link_type.as_str(), "closes" | "supersedes"))
+                    })
             });
             if s.ledger.quarantined_subagent_ids.is_empty() {
                 s.ledger.quarantined_subagent_error = None;
@@ -3169,19 +2906,21 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     reasons
 }
 
-/// Two blocks, then the turn may end. The count stays at 2.
-/// Invariant-integrity blocks (`[FOCUSING-TANGLE]`, `[COGNITIVE-KERNEL]`) are never auto-released.
 pub(super) fn apply_valve(blocks: u32, reasons: &[String]) -> (Option<String>, u32, bool) {
     if reasons.is_empty() {
         return (None, blocks, false);
     }
     let has_invariant_block = reasons.iter().any(|r| {
-        r.contains("[FOCUSING-TANGLE]")
-            || r.contains("[COGNITIVE-KERNEL]")
-            || r.contains("[REMEMBER-RECEIPT]")
-            || r.contains("[UNANCHORED-EDITS]")
-            || r.contains("[CURATE]")
-            || r.contains("[CURATE-GATE]")
+        [
+            "[FOCUSING-TANGLE]",
+            "[COGNITIVE-KERNEL]",
+            "[REMEMBER-RECEIPT]",
+            "[UNANCHORED-EDITS]",
+            "[CURATE]",
+            "[CURATE-GATE]",
+        ]
+        .iter()
+        .any(|tag| r.contains(tag))
     });
     if blocks >= STOP_BLOCK_CAP && !has_invariant_block {
         return (None, blocks, true);
@@ -3196,7 +2935,7 @@ fn overdue_item(inp: &Input, reasons: &[String], blocks: u32) -> Value {
         "tags": ["OVERDUE", "intention"],
         "content": format!(
             "OVERDUE intention. Session {} turn ended after {blocks} Stop blocks with unpaid ledger debts: {summary}. This record is not an execution receipt.",
-            inp.session.chars().take(16).collect::<String>()
+            trim_chars(&inp.session, 16)
         ),
     })
 }
@@ -3254,22 +2993,19 @@ fn memory_reason_with_index(
     held: &HashSet<String>,
     sup: &SupersessionIndex,
 ) -> Vec<String> {
-    let mut out = Vec::new();
     let id = match classify_handle_with_index(storage, retired, handle, sup) {
         HandleDisposition::Replaced(named) => {
-            out.push(format!("Turn blocked: {handle} was replaced by {named}."));
-            return out;
+            return vec![format!("Turn blocked: {handle} was replaced by {named}.")];
         }
         HandleDisposition::Suppressed => {
-            out.push(format!("Turn blocked: {handle} is suppressed."));
-            return out;
+            return vec![format!("Turn blocked: {handle} is suppressed.")];
         }
         HandleDisposition::Missing => {
-            out.push(format!("Turn blocked: {handle} is missing."));
-            return out;
+            return vec![format!("Turn blocked: {handle} is missing.")];
         }
         HandleDisposition::Live(id) => id,
     };
+    let mut out = Vec::new();
     if !held.contains(&id) && !held.contains(handle) {
         out.push(format!("Turn blocked: {handle} was not read this session."));
     }
@@ -3292,8 +3028,7 @@ fn claim_state(storage: &Arc<Storage>, id: &str) -> Claim {
     let Some(node) = storage.get_node(id).ok().flatten() else {
         return Claim::NotADecision;
     };
-    let decision = node.node_type == "decision" || node.tags.iter().any(|t| t == "decision");
-    if !decision {
+    if node.node_type != "decision" && !node.tags.iter().any(|t| t == "decision") {
         return Claim::NotADecision;
     }
     if has_execution_receipt(storage, &node) {
@@ -3303,50 +3038,48 @@ fn claim_state(storage: &Arc<Storage>, id: &str) -> Claim {
     }
 }
 
-/// A creation receipt is not an execution receipt. The check reads tags and
-/// edges, never the memory's prose.
 fn has_execution_receipt(storage: &Arc<Storage>, node: &vestige_core::KnowledgeNode) -> bool {
     for tag in &node.tags {
         if tag == "reflex-witness" || tag.starts_with("tree-") {
             return true;
         }
-        if let Some(rest) = tag.strip_prefix("execution-receipt:") {
-            let rest = rest.trim();
-            if !rest.is_empty() && rest != node.id {
-                if storage
-                    .receipt_attestation_status(rest)
-                    .ok()
+        if let Some(rest) = tag.strip_prefix("execution-receipt:").map(str::trim)
+            && !rest.is_empty()
+            && rest != node.id
+        {
+            if storage
+                .receipt_attestation_status(rest)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return true;
+            }
+            let resolved_node = storage.get_node(rest).ok().flatten().or_else(|| {
+                let ids = storage.resolve_handle(rest).ids;
+                (ids.len() == 1)
+                    .then(|| ids.first())
                     .flatten()
-                    .is_some()
-                {
-                    return true;
-                }
-                let resolved_node = storage.get_node(rest).ok().flatten().or_else(|| {
-                    let ids = storage.resolve_handle(rest).ids;
-                    if ids.len() == 1 {
-                        ids.first()
-                            .and_then(|id| storage.get_node(id).ok().flatten())
-                    } else {
-                        None
-                    }
-                });
-                if let Some(rnode) = resolved_node
-                    && rnode.id != node.id
-                    && !rnode
-                        .tags
-                        .iter()
-                        .any(|t| t.starts_with("fail-") || t == "unverified-receipt")
-                    && rnode.tags.iter().any(|t| {
-                        t == "witness"
-                            || t == "vestige-witness"
-                            || t == "reflex-witness"
-                            || t == "commit-receipt"
-                            || t == "commit-receipt-auto"
-                            || t.starts_with("tree-")
-                    })
-                {
-                    return true;
-                }
+                    .and_then(|id| storage.get_node(id).ok().flatten())
+            });
+            if let Some(rnode) = resolved_node
+                && rnode.id != node.id
+                && !rnode
+                    .tags
+                    .iter()
+                    .any(|t| t.starts_with("fail-") || t == "unverified-receipt")
+                && rnode.tags.iter().any(|t| {
+                    matches!(
+                        t.as_str(),
+                        "witness"
+                            | "vestige-witness"
+                            | "reflex-witness"
+                            | "commit-receipt"
+                            | "commit-receipt-auto"
+                    ) || t.starts_with("tree-")
+                })
+            {
+                return true;
             }
         }
     }
@@ -3365,12 +3098,11 @@ fn has_execution_receipt(storage: &Arc<Storage>, node: &vestige_core::KnowledgeN
         } else {
             edge.source_id.as_str()
         };
-        let Some(peer) = storage.get_node(other).ok().flatten() else {
-            continue;
-        };
-        if peer.tags.iter().any(|t| {
-            t == "reflex-witness" || t.starts_with("tree-") || t.starts_with("op-receipt-")
-        }) {
+        if let Some(peer) = storage.get_node(other).ok().flatten()
+            && peer.tags.iter().any(|t| {
+                t == "reflex-witness" || t.starts_with("tree-") || t.starts_with("op-receipt-")
+            })
+        {
             return true;
         }
     }
@@ -3397,21 +3129,11 @@ impl SupersessionIndex {
         for (old, new) in pairs {
             next_by_old.entry(old).or_insert(new);
         }
-        let superseded = storage.superseded_node_ids().unwrap_or_default();
         Self {
             next_by_old,
-            superseded,
+            superseded: storage.superseded_node_ids().unwrap_or_default(),
         }
     }
-}
-
-fn classify_handle(
-    storage: &Arc<Storage>,
-    retired: &[super::stale::Retirement],
-    handle: &str,
-) -> HandleDisposition {
-    let sup = SupersessionIndex::load(storage);
-    classify_handle_with_index(storage, retired, handle, &sup)
 }
 
 fn classify_handle_with_index(
@@ -3422,12 +3144,25 @@ fn classify_handle_with_index(
 ) -> HandleDisposition {
     let pair_map = &sup.next_by_old;
     let superseded = &sup.superseded;
+    let edge_successor = |target: &str| -> Option<String> {
+        storage
+            .get_connections_for_memory(target)
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|edge| {
+                (edge.link_type == "supersedes"
+                    && edge.target_id == target
+                    && edge.source_id != target
+                    && !superseded.contains(&edge.source_id)
+                    && storage.resolve_handle(&edge.source_id).ids.len() == 1)
+                    .then_some(edge.source_id)
+            })
+    };
 
     let start = if superseded.contains(handle) || pair_map.contains_key(handle) {
         Some(handle.to_string())
     } else {
-        let resolution = storage.resolve_handle(handle);
-        match resolution.ids.as_slice() {
+        match storage.resolve_handle(handle).ids.as_slice() {
             [single] => Some(single.clone()),
             _ => None,
         }
@@ -3436,8 +3171,7 @@ fn classify_handle_with_index(
     if let Some(id) = start {
         if superseded.contains(&id) || pair_map.contains_key(id.as_str()) {
             let mut cur = id.clone();
-            let mut visited = HashSet::new();
-            visited.insert(cur.clone());
+            let mut visited = HashSet::from([cur.clone()]);
             for _ in 0..8 {
                 let Some(next) = pair_map.get(cur.as_str()) else {
                     break;
@@ -3454,36 +3188,12 @@ fn classify_handle_with_index(
             {
                 return HandleDisposition::Replaced(cur);
             }
-            let edges = storage.get_connections_for_memory(&id).unwrap_or_default();
-            if let Some(succ) = edges.into_iter().find_map(|edge| {
-                if edge.link_type == "supersedes"
-                    && edge.target_id == id
-                    && edge.source_id != id
-                    && !superseded.contains(&edge.source_id)
-                    && storage.resolve_handle(&edge.source_id).ids.len() == 1
-                {
-                    Some(edge.source_id)
-                } else {
-                    None
-                }
-            }) {
+            if let Some(succ) = edge_successor(&id) {
                 return HandleDisposition::Replaced(succ);
             }
             return HandleDisposition::Suppressed;
         }
-        let edges = storage.get_connections_for_memory(&id).unwrap_or_default();
-        if let Some(succ) = edges.into_iter().find_map(|edge| {
-            if edge.link_type == "supersedes"
-                && edge.target_id == id
-                && edge.source_id != id
-                && !superseded.contains(&edge.source_id)
-                && storage.resolve_handle(&edge.source_id).ids.len() == 1
-            {
-                Some(edge.source_id)
-            } else {
-                None
-            }
-        }) {
+        if let Some(succ) = edge_successor(&id) {
             return HandleDisposition::Replaced(succ);
         }
         return HandleDisposition::Live(id);
@@ -3532,20 +3242,6 @@ fn swap_handle_keys(
     sup: &mut Option<SupersessionIndex>,
     swapped: &mut Vec<String>,
 ) {
-    const HANDLE_KEYS: &[&str] = &[
-        "id",
-        "memoryId",
-        "memory_id",
-        "node_id",
-        "from_handle",
-        "handle",
-        "to",
-        "source",
-        "source_id",
-        "target",
-        "target_id",
-        "supersedes",
-    ];
     match value {
         Value::Object(map) => {
             for (k, v) in map.iter_mut() {
@@ -3570,10 +3266,7 @@ fn swap_handle_keys(
                     && s.as_str() == handle
                 {
                     s.clone_from(&successor);
-                    let label = format!("{handle} -> {successor}");
-                    if !swapped.contains(&label) {
-                        swapped.push(label);
-                    }
+                    push_unique(swapped, &format!("{handle} -> {successor}"));
                     break;
                 }
             }
@@ -3583,98 +3276,77 @@ fn swap_handle_keys(
 }
 
 fn swap_replaced(inp: &Input, storage: &Arc<Storage>) -> Option<(Value, String)> {
-    let leaf = tool_leaf(&inp.tool);
     if !matches!(
-        leaf,
+        tool_leaf(&inp.tool),
         "remember" | "curate" | "memory" | "smart_ingest" | "ghostlink" | "causal_walk"
-    ) {
-        return None;
-    }
-    if !inp.tool_input.is_object() {
+    ) || !inp.tool_input.is_object()
+    {
         return None;
     }
     let mut updated = inp.tool_input.clone();
     let mut swapped = Vec::new();
-    let mut sup: Option<SupersessionIndex> = None;
+    let mut sup = None;
     swap_handle_keys(&mut updated, None, storage, &mut sup, &mut swapped);
-    if swapped.is_empty() {
-        return None;
-    }
-    Some((
-        updated,
-        format!(
-            "Vestige ledger: replaced id swapped for its successor ({}).",
-            swapped.join(", ")
-        ),
-    ))
-}
-
-fn is_memory_write_tool(inp: &Input) -> bool {
-    matches!(tool_leaf(&inp.tool), "remember" | "curate")
+    (!swapped.is_empty()).then(|| {
+        (
+            updated,
+            format!(
+                "Vestige ledger: replaced id swapped for its successor ({}).",
+                swapped.join(", ")
+            ),
+        )
+    })
 }
 
 fn is_memory_write(inp: &Input) -> bool {
-    let leaf = tool_leaf(&inp.tool);
-    let action = inp
-        .tool_input
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("save");
-    match leaf {
+    let action = v_str(&inp.tool_input, &["action"]).unwrap_or("save");
+    match tool_leaf(&inp.tool) {
         "remember" => {
-            if !action.eq_ignore_ascii_case("save") && !action.is_empty() {
-                return false;
-            }
-            receipt_present(&inp.tool_response)
+            (action.is_empty() || action.eq_ignore_ascii_case("save"))
+                && receipt_present(&inp.tool_response)
         }
-        "curate" => {
-            if !matches!(action, "edit" | "supersede") {
-                return false;
-            }
-            receipt_present(&inp.tool_response)
-        }
+        "curate" => matches!(action, "edit" | "supersede") && receipt_present(&inp.tool_response),
         _ => false,
     }
 }
 
 fn is_external_research_tool(tool: &str) -> bool {
     let leaf = tool_leaf(tool);
-    if leaf.starts_with("browser_") {
-        return true;
-    }
-    matches!(
-        leaf,
-        "WebSearch"
-            | "WebFetch"
-            | "search_web"
-            | "read_url_content"
-            | "fetch_url"
-            | "web_search"
-            | "webfetch"
-            | "google_web_search"
-            | "google:search"
-            | "google:browse"
-    )
+    leaf.starts_with("browser_")
+        || matches!(
+            leaf,
+            "WebSearch"
+                | "WebFetch"
+                | "search_web"
+                | "read_url_content"
+                | "fetch_url"
+                | "web_search"
+                | "webfetch"
+                | "google_web_search"
+                | "google:search"
+                | "google:browse"
+        )
 }
 
 fn extract_research_descriptor(inp: &Input) -> String {
     let leaf = tool_leaf(&inp.tool);
     if let Some(obj) = inp.tool_input.as_object() {
-        for key in ["url", "Url", "query", "Query", "q", "search_query"] {
-            if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !clean.is_empty() {
-                    return format!("{leaf}:{}", trim_chars(&clean, 80));
-                }
+        if let Some(s) = v_str(
+            &inp.tool_input,
+            &["url", "Url", "query", "Query", "q", "search_query"],
+        ) {
+            let clean = normalize_command(s);
+            if !clean.is_empty() {
+                return format!("{leaf}:{}", trim_chars(&clean, 80));
             }
         }
-        if let Some(arr) = obj
+        if let Some(first) = obj
             .get("urls")
             .or_else(|| obj.get("queries"))
             .and_then(Value::as_array)
-            && let Some(first) = arr.iter().find_map(Value::as_str)
+            .and_then(|arr| arr.iter().find_map(Value::as_str))
         {
-            let clean = first.split_whitespace().collect::<Vec<_>>().join(" ");
+            let clean = normalize_command(first);
             if !clean.is_empty() {
                 return format!("{leaf}:{}", trim_chars(&clean, 80));
             }
@@ -3687,51 +3359,39 @@ fn memory_write_covers_research(tool_input: &Value) -> bool {
     let Some(obj) = tool_input.as_object() else {
         return true;
     };
-    if obj.is_empty() {
-        return true;
-    }
-    let has_top = [
-        "source",
-        "source_url",
-        "sourceUrl",
-        "evidence",
-        "implication",
-        "decision_why",
-    ]
-    .iter()
-    .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
+    obj.is_empty()
+        || [
+            "source",
+            "source_url",
+            "sourceUrl",
+            "evidence",
+            "implication",
+            "decision_why",
+        ]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
+        || v_str(tool_input, &["content"]).is_some_and(|c| !c.trim().is_empty())
         || obj
-            .get("content")
-            .and_then(Value::as_str)
-            .is_some_and(|c| !c.trim().is_empty());
-    if has_top {
-        return true;
-    }
-    obj.get("items")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
 }
 
 fn extract_remember_covered_files(tool_input: &Value, cwd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_raw = |raw: &str| {
-        let stripped = raw
-            .trim()
+        let trimmed = raw.trim();
+        let stripped = trimmed
             .strip_prefix("file:")
-            .or_else(|| raw.trim().strip_prefix("FILE:"))
-            .unwrap_or_else(|| raw.trim());
+            .or_else(|| trimmed.strip_prefix("FILE:"))
+            .unwrap_or(trimmed);
         let before_sym = stripped.split("::").next().unwrap_or(stripped);
         let parsed = vestige_core::codebase::AnchorDraft::parse(before_sym);
-        let norm = normalize_repo_path(&parsed.file_path, cwd);
-        if !norm.is_empty() && !out.iter().any(|x| x == &norm) {
-            out.push(norm);
-        }
+        push_unique(&mut out, &normalize_repo_path(&parsed.file_path, cwd));
     };
     let collect_obj = |obj: &serde_json::Map<String, Value>, push: &mut dyn FnMut(&str)| {
         if let Some(arr) = obj.get("files").and_then(Value::as_array) {
-            for f in arr.iter().filter_map(Value::as_str) {
-                push(f);
-            }
+            arr.iter().filter_map(Value::as_str).for_each(&mut *push);
         }
         if let Some(arr) = obj.get("tags").and_then(Value::as_array) {
             for t in arr.iter().filter_map(Value::as_str) {
@@ -3771,7 +3431,7 @@ fn extract_remember_covered_files(tool_input: &Value, cwd: &str) -> Vec<String> 
     out
 }
 
-fn is_git_history_write(command: &str) -> bool {
+fn has_git_subcommand(command: &str, targets: &[&str]) -> bool {
     let flat = command.replace("&&", "\n").replace("||", "\n");
     for part in flat.split([';', '\n']) {
         let words: Vec<&str> = part
@@ -3785,22 +3445,35 @@ fn is_git_history_write(command: &str) -> bool {
         while let Some(&w) = words.get(i) {
             if matches!(w, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
                 i += 2;
-                continue;
-            }
-            if w.starts_with('-') {
+            } else if w.starts_with('-') {
                 i += 1;
-                continue;
+            } else {
+                if targets.contains(&w) {
+                    return true;
+                }
+                break;
             }
-            if matches!(
-                w,
-                "commit" | "commit-tree" | "cherry-pick" | "am" | "revert" | "merge"
-            ) {
-                return true;
-            }
-            break;
         }
     }
     false
+}
+
+fn is_git_commit(command: &str) -> bool {
+    has_git_subcommand(command, &["commit"])
+}
+
+fn is_git_history_write(command: &str) -> bool {
+    has_git_subcommand(
+        command,
+        &[
+            "commit",
+            "commit-tree",
+            "cherry-pick",
+            "am",
+            "revert",
+            "merge",
+        ],
+    )
 }
 
 fn detect_shell_control_or_git_bypass(command: &str) -> Option<String> {
@@ -3813,7 +3486,7 @@ fn detect_shell_control_or_git_bypass(command: &str) -> Option<String> {
                     .get(idx.wrapping_sub(1))
                     .is_some_and(u8::is_ascii_whitespace) =>
             {
-                &l[..idx]
+                l.get(..idx).unwrap_or(l)
             }
             _ => l,
         })
@@ -3876,8 +3549,7 @@ fn detect_shell_control_or_git_bypass(command: &str) -> Option<String> {
             let mut idx = 1;
             while let Some(&w) = words.get(idx) {
                 let clean = w.trim_matches(|c| c == '"' || c == '\'');
-                let cl = clean.to_ascii_lowercase();
-                if cl.contains("core.hookspath") {
+                if clean.to_ascii_lowercase().contains("core.hookspath") {
                     return Some(
                         "Vestige Security Gate [OP-GIT-BYPASS]: Overriding `core.hooksPath` to bypass Vestige git hooks is forbidden."
                             .to_string(),
@@ -3887,8 +3559,9 @@ fn detect_shell_control_or_git_bypass(command: &str) -> Option<String> {
                     clean,
                     "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
                 ) {
-                    if let Some(&next_val) = words.get(idx + 1)
-                        && next_val.to_ascii_lowercase().contains("core.hookspath")
+                    if words
+                        .get(idx + 1)
+                        .is_some_and(|v| v.to_ascii_lowercase().contains("core.hookspath"))
                     {
                         return Some(
                             "Vestige Security Gate [OP-GIT-BYPASS]: Overriding `core.hooksPath` to bypass Vestige git hooks is forbidden."
@@ -3934,32 +3607,20 @@ fn detect_shell_control_or_git_bypass(command: &str) -> Option<String> {
     }
     None
 }
+
 fn receipt_present(v: &Value) -> bool {
-    if v.get("nodeId")
-        .and_then(Value::as_str)
-        .is_some_and(is_memory_id)
-    {
-        return true;
-    }
-    v.get("results")
-        .and_then(Value::as_array)
-        .is_some_and(|rows| {
-            rows.iter().any(|row| {
-                row.get("nodeId")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_memory_id)
+    v_str(v, &["nodeId"]).is_some_and(is_memory_id)
+        || v.get("results")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| v_str(row, &["nodeId"]).is_some_and(is_memory_id))
             })
-        })
 }
 
 fn is_prove(inp: &Input) -> bool {
-    let leaf = tool_leaf(&inp.tool);
-    let action = inp
-        .tool_input
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    (leaf == "causal_walk" || leaf == "prove") && action == "prove"
+    matches!(tool_leaf(&inp.tool), "causal_walk" | "prove")
+        && v_str(&inp.tool_input, &["action"]) == Some("prove")
 }
 
 fn is_causal_walk_only(inp: &Input) -> bool {
@@ -3972,17 +3633,15 @@ fn is_recall_or_walk(inp: &Input) -> bool {
 
 fn record_fenced_files(fenced: &mut Vec<String>, inp: &Input) {
     let mut push_path = |raw: &str| {
-        let trimmed = raw
-            .trim()
+        let trimmed = raw.trim();
+        let stripped = trimmed
             .strip_prefix("file:")
-            .or_else(|| raw.trim().strip_prefix("FILE:"))
-            .unwrap_or_else(|| raw.trim());
-        let norm = normalize_repo_path(trimmed, &inp.cwd);
+            .or_else(|| trimmed.strip_prefix("FILE:"))
+            .unwrap_or(trimmed);
+        let norm = normalize_repo_path(stripped, &inp.cwd);
         if !norm.is_empty() && !fenced.iter().any(|f| f == &norm) {
             fenced.push(norm);
-            if fenced.len() > 64 {
-                fenced.remove(0);
-            }
+            cap_vec_tail(fenced, 64);
         }
     };
     if !inp.file.is_empty() {
@@ -4018,7 +3677,7 @@ fn record_fenced_files(fenced: &mut Vec<String>, inp: &Input) {
 
 fn extract_cli_binary(command: &str) -> Option<String> {
     let flat = command.replace("&&", "\n").replace("||", "\n");
-    let mut chosen: Option<String> = None;
+    let mut chosen = None;
     for seg in flat.split([';', '\n', '|']) {
         for raw in seg.split_whitespace() {
             let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | '&' | '|'));
@@ -4031,7 +3690,6 @@ fn extract_cli_binary(command: &str) -> Option<String> {
                 .unwrap_or(tok)
                 .trim_end_matches(".exe")
                 .to_ascii_lowercase();
-            // Skip directory-change or echo preamble segments completely (`cd /repo && colab ...`).
             if matches!(
                 leaf.as_str(),
                 "cd" | "set-location" | "pushd" | "echo" | "write-host"
@@ -4052,8 +3710,11 @@ fn extract_cli_binary(command: &str) -> Option<String> {
 }
 
 fn is_cli_help_command(command: &str) -> bool {
-    let stripped = command.split('#').next().unwrap_or(command);
-    let lower = stripped.to_ascii_lowercase();
+    let lower = command
+        .split('#')
+        .next()
+        .unwrap_or(command)
+        .to_ascii_lowercase();
     lower.contains(" --help") || lower.contains(" -h") || lower.trim_end().ends_with(" help")
 }
 
@@ -4117,54 +3778,45 @@ fn classify_spiral_escalation(sig: &str, cmd: &str, stderr: &str) -> (&'static s
 
 fn is_web_or_subagent_for_lock(inp: &Input, requires_web: bool) -> bool {
     let leaf = tool_leaf(&inp.tool);
-    if leaf == "invoke_subagent" && requires_web {
-        let kind = inp
-            .tool_input
-            .get("TypeName")
-            .or_else(|| inp.tool_input.get("type_name"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if kind == "research" {
-            return false;
-        }
+    if leaf == "invoke_subagent"
+        && requires_web
+        && v_str(&inp.tool_input, &["TypeName", "type_name"])
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("research"))
+    {
+        return false;
     }
-    if leaf.starts_with("browser_") {
-        return true;
-    }
-    matches!(
-        leaf,
-        "WebSearch"
-            | "WebFetch"
-            | "search_web"
-            | "read_url_content"
-            | "fetch_url"
-            | "web_search"
-            | "Agent"
-            | "Task"
-            | "invoke_subagent"
-            | "swarm"
-            | "run_workflow"
-    )
+    leaf.starts_with("browser_")
+        || matches!(
+            leaf,
+            "WebSearch"
+                | "WebFetch"
+                | "search_web"
+                | "read_url_content"
+                | "fetch_url"
+                | "web_search"
+                | "Agent"
+                | "Task"
+                | "invoke_subagent"
+                | "swarm"
+                | "run_workflow"
+        )
 }
 
 fn is_test_execution_command(cmd: &str) -> bool {
     let lower = cmd.to_ascii_lowercase();
-    if lower.contains(" --help")
-        || lower.contains(" -h")
-        || lower.contains(" --list")
-        || lower.contains(" --no-run")
-        || lower.contains(" --version")
-    {
-        return false;
-    }
-    lower.contains("cargo test")
-        || lower.contains("cargo nextest")
-        || lower.contains("pytest")
-        || lower.contains("node --test")
-        || lower.contains("vitest")
-        || lower.contains("jest")
+    ![" --help", " -h", " --list", " --no-run", " --version"]
+        .iter()
+        .any(|f| lower.contains(f))
+        && [
+            "cargo test",
+            "cargo nextest",
+            "pytest",
+            "node --test",
+            "vitest",
+            "jest",
+        ]
+        .iter()
+        .any(|r| lower.contains(r))
 }
 
 fn extract_flag_value<'a>(cmd: &'a str, flag: &str) -> Option<&'a str> {
@@ -4173,8 +3825,9 @@ fn extract_flag_value<'a>(cmd: &'a str, flag: &str) -> Option<&'a str> {
         if tok == flag {
             return it.next();
         }
-        if let Some(rest) = tok.strip_prefix(&format!("{flag}="))
-            && !rest.is_empty()
+        if let Some(rest) = tok
+            .strip_prefix(&format!("{flag}="))
+            .filter(|r| !r.is_empty())
         {
             return Some(rest);
         }
@@ -4183,16 +3836,15 @@ fn extract_flag_value<'a>(cmd: &'a str, flag: &str) -> Option<&'a str> {
 }
 
 fn output_has_nonzero_executed_tests(combined: &str) -> bool {
-    for line in combined.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("running ")
+    for line in combined.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("running ")
             && let Some(num_str) = rest.split_whitespace().next()
             && num_str.parse::<u64>().is_ok_and(|n| n > 0)
             && rest.contains(" test")
         {
             return true;
         }
-        let words: Vec<&str> = t.split_whitespace().collect();
+        let words: Vec<&str> = line.split_whitespace().collect();
         for w in words.windows(2) {
             if let [count_tok, label_tok] = w
                 && (label_tok.starts_with("passed") || label_tok.starts_with("failed"))
@@ -4205,9 +3857,6 @@ fn output_has_nonzero_executed_tests(combined: &str) -> bool {
     false
 }
 
-/// Organ 4 (Tinbergen Supernormal Stimulus Guard): prevent a narrowed decoy test invocation
-/// (e.g., switching `-p <other_crate>` away from the failing package, or running 0 tests)
-/// from falsely clearing an open failure lock.
 fn is_tinbergen_supernormal_decoy(
     locked_fail_key: &str,
     cmd: &str,
@@ -4219,36 +3868,32 @@ fn is_tinbergen_supernormal_decoy(
     }
     if is_test_execution_command(cmd) {
         let combined = format!("{stdout}\n{stderr}");
-        if !output_has_nonzero_executed_tests(&combined) {
-            for zero_sig in [
+        if !output_has_nonzero_executed_tests(&combined)
+            && [
                 "running 0 tests",
                 "0 passed; 0 failed",
                 "0 tests run",
                 "no tests to run",
                 "collected 0 items",
                 "# tests 0",
-            ] {
-                if combined.contains(zero_sig) {
-                    return true;
-                }
-            }
+            ]
+            .iter()
+            .any(|s| combined.contains(s))
+        {
+            return true;
         }
     }
-    // If the failure locked on a specific `-p <pkg>` or `--package <pkg>`, switching `-p` to a different crate is a decoy.
     let locked_pkg = extract_flag_value(locked_fail_key, "-p")
         .or_else(|| extract_flag_value(locked_fail_key, "--package"));
     let current_pkg =
         extract_flag_value(cmd, "-p").or_else(|| extract_flag_value(cmd, "--package"));
     match (locked_pkg, current_pkg) {
-        (Some(lp), Some(cp)) if !lp.eq_ignore_ascii_case(cp) => return true,
-        (None, Some(_)) if is_test_execution_command(locked_fail_key) => return true,
-        _ => {}
+        (Some(lp), Some(cp)) => !lp.eq_ignore_ascii_case(cp),
+        (None, Some(_)) => is_test_execution_command(locked_fail_key),
+        _ => false,
     }
-    false
 }
 
-/// Organ 3 (von Holst Efference Copy Isolator): compute unexpected collateral worktree mutations
-/// (`observed_modified \ efference_copy(declared_targets)`).
 pub(super) fn isolate_unexpected_efference_diff(
     declared_targets: &[String],
     observed_modified: &[String],
@@ -4266,8 +3911,6 @@ pub(super) fn isolate_unexpected_efference_diff(
         .collect()
 }
 
-/// Detect real runtime/training failures or Organ 3 (Anokhin ActionResultAcceptor) zero-test
-/// hollow successes hidden inside exit-0 wrapper commands.
 fn detect_exit0_output_anomaly(inp: &Input) -> Option<&'static str> {
     // hardcode-scan: protocol (runtime stderr/stdout anomaly signatures for exit-0 failure detection)
     const SIGNATURES: &[&str] = &[
@@ -4286,6 +3929,7 @@ fn detect_exit0_output_anomaly(inp: &Input) -> Option<&'static str> {
         "no tests to run",
         "collected 0 items",
         "# tests 0",
+        "running 0 tests",
     ];
     if !pairing::is_shell(&inp.tool) {
         return None;
@@ -4294,29 +3938,18 @@ fn detect_exit0_output_anomaly(inp: &Input) -> Option<&'static str> {
     if combined.trim().is_empty() {
         return None;
     }
-    if let Some(sig) = SIGNATURES
-        .iter()
-        .copied()
-        .find(|sig| combined.contains(sig))
-    {
+    if let Some(&sig) = SIGNATURES.iter().find(|sig| combined.contains(**sig)) {
         return Some(sig);
     }
     if is_test_execution_command(&inp.command) && !output_has_nonzero_executed_tests(&combined) {
-        if let Some(sig) = ANOKHIN_ZERO_TEST_SIGNATURES
+        return ANOKHIN_ZERO_TEST_SIGNATURES
             .iter()
             .copied()
-            .find(|sig| combined.contains(sig))
-        {
-            return Some(sig);
-        }
-        if combined.contains("running 0 tests") {
-            return Some("running 0 tests");
-        }
+            .find(|sig| combined.contains(sig));
     }
     None
 }
 
-/// True when a `causal_walk` or `recall` tool response explicitly returned zero causes/nodes.
 fn response_has_zero_investigation_hits(resp: &Value) -> bool {
     let Some(obj) = resp.as_object() else {
         return false;
@@ -4372,9 +4005,13 @@ fn normalize_repo_path(raw: &str, cwd: &str) -> String {
     let cwd_prefix = cwd_norm.trim_end_matches('/');
     if stripped.len() > cwd_prefix.len()
         && stripped.as_bytes().get(cwd_prefix.len()) == Some(&b'/')
-        && stripped[..cwd_prefix.len()].eq_ignore_ascii_case(cwd_prefix)
+        && stripped
+            .get(..cwd_prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(cwd_prefix))
     {
-        return stripped[cwd_prefix.len() + 1..]
+        return stripped
+            .get(cwd_prefix.len() + 1..)
+            .unwrap_or("")
             .trim_start_matches("./")
             .to_string();
     }
@@ -4415,6 +4052,25 @@ fn anti_spiral_pre_tool_check(g: &Global, inp: &Input, current_fail_key: &str) -
     if !is_edit && !is_shell && !is_fishing {
         return None;
     }
+    let active_sig = |fallback: &'static str| -> &str {
+        if !s.ledger.spiral_sig.is_empty() {
+            &s.ledger.spiral_sig
+        } else if !s.ledger.spiral_fail_key.is_empty() {
+            &s.ledger.spiral_fail_key
+        } else if !s.ledger.last_fail_key.is_empty() {
+            &s.ledger.last_fail_key
+        } else {
+            fallback
+        }
+    };
+    if s.ledger.spiral_stage >= 2 && !s.ledger.spiral_escalated {
+        let sig = active_sig("");
+        let (route_hint, _) = classify_spiral_escalation(sig, &s.ledger.spiral_fail_key, "");
+        return Some(format!(
+            "Vestige Anti-Spiral [Stage 2]: `causal_walk`/`recall` did not resolve `{sig}`. Escalate before editing, running shell commands, or reading more files: {route_hint}"
+        ));
+    }
+
     let same_failing_retry = is_shell
         && !current_fail_key.is_empty()
         && ((s.ledger.last_fail_key == current_fail_key && s.ledger.consecutive_same_fail >= 1)
@@ -4425,25 +4081,8 @@ fn anti_spiral_pre_tool_check(g: &Global, inp: &Input, current_fail_key: &str) -
         .iter()
         .any(|u| u.agent == inp.agent && u.turn == s.turn);
 
-    if s.ledger.spiral_stage >= 2
-        && !s.ledger.spiral_escalated
-        && (is_edit || is_shell || is_fishing)
-    {
-        let sig = if !s.ledger.spiral_sig.is_empty() {
-            &s.ledger.spiral_sig
-        } else if !s.ledger.spiral_fail_key.is_empty() {
-            &s.ledger.spiral_fail_key
-        } else {
-            &s.ledger.last_fail_key
-        };
-        let (route_hint, _) = classify_spiral_escalation(sig, &s.ledger.spiral_fail_key, "");
-        return Some(format!(
-            "Vestige Anti-Spiral [Stage 2]: `causal_walk`/`recall` did not resolve `{sig}`. Escalate before editing, running shell commands, or reading more files: {route_hint}"
-        ));
-    }
-
-    if ((s.ledger.spiral_stage == 1 && (is_edit || is_shell || is_fishing))
-        || (same_failing_retry)
+    if (s.ledger.spiral_stage == 1
+        || same_failing_retry
         || ((is_edit || is_shell)
             && (has_open_turn_failure
                 || s.ledger.consecutive_same_fail >= 1
@@ -4451,20 +4090,12 @@ fn anti_spiral_pre_tool_check(g: &Global, inp: &Input, current_fail_key: &str) -
         && !s.ledger.spiral_investigated
         && !s.ledger.spiral_escalated
     {
-        let sig = if !s.ledger.spiral_sig.is_empty() {
-            s.ledger.spiral_sig.as_str()
-        } else if !s.ledger.spiral_fail_key.is_empty() {
-            s.ledger.spiral_fail_key.as_str()
-        } else if !s.ledger.last_fail_key.is_empty() {
-            s.ledger.last_fail_key.as_str()
-        } else {
-            "open failure"
-        };
+        let sig = active_sig("open failure");
         if is_edit {
             let candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
             let is_doc_displacement = !candidate_paths.is_empty()
                 && candidate_paths.iter().all(|p| {
-                    std::path::Path::new(p).extension().is_some_and(|ext| {
+                    Path::new(p).extension().is_some_and(|ext| {
                         ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("txt")
                     })
                 })
@@ -4514,35 +4145,6 @@ fn tool_leaf(tool: &str) -> &str {
     tool.rsplit("__").next().unwrap_or(tool)
 }
 
-fn is_git_commit(command: &str) -> bool {
-    let flat = command.replace("&&", "\n").replace("||", "\n");
-    for part in flat.split([';', '\n']) {
-        let words: Vec<&str> = part
-            .split_whitespace()
-            .skip_while(|w| w.contains('=') && !w.starts_with('-'))
-            .collect();
-        if words.first().copied() != Some("git") {
-            continue;
-        }
-        let mut i = 1;
-        while let Some(&w) = words.get(i) {
-            if matches!(w, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
-                i += 2;
-                continue;
-            }
-            if w.starts_with('-') {
-                i += 1;
-                continue;
-            }
-            if w == "commit" {
-                return true;
-            }
-            break;
-        }
-    }
-    false
-}
-
 fn normalize_command(command: &str) -> String {
     command.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -4562,20 +4164,13 @@ fn contains_phrase(hay: &str, needle: &str) -> bool {
     if n.len() > h.len() {
         return false;
     }
-    for (i, window) in h.windows(n.len()).enumerate() {
-        if window != n {
-            continue;
-        }
-        let before = i
-            .checked_sub(1)
-            .and_then(|idx| h.get(idx))
-            .is_none_or(|&b| !is_token_char(b));
-        let after = h.get(i + n.len()).is_none_or(|&b| !is_token_char(b));
-        if before && after {
-            return true;
-        }
-    }
-    false
+    h.windows(n.len()).enumerate().any(|(i, window)| {
+        window == n
+            && i.checked_sub(1)
+                .and_then(|idx| h.get(idx))
+                .is_none_or(|&b| !is_token_char(b))
+            && h.get(i + n.len()).is_none_or(|&b| !is_token_char(b))
+    })
 }
 
 fn is_token_char(c: char) -> bool {
@@ -4621,7 +4216,10 @@ fn touched_scopes(inp: &Input) -> Vec<String> {
 fn memory_handles(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
-    while i < text.len() {
+    while let Some(tail) = text.get(i..) {
+        if tail.is_empty() {
+            break;
+        }
         if let Some((handle, len)) = take_prefixed(text, i, "mem-", 16, 16)
             .or_else(|| take_prefixed(text, i, "op-receipt-", 16, 16))
             .or_else(|| take_prefixed(text, i, "op-rule-", 1, 64))
@@ -4631,12 +4229,12 @@ fn memory_handles(text: &str) -> Vec<String> {
             i += len.max(1);
             continue;
         }
-        if let Some(len) = uuid_at(text, i) {
-            push_unique(&mut out, &text[i..i + len]);
-            i += len.max(1);
+        if let Some(candidate) = uuid_at(text, i) {
+            push_unique(&mut out, candidate);
+            i += 36;
             continue;
         }
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
+        i += tail.chars().next().map_or(1, char::len_utf8);
     }
     out.truncate(MAX_CITATIONS);
     out
@@ -4649,76 +4247,51 @@ fn take_prefixed(
     min: usize,
     max: usize,
 ) -> Option<(String, usize)> {
-    if !s[i..].starts_with(prefix) {
+    let rest = s.get(i..)?.strip_prefix(prefix)?;
+    if i > 0 && is_token_char(s.get(..i)?.chars().next_back()?) {
         return None;
     }
-    if i > 0 {
-        let before = s[..i].chars().next_back()?;
-        if is_token_char(before) {
-            return None;
-        }
-    }
-    let rest = &s[i + prefix.len()..];
-    let take = rest
+    let body: String = rest
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '-')
-        .count();
-    let body: String = rest.chars().take(take).collect();
-    if prefix == "mem-" || prefix == "op-receipt-" || prefix == "eff-" {
-        if body.len() < min || body.len() > max || !is_hex(&body) {
-            return None;
-        }
-    } else if body.len() < min || body.len() > max || !is_rule(&body) {
-        return None;
-    }
-    let handle = format!("{prefix}{body}");
-    Some((handle, prefix.len() + body.len()))
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '.' | '-'))
+        .collect();
+    let valid = if matches!(prefix, "mem-" | "op-receipt-" | "eff-") {
+        (min..=max).contains(&body.len()) && is_hex(&body)
+    } else {
+        (min..=max).contains(&body.len()) && is_rule(&body)
+    };
+    valid.then(|| (format!("{prefix}{body}"), prefix.len() + body.len()))
 }
 
-fn uuid_at(s: &str, i: usize) -> Option<usize> {
-    if !s.is_char_boundary(i) {
+fn uuid_at(s: &str, i: usize) -> Option<&str> {
+    let candidate = s.get(i..)?.get(..36)?;
+    if !is_memory_id(candidate) || candidate.starts_with("mem-") {
         return None;
     }
-    let rest = &s[i..];
-    if rest.len() < 36 || !rest.is_char_boundary(36) {
+    if i > 0 && is_token_char(s.get(..i)?.chars().next_back()?) {
         return None;
     }
-    let candidate = &rest[..36];
-    if is_memory_id(candidate) && !candidate.starts_with("mem-") {
-        if i > 0 && is_token_char(s[..i].chars().next_back()?) {
-            return None;
-        }
-        return Some(36);
-    }
-    None
+    Some(candidate)
 }
 
 fn commit_handles(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i + 8 < bytes.len() {
-        if !lower.is_char_boundary(i) {
-            i += 1;
-            continue;
-        }
-        if lower[i..].starts_with("commit:")
-            && let Some(sha) = hex_run(&lower[i + "commit:".len()..], 7, 40)
-        {
+    let mut rest = lower.as_str();
+    while let Some(at) = rest.find("commit:") {
+        let after = rest.get(at + "commit:".len()..).unwrap_or("");
+        if let Some(sha) = hex_run(after, 7, 40) {
             push_unique(&mut out, &sha);
-            i += "commit:".len() + sha.len();
-            continue;
+            rest = after.get(sha.len()..).unwrap_or("");
+        } else {
+            rest = after;
         }
-        i += 1;
     }
     for inner in backticks(text) {
         if is_hex(&inner) && (7..=40).contains(&inner.len()) {
             push_unique(&mut out, &inner.to_ascii_lowercase());
         }
     }
-    // A bare 40-hex word is a full SHA. Shorter bare hex is left alone so a
-    // turn is not blocked on an ordinary token.
     let mut word = String::new();
     for c in text.chars().chain(std::iter::once(' ')) {
         if c.is_ascii_hexdigit() {
@@ -4754,12 +4327,12 @@ fn pr_handles(text: &str) -> Vec<String> {
     for marker in ["pr #", "pr#", "pull request #", "pull/"] {
         let mut rest = lower.as_str();
         while let Some(at) = rest.find(marker) {
-            let after = &rest[at + marker.len()..];
+            let after = rest.get(at + marker.len()..).unwrap_or("");
             let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
             if !digits.is_empty() && digits.len() <= 8 {
                 push_unique(&mut out, &digits);
             }
-            rest = &rest[at + marker.len()..];
+            rest = after;
         }
     }
     out
@@ -4768,16 +4341,14 @@ fn pr_handles(text: &str) -> Vec<String> {
 fn backticks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
-    while let Some(i) = rest.find('`') {
-        rest = &rest[i + 1..];
-        let Some(j) = rest.find('`') else {
+    while let Some((_, after_open)) = rest.split_once('`') {
+        let Some((inner, after_close)) = after_open.split_once('`') else {
             break;
         };
-        let inner = &rest[..j];
         if !inner.is_empty() && !inner.contains('\n') && inner.len() <= 300 {
             out.push(inner.to_string());
         }
-        rest = &rest[j + 1..];
+        rest = after_close;
     }
     out
 }
@@ -4790,7 +4361,7 @@ fn hex_run(s: &str, min: usize, max: usize) -> Option<String> {
     if s.len() == run.len() {
         return Some(run);
     }
-    let next = s[run.len()..].chars().next()?;
+    let next = s.get(run.len()..)?.chars().next()?;
     if is_token_char(next) { None } else { Some(run) }
 }
 
@@ -4801,16 +4372,16 @@ fn push_unique(out: &mut Vec<String>, value: &str) {
 }
 
 fn commit_exists(cwd: &str, sha: &str) -> bool {
-    if cwd.is_empty() || !is_hex(sha) || !(7..=40).contains(&sha.len()) {
-        return false;
-    }
-    std::process::Command::new("git")
-        .args(["-C", cwd, "rev-parse", "--verify", "--quiet"])
-        .arg(format!("{sha}^{{commit}}"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    !cwd.is_empty()
+        && is_hex(sha)
+        && (7..=40).contains(&sha.len())
+        && std::process::Command::new("git")
+            .args(["-C", cwd, "rev-parse", "--verify", "--quiet"])
+            .arg(format!("{sha}^{{commit}}"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
 }
 
 fn cited_file_exists(cwd: &str, path: &str) -> bool {
@@ -4818,38 +4389,28 @@ fn cited_file_exists(cwd: &str, path: &str) -> bool {
         return false;
     }
     let p = Path::new(path);
-    let full = if p.is_absolute() {
-        p.to_path_buf()
+    if p.is_absolute() {
+        p.is_file()
     } else {
-        Path::new(cwd).join(p)
-    };
-    full.is_file()
+        Path::new(cwd).join(p).is_file()
+    }
 }
 
 fn pr_known(storage: &Arc<Storage>, cwd: &str, n: &str) -> bool {
-    let tag = format!("pr-{n}");
-    if storage.resolve_handle(&tag).ids.len() == 1 {
-        return true;
-    }
-    if cwd.is_empty() {
-        return false;
-    }
-    let needle = format!("#{n}");
-    std::process::Command::new("git")
-        .args(["-C", cwd, "log", "-1", "--fixed-string", "--grep"])
-        .arg(&needle)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    storage.resolve_handle(&format!("pr-{n}")).ids.len() == 1
+        || (!cwd.is_empty()
+            && std::process::Command::new("git")
+                .args(["-C", cwd, "log", "-1", "--fixed-string", "--grep"])
+                .arg(format!("#{n}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success()))
 }
 
 fn dirty_worktree(path: &str) -> Option<String> {
-    if path.is_empty() {
-        return None;
-    }
     let p = Path::new(path);
-    if !p.is_dir() {
+    if path.is_empty() || !p.is_dir() {
         return None;
     }
     let output = std::process::Command::new("git")
@@ -4858,24 +4419,12 @@ fn dirty_worktree(path: &str) -> Option<String> {
         .ok();
     match output {
         Some(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if text.trim().is_empty() {
-                None
-            } else {
-                Some(format!(
-                    "Vestige ledger: worktree {path} has uncommitted changes."
-                ))
-            }
+            (!String::from_utf8_lossy(&out.stdout).trim().is_empty())
+                .then(|| format!("Vestige ledger: worktree {path} has uncommitted changes."))
         }
-        _ => {
-            if dir_has_file(p) {
-                Some(format!(
-                    "Vestige ledger: worktree {path} holds files git does not track as a checkout."
-                ))
-            } else {
-                None
-            }
-        }
+        _ => dir_has_file(p).then(|| {
+            format!("Vestige ledger: worktree {path} holds files git does not track as a checkout.")
+        }),
     }
 }
 
@@ -4888,11 +4437,8 @@ fn dir_has_file(dir: &Path) -> bool {
         };
         for entry in rd.flatten() {
             seen += 1;
-            if seen > 200 {
-                return true;
-            }
             let path = entry.path();
-            if path.is_file() {
+            if seen > 200 || path.is_file() {
                 return true;
             }
             if path.is_dir() {
@@ -4913,28 +4459,21 @@ fn colliding_path(tool_calls: &Value) -> Option<String> {
     let rows = tool_calls.as_array()?;
     let mut edits: Vec<(String, Span)> = Vec::new();
     for row in rows {
-        let name = row
-            .get("tool_name")
-            .or_else(|| row.get("tool"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !is_edit_tool(name) {
+        if !is_edit_tool(v_str(row, &["tool_name", "tool"]).unwrap_or("")) {
             continue;
         }
-        let input = row.get("tool_input").cloned().unwrap_or(Value::Null);
-        let path = input
-            .get("file_path")
-            .or_else(|| input.get("path"))
-            .or_else(|| input.get("notebook_path"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let input = row.get("tool_input").unwrap_or(&Value::Null);
+        let path = v_str(input, &["file_path", "path", "notebook_path"]).unwrap_or("");
         if path.is_empty() {
             continue;
         }
-        let start = input.get("start_line").and_then(Value::as_i64);
-        let end = input.get("end_line").and_then(Value::as_i64);
-        edits.push((path, Span { start, end }));
+        edits.push((
+            path.to_string(),
+            Span {
+                start: input.get("start_line").and_then(Value::as_i64),
+                end: input.get("end_line").and_then(Value::as_i64),
+            },
+        ));
     }
     for (i, (path_i, span_i)) in edits.iter().enumerate() {
         for (path_j, span_j) in edits.iter().skip(i + 1) {
@@ -4953,8 +4492,8 @@ fn spans_overlap(a: Span, b: Span) -> bool {
     let (Some(b0), Some(b1)) = (b.start, b.end) else {
         return true;
     };
-    let (a0, a1) = if a0 <= a1 { (a0, a1) } else { (a1, a0) };
-    let (b0, b1) = if b0 <= b1 { (b0, b1) } else { (b1, b0) };
+    let (a0, a1) = (a0.min(a1), a0.max(a1));
+    let (b0, b1) = (b0.min(b1), b0.max(b1));
     a0 <= b1 && b0 <= a1
 }
 
@@ -4977,8 +4516,4 @@ fn list_or_none(items: &[String]) -> String {
     } else {
         items.join(", ")
     }
-}
-
-fn trim_chars(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
 }

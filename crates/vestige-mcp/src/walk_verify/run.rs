@@ -1,4 +1,4 @@
-//! The run: walk, time gate, frozen protocol, the tests, the result.
+//! `vestige prove` execution pipeline: walk, time gate, frozen protocol, bisect, ddmin, report.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -34,42 +34,22 @@ use super::text::{
 };
 use super::{CHILD_COMMAND, ProveArgs};
 
-/// Report format written here: the fields `walk-verify.py` version 8 writes.
 const TOOL: &str = "vestige prove (walk-verify 8)";
-
-/// The exit-code rule, as the frozen protocol states it.
 const PROTOCOL_RULE: &str = "exit 0 good, 125 cannot test, any other code bad";
-
 const READING: &str = "walk candidates are recorded links (leads). probes and first_bad_commit are tested results of this repro script. why.minimal_failing_changes is tested too: those changes alone, applied to the parent, fail it.";
-
-/// Runs on each end in one batch of the `--flaky` baseline.
 const BASELINE_BATCH: u64 = 10;
-
-/// How much of git's own output is kept to show when a bisect names nothing.
 const KEPT_TRANSCRIPT: usize = 8192;
 
-// ---------------------------------------------------------------------------
-// Leads
-// ---------------------------------------------------------------------------
-
-/// One lead: a memory the walk reached whose text names a commit.
 #[derive(Debug, Clone)]
 pub(super) struct Lead {
     pub rank: usize,
     pub memory: String,
     pub depth: u64,
-    /// The sha as the memory wrote it.
     short: String,
     commit: Option<String>,
-    /// A held lead: the walk saw the touched edge to this memory and did
-    /// not follow it (a path follows at most one), so it is listed after
-    /// the causes, at the depth it would have had. The oracle decides.
     pub held: bool,
 }
 
-/// The sha a memory names when its text starts `Commit <sha>:` or
-/// `Commit <sha> `: 7 to 40 lowercase hex characters. This is the line
-/// `vestige causal-walk` prints under each cause, read the same way.
 fn commit_named(content: &str) -> Option<String> {
     let rest = content.trim_start().strip_prefix("Commit ")?;
     let sha: String = rest
@@ -79,32 +59,26 @@ fn commit_named(content: &str) -> Option<String> {
     if !(7..=40).contains(&sha.len()) {
         return None;
     }
-    match rest[sha.len()..].chars().next() {
+    match rest.get(sha.len()..)?.chars().next() {
         Some(':' | ' ' | '\n') => Some(sha),
         _ => None,
     }
 }
 
-/// The leads of a recorded walk: its causes, in rank order, then the
-/// memories it held behind touched edges it did not follow, in the walk's
-/// order, numbered on; each that names a commit. The ranks are the ones
-/// `vestige causal-walk` prints.
 fn leads_of(walk: &Value) -> Vec<Lead> {
     let causes = walk
         .get("causes")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map_or(&[] as &[Value], Vec::as_slice);
     let held = walk
         .get("not_followed")
-        .and_then(|not_followed| not_followed.get("held"))
+        .and_then(|nf| nf.get("held"))
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map_or(&[] as &[Value], Vec::as_slice);
     causes
         .iter()
-        .map(|cause| (cause, "id", false))
-        .chain(held.iter().map(|lead| (lead, "memory", true)))
+        .map(|c| (c, "id", false))
+        .chain(held.iter().map(|l| (l, "memory", true)))
         .enumerate()
         .filter_map(|(index, (lead, id_key, held))| {
             Some(Lead {
@@ -119,9 +93,6 @@ fn leads_of(walk: &Value) -> Vec<Lead> {
         .collect()
 }
 
-/// The causal walk from the failure memory, in process: the same call
-/// `vestige causal-walk --logged-write` makes, so the leads are that
-/// command's causes in its order.
 fn walk_from(storage: &Arc<Storage>, failure: &str) -> anyhow::Result<Value> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -150,31 +121,17 @@ fn walk_from(storage: &Arc<Storage>, failure: &str) -> anyhow::Result<Value> {
     Ok(walk)
 }
 
-// ---------------------------------------------------------------------------
-// Memories
-// ---------------------------------------------------------------------------
-
-/// Save one `event` memory the way `vestige ingest` does: the default-scope
-/// ingest with the secret gate on, then auto-connect on exact identities.
-/// The error is why the store did not take it.
 fn remember(storage: &Storage, text: &str, tags: &[&str]) -> Result<String, String> {
     let input = IngestInput {
         content: text.to_string(),
         node_type: "event".to_string(),
         source: Some("walk-verify".to_string()),
-        sentiment_score: 0.0,
-        sentiment_magnitude: 0.0,
         tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
-        valid_from: None,
-        valid_until: None,
-        validity_inferred: false,
-        source_envelope: None,
+        ..Default::default()
     };
     let node = storage
         .ingest_with_secret_policy(input, SecretPolicy::Reject)
         .map_err(|err| err.to_string())?;
-    // The memory is saved; a failed auto-connect is reported, never fatal,
-    // as `vestige ingest` has it.
     if let Err(err) = crate::auto_connect::auto_connect_new_memory(
         storage,
         &node.id,
@@ -187,27 +144,18 @@ fn remember(storage: &Storage, text: &str, tags: &[&str]) -> Result<String, Stri
     Ok(node.id)
 }
 
-// ---------------------------------------------------------------------------
-// The prover: everything that needs the worktree
-// ---------------------------------------------------------------------------
-
-/// The files the parent shares with the processes `git bisect run` starts.
 struct ChildFiles {
     cfg: PathBuf,
     pending: PathBuf,
-    /// What git and the hidden subcommand wrote to stderr during a bisect.
     errors: PathBuf,
     counter: PathBuf,
 }
 
-/// What a `git bisect run` came to.
 struct Bisected {
     first_bad: Option<String>,
-    /// Why it named no commit, in git's and the subcommand's own words.
     aborted: Option<String>,
 }
 
-/// The cap on new test runs in step 4 (`--max-candidates`).
 struct Cap {
     most: usize,
     spent: usize,
@@ -222,15 +170,11 @@ struct Prover<'a> {
     oracle_sha256: String,
     slug: String,
     session: Session,
-    /// The rates `--flaky` measured on the two ends, once it has.
     stats: Option<Stats>,
-    /// Runs the store did not take as a memory.
     unsaved: usize,
 }
 
 impl Prover<'_> {
-    /// Save the run as a memory, then chain it. A run the store does not
-    /// take is still chained, with no memory, and is counted.
     fn admit(&mut self, mut entry: Entry, on_commit: bool) -> anyhow::Result<Entry> {
         let Palette { y, o, .. } = self.pal;
         let text = probe_text(&entry, on_commit);
@@ -287,18 +231,10 @@ impl Prover<'_> {
         ));
     }
 
-    /// One run decides, or under `--flaky` as many as the evidence needs.
     fn mode(&self) -> Mode<'_> {
-        match &self.stats {
-            Some(stats) => Mode::Sequential(stats),
-            None => Mode::Once,
-        }
+        self.stats.as_ref().map_or(Mode::Once, Mode::Sequential)
     }
 
-    /// Put the worktree on `commit`, dropping what a patch or a test changed
-    /// in tracked files. The worktree is this run's own; a test that
-    /// rewrites a tracked file (a lockfile, a generated source) must not
-    /// stop the next commit from being checked out.
     fn checkout(&self, commit: &str) -> anyhow::Result<()> {
         let output = git_command(&self.test.worktree)
             .args(["checkout", "-q", "--detach", "-f", commit])
@@ -317,8 +253,6 @@ impl Prover<'_> {
         Ok(())
     }
 
-    /// Test one commit, or reuse its recorded verdict. A reused verdict
-    /// prints nothing: its line is already above.
     fn probe(&mut self, sha: &str, phase: &str) -> anyhow::Result<Entry> {
         if let Some(hit) = self.session.cached(sha) {
             return Ok(hit.clone());
@@ -332,9 +266,6 @@ impl Prover<'_> {
         Ok(entry)
     }
 
-    /// [`Self::probe`] under the cap of step 4: `None`, with the cap
-    /// marked as reached, when the commit would need a new run and none is
-    /// left. A reused verdict costs nothing.
     fn probe_within(
         &mut self,
         cap: &mut Cap,
@@ -351,14 +282,6 @@ impl Prover<'_> {
         self.probe(sha, phase).map(Some)
     }
 
-    /// Step 4: bisect the leads, closest links first. The leads one link
-    /// from the report are bisected oldest to newest (git bisect's own
-    /// assumption: one first bad commit, everything after it bad) and the
-    /// parent of the earliest failing one is tested; "fails, parent passes"
-    /// is the boundary. Only when that tier holds no boundary are the leads
-    /// two links away added, then three, each time reusing every run
-    /// already made. `ordered` is every kept lead in the range, oldest
-    /// first.
     fn bisect_leads(&mut self, ordered: &[Lead], most: usize) -> anyhow::Result<Option<Lead>> {
         let Palette { d, g, y, o, .. } = self.pal;
         let mut depths: Vec<u64> = ordered.iter().map(|lead| lead.depth).collect();
@@ -380,9 +303,6 @@ impl Prover<'_> {
                     line_up.len()
                 ));
             }
-            // Leads at `low..high` are still open. Select the BISCEPTER Q16.16
-            // weighted-median probability-mass pivot instead of blind 50/50 count
-            // splitting so recent & direct-anchor BICs isolate in fewer probes.
             let (mut low, mut high) = (0usize, line_up.len());
             let mut earliest_bad: Option<&Lead> = None;
             while low < high {
@@ -395,10 +315,7 @@ impl Prover<'_> {
                                 touches_failing_anchor: line_up
                                     .get(idx)
                                     .is_some_and(|lead| lead.depth <= 1),
-                                unwitnessed: false,
-                                oscillation_neighbor: false,
-                                bad_outcomes: 0,
-                                good_outcomes: 0,
+                                ..Default::default()
                             },
                         )
                     })
@@ -421,7 +338,6 @@ impl Prover<'_> {
                     }
                     "good" => low = middle + 1,
                     _ => {
-                        // Cannot be tested: it leaves the line-up.
                         line_up.remove(middle);
                         high -= 1;
                     }
@@ -431,7 +347,6 @@ impl Prover<'_> {
                 continue;
             };
             let commit = lead.commit.as_deref().unwrap_or_default();
-            // A root commit has no parent to test: no boundary in this tier.
             let Some(parent) = parents_of(&self.repo, commit)?.into_iter().next() else {
                 continue;
             };
@@ -459,8 +374,6 @@ impl Prover<'_> {
         Ok(boundary)
     }
 
-    /// Test whatever is in the worktree now and record it under `label`.
-    /// `fixed` runs the test exactly that many times.
     fn probe_state(
         &mut self,
         label: &str,
@@ -474,10 +387,6 @@ impl Prover<'_> {
         self.admit(entry, false)
     }
 
-    /// `--flaky` step 3: measure how often the test fails on each end, in
-    /// batches, until the difference cannot be chance or `baseline_max`
-    /// runs an end are spent. Returns the Fisher p of the last batch and
-    /// keeps the two rates for every later verdict.
     fn flaky_baseline(
         &mut self,
         good: (&str, &str),
@@ -488,7 +397,6 @@ impl Prover<'_> {
     ) -> anyhow::Result<f64> {
         let Palette { b, d, r, o, .. } = self.pal;
         let started = now_stamp();
-        // (failures, runs) on each end.
         let (mut on_bad, mut on_good) = ((0u64, 0u64), (0u64, 0u64));
         let mut p_value = 1.0;
         while on_bad.1 < baseline_max {
@@ -506,9 +414,6 @@ impl Prover<'_> {
                     }
                 }
                 if counts.1 == before {
-                    // No run of a whole batch could be tested. Repeating
-                    // would never end on the bad end and decides nothing on
-                    // the good one.
                     return Err(stop(
                         1,
                         format!(
@@ -525,10 +430,20 @@ impl Prover<'_> {
         let decided = p_value < BASELINE_P;
         for ((commit, _), (fails, runs), end) in [(good, on_good, "good"), (bad, on_bad, "bad")] {
             let verdict = if decided { end } else { "skip" };
-            let exit = i64::from(end == "bad");
-            let outcome = Outcome::counted(verdict, exit, runs, fails, started.clone());
-            let subject = subject_of(&self.repo, commit);
-            let entry = new_entry(commit, &subject, &outcome, &self.oracle_sha256, "baseline");
+            let outcome = Outcome::counted(
+                verdict,
+                i64::from(end == "bad"),
+                runs,
+                fails,
+                started.clone(),
+            );
+            let entry = new_entry(
+                commit,
+                &subject_of(&self.repo, commit),
+                &outcome,
+                &self.oracle_sha256,
+                "baseline",
+            );
             let entry = self.admit(entry, true)?;
             write_stdout(&format!(
                 "  {b}[tested]{o} {} {}{:<4}{o} failed {fails} of {runs} runs  {d}-> {}{o}",
@@ -542,26 +457,26 @@ impl Prover<'_> {
         Ok(p_value)
     }
 
-    /// Take the results the bisect children have handed back since the last
-    /// call: save and chain each new run, print each line.
     fn take_handed_back(&mut self, pending: &Path, taken: &mut usize) -> anyhow::Result<()> {
         let Ok(text) = fs::read_to_string(pending) else {
             return Ok(());
         };
-        // A line still being written has no newline yet; it waits.
-        let complete = text.rfind('\n').map_or("", |end| &text[..=end]);
+        let complete = text
+            .rfind('\n')
+            .and_then(|end| text.get(..=end))
+            .unwrap_or("");
         for line in complete.lines().skip(*taken) {
             *taken += 1;
             let Ok(record) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
             if let Some(n) = record.get("reused").and_then(Value::as_u64) {
-                let hit = usize::try_from(n)
+                if let Some(hit) = usize::try_from(n)
                     .ok()
                     .and_then(|n| n.checked_sub(1))
-                    .and_then(|index| self.session.entries.get(index))
-                    .cloned();
-                if let Some(hit) = hit {
+                    .and_then(|idx| self.session.entries.get(idx))
+                    .cloned()
+                {
                     self.print_reused(&hit);
                 }
             } else if let Some(entry) = record.get("entry").and_then(Value::as_object) {
@@ -572,13 +487,6 @@ impl Prover<'_> {
         Ok(())
     }
 
-    /// Start a bisect in the worktree. The error is git's own.
-    ///
-    /// `git bisect start` checks out the first midpoint, and git refuses
-    /// that checkout when a tracked file differs from HEAD. The end runs
-    /// may have left exactly that behind (a test that rewrites a lockfile
-    /// or a generated source), so the worktree is put back first: it is
-    /// this run's own, and nothing in it is anyone's uncommitted work.
     fn bisect_start(&self, good: &str, bad: &str) -> Result<(), String> {
         git_ok(&self.test.worktree, &["reset", "-q", "--hard"]);
         git_ok(&self.test.worktree, &["clean", "-fdq"]);
@@ -596,9 +504,6 @@ impl Prover<'_> {
         ))
     }
 
-    /// Stock `git bisect run` over `good..bad`, with this binary's hidden
-    /// subcommand as the script. Every result a child hands back is saved
-    /// and chained here, as it arrives.
     fn bisect(&mut self, files: &ChildFiles, good: &str, bad: &str) -> anyhow::Result<Bisected> {
         let exe = std::env::current_exe().context("cannot find this executable")?;
         if let Err(why) = self.bisect_start(good, bad) {
@@ -624,8 +529,6 @@ impl Prover<'_> {
             let Some(stdout) = run.stdout.take() else {
                 return Ok(());
             };
-            // git prints after each run, so each line is a cue to pick up
-            // what the child just handed back.
             for line in BufReader::new(stdout).split(b'\n') {
                 let line = String::from_utf8_lossy(&line?).into_owned();
                 self.take_handed_back(&files.pending, &mut taken)?;
@@ -650,16 +553,12 @@ impl Prover<'_> {
         }
         let finished = run.wait();
         let outcome = outcome.and_then(|()| self.take_handed_back(&files.pending, &mut taken));
-        // The log names the commit in English whatever the locale; it is
-        // gone after the reset.
         let log = git_out(&self.test.worktree, &["bisect", "log"]).unwrap_or_default();
         git_ok(&self.test.worktree, &["bisect", "reset"]);
         outcome?;
         interrupted()?;
         let first_bad = first_bad_logged(&log).or(named);
         let aborted = first_bad.is_none().then(|| {
-            // What git printed, then what git and the hidden subcommand
-            // wrote to stderr: the reason is in one of the two.
             let said = fs::read_to_string(&files.errors).unwrap_or_default();
             let how = match finished {
                 Ok(status) => format!("git bisect run ended with {status}"),
@@ -674,10 +573,6 @@ impl Prover<'_> {
         Ok(Bisected { first_bad, aborted })
     }
 
-    /// How many runs plain `git bisect` needs on this range: replay it
-    /// against the tested answer, without running the test. `None`, with
-    /// the reason printed, when the replay does not arrive at that answer:
-    /// a count from a replay that stopped early would be wrong.
     fn replay_plain_bisect(
         &mut self,
         files: &ChildFiles,
@@ -693,7 +588,6 @@ impl Prover<'_> {
             ));
             Ok(None)
         };
-        // A counter left by an earlier replay would be added to.
         if files.counter.exists() {
             fs::remove_file(&files.counter).context("cannot reset the replay counter")?;
         }
@@ -728,14 +622,11 @@ impl Prover<'_> {
         }
         Ok(fs::read(&files.counter)
             .ok()
-            .map(|marks| marks.len() as u64))
+            .map(|marks| u64::try_from(marks.len()).unwrap_or(u64::MAX)))
     }
 
-    /// Put the worktree on `commit`, clean: no revert in progress, no
-    /// change to a tracked file, no untracked file a patch or the test left.
     fn reset_to(&self, commit: &str) -> anyhow::Result<()> {
         let worktree = &self.test.worktree;
-        // Fails when no revert is in progress, which is the usual case.
         git_ok(worktree, &["revert", "--abort"]);
         self.checkout(commit)?;
         git_out(worktree, &["reset", "-q", "--hard"])?;
@@ -743,8 +634,6 @@ impl Prover<'_> {
         Ok(())
     }
 
-    /// Apply a patch to the index and the worktree, plainly or else
-    /// three-way. `false`, with the worktree as it was, when neither applies.
     fn apply(&self, patch: &[u8], reverse: bool) -> anyhow::Result<bool> {
         for three_way in [false, true] {
             let mut args = vec!["apply", "--whitespace=nowarn", "--index"];
@@ -763,8 +652,6 @@ impl Prover<'_> {
         Ok(false)
     }
 
-    /// What is staged against HEAD, as a patch `git apply` takes. Both ways
-    /// of undoing stage what they change, files added and removed included.
     fn staged_diff(&self) -> Option<Vec<u8>> {
         let mut args = PLAIN_DIFF.to_vec();
         args.extend(["--cached", "HEAD"]);
@@ -773,11 +660,6 @@ impl Prover<'_> {
             .filter(|patch| !patch.is_empty())
     }
 
-    /// Step 6, three tests on the first bad commit. `lines`: ddmin over its
-    /// changes applied to its parent, the smallest set that still fails.
-    /// `without`: the commit's other changes, without that set, which must
-    /// pass. `undo`: on the bad ref, undo the whole commit or, when later
-    /// commits are in the way, only the lines found, which must pass.
     fn explain(
         &mut self,
         bad: &str,
@@ -811,7 +693,6 @@ impl Prover<'_> {
         Ok(why)
     }
 
-    /// The `lines` and `without` tests of [`Self::explain`].
     fn search_changes(
         &mut self,
         parent: &str,
@@ -842,7 +723,6 @@ impl Prover<'_> {
                 let mut test = || -> anyhow::Result<bool> {
                     self.reset_to(parent)?;
                     if !self.apply(&patch_of(&ordered), false)? {
-                        // A set that does not apply cannot be said to fail.
                         return Ok(false);
                     }
                     budget.set(budget.get() - 1);
@@ -864,7 +744,6 @@ impl Prover<'_> {
                         fails
                     }
                     Err(err) => {
-                        // Nothing more can be tested; end the search.
                         failure.get_or_insert(err);
                         budget.set(0);
                         false
@@ -884,11 +763,7 @@ impl Prover<'_> {
             .collect();
         why.complete = budget.get() > 0;
 
-        let rest: Vec<usize> = all
-            .iter()
-            .copied()
-            .filter(|i| !minimal.contains(i))
-            .collect();
+        let rest: Vec<usize> = all.into_iter().filter(|i| !minimal.contains(i)).collect();
         if !minimal.is_empty() && !rest.is_empty() {
             self.reset_to(parent)?;
             if self.apply(&patch_of(&pick(&rest)), false)? {
@@ -914,7 +789,6 @@ impl Prover<'_> {
         Ok(())
     }
 
-    /// The `undo` test of [`Self::explain`].
     fn undo(
         &mut self,
         bad: &str,
@@ -928,7 +802,6 @@ impl Prover<'_> {
         self.reset_to(bad)?;
         let mut revert = vec!["revert", "--no-commit", "--no-edit"];
         if is_merge {
-            // Against the first parent, as its changes were read.
             revert.extend(["-m", "1"]);
         }
         revert.push(first_bad);
@@ -974,8 +847,6 @@ impl Prover<'_> {
         Ok(())
     }
 
-    /// `--flaky` step 7: a fixed number of runs with the first bad commit
-    /// and the same number without it.
     fn strength(&mut self, first_bad: &str, parent: &str, runs: u64) -> anyhow::Result<Strength> {
         let Palette { b, d, o, .. } = self.pal;
         let mut sides = Vec::with_capacity(2);
@@ -1008,21 +879,15 @@ impl Prover<'_> {
     }
 }
 
-/// The recorded verdicts that contradict `first_bad` being the one first
-/// bad commit: a commit before it that tested bad, or a commit that
-/// contains it and tested good. git bisect assumes there are none and
-/// never looks; with a test that fails only some of the time, or a bug
-/// that comes and goes, there can be. One line each, naming the run.
 fn contradictions(repo: &Path, entries: &[Entry], first_bad: &str) -> anyhow::Result<Vec<String>> {
     let mut found = Vec::new();
+    let ancestor =
+        |older: &str, newer: &str| git_test(repo, &["merge-base", "--is-ancestor", older, newer]);
     for entry in entries {
         let commit = text_of(entry, "commit");
         if !is_sha(commit) || commit == first_bad {
             continue;
         }
-        let ancestor = |older: &str, newer: &str| {
-            git_test(repo, &["merge-base", "--is-ancestor", older, newer])
-        };
         let (run, short) = (count_of(entry, "n"), head(commit, 10));
         match text_of(entry, "verdict") {
             "bad" if ancestor(commit, first_bad)? => found.push(format!(
@@ -1037,17 +902,11 @@ fn contradictions(repo: &Path, entries: &[Entry], first_bad: &str) -> anyhow::Re
     Ok(found)
 }
 
-/// The last `n` characters of `s`.
 fn tail(s: &str, n: usize) -> String {
     let count = s.chars().count();
     s.chars().skip(count.saturating_sub(n)).collect()
 }
 
-// ---------------------------------------------------------------------------
-// What the command was asked, checked before anything is created
-// ---------------------------------------------------------------------------
-
-/// The `--flaky` settings, validated.
 #[derive(Debug, Clone, Copy)]
 struct Flaky {
     alpha: f64,
@@ -1056,7 +915,6 @@ struct Flaky {
     strength_runs: u64,
 }
 
-/// Everything the run was asked, resolved and checked.
 struct Plan {
     failure: String,
     repo: PathBuf,
@@ -1074,7 +932,6 @@ struct Plan {
     slug: String,
     flaky: Option<Flaky>,
     timeout: Option<Duration>,
-    /// `--also-hash`: file name and sha256, in name order.
     also_hashed: Vec<(String, PathBuf, String)>,
 }
 
@@ -1082,7 +939,6 @@ fn refuse<T>(message: impl Into<String>) -> anyhow::Result<T> {
     Err(stop(1, message))
 }
 
-/// Where the undo patch goes: beside the report, `.json` replaced.
 fn patch_path(out: &Path) -> anyhow::Result<PathBuf> {
     let text = utf8(out)?;
     Ok(PathBuf::from(match text.strip_suffix(".json") {
@@ -1231,8 +1087,6 @@ fn plan(data_dir: &Path, args: &ProveArgs) -> anyhow::Result<Plan> {
     })
 }
 
-/// The test script: the `--oracle` file, or `--test` written out as one.
-/// The user's own command is the only text here that a shell reads.
 fn test_script(args: &ProveArgs, scratch: &Path) -> anyhow::Result<PathBuf> {
     if let Some(command) = &args.test {
         if command.trim().is_empty() {
@@ -1275,16 +1129,10 @@ fn test_script(args: &ProveArgs, scratch: &Path) -> anyhow::Result<PathBuf> {
     Ok(script)
 }
 
-// ---------------------------------------------------------------------------
-// The run
-// ---------------------------------------------------------------------------
-
-/// What steps 3 to 7 established, all of it in the worktree.
 struct Tested {
     boundary: Option<Lead>,
     runs_before_bisect: usize,
     first_bad: Option<String>,
-    /// The parents of the first bad commit.
     parents: Vec<String>,
     aborted: Option<String>,
     plain_runs: Option<u64>,
@@ -1292,9 +1140,6 @@ struct Tested {
     strength: Option<Strength>,
 }
 
-/// Run `vestige prove`. Returns the process exit code: 0 when a first bad
-/// commit was named and the report written, 1 when the run was refused,
-/// could not decide, or git bisect named no commit.
 pub fn prove(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> anyhow::Result<i32> {
     match prove_inner(storage, data_dir, args) {
         Ok(code) => Ok(code),
@@ -1448,8 +1293,6 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         write_stdout(&format!("  {d}... and {} more{o}", kept.len() - args.show));
     }
 
-    // Oldest to newest. Step 4 lines the leads up in this order, under git
-    // bisect's own assumption: one first bad commit, everything after it bad.
     let order = git_out(
         repo,
         &[
@@ -1465,8 +1308,6 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         .map(|(index, sha)| (sha, index))
         .collect();
 
-    // The worktree comes before the protocol is put on record: if it cannot
-    // be made, nothing has been written to the store.
     let added = git_command(repo)
         .args(["worktree", "add", "-q", "--detach"])
         .arg(&worktree)
@@ -1481,7 +1322,6 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
     }
     ScratchGuard::worktree_added(&worktree);
 
-    // Frozen before the first test: what is tested, with what, on which leads.
     let kept_commits: Vec<&str> = kept
         .iter()
         .filter_map(|lead| lead.commit.as_deref())
@@ -1564,8 +1404,6 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         unsaved: 0,
     };
 
-    // Steps 3 to 7 need the worktree; it is removed before the result is
-    // written, whatever they return.
     let mut steps = || -> anyhow::Result<Option<Tested>> {
         write_stdout(&format!(
             "\n{b}Step 3. The repro script must tell the two ends apart{o}  {d}{}{o}",
@@ -1579,7 +1417,6 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
                 flaky.alpha,
                 flaky.max_runs,
             )?;
-            // A NaN p (counts too large) is not below the bar either.
             let beyond_chance = p_value < BASELINE_P;
             let separates = prover.stats.is_some_and(|stats| stats.separates());
             if beyond_chance && !separates {
@@ -1619,10 +1456,7 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         ));
         let mut ordered: Vec<(usize, Lead)> = kept
             .iter()
-            .filter_map(|lead| {
-                let at = position.get(lead.commit.as_deref()?)?;
-                Some((*at, lead.clone()))
-            })
+            .filter_map(|lead| Some((*position.get(lead.commit.as_deref()?)?, lead.clone())))
             .collect();
         ordered.sort_by_key(|(at, _)| *at);
         let ordered: Vec<Lead> = ordered.into_iter().map(|(_, lead)| lead).collect();
@@ -1702,8 +1536,6 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         strength,
     } = tested;
 
-    // The protocol said what the test was. If the file is not that any
-    // more, the runs above were not all runs of one test.
     let mut frozen = vec![("the test script", oracle.clone(), oracle_sha256.clone())];
     frozen.extend(
         plan.also_hashed
@@ -1832,27 +1664,21 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
             }
         }
         match why.without.as_deref() {
-            Some("good") => {
-                write_stdout(&format!(
-                    "  {b}[tested]{o} The rest of the commit, without {that}, passes."
-                ));
-            }
+            Some("good") => write_stdout(&format!(
+                "  {b}[tested]{o} The rest of the commit, without {that}, passes."
+            )),
             Some("bad") => write_stdout(&format!(
                 "  {b}[tested]{o} The rest of the commit still fails without {that}, so more than one part of it carries the bug."
             )),
             _ => {}
         }
         match (why.revert.as_deref(), why.undo_how) {
-            (Some("good"), Some("whole commit")) => {
-                write_stdout(&format!(
-                    "  {b}[tested]{o} Undo this one commit on {bad_ref} and the bug is gone."
-                ));
-            }
-            (Some("good"), _) => {
-                write_stdout(&format!(
-                    "  {b}[tested]{o} Undo just {that} on {bad_ref} and the bug is gone."
-                ));
-            }
+            (Some("good"), Some("whole commit")) => write_stdout(&format!(
+                "  {b}[tested]{o} Undo this one commit on {bad_ref} and the bug is gone."
+            )),
+            (Some("good"), _) => write_stdout(&format!(
+                "  {b}[tested]{o} Undo just {that} on {bad_ref} and the bug is gone."
+            )),
             (Some("bad"), _) => write_stdout(&format!(
                 "  {b}[tested]{o} Undoing it on {bad_ref} does not fix it; something later also carries the bug."
             )),
@@ -1875,7 +1701,6 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         ));
     }
 
-    // The rungs, each with whether it holds and the runs that back it.
     let mut card: Vec<Rung> = Vec::new();
     if let Some(first_bad) = &first_bad {
         card = verdict_card(&CardFacts {
@@ -2006,13 +1831,13 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
     }
     let flaky_report = match plan.flaky {
         Some(_) => json!({
-            "stats": stats.map(|stats| json!({
-                "p0": stats.p0,
-                "p1": stats.p1,
-                "p1_point_estimate": stats.p1_point_estimate,
-                "alpha": stats.alpha,
-                "beta": stats.beta,
-                "max_runs": stats.max_runs,
+            "stats": stats.map(|s| json!({
+                "p0": s.p0,
+                "p1": s.p1,
+                "p1_point_estimate": s.p1_point_estimate,
+                "alpha": s.alpha,
+                "beta": s.beta,
+                "max_runs": s.max_runs,
             })),
             "strength": strength.as_ref().map(Strength::json),
             "test_runs_total": total_runs,
@@ -2060,7 +1885,6 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
     write_new(&plan.out, pretty_json(&report).as_bytes())?;
     if let Some(patch) = undo_patch {
         if let Err(err) = write_new(&plan.patch_out, patch) {
-            // A report that names a patch nobody can find is worse than none.
             let _ = fs::remove_file(&plan.out);
             return Err(err);
         }
@@ -2094,8 +1918,6 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
     Ok(i32::from(first_bad.is_none()))
 }
 
-/// Write a file that must not exist yet. The report is refused up front
-/// when it exists; this closes the gap between that check and the write.
 fn write_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut file = match fs::OpenOptions::new()
         .write(true)

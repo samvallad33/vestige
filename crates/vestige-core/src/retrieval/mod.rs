@@ -1,21 +1,4 @@
 //! Stara Total-Recall Engine: zero-LLM, zero-vector, deterministic lexical retrieval.
-//!
-//! See `crates/vestige-core/src/retrieval/AGENTS.md` for module layout,
-//! file-placement rules, invariants, and required verification gates.
-//!
-//! Every score is reproducible arithmetic over the text the caller supplied:
-//! BM25F with role-segmented fields, IDF power law, distinct-term coverage,
-//! ordered span proximity, deterministic suffix stemming, a fixed hypernym
-//! lattice, a preference polarity axis, centering carry-forward across turns,
-//! deictic relative-date compilation, max-passage window pooling, a
-//! hierarchical session-to-turn funnel, question/answer dyad coupling,
-//! bounded Adamic-Adar bridge closure and causal recency supersession.
-//!
-//! Leak guard: every input struct is `deny_unknown_fields`. A turn carries only
-//! `id`, `role`, `content`; a session only `id`, `date`, `timestamp`, `turns`;
-//! a query only `text` and `date`. Benchmark labels such as `has_answer`,
-//! `answer`, `question_type` or `category` are rejected at the parse boundary,
-//! so they can never influence a score.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -39,8 +22,7 @@ mod query;
 mod rank;
 mod seating;
 
-// Flatten core pipeline modules into `retrieval::` while preserving exact crate visibility
-// for all 8 stage submodules and their children (`seating::c2`, `rank::stage*`, `index::rsb`, etc.).
+// Flatten core pipeline modules into `retrieval::` while preserving exact crate visibility for all 8 stage submodules and their children (`seating::c2`, `rank::stage*`, `index::rsb`, etc.).
 pub use self::fusion::hogbom_clean_vcg_q16::{div_q16, mul_q16};
 pub use self::fusion::kemeny_mrf::{
     ieee754_bits_to_q16, log2_u64_q16, nqc_locks_incumbent, shannon_ic_q16,
@@ -132,12 +114,9 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::OnceLock;
 
-// =========================================================================
 // INPUT / OUTPUT CONTRACT
-// =========================================================================
 
-/// Exact edge. `to` is a turn id. The ranker follows it after exact-token
-/// selection and does not read either side's words.
+/// Exact edge.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct TurnLink {
@@ -157,8 +136,7 @@ pub struct Turn {
     #[serde(default)]
     pub role: String,
     pub content: String,
-    /// Recorded edges. Empty on raw benchmark text. Reply, order, and session
-    /// links are written from position inside the ranker.
+    /// Recorded edges.
     #[serde(default)]
     pub links: Vec<TurnLink>,
     /// FSRS stability in days. Zero means unset. Used only to break an exact tie.
@@ -213,7 +191,6 @@ pub struct Params {
     pub b_assistant_attributed: f32,
     pub stem_weight: f32,
     /// Weight of a WordNet expansion term relative to an original query term (1.0).
-    /// Strictly below 1.0; expansion only runs behind the zero-overlap gate.
     pub hypernym_weight: f32,
     pub idf_power: f32,
     pub coverage_floor: f32,
@@ -323,8 +300,7 @@ pub struct QueryIntent {
     pub sniper_where: bool,
     pub sniper_why: bool,
     pub is_event_sequence: bool,
-    /// The query asks for a task whose answer should obey stored imperative rules,
-    /// even when those rules share no content words with the question.
+    /// The query asks for a task whose answer should obey stored imperative rules, even when those rules share no content words with the question.
     pub task_under_rules: bool,
 }
 
@@ -346,8 +322,7 @@ pub struct PremiseCoverage {
     pub union_groups: usize,
     pub grounded_groups: usize,
     pub grounded_covered: usize,
-    /// Open-Circuit Back-EMF (`#855`): true when Kirchhoff current fails to ground on any live
-    /// sufficient sink (missing final hop or dead-end retracted/superseded chain).
+    /// Open-Circuit Back-EMF (`#855`): true when Kirchhoff current fails to ground on any live sufficient sink (missing final hop or dead-end retracted/superseded chain).
     pub open_circuit: bool,
     /// Exact turn ID of the ungrounded frontier node where current stalled (`#855`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -366,8 +341,7 @@ pub struct RankResult {
     pub premise_coverage: PremiseCoverage,
     pub sessions: Vec<RankedItem>,
     pub turns: Vec<RankedItem>,
-    /// Stratified governing channel: standing imperative policies that apply to the query
-    /// without consuming episodic `sessions` or `turns` top-k slots.
+    /// Stratified governing channel: standing imperative policies that apply to the query without consuming episodic `sessions` or `turns` top-k slots.
     pub standing_rules: Vec<RankedItem>,
 }
 
@@ -381,9 +355,7 @@ pub struct RankResponse {
 
 pub const ENGINE: &str = "stara-total-recall/2 (bm25f+idf^p+coverage+proximity+stem+hypernym+pref-axis+carry+deictic+window+scene+sniper+ppr+submodular+funnel+dyad+recency)";
 
-// =========================================================================
 // REPLAY DUMP (off unless VESTIGE_REPLAY_DUMP is set; never changes ranking)
-// =========================================================================
 
 fn replay_dump_path() -> Option<String> {
     match std::env::var("VESTIGE_REPLAY_DUMP") {
@@ -392,8 +364,7 @@ fn replay_dump_path() -> Option<String> {
     }
 }
 
-/// Snapshot only. No DetHashMap/DetHashSet: those would advance Rust's hasher
-/// seed and change later queries in the same RankRequest.
+/// Snapshot only.
 struct ReplaySnap {
     query_text: String,
     query_date: String,
@@ -477,8 +448,7 @@ fn flush_replay_dumps(ix: &Index) {
     let _ = file.flush();
 }
 
-/// Dump-only. ASCII alphanumeric split, same character geometry as the later
-/// `query_tokens` helper. Not wired into ranking.
+/// Dump-only.
 fn dump_query_tokens(query: &str) -> Vec<String> {
     query
         .to_ascii_lowercase()
@@ -489,7 +459,6 @@ fn dump_query_tokens(query: &str) -> Vec<String> {
 }
 
 /// Dump-only information content from the conversation's own counts.
-/// `((n+1)/(df+1)).ln()`. Not wired into ranking.
 fn dump_token_ic(n: usize, df: usize) -> f64 {
     ((n as f64 + 1.0) / (df as f64 + 1.0)).ln()
 }
@@ -504,8 +473,7 @@ fn dump_ends_with_question(body: &str) -> bool {
         == Some(b'?')
 }
 
-/// Direct same-session reply: the next turn in this session whose stored
-/// `answers` edge points at `ti`. None when that edge is absent. Dump-only.
+/// Direct same-session reply: the next turn in this session whose stored `answers` edge points at `ti`.
 fn dump_response_turn_of(ix: &Index, ti: usize) -> Option<usize> {
     let t = ix.turns.get(ti)?;
     let members = ix.session_turns.get(t.session)?;
@@ -518,9 +486,7 @@ fn dump_response_turn_of(ix: &Index, ti: usize) -> Option<usize> {
     }
 }
 
-/// `IC_novel(t \ Q)`: sum of dump_token_ic over the turn's distinct raw_tokens
-/// that are not in the query token set, using the engine tokenizer and
-/// `t_own_stats` df. Tokens the engine never interned are skipped. Dump-only.
+/// `IC_novel(t \ Q)`: sum of dump_token_ic over the turn's distinct raw_tokens that are not in the query token set, using the engine tokenizer and `t_own_stats` df.
 fn dump_turn_ic_novel(ix: &Index, ti: usize, qset: &DetHashSet<String>, n_docs: usize) -> f64 {
     let body = ix.turns.get(ti).map(|t| t.body.as_str()).unwrap_or("");
     let mut seen: DetHashSet<String> = DetHashSet::default();
@@ -546,7 +512,6 @@ fn dump_edge_ids(ix: &Index, targets: impl IntoIterator<Item = usize>) -> Vec<St
 }
 
 /// Dump-only copy of `pool_structural_degree` with an optional antecedent arm.
-/// Not wired into ranking. `include_rsb_antecedent = false` is `degree_none`.
 fn dump_pool_structural_degree(
     ix: &Index,
     pool: &[usize],
@@ -765,9 +730,7 @@ fn write_one_replay_dump(
         }
     }
 
-    // Dump-only compact scores for every turn and session. Bit layout of `flags`:
-    // 0 question, 1 digit form, 2 clock form, 3 midcap, 4 numeric, 5 temporal,
-    // 6 anaphoric, 7 short reply, 8 answers a question, 9 backchannel.
+    // Dump-only compact scores for every turn and session.
     let score_rows: Vec<Value> = (0..ix.turns.len())
         .map(|ti| {
             let t = &ix.turns[ti];
@@ -848,17 +811,14 @@ fn write_one_replay_dump(
         "query_tokens": qtoks,
         "candidates": cands,
         "session_turns": session_turns,
-        // Dump-only. Every indexed turn and session, so a gold absent from
-        // `pre_ids` can be staged. Ranking never reads this object.
+        // Dump-only.
         "score_rows": score_rows,
         "session_rows": session_rows,
     });
     let _ = writeln!(file, "{rec}");
 }
 
-/// Reusable indexed instance of the full Stara Total-Recall/2 retrieval engine
-/// so live lifecycle hooks build the index once per store revision and rank
-/// every prompt in sub-milliseconds.
+/// Reusable indexed instance of the full Stara Total-Recall/2 retrieval engine so live lifecycle hooks build the index once per store revision and rank every prompt in sub-milliseconds.
 pub struct RetrievalEngine {
     ix: Index,
     params: Params,

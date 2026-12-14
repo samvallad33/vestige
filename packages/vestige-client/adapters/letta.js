@@ -1,8 +1,6 @@
-import { VestigeClient } from "../index.js";
+import { VestigeClient, extractRecallRows } from "../index.js";
 
-/**
- * Drop-in Letta / MemGPT archival & recall memory adapter backed by Vestige Strata.
- */
+/** Drop-in Letta / MemGPT archival & recall memory adapter backed by Vestige Strata. */
 export class VestigeLettaAdapter {
   constructor(client = new VestigeClient(), { agentId = "default-agent", scope = "user" } = {}) {
     this.client = client;
@@ -23,21 +21,16 @@ export class VestigeLettaAdapter {
   }
 
   async archivalMemorySearch(query, { count = 5 } = {}) {
-    const res = await this.client.recall({ query, limit: count, scope: this.scope });
-    const rows = res.nodes || res.results || res.memories || [];
-    return rows.filter((r) => !(Array.isArray(r.tags) && r.tags.includes("tombstone")));
+    return extractRecallRows(await this.client.recall({ query, limit: count, scope: this.scope }));
   }
 
   async archivalMemoryDelete(memoryHandle, reason = "Superseded archival entry via Letta delete") {
-    let targetIds = [];
-    if (String(memoryHandle || "").startsWith("mem-")) {
-      targetIds = [String(memoryHandle)];
-    } else {
-      const found = await this.client.recall({ handle: String(memoryHandle), limit: 50, scope: this.scope });
-      targetIds = (found.nodes || found.results || [])
-        .map((n) => n.id || n.nodeId)
-        .filter(Boolean);
-    }
+    const handleStr = String(memoryHandle || "");
+    const targetIds = handleStr.startsWith("mem-")
+      ? [handleStr]
+      : extractRecallRows(await this.client.recall({ handle: handleStr, limit: 50, scope: this.scope }), { excludeTombstones: false })
+          .map((n) => n.id || n.nodeId)
+          .filter(Boolean);
     return this.client.remember(`Retired archival memory ${memoryHandle}`, {
       nodeType: "note",
       tags: ["tombstone", `letta:${this.agentId}`],

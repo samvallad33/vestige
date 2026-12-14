@@ -2,25 +2,7 @@
 
 use crate::retrieval::*;
 
-/// Pool mentioned-speaker T@10 entry. In a named-speaker dialogue, a
-/// turn by a speaker the query names, in the scene-ranked pool but not
-/// already in the official k, takes the official-k seat of the last
-/// unmentioned named speaker in the official-k tail (slots 6..k), when
-/// that turn is at least as on-scene as the evicted turn. The top 5 is
-/// unchanged, so T@1 and T@5 cannot drop. The engine's session list is
-/// not rewritten by C2 turn seats, so official Session cannot drop.
-/// The replacement is also refused when it would push any session out
-/// of the first 5 unique-session slots. Distinct from #17 and #23
-/// (those candidates are already in official k and are pulled into the
-/// top 5) and from #30 (user/assistant openers). No new constant: the
-/// scene floor is "at least as on-scene," the same comparison #12 and
-/// #30 use. Skipped when the query conjoins the named speaker with
-/// someone else ("X and Y"), on summary requests (existing
-/// `summary_hold` shape), preference, temporal, and WH-person
-/// questions, and on event sequences and assistant-attribution
-/// (caller). Does not fire on user/assistant chats. Invoked after the
-/// gatekeeper, after #31. A later post-gatekeeper C2 seat may still
-/// run after this pass.
+/// Pool mentioned-speaker T@10 entry.
 pub(in crate::retrieval) fn apply_c2_pool_mentioned_t10_entry(
     ix: &Index,
     plan: &QueryPlan,
@@ -28,12 +10,7 @@ pub(in crate::retrieval) fn apply_c2_pool_mentioned_t10_entry(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 6
-        || c2_text_preference(query)
-        || plan.intent.temporal
-        || c2_summary_request(query)
-        || (wh_slots(query) & WH_PERSON) != 0
-    {
+    if c2_skip_base(plan, query, list, 6, true) {
         return false;
     }
     let top = list[0];
@@ -98,19 +75,7 @@ pub(in crate::retrieval) fn apply_c2_pool_mentioned_t10_entry(
     false
 }
 
-/// Pool C session-key opener. The turn at session position 0 is the session
-/// key. An assistant elaboration already in the top 5 yields that seat to the
-/// user opener of the same session when the opener is not yet in the top 5,
-/// posts at least one query group, and every query group the elaboration
-/// attests is attested by the opener or by another turn that stays in the top
-/// 5. The top 5 must already hold two sessions: a one-session list has no
-/// second key to admit, and the elaboration there is the answer rather than
-/// an echo. A digit on the elaboration that the opener does not post keeps
-/// the elaboration. Slot 0 is frozen. Named-speaker corpora, text-level
-/// preference, summaries, event sequences, and assistant-attribution questions
-/// do not fire. Distinct from the cross-opener seat, which only reorders an
-/// opener already inside the top 5. Does not read `TurnIx.body` and does not
-/// touch `rsb_seat_behind`.
+/// Pool C session-key opener.
 pub(in crate::retrieval) fn apply_c2_pool_c_session_opener_seat(
     ix: &Index,
     plan: &QueryPlan,
@@ -218,15 +183,7 @@ pub(in crate::retrieval) fn apply_c2_pool_c_session_opener_seat(
     fired
 }
 
-/// Pool C absent session key. A user opener at session position 0 whose
-/// session is outside the top 5 takes the seat of an assistant from a
-/// non-dominant session, when that assistant's session keeps another turn and
-/// that turn attests every query group the assistant attests. The dominant
-/// session — the one with the most turns in the window, ties broken by the
-/// earliest slot — is not a donor. The opener must post a query group and a
-/// positive scene score. A digit on the assistant that the opener lacks keeps
-/// the assistant. One-session windows do not fire. Does not read
-/// `TurnIx.body` and does not touch `rsb_seat_behind`.
+/// Pool C absent session key.
 pub(in crate::retrieval) fn apply_c2_pool_c_absent_session_key(
     ix: &Index,
     plan: &QueryPlan,
@@ -362,24 +319,7 @@ pub(in crate::retrieval) fn apply_c2_pool_c_absent_session_key(
     fired
 }
 
-/// Pool-B standing-rule seat. `rank_standing_rules` already names the one
-/// standing imperative that applies. When that rule is a user session-opener
-/// already inside the top 5, its own lexical score is zero (the standing
-/// floor, not a content match, is why it is seated), it carries an explicit
-/// conditional, and one of its stored content terms is an inflection of a
-/// query focal term, the rule takes slot 1 over a different user question.
-/// Top-5 membership does not change. Does not read turn bodies, does not
-/// touch `rsb_seat_behind`, and does not rewrite the session list.
-///
-/// A zero-specificity firing (the channel keeps every task-under-rules
-/// policy when none of them hit the query) does not take slot 1. That is
-/// the case that displaces a question which is itself the answer. Closed
-/// class gates: task-under-rules, and not a text-level preference question,
-/// summary request, temporal question, event sequence, multi-hop,
-/// count/when/where/why sniper, current-state question, or
-/// assistant-attribution question. Named-speaker sessions are skipped. A
-/// rule that still carries its own lexical score stays where submodular
-/// seating put it.
+/// Pool-B standing-rule seat.
 pub(in crate::retrieval) fn apply_c2_pool_b_standing_seat(
     ix: &Index,
     plan: &QueryPlan,
@@ -419,13 +359,7 @@ pub(in crate::retrieval) fn apply_c2_pool_b_standing_seat(
     else {
         return false;
     };
-    // The channel fires every task-under-rules policy when none of them hit
-    // a focal id. That zero-specificity winner is what displaces a question
-    // that is itself the answer. The scope set itself is fan-cut, so a rare
-    // conditional word may be gone. Require an explicit conditional, then an
-    // orthographic inflection between the policy's stored content terms and
-    // a query focal term (`implement` / `implementation`). A shared prefix
-    // that is not an inflection (`date` / `deadline`) does not count.
+    // The channel fires every task-under-rules policy when none of them hit a focal id.
     if !rule.has_explicit_scope || !c2_policy_inflects_query(ix, rule.turn, plan) {
         return false;
     }
@@ -457,14 +391,7 @@ pub(in crate::retrieval) fn apply_c2_pool_b_standing_seat(
     true
 }
 
-/// Buried lexical peak. The scene pool is the same 50 the replay dump calls
-/// pool@50: the seated list, then turns with `t_scene > 0` in scene order.
-/// A declarative in a named-speaker session whose own lexical score strictly
-/// exceeds every turn in that pool, when it is the only such turn, was cut
-/// by scene penalties rather than by a missing posting. It takes the seat of
-/// the lowest-own question in slots 1..4. Slot 0 stays. The displaced question
-/// is kept: appended while the list is short of `k`, otherwise written over
-/// the tail. The session list is not rewritten. Does not touch `rsb_seat_behind`.
+/// Buried lexical peak.
 pub(in crate::retrieval) fn apply_c2_buried_lexical_peak(
     ix: &Index,
     list: &mut Vec<usize>,
@@ -546,13 +473,7 @@ pub(in crate::retrieval) fn apply_c2_buried_lexical_peak(
     true
 }
 
-/// Anaphoric tail. The strongest non-question in ranks 5..9 of a named-speaker
-/// session, when that turn is anaphoric and its own score strictly beats every
-/// turn in the top 5, swaps with the lowest-own question in slots 1..4.
-/// The swap stays inside the returned list, so the top-10 set is unchanged.
-/// Slot 0 stays. Anaphora is the ingest flag (closed-class continuation or
-/// pronoun), not a new word list. Does not read turn text and does not touch
-/// `rsb_seat_behind` or the session list.
+/// Anaphoric tail.
 pub(in crate::retrieval) fn apply_c2_anaphoric_tail(
     ix: &Index,
     list: &mut Vec<usize>,
@@ -624,12 +545,7 @@ pub(in crate::retrieval) fn apply_c2_anaphoric_tail(
     true
 }
 
-/// Unseated session peak. A declarative outside the returned list whose own
-/// score strictly beats every returned turn, when it is the only such turn and
-/// its session has no turn in the top 5, takes the lowest-own question seat in
-/// slots 1..4. The displaced question stays in the list. Named-speaker
-/// sessions only. Slot 0 stays. Does not read turn text and does not touch
-/// `rsb_seat_behind` or the session list.
+/// Unseated session peak.
 pub(in crate::retrieval) fn apply_c2_unseated_session_peak(
     ix: &Index,
     list: &mut Vec<usize>,

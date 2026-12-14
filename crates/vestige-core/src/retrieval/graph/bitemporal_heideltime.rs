@@ -1,12 +1,4 @@
 //! Dual-Mode Bitemporal Supersession & Closed-Class HeidelTime Relative-Date Resolver.
-//!
-//! Grounded in:
-//! - Snodgrass (1999) valid-time vs. transaction-time bitemporal databases,
-//! - Alonso et al. (TWAW 2011) Temporal IR (document creation time vs. event focus time),
-//! - Strötgen & Gertz (SemEval-2010 / LRE 2013) HeidelTime closed-class calendar anchoring,
-//! - Li & Croft (CIKM 2003) Time-Based Language Models.
-//!
-//! Pure integer calendar arithmetic & `Q16.16` scoring. Zero floats, zero open-class lexicons.
 
 use crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE;
 
@@ -85,9 +77,7 @@ pub(in crate::retrieval) fn epoch_ts_to_ymd_tokens(ts: i64) -> (i32, &'static st
     (year, MONTHS[(m - 1).min(11)], d)
 }
 
-/// Compile ALL closed-class relative-date expressions (`"yesterday"`, `"the day before"`,
-/// `"last Saturday"`, `"two Saturdays ago"`, `"last weekend"`, `"a few days ago"`,
-/// `"two months ago"`, `"next week"`) against `anchor_ts` at ingest into half-open `[v_s, v_e)` spans.
+/// Compile ALL closed-class relative-date expressions (`"yesterday"`, `"the day before"`, `"last Saturday"`, `"two Saturdays ago"`, `"last weekend"`, `"a few days ago"`, `"two months ago"`, `"next week"`) against `anchor_ts` at ingest into half-open `[v_s, v_e)` spans.
 /// hardcode-scan: closed-class (deictic direction words, numerals, weekdays, calendar units only).
 pub(in crate::retrieval) fn compile_ingest_timex_anchors(
     tokens: &[&str],
@@ -229,8 +219,7 @@ pub(in crate::retrieval) fn compile_ingest_timex_anchors(
     out
 }
 
-/// Resolve closed-class relative-date phrases (`yesterday`, `last week`, `two Saturdays ago`,
-/// `two months ago`, `three days after`) against anchor timestamp `anchor_ts` into a half-open `[v_s, v_e)` interval.
+/// Resolve closed-class relative-date phrases (`yesterday`, `last week`, `two Saturdays ago`, `two months ago`, `three days after`) against anchor timestamp `anchor_ts` into a half-open `[v_s, v_e)` interval.
 pub(in crate::retrieval) fn resolve_relative_interval(
     tokens: &[&str],
     anchor_ts: i64,
@@ -277,9 +266,7 @@ pub(in crate::retrieval) fn interval_overlap_q16(a: (i64, i64), b: (i64, i64)) -
     ((inter << 16) / union).min(Q16_ONE as u128) as u64
 }
 
-/// Dual-mode Strata bitemporal preference multiplier in `Q16.16`:
-/// - `historical_override == false`: prefers active (non-superseded) latest facts (`Q16_ONE` vs `Q16_ONE / 2`).
-/// - `historical_override == true`: flips polarity to prefer superseded/earlier origin facts.
+/// Dual-mode Strata bitemporal preference multiplier in `Q16.16`: - `historical_override == false`: prefers active (non-superseded) latest facts (`Q16_ONE` vs `Q16_ONE / 2`).
 #[inline]
 pub(in crate::retrieval) fn bitemporal_validity_factor_q16(
     is_superseded: bool,

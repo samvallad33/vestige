@@ -4,9 +4,7 @@ use crate::retrieval::*;
 
 // ---- moved verbatim from former `src/steps7_10.rs` (was `include!()`d into retrieval.rs) ----
 
-/// Step 10 (#26 Florilegium multi-session top-5 seat guarantee): when multiple strong top-5
-/// sessions compete (`strong_top_sessions >= 2`), relax Q4 thresholds to `(0.38, 0.20)` and block
-/// single-session `bypass_cap` monopolies in top-5.
+/// Step 10 (#26 Florilegium multi-session top-5 seat guarantee): when multiple strong top-5 sessions compete (`strong_top_sessions >= 2`), relax Q4 thresholds to `(0.38, 0.20)` and block single-session `bypass_cap` monopolies in top-5.
 pub(in crate::retrieval) fn step10_florilegium_floors(
     strong_top_sessions: usize,
 ) -> (f32, f32, bool) {
@@ -17,9 +15,7 @@ pub(in crate::retrieval) fn step10_florilegium_floors(
     }
 }
 
-/// Step 10A Florilegium evidence seat: an unseated role-structured top-5 session earns seat 5
-/// (index 4) if its best turn covers an uncovered query group and seat 5 is redundant (>= 2 seats
-/// from same session and adds no unique group). Seats 1-4 never move.
+/// Step 10A Florilegium evidence seat: an unseated role-structured top-5 session earns seat 5 (index 4) if its best turn covers an uncovered query group and seat 5 is redundant (>= 2 seats from same session and adds no unique group).
 pub(in crate::retrieval) fn apply_step10a_evidence_seat(
     ix: &Index,
     final_session_indices: &[usize],

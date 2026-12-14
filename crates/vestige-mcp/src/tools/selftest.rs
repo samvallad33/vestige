@@ -1,29 +1,13 @@
-//! `selftest` MCP tool — recorded-edge walk on a throwaway store.
-//!
-//! The live store is read twice (a fingerprint before and after) and never
-//! written. Everything planted lives in a fresh Strata log under a temp
-//! directory that is deleted before the tool returns:
-//!
-//! cause → intermediate → symptom, as memories plus recorded `derived_from`
-//! edges (each stored as `later derived_from earlier`), with distractors that a keyword, entity, or non-causal edge walk
-//! would pick up. A local backward walk follows recorded causal edges only,
-//! bounded, from the symptom. Each check is a deterministic pass/fail.
+//! `selftest` MCP tool — recorded-edge walk on a throwaway Strata store.
 
 use std::collections::{HashSet, VecDeque};
-
-use serde_json::{Value, json};
 use std::sync::Arc;
 
+use serde_json::{Value, json};
 use vestige_core::{ConnectionRecord, IngestInput, Storage};
 
-/// Declared record → record lineage. The only edge kind the walk follows.
 const CAUSAL_LINK: &str = "derived_from";
-/// Non-lineage edge planted as a distractor. The walk must ignore it.
 const NON_CAUSAL_LINK: &str = "touched";
-/// Expand predecessors only while `depth < HOP_BOUND`.
-/// The planted chain is symptom ← intermediate ← cause (depths 1 and 2).
-/// The cycle edge sits on the cause, one hop past the bound, so a correct
-/// walk records the chain and cuts the cycle.
 const HOP_BOUND: usize = 2;
 const PLANT_SCOPE: &str = "selftest";
 
@@ -84,14 +68,13 @@ fn fingerprint(storage: &Storage) -> Result<StoreFingerprint, String> {
             break;
         }
         let count = i32::try_from(page.len()).unwrap_or(i32::MAX);
-        for node in page {
-            let mut tags = node.tags;
-            tags.sort();
+        for mut node in page {
+            node.tags.sort();
             nodes.push(NodeFingerprint {
                 id: node.id,
                 content: node.content,
                 node_type: node.node_type,
-                tags,
+                tags: node.tags,
             });
         }
         offset = offset.saturating_add(count);
@@ -101,28 +84,27 @@ fn fingerprint(storage: &Storage) -> Result<StoreFingerprint, String> {
     }
     nodes.sort();
 
-    let mut edges = Vec::new();
-    for edge in storage
+    let mut edges: Vec<EdgeFingerprint> = storage
         .get_all_connections()
         .map_err(|e| format!("reading user-store edges failed: {e}"))?
-    {
-        edges.push(EdgeFingerprint {
+        .into_iter()
+        .map(|edge| EdgeFingerprint {
             source_id: edge.source_id,
             target_id: edge.target_id,
             link_type: edge.link_type,
-            strength_bits: if edge.strength == 0.0 {
+            strength_bits: if edge.strength.to_bits().trailing_zeros() >= 63 {
                 0
             } else {
                 edge.strength.to_bits()
             },
-        });
-    }
+        })
+        .collect();
     edges.sort();
     Ok(StoreFingerprint { nodes, edges })
 }
 
 fn plant_memory(storage: &Storage, content: &str) -> Result<String, String> {
-    let node = storage
+    storage
         .ingest_in_scope(
             IngestInput {
                 content: content.to_string(),
@@ -131,14 +113,10 @@ fn plant_memory(storage: &Storage, content: &str) -> Result<String, String> {
             },
             PLANT_SCOPE,
         )
-        .map_err(|e| format!("planting a selftest memory failed: {e}"))?;
-    Ok(node.id)
+        .map(|n| n.id)
+        .map_err(|e| format!("planting a selftest memory failed: {e}"))
 }
 
-/// The stored endpoints of an edge from an `earlier` record to a `later` one.
-/// `later derived_from earlier` is stored from the derivative to its origin,
-/// the way a link declared at save and a GhostLink weave record it. Other
-/// kinds are stored from the earlier record to the later one.
 fn stored_ends<'a>(earlier: &'a str, later: &'a str, link_type: &str) -> (&'a str, &'a str) {
     if link_type == CAUSAL_LINK {
         (later, earlier)
@@ -175,23 +153,20 @@ fn edge_present(
     link_type: &str,
 ) -> Result<bool, String> {
     let (source, target) = stored_ends(earlier, later, link_type);
-    let edges = storage
+    storage
         .get_connections_for_memory(target)
-        .map_err(|e| format!("reading recorded edges failed: {e}"))?;
-    Ok(edges.iter().any(|edge| {
-        edge.source_id == source && edge.target_id == target && edge.link_type == link_type
-    }))
+        .map(|edges| {
+            edges
+                .iter()
+                .any(|e| e.source_id == source && e.target_id == target && e.link_type == link_type)
+        })
+        .map_err(|e| format!("reading recorded edges failed: {e}"))
 }
 
-/// Plant cause → intermediate → symptom plus distractors.
-///
-/// Each chain edge is recorded as `later derived_from earlier`, the direction
-/// a declared link has. The backward walk goes from a record to what it is
-/// derived from.
 fn plant(storage: &Storage) -> Result<Planted, String> {
     let symptom_text =
         "Selftest symptom record: observed failure at the end of the recorded chain.";
-    let planted = Planted {
+    let p = Planted {
         cause: plant_memory(
             storage,
             "Selftest cause record: upstream change recorded before the intermediate hop.",
@@ -201,8 +176,6 @@ fn plant(storage: &Storage) -> Result<Planted, String> {
             "Selftest intermediate record: the recorded hop between cause and symptom.",
         )?,
         symptom: plant_memory(storage, symptom_text)?,
-        // Same sentence as the symptom, plus an unlinked tail. A keyword or
-        // entity walk would surface this; a recorded-edge walk must not.
         distractor: plant_memory(
             storage,
             &format!("{symptom_text} Unlinked distractor sharing the symptom wording."),
@@ -220,60 +193,41 @@ fn plant(storage: &Storage) -> Result<Planted, String> {
             "Selftest loopback: causal cycle sitting one hop past the walk bound.",
         )?,
     };
-
-    record_edge(storage, &planted.cause, &planted.intermediate, CAUSAL_LINK)?;
-    record_edge(
-        storage,
-        &planted.intermediate,
-        &planted.symptom,
-        CAUSAL_LINK,
-    )?;
-    // Downstream of the cause, and also a forward edge out of the symptom.
-    // Neither direction is a backward predecessor of the symptom except
-    // through the cause, which the hop bound does not expand.
-    record_edge(storage, &planted.cause, &planted.side_branch, CAUSAL_LINK)?;
-    record_edge(storage, &planted.symptom, &planted.side_branch, CAUSAL_LINK)?;
-    record_edge(storage, &planted.decoy, &planted.symptom, NON_CAUSAL_LINK)?;
-    record_edge(storage, &planted.loopback, &planted.cause, CAUSAL_LINK)?;
-    record_edge(storage, &planted.cause, &planted.loopback, CAUSAL_LINK)?;
-    Ok(planted)
+    for (earlier, later, kind) in [
+        (&p.cause, &p.intermediate, CAUSAL_LINK),
+        (&p.intermediate, &p.symptom, CAUSAL_LINK),
+        (&p.cause, &p.side_branch, CAUSAL_LINK),
+        (&p.symptom, &p.side_branch, CAUSAL_LINK),
+        (&p.decoy, &p.symptom, NON_CAUSAL_LINK),
+        (&p.loopback, &p.cause, CAUSAL_LINK),
+        (&p.cause, &p.loopback, CAUSAL_LINK),
+    ] {
+        record_edge(storage, earlier, later, kind)?;
+    }
+    Ok(p)
 }
 
 fn role_of(planted: &Planted, id: &str) -> &'static str {
-    if id == planted.cause {
-        "cause"
-    } else if id == planted.intermediate {
-        "intermediate"
-    } else if id == planted.symptom {
-        "symptom"
-    } else if id == planted.distractor {
-        "distractor"
-    } else if id == planted.side_branch {
-        "side_branch"
-    } else if id == planted.decoy {
-        "decoy"
-    } else if id == planted.loopback {
-        "loopback"
-    } else {
-        "unknown"
-    }
+    [
+        (&planted.cause, "cause"),
+        (&planted.intermediate, "intermediate"),
+        (&planted.symptom, "symptom"),
+        (&planted.distractor, "distractor"),
+        (&planted.side_branch, "side_branch"),
+        (&planted.decoy, "decoy"),
+        (&planted.loopback, "loopback"),
+    ]
+    .into_iter()
+    .find_map(|(k, role)| (k == id).then_some(role))
+    .unwrap_or("unknown")
 }
 
-/// Bounded backward walk over recorded `derived_from` edges.
-///
-/// From the current node, a predecessor is the target of a recorded
-/// `derived_from` edge whose source is the current node: what this record is
-/// derived from. Other link types, edges that point at the current node (the
-/// records derived from it), and nodes past `hop_bound` are not followed. Predecessor ids are sorted
-/// before enqueue so the BFS order is deterministic. Visited nodes are not
-/// expanded twice, so a cycle ends.
 fn backward_walk(
     storage: &Storage,
     planted: &Planted,
     hop_bound: usize,
 ) -> Result<Vec<Hop>, String> {
-    let mut visited = HashSet::new();
-    visited.insert(planted.symptom.clone());
+    let mut visited = HashSet::from([planted.symptom.clone()]);
     let mut queue = VecDeque::from([(planted.symptom.clone(), 0usize)]);
     let mut reached = Vec::new();
 
@@ -281,41 +235,27 @@ fn backward_walk(
         if depth >= hop_bound {
             continue;
         }
-        let edges = storage
+        let mut predecessors: Vec<String> = storage
             .get_connections_for_memory(&id)
-            .map_err(|e| format!("walking recorded edges failed: {e}"))?;
-        let mut predecessors = Vec::new();
-        for edge in edges {
-            if edge.link_type != CAUSAL_LINK || edge.source_id != id || edge.target_id == id {
-                continue;
-            }
-            predecessors.push(edge.target_id);
-        }
+            .map_err(|e| format!("walking recorded edges failed: {e}"))?
+            .into_iter()
+            .filter(|e| e.link_type == CAUSAL_LINK && e.source_id == id && e.target_id != id)
+            .map(|e| e.target_id)
+            .collect();
         predecessors.sort();
         predecessors.dedup();
         for predecessor in predecessors {
-            if !visited.insert(predecessor.clone()) {
-                continue;
+            if visited.insert(predecessor.clone()) {
+                reached.push(Hop {
+                    role: role_of(planted, &predecessor),
+                    depth: depth + 1,
+                    id: predecessor.clone(),
+                });
+                queue.push_back((predecessor, depth + 1));
             }
-            reached.push(Hop {
-                role: role_of(planted, &predecessor),
-                depth: depth + 1,
-                id: predecessor.clone(),
-            });
-            queue.push_back((predecessor, depth + 1));
         }
     }
     Ok(reached)
-}
-
-fn reached_has(reached: &[Hop], role: &str, depth: usize) -> bool {
-    reached
-        .iter()
-        .any(|hop| hop.role == role && hop.depth == depth)
-}
-
-fn reached_lacks(reached: &[Hop], role: &str) -> bool {
-    reached.iter().all(|hop| hop.role != role)
 }
 
 #[allow(
@@ -324,13 +264,15 @@ fn reached_lacks(reached: &[Hop], role: &str) -> bool {
 )]
 pub async fn execute(storage: &Arc<Storage>, _args: Option<Value>) -> Result<Value, String> {
     let before = fingerprint(storage.as_ref())?;
-
     let dir = tempfile::TempDir::new().map_err(|e| format!("tempdir failed: {e}"))?;
     let temp = crate::strata_memory::open(dir.path())
         .map_err(|e| format!("opening the selftest store failed: {e}"))?;
 
     let planted = plant(temp.as_ref())?;
     let reached = backward_walk(temp.as_ref(), &planted, HOP_BOUND)?;
+
+    let has = |role: &str, depth: usize| reached.iter().any(|h| h.role == role && h.depth == depth);
+    let lacks = |role: &str| reached.iter().all(|h| h.role != role);
 
     let chain_edges_recorded = edge_present(
         temp.as_ref(),
@@ -362,41 +304,31 @@ pub async fn execute(storage: &Arc<Storage>, _args: Option<Value>) -> Result<Val
         CAUSAL_LINK,
     )?;
 
-    // Strata ids are `mem-<seq>` inside each log, so a user memory and a
-    // temp-store memory can share an id. Belonging is the temp chain, not
-    // id inequality with the user store.
     let reached_ids_are_temp_chain = reached.iter().all(|hop| match hop.role {
         "cause" => hop.id == planted.cause,
         "intermediate" => hop.id == planted.intermediate,
         _ => false,
     });
     let predecessors_are_exact = reached.len() == 2
-        && reached_has(&reached, "intermediate", 1)
-        && reached_has(&reached, "cause", 2)
+        && has("intermediate", 1)
+        && has("cause", 2)
         && reached.iter().all(|hop| hop.depth <= HOP_BOUND);
 
     drop(temp);
     let temp_store_deleted = dir.close().is_ok();
-    let after = fingerprint(storage.as_ref())?;
-    let user_store_unchanged = before == after;
+    let user_store_unchanged = before == fingerprint(storage.as_ref())?;
 
     let mut checks = vec![
-        (
-            "cause_reached_at_bound",
-            reached_has(&reached, "cause", HOP_BOUND),
-        ),
+        ("cause_reached_at_bound", has("cause", HOP_BOUND)),
         ("chain_edges_recorded", chain_edges_recorded),
         (
             "cycle_cut_by_bound",
-            cycle_edge_recorded && reached_lacks(&reached, "loopback"),
+            cycle_edge_recorded && lacks("loopback"),
         ),
-        (
-            "decoy_edge_ignored",
-            decoy_edge_recorded && reached_lacks(&reached, "decoy"),
-        ),
+        ("decoy_edge_ignored", decoy_edge_recorded && lacks("decoy")),
         (
             "forward_edge_ignored",
-            forward_edge_recorded && reached_lacks(&reached, "side_branch"),
+            forward_edge_recorded && lacks("side_branch"),
         ),
         (
             "intermediate_reached_first",
@@ -404,10 +336,7 @@ pub async fn execute(storage: &Arc<Storage>, _args: Option<Value>) -> Result<Val
                 .first()
                 .is_some_and(|hop| hop.role == "intermediate" && hop.depth == 1),
         ),
-        (
-            "keyword_distractor_excluded",
-            reached_lacks(&reached, "distractor"),
-        ),
+        ("keyword_distractor_excluded", lacks("distractor")),
         ("predecessors_are_exact", predecessors_are_exact),
         ("temp_store_deleted", temp_store_deleted),
         ("reached_ids_are_temp_chain", reached_ids_are_temp_chain),
@@ -415,16 +344,8 @@ pub async fn execute(storage: &Arc<Storage>, _args: Option<Value>) -> Result<Val
     ];
     checks.sort_by_key(|check| check.0);
 
-    let checks_passed = checks.iter().filter(|check| check.1).count();
+    let checks_passed = checks.iter().filter(|c| c.1).count();
     let all_passed = checks_passed == checks.len();
-    let checks_json: Vec<Value> = checks
-        .iter()
-        .map(|(name, pass)| json!({ "name": name, "pass": pass }))
-        .collect();
-    let walk: Vec<Value> = reached
-        .iter()
-        .map(|hop| json!({ "role": hop.role, "depth": hop.depth }))
-        .collect();
 
     Ok(json!({
         "tool": "selftest",
@@ -434,8 +355,8 @@ pub async fn execute(storage: &Arc<Storage>, _args: Option<Value>) -> Result<Val
         "live_store_touched": !user_store_unchanged,
         "temp_store_deleted": temp_store_deleted,
         "hop_bound": HOP_BOUND,
-        "walk": walk,
-        "checks": checks_json,
+        "walk": reached.iter().map(|h| json!({"role": h.role, "depth": h.depth})).collect::<Vec<_>>(),
+        "checks": checks.iter().map(|(name, pass)| json!({"name": name, "pass": pass})).collect::<Vec<_>>(),
         "checks_passed": checks_passed,
         "checks_total": checks.len(),
         "all_passed": all_passed,

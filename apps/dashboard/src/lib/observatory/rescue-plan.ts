@@ -1,40 +1,11 @@
-/**
- * Cognitive Observatory — Retroactive Salience Backfill demo plan (salience-rescue).
- *
- * Pure CPU: given the API GraphResponse + the stable-indexed ObservatoryGraph +
- * the demo seed, DETERMINISTICALLY pick the failure memory, the K=4 lookalikes
- * (nearest in LAYOUT space — exactly what vector search would return), the true
- * cause (graph-distance ≥ 3, low retention, old), the BFS hop-depth map for the
- * backward wave, the PathSteps (probe beams, wave tree, causal arc), the spine
- * beats, and the verdict copy. No Math.random(), no Date.now() — Date.parse is
- * only applied to DATA timestamps.
- *
- * The 720-frame beat map (fixed 60Hz, seamless loop):
- *   0-90    field at rest
- *   90-120  DETONATION — failure flares crimson (demo.w)
- *   120-260 SEARCHLIGHT — K lookalikes flare cold-white sequentially (demo.y)
- *   260-520 BACKWARD WAVE — hop-by-hop interrogation away from the failure (demo.z)
- *   520-600 CAUSE IGNITES — thin-film recall envelope (demo.x) + causal arc
- *   600-660 VERDICT — DOM overlay
- *   660-720 decay to rest — every envelope is exactly 0 at frames 0 and 719
- *
- * `rescueEnvelopes` is the authoritative CPU mirror of shaders/rescue.wgsl.ts —
- * the seam-zero unit test machine-checks the loop guarantee against it.
- */
-
 import type { GraphResponse } from '$types';
 import { DemoClock } from './demo-clock';
 import { buildNodeStateArray } from './graph-upload';
 import { FLOATS_PER_NODE, PATH_KIND, type ObservatoryGraph } from './types';
 import type { PathStepMeta } from './path-builder';
 
-// ---------------------------------------------------------------------------
-// Beat-map constants (shared with shaders/rescue.wgsl.ts via RescueShaderConsts)
-// ---------------------------------------------------------------------------
-
 export const RESCUE_K = 4;
 export const DETONATE_FRAME = 90;
-/** Lookalike k flares at LOOKALIKE_BASE + k * LOOKALIKE_INTERVAL → 138,166,194,222. */
 export const LOOKALIKE_BASE = 138;
 export const LOOKALIKE_INTERVAL = 28;
 export const WAVE_START = 260;
@@ -46,7 +17,6 @@ export const UNREACHED = 0xffff;
 export const MAX_WAVE_STEPS = 48;
 export const LOOP_FRAMES = 720;
 
-/** BFS parent preference: causal chains first — RSB semantics. Unknown → 5. */
 export const EDGE_TYPE_RANK: Record<string, number> = {
 	causal: 0,
 	temporal: 1,
@@ -55,42 +25,23 @@ export const EDGE_TYPE_RANK: Record<string, number> = {
 	semantic: 4
 };
 
-// ---------------------------------------------------------------------------
-// Public types
-// ---------------------------------------------------------------------------
-
 export interface RescueShaderConsts {
-	/** Frames per BFS hop for the backward wave: clamp(⌊252/D⌋, 14, 84). */
 	hopSlot: number;
-	/** BFS depth of the cause (D). Wave lane fires only for 1 ≤ d ≤ D. */
 	causeDepth: number;
 }
 
 export interface RescueVerdictCopy {
-	/**
-	 * Always a CANDIDATE. The heuristic (no-receipt) walk and the receipt-backed
-	 * walk both surface a candidate cause; nothing in the field asserts a root
-	 * cause automatically. Product rule: candidate causes, never automatic
-	 * root cause.
-	 */
 	headline: 'candidate cause found';
 	causeLabel: string;
 	failureLabel: string;
 	causeDate: string;
 	hops: number;
 	k: number;
-	/** `${hops} hops back · ${causeDate} · vector search: 0 for ${k}` */
 	receipt: string;
 }
 
-/** Exact evidence returned by the Backfill receipt. The scene must not infer
- * substitutes for any of these ids. Baseline probes are intentionally absent
- * until the backend supplies actual baseline candidates. */
 export interface ReceiptBackfillEvidence {
 	failureId: string;
-	/** Ordered, backend-recorded candidate → failure route. This is required
-	 * for a proof replay: any missing/in-field mismatch makes the plan
-	 * non-viable instead of allowing topology inference. */
 	pathIds?: string[];
 	candidates: Array<{
 		memoryId: string;
@@ -102,47 +53,25 @@ export interface ReceiptBackfillEvidence {
 }
 
 export interface RescuePlan {
-	/** false ⇒ field renders, story suppressed (no fake cause on tiny graphs). */
 	viable: boolean;
 	failureIndex: number;
 	causeIndex: number;
 	lookalikeIndices: number[];
-	/** Per-node BFS hop depth from the failure; UNREACHED; failure = 0. */
 	hopDepths: Uint16Array;
 	causeDepth: number;
 	hopSlot: number;
-	/** 1 u32/node: bits 0-15 hopDepth, 16 isFailure, 17 isCause, 18 isLookalike, 19-21 k. */
 	waveData: Uint32Array;
-	/** UINTS_PER_PATHSTEP u32 per step; min Uint32Array(4). */
 	pathData: Uint32Array<ArrayBuffer>;
-	/**
-	 * MUST be 1:1 with pathData steps — setPathSteps sets params[4] and the
-	 * ribbon draw count from THIS array's length.
-	 */
 	pathMetas: PathStepMeta[];
-	/** Curated spine beats (route state only, NEVER sent to GPU). Unique beatFrames. */
 	spineBeats: PathStepMeta[];
 	verdict: RescueVerdictCopy;
 	consts: RescueShaderConsts;
 }
 
-// ---------------------------------------------------------------------------
-// Layout parity — the ONE correct way to know where nodes are on screen
-// ---------------------------------------------------------------------------
-
-/**
- * Byte-identical replica of NodeRenderer.upload's layout: same function
- * (buildNodeStateArray), same fresh DemoClock, same rng consumption (incl. the
- * center-node skip). Do NOT reimplement golden-angle placement here.
- */
 export function layoutPositions(graph: ObservatoryGraph, seed: string): Float32Array {
 	const layoutClock = new DemoClock({ seed });
 	return buildNodeStateArray(graph, layoutClock.state.rng).data;
 }
-
-// ---------------------------------------------------------------------------
-// Selection algorithms (all exported for tests; ties → ascending node index)
-// ---------------------------------------------------------------------------
 
 function nodeDegrees(graph: ObservatoryGraph): Uint32Array {
 	const degree = new Uint32Array(graph.nodes.length);
@@ -153,29 +82,17 @@ function nodeDegrees(graph: ObservatoryGraph): Uint32Array {
 	return degree;
 }
 
-/**
- * Pick the failure memory: non-center, unsuppressed, well-connected, prefer
- * failure/guardrail (then confusion/weak-spot) tags, prefer nodes away from
- * the field center in layout (≥ 0.45 · fieldRadius 120 = 54).
- * Relaxation ladder: degree ≥ 2 → any unsuppressed non-center → any
- * non-center → center (degenerate single-node field). Empty graph → -1.
- */
 export function pickFailureIndex(graph: ObservatoryGraph, positions: Float32Array): number {
 	const n = graph.nodes.length;
 	if (n === 0) return -1;
 	const degree = nodeDegrees(graph);
 
 	const score = (i: number): number => {
-		const node = graph.nodes[i];
-		const tags = new Set(node.tags.map((t) => t.toLowerCase()));
-		let s = 0;
-		if (tags.has('failure') || tags.has('guardrail')) s += 3;
-		if (tags.has('confusion') || tags.has('weak-spot')) s += 2;
+		const tags = new Set(graph.nodes[i].tags.map((t) => t.toLowerCase()));
+		let s = (tags.has('failure') || tags.has('guardrail') ? 3 : 0) + (tags.has('confusion') || tags.has('weak-spot') ? 2 : 0);
 		s += Math.min(degree[i], 8) / 8;
-		const x = positions[i * FLOATS_PER_NODE + 0];
-		const y = positions[i * FLOATS_PER_NODE + 1];
-		const z = positions[i * FLOATS_PER_NODE + 2];
-		if (Math.sqrt(x * x + y * y + z * z) >= 54) s += 0.5;
+		const base = i * FLOATS_PER_NODE;
+		if (Math.hypot(positions[base], positions[base + 1], positions[base + 2]) >= 54) s += 0.5;
 		return s;
 	};
 
@@ -191,7 +108,6 @@ export function pickFailureIndex(graph: ObservatoryGraph, positions: Float32Arra
 		for (let i = 0; i < n; i++) {
 			if (!accept(i)) continue;
 			const s = score(i);
-			// strict > keeps the lowest index on ties (ascending scan)
 			if (s > bestScore) {
 				bestScore = s;
 				best = i;
@@ -202,12 +118,6 @@ export function pickFailureIndex(graph: ObservatoryGraph, positions: Float32Arra
 	return -1;
 }
 
-/**
- * Undirected BFS from the failure. Hop depths are TRUE BFS distances
- * (layer order is edge-rank independent); parent pointers are chosen in a
- * second pass preferring causal/temporal edges (RSB semantics), then lowest
- * neighbor index — fully deterministic.
- */
 export function bfsFromFailure(
 	graph: ObservatoryGraph,
 	failureIndex: number
@@ -237,7 +147,6 @@ export function bfsFromFailure(
 		}
 	}
 
-	// Parent pass: first depth-(d-1) neighbor in (rank, index) order wins.
 	for (let v = 0; v < n; v++) {
 		if (depths[v] === UNREACHED || depths[v] === 0) continue;
 		for (const { nbr } of adj[v]) {
@@ -247,17 +156,9 @@ export function bfsFromFailure(
 			}
 		}
 	}
-
 	return { depths, parents };
 }
 
-/**
- * Pick the true cause: graph-distant (depth ≥ 3, relaxed 2 → 1), low
- * retention (hard ≤ 0.45, relaxed away if empty — visually slate/dim), old.
- * score = 2·(1−retention) + 0.5·min(depth,6)/6 + 0.5·ageRank, ageRank ∈ [0,1]
- * with the oldest createdAt → 1 (invalid/missing dates → 0).
- * Sort (score desc, depth desc, index asc). No candidate at any depth ⇒ -1.
- */
 export function pickCauseIndex(
 	response: GraphResponse,
 	graph: ObservatoryGraph,
@@ -270,17 +171,15 @@ export function pickCauseIndex(
 	for (const minDepth of [3, 2, 1]) {
 		const cand: number[] = [];
 		for (let i = 0; i < graph.nodes.length; i++) {
-			if (i === graph.centerIndex || i === failureIndex) continue;
-			const d = depths[i];
-			if (d === UNREACHED || d < minDepth) continue;
-			cand.push(i);
+			if (i !== graph.centerIndex && i !== failureIndex && depths[i] !== UNREACHED && depths[i] >= minDepth) {
+				cand.push(i);
+			}
 		}
 		if (cand.length === 0) continue;
 
-		let pool = cand.filter((i) => graph.nodes[i].retention <= 0.45);
-		if (pool.length === 0) pool = cand;
+		const lowRet = cand.filter((i) => graph.nodes[i].retention <= 0.45);
+		const pool = lowRet.length > 0 ? lowRet : cand;
 
-		// ageRank across the pool: oldest Date.parse(createdAt) → 1.
 		const times = new Map<number, number>();
 		let minT = Infinity;
 		let maxT = -Infinity;
@@ -295,30 +194,17 @@ export function pickCauseIndex(
 		}
 		const ageRank = (i: number): number => {
 			const t = times.get(i);
-			if (t === undefined) return 0;
-			if (maxT === minT) return 1;
-			return (maxT - t) / (maxT - minT);
+			return t === undefined ? 0 : maxT === minT ? 1 : (maxT - t) / (maxT - minT);
 		};
 		const score = (i: number): number =>
 			2 * (1 - graph.nodes[i].retention) + (0.5 * Math.min(depths[i], 6)) / 6 + 0.5 * ageRank(i);
 
-		pool.sort((a, b) => {
-			const sa = score(a);
-			const sb = score(b);
-			if (sb !== sa) return sb - sa;
-			if (depths[b] !== depths[a]) return depths[b] - depths[a];
-			return a - b;
-		});
+		pool.sort((a, b) => score(b) - score(a) || depths[b] - depths[a] || a - b);
 		return { index: pool[0], depth: depths[pool[0]] };
 	}
 	return { index: -1, depth: 0 };
 }
 
-/**
- * K = min(4, eligible) nearest neighbors of the failure in LAYOUT space,
- * excluding failure/cause/center — "looks similar" is literal: these are the
- * nodes vector search would return. Flare order = nearest first.
- */
 export function pickLookalikes(
 	positions: Float32Array,
 	nodeCount: number,
@@ -326,32 +212,27 @@ export function pickLookalikes(
 	causeIndex: number,
 	centerIndex: number
 ): number[] {
-	const fx = positions[failureIndex * FLOATS_PER_NODE + 0];
-	const fy = positions[failureIndex * FLOATS_PER_NODE + 1];
-	const fz = positions[failureIndex * FLOATS_PER_NODE + 2];
+	const fb = failureIndex * FLOATS_PER_NODE;
+	const fx = positions[fb];
+	const fy = positions[fb + 1];
+	const fz = positions[fb + 2];
 	const cand: Array<{ i: number; d2: number }> = [];
 	for (let i = 0; i < nodeCount; i++) {
 		if (i === failureIndex || i === causeIndex || i === centerIndex) continue;
-		const dx = positions[i * FLOATS_PER_NODE + 0] - fx;
-		const dy = positions[i * FLOATS_PER_NODE + 1] - fy;
-		const dz = positions[i * FLOATS_PER_NODE + 2] - fz;
+		const b = i * FLOATS_PER_NODE;
+		const dx = positions[b] - fx;
+		const dy = positions[b + 1] - fy;
+		const dz = positions[b + 2] - fz;
 		cand.push({ i, d2: dx * dx + dy * dy + dz * dz });
 	}
 	cand.sort((a, b) => a.d2 - b.d2 || a.i - b.i);
 	return cand.slice(0, RESCUE_K).map((c) => c.i);
 }
 
-// ---------------------------------------------------------------------------
-// Wave timing
-// ---------------------------------------------------------------------------
-
-/** σ = clamp(⌊252/D⌋, 14, 84): the wave reaches the cause 6-10 frames before ignition. */
 export function hopSlotFor(causeDepth: number): number {
-	const d = Math.max(1, causeDepth);
-	return Math.min(84, Math.max(14, Math.floor(252 / d)));
+	return Math.min(84, Math.max(14, Math.floor(252 / Math.max(1, causeDepth))));
 }
 
-/** W(d) = min(WAVE_START + σ·d, WAVE_ARRIVAL_CAP). */
 export function waveArrivalFrame(depth: number, hopSlot: number): number {
 	return Math.min(WAVE_START + hopSlot * depth, WAVE_ARRIVAL_CAP);
 }
@@ -364,10 +245,6 @@ export function truncateLabel(label: string): string {
 	return label.length > 64 ? label.slice(0, 64) + '…' : label;
 }
 
-// ---------------------------------------------------------------------------
-// Envelope math — the authoritative CPU mirror of shaders/rescue.wgsl.ts
-// ---------------------------------------------------------------------------
-
 function smooth(a: number, b: number, f: number): number {
 	const t = Math.min(1, Math.max(0, (f - a) / (b - a)));
 	return t * t * (3 - 2 * t);
@@ -377,13 +254,7 @@ function env(f: number, a0: number, a1: number, r0: number, r1: number): number 
 	return smooth(a0, a1, f) * (1 - smooth(r0, r1, f));
 }
 
-/**
- * Pure function of (frame, packed wave word, shader consts) → the four demo
- * lanes (x recall/ignition, y searchlight, z wave, w shock). Every term is
- * A·S(a0,a1,f)·(1−S(r0,r1,f)) with all a0 ≥ 88 and all r1 ≤ 700, so the value
- * is EXACTLY zero at frames 0 and 719 — the machine-checked seam guarantee.
- * Keep in lockstep with rescue_choreo in shaders/rescue.wgsl.ts.
- */
+/** Authoritative CPU mirror of rescue_choreo in shaders/rescue.wgsl.ts (seam-zero at 0 and 719). */
 export function rescueEnvelopes(
 	frame: number,
 	packed: number,
@@ -402,54 +273,30 @@ export function rescueEnvelopes(
 	let w = 0;
 
 	if (isFailure) {
-		// Detonation spike + wound simmer (burns through the investigation)
-		// + recognition flare as the causal arc lands at 560.
-		w += env(frame, 90, 96, 120, 168);
-		w += 0.35 * env(frame, 100, 130, 600, 656);
-		w += 0.35 * env(frame, 552, 562, 580, 640);
-		// Symptom backlight while the cause burns.
+		w += env(frame, 90, 96, 120, 168) + 0.35 * env(frame, 100, 130, 600, 656) + 0.35 * env(frame, 552, 562, 580, 640);
 		x += 0.4 * env(frame, 556, 566, 620, 668);
 	}
 	if (!isFailure && depth >= 1 && depth <= 12) {
-		// Shockwave blink: crimson concussion at 3 frames/hop along REAL graph distance.
-		w +=
-			0.75 *
-			Math.exp(-0.3 * depth) *
-			env(frame, 92 + 3 * depth, 96 + 3 * depth, 96 + 3 * depth, 122 + 3 * depth);
+		w += 0.75 * Math.exp(-0.3 * depth) * env(frame, 92 + 3 * depth, 96 + 3 * depth, 96 + 3 * depth, 122 + 3 * depth);
 	}
 	if (isLook) {
 		const fk = lookalikeFrame(lookK);
-		// Searchlight flare: cold pop, sequential, on camera.
-		y += env(frame, fk - 6, fk, fk + 10, fk + 26);
-		// Ash residue: the struck-through lookalike stays in frame until the verdict.
-		y += 0.15 * smooth(fk + 10, fk + 26, frame) * (1 - smooth(600, 656, frame));
+		y += env(frame, fk - 6, fk, fk + 10, fk + 26) + 0.15 * smooth(fk + 10, fk + 26, frame) * (1 - smooth(600, 656, frame));
 	}
 	if (!isFailure && depth >= 1 && depth <= c.causeDepth) {
 		const wd = waveArrivalFrame(depth, c.hopSlot);
-		// Interrogation flicker: 24 integer sine cycles per loop, per-depth phase.
 		const flicker = 0.75 + 0.25 * Math.sin(2 * Math.PI * 24 * loopPhase + 1.7 * depth);
-		z += env(frame, wd - 10, wd, wd + 28, wd + 64) * flicker;
-		// Scanned ember.
-		z += 0.08 * smooth(wd + 28, wd + 64, frame) * (1 - smooth(580, 640, frame));
+		z += env(frame, wd - 10, wd, wd + 28, wd + 64) * flicker + 0.08 * smooth(wd + 28, wd + 64, frame) * (1 - smooth(580, 640, frame));
 	}
 	if (isCause) {
-		// Cause ignition rides the EXISTING recall response in render-nodes.wgsl:
-		// spectral() thin-film band + white-hot core + sprite swell, for free.
 		x += env(frame, 520, 546, 640, 700);
 	}
-
 	return { x, y, z, w };
 }
-
-// ---------------------------------------------------------------------------
-// Plan builder
-// ---------------------------------------------------------------------------
 
 const UINTS_PER_STEP = 4;
 
 function emptyPlan(nodeCount: number): RescuePlan {
-	const waveData = new Uint32Array(nodeCount);
-	waveData.fill(UNREACHED);
 	return {
 		viable: false,
 		failureIndex: -1,
@@ -458,28 +305,15 @@ function emptyPlan(nodeCount: number): RescuePlan {
 		hopDepths: new Uint16Array(nodeCount).fill(UNREACHED),
 		causeDepth: 0,
 		hopSlot: hopSlotFor(3),
-		waveData,
+		waveData: new Uint32Array(nodeCount).fill(UNREACHED),
 		pathData: new Uint32Array(4),
 		pathMetas: [],
 		spineBeats: [],
-		verdict: {
-			headline: 'candidate cause found',
-			causeLabel: '',
-			failureLabel: '',
-			causeDate: '',
-			hops: 0,
-			k: 0,
-			receipt: ''
-		},
+		verdict: { headline: 'candidate cause found', causeLabel: '', failureLabel: '', causeDate: '', hops: 0, k: 0, receipt: '' },
 		consts: { hopSlot: hopSlotFor(3), causeDepth: 3 }
 	};
 }
 
-/**
- * Build the full deterministic salience-rescue plan. Same graph + seed →
- * identical plan (byte-identical typed arrays). Empty/tiny/edgeless graphs
- * survive with viable:false — the field breathes, no fake cause.
- */
 export function buildRescuePlan(
 	response: GraphResponse,
 	graph: ObservatoryGraph,
@@ -507,92 +341,49 @@ export function buildRescuePlan(
 	const causeDepth = Math.max(1, cause.depth);
 	const hopSlot = hopSlotFor(causeDepth);
 	const W = (d: number) => waveArrivalFrame(d, hopSlot);
-
 	const lookalikeIndices = pickLookalikes(positions, n, failureIndex, causeIndex, graph.centerIndex);
 	const K = lookalikeIndices.length;
 
-	// --- waveData packing (1 u32/node) ---
 	const waveData = new Uint32Array(n);
 	for (let i = 0; i < n; i++) {
-		let word = depths[i] & 0xffff;
-		if (i === failureIndex) word |= 1 << 16;
-		if (i === causeIndex) word |= 1 << 17;
-		waveData[i] = word;
+		waveData[i] = (depths[i] & 0xffff) | (i === failureIndex ? 1 << 16 : 0) | (i === causeIndex ? 1 << 17 : 0);
 	}
 	lookalikeIndices.forEach((li, k) => {
 		waveData[li] |= (1 << 18) | (k << 19);
 	});
 
-	// --- PathStep emission: probes, wave tree, arc ---
-	interface Step {
-		src: number;
-		dst: number;
-		bf: number;
-		kind: number;
-		beatKind: string;
-	}
-	const steps: Step[] = [];
-
-	// Probe beams (vector search visibly probing and failing ON CAMERA).
+	const steps: Array<{ src: number; dst: number; bf: number; kind: number; beatKind: string }> = [];
 	lookalikeIndices.forEach((li, k) => {
-		steps.push({
-			src: failureIndex,
-			dst: li,
-			bf: lookalikeFrame(k),
-			kind: PATH_KIND.probe,
-			beatKind: 'probe'
-		});
+		steps.push({ src: failureIndex, dst: li, bf: lookalikeFrame(k), kind: PATH_KIND.probe, beatKind: 'probe' });
 	});
 
-	// Wave tree, capped at MAX_WAVE_STEPS with the failure→cause parent chain
-	// guaranteed, then remaining by (depth asc, index asc).
 	const chainNodes: number[] = [];
-	{
-		let v = causeIndex;
-		while (v !== failureIndex && v >= 0 && parents[v] >= 0) {
-			chainNodes.push(v);
-			v = parents[v];
-		}
+	for (let v = causeIndex; v !== failureIndex && v >= 0 && parents[v] >= 0; v = parents[v]) {
+		chainNodes.push(v);
 	}
 	const chainSet = new Set(chainNodes);
 	const rest: number[] = [];
 	for (let v = 0; v < n; v++) {
-		if (v === failureIndex || chainSet.has(v)) continue;
 		const d = depths[v];
-		if (d === UNREACHED || d < 1 || d > causeDepth) continue;
-		if (parents[v] < 0) continue;
-		rest.push(v);
+		if (v !== failureIndex && !chainSet.has(v) && d !== UNREACHED && d >= 1 && d <= causeDepth && parents[v] >= 0) {
+			rest.push(v);
+		}
 	}
 	rest.sort((a, b) => depths[a] - depths[b] || a - b);
 	const waveNodes = [...chainNodes.slice().reverse(), ...rest].slice(0, MAX_WAVE_STEPS);
 	waveNodes.sort((a, b) => depths[a] - depths[b] || a - b);
 	for (const v of waveNodes) {
-		steps.push({
-			src: parents[v],
-			dst: v,
-			bf: W(depths[v]),
-			kind: PATH_KIND.backwardCause,
-			beatKind: 'wave'
-		});
+		steps.push({ src: parents[v], dst: v, bf: W(depths[v]), kind: PATH_KIND.backwardCause, beatKind: 'wave' });
 	}
-
-	// The causal arc: cause → failure, lands at 560 (kind 1 = crimson-magenta tint).
-	steps.push({
-		src: causeIndex,
-		dst: failureIndex,
-		bf: ARC_FRAME,
-		kind: PATH_KIND.backwardCause,
-		beatKind: 'arc'
-	});
+	steps.push({ src: causeIndex, dst: failureIndex, bf: ARC_FRAME, kind: PATH_KIND.backwardCause, beatKind: 'arc' });
 
 	const pathData = new Uint32Array(Math.max(1, steps.length) * UINTS_PER_STEP);
-	const pathMetas: PathStepMeta[] = [];
-	steps.forEach((s, i) => {
-		pathData[i * UINTS_PER_STEP + 0] = s.src;
+	const pathMetas: PathStepMeta[] = steps.map((s, i) => {
+		pathData[i * UINTS_PER_STEP] = s.src;
 		pathData[i * UINTS_PER_STEP + 1] = s.dst;
 		pathData[i * UINTS_PER_STEP + 2] = s.bf;
 		pathData[i * UINTS_PER_STEP + 3] = s.kind;
-		pathMetas.push({
+		return {
 			sourceIndex: s.src,
 			targetIndex: s.dst,
 			beatFrame: s.bf,
@@ -600,23 +391,14 @@ export function buildRescuePlan(
 			beatKind: s.beatKind,
 			nodeId: graph.nodes[s.dst].id,
 			label: truncateLabel(graph.nodes[s.dst].label)
-		});
+		};
 	});
 
-	// --- Curated spine beats (unique, strictly increasing beatFrames) ---
 	const failureLabel = truncateLabel(graph.nodes[failureIndex].label);
 	const causeLabel = truncateLabel(graph.nodes[causeIndex].label);
 	const spineBeats: PathStepMeta[] = [];
 	const spine = (beatFrame: number, kind: number, label: string, nodeId: string) => {
-		spineBeats.push({
-			sourceIndex: failureIndex,
-			targetIndex: failureIndex,
-			beatFrame,
-			kind,
-			beatKind: 'rescue',
-			nodeId,
-			label
-		});
+		spineBeats.push({ sourceIndex: failureIndex, targetIndex: failureIndex, beatFrame, kind, beatKind: 'rescue', nodeId, label });
 	};
 	spine(DETONATE_FRAME, 1, `failure: ${failureLabel}`, graph.nodes[failureIndex].id);
 	lookalikeIndices.forEach((li, k) => {
@@ -629,21 +411,8 @@ export function buildRescuePlan(
 	spine(ARC_FRAME, 1, `causal arc · ${causeLabel}`, graph.nodes[causeIndex].id);
 	spine(VERDICT_START, 1, 'candidate cause found', 'rescue-verdict');
 
-	// --- Verdict copy (REAL memory labels + real date) ---
 	const createdAt = response.nodes.find((nd) => nd.id === graph.nodes[causeIndex].id)?.createdAt ?? '';
 	const causeDate = createdAt ? createdAt.slice(0, 10) : '';
-	const verdict: RescueVerdictCopy = {
-		headline: 'candidate cause found',
-		causeLabel,
-		failureLabel,
-		causeDate,
-		hops: causeDepth,
-		k: K,
-		// Honest provenance: this walk is a deterministic heuristic over the
-		// field's own edges. It has no persisted receipt, and the copy says so.
-		receipt: `${causeDepth} hops back · ${causeDate} · heuristic, no receipt · vector search: 0 for ${K}`
-	};
-
 	return {
 		viable: true,
 		failureIndex,
@@ -656,17 +425,19 @@ export function buildRescuePlan(
 		pathData,
 		pathMetas,
 		spineBeats,
-		verdict,
+		verdict: {
+			headline: 'candidate cause found',
+			causeLabel,
+			failureLabel,
+			causeDate,
+			hops: causeDepth,
+			k: K,
+			receipt: `${causeDepth} hops back · ${causeDate} · heuristic, no receipt · vector search: 0 for ${K}`
+		},
 		consts: { hopSlot, causeDepth }
 	};
 }
 
-/**
- * Receipt-first Backfill replay. Unlike the cinematic fallback above this
- * accepts no layout/age-selected stand-ins: if the exact failure or candidate
- * is absent from the field it returns non-viable and the host shows the receipt
- * rather than inventing a magenta route.
- */
 export function buildReceiptRescuePlan(
 	response: GraphResponse,
 	graph: ObservatoryGraph,
@@ -675,9 +446,6 @@ export function buildReceiptRescuePlan(
 	const n = graph.nodes.length;
 	const failureIndex = graph.indexById.get(evidence.failureId) ?? -1;
 	const pathIds = evidence.pathIds ?? [];
-	// Receipt proof has a deliberately hard contract. A route is a recorded
-	// fact, not an invitation to run a graph search. Require it to be ordered,
-	// complete, and to land on the receipt's failure.
 	if (
 		failureIndex < 0 ||
 		pathIds.length < 2 ||
@@ -690,12 +458,9 @@ export function buildReceiptRescuePlan(
 	const causeIndex = indexedPath[0];
 	if (causeIndex === failureIndex) return emptyPlan(n);
 	const cause = evidence.candidates.find((candidate) => candidate.memoryId === pathIds[0]);
-	// If the route's origin isn't one of the receipt candidates, the receipt is
-	// internally inconsistent. Keep the field honest and show the raw receipt.
 	if (!cause) return emptyPlan(n);
 
-	const hopDepths = new Uint16Array(n);
-	hopDepths.fill(UNREACHED);
+	const hopDepths = new Uint16Array(n).fill(UNREACHED);
 	hopDepths[failureIndex] = 0;
 	indexedPath.forEach((index, i) => {
 		hopDepths[index] = indexedPath.length - 1 - i;

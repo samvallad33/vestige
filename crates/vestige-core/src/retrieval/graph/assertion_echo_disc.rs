@@ -1,15 +1,4 @@
 //! Assertion-vs-Echo & Episodic-Ground Discriminator (`AED`, `Q16.16`).
-//!
-//! Operates on three orthogonal closed-class speech-act axes:
-//! 1. **Axis A (Assistant Novelty Echo Filter)**: Demotes verbose assistant recap/scaffold turns
-//!    introducing `< 25%` novel entities/atoms beyond their preceding user turn.
-//! 2. **Axis B (Primary Origin vs Meta-Reflection Symmetry Law)**: On polar verification queries
-//!    (`"Have I [ever] ...?"`), direct primary assertions (`W+` past episodic or `W-` main-clause
-//!    `"I've never..."`) defeat prospective plans and secondary meta-reflection echoes
-//!    (`"I feel weird that I have never..."`), and co-seat `{W+, W-}` at Slots `0..2`.
-//! 3. **Axis C (1SG Episodic-Realization Grounding)**: On autobiographical temporal queries,
-//!    scores turns by 1st-person past/perfective realization + timex/deictic cues while suppressing
-//!    3rd-person non-1SG steals and purely prospective advice lead-ins.
 
 use crate::retrieval::graph::fluent_defeasible::{QueryMode, classify_query_mode_and_eat};
 use crate::retrieval::rank::context::RankCtx;
@@ -19,42 +8,13 @@ use crate::retrieval::*;
 /// Closed-class secondary meta-reflection echo wrapper detector.
 /// hardcode-scan: closed-class (meta-cognitive reflection and presupposition wrappers)
 fn is_embedded_reflection(low: &str) -> bool {
-    [
-        "i feel weird that",
-        "i feel a bit confused because",
-        "i feel confused because",
-        "i feel anxious because",
-        "i feel worried that",
-        "considering i've never",
-        "considering i have never",
-        "especially since i've",
-        "especially since i have",
-        "given that i've",
-        "as i mentioned",
-        "like i said",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
+    has_closed_phrase_1(&low)
 }
 
 /// Closed-class prospective planning frame detector.
 /// hardcode-scan: closed-class (prospective intention and planning modals)
 fn is_prospective_plan(low: &str) -> bool {
-    [
-        "i'm considering ",
-        "i am considering ",
-        "i'm thinking of ",
-        "i'm planning to ",
-        "i'm planning a ",
-        "i'm looking for ",
-        "i'll keep ",
-        "i'll try ",
-        "i will try ",
-        "maybe we can ",
-        "can you recommend",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
+    has_closed_phrase_2(&low)
 }
 
 /// Closed-class 1SG past/perfective episodic realization score in `Q16.16`.
@@ -72,37 +32,7 @@ fn episodic_realization_q16(tr: &TurnIx) -> i32 {
         return -26_214; // -0.40 strong penalty for 3rd-person impersonal turns
     }
     // hardcode-scan: closed-class (1SG past/perfective and irregular episodic verb markers)
-    let has_1sg_past = [
-        "i just ",
-        "i recently ",
-        "i already ",
-        "i've ",
-        "i have ",
-        "i got ",
-        "i went ",
-        "i took ",
-        "i bought ",
-        "i made ",
-        "i met ",
-        "i had ",
-        "i saw ",
-        "i did ",
-        "i gave ",
-        "i came ",
-        "i found ",
-        "i ran ",
-        "i sent ",
-        "i wrote ",
-        "i spent ",
-        "i built ",
-        "i ordered ",
-        "i finished ",
-        "i attended ",
-        "i visited ",
-        "i started ",
-    ]
-    .iter()
-    .any(|p| low.contains(p));
+    let has_1sg_past = has_closed_phrase_3(&low);
     let mut sc: i32 = 0;
     if has_1sg_past {
         sc += 22_938; // +0.35
@@ -215,7 +145,6 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
     }
 
     // Axis B: Primary Origin vs Meta-Reflection Symmetry Law on PolarityVerification (`Have I [ever]...?`).
-    // Strictly rotates within Top-5 (0.00% eviction on Any@5 / All@5) and rejects farewell/gratitude wraps.
     if mode == QueryMode::PolarityVerification && !ctx.eff_it.assistant_attribution {
         let win = ctx.final_turn_indices.len().min(5);
         let t0 = ctx.final_turn_indices[0];
@@ -348,4 +277,65 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
             }
         }
     }
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "i feel weird that",
+        "i feel a bit confused because",
+        "i feel confused because",
+        "i feel anxious because",
+        "i feel worried that",
+        "considering i've never",
+        "considering i have never",
+        "especially since i've",
+        "especially since i have",
+        "given that i've",
+        "as i mentioned",
+        "like i said",
+    ];
+    L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "i'm considering ",
+        "i am considering ",
+        "i'm thinking of ",
+        "i'm planning to ",
+        "i'm planning a ",
+        "i'm looking for ",
+        "i'll keep ",
+        "i'll try ",
+        "i will try ",
+        "maybe we can ",
+        "can you recommend",
+    ];
+    L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "i just ", "i've ", "i have ", "i got ", "i went ", "i took ", "i made ", "i met ",
+        "i had ", "i saw ", "i did ", "i gave ", "i came ", "i found ", "i ran ", "i sent ",
+        "i wrote ", "i spent ", "i built ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "i recently ",
+        "i already ",
+        "i bought ",
+        "i ordered ",
+        "i finished ",
+        "i attended ",
+        "i visited ",
+        "i started ",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

@@ -1,15 +1,4 @@
-//! Commit 10: Damped Hogbom CLEAN-OMP Interferometric Deconvolution, Green's Commutative
-//! Provenance Semiring (`K[X]`), Jonker-Volgenant Bipartite Facet Marriage, and VCG Clarke-Pivot
-//! Externality Slate Selection (`Q16.16`).
-//!
-//! Grounded in:
-//! - Hogbom (1974), "Aperture Synthesis with a Non-Regular Distribution of Interferometer Baselines",
-//! - Tropp & Gilbert (2007), "Signal Recovery From Random Measurements Via Orthogonal Matching Pursuit",
-//! - Green, Karvounarakis & Tannen (2007), "Provenance Semirings" (PODS '07),
-//! - Jonker & Volgenant (1987), "A Shortest Augmenting Path Algorithm for Linear Assignment",
-//! - Vickrey (1961), Clarke (1971), & Groves (1973), VCG Marginal Externality Pricing.
-//!
-//! 100% deterministic `Q16.16` integer arithmetic. Locks Slot 0 (`r^(0) == q`) for zero `@1` regression.
+//! Commit 10: Damped Hogbom CLEAN-OMP Interferometric Deconvolution, Green's Commutative Provenance Semiring (`K[X]`), Jonker-Volgenant Bipartite Facet Marriage, and VCG Clarke-Pivot Externality Slate Selection (`Q16.16`).
 
 pub(in crate::retrieval) const Q16_ONE: i64 = 65_536;
 
@@ -39,9 +28,6 @@ pub const fn div_q16(num: i64, den: i64) -> i64 {
 }
 
 /// Damped Hogbom CLEAN + Modified Gram-Schmidt Orthogonal Matching Pursuit (`O(top_s * M * K)`).
-/// At `step == 0`, `r^(0) == q_ic`, preserving the exact Slot-0 `@1` winner when `pin_first` holds.
-/// Subsequent steps peel the orthogonalized dirty-beam sidelobe of selected candidates from `r_q`,
-/// collapsing Hop-1 paraphrase clones to `0` and unmasking faint Hop-2/Hop-3 supporting turns.
 pub(in crate::retrieval) fn hogbom_omp_peel_q16(
     w_mk: &[Vec<i64>],
     q_ic: &[i64],
@@ -144,8 +130,7 @@ pub(in crate::retrieval) struct WitnessMonomial {
     pub(in crate::retrieval) path: [u32; 5],
 }
 
-/// Loop-erased Provenance Semiring skyline DP (`O(W * |E|)`) preventing 2-cycle walk inflation
-/// and extracting non-dominated multi-hop witness turn tuples.
+/// Loop-erased Provenance Semiring skyline DP (`O(W * |E|)`) preventing 2-cycle walk inflation and extracting non-dominated multi-hop witness turn tuples.
 pub(in crate::retrieval) fn provenance_semiring_skyline_q16(
     n_nodes: usize,
     base_clauses: &[u64],
@@ -229,11 +214,7 @@ pub(in crate::retrieval) fn provenance_semiring_skyline_q16(
     global_skyline
 }
 
-/// Slot-0-Anchored Jonker-Volgenant Shortest Augmenting Path Assignment + VCG Clarke-Pivot
-/// Marginal Externality Filter (`O(R^2 * C)`).
-/// Assigns `rows` (uncovered query facets or chronological strata, `R <= 9`) 1-to-1 to distinct
-/// candidates (`cols`, `C <= 64`) maximizing total `Q16.16` bipartite welfare, then filters out any
-/// redundant clone whose VCG Clarke externality `W(S) - W(S \ {m})` is zero when an uncovered atom exists.
+/// Slot-0-Anchored Jonker-Volgenant Shortest Augmenting Path Assignment + VCG Clarke-Pivot Marginal Externality Filter (`O(R^2 * C)`).
 pub(in crate::retrieval) fn jonker_volgenant_vcg_slate_q16(
     payoff_rc: &[Vec<i64>], // [R][C] non-negative Q16.16 affinity of candidate `c` for facet/stratum `r`
     atom_masks: &[u64],     // [C] bitmask of distinct information atoms covered by candidate `c`
@@ -336,9 +317,7 @@ pub(in crate::retrieval) fn jonker_volgenant_vcg_slate_q16(
         }
     }
 
-    // VCG Clarke-Pivot Marginal Externality Completion & Clone Eviction:
-    // Any remaining seat (or zero-marginal-atom clone in `1..slate.len()`) is filled by maximizing
-    // exact marginal atom IC `Delta_VCG(c | S) = sum_{a in A(c) \ A(S)} IC(a)`.
+    // VCG Clarke-Pivot Marginal Externality Completion & Clone Eviction: Any remaining seat (or zero-marginal-atom clone in `1..slate.len()`) is filled by maximizing exact marginal atom IC `Delta_VCG(c | S) = sum_{a in A(c) \ A(S)} IC(a)`.
     let mask_ic = |mut m: u64| -> i64 {
         let mut s = 0i64;
         while m != 0 {

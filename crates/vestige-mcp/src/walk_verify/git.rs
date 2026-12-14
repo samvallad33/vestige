@@ -1,11 +1,4 @@
-//! Every `git` call of `prove`, and the cleanup of what it creates.
-//!
-//! git is always run as an argument vector, never through a shell, and
-//! always with `-C <dir>` and without the variables that would point it at
-//! another repository. The only things created outside the store are a
-//! scratch directory under the system temp directory and, inside it, one
-//! detached worktree of the user's repository; [`ScratchGuard`] removes
-//! both on every way out.
+//! Isolated `git` invocation helpers and temporary worktree/scratch cleanup for `prove`.
 
 use std::fs;
 use std::io::Write;
@@ -18,15 +11,8 @@ use anyhow::Context;
 
 use super::text::{head, stop, strip, write_stderr};
 
-/// The variable git passes `-c` settings to its own subprocesses in. The
-/// test is not one of them: it runs with the configuration the user has.
 pub(super) const CONFIG_ENV: &str = "GIT_CONFIG_PARAMETERS";
 
-/// The variables that tell git which repository, worktree, index or object
-/// store to act on. `git bisect run` exports them to its command; inherited
-/// from a hook or an alias they would turn `git -C <worktree> checkout -f`
-/// onto some other checkout. Neither git as run here nor the user's test
-/// ever sees them.
 pub(super) const REPO_ENV: [&str; 8] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -38,19 +24,26 @@ pub(super) const REPO_ENV: [&str; 8] = [
     "GIT_NAMESPACE",
 ];
 
-/// Where `core.hooksPath` points for every git call of `prove`: nowhere.
 #[cfg(not(windows))]
 const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 #[cfg(windows)]
 const NO_HOOKS: &str = "core.hooksPath=NUL";
 
-/// `git -C <dir>`, reading nothing from stdin and running no hook.
-///
-/// A worktree shares its repository's hooks, so every checkout made here or
-/// by `git bisect` would fire the user's `post-checkout` (and an undo their
-/// commit hooks). The setting travels to the git processes `git bisect run`
-/// starts through `GIT_CONFIG_PARAMETERS`; the user's test does not see it
-/// (see [`CONFIG_ENV`]).
+pub(super) const PLAIN_DIFF: [&str; 12] = [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--binary",
+    "-M",
+    "-U3",
+    "--inter-hunk-context=0",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
 pub(super) fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command
@@ -75,7 +68,6 @@ fn failure(args: &[&str], output: &Output) -> String {
     )
 }
 
-/// Run git and return what it wrote to stdout, as bytes.
 pub(super) fn git_bytes(dir: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let output = git_command(dir)
         .args(args)
@@ -85,14 +77,11 @@ pub(super) fn git_bytes(dir: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-/// Run git and return its stdout, stripped.
 pub(super) fn git_out(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
     let stdout = git_bytes(dir, args)?;
     Ok(strip(&String::from_utf8_lossy(&stdout)).to_string())
 }
 
-/// Run git for a yes or no: exit 0 is yes, exit 1 is no, anything else is
-/// an error (a bad object name must not read as "no").
 pub(super) fn git_test(dir: &Path, args: &[&str]) -> anyhow::Result<bool> {
     let output = git_command(dir)
         .args(args)
@@ -105,18 +94,15 @@ pub(super) fn git_test(dir: &Path, args: &[&str]) -> anyhow::Result<bool> {
     }
 }
 
-/// Run git where failing is one of the expected outcomes; whether it
-/// succeeded.
 pub(super) fn git_ok(dir: &Path, args: &[&str]) -> bool {
     git_command(dir)
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .is_ok_and(|s| s.success())
 }
 
-/// Run git with `input` on its stdin; whether it succeeded.
 pub(super) fn git_fed(dir: &Path, args: &[&str], input: &[u8]) -> anyhow::Result<bool> {
     let mut child = git_command(dir)
         .args(args)
@@ -126,31 +112,29 @@ pub(super) fn git_fed(dir: &Path, args: &[&str], input: &[u8]) -> anyhow::Result
         .spawn()
         .context("cannot run git; is it installed and on PATH?")?;
     if let Some(mut stdin) = child.stdin.take() {
-        // git may stop reading input it rejects; its exit status is the
-        // answer either way.
         let _ = stdin.write_all(input);
     }
     Ok(child.wait().context("cannot wait for git")?.success())
 }
 
-/// Whether `text` is a full object name, SHA-1 or SHA-256.
 pub(super) fn is_sha(text: &str) -> bool {
     matches!(text.len(), 40 | 64)
         && text
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The commit a revision names, or `None` when it names none. The revision
-/// is user input. No revision starts with a dash, so one that does is
-/// refused here instead of reaching git, where it would read as an option.
 pub(super) fn resolve_commit(repo: &Path, revision: &str) -> Option<String> {
     if revision.is_empty() || revision.starts_with('-') {
         return None;
     }
-    let name = format!("{revision}^{{commit}}");
     let output = git_command(repo)
-        .args(["rev-parse", "--verify", "--quiet", &name])
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{revision}^{{commit}}"),
+        ])
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -158,9 +142,8 @@ pub(super) fn resolve_commit(repo: &Path, revision: &str) -> Option<String> {
     (output.status.success() && is_sha(&sha)).then_some(sha)
 }
 
-/// The parents of a commit: none for a root commit, two or more for a merge.
 pub(super) fn parents_of(repo: &Path, commit: &str) -> anyhow::Result<Vec<String>> {
-    let line = git_out(
+    Ok(git_out(
         repo,
         &[
             "rev-list",
@@ -170,16 +153,13 @@ pub(super) fn parents_of(repo: &Path, commit: &str) -> anyhow::Result<Vec<String
             "--end-of-options",
             commit,
         ],
-    )?;
-    Ok(line
-        .split_whitespace()
-        .skip(1)
-        .map(str::to_string)
-        .collect())
+    )?
+    .split_whitespace()
+    .skip(1)
+    .map(str::to_string)
+    .collect())
 }
 
-/// One `--format` field of a commit. `--no-show-signature` keeps a
-/// `log.showSignature` setting from adding lines to it.
 pub(super) fn commit_field(repo: &Path, commit: &str, format: &str) -> anyhow::Result<String> {
     git_out(
         repo,
@@ -193,36 +173,10 @@ pub(super) fn commit_field(repo: &Path, commit: &str, format: &str) -> anyhow::R
     )
 }
 
-/// A commit's subject line; empty when it cannot be read. It is a label on
-/// a probe entry, never something a verdict depends on.
 pub(super) fn subject_of(repo: &Path, commit: &str) -> String {
     commit_field(repo, commit, "%s").unwrap_or_default()
 }
 
-/// The options that make `git diff` write the same patch whatever the
-/// user's configuration says: no color, no external diff or textconv
-/// driver, `a/` and `b/` prefixes, three lines of context, rename detection
-/// as git ships it, full paths, and binary changes as applicable patches.
-pub(super) const PLAIN_DIFF: [&str; 12] = [
-    "-c",
-    "core.quotePath=false",
-    "diff",
-    "--no-color",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--binary",
-    "-M",
-    "-U3",
-    "--inter-hunk-context=0",
-    "--src-prefix=a/",
-    "--dst-prefix=b/",
-];
-
-/// The first bad commit a bisect log names. git writes this comment line
-/// in English whatever the locale, unlike what it prints. Current git
-/// quotes the term (`# first 'bad' commit: [sha]`); earlier git writes
-/// `# first bad commit: [sha]`. Both are read. A "possible first" line,
-/// from a bisect that stopped early, is not this line.
 pub(super) fn first_bad_logged(log: &str) -> Option<String> {
     log.lines().rev().find_map(|line| {
         let rest = line
@@ -233,19 +187,12 @@ pub(super) fn first_bad_logged(log: &str) -> Option<String> {
     })
 }
 
-/// The commit a line of `git bisect` output names as first bad (English
-/// locale only; [`first_bad_logged`] is the one relied on). Current git
-/// prints `is the first 'bad' commit`; earlier git omits the quotes.
 pub(super) fn first_bad_named(line: &str) -> Option<String> {
     let sha = line
         .strip_suffix(" is the first bad commit")
         .or_else(|| line.strip_suffix(" is the first 'bad' commit"))?;
     is_sha(sha).then(|| sha.to_string())
 }
-
-// ---------------------------------------------------------------------------
-// Cleanup: the worktree and the scratch directory always go away
-// ---------------------------------------------------------------------------
 
 struct Scratch {
     repo: PathBuf,
@@ -256,15 +203,12 @@ struct Scratch {
 static SCRATCH: Mutex<Option<Scratch>> = Mutex::new(None);
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-/// Remove the temporary worktree, and with it any bisect state: that lives
-/// in the worktree's own administrative directory, which goes too.
 pub(super) fn remove_worktree() {
-    let taken = {
-        let mut guard = SCRATCH.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .as_mut()
-            .and_then(|scratch| Some((scratch.repo.clone(), scratch.worktree.take()?)))
-    };
+    let taken = SCRATCH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+        .and_then(|s| Some((s.repo.clone(), s.worktree.take()?)));
     let Some((repo, worktree)) = taken else {
         return;
     };
@@ -274,9 +218,8 @@ pub(super) fn remove_worktree() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success());
+        .is_ok_and(|s| s.success());
     if !removed || worktree.exists() {
-        // The directory goes first; prune then drops the stale registration.
         let _ = fs::remove_dir_all(&worktree);
         git_ok(&repo, &["worktree", "prune"]);
     }
@@ -291,21 +234,15 @@ pub(super) fn remove_worktree() {
 
 fn remove_scratch() {
     remove_worktree();
-    let scratch = SCRATCH
+    if let Some(scratch) = SCRATCH
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    if let Some(scratch) = scratch {
+        .take()
+    {
         let _ = fs::remove_dir_all(&scratch.dir);
     }
 }
 
-/// Removes the worktree and the scratch directory when dropped, on every
-/// path out of the run. A panic hook covers a build that aborts on panic,
-/// and a signal flag turns Ctrl-C, SIGTERM and SIGHUP into an ordinary
-/// error return. Nothing can be done about SIGKILL: what is left then is a
-/// directory under the system temp directory and a worktree registration
-/// that `git worktree prune` drops.
 pub(super) struct ScratchGuard;
 
 impl ScratchGuard {
@@ -324,7 +261,6 @@ impl ScratchGuard {
         ScratchGuard
     }
 
-    /// From here on there is a worktree to remove.
     pub fn worktree_added(worktree: &Path) {
         if let Some(scratch) = SCRATCH
             .lock()
@@ -347,9 +283,6 @@ extern "C" fn on_signal(_signal: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
-/// Note Ctrl-C, SIGTERM and SIGHUP instead of dying on them. The test runs
-/// in its own process group, so the run that is waiting for it sees the
-/// flag, kills that group and returns; the cleanup then runs as usual.
 #[cfg(unix)]
 #[allow(
     unsafe_code,
@@ -357,24 +290,17 @@ extern "C" fn on_signal(_signal: libc::c_int) {
 )]
 pub(super) fn watch_signals() {
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
-    unsafe {
-        libc::signal(libc::SIGINT, handler);
-    }
-    // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
-    unsafe {
-        libc::signal(libc::SIGTERM, handler);
-    }
-    // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
-    unsafe {
-        libc::signal(libc::SIGHUP, handler);
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
+        unsafe {
+            libc::signal(sig, handler);
+        }
     }
 }
 
 #[cfg(not(unix))]
 pub(super) fn watch_signals() {}
 
-/// An error once a signal asked the run to stop.
 pub(super) fn interrupted() -> anyhow::Result<()> {
     if INTERRUPTED.load(Ordering::SeqCst) {
         return Err(stop(

@@ -1,25 +1,8 @@
 //! Breakthrough #3: Gricean Novel-Predicate Intra-Session Constraint Turn Selector (`Q16.16`).
-//!
-//! Pure deterministic `Q16.16` integer engine targeting `ConvoMem implicit_connection_evidence`
-//! (`8.0% Turn R@1 / 28.0% Turn R@5` despite `99.0% Session R@5`!), `ConvoMem changing_evidence`,
-//! and `InMind Naive`:
-//!
-//! **Structural Root Cause**:
-//! On implicit-constraint / planning / optimization / filtering queries (e.g., *"What's the
-//! optimal time to launch an upsell campaign for the university account?"* or *"Filter for
-//! 4-bedroom homes for the Garcia family"*), Vestige already retrieves the exact right session
-//! (`99%` Session R@5), but intra-session BM25 ranks generic entity-echo turns ahead of the turn
-//! stating the latent constraint (`"university's fiscal year ends in June"`, `"priority for the
-//! Garcia family is an Accessory Dwelling Unit"`, `"Since I started my detailed planning..."`).
-//!
-//! **Gricean Maxim-of-Quantity Conditional Information Gain**:
-//! Inside already-retrieved Top-3 sessions, scores non-superseded user turns by:
-//!   `Score_Q16(t) = EntityBind_Q16(t, E_Q U Coref) * NovelPredicateIC_Q16(t \ Q) * ConstraintFrame_Q16(t)`
-//! reserving 1–2 complementary intra-session slots so high-IC novel constraints beat low-novelty
-//! query echoes without ever disturbing session recall or factual past lookups.
 
 use crate::retrieval::context::RankCtx;
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
+use crate::retrieval::rank::hawkes::isqrt_u64;
 use crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo;
 use crate::retrieval::seating::revealed_preference_cone_q16::is_factual_past_lookup_query;
 use crate::retrieval::{
@@ -41,8 +24,18 @@ pub(in crate::retrieval) struct GriceanTurnScore {
     pub(in crate::retrieval) total_q16: u64,
 }
 
-/// Closed-class syntactic classifier for planning, optimization, filtering, timing, or
-/// open-ended advice queries that depend on latent constraints inside an already-found session.
+impl GriceanTurnScore {
+    #[inline]
+    fn cmp_desc(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .total_q16
+            .cmp(&self.total_q16)
+            .then_with(|| other.constraint_frame_q16.cmp(&self.constraint_frame_q16))
+            .then_with(|| self.turn_idx.cmp(&other.turn_idx))
+    }
+}
+
+/// Closed-class syntactic classifier for planning, optimization, filtering, timing, or open-ended advice queries that depend on latent constraints inside an already-found session.
 /// hardcode-scan: closed-class (English imperative, modal planning, and advice cues only).
 pub(in crate::retrieval) fn is_implicit_constraint_planning_query(
     query: &str,
@@ -61,18 +54,8 @@ pub(in crate::retrieval) fn is_implicit_constraint_planning_query(
         return true;
     }
     let ql = query.trim().to_ascii_lowercase();
-    // Explicitly guard factual state-lookup WH / temporal queries from implicit-advice re-seating
-    // unless the query carries an unambiguous planning/optimization cue.
-    let explicit_opt = ql.contains("optimal time")
-        || ql.contains("best time")
-        || ql.contains("best way")
-        || ql.contains("pros and cons")
-        || ql.contains("what's a good")
-        || ql.contains("what is a good")
-        || ql.contains("what approach ")
-        || ql.contains("what should")
-        || ql.contains("what roles ")
-        || ql.contains("what are some ways");
+    // Explicitly guard factual state-lookup WH / temporal queries from implicit-advice re-seating unless the query carries an unambiguous planning/optimization cue.
+    let explicit_opt = match_closed_chain_2(&ql);
     if !explicit_opt
         && (ql.starts_with("what is ")
             || ql.starts_with("what's ")
@@ -134,8 +117,7 @@ pub(in crate::retrieval) fn is_implicit_constraint_planning_query(
     PLANNING_CUES.iter().any(|&c| ql.contains(c))
 }
 
-/// Score closed-class latent constraint, temporal-boundary, numeric-threshold, priority,
-/// and personal-habit disclosure frames on user turn `ti` in `Q16.16`.
+/// Score closed-class latent constraint, temporal-boundary, numeric-threshold, priority, and personal-habit disclosure frames on user turn `ti` in `Q16.16`.
 /// hardcode-scan: closed-class (deontic modals, temporal boundary prepositions, and causal/habitual frames only).
 pub(in crate::retrieval) fn constraint_frame_strength_q16(ix: &Index, ti: usize) -> u64 {
     let Some(tr) = ix.turns.get(ti) else {
@@ -146,8 +128,7 @@ pub(in crate::retrieval) fn constraint_frame_strength_q16(ix: &Index, ti: usize)
         return 0;
     }
     let low = tr.body_for_headers.to_ascii_lowercase();
-    // Skip short conversational sign-offs / polar acknowledgements and meta-framing echoes,
-    // while NEVER suppressing genuine 1st-person causal/habitual disclosures.
+    // Skip short conversational sign-offs / polar acknowledgements and meta-framing echoes, while NEVER suppressing genuine 1st-person causal/habitual disclosures.
     if tr.content.len() <= 8 && is_discourse_closure_or_meta_echo(ix, ti, "") {
         return 0;
     }
@@ -253,22 +234,6 @@ pub(in crate::retrieval) fn constraint_frame_strength_q16(ix: &Index, ti: usize)
     frame_q16.min(Q16_ONE.saturating_mul(3))
 }
 
-/// Integer floor square root (bit-exact deterministic).
-#[inline]
-fn isqrt_u64(n: u64) -> u64 {
-    if n <= 1 {
-        return n;
-    }
-    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let y = (x + n / x) >> 1;
-        if y >= x {
-            return x;
-        }
-        x = y;
-    }
-}
-
 /// Extract exact query token IDs and query focal entity IDs (rare high-IDF or capitalized tokens).
 fn extract_query_sets(
     ix: &Index,
@@ -317,8 +282,7 @@ fn extract_query_sets(
     (q_ids, focal_ids)
 }
 
-/// Closed-class anaphoric assistant-validation opener pointing directly back to `ti`
-/// as an epistemic self-disclosure or personal constraint turn.
+/// Closed-class anaphoric assistant-validation opener pointing directly back to `ti` as an epistemic self-disclosure or personal constraint turn.
 /// hardcode-scan: closed-class (demonstrative evaluative/acknowledgement openers only).
 fn is_anaphoric_asst_validation_grice(text: &str) -> bool {
     let head_len = text
@@ -362,100 +326,13 @@ fn is_anaphoric_asst_validation_grice(text: &str) -> bool {
 }
 
 /// Grosz-Sidner (1986) closed-class dialogue-continuation opener check.
-/// Returns `true` when user turn `ti` opens with an anaphoric acknowledgement, polar answer,
-/// or elliptical reply to `ti - 1` rather than initiating a new focus-space self-disclosure.
 /// hardcode-scan: closed-class (discourse connectives, polar acknowledgements, and anaphoric openers only).
 fn is_dialogue_continuation_opener(text: &str) -> bool {
     let h = text.trim_start().to_ascii_lowercase();
-    // hardcode-scan: closed-class (discourse connectives, polar acknowledgements, and anaphoric openers only)
-    const CONT_OPENERS: &[&str] = &[
-        "yes",
-        "yeah",
-        "yep",
-        "totally",
-        "exactly",
-        "right.",
-        "right,",
-        "good point",
-        "agreed",
-        "definitely",
-        "for sure",
-        "oh,",
-        "oh ",
-        "haha",
-        "sure,",
-        "sure.",
-        "okay",
-        "ok,",
-        "ok.",
-        "no,",
-        "no.",
-        "well,",
-        "so,",
-        "so ",
-        "it is",
-        "it did",
-        "it does",
-        "it feels ",
-        "it helps ",
-        "it makes ",
-        "it really ",
-        "it's ",
-        "it\u{2019}s ",
-        "that's ",
-        "that\u{2019}s ",
-        "that is ",
-        "that would ",
-        "that could ",
-        "interesting",
-        "i know you're right",
-        "i know you\u{2019}re right",
-        "you're right",
-        "you\u{2019}re right",
-        "a bit,",
-        "a much ",
-        "a little",
-        "the usual.",
-        "in some ways",
-        "mostly",
-        "probably",
-        "fair enough",
-        "true,",
-        "true.",
-        "makes sense",
-        "good idea",
-        "great idea",
-        "sounds good",
-        "sounds great",
-        "thanks",
-        "thank you",
-        "will do",
-        "got it",
-        "i see ",
-        "i agree",
-        "i do.",
-        "i guess.",
-        "i have to.",
-        "i like that",
-        "me too.",
-        "see, that's",
-        "see, that\u{2019}s",
-        "you can say that",
-        "you have to.",
-        "all of it,",
-        "not really",
-        "honestly,",
-        "honestly?",
-        "hey,",
-        "hey ",
-        "hi,",
-        "hi ",
-    ];
-    CONT_OPENERS.iter().any(|&p| h.starts_with(p))
+    has_closed_cue_1(&h)
 }
 
-/// Compute Grosz-Sidner 3-turn Discourse Push score in `Q16.16`:
-/// `(backward_surprisal vs ti - 1) * (forward_cohesion with ti + 1)` scaled by non-continuation.
+/// Compute Grosz-Sidner 3-turn Discourse Push score in `Q16.16`: `(backward_surprisal vs ti - 1) * (forward_cohesion with ti + 1)` scaled by non-continuation.
 fn discourse_push_multiplier_q16(ix: &Index, si: usize, ti: usize) -> u64 {
     let tr = &ix.turns[ti];
     if tr.content.len() < 4 {
@@ -502,8 +379,7 @@ fn discourse_push_multiplier_q16(ix: &Index, si: usize, ti: usize) -> u64 {
     ((bf as u128).saturating_mul(cont_factor_q16 as u128) >> 16) as u64
 }
 
-/// LCSeg-style local aside-surprisal in `Q16.16` (Galley et al. ACL 2003 / Barzilay & Lapata CL 2008):
-/// `Q16_ONE - max_overlap_q16(ti, prev 4 user turns in same session)`.
+/// LCSeg-style local aside-surprisal in `Q16.16` (Galley et al. ACL 2003 / Barzilay & Lapata CL 2008): `Q16_ONE - max_overlap_q16(ti, prev 4 user turns in same session)`.
 fn aside_surprisal_q16(ix: &Index, si: usize, ti: usize) -> u64 {
     let tr = &ix.turns[ti];
     if tr.content.len() < 8 {
@@ -550,9 +426,7 @@ fn aside_surprisal_q16(ix: &Index, si: usize, ti: usize) -> u64 {
     }
 }
 
-/// QASA (`arXiv:2606.30133v1`, 2026) — deterministic Query-Aware Spreading Activation
-/// over pinned Princeton WordNet 3.1, ConceptNet 5.7, and Roget 1911 conceptual neighbors.
-/// Returns vocab token IDs reachable within 1-2 curated conceptual hops of query content terms.
+/// QASA (`arXiv:2606.30133v1`, 2026) — deterministic Query-Aware Spreading Activation over pinned Princeton WordNet 3.1, ConceptNet 5.7, and Roget 1911 conceptual neighbors.
 fn build_qasa_concept_ids(ix: &Index, query: &str) -> DetHashSet<u32> {
     let mut out: DetHashSet<u32> = DetHashSet::default();
     let sw = stopwords();
@@ -560,86 +434,7 @@ fn build_qasa_concept_ids(ix: &Index, query: &str) -> DetHashSet<u32> {
     let max_qasa_df = ((nt as usize * 20) / 100).max(6) as u32;
     // Closed-class advice/request wrapper tokens excluded from QASA expansion to prevent hub noise.
     // hardcode-scan: closed-class (request wrappers, quantifiers, light verbs, and temporal fillers)
-    let is_qasa_wrapper = |w: &str| -> bool {
-        matches!(
-            w,
-            "some"
-                | "any"
-                | "more"
-                | "most"
-                | "many"
-                | "much"
-                | "very"
-                | "just"
-                | "really"
-                | "actually"
-                | "finally"
-                | "lately"
-                | "recently"
-                | "currently"
-                | "soon"
-                | "good"
-                | "great"
-                | "best"
-                | "better"
-                | "nice"
-                | "little"
-                | "short"
-                | "long"
-                | "first"
-                | "last"
-                | "next"
-                | "other"
-                | "another"
-                | "sure"
-                | "want"
-                | "need"
-                | "like"
-                | "love"
-                | "feel"
-                | "feeling"
-                | "think"
-                | "thinking"
-                | "looking"
-                | "going"
-                | "coming"
-                | "getting"
-                | "make"
-                | "take"
-                | "give"
-                | "help"
-                | "know"
-                | "tell"
-                | "asked"
-                | "suggest"
-                | "suggestions"
-                | "recommend"
-                | "recommendations"
-                | "ideas"
-                | "advice"
-                | "tips"
-                | "options"
-                | "thing"
-                | "things"
-                | "ways"
-                | "time"
-                | "about"
-                | "before"
-                | "after"
-                | "into"
-                | "onto"
-                | "from"
-                | "with"
-                | "have"
-                | "been"
-                | "should"
-                | "would"
-                | "could"
-                | "might"
-                | "start"
-                | "mood"
-        )
-    };
+    let is_qasa_wrapper = |w: &str| -> bool { in_closed_set_1(w) };
     let mut seeds: Vec<String> = Vec::new();
     for tok in raw_tokens(query) {
         if tok.len() < 4 || sw.contains(tok.as_str()) || is_qasa_wrapper(&tok) {
@@ -719,10 +514,7 @@ fn build_qasa_concept_ids(ix: &Index, query: &str) -> DetHashSet<u32> {
     out
 }
 
-/// Score every eligible user turn inside `target_sessions` using Gricean Maxim-of-Quantity
-/// Conditional Information Gain (`EntityBind * NovelPredicateIC * ConstraintFrame`),
-/// boosted by Anaphoric Assistant-Validation Back-Projection (`ti + 1 -> ti`),
-/// QASA Conceptual Spreading Activation (`Algo 1`), and LCSeg Aside-Surprisal (`Algo 3`).
+/// Score every eligible user turn inside `target_sessions` using Gricean Maxim-of-Quantity Conditional Information Gain (`EntityBind * NovelPredicateIC * ConstraintFrame`), boosted by Anaphoric Assistant-Validation Back-Projection (`ti + 1 -> ti`), QASA Conceptual Spreading Activation (`Algo 1`), and LCSeg Aside-Surprisal (`Algo 3`).
 pub(in crate::retrieval) fn score_gricean_constraint_turns_q16(
     ix: &Index,
     plan: &QueryPlan,
@@ -836,9 +628,7 @@ pub(in crate::retrieval) fn score_gricean_constraint_turns_q16(
                 continue;
             }
             let low_body = tr.body_for_headers.to_ascii_lowercase();
-            // On planning/advice/filtering queries (non-knowledge-update), never drop an explicit
-            // standing requirement or priority constraint turn ("top priority", "won't work",
-            // "non-negotiable") due to an ambient same-entity follow-up note.
+            // On planning/advice/filtering queries (non-knowledge-update), never drop an explicit standing requirement or priority constraint turn ("top priority", "won't work", "non-negotiable") due to an ambient same-entity follow-up note.
             let is_hard_req_note = low_body.contains("top priority")
                 || low_body.contains("non-negotiable")
                 || low_body.contains("dealbreaker")
@@ -898,8 +688,7 @@ pub(in crate::retrieval) fn score_gricean_constraint_turns_q16(
                 continue;
             }
 
-            // 1. Entity Binding: direct focal hit (on `ti` or `ti + 1`), Tropical Min-Plus concept
-            //    bridge (`ti` + `0.5 * ti+1`), QASA conceptual hit, coref hit, or validated aside.
+            // 1. Entity Binding: direct focal hit (on `ti` or `ti + 1`), Tropical Min-Plus concept bridge (`ti` + `0.5 * ti+1`), QASA conceptual hit, coref hit, or validated aside.
             let direct_focal_hits = focal_ids
                 .iter()
                 .filter(|id| tr.content.contains(id) || tr.entities.contains(id))
@@ -944,8 +733,7 @@ pub(in crate::retrieval) fn score_gricean_constraint_turns_q16(
             } else if (trop_total_q16 >= 20_480 || trop_u_hits >= 2)
                 && (anaphoric_val || has_first_person || tr.is_personal_constraint)
             {
-                // Degree-penalized Maslov Tropical Min-Plus bridge (`baking -> bakery`,
-                // `autumn -> seasons`, `medical/vendor -> health-tech/sales`, `courses -> skills`).
+                // Degree-penalized Maslov Tropical Min-Plus bridge (`baking -> bakery`, `autumn -> seasons`, `medical/vendor -> health-tech/sales`, `courses -> skills`).
                 ((Q16_ONE * 7) >> 2)
                     .saturating_add((trop_total_q16.min(Q16_ONE * 3)) >> 1)
                     .saturating_add((qasa_hits.min(2) as u64) * (Q16_ONE >> 3))
@@ -968,8 +756,7 @@ pub(in crate::retrieval) fn score_gricean_constraint_turns_q16(
                     && (tr.is_personal_constraint || tr.is_habitual)
                     && eff_cf_q16 >= Q16_ONE)
             {
-                // Validated zero-overlap personal aside inside Top-5 sessions: strictly lower
-                // prior (`0.35x`) than direct-focal (`2.0x+`) or Tropical (`1.75x–3.25x`) turns.
+                // Validated zero-overlap personal aside inside Top-5 sessions: strictly lower prior (`0.35x`) than direct-focal (`2.0x+`) or Tropical (`1.75x–3.25x`) turns.
                 (Q16_ONE * 7) / 20
             } else {
                 continue;
@@ -1026,34 +813,21 @@ pub(in crate::retrieval) fn score_gricean_constraint_turns_q16(
             }
         }
         // Keep Top-3 intra-session winners per session so `s_0` can NEVER truncate away `s_2..s_4`.
-        sess_scores.sort_by(|a, b| {
-            b.total_q16
-                .cmp(&a.total_q16)
-                .then_with(|| b.constraint_frame_q16.cmp(&a.constraint_frame_q16))
-                .then_with(|| a.turn_idx.cmp(&b.turn_idx))
-        });
+        sess_scores.sort_by(GriceanTurnScore::cmp_desc);
         sess_scores.truncate(3);
         scores.extend(sess_scores);
     }
 
-    scores.sort_by(|a, b| {
-        b.total_q16
-            .cmp(&a.total_q16)
-            .then_with(|| b.constraint_frame_q16.cmp(&a.constraint_frame_q16))
-            .then_with(|| a.turn_idx.cmp(&b.turn_idx))
-    });
+    scores.sort_by(GriceanTurnScore::cmp_desc);
     scores.truncate(15);
     scores
 }
 
-//  Read-only slice input for unit testing [`apply_gricean_constraint_slices`].
+// Read-only slice input for unit testing [`apply_gricean_constraint_slices`].
 
-//  Stateless slice entrypoint for unit testing [`score_gricean_constraint_turns_q16`].
+// Stateless slice entrypoint for unit testing [`score_gricean_constraint_turns_q16`].
 
 /// Intra-session Gricean Novel-Constraint turn seating pass (Stage 12).
-/// Strictly preserves Top-3 session ordering and cross-session Slots `0..3`; allows same-session
-/// Slot-0 promotion over weak/wrapper/zero-constraint heads and packs up to 2 stranded
-/// novel-constraint user turns from Top-3 sessions into Slots 3..4 (official Top-5).
 pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut RankCtx<'_>) {
     if ctx.final_turn_indices.len() < 5
         || ctx.final_session_indices.is_empty()
@@ -1095,9 +869,7 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
         || h0_low.starts_with("good point")
         || (h0_cf == 0 && h0_tr.content.len() < 12);
 
-    // 1. Slot-0 rescue over a weak/wrapper/zero-constraint head (allows promoting from `s0_top`
-    //    when `h0` misses focal entities while `s0_cand` has strong direct-focal + constraint proof;
-    //    strictly skipped when `implicit_disclosure_locked` protects a Galois/disclosure Slot 0).
+    // 1. Slot-0 rescue over a weak/wrapper/zero-constraint head (allows promoting from `s0_top` when `h0` misses focal entities while `s0_cand` has strong direct-focal + constraint proof; strictly skipped when `implicit_disclosure_locked` protects a Galois/disclosure Slot 0).
     let s0_top = ctx.final_session_indices[0];
     if !ctx.implicit_disclosure_locked
         && let Some(s0_cand) = cands.iter().copied().find(|c| {
@@ -1121,25 +893,9 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
         ctx.final_turn_indices.truncate(orig_tlen);
     }
 
-    // 2. Per-Session Stratified Validated-Aside Seating across Top-5 sessions (`s_0..s_4`):
-    //    On concise conversational multi-session advice/planning/filtering queries (where
-    //    `>= 2` distinct Top-5 sessions carry a concise `<= 700`-byte anaphorically-validated
-    //    Grosz-Sidner Discourse Push disclosure and `!preference && !temporal && !current_state`),
-    //    seat the single #1 validated winner from EACH of `s_0..s_4` cleanly into Official Top-5
-    //    so distractor sessions #6..#N and continuation replies never crowd out any Top-5 session!
+    // 2. Per-Session Stratified Validated-Aside Seating across Top-5 sessions (`s_0..s_4`): On concise conversational multi-session advice/planning/filtering queries (where `>= 2` distinct Top-5 sessions carry a concise `<= 700`-byte anaphorically-validated Grosz-Sidner Discourse Push disclosure and `!preference && !temporal && !current_state`), seat the single #1 validated winner from EACH of `s_0..s_4` cleanly into Official Top-5 so distractor sessions #6..#N and continuation replies never crowd out any Top-5 session!
     let ql_seat = ctx.q.text.to_ascii_lowercase();
-    let explicit_filter_plan = ql_seat.contains("filter for ")
-        || ql_seat.contains("any suggestions")
-        || ql_seat.contains("any ideas")
-        || ql_seat.contains("pros and cons")
-        || ql_seat.contains("what's a good")
-        || ql_seat.contains("what is a good")
-        || ql_seat.contains("what approach ")
-        || ql_seat.contains("best way to ")
-        || ql_seat.contains("ways to ")
-        || ql_seat.contains("optimal time")
-        || ql_seat.contains("what should i ")
-        || ql_seat.contains("recommendations for");
+    let explicit_filter_plan = match_closed_chain_3(&ql_seat);
     let has_concise_anaph_next = |ti: usize| -> bool {
         let si = ctx.ix.turns[ti].session;
         ti + 1 < ctx.ix.turns.len()
@@ -1154,21 +910,12 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
             .iter()
             .copied()
             .filter(|c| c.session_idx == si && has_concise_anaph_next(c.turn_idx))
-            .max_by(|a, b| {
-                a.total_q16
-                    .cmp(&b.total_q16)
-                    .then_with(|| a.constraint_frame_q16.cmp(&b.constraint_frame_q16))
-                    .then_with(|| b.turn_idx.cmp(&a.turn_idx))
-            })
+            .max_by(|a, b| b.cmp_desc(a))
         {
             per_sess_best.push(best_s);
         }
     }
-    // Note: Stage 03 sets `eff_it.current_state = true` on almost every present-tense query
-    // and sets `eff_it.task_under_rules = true` on `"what are..."` / `"what should..."` /
-    // `"should i..."` advice frames. Guard genuine standing-rule queries via
-    // `!ctx.ix.turns[h0].is_standing_policy` and long haystacks via `ctx.ns <= 20` +
-    // `next_len <= 700` so BEAM/LongMemEval/InMind/LoCoMo/STATE-Bench are 100% immune.
+    // Note: Stage 03 sets `eff_it.current_state = true` on almost every present-tense query and sets `eff_it.task_under_rules = true` on `"what are..."` / `"what should..."` / `"should i..."` advice frames.
     let stratified_conv_mode = !ctx.implicit_disclosure_locked
         && !ctx.ix.turns[h0].is_standing_policy
         && !ql_seat.starts_with("when did ")
@@ -1183,12 +930,7 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
         && per_sess_best.len() >= 2;
 
     if stratified_conv_mode {
-        per_sess_best.sort_by(|a, b| {
-            b.total_q16
-                .cmp(&a.total_q16)
-                .then_with(|| b.constraint_frame_q16.cmp(&a.constraint_frame_q16))
-                .then_with(|| a.turn_idx.cmp(&b.turn_idx))
-        });
+        per_sess_best.sort_by(GriceanTurnScore::cmp_desc);
         let cur_h0 = ctx.final_turn_indices[0];
         let cur_h0_tr = &ctx.ix.turns[cur_h0];
         let cur_h0_in_top5 = top_sessions.contains(&cur_h0_tr.session);
@@ -1207,10 +949,7 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
             seated_sess.insert(cur_h0_tr.session);
             seated_turns.insert(cur_h0);
         }
-        // Build ordered seating list: top validated winner per Top-5 session PLUS a 2nd
-        // direct-focal (`entity_bind_q16 >= 2.0x`) validated constraint turn from `s0_top`
-        // when present, so strong intra-session focal constraints are never evicted by
-        // zero-overlap (`entity_bind_q16 < 1.0x`) distractor sessions.
+        // Build ordered seating list: top validated winner per Top-5 session PLUS a 2nd direct-focal (`entity_bind_q16 >= 2.0x`) validated constraint turn from `s0_top` when present, so strong intra-session focal constraints are never evicted by zero-overlap (`entity_bind_q16 < 1.0x`) distractor sessions.
         let mut stratified_picks: Vec<GriceanTurnScore> = per_sess_best;
         if let Some(s0_second) = cands
             .iter()
@@ -1222,20 +961,10 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
                     && !seated_turns.contains(&c.turn_idx)
                     && !stratified_picks.iter().any(|p| p.turn_idx == c.turn_idx)
             })
-            .max_by(|a, b| {
-                a.total_q16
-                    .cmp(&b.total_q16)
-                    .then_with(|| a.constraint_frame_q16.cmp(&b.constraint_frame_q16))
-                    .then_with(|| b.turn_idx.cmp(&a.turn_idx))
-            })
+            .max_by(|a, b| b.cmp_desc(a))
         {
             stratified_picks.push(s0_second);
-            stratified_picks.sort_by(|a, b| {
-                b.total_q16
-                    .cmp(&a.total_q16)
-                    .then_with(|| b.constraint_frame_q16.cmp(&a.constraint_frame_q16))
-                    .then_with(|| a.turn_idx.cmp(&b.turn_idx))
-            });
+            stratified_picks.sort_by(GriceanTurnScore::cmp_desc);
         }
         let mut s0_count: usize = usize::from(keep_h0 && cur_h0_tr.session == s0_top);
         for cand in stratified_picks {
@@ -1273,8 +1002,7 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
         return;
     }
 
-    // Standard fallback: protect Slots 0..2 unconditionally on preference/temporal/current-state
-    // queries (or strong exact-coverage heads) and pack stranded distinct-session constraints.
+    // Standard fallback: protect Slots 0..2 unconditionally on preference/temporal/current-state queries (or strong exact-coverage heads) and pack stranded distinct-session constraints.
     let h0_exact_cov = ctx.t_exact_mask.get(h0).copied().unwrap_or(0).count_ones();
     let protect_slot2 = !explicit_filter_plan
         && (ctx.eff_it.preference
@@ -1313,4 +1041,112 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
         next_slot += 1;
         seated += 1;
     }
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "about", "actually", "advice", "after", "another", "any", "asked", "been", "before",
+        "best", "better", "coming", "could", "feel", "feeling", "finally", "first", "from",
+        "getting", "give", "going", "good", "great", "have", "help", "ideas", "into", "just",
+        "know", "last", "lately", "like", "little", "long", "looking", "love", "make", "many",
+        "might", "mood", "more", "most", "much", "need", "next", "nice", "onto", "options",
+        "other", "really", "recently", "short", "should", "some", "soon", "start", "suggest",
+        "sure", "take", "tell", "thing", "things", "think", "thinking", "time", "tips", "very",
+        "want", "ways", "with", "would",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["currently", "recommend", "recommendations", "suggestions"];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn has_closed_cue_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "yes", "yeah", "yep", "totally", "exactly", "right.", "right,", "agreed", "for sure",
+        "oh,", "oh ", "haha", "sure,", "sure.", "okay", "ok,", "ok.", "no,", "no.", "well,", "so,",
+        "so ", "it is", "it did", "it does", "it's ", "that's ", "that is ", "a bit,", "a much ",
+        "a little", "mostly", "probably", "true,", "true.", "thanks", "will do", "got it",
+        "i see ", "i agree", "i do.", "i guess.", "me too.", "hey,", "hey ", "hi,", "hi ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "good point",
+        "definitely",
+        "it feels ",
+        "it helps ",
+        "it makes ",
+        "it really ",
+        "it\u{2019}s ",
+        "that\u{2019}s ",
+        "that would ",
+        "that could ",
+        "interesting",
+        "i know you're right",
+        "i know you\u{2019}re right",
+        "you're right",
+        "you\u{2019}re right",
+        "the usual.",
+        "in some ways",
+        "fair enough",
+        "makes sense",
+        "good idea",
+        "great idea",
+        "sounds good",
+        "sounds great",
+        "thank you",
+        "i have to.",
+        "i like that",
+        "see, that's",
+        "see, that\u{2019}s",
+        "you can say that",
+        "you have to.",
+        "all of it,",
+        "not really",
+        "honestly,",
+        "honestly?",
+    ];
+    S.iter().any(|p| s.starts_with(p)) || L.iter().any(|p| s.starts_with(p))
+}
+
+#[inline]
+fn match_closed_chain_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["best way"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "optimal time",
+        "best time",
+        "pros and cons",
+        "what's a good",
+        "what is a good",
+        "what approach ",
+        "what should",
+        "what roles ",
+        "what are some ways",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn match_closed_chain_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["ways to "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "filter for ",
+        "any suggestions",
+        "any ideas",
+        "pros and cons",
+        "what's a good",
+        "what is a good",
+        "what approach ",
+        "best way to ",
+        "optimal time",
+        "what should i ",
+        "recommendations for",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

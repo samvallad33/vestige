@@ -1,9 +1,4 @@
 //! Full-store, agent-facing memory hygiene statistics.
-//!
-//! Aggregates the metadata-only snapshot supplied by `vestige-core`. Aggregate
-//! counts always cover every stored row in the selected scope, including rows
-//! outside their validity window and superseded rows. Only the two detail lists
-//! are bounded.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,34 +13,14 @@ use vestige_core::{
 const DEFAULT_DETAIL_LIMIT: usize = 50;
 const MAX_DETAIL_LIMIT: usize = 200;
 const TAG_AUDIT_WINDOW: usize = 50;
-/// The byTag aggregate is bounded to the top entries by count so a store with
-/// tens of thousands of distinct tags cannot blow the 200k payload cap and
-/// clip the entire stats JSON mid-document.
 const MAX_TAG_COUNT_ENTRIES: usize = 200;
 
-#[derive(Debug, Clone)]
-struct TagAuditSummary {
-    operation_id: String,
-    operation_type: String,
-    status: String,
-    reason: Option<String>,
-    affected_count: usize,
-    created_at: String,
-    reverted_at: Option<String>,
-    scope: Option<String>,
-    all_scopes: bool,
-    source_tags: Vec<String>,
-    target_tag: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 struct TagAuditWindow {
-    operations: Vec<TagAuditSummary>,
+    operations: Vec<Value>,
     scanned_operations: usize,
     truncated: bool,
 }
 
-/// Return complete hygiene aggregates and bounded diagnostic lists.
 #[allow(
     clippy::unused_async,
     reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
@@ -53,8 +28,14 @@ struct TagAuditWindow {
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args = args.unwrap_or_else(|| json!({}));
     let limit = parse_limit(&args)?;
-    let all_scopes = parse_bool(&args, "all_scopes")?.unwrap_or(false);
-    let requested_scope = parse_string(&args, "scope")?.map(str::trim);
+    let all_scopes = match args.get("all_scopes") {
+        Some(v) => v.as_bool().ok_or("all_scopes must be a boolean")?,
+        None => false,
+    };
+    let requested_scope = match args.get("scope") {
+        Some(v) => Some(v.as_str().ok_or("scope must be a string")?.trim()),
+        None => None,
+    };
     let selected_scope = if all_scopes {
         None
     } else {
@@ -82,9 +63,7 @@ fn parse_limit(args: &Value) -> Result<usize, String> {
     let Some(value) = args.get("limit") else {
         return Ok(DEFAULT_DETAIL_LIMIT);
     };
-    let Some(limit) = value.as_u64() else {
-        return Err("limit must be a positive integer".to_string());
-    };
+    let limit = value.as_u64().ok_or("limit must be a positive integer")?;
     if limit == 0 {
         return Err("limit must be at least 1".to_string());
     }
@@ -93,32 +72,10 @@ fn parse_limit(args: &Value) -> Result<usize, String> {
         .min(MAX_DETAIL_LIMIT))
 }
 
-fn parse_bool(args: &Value, field: &str) -> Result<Option<bool>, String> {
-    match args.get(field) {
-        Some(value) => value
-            .as_bool()
-            .map(Some)
-            .ok_or_else(|| format!("{field} must be a boolean")),
-        None => Ok(None),
-    }
-}
-
-fn parse_string<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, String> {
-    match args.get(field) {
-        Some(value) => value
-            .as_str()
-            .map(Some)
-            .ok_or_else(|| format!("{field} must be a string")),
-        None => Ok(None),
-    }
-}
-
 fn load_tag_audit(
     storage: &Arc<Storage>,
     selected_scope: Option<&str>,
 ) -> Result<TagAuditWindow, String> {
-    // Read tag operations directly (rather than filtering a general reflog
-    // window) so unrelated merge activity cannot bury durable tag audits.
     let mut reflog = storage
         .list_tag_operations(TAG_AUDIT_WINDOW + 1, selected_scope)
         .map_err(|error| format!("Failed to read tag-operation audit log: {error}"))?;
@@ -127,50 +84,30 @@ fn load_tag_audit(
     let scanned_operations = reflog.len();
     let operations = reflog
         .into_iter()
-        .map(|operation| {
-            let source_tags = operation
-                .signals
-                .as_ref()
-                .and_then(|signals| signals.get("sourceTags"))
+        .map(|op| {
+            let sig = op.signals.as_ref();
+            let source_tags: Vec<String> = sig
+                .and_then(|s| s.get("sourceTags"))
                 .and_then(Value::as_array)
-                .map_or_default(|values| {
-                    values
-                        .iter()
+                .map_or_default(|vals| {
+                    vals.iter()
                         .filter_map(Value::as_str)
                         .map(str::to_string)
                         .collect()
                 });
-            let target_tag = operation
-                .signals
-                .as_ref()
-                .and_then(|signals| signals.get("targetTag"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let scope = operation
-                .signals
-                .as_ref()
-                .and_then(|signals| signals.get("scope"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let all_scopes = operation
-                .signals
-                .as_ref()
-                .and_then(|signals| signals.get("allScopes"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            TagAuditSummary {
-                operation_id: operation.id,
-                operation_type: operation.op_type,
-                status: operation.status,
-                reason: operation.reason,
-                affected_count: operation.affected_ids.len(),
-                created_at: operation.created_at,
-                reverted_at: operation.reverted_at,
-                scope,
-                all_scopes,
-                source_tags,
-                target_tag,
-            }
+            json!({
+                "operationId": op.id,
+                "operationType": op.op_type,
+                "status": op.status,
+                "reason": op.reason,
+                "affectedCount": op.affected_ids.len(),
+                "createdAt": op.created_at,
+                "revertedAt": op.reverted_at,
+                "scope": sig.and_then(|s| s.get("scope")).and_then(Value::as_str),
+                "allScopes": sig.and_then(|s| s.get("allScopes")).and_then(Value::as_bool).unwrap_or(false),
+                "sourceTags": source_tags,
+                "targetTag": sig.and_then(|s| s.get("targetTag")).and_then(Value::as_str),
+            })
         })
         .collect();
 
@@ -181,6 +118,10 @@ fn load_tag_audit(
     })
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "takes ownership of computed audit window"
+)]
 fn build_response(
     snapshot: HygieneSnapshot,
     selected_scope: Option<&str>,
@@ -188,15 +129,30 @@ fn build_response(
     now: DateTime<Utc>,
     tag_audit: TagAuditWindow,
 ) -> Value {
-    // Example entity IDs for the recommended actions below. Counts say how
-    // many; these say WHICH, so an agent can act without re-scanning.
     const ACTION_ID_LIMIT: usize = 5;
     let nodes = snapshot.nodes;
     let total = nodes.len();
     let mut type_counts = BTreeMap::<String, usize>::new();
     let mut tag_counts = BTreeMap::<String, usize>::new();
-    let mut age_counts = age_buckets();
-    let mut retention_counts = retention_buckets();
+    let mut age_counts: BTreeMap<&'static str, usize> =
+        ["0-7d", "8-30d", "31-90d", "91-180d", "181d+", "futureDated"]
+            .into_iter()
+            .map(|b| (b, 0))
+            .collect();
+    let mut retention_counts: BTreeMap<&'static str, usize> = [
+        "below0",
+        "0-20%",
+        ">20-40%",
+        ">40-60%",
+        ">60-80%",
+        ">80-100%",
+        "above100%",
+        "nonFinite",
+    ]
+    .into_iter()
+    .map(|b| (b, 0))
+    .collect();
+
     let mut untagged = 0usize;
     let mut within_validity_window = 0usize;
     let mut not_yet_valid = 0usize;
@@ -209,12 +165,9 @@ fn build_response(
 
     for node in &nodes {
         *type_counts.entry(node.node_type.clone()).or_default() += 1;
-
         if node.tags.is_empty() {
             untagged += 1;
         }
-        // A count means "memories carrying this exact tag", not raw duplicate
-        // array entries in a malformed legacy row.
         for tag in &node.tags {
             *tag_counts.entry(tag.clone()).or_default() += 1;
         }
@@ -237,8 +190,7 @@ fn build_response(
             *count += 1;
         }
 
-        let retention_bucket = retention_bucket(node.retention_strength);
-        if let Some(count) = retention_counts.get_mut(retention_bucket) {
+        if let Some(count) = retention_counts.get_mut(retention_bucket(node.retention_strength)) {
             *count += 1;
         }
         if node.retention_strength <= 0.2 && low_retention_ids.len() < ACTION_ID_LIMIT {
@@ -271,11 +223,11 @@ fn build_response(
     }
 
     let mut never_accessed: Vec<&HygieneNodeSummary> =
-        nodes.iter().filter(|node| node.never_accessed).collect();
-    never_accessed.sort_by(|left, right| {
-        left.created_at
-            .cmp(&right.created_at)
-            .then_with(|| left.id.cmp(&right.id))
+        nodes.iter().filter(|n| n.never_accessed).collect();
+    never_accessed.sort_by(|l, r| {
+        l.created_at
+            .cmp(&r.created_at)
+            .then_with(|| l.id.cmp(&r.id))
     });
     let never_accessed_total = never_accessed.len();
     let never_accessed_items: Vec<Value> = never_accessed
@@ -284,71 +236,42 @@ fn build_response(
         .map(detail_item)
         .collect();
 
-    // Memories created before the retained access-log window with zero
-    // durable counters: their access history was pruned, so they are
-    // reported separately, never claimed as never-accessed.
     let mut access_unknown: Vec<&HygieneNodeSummary> =
-        nodes.iter().filter(|node| node.access_unknown).collect();
-    access_unknown.sort_by(|left, right| {
-        left.created_at
-            .cmp(&right.created_at)
-            .then_with(|| left.id.cmp(&right.id))
+        nodes.iter().filter(|n| n.access_unknown).collect();
+    access_unknown.sort_by(|l, r| {
+        l.created_at
+            .cmp(&r.created_at)
+            .then_with(|| l.id.cmp(&r.id))
     });
     let access_unknown_total = access_unknown.len();
     let access_unknown_ids: Vec<&str> = access_unknown
         .into_iter()
         .take(limit)
-        .map(|node| node.id.as_str())
+        .map(|n| n.id.as_str())
         .collect();
 
     let mut largest: Vec<&HygieneNodeSummary> = nodes.iter().collect();
-    largest.sort_by(|left, right| {
-        right
-            .content_bytes
-            .cmp(&left.content_bytes)
-            .then_with(|| left.id.cmp(&right.id))
+    largest.sort_by(|l, r| {
+        r.content_bytes
+            .cmp(&l.content_bytes)
+            .then_with(|| l.id.cmp(&r.id))
     });
     let largest_items: Vec<Value> = largest.into_iter().take(limit).map(detail_item).collect();
 
-    // Bound byTag to the top entries by count (ties broken by tag name asc)
-    // so an unbounded tag vocabulary cannot clip the whole stats payload.
     let distinct_tag_total = tag_counts.len();
     let by_tag_truncated = distinct_tag_total > MAX_TAG_COUNT_ENTRIES;
     let tag_counts = if by_tag_truncated {
         let mut ranked: Vec<(String, usize)> = tag_counts.into_iter().collect();
-        ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        ranked.sort_by(|l, r| r.1.cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
         ranked.truncate(MAX_TAG_COUNT_ENTRIES);
-        ranked.into_iter().collect::<BTreeMap<String, usize>>()
+        ranked.into_iter().collect()
     } else {
         tag_counts
     };
 
-    let tag_operations: Vec<Value> = tag_audit
-        .operations
-        .into_iter()
-        .map(|operation| {
-            json!({
-                "operationId": operation.operation_id,
-                "operationType": operation.operation_type,
-                "status": operation.status,
-                "reason": operation.reason,
-                "affectedCount": operation.affected_count,
-                "createdAt": operation.created_at,
-                "revertedAt": operation.reverted_at,
-                "scope": operation.scope,
-                "allScopes": operation.all_scopes,
-                "sourceTags": operation.source_tags,
-                "targetTag": operation.target_tag,
-            })
-        })
-        .collect();
-
-    // Actionable recommendations (upgrade/memory-status): every entry pairs a
-    // hygiene count with the entity IDs to act on and a concrete next action
-    // against an existing advertised tool. Only non-zero problems appear.
     let mut recommended_actions: Vec<Value> = Vec::new();
-    {
-        let mut push_action = |code: &str, count: usize, detail: &str, tool: &str, args: Value| {
+    let mut push_action = |code: &str, count: usize, detail: &str, tool: &str, args: Value| {
+        if count > 0 {
             recommended_actions.push(json!({
                 "code": code,
                 "count": count,
@@ -356,72 +279,60 @@ fn build_response(
                 "tool": tool,
                 "args": args,
             }));
-        };
-        if expired > 0 {
-            push_action(
-                "expired_memories",
-                expired,
-                "Memories past their valid_until date remain stored; review and purge the ones with no audit value. Examples listed in memoryIds.",
-                "purge",
-                json!({ "exampleMemoryIds": expired_ids }),
-            );
         }
-        if superseded > 0 {
-            push_action(
-                "superseded_rows",
-                superseded,
-                "Superseded rows are kept intentionally for audit and undo; purge individual ids only when their history no longer matters. Examples listed in memoryIds.",
-                "purge",
-                json!({ "exampleMemoryIds": superseded_ids }),
-            );
-        }
-        let low_retention = retention_counts.get("0-20%").copied().unwrap_or(0)
-            + retention_counts.get("below0").copied().unwrap_or(0);
-        if low_retention > 0 {
-            push_action(
-                "low_retention",
-                low_retention,
-                "Memories at or below 20% retention are decay candidates; run consolidation to replay and strengthen the ones still needed, or GC the rest. Examples listed in memoryIds.",
-                "maintain",
-                json!({ "action": "consolidate", "exampleMemoryIds": low_retention_ids }),
-            );
-        }
-        if untagged > 0 {
-            push_action(
-                "untagged_memories",
-                untagged,
-                "Untagged memories are invisible to tag filters; tag new memories at ingest, and use dedup tag actions to consolidate tag vocabulary.",
-                "smart_ingest",
-                json!({ "hint": "pass tags on future ingests; dedup tag_rename/tag_merge for existing vocabulary" }),
-            );
-        }
-        if snapshot.malformed_tag_rows > 0 {
-            push_action(
-                "malformed_tag_rows",
-                snapshot.malformed_tag_rows,
-                "Rows with unparseable tags JSON are treated as untagged; inspect the listed ids and re-save them to repair the column.",
-                "memory",
-                json!({ "hint": "memory get the listed ids, then re-save with valid tags" }),
-            );
-        }
-        if never_accessed_total > 0 {
-            push_action(
-                "never_accessed",
-                never_accessed_total,
-                "Memories created inside the access-log window with zero retrievals; if they were predicted to matter, verify content and suppress or demote the dead weight. Examples in neverAccessed.memories.",
-                "suppress",
-                json!({ "hint": "review first; suppress is compounding and out of retrieval" }),
-            );
-        }
-    }
+    };
+    push_action(
+        "expired_memories",
+        expired,
+        "Memories past their valid_until date remain stored; review and purge the ones with no audit value. Examples listed in memoryIds.",
+        "purge",
+        json!({"exampleMemoryIds": expired_ids}),
+    );
+    push_action(
+        "superseded_rows",
+        superseded,
+        "Superseded rows are kept intentionally for audit and undo; purge individual ids only when their history no longer matters. Examples listed in memoryIds.",
+        "purge",
+        json!({"exampleMemoryIds": superseded_ids}),
+    );
+    let low_retention = retention_counts.get("0-20%").copied().unwrap_or(0)
+        + retention_counts.get("below0").copied().unwrap_or(0);
+    push_action(
+        "low_retention",
+        low_retention,
+        "Memories at or below 20% retention are decay candidates; run consolidation to replay and strengthen the ones still needed, or GC the rest. Examples listed in memoryIds.",
+        "maintain",
+        json!({"action": "consolidate", "exampleMemoryIds": low_retention_ids}),
+    );
+    push_action(
+        "untagged_memories",
+        untagged,
+        "Untagged memories are invisible to tag filters; tag new memories at ingest, and use dedup tag actions to consolidate tag vocabulary.",
+        "smart_ingest",
+        json!({"hint": "pass tags on future ingests; dedup tag_rename/tag_merge for existing vocabulary"}),
+    );
+    push_action(
+        "malformed_tag_rows",
+        snapshot.malformed_tag_rows,
+        "Rows with unparseable tags JSON are treated as untagged; inspect the listed ids and re-save them to repair the column.",
+        "memory",
+        json!({"hint": "memory get the listed ids, then re-save with valid tags"}),
+    );
+    push_action(
+        "never_accessed",
+        never_accessed_total,
+        "Memories created inside the access-log window with zero retrievals; if they were predicted to matter, verify content and suppress or demote the dead weight. Examples in neverAccessed.memories.",
+        "suppress",
+        json!({"hint": "review first; suppress is compounding and out of retrieval"}),
+    );
 
     json!({
         "success": true,
         "view": "stats",
         "computedAt": now.to_rfc3339(),
         "scope": match selected_scope {
-            Some(scope) => json!({ "mode": "single", "value": scope }),
-            None => json!({ "mode": "all" }),
+            Some(scope) => json!({"mode": "single", "value": scope}),
+            None => json!({"mode": "all"}),
         },
         "semantics": {
             "population": "Every stored knowledge_nodes row in the selected scope, including expired, not-yet-valid, invalid-bound, and superseded rows.",
@@ -433,11 +344,7 @@ fn build_response(
             "dataQuality": "malformedTagRows counts rows whose stored tags column is NULL or unparseable JSON (treated as untagged in aggregates); retentionDefaultedRows counts rows whose NULL retention_strength was reported at the schema default 1.0.",
             "contentSize": "UTF-8 bytes. Returned content is a bounded preview, never the full body. Blocking credential shapes are redacted without echoing the matched bytes."
         },
-        "population": {
-            "total": total,
-            "includesInvalid": true,
-            "includesSuperseded": true,
-        },
+        "population": {"total": total, "includesInvalid": true, "includesSuperseded": true},
         "counts": {
             "byMemoryType": type_counts,
             "byTag": tag_counts,
@@ -454,9 +361,7 @@ fn build_response(
             },
             "retentionDefaultedRows": snapshot.defaulted_retention_rows,
         },
-        "retentionDistribution": {
-            "buckets": retention_counts,
-        },
+        "retentionDistribution": {"buckets": retention_counts},
         "lifecycle": {
             "withinValidityWindow": within_validity_window,
             "notYetValid": not_yet_valid,
@@ -493,10 +398,10 @@ fn build_response(
             "source": "merge_operations memory reflog",
             "windowLimit": TAG_AUDIT_WINDOW,
             "scannedOperations": tag_audit.scanned_operations,
-            "returned": tag_operations.len(),
+            "returned": tag_audit.operations.len(),
             "truncated": tag_audit.truncated,
             "note": "Tag rename/merge operations are read directly from merge_operations so unrelated merge/supersede activity cannot bury them. Single-scope stats expose operations recorded for that exact scope plus every all-scopes operation (flagged allScopes=true), because an all-scopes mutation rewrote this scope's tags too; all-scopes stats expose every tag scope. A reverted operation remains visible with status and revertedAt.",
-            "operations": tag_operations,
+            "operations": tag_audit.operations,
         },
     })
 }
@@ -521,45 +426,24 @@ fn detail_item(node: &HygieneNodeSummary) -> Value {
     })
 }
 
-fn age_buckets() -> BTreeMap<&'static str, usize> {
-    ["0-7d", "8-30d", "31-90d", "91-180d", "181d+", "futureDated"]
-        .into_iter()
-        .map(|bucket| (bucket, 0))
-        .collect()
-}
-
-fn retention_buckets() -> BTreeMap<&'static str, usize> {
-    [
-        "below0",
-        "0-20%",
-        ">20-40%",
-        ">40-60%",
-        ">60-80%",
-        ">80-100%",
-        "above100%",
-        "nonFinite",
-    ]
-    .into_iter()
-    .map(|bucket| (bucket, 0))
-    .collect()
-}
-
 fn retention_bucket(value: f64) -> &'static str {
-    if !value.is_finite() {
-        "nonFinite"
-    } else if value < 0.0 {
-        "below0"
-    } else if value <= 0.2 {
-        "0-20%"
-    } else if value <= 0.4 {
-        ">20-40%"
-    } else if value <= 0.6 {
-        ">40-60%"
-    } else if value <= 0.8 {
-        ">60-80%"
-    } else if value <= 1.0 {
-        ">80-100%"
+    if value.is_finite() {
+        if value < 0.0 {
+            "below0"
+        } else if value <= 0.2 {
+            "0-20%"
+        } else if value <= 0.4 {
+            ">20-40%"
+        } else if value <= 0.6 {
+            ">40-60%"
+        } else if value <= 0.8 {
+            ">60-80%"
+        } else if value <= 1.0 {
+            ">80-100%"
+        } else {
+            "above100%"
+        }
     } else {
-        "above100%"
+        "nonFinite"
     }
 }

@@ -1,20 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Receipt-frame names the mesh fold does not expose.
-//!
-//! `bf561a07` folds per-writer store chains in the private
-//! `strata_store::mesh::fold_chains`. That function takes `ChainIn` values
-//! (`writer`, `FrameRecord`s, `admitted_to`) and returns `MeshProjection`
-//! (`digest`, `frontier`, `nodes`, `reinforcements`, `conflicts`,
-//! `review_counts`). It does not return `admitted_frames`, and a `strata::Frame`
-//! has no `lamport`, no `timestamp_ms`, and no per-frame signature.
-//!
-//! This module is the thin name alignment for those missing receipt types.
-//! `WriterId::did` is [`crate::did_key_from_ed25519_public_key`], the same
-//! multicodec `strata_store::writer_did` documents. `GENESIS_PREV_HASH` is the
-//! same 32 zero bytes as `strata::GENESIS_PREV_SEGMENT_HASH`.
-//! `fold_writer_chains` checks the ed25519 signature and the `prev_hash` link.
-//! It does not merge store effects and it does not compute a mesh digest.
+//! Signed writer provenance frame verification and per-writer hash-chain folding.
 
 use std::collections::BTreeMap;
 
@@ -23,21 +9,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::did_key_from_ed25519_public_key;
 
-/// Mesh hashes are `[u8; 32]`. This is the name the receipt code uses.
+/// 32-byte mesh digest type.
 pub type Hash32 = [u8; 32];
 
-/// 32 zero bytes, the same value as `strata::GENESIS_PREV_SEGMENT_HASH`.
-///
-/// A provenance chain's first frame uses this as `prev_hash`. Inside a Strata
-/// segment the first frame's `prev_frame_hash` is the segment header hash.
+/// Genesis predecessor hash (32 zero bytes).
 pub const GENESIS_PREV_HASH: Hash32 = [0u8; 32];
 
-/// Not `strata::payload_blake3`: that preimage is `kind || payload`.
 const PAYLOAD_DOMAIN: &[u8] = b"strata.provenance.payload.v1\0";
-/// Not `strata::frame_hash`: that preimage is the borsh frame wire.
 const FRAME_DOMAIN: &[u8] = b"strata.provenance.signed-frame.v1\0";
 
-/// 32-byte ed25519 verifying key of one writer.
+/// 32-byte Ed25519 verifying key of one writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct WriterId(pub [u8; 32]);
 
@@ -50,21 +31,18 @@ impl WriterId {
         &self.0
     }
 
-    /// `did:key` for this verifying key.
     pub fn did(self) -> String {
         did_key_from_ed25519_public_key(&self.0)
     }
 }
 
-/// Why `SignedWriterFrame::verify_cryptography` refused a frame.
+/// Cryptographic verification failure reason for [`SignedWriterFrame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameVerifyError {
     pub reason: &'static str,
 }
 
 /// One signed provenance frame.
-///
-/// Field names match the receipt drop. They are not `strata::Frame` fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedWriterFrame {
     pub writer_id: WriterId,
@@ -106,13 +84,12 @@ impl SignedWriterFrame {
     }
 
     pub fn verify_cryptography(&self) -> Result<(), FrameVerifyError> {
-        let payload_digest = Self::compute_payload_digest(&self.payload);
-        if payload_digest != self.payload_digest {
+        if Self::compute_payload_digest(&self.payload) != self.payload_digest {
             return Err(FrameVerifyError {
                 reason: "payload_digest",
             });
         }
-        let frame_digest = Self::compute_frame_digest(
+        let expected_frame = Self::compute_frame_digest(
             &self.writer_id,
             self.seq,
             self.lamport,
@@ -120,7 +97,7 @@ impl SignedWriterFrame {
             &self.prev_hash,
             &self.payload_digest,
         );
-        if frame_digest != self.frame_digest {
+        if expected_frame != self.frame_digest {
             return Err(FrameVerifyError {
                 reason: "frame_digest",
             });
@@ -136,19 +113,14 @@ impl SignedWriterFrame {
                 .map_err(|_| FrameVerifyError {
                     reason: "signature_len",
                 })?;
-        let signature = Signature::from_bytes(&sig_bytes);
-        key.verify(&self.frame_digest, &signature)
+        key.verify(&self.frame_digest, &Signature::from_bytes(&sig_bytes))
             .map_err(|_| FrameVerifyError {
                 reason: "signature",
             })
     }
 }
 
-/// A provenance frame the admission step refused.
-///
-/// Mesh equivocation stays `ImportReport.equivocation` on a diverging store
-/// prefix. This receipt is only a provenance frame that failed its signature
-/// or its `prev_hash` link, which `fold_chains` never sees.
+/// Refused provenance frame receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EquivocationReceipt {
     pub writer_id: WriterId,
@@ -157,9 +129,7 @@ pub struct EquivocationReceipt {
     pub reason: String,
 }
 
-/// Last admitted provenance frame for one writer.
-///
-/// `MeshProjection.frontier` is `did -> seq`. `writer_did` is that did.
+/// Last admitted provenance frame tip for one writer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriterChainTip {
     pub writer_id: WriterId,
@@ -168,7 +138,7 @@ pub struct WriterChainTip {
     pub frame_digest: Hash32,
 }
 
-/// Admission result. `admitted_frames` is the field the provenance tests read.
+/// Per-writer chain admission fold result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriterChainFold {
     pub admitted_frames: Vec<SignedWriterFrame>,
@@ -176,10 +146,7 @@ pub struct WriterChainFold {
     pub tips: Vec<WriterChainTip>,
 }
 
-/// Admit frames whose signature verifies and whose `prev_hash` extends the
-/// writer's admitted tip, in `seq` order. A frame that fails either check is
-/// an [`EquivocationReceipt`] and does not extend the tip, so a later frame
-/// whose `prev_hash` names it is not admitted.
+/// Admit frames whose signature verifies and whose `prev_hash` extends each writer's admitted tip.
 pub fn fold_writer_chains(frames: &[SignedWriterFrame]) -> WriterChainFold {
     let mut by_writer: BTreeMap<WriterId, Vec<&SignedWriterFrame>> = BTreeMap::new();
     for frame in frames {
@@ -192,7 +159,7 @@ pub fn fold_writer_chains(frames: &[SignedWriterFrame]) -> WriterChainFold {
 
     for (writer_id, mut group) in by_writer {
         group.sort_by_key(|frame| (frame.seq, frame.frame_digest));
-        let mut tip_hash: Option<Hash32> = None;
+        let mut tip_hash = GENESIS_PREV_HASH;
         let mut admitted_here = Vec::new();
         for frame in group {
             if let Err(err) = frame.verify_cryptography() {
@@ -204,11 +171,7 @@ pub fn fold_writer_chains(frames: &[SignedWriterFrame]) -> WriterChainFold {
                 });
                 continue;
             }
-            let linked = match tip_hash {
-                None => frame.prev_hash == GENESIS_PREV_HASH,
-                Some(prev) => frame.prev_hash == prev,
-            };
-            if !linked {
+            if frame.prev_hash != tip_hash {
                 equivocations.push(EquivocationReceipt {
                     writer_id,
                     seq: frame.seq,
@@ -218,7 +181,7 @@ pub fn fold_writer_chains(frames: &[SignedWriterFrame]) -> WriterChainFold {
                 continue;
             }
             admitted_here.push(frame.clone());
-            tip_hash = Some(frame.frame_digest);
+            tip_hash = frame.frame_digest;
         }
         if let Some(last) = admitted_here.last() {
             tips.push(WriterChainTip {
