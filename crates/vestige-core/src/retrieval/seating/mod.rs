@@ -38,3 +38,5 @@ pub(in crate::retrieval) use self::slot_promotions::*;
 pub(in crate::retrieval) use self::step11_wh_voter::*;
 pub(in crate::retrieval) use self::step15_comparative::*;
 pub(in crate::retrieval) use self::w2_standing_register::*;
+
+pub(in crate::retrieval) mod ruzzo_theil_q16;

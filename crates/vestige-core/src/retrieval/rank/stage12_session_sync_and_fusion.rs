@@ -5039,6 +5039,16 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         crate::retrieval::seating::mdl_pregroup_q16::apply_mdl_pregroup_pinpoint_q16(ctx);
         // Morse-Barcode Q16.16 (1D Elder-Rule Superlevel Persistent Homology Timeline Spine):
         crate::retrieval::rank::morse_barcode_q16::apply_morse_barcode_timeline_q16(ctx);
+        // Dilworth-Fulkerson Poset Minimum Chain Decomposition (DF-Poset-Q16):
+        crate::retrieval::rank::dilworth_poset_q16::apply_dilworth_poset_q16(ctx);
+        // Ruzzo-Tompa MSS + Karlin-Altschul + Theil T-Index Turn Pinpointer:
+        crate::retrieval::seating::ruzzo_theil_q16::apply_ruzzo_theil_pinpoint_q16(ctx);
+        // Matrix Profile VII Bidirectional Chains + Jain-Vazirani Anti-Recap Facility Location:
+        crate::retrieval::rank::beam_timeline_fl_q16::apply_beam_timeline_fl_q16(ctx);
+        // High-Order Hypergraph s-Walk + Method of Equal Shares (MES) Multi-Facet Slate:
+        crate::retrieval::fusion::hypergraph_mes_q16::apply_hypergraph_mes_q16(ctx);
+        // Ziv-Merhav SAM + Ince PID Synergy Gate + Local ITCC-Q16 Paraphrase Bridge:
+        crate::retrieval::fusion::itcc_zmsam_pid_q16::apply_itcc_zmsam_pid_q16(ctx);
         // Post-Submodular Causal Source-Attribution Snap: ensure Mode B / C distinct-session
         // cover never leaves assistant echo turns (`2k+1`) seated ahead of their substantive
         // originating user turns (`2k`) on user-attributed temporal/counting/update queries.

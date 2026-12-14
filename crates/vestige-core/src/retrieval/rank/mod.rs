@@ -1,5 +1,7 @@
 //! Stage 6: Straight-line 13-stage per-query ranking pipeline (`rank_one`).
 
+pub(in crate::retrieval) mod beam_timeline_fl_q16;
+pub(in crate::retrieval) mod dilworth_poset_q16;
 pub(in crate::retrieval) mod morse_barcode_q16;
 pub(in crate::retrieval) mod context;
 pub(in crate::retrieval) mod event_ordering;
