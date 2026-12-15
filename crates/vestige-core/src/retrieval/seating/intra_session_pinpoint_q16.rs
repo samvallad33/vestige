@@ -348,20 +348,44 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
             && trc.slot_entities_clean > tr0.slot_entities_clean
             && scc >= 0.60 * sc0;
 
-        // Witness 4: AckEcho / PureQuestion Rescue (±1 where t0 is wrong-speaker echo or pure question).
+        // Witness 4: AckEcho / Single-Queried-Speaker Role-Lock (±1 where t0 is wrong speaker or echo).
         let t0_is_echo = !is_assertive_edu(tr0) || (rcnt0 <= 1 && !sp0_matches_q && spc_matches_q);
-        let echo_rescue_win = (off == -1 || off == 1)
+        let speaker_role_lock_win = (off == -1 || off == 1)
+            && queried_sp.len() == 1
+            && !sp0_matches_q
+            && spc_matches_q
+            && exc >= ex0
+            && scc >= 0.55 * sc0;
+        let echo_rescue_win = ((off == -1 || off == 1)
             && t0_is_echo
             && spc_matches_q
             && exc >= ex0
-            && scc >= 0.50 * sc0;
+            && scc >= 0.50 * sc0)
+            || speaker_role_lock_win;
 
-        if forward_qap_win || forward_tycor_win || backward_hole_win || echo_rescue_win {
+        // Witness 5: Temporal Anchor Birth-Turn Ascent (-2 or -4 same speaker when t0 lacks a
+        // temporal anchor and earlier tc carries explicit calendar/relative TIMEX).
+        let temporal_birth_win = (eff_it.temporal || eff_it.sniper_when)
+            && (off == -2 || off == -4)
+            && same_sp
+            && !tr0.has_temporal
+            && tr0.resolved_timex.is_empty()
+            && (trc.has_temporal || !trc.resolved_timex.is_empty())
+            && exc.saturating_add(1) >= ex0
+            && scc >= 0.45 * sc0;
+
+        if forward_qap_win
+            || forward_tycor_win
+            || backward_hole_win
+            || echo_rescue_win
+            || temporal_birth_win
+        {
             let delta = (qudc - qud0)
                 .saturating_add(tyc - ty0)
                 .saturating_add((igc - ig0) >> 1)
                 .saturating_add(if backward_hole_win { Q16 >> 1 } else { 0 })
-                .saturating_add(if echo_rescue_win { Q16 >> 1 } else { 0 });
+                .saturating_add(if echo_rescue_win { Q16 >> 1 } else { 0 })
+                .saturating_add(if temporal_birth_win { Q16 } else { 0 });
             if delta >= (Q16 >> 1) && best_cand.is_none_or(|(_, bd)| delta > bd) {
                 best_cand = Some((rank_pos, delta));
             }

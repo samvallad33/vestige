@@ -4916,6 +4916,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         &t_own,
         &ctx.t_turn_raw,
         &ctx.t_bridge,
+        &ctx.t_mask,
         &t_exact_mask,
         &s_score,
         &bridge_boost,
@@ -4964,24 +4965,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     crate::retrieval::rank::tool_receipt::apply_tool_receipt_priority(ctx);
     crate::retrieval::rank::implicit_bridge::apply_unified_implicit_bridge(ctx);
     crate::retrieval::rank::supersession_and_guard::apply_supersession_and_entity_guard(ctx);
-    // C12: Belnap FOUR_2 Paraconsistent Contradiction Pair Co-Seating (`Both = {T, F}` -> Slots 0 & 1)
-    // hardcode-scan: closed-class (epistemic contradiction and state-transition interrogative cues)
-    let q_low_belnap = ctx.q.text.to_ascii_lowercase();
-    let belnap_eligible = !ctx.has_named_speakers_eff
-        && !ctx.is_monologue_corpus
-        && (q_low_belnap.contains("contradict")
-            || q_low_belnap.contains("inconsisten")
-            || q_low_belnap.contains("conflict")
-            || q_low_belnap.contains("discrepanc"));
-    if belnap_eligible {
-        crate::retrieval::graph::reichenbach_roman_belnap_q16::coseat_belnap_bilattice_pair(
-            ctx.ix,
-            &mut ctx.final_session_indices,
-            &mut ctx.final_turn_indices,
-            &ctx.t_scene,
-            ctx.k,
-        );
-    }
+    // (Belnap FOUR_2 Paraconsistent Contradiction Co-Seating moved post-gatekeeper below L5060.)
     // Wave 5 (Lambek QUD Categorical Elimination + 2-Hop Bridge Transfer Slot-0 Tie-Break):
     if !ctx.torrens_locked_head && !ctx.implicit_disclosure_locked {
         let l_ctx = crate::retrieval::lexical::lambek_qud_q16::LambekSlot0Ctx {
@@ -5057,6 +5041,28 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         );
         crate::retrieval::rank::supersession_and_guard::apply_late_supersession_integrity_guard(
             ctx,
+        );
+    }
+    // C12 (Post-Gatekeeper): Belnap FOUR_2 Paraconsistent Contradiction Pair Co-Seating (`Both = {T, F}` -> Slots 0 & 1)
+    if !ctx.has_named_speakers_eff
+        && !ctx.is_monologue_corpus
+        && !ctx.ix.has_tool_calls
+        && !ctx.implicit_disclosure_locked
+        && !ctx.torrens_locked_head
+        && ctx.ix.session_turns.len() >= 16
+        && crate::retrieval::graph::reichenbach_roman_belnap_q16::is_polar_1p_verification_query(
+            &ctx.q.text,
+        )
+    {
+        crate::retrieval::graph::reichenbach_roman_belnap_q16::coseat_belnap_bilattice_pair(
+            ctx.ix,
+            &ctx.q.text,
+            &mut ctx.final_session_indices,
+            &mut ctx.final_turn_indices,
+            &ctx.t_scene,
+            &ctx.t_exact_mask,
+            ctx.q_group_mask,
+            ctx.k,
         );
     }
     // Breakthrough #4A: Post-Gatekeeper Official Top-5 Standing-Rule Co-Seating.

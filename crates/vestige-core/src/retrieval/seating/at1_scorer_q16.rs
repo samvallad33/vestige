@@ -12441,8 +12441,8 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
     let max_own = own_q16.iter().copied().max().unwrap_or(1).max(1);
     let max_raw = raw_q16.iter().copied().max().unwrap_or(1).max(1);
     let max_sess = sess_q16.iter().copied().max().unwrap_or(1).max(1);
-    let max_t_bridge = t_bridge_q16.iter().copied().max().unwrap_or(1).max(1);
-    let max_s_bridge = s_bridge_q16.iter().copied().max().unwrap_or(1).max(1);
+    let max_t_bridge = t_bridge_q16.iter().copied().max().unwrap_or(4_096).max(4_096);
+    let max_s_bridge = s_bridge_q16.iter().copied().max().unwrap_or(4_096).max(4_096);
 
     let turn_prose_and_blip_masks = |ti: usize| -> (u64, u64) {
         let bag = &ix.turn_own_bags[ti];
@@ -14152,6 +14152,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
     t_own: &[f32],
     t_turn_raw: &[f32],
     t_bridge: &[f32],
+    t_mask: &[u64],
     t_exact_mask: &[u64],
     s_score: &[f32],
     bridge_boost: &[f32],
@@ -15342,7 +15343,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             &q.text,
             &mut new_turns,
             t_scene,
-            t_exact_mask,
+            t_mask,
             t_exact_mask,
         );
     }

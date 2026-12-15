@@ -1588,7 +1588,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
         // Domain E (Step 12B — HeidelTime Relative-Date Valid-Time Interval Overlap):
         // Strictly gated to `eff_it.temporal` (never Single-Hop queries that happen to contain "first"/"before").
-        if eff_it.temporal && smax > 0.0 {
+        if eff_it.temporal && !plan.intent.current_state && smax > 0.0 {
             use crate::retrieval::graph::bitemporal_heideltime::{
                 interval_overlap_q16, resolve_relative_interval, wasserstein1_cauchy_q16,
             };

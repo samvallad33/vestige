@@ -1505,6 +1505,8 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     // Sparse 1SG schedule/location frames ("when is my ...", "when am i ...", "where am i ...")
     // excluding past-tense and counting queries.
     let is_sparse_1sg_schedule = is_sparse_haystack
+        && pairs.len() == 1
+        && !ctx.plan.intent.current_state
         && !has_past_recall_sp
         && !ctx.eff_it.sniper_how_many
         && (ql_sp.starts_with("when is my ")
@@ -1658,7 +1660,7 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
         // Zero-Steal Guard for multi-pair / dense haystacks (prevents ShareGPT memory-ack hijacks
         // when the current top session already has an exact topical match and the candidate pair
         // has zero lexical or conceptual link).
-        if !t0_is_winner && u_ex == 0 && best_direct == 0.0 && !best_link {
+        if !t0_is_winner && u_ex == 0 && best_direct == 0.0 {
             let s0_opt = ctx.final_session_indices.first().copied();
             let sw = ctx.ix.turns[u_star].session;
             if let Some(s0) = s0_opt
@@ -1760,7 +1762,7 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
                             })
                         })
                 });
-                t0_is_winner || pair_prefix_hit || !top3_rare_cov
+                !ctx.plan.intent.current_state && (t0_is_winner || pair_prefix_hit || !top3_rare_cov)
             } else {
                 false
             }

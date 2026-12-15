@@ -413,6 +413,7 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
         let q_toks_iv = raw_tokens(&ctx.q.text);
         let q_refs_iv: Vec<&str> = q_toks_iv.iter().map(String::as_str).collect();
         if ctx.eff_it.temporal
+            && !ctx.plan.intent.current_state
             && crate::retrieval::graph::bitemporal_heideltime::resolve_relative_interval(
                 &q_refs_iv,
                 1_700_000_000,
