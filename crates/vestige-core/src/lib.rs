@@ -12,6 +12,7 @@ pub mod causal_algebra;
 /// fold in `strata-store` does not expose. See `chain_fold` module docs.
 pub mod chain_fold;
 pub mod codebase;
+pub mod cognitive;
 pub mod composition;
 pub mod conceptnet;
 pub mod config;

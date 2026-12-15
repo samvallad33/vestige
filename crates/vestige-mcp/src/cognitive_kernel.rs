@@ -1976,6 +1976,14 @@ pub fn evaluate_danger_costimulation(
     ))
 }
 
+/// Evaluates the deterministic V9 through V13 cognitive governor suite for kernel gate dispatch.
+#[must_use]
+pub fn evaluate_cognitive_governors(
+    input: &vestige_core::cognitive::CognitiveSuiteInput,
+) -> vestige_core::cognitive::CognitiveGovernanceReport {
+    vestige_core::cognitive::evaluate_cognitive_suite(input)
+}
+
 /// Deterministic Gendlin Focusing inventory & EXP 1-7 structural audit.
 pub fn build_focusing_inventory(
     storage: &Storage,
