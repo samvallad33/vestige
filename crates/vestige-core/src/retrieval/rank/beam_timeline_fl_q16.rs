@@ -42,7 +42,7 @@ fn score_to_q16(v: f32) -> i64 {
 /// sequence of items given symmetric pairwise `Q16.16` distances `dist[i][j]`
 /// (`dist == Q16_ONE` means completely disjoint / no edge).
 /// Returns `(chain_len, is_chain_head)` for each index `0..m`.
-pub(in crate::retrieval) fn matrix_profile_chains_q16(
+pub fn matrix_profile_chains_q16(
     m: usize,
     dist: &[Vec<i64>],
     max_dist_q16: i64,
@@ -344,26 +344,5 @@ pub(in crate::retrieval) fn apply_beam_timeline_fl_q16(ctx: &mut RankCtx<'_>) {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn matrix_profile_chains_rejects_static_recap_hub() {
-        // 3 evolving user events: 0 -> 1 -> 2 (close consecutive distances), plus static recap hub 3
-        // equidistant to 0,1,2 (hub can only match one predecessor, breaking chain reciprocity).
-        let dist = vec![
-            vec![0, 10_000, 50_000, 40_000],
-            vec![10_000, 0, 12_000, 40_000],
-            vec![50_000, 12_000, 0, 40_000],
-            vec![40_000, 40_000, 40_000, 0],
-        ];
-        let (clen, heads) = matrix_profile_chains_q16(4, &dist, 55_000);
-        assert!(clen[0] >= 3);
-        assert!(heads[0]);
-        assert_eq!(clen[3], 1);
     }
 }

@@ -30,7 +30,7 @@ fn l1_norm_q16(v: &mut [u64]) {
 
 /// Pure-math exact `Q16.16` Kleinberg HITS coupled power iteration on directed matrix `adj[u][v]`.
 /// Returns `(authority_q16, hub_q16)` normalized to L1 sum `= Q16_ONE`.
-pub(in crate::retrieval) fn run_hits_q16(adj: &[Vec<u64>]) -> (Vec<u64>, Vec<u64>) {
+pub fn run_hits_q16(adj: &[Vec<u64>]) -> (Vec<u64>, Vec<u64>) {
     let m = adj.len().min(MAX_NODES);
     if m == 0 {
         return (Vec::new(), Vec::new());
@@ -201,29 +201,5 @@ pub(in crate::retrieval) fn apply_stage11_hits_deduction_auth_q16(
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hits_separates_premise_hub_from_conclusion_authority() {
-        // Nodes 0 and 1 are premise hubs pointing to conclusion authority node 2.
-        let mut adj = vec![vec![0u64; 3]; 3];
-        adj[0][2] = 2 * Q16_ONE;
-        adj[1][2] = 2 * Q16_ONE;
-        let (auth, hub) = run_hits_q16(&adj);
-        assert!(
-            auth[2] > auth[0] && auth[2] > auth[1],
-            "conclusion node must hold all authority mass: {:?}",
-            auth
-        );
-        assert!(
-            hub[0] > hub[2] && hub[1] > hub[2],
-            "premise nodes must hold hub mass: {:?}",
-            hub
-        );
     }
 }

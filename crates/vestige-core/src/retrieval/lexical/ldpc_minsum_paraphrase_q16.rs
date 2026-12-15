@@ -39,7 +39,7 @@ pub(in crate::retrieval) struct LdpcParaphraseResult {
 /// `prior_q16[v]` is the channel LLR prior for variable node `v` (`0..num_vars`).
 /// `edges` lists `(check_idx, var_idx, weight_q16)` triples with `weight_q16 > 0`.
 /// Returns posterior belief `Q_v` for each variable node after `BP_ITERS` iterations.
-pub(in crate::retrieval) fn run_normalized_minsum_bp_q16(
+pub fn run_normalized_minsum_bp_q16(
     num_checks: usize,
     prior_q16: &[u64],
     edges: &[(usize, usize, u64)],
@@ -396,40 +396,4 @@ pub(in crate::retrieval) fn compute_ldpc_paraphrase_lifts_q16(
     }
     empty.session_matched_ids = var_matched;
     empty
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ldpc_minsum_prefers_multi_check_exclusive_variable() {
-        // Variable 0 hits check 0 and check 1 (exclusive check 1).
-        // Variable 1 hits only check 0 (shared with var 0 and var 2).
-        // Variable 2 hits only check 0.
-        let priors = vec![Q16_ONE / 4, Q16_ONE / 4, Q16_ONE / 4];
-        let edges = vec![
-            (0, 0, Q16_ONE),
-            (1, 0, Q16_ONE),
-            (0, 1, Q16_ONE),
-            (0, 2, Q16_ONE),
-        ];
-        let post = run_normalized_minsum_bp_q16(2, &priors, &edges);
-        assert!(
-            post[0] > post[1] && post[1] == post[2],
-            "multi-check variable must strictly dominate single-check competitors: {:?}",
-            post
-        );
-    }
-
-    #[test]
-    fn ldpc_minsum_is_deterministic_and_zero_safe() {
-        let empty = run_normalized_minsum_bp_q16(0, &[], &[]);
-        assert!(empty.is_empty());
-        let priors = vec![0, Q16_ONE / 2];
-        let edges = vec![(0, 0, Q16_ONE), (0, 1, Q16_ONE / 2)];
-        let a = run_normalized_minsum_bp_q16(1, &priors, &edges);
-        let b = run_normalized_minsum_bp_q16(1, &priors, &edges);
-        assert_eq!(a, b);
-    }
 }

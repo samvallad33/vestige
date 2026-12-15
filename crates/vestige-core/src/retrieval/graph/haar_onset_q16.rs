@@ -48,7 +48,7 @@ fn visushrink_factor_q16(n: usize) -> u64 {
 ///
 /// Returns a per-session multiplier in `[0.82 Q16, 1.28 Q16]` where true onset bursts receive
 /// a positive lift and late recap plateaus (`P[s] >> x[s]`, `bwd >= fwd`) are softly attenuated.
-pub(in crate::retrieval) fn compute_haar_onset_multipliers_q16(x_q16: &[u64]) -> Vec<u64> {
+pub fn compute_haar_onset_multipliers_q16(x_q16: &[u64]) -> Vec<u64> {
     let ns = x_q16.len();
     if ns < 4 {
         return vec![Q16_ONE; ns];
@@ -163,31 +163,5 @@ pub(in crate::retrieval) fn apply_stage04_haar_onset_q16(s_score: &mut [f32]) {
         if m != Q16_ONE && s_score[si] > 0.0 {
             s_score[si] *= (m as f32) / (Q16_ONE as f32);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn haar_onset_lifts_true_origin_above_late_recap() {
-        // Sessions 0..2 silent, Session 3 true onset (1.0), Sessions 4..7 continuing/recap (0.9..1.0).
-        let x = vec![0, 0, 0, Q16_ONE, Q16_ONE, Q16_ONE, Q16_ONE, Q16_ONE];
-        let mults = compute_haar_onset_multipliers_q16(&x);
-        assert!(
-            mults[3] > mults[7],
-            "true onset session must get strictly higher Haar multiplier than late recap: {:?}",
-            mults
-        );
-    }
-
-    #[test]
-    fn haar_onset_zero_safe_on_short_or_empty() {
-        assert_eq!(compute_haar_onset_multipliers_q16(&[]), Vec::<u64>::new());
-        assert_eq!(
-            compute_haar_onset_multipliers_q16(&[Q16_ONE, Q16_ONE]),
-            vec![Q16_ONE, Q16_ONE]
-        );
     }
 }

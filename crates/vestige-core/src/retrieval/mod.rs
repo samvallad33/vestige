@@ -24,6 +24,10 @@ mod seating;
 
 // Flatten core pipeline modules into `retrieval::` while preserving exact crate visibility for all 8 stage submodules and their children (`seating::c2`, `rank::stage*`, `index::rsb`, etc.).
 pub use self::fusion::hogbom_clean_vcg_q16::{div_q16, mul_q16};
+pub use self::fusion::hypergraph_mes_q16::{
+    hypergraph_s2_centrality_q16, method_of_equal_shares_q16,
+};
+pub use self::fusion::itcc_zmsam_pid_q16::StemSam;
 pub use self::fusion::kemeny_mrf::{
     ieee754_bits_to_q16, log2_u64_q16, nqc_locks_incumbent, shannon_ic_q16,
 };
@@ -31,9 +35,24 @@ pub use self::fusion::pit_commensuration_q16::{
     channel_nqc_weight_q16, empirical_pit_surprisal_q16, fuse_channels_pit_nqc_q16,
 };
 use self::fusion::*;
+pub use self::graph::eff_resistance_leverage_q16::compute_foster_leverage_q16;
 pub use self::graph::ghostcurrent_mdl_q16::query_is_negated;
 pub use self::graph::ghostlink_dgs::{integer_sqrt, ochiai_divergence_q16};
+pub use self::graph::haar_onset_q16::compute_haar_onset_multipliers_q16;
+pub use self::graph::hits_deduction_auth_q16::run_hits_q16;
+pub use self::graph::tarski_do_lattice_q16::{DO_INHERIT_Q16, solve_tarski_lfp_q16};
 use self::graph::*;
+pub use self::lexical::ldpc_minsum_paraphrase_q16::run_normalized_minsum_bp_q16;
+pub use self::rank::beam_timeline_fl_q16::matrix_profile_chains_q16;
+pub use self::rank::dilworth_poset_q16::{UNMATCHED, chain_maximal_leaf, hopcroft_karp_poset};
+pub use self::seating::matroid_ir_q16::{MatroidItem, solve_weighted_matroid_intersection_q16};
+pub use self::seating::owen_shapley_attr_q16::{
+    OwenPlayer, compute_owen_values_q16, is_vocative_address_to,
+};
+pub use self::seating::ruzzo_theil_q16::{ruzzo_tompa_mss_q16, theil_concentration_q16};
+pub use self::seating::sr_cusum_onset_q16::{
+    has_retrospective_recap_frame, page_cusum_onset_mle_q16,
+};
 pub mod materialized_view;
 pub use self::index::*;
 use self::lexical::*;

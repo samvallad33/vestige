@@ -24,10 +24,10 @@ const MAX_FACETS: usize = 16;
 
 /// Item in the weighted Partition-x-Transversal Matroid Intersection instance.
 #[derive(Clone, Debug)]
-pub(in crate::retrieval) struct MatroidItem {
-    pub(in crate::retrieval) partition_id: usize,
-    pub(in crate::retrieval) facet_mask: u64,
-    pub(in crate::retrieval) weight_q16: i64,
+pub struct MatroidItem {
+    pub partition_id: usize,
+    pub facet_mask: u64,
+    pub weight_q16: i64,
 }
 
 /// Exact weighted Partition-x-Transversal Matroid Intersection via Lawler's SPFA augmentation.
@@ -36,7 +36,7 @@ pub(in crate::retrieval) struct MatroidItem {
 /// `M_2`: transversal matroid over bipartite edges `(item, facet)` where each selected item
 /// is matched to a distinct facet bit in `item.facet_mask`.
 /// Returns the indices of the selected maximum-weight independent transversal.
-pub(in crate::retrieval) fn solve_weighted_matroid_intersection_q16(
+pub fn solve_weighted_matroid_intersection_q16(
     items: &[MatroidItem],
     num_facets: usize,
 ) -> Vec<usize> {
@@ -322,34 +322,5 @@ pub(in crate::retrieval) fn apply_stage06_matroid_ir_seat(
     if let Some(pos) = best_pos {
         let winner = final_turn_indices.remove(pos);
         final_turn_indices.insert(0, winner);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn matroid_intersection_selects_disjoint_partition_and_facet_transversal() {
-        // Items 0 and 1 share partition 0; item 2 is partition 1 covering facet 1.
-        let items = vec![
-            MatroidItem {
-                partition_id: 0,
-                facet_mask: 0b01,
-                weight_q16: 2 * Q16_ONE as i64,
-            },
-            MatroidItem {
-                partition_id: 0,
-                facet_mask: 0b10,
-                weight_q16: Q16_ONE as i64,
-            },
-            MatroidItem {
-                partition_id: 1,
-                facet_mask: 0b10,
-                weight_q16: 2 * Q16_ONE as i64,
-            },
-        ];
-        let sel = solve_weighted_matroid_intersection_q16(&items, 2);
-        assert_eq!(sel, vec![0, 2]);
     }
 }

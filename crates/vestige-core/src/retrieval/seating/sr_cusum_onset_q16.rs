@@ -23,7 +23,7 @@ const MAX_CHRONO: usize = 32;
 /// (positive when a turn strongly evidences the queried event, negative/low for background),
 /// computes `S_t = max(0, S_{t-1} + llr_q16[t])` and returns the index `nu_hat` of the
 /// onset immediately following the last zero-reset before the global CUSUM maximum.
-pub(in crate::retrieval) fn page_cusum_onset_mle_q16(llr_q16: &[i64]) -> Option<usize> {
+pub fn page_cusum_onset_mle_q16(llr_q16: &[i64]) -> Option<usize> {
     let m = llr_q16.len();
     if m == 0 {
         return None;
@@ -54,7 +54,7 @@ pub(in crate::retrieval) fn page_cusum_onset_mle_q16(llr_q16: &[i64]) -> Option<
 
 /// Detects closed-class retrospective recap framing in a turn body
 /// (e.g., `"since I"`, `"ever since"`, `"remember when"`, `"back when"`).
-fn has_retrospective_recap_frame(body: &str) -> bool {
+pub fn has_retrospective_recap_frame(body: &str) -> bool {
     let toks = raw_tokens(body);
     // hardcode-scan: closed-class (retrospective temporal subordinators and deictic back-references)
     toks.windows(2).any(|w| {
@@ -147,35 +147,5 @@ pub(in crate::retrieval) fn apply_stage06_sr_cusum_onset_seat(
     if onset_cov >= 1 && onset_sc >= head_scene * 0.68 {
         let winner = final_turn_indices.remove(onset_rank);
         final_turn_indices.insert(0, winner);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn page_cusum_pinpoints_exact_onset_after_background() {
-        // Background negative LLR at 0, 1; onset eruption at index 2; continuation at 3.
-        let llr = vec![
-            -(Q16_ONE as i64),
-            -(Q16_ONE as i64),
-            Q16_ONE as i64,
-            Q16_ONE as i64 / 2,
-        ];
-        assert_eq!(page_cusum_onset_mle_q16(&llr), Some(2));
-    }
-
-    #[test]
-    fn retro_frame_detector_matches_closed_class_recaps() {
-        assert!(has_retrospective_recap_frame(
-            "Ever since I started painting last year, I love it."
-        ));
-        assert!(has_retrospective_recap_frame(
-            "Remember when we went hiking at the lake?"
-        ));
-        assert!(!has_retrospective_recap_frame(
-            "I went hiking at the lake on June 4."
-        ));
     }
 }

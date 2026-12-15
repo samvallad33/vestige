@@ -58,7 +58,7 @@ fn ratio_log2_q16(num: u64, den: u64) -> i64 {
 /// Ruzzo-Tompa linear-time `O(L)` Maximal-Scoring Subsequence (ISMB 1999).
 /// Returns `(max_score_q16, start_idx, end_idx_exclusive)` of the maximal-scoring
 /// contiguous subsequence over signed `Q16.16` weights.
-pub(in crate::retrieval) fn ruzzo_tompa_mss_q16(weights: &[i64]) -> (i64, usize, usize) {
+pub fn ruzzo_tompa_mss_q16(weights: &[i64]) -> (i64, usize, usize) {
     if weights.is_empty() {
         return (0, 0, 0);
     }
@@ -109,7 +109,7 @@ pub(in crate::retrieval) fn ruzzo_tompa_mss_q16(weights: &[i64]) -> (i64, usize,
 
 /// Compute normalized Theil `T`-Index concentration `kappa_s` in `[0, Q16_ONE]`
 /// over non-negative turn utilities `utils`.
-pub(in crate::retrieval) fn theil_concentration_q16(utils: &[u64]) -> i64 {
+pub fn theil_concentration_q16(utils: &[u64]) -> i64 {
     let n = utils.len() as u64;
     if n <= 1 {
         return 0;
@@ -298,32 +298,5 @@ pub(in crate::retrieval) fn apply_ruzzo_theil_pinpoint_q16(ctx: &mut RankCtx<'_>
     } else {
         // Same-session in-place upgrade: zero distinct-session witnesses evicted!
         ctx.final_turn_indices[0] = peak_ti;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ruzzo_tompa_isolates_buried_evidence_island() {
-        // Long irrelevant prefix/suffix (-16384), buried 2-token high-IC island (+131072, +131072).
-        let w = [
-            -16_384, -16_384, -16_384, 131_072, -16_384, 131_072, -16_384, -16_384,
-        ];
-        let (best, s, e) = ruzzo_tompa_mss_q16(&w);
-        assert_eq!(s, 3);
-        assert_eq!(e, 6);
-        assert_eq!(best, 131_072 * 2 - 16_384);
-    }
-
-    #[test]
-    fn theil_concentration_separates_spike_from_uniform() {
-        let uniform = [1000u64; 8];
-        let spike = [10000u64, 0, 0, 0, 0, 0, 0, 0];
-        let k_uni = theil_concentration_q16(&uniform);
-        let k_spk = theil_concentration_q16(&spike);
-        assert_eq!(k_uni, 0);
-        assert!(k_spk >= (Q16_ONE * 90) / 100);
     }
 }

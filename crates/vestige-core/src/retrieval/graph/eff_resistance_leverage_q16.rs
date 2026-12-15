@@ -26,7 +26,7 @@ const Q32_ONE: i128 = 1i128 << 32;
 /// `facet_idx < num_f`. Computes `l_s = sum_{(s, f)} w(s, f) * R_eff(s, f)` in `Q16.16`
 /// using exact grounded Laplacian `L_reg = L + eps * I` (`eps = 1/16 Q32`) so disconnected
 /// components remain strictly positive definite and deterministic.
-pub(in crate::retrieval) fn compute_foster_leverage_q16(
+pub fn compute_foster_leverage_q16(
     num_s: usize,
     num_f: usize,
     edges: &[(usize, usize, u64)],
@@ -221,29 +221,5 @@ pub(in crate::retrieval) fn apply_stage05_foster_leverage_rebalance(
     if cand_lev > (worst_lev.saturating_mul(135) / 100) && cand_lev >= Q16_ONE {
         let si = final_session_indices.remove(cand_pos);
         final_session_indices.insert(worst_pos, si);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn foster_leverage_favors_unique_witness_over_redundant_hub() {
-        // Sessions 0, 1, 2 all share common facet 0 (redundant).
-        // Session 3 uniquely bridges rare facet 1 + facet 2.
-        let edges = vec![
-            (0, 0, Q16_ONE),
-            (1, 0, Q16_ONE),
-            (2, 0, Q16_ONE),
-            (3, 1, Q16_ONE),
-            (3, 2, Q16_ONE),
-        ];
-        let lev = compute_foster_leverage_q16(4, 3, &edges);
-        assert!(
-            lev[3] > lev[0] && lev[3] > lev[1],
-            "unique multi-witness session must have strictly higher Foster leverage: {:?}",
-            lev
-        );
     }
 }

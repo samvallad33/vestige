@@ -51,12 +51,12 @@ impl SamState {
 }
 
 /// Linear-time Suffix Automaton (`SAM`) over integer stem IDs.
-pub(in crate::retrieval) struct StemSam {
+pub struct StemSam {
     states: Vec<SamState>,
 }
 
 impl StemSam {
-    pub(in crate::retrieval) fn build(seq: &[u32]) -> Self {
+    pub fn build(seq: &[u32]) -> Self {
         let mut states = Vec::with_capacity(seq.len() * 2 + 1);
         states.push(SamState {
             len: 0,
@@ -102,7 +102,7 @@ impl StemSam {
 
     /// Ziv-Merhav greedy cross-parsing of `query_seq` against `self`.
     /// Returns `(phrases_count, total_matched_tokens, max_contiguous_span)`.
-    pub(in crate::retrieval) fn cross_parse(&self, query_seq: &[u32]) -> (usize, usize, usize) {
+    pub fn cross_parse(&self, query_seq: &[u32]) -> (usize, usize, usize) {
         let mut i = 0usize;
         let mut phrases = 0usize;
         let mut matched = 0usize;
@@ -369,25 +369,5 @@ pub(in crate::retrieval) fn apply_itcc_zmsam_pid_q16(ctx: &mut RankCtx<'_>) {
     if let Some((bpos, _)) = best_bridge {
         // Seat the highest co-cluster paraphrase bridge into Slot 4 (never displacing Rank 1..3).
         ctx.final_session_indices.swap(4, bpos);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ziv_merhav_sam_separates_contiguous_from_scattered() {
-        let contig = StemSam::build(&[10, 20, 30, 40, 50]);
-        let scatt = StemSam::build(&[10, 99, 20, 98, 30, 97, 40]);
-        let q = [10, 20, 30, 40];
-        let (p_c, m_c, span_c) = contig.cross_parse(&q);
-        let (p_s, m_s, span_s) = scatt.cross_parse(&q);
-        assert_eq!(p_c, 1);
-        assert_eq!(m_c, 4);
-        assert_eq!(span_c, 4);
-        assert_eq!(p_s, 4);
-        assert_eq!(m_s, 4);
-        assert_eq!(span_s, 1);
     }
 }

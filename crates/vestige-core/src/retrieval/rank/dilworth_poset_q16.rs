@@ -33,7 +33,7 @@ const Q16_ONE: i64 = 65_536;
 const POSET_MAX_M: usize = 24;
 
 /// Sentinel for unmatched bipartite vertices in Hopcroft-Karp.
-const UNMATCHED: usize = usize::MAX;
+pub const UNMATCHED: usize = usize::MAX;
 
 /// Closed-class temporal/state-update cue words indicating a current-state or
 /// supersession query.
@@ -100,10 +100,7 @@ fn has_closed_class_negation_or_change(text: &str) -> bool {
 /// Exact Hopcroft-Karp maximum bipartite matching on `n x n` split poset graph.
 /// Returns `(match_l, match_r, matching_size)` where `match_l[u] = v` means
 /// `v` is the immediate successor of `u` on its Dilworth chain.
-pub(in crate::retrieval) fn hopcroft_karp_poset(
-    n: usize,
-    adj: &[Vec<usize>],
-) -> (Vec<usize>, Vec<usize>, usize) {
+pub fn hopcroft_karp_poset(n: usize, adj: &[Vec<usize>]) -> (Vec<usize>, Vec<usize>, usize) {
     let mut match_l = vec![UNMATCHED; n];
     let mut match_r = vec![UNMATCHED; n];
     let mut dist = vec![u32::MAX; n];
@@ -170,7 +167,7 @@ pub(in crate::retrieval) fn hopcroft_karp_poset(
 
 /// Follow the chain from `u` to its unique chain-maximal active leaf.
 #[inline]
-fn chain_maximal_leaf(mut u: usize, match_l: &[usize]) -> usize {
+pub fn chain_maximal_leaf(mut u: usize, match_l: &[usize]) -> usize {
     let mut guard = match_l.len();
     while guard > 0 && match_l[u] != UNMATCHED {
         u = match_l[u];
@@ -606,36 +603,5 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
         if head_sess == leaf_sess {
             ctx.final_turn_indices[0] = leaf_ti;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hopcroft_karp_dilworth_width_matches_antichain() {
-        let adj = vec![vec![2], vec![3], vec![], vec![]];
-        let (ml, mr, m_size) = hopcroft_karp_poset(4, &adj);
-        assert_eq!(m_size, 2);
-        assert_eq!(4 - m_size, 2);
-        assert_eq!(ml[0], 2);
-        assert_eq!(ml[1], 3);
-        assert_eq!(ml[2], UNMATCHED);
-        assert_eq!(ml[3], UNMATCHED);
-        assert_eq!(mr[2], 0);
-        assert_eq!(mr[3], 1);
-        assert_eq!(chain_maximal_leaf(0, &ml), 2);
-        assert_eq!(chain_maximal_leaf(1, &ml), 3);
-    }
-
-    #[test]
-    fn hopcroft_karp_transitive_three_step_chain() {
-        let adj = vec![vec![1, 2], vec![2], vec![]];
-        let (ml, _mr, m_size) = hopcroft_karp_poset(3, &adj);
-        assert_eq!(m_size, 2);
-        assert_eq!(chain_maximal_leaf(0, &ml), 2);
-        assert_eq!(chain_maximal_leaf(1, &ml), 2);
-        assert_eq!(chain_maximal_leaf(2, &ml), 2);
     }
 }

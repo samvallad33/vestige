@@ -24,11 +24,11 @@ const FACT: [u64; 9] = [1, 1, 2, 6, 24, 120, 720, 5_040, 40_320];
 
 /// Player specification for the exact Owen-Shapley coalitional game.
 #[derive(Clone, Debug)]
-pub(in crate::retrieval) struct OwenPlayer {
-    pub(in crate::retrieval) union_id: usize,
-    pub(in crate::retrieval) facet_mask: u64,
-    pub(in crate::retrieval) is_agent_subject: bool,
-    pub(in crate::retrieval) is_vocative_echo: bool,
+pub struct OwenPlayer {
+    pub union_id: usize,
+    pub facet_mask: u64,
+    pub is_agent_subject: bool,
+    pub is_vocative_echo: bool,
 }
 
 /// Computes exact `Q16.16` Owen-Shapley values over `players` (`len <= 8`).
@@ -38,10 +38,7 @@ pub(in crate::retrieval) struct OwenPlayer {
 /// where `agent_bonus = Q16_ONE` for `is_agent_subject` and `0` otherwise.
 /// Uses exact Owen (1977) coalitional weights:
 /// `W(T, R) = (|T|! (m - |T| - 1)! / m!) * (|R|! (|P_k| - |R| - 1)! / |P_k|!)`.
-pub(in crate::retrieval) fn compute_owen_values_q16(
-    players: &[OwenPlayer],
-    facet_ic_q16: &[u64],
-) -> Vec<i64> {
+pub fn compute_owen_values_q16(players: &[OwenPlayer], facet_ic_q16: &[u64]) -> Vec<i64> {
     let n = players.len().min(MAX_PLAYERS);
     if n == 0 {
         return Vec::new();
@@ -147,7 +144,7 @@ pub(in crate::retrieval) fn compute_owen_values_q16(
 
 /// Detects whether a turn begins with a vocative address targeting one of `queried_sp`
 /// (e.g., `"Hey Melanie, ..."` or `"Caroline, did you..."`) while spoken by someone else.
-fn is_vocative_address_to(body: &str, queried_sp: &BTreeSet<String>) -> bool {
+pub fn is_vocative_address_to(body: &str, queried_sp: &BTreeSet<String>) -> bool {
     let head: Vec<String> = raw_tokens(body).into_iter().take(4).collect();
     if head.is_empty() {
         return false;
@@ -290,52 +287,5 @@ pub(in crate::retrieval) fn apply_stage08_owen_shapley_attr_seat(
     if let Some(pos) = best_pos {
         let winner = final_turn_indices.remove(pos);
         final_turn_indices.insert(0, winner);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn owen_shapley_beats_vocative_echo_with_agent_subject() {
-        // Player 0: wrong-speaker vocative echo, de-vocatived mask covers facet 1.
-        // Player 1: queried speaker declarative agent-subject covering facet 1.
-        let players = vec![
-            OwenPlayer {
-                union_id: 0,
-                facet_mask: 0b10,
-                is_agent_subject: false,
-                is_vocative_echo: true,
-            },
-            OwenPlayer {
-                union_id: 1,
-                facet_mask: 0b10,
-                is_agent_subject: true,
-                is_vocative_echo: false,
-            },
-        ];
-        let ic = vec![Q16_ONE, Q16_ONE];
-        let vals = compute_owen_values_q16(&players, &ic);
-        assert!(
-            vals[1] > vals[0],
-            "queried agent-subject must strictly outrank vocative echo: {:?}",
-            vals
-        );
-    }
-
-    #[test]
-    fn vocative_detector_matches_greeting_and_direct_address() {
-        let mut qsp = BTreeSet::new();
-        qsp.insert("melanie".to_string());
-        assert!(is_vocative_address_to(
-            "Hey Melanie, how was your trip?",
-            &qsp
-        ));
-        assert!(is_vocative_address_to("Melanie, did you paint that?", &qsp));
-        assert!(!is_vocative_address_to(
-            "I went hiking with Melanie yesterday.",
-            &qsp
-        ));
     }
 }

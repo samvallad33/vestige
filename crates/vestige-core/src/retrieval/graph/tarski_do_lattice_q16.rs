@@ -19,7 +19,7 @@ use crate::retrieval::raw_tokens;
 
 const MAX_NODES: usize = 24;
 const MAX_ITERS: usize = 6;
-const DO_INHERIT_Q16: u64 = 49_152; // 0.75 in Q16.16
+pub const DO_INHERIT_Q16: u64 = 49_152; // 0.75 in Q16.16
 const Q_MAX: u64 = 16 * Q16_ONE;
 
 /// Pure-math monotone Knaster-Tarski least fixed point solver over `n <= 24` nodes (`Q16.16`).
@@ -28,10 +28,7 @@ const Q_MAX: u64 = 16 * Q16_ONE;
 /// `edges` contains directed `(src, dst, weight_q16)` interventional inheritance edges.
 /// Monotone operator `F(x)[v] = min(Q_MAX, base[v] + sum_{(u->v)} (w * x[u]) >> 16)`.
 /// Guaranteed by Tarski's Theorem to converge monotonically on `[0, Q_MAX]^n`.
-pub(in crate::retrieval) fn solve_tarski_lfp_q16(
-    base_q16: &[u64],
-    edges: &[(usize, usize, u64)],
-) -> Vec<u64> {
+pub fn solve_tarski_lfp_q16(base_q16: &[u64], edges: &[(usize, usize, u64)]) -> Vec<u64> {
     let n = base_q16.len().min(MAX_NODES);
     if n == 0 {
         return Vec::new();
@@ -214,34 +211,5 @@ pub(in crate::retrieval) fn apply_stage11_tarski_do_lattice_q16(
             let winner = final_turn_indices.remove(best_idx);
             final_turn_indices.insert(0, winner);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tarski_do_mutilation_routes_superseded_mass_to_new_state() {
-        // Node 0 superseded (mutilated >> 2 = Q16/4), Node 1 updated state (base Q16/2)
-        // Edge 0 -> 1 with DO_INHERIT_Q16 (0.75).
-        let base = vec![Q16_ONE / 4, Q16_ONE / 2];
-        let edges = vec![(0, 1, DO_INHERIT_Q16)];
-        let lfp = solve_tarski_lfp_q16(&base, &edges);
-        assert!(lfp[1] > lfp[0]);
-        // Exact fixed point: lfp[0] = 16384, lfp[1] = 32768 + (16384 * 49152 >> 16) = 45056
-        assert_eq!(lfp[0], 16_384);
-        assert_eq!(lfp[1], 45_056);
-    }
-
-    #[test]
-    fn tarski_lfp_converges_monotonically_on_2hop_chain() {
-        let base = vec![Q16_ONE, Q16_ONE / 2, Q16_ONE / 4];
-        let edges = vec![(0, 1, Q16_ONE / 2), (1, 2, Q16_ONE / 2)];
-        let lfp = solve_tarski_lfp_q16(&base, &edges);
-        // x0 = 1.0, x1 = 0.5 + 0.5*1.0 = 1.0, x2 = 0.25 + 0.5*1.0 = 0.75
-        assert_eq!(lfp[0], Q16_ONE);
-        assert_eq!(lfp[1], Q16_ONE);
-        assert_eq!(lfp[2], (Q16_ONE * 3) / 4);
     }
 }

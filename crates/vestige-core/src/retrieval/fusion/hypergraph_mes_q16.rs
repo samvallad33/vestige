@@ -60,10 +60,7 @@ fn turn_hyperedge_mask(tr: &TurnIx, focal: &[(Option<u32>, Option<u32>, i64)]) -
 /// Compute `s`-walk centrality (`s = 2`) over typed 64-bit hyperedges in `Q16.16`.
 /// Each turn's score combines its own focal IC with the `s = 2` shared-facet support
 /// across peer turns (collapsing 1-token isolated echoes and interrogative decoys).
-pub(in crate::retrieval) fn hypergraph_s2_centrality_q16(
-    edges: &[u64],
-    own_ic: &[i64],
-) -> Vec<i64> {
+pub fn hypergraph_s2_centrality_q16(edges: &[u64], own_ic: &[i64]) -> Vec<i64> {
     let n = edges.len();
     let mut cent = vec![0i64; n];
     for i in 0..n {
@@ -86,7 +83,7 @@ pub(in crate::retrieval) fn hypergraph_s2_centrality_q16(
 /// Given `num_facets` voters each starting with equal budget `Q16_ONE`, and candidate
 /// bitmasks `cand_masks[c]` + unit cost `cost_q16`, returns indices of up to `k` chosen
 /// candidates achieving `EJR-1` proportional facet representation.
-pub(in crate::retrieval) fn method_of_equal_shares_q16(
+pub fn method_of_equal_shares_q16(
     num_facets: usize,
     cand_masks: &[u64],
     cand_base_q16: &[i64],
@@ -316,28 +313,5 @@ pub(in crate::retrieval) fn apply_hypergraph_mes_q16(ctx: &mut RankCtx<'_>) {
         if let Some(rslot) = redundant_slot {
             ctx.final_session_indices.swap(rslot, rescue_idx);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mes_protects_rare_second_hop_facet() {
-        // Facets 0,1 covered by redundant cands 0,1,2; rare facet 2 covered ONLY by cand 3.
-        let masks = vec![0b011, 0b011, 0b011, 0b100];
-        let base = vec![100_000, 95_000, 90_000, 60_000];
-        let chosen = method_of_equal_shares_q16(3, &masks, &base, 3);
-        assert!(chosen.contains(&0));
-        assert!(chosen.contains(&3));
-    }
-
-    #[test]
-    fn hypergraph_s2_rewards_multi_facet_assertion() {
-        let edges = vec![0b111u64, 0b111u64, 0b001u64];
-        let own = vec![Q16_ONE, Q16_ONE, Q16_ONE];
-        let cent = hypergraph_s2_centrality_q16(&edges, &own);
-        assert!(cent[0] > cent[2]);
     }
 }
