@@ -839,8 +839,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                 / (top0_ceiling_q16.max(1) as f32))
                                 .min(1.0);
                         t_scene[ti] += lift_f;
-                        if t_scene[ti] > t_scene_sess[*si] {
-                            t_scene_sess[*si] = t_scene[ti];
+                        if t_scene[ti] > t_scene_sess[ti] {
+                            t_scene_sess[ti] = t_scene[ti];
                         }
                     }
                 }
@@ -956,8 +956,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             * (cowitness_lifts[*si] as f32 / (top0_ceiling_q16.max(1) as f32))
                                 .min(1.0);
                         t_scene[ti] += lift_f;
-                        if t_scene[ti] > t_scene_sess[*si] {
-                            t_scene_sess[*si] = t_scene[ti];
+                        if t_scene[ti] > t_scene_sess[ti] {
+                            t_scene_sess[ti] = t_scene[ti];
                         }
                     }
                 }

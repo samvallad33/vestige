@@ -502,8 +502,7 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
             let novel_num = nums[j].iter().any(|n| !nums[i].contains(n));
             let novel_ent = trj.entities.iter().any(|e| !tri.entities.contains(e));
             let change_cue = has_closed_class_negation_or_change(&trj.body_for_headers);
-            let novel_terms = trj.content.iter().filter(|id| !tri.content.contains(*id)).count();
-            if novel_num || novel_ent || change_cue || novel_terms >= 3 {
+            if novel_num || novel_ent || change_cue {
                 adj[i].push(j);
             }
         }

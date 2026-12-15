@@ -614,9 +614,9 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
         let rh = count_hits(tr, &rare_handle_ids) as f32;
         let d = count_hits(tr, &q_digit_ids) as f32;
         let lead_bonus = match s_rank {
-            0 => 1.35,
-            1 => 0.55,
-            2 => 0.25,
+            0 => 0.70,
+            1 => 0.30,
+            2 => 0.15,
             _ => 0.0,
         };
         let closing_bonus = if sess_last_tool[si] == Some(ti) {
