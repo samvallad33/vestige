@@ -169,8 +169,12 @@ pub(in crate::retrieval) struct TurnIx {
     pub(in crate::retrieval) outcome_edges: Vec<(usize, String, String)>,
     /// True when the turn contains an executed structured `[tool_call ...]` receipt block.
     pub(in crate::retrieval) has_tool_call: bool,
-    /// True when any `[tool_call <fn>(...)]` in this turn invokes a state-mutating CRUD verb.
+    /// True when any `[tool_call <fn>(...)]` in this turn invokes a committed state-mutating CRUD verb.
     pub(in crate::retrieval) tool_has_mutation: bool,
+    /// True when any `[tool_call ...]` receipt in this turn returned a rejected/error/failed status.
+    pub(in crate::retrieval) tool_has_rejected: bool,
+    /// Schema-agnostic JSON boolean key-value pairs `(vocab_id(key_tok), bool_val)` parsed from tool receipts.
+    pub(in crate::retrieval) tool_bool_kv: Vec<(u32, bool)>,
     /// Executed `[tool_call <fn>(...)]` function names parsed at ingest time (empty on plain chat).
     pub(in crate::retrieval) tool_names: Vec<String>,
     /// Ingest-time sliding-window within-session coreference entity IDs bound onto
@@ -605,11 +609,33 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             // searchable without inflating BM25F document length `dl` with serialized JSON boilerplate.
             let mut tool_names: Vec<String> = Vec::new();
             let mut tool_has_mutation = false;
+            let mut tool_has_rejected = false;
+            let mut tool_bool_kv: Vec<(u32, bool)> = Vec::new();
             if let Some(receipt) = tool_receipt_opt {
-                // Extract executed `[tool_call <fn>(` names for deterministic CRUD polarity alignment.
+                // Extract executed `[tool_call <fn>(` names and per-call commit/preview/rejected outcome.
                 let mut rest = receipt;
                 while let Some(pos) = rest.find("[tool_call ") {
                     let after = &rest[pos + "[tool_call ".len()..];
+                    let next_call = after.find("[tool_call ").unwrap_or(after.len());
+                    let call_seg = &after[..next_call];
+                    let call_low = call_seg.to_ascii_lowercase();
+                    // hardcode-scan: closed-class (JSON protocol dry-run/preview and error/rejection status tokens)
+                    let is_preview = call_low.contains("\"confirm\": false")
+                        || call_low.contains("\"confirm\":false")
+                        || call_low.contains("\"dry_run\": true")
+                        || call_low.contains("\"dry_run\":true")
+                        || call_low.contains("\"status\": \"preview\"")
+                        || call_low.contains("\"status\":\"preview\"");
+                    let is_rejected = call_low.contains("\"status\": \"rejected\"")
+                        || call_low.contains("\"status\":\"rejected\"")
+                        || call_low.contains("\"status\": \"error\"")
+                        || call_low.contains("\"status\":\"error\"")
+                        || call_low.contains("\"status\": \"failed\"")
+                        || call_low.contains("\"status\":\"failed\"")
+                        || call_low.contains("\"error\":");
+                    if is_rejected {
+                        tool_has_rejected = true;
+                    }
                     let end = after
                         .find(|c: char| {
                             !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.'
@@ -638,6 +664,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                             "exchange_",
                             "book_",
                             "rebook_",
+                            "redeem_",
                             "patch_",
                             "post_",
                             "put_",
@@ -645,7 +672,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                         ]
                         .iter()
                         .any(|p| fname.starts_with(p));
-                        if is_mut {
+                        if is_mut && !is_preview && !is_rejected {
                             tool_has_mutation = true;
                         }
                         if !tool_names.contains(&fname) {
@@ -653,6 +680,54 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                         }
                     }
                     rest = &after[end..];
+                }
+                // Schema-agnostic JSON boolean KV extraction (`"key": true|false`) for polarity verification.
+                {
+                    let bytes = receipt.as_bytes();
+                    let mut bi = 0usize;
+                    while bi < bytes.len() {
+                        if bytes[bi] == b'"' {
+                            let kstart = bi + 1;
+                            let mut kend = kstart;
+                            while kend < bytes.len() && bytes[kend] != b'"' {
+                                kend += 1;
+                            }
+                            if kend < bytes.len() && kend > kstart && kend - kstart <= 48 {
+                                let mut vi = kend + 1;
+                                while vi < bytes.len() && bytes[vi].is_ascii_whitespace() {
+                                    vi += 1;
+                                }
+                                if vi < bytes.len() && bytes[vi] == b':' {
+                                    vi += 1;
+                                    while vi < bytes.len() && bytes[vi].is_ascii_whitespace() {
+                                        vi += 1;
+                                    }
+                                    let bval = if receipt[vi..].starts_with("true") {
+                                        Some(true)
+                                    } else if receipt[vi..].starts_with("false") {
+                                        Some(false)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(bv) = bval {
+                                        let key_str = &receipt[kstart..kend];
+                                        for part in key_str.split(|c: char| !c.is_ascii_alphanumeric()) {
+                                            let pl = part.to_ascii_lowercase();
+                                            if pl.len() >= 3 && is_content(&pl) {
+                                                let kid = vocab.intern(&stem_term(&stem(&pl)));
+                                                if !tool_bool_kv.iter().any(|&(k, _)| k == kid) {
+                                                    tool_bool_kv.push((kid, bv));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            bi = kend + 1;
+                        } else {
+                            bi += 1;
+                        }
+                    }
                 }
                 let mut seen_rcpt: DetHashSet<u32> = DetHashSet::default();
                 for handle in extract_exact_technical_handles(receipt) {
@@ -1324,6 +1399,8 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 outcome_edges: Vec::new(),
                 has_tool_call,
                 tool_has_mutation,
+                tool_has_rejected,
+                tool_bool_kv,
                 tool_names,
                 coref_entities: Vec::new(),
                 body: if replay_dump_path().is_some() {

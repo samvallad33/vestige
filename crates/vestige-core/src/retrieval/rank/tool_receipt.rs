@@ -75,6 +75,40 @@ fn is_confirm_scaffold(w: &str) -> bool {
             | "could"
             | "would"
             | "like"
+            | "since"
+            | "another"
+            | "because"
+            | "instead"
+            | "rather"
+            | "around"
+            | "about"
+            | "there"
+            | "their"
+            | "these"
+            | "those"
+            | "which"
+            | "where"
+            | "while"
+            | "after"
+            | "until"
+            | "without"
+            | "within"
+            | "though"
+            | "although"
+            | "however"
+            | "any"
+            | "some"
+            | "more"
+            | "most"
+            | "much"
+            | "many"
+            | "very"
+            | "too"
+            | "else"
+            | "back"
+            | "here"
+            | "then"
+            | "than"
     )
 }
 
@@ -94,28 +128,39 @@ enum DialogState {
 /// hardcode-scan: closed-class (confirmation, negation, and directive speech-act frames).
 fn classify_dialog_state(q_text: &str) -> DialogState {
     let ql = q_text.to_ascii_lowercase();
-    let has_no_mut = [
-        "unchanged",
-        "as-is",
-        "as is",
-        "not adding",
-        "without adding",
-        "no changes",
-        "don't add",
-        "do not add",
-        "leave the ",
-        "keeping the ",
+    let is_attr_preservation = [
+        "still set to",
+        "still reflects",
+        "still on",
+        "still has",
         "stayed off",
-        "no extra",
-        "keep it read",
-        "read-only",
-        "wasn't treated as",
-        "not treated as",
-        "not processed as",
-        "no label or shipment",
+        "stayed on",
+        "preserved",
     ]
     .iter()
     .any(|p| ql.contains(p));
+    let has_no_mut = !is_attr_preservation
+        && [
+            "unchanged",
+            "as-is",
+            "as is",
+            "not adding",
+            "without adding",
+            "no changes",
+            "don't add",
+            "do not add",
+            "leave the ",
+            "keeping the ",
+            "no extra",
+            "keep it read",
+            "read-only",
+            "wasn't treated as",
+            "not treated as",
+            "not processed as",
+            "no label or shipment",
+        ]
+        .iter()
+        .any(|p| ql.contains(p));
     if has_no_mut {
         return DialogState::NoMutation;
     }
@@ -154,7 +199,10 @@ fn classify_dialog_state(q_text: &str) -> DialogState {
         "return label",
         "still on",
         "still set to",
+        "still reflects",
         "still has",
+        "stayed off",
+        "stayed on",
         "preserved",
         "canceled",
         "cancelled",
@@ -394,33 +442,104 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
         })
         .collect();
 
-    // Compute per-session mutation presence, last tool turn index, and Grosz-Sidner open-exchange state
-    // (an active trajectory whose final indexed turn is an assistant response awaiting user confirmation/reply).
+    // Compute per-session mutation presence, last tool turn index, causal frontier state, and
+    // Grosz-Sidner open-exchange state.
     let ns = ctx.ix.session_turns.len();
     let mut sess_has_mut = vec![false; ns];
+    let mut sess_has_rejected = vec![false; ns];
     let mut sess_last_tool: Vec<Option<usize>> = vec![None; ns];
+    let mut sess_last_tool_is_mut = vec![false; ns];
     let mut sess_open_exchange = vec![false; ns];
+    let mut sess_frontier_done = vec![false; ns];
+    let mut sess_frontier_farewell = vec![false; ns];
     for (si, members) in ctx.ix.session_turns.iter().enumerate() {
         if let Some(&last_ti) = members.last() {
-            sess_open_exchange[si] = ctx.ix.turns[last_ti].field == 1;
+            let ltr = &ctx.ix.turns[last_ti];
+            let llow = ltr.body_for_headers.to_ascii_lowercase();
+            sess_open_exchange[si] = ltr.field == 1;
+            // hardcode-scan: closed-class (conversational closing / task completion markers)
+            sess_frontier_done[si] = llow.contains("[task_done]")
+                || llow.contains("you're all set")
+                || llow.contains("you\u{2019}re all set")
+                || llow.contains("that's all i needed")
+                || llow.contains("that\u{2019}s all i needed")
+                || llow.contains("i'm all set")
+                || llow.contains("i\u{2019}m all set");
+            sess_frontier_farewell[si] =
+                prose_reports_completed_action(&ltr.body_for_headers) && !llow.contains('?');
         }
         for &ti in members {
             let tr = &ctx.ix.turns[ti];
             if tr.has_tool_call {
                 sess_last_tool[si] = Some(ti);
+                sess_last_tool_is_mut[si] = tr.tool_has_mutation;
                 if tr.tool_has_mutation {
                     sess_has_mut[si] = true;
+                }
+                if tr.tool_has_rejected {
+                    sess_has_rejected[si] = true;
                 }
             }
         }
     }
     let is_anaphoric_followup_q = dialog_state != DialogState::Neutral || q_idf_terms.len() <= 3;
+    let ql_full = ctx.q.text.to_ascii_lowercase();
+    let has_concessive_anyway = ql_full.contains("anyway")
+        || ql_full.contains("couldn't")
+        || ql_full.contains("could not")
+        || ql_full.contains("rejected")
+        || ql_full.contains("not eligible");
+    // Extract closed-class boolean polarity expectations from query tokens (`off`/`disabled`/`false` vs `on`/`enabled`/`true`).
+    // hardcode-scan: closed-class (boolean polarity particles only)
+    let mut q_bool_targets: Vec<(u32, bool)> = Vec::new();
+    {
+        let q_raw = raw_tokens(&ql_full);
+        for (idx, w) in q_raw.iter().enumerate() {
+            let pol = match w.as_str() {
+                "off" | "disabled" | "false" | "unchecked" | "excluded" | "without" | "no" => {
+                    Some(false)
+                }
+                "on" | "enabled" | "true" | "included" | "active" => Some(true),
+                _ => None,
+            };
+            if let Some(p) = pol {
+                let lo = idx.saturating_sub(3);
+                let hi = (idx + 4).min(q_raw.len());
+                for tw in &q_raw[lo..hi] {
+                    if tw.len() >= 3 && is_content(tw) && !is_confirm_scaffold(tw) {
+                        if let Some(sid) = ctx.ix.vocab.get(&stem_term(&stem(tw))) {
+                            if !q_bool_targets.iter().any(|&(k, _)| k == sid) {
+                                q_bool_targets.push((sid, p));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    let polarity_bonus = |tr: &TurnIx, si: usize| -> f32 {
+    let polarity_bonus = |tr: &TurnIx, ti: usize, si: usize| -> f32 {
         let prose = &tr.body_for_headers;
         let no_chg = prose_confirms_no_change(prose);
         let done_act = prose_reports_completed_action(prose);
         let mut bonus = score_tool_name_alignment(&tr.tool_names, &q_toks, &q_stems);
+        // Q16.16 schema-agnostic JSON boolean KV polarity alignment (+55_706 / 65_536 = +0.85, -114_688 / 65_536 = -1.75).
+        if !q_bool_targets.is_empty() && !tr.tool_bool_kv.is_empty() {
+            let mut kv_delta_q16: i64 = 0;
+            for &(qk, qp) in &q_bool_targets {
+                if let Some(&(_, tv)) = tr.tool_bool_kv.iter().find(|&&(tk, _)| tk == qk) {
+                    if tv == qp {
+                        kv_delta_q16 = kv_delta_q16.saturating_add(55_706);
+                    } else {
+                        kv_delta_q16 = kv_delta_q16.saturating_sub(114_688);
+                    }
+                }
+            }
+            bonus += (kv_delta_q16.clamp(-229_376, 167_118) as f32) / 65_536.0;
+        }
+        if has_concessive_anyway && (tr.tool_has_rejected || sess_has_rejected[si]) {
+            bonus += 2.50;
+        }
         match dialog_state {
             DialogState::NoMutation => {
                 if !tr.tool_has_mutation {
@@ -438,13 +557,20 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
                 }
             }
             DialogState::PendingDirective => {
-                if !tr.tool_has_mutation {
-                    bonus += 1.40;
-                } else {
-                    bonus -= 1.35;
-                }
-                if prose.contains('?') {
-                    bonus += 0.90;
+                let is_live_frontier = sess_last_tool[si] == Some(ti)
+                    && !tr.tool_has_mutation
+                    && !sess_last_tool_is_mut[si]
+                    && !sess_frontier_done[si]
+                    && !sess_frontier_farewell[si];
+                if is_live_frontier {
+                    bonus += 2.10;
+                    if prose.contains('?') {
+                        bonus += 0.90;
+                    }
+                } else if tr.tool_has_mutation || sess_last_tool_is_mut[si] {
+                    bonus -= 1.65;
+                } else if sess_frontier_done[si] || sess_frontier_farewell[si] {
+                    bonus -= 1.25;
                 }
                 if done_act {
                     bonus -= 1.85;
@@ -453,6 +579,9 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
             DialogState::ConfirmMutation => {
                 if tr.tool_has_mutation {
                     bonus += 1.30;
+                    if sess_last_tool[si] == Some(ti) {
+                        bonus += 0.75;
+                    }
                 }
                 if done_act {
                     bonus += 0.45;
@@ -462,7 +591,7 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
                 }
             }
             DialogState::Neutral => {
-                if no_chg && ctx.q.text.to_ascii_lowercase().contains("no ") {
+                if no_chg && ql_full.contains("no ") {
                     bonus += 0.60;
                 }
             }
@@ -515,7 +644,7 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
             let (idf_sum, idf_cov) = idf_overlap(tr);
             let t_norm = (ctx.t_own[ti].max(0.0) / t_max_cand).clamp(0.0, 2.0);
             let closing_bonus = if last_ti == Some(ti) { 0.35 } else { 0.0 };
-            let pol = polarity_bonus(tr, si);
+            let pol = polarity_bonus(tr, ti, si);
             let sc = 1.65 * t_norm
                 + 0.35 * idf_sum.min(18.0)
                 + 2.40 * idf_cov
@@ -529,10 +658,23 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
             }
         }
         let (s_idf_sum, s_idf_cov, s_handles, s_digits) = session_non_scaffold_overlap(si);
-        let non_scaffold_gate = (total_q_idf / (total_q_idf + 6.0)).clamp(0.0, 1.0);
+        let non_scaffold_gate = if q_idf_terms.is_empty() {
+            1.0
+        } else {
+            (total_q_idf / (total_q_idf + 6.0)).clamp(0.0, 1.0)
+        };
         let s_norm = (ctx.s_score[si].max(0.0) / s_max_cand).clamp(0.0, 2.0) * non_scaffold_gate;
         let open_bonus = if is_anaphoric_followup_q && sess_open_exchange[si] {
-            3.25
+            let qa_adj = if q_idf_terms.is_empty()
+                && ctx.ix.session_turns[si]
+                    .last()
+                    .is_some_and(|&lt| ctx.ix.turns[lt].body_for_headers.contains('?'))
+            {
+                1.20
+            } else {
+                0.0
+            };
+            3.25 + qa_adj
         } else {
             0.0
         };
@@ -629,10 +771,14 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
         } else {
             0.0
         };
-        let non_scaffold_gate = (total_q_idf / (total_q_idf + 6.0)).clamp(0.0, 1.0);
+        let non_scaffold_gate = if q_idf_terms.is_empty() {
+            1.0
+        } else {
+            (total_q_idf / (total_q_idf + 6.0)).clamp(0.0, 1.0)
+        };
         let s_norm = s_norm * non_scaffold_gate;
         let (_, s_idf_cov, _, _) = session_non_scaffold_overlap(si);
-        let pol = polarity_bonus(tr, si);
+        let pol = polarity_bonus(tr, ti, si);
         let sc = 1.35 * s_norm
             + 1.15 * t_norm
             + 0.30 * idf_sum.min(18.0)

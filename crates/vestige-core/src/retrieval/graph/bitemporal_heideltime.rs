@@ -191,10 +191,10 @@ pub(in crate::retrieval) fn compile_ingest_timex_anchors(
         let Some(u_secs) = unit_secs else {
             continue;
         };
-        // Pattern 1: "last <unit>" / "next <unit>"
-        if i > 0 && low[i - 1] == "last" {
+        // Pattern 1: "last <unit>" / "past <unit>" / "next <unit>"
+        if i > 0 && (low[i - 1] == "last" || low[i - 1] == "past") {
             let s = anchor_ts - u_secs;
-            push_iv((s, s + u_secs));
+            push_iv((s, anchor_ts));
             continue;
         }
         if i > 0 && low[i - 1] == "next" {
@@ -203,6 +203,7 @@ pub(in crate::retrieval) fn compile_ingest_timex_anchors(
             continue;
         }
         // Pattern 2: "<n> <unit> ago|before|after|later" or "a few/couple <unit> ago"
+        // Centered on `[anchor + sg*n*u - u/2, anchor + sg*n*u + u/2)`.
         if i > 0 && i + 1 < low.len() {
             let n_opt = parse_small_numeral(&low[i - 1]).or_else(|| {
                 if low[i - 1] == "few" {
@@ -221,7 +222,8 @@ pub(in crate::retrieval) fn compile_ingest_timex_anchors(
                 };
                 if let Some(sg) = sign {
                     let center = anchor_ts + sg * (n as i64) * u_secs;
-                    push_iv((center, center + u_secs));
+                    let half = (u_secs / 2).max(SECS_PER_DAY / 2);
+                    push_iv((center - half, center + half));
                 }
             }
         }
@@ -231,6 +233,22 @@ pub(in crate::retrieval) fn compile_ingest_timex_anchors(
 
 /// Resolve closed-class relative-date phrases (`yesterday`, `last week`, `two Saturdays ago`,
 /// `two months ago`, `three days after`) against anchor timestamp `anchor_ts` into a half-open `[v_s, v_e)` interval.
+/// Closed-form 1D Wasserstein-1 (`W_1`) Cauchy transport kernel between two uniform intervals
+/// `[a0, a1)` and `[b0, b1)` in `Q16.16`: `W_1 = (|a0 - b0| + |a1 - b1|) / 2`,
+/// `K_q16 = (65536 * sigma) / (sigma + 2 * W_1)`.
+pub(in crate::retrieval) fn wasserstein1_cauchy_q16(a: (i64, i64), b: (i64, i64)) -> u64 {
+    let w1_2x = (a.0.abs_diff(b.0)).saturating_add(a.1.abs_diff(b.1)) as u128;
+    let span_a = a.1.saturating_sub(a.0).max(SECS_PER_DAY) as u128;
+    let span_b = b.1.saturating_sub(b.0).max(SECS_PER_DAY) as u128;
+    let sigma = span_a.max(span_b).max((SECS_PER_DAY * 2) as u128);
+    let denom = sigma.saturating_add(w1_2x);
+    if denom == 0 {
+        65_536
+    } else {
+        ((65_536u128.saturating_mul(sigma)) / denom).min(65_536) as u64
+    }
+}
+
 pub(in crate::retrieval) fn resolve_relative_interval(
     tokens: &[&str],
     anchor_ts: i64,

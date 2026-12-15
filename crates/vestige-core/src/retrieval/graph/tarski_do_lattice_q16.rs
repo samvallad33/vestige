@@ -80,6 +80,20 @@ pub(in crate::retrieval) fn apply_stage11_tarski_do_lattice_q16(
     if n < 2 {
         return;
     }
+    // Skip Pearl do-mutilation when the query anchors a specific relative/calendar time interval.
+    {
+        let q_toks_iv = raw_tokens(q_text);
+        let q_refs_iv: Vec<&str> = q_toks_iv.iter().map(String::as_str).collect();
+        if plan.intent.temporal
+            && crate::retrieval::graph::bitemporal_heideltime::resolve_relative_interval(
+                &q_refs_iv,
+                1_700_000_000,
+            )
+            .is_some()
+        {
+            return;
+        }
+    }
     let anteriority = is_anteriority_query(q_text);
 
     // Build chronological node table from top `n` candidates.

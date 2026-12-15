@@ -740,6 +740,15 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             &mut gc_s11,
         );
     }
+    if eff_it.multi_hop || deficit_b || split_mh_hash {
+        crate::retrieval::graph::hits_deduction_auth_q16::apply_stage11_hits_deduction_auth_q16(
+            ix,
+            plan,
+            t_exact_mask,
+            &t_scene,
+            &mut final_turn_indices,
+        );
+    }
 
     ctx.bridge_boost = bridge_boost;
     ctx.t_scene = t_scene;

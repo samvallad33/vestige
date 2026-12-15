@@ -4843,8 +4843,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
     // C10: Slot-0-Anchored Jonker-Volgenant Bipartite Marriage + VCG Clarke-Pivot Top-5 Slate
     // Marries distinct uncovered query groups / stratigraphic eras 1-to-1 to Slots 1..5 while keeping Slot 0 sealed.
-    let is_sum_slate = crate::retrieval::eff_summary_request(&q.text);
-    if (eff_it.multi_hop || is_sum_slate)
+    let is_sum_slate = false;
+    if eff_it.multi_hop
         && !eff_it.is_event_sequence
         && final_turn_indices.len() >= 5
         && plan.groups.len() >= 2

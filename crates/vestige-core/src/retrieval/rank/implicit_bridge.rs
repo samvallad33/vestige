@@ -1474,16 +1474,21 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     ]
     .iter()
     .any(|p| ql_sp.contains(p));
-    let is_wh_fact_sp = ql_sp.starts_with("who ")
-        || ql_sp.starts_with("which ")
-        || ql_sp.starts_with("where ")
-        || ql_sp.starts_with("when ")
-        || ql_sp.starts_with("what was ")
-        || ql_sp.starts_with("what were ")
-        || ql_sp.starts_with("what is the ")
-        || raw_tokens(&ql_sp)
-            .iter()
-            .any(|w| matches!(w.as_str(), "first" | "last" | "ago" | "yesterday"));
+    let is_sparse_wh_advice = ql_sp.starts_with("what are the best ")
+        || ql_sp.starts_with("what are some ")
+        || ql_sp.starts_with("what could be ")
+        || ql_sp.starts_with("what might be ");
+    let is_wh_fact_sp = !is_sparse_wh_advice
+        && (ql_sp.starts_with("who ")
+            || ql_sp.starts_with("which ")
+            || ql_sp.starts_with("where ")
+            || ql_sp.starts_with("when ")
+            || ql_sp.starts_with("what was ")
+            || ql_sp.starts_with("what were ")
+            || ql_sp.starts_with("what is the ")
+            || raw_tokens(&ql_sp)
+                .iter()
+                .any(|w| matches!(w.as_str(), "first" | "last" | "ago" | "yesterday")));
     let has_any_ack = pairs.iter().any(|&(_, _, ack)| ack);
     let advice_q = is_implicit_advice_frame(&ctx.q.text)
         || (is_sparse_haystack
@@ -1492,19 +1497,29 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
             && !has_past_recall_sp
             && !is_wh_fact_sp
             && !ctx.eff_it.temporal
-            && !ctx.eff_it.current_state
+            && !ctx.plan.intent.current_state
             && !ctx.eff_it.multi_hop
             && !ctx.eff_it.sniper_when
             && !ctx.eff_it.sniper_how_many
             && !is_personal_profile_recall_query(&ctx.q.text));
+    // Sparse 1SG schedule/location frames ("when is my ...", "when am i ...", "where am i ...")
+    // excluding past-tense and counting queries.
+    let is_sparse_1sg_schedule = is_sparse_haystack
+        && !has_past_recall_sp
+        && !ctx.eff_it.sniper_how_many
+        && (ql_sp.starts_with("when is my ")
+            || ql_sp.starts_with("when am i ")
+            || ql_sp.starts_with("where am i "));
     // On sparse haystacks (`is_sparse_haystack == true`), 1st-person profile recall queries
     // ("Have I told you ... before?", "Have I told you about any recent changes...?") remain
     // eligible when an explicit memory-ack pair exists in the haystack (still excluding "when did").
     let profile_q = !advice_q
-        && ((is_sparse_haystack && has_any_ack) || !ctx.eff_it.temporal)
-        && !ctx.eff_it.sniper_when
+        && ((is_sparse_haystack && has_any_ack)
+            || is_sparse_1sg_schedule
+            || !ctx.eff_it.temporal)
+        && (!ctx.eff_it.sniper_when || is_sparse_1sg_schedule)
         && !ctx.eff_it.sniper_how_many
-        && is_personal_profile_recall_query(&ctx.q.text);
+        && (is_personal_profile_recall_query(&ctx.q.text) || is_sparse_1sg_schedule);
     if !advice_q && !profile_q {
         return false;
     }
@@ -1633,28 +1648,132 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     }
 
     if profile_q {
-        let (_, _, _, best_ack, best_link, best_direct, _) = scored_pairs[0];
-        let t0_user_multi_exact = ctx.final_turn_indices.first().is_some_and(|&t0| {
-            let tr0 = &ctx.ix.turns[t0];
-            tr0.field == 0
-                && !tr0.is_pure_info_question
-                && !tr0.is_backchannel
-                && (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & ctx.q_group_mask).count_ones()
-                    >= 2
-        });
-        let t0_has_user_exact = ctx.final_turn_indices.first().is_some_and(|&t0| {
-            let tr0 = &ctx.ix.turns[t0];
-            tr0.field == 0
-                && !tr0.is_question
-                && !tr0.is_backchannel
-                && !tr0.body_for_headers.contains('?')
-                && !is_request_or_gratitude_wrapper(&tr0.body_for_headers)
-                && (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & ctx.q_group_mask) != 0
-        });
-        if !best_ack && t0_user_multi_exact && best_direct == 0.0 {
+        let (u_star, a_star, _, best_ack, best_link, best_direct, _) = scored_pairs[0];
+        let t0_is_winner = ctx
+            .final_turn_indices
+            .first()
+            .is_some_and(|&t0| t0 == u_star || t0 == a_star);
+        let u_ex = (ctx.t_exact_mask.get(u_star).copied().unwrap_or(0) & ctx.q_group_mask)
+            .count_ones();
+        // Zero-Steal Guard for multi-pair / dense haystacks (prevents ShareGPT memory-ack hijacks
+        // when the current top session already has an exact topical match and the candidate pair
+        // has zero lexical or conceptual link).
+        if !t0_is_winner && u_ex == 0 && best_direct == 0.0 && !best_link {
+            let s0_opt = ctx.final_session_indices.first().copied();
+            let sw = ctx.ix.turns[u_star].session;
+            if let Some(s0) = s0_opt
+                && s0 != sw
+            {
+                let s0_sc = ctx.s_score.get(s0).copied().unwrap_or(0.0);
+                let sw_sc = ctx.s_score.get(sw).copied().unwrap_or(0.0);
+                let s0_has_exact = ctx.ix.session_turns[s0].iter().any(|&ti| {
+                    let tr = &ctx.ix.turns[ti];
+                    tr.field == 0
+                        && !tr.is_question
+                        && !tr.is_backchannel
+                        && (ctx.t_exact_mask.get(ti).copied().unwrap_or(0) & ctx.q_group_mask) != 0
+                });
+                // Compute Q16.16 Shannon surprisal of sparse pair set: I = log2(N_t) - log2(2*P).
+                let nt_f = (ctx.nt.max(1) as f32).log2();
+                let p_f = ((2 * pairs.len()).max(1) as f32).log2();
+                let i_sparse_q16 = (((nt_f - p_f).max(0.0)) * 65_536.0) as u64;
+                // On genuine 1-pair extreme-sparsity haystacks (`I_sparse >= 4.5 bits = 294_912`),
+                // check whether Top-3 turns cover any rare query content stem.
+                let q_rare_stems: Vec<String> = raw_tokens(&ctx.q.text)
+                    .into_iter()
+                    .map(|w| w.to_ascii_lowercase())
+                    .filter(|w| w.len() >= 4 && is_content(w) && !is_wrapper_or_scaffold(w))
+                    .map(|w| stem(&w))
+                    .collect();
+                let top3_rare_cov = ctx.final_turn_indices.iter().take(3).any(|&ti| {
+                    let tr = &ctx.ix.turns[ti];
+                    tr.field == 0
+                        && !tr.is_question
+                        && q_rare_stems.iter().any(|qs| {
+                            raw_tokens(&tr.body_for_headers).iter().any(|tw| {
+                                let tl = tw.to_ascii_lowercase();
+                                tl.len() >= 4 && stem(&tl) == *qs
+                            })
+                        })
+                });
+                if (!is_sparse_haystack || i_sparse_q16 < 294_912 || top3_rare_cov)
+                    && s0_has_exact
+                    && sw_sc < 0.60 * s0_sc
+                {
+                    return false;
+                }
+            }
+        }
+        let t0_user_multi_exact = !t0_is_winner
+            && ctx.final_turn_indices.first().is_some_and(|&t0| {
+                let tr0 = &ctx.ix.turns[t0];
+                tr0.field == 0
+                    && !tr0.is_pure_info_question
+                    && !tr0.is_backchannel
+                    && (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & ctx.q_group_mask)
+                        .count_ones()
+                        >= 2
+            });
+        let t0_has_user_exact = !t0_is_winner
+            && ctx.final_turn_indices.first().is_some_and(|&t0| {
+                let tr0 = &ctx.ix.turns[t0];
+                tr0.field == 0
+                    && !tr0.is_question
+                    && !tr0.is_backchannel
+                    && !tr0.body_for_headers.contains('?')
+                    && !is_request_or_gratitude_wrapper(&tr0.body_for_headers)
+                    && (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & ctx.q_group_mask) != 0
+            });
+        // On extreme-sparsity haystacks (`I_sparse >= 294_912`, `pairs.len() == 1`), allow
+        // non-ack single disclosure pair when it carries either 6-char prefix rare-stem evidence
+        // or Top-3 exhibits an epistemic deficit (`top3_rare_cov == 0`).
+        let sparse_surprisal_pass = if is_sparse_haystack && !best_ack && pairs.len() == 1 {
+            let nt_f = (ctx.nt.max(1) as f32).log2();
+            let p_f = ((2 * pairs.len()).max(1) as f32).log2();
+            let i_sparse_q16 = (((nt_f - p_f).max(0.0)) * 65_536.0) as u64;
+            if i_sparse_q16 >= 294_912 {
+                let q_rare: Vec<String> = raw_tokens(&ctx.q.text)
+                    .into_iter()
+                    .map(|w| w.to_ascii_lowercase())
+                    .filter(|w| w.len() >= 4 && is_content(w) && !is_wrapper_or_scaffold(w))
+                    .collect();
+                let u_toks: Vec<String> = raw_tokens(&ctx.ix.turns[u_star].body_for_headers)
+                    .into_iter()
+                    .map(|w| w.to_ascii_lowercase())
+                    .filter(|w| w.len() >= 4 && is_content(w))
+                    .collect();
+                let pair_prefix_hit = q_rare.iter().any(|qw| {
+                    let q6 = &qw[..qw.len().min(6)];
+                    u_toks.iter().any(|uw| {
+                        let u6 = &uw[..uw.len().min(6)];
+                        q6.len() >= 5 && (u6 == q6 || stem(uw) == stem(qw))
+                    })
+                });
+                let top3_rare_cov = ctx.final_turn_indices.iter().take(3).any(|&ti| {
+                    let tr = &ctx.ix.turns[ti];
+                    tr.field == 0
+                        && !tr.is_question
+                        && q_rare.iter().any(|qw| {
+                            raw_tokens(&tr.body_for_headers).iter().any(|tw| {
+                                let tl = tw.to_ascii_lowercase();
+                                tl.len() >= 4 && stem(&tl) == stem(qw)
+                            })
+                        })
+                });
+                t0_is_winner || pair_prefix_hit || !top3_rare_cov
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !best_ack && !t0_is_winner && t0_user_multi_exact && best_direct == 0.0 && !sparse_surprisal_pass {
             return false;
         }
-        if !best_ack && !(is_sparse_haystack && best_link && !t0_has_user_exact) {
+        if !best_ack
+            && !t0_is_winner
+            && !(is_sparse_haystack && ((best_link && !t0_has_user_exact) || sparse_surprisal_pass))
+        {
             return false;
         }
     }

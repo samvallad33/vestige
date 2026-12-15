@@ -223,6 +223,10 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
             low.contains("[task_done]")
                 || low.contains("you're all set")
                 || low.contains("you\u{2019}re all set")
+                || low.contains("that's all i needed")
+                || low.contains("that\u{2019}s all i needed")
+                || low.contains("i'm all set")
+                || low.contains("i\u{2019}m all set")
         };
         let is_open_frontier_session = |si: usize| -> bool {
             let members = &ctx.ix.session_turns[si];
@@ -244,6 +248,7 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
                 q_stems_a.insert(stem(&wl));
             }
         }
+        let q_is_terminal_closing = is_closed_signoff(&ctx.q.text);
         let open_question_overlap = |si: usize| -> usize {
             let Some(&last_ti) = ctx.ix.session_turns[si].last() else {
                 return 0;
@@ -255,24 +260,50 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
             {
                 return 0;
             }
+            // Scope strictly to the `?` interrogative clause(s), excluding generic closing offers.
             let mut hits = 0usize;
-            for tok in raw_tokens(&last_tr.body_for_headers) {
-                let wl = tok.to_ascii_lowercase();
-                if wl.len() >= 3 && is_content(&wl) && q_stems_a.contains(&stem(&wl)) {
-                    hits += 1;
+            for clause in last_tr.body_for_headers.split(['.', '!', '\n']) {
+                if !clause.contains('?') {
+                    continue;
+                }
+                let cl = clause.to_ascii_lowercase();
+                // hardcode-scan: closed-class (generic conversational closing offer frames)
+                if cl.contains("anything else")
+                    || cl.contains("help you with")
+                    || cl.contains("assist you")
+                    || cl.contains("other questions")
+                {
+                    continue;
+                }
+                for tok in raw_tokens(clause) {
+                    let wl = tok.to_ascii_lowercase();
+                    if wl.len() >= 3 && is_content(&wl) && q_stems_a.contains(&stem(&wl)) {
+                        hits += 1;
+                    }
                 }
             }
             hits
         };
         let inc_si0 = ctx.final_session_indices[0];
+        let inc_s0_q16 = score_to_q16(
+            ctx.s_score.get(inc_si0).copied().unwrap_or(0.0)
+                + ctx.bridge_boost.get(inc_si0).copied().unwrap_or(0.0),
+        );
         let inc_q_ov = open_question_overlap(inc_si0);
-        if inc_q_ov == 0 && !q_stems_a.is_empty() {
+        if !q_is_terminal_closing && inc_q_ov == 0 && !q_stems_a.is_empty() {
             let mut best_qa: Option<(usize, usize, usize)> = None;
             for (pos, &si) in ctx.final_session_indices.iter().enumerate().take(6).skip(1) {
                 if !ctx.ix.session_turns[si]
                     .iter()
                     .any(|&ti| ctx.ix.turns[ti].has_tool_call)
                 {
+                    continue;
+                }
+                let cand_s_q16 = score_to_q16(
+                    ctx.s_score.get(si).copied().unwrap_or(0.0)
+                        + ctx.bridge_boost.get(si).copied().unwrap_or(0.0),
+                );
+                if inc_s0_q16 > 0 && cand_s_q16.saturating_mul(100) < inc_s0_q16.saturating_mul(60) {
                     continue;
                 }
                 let ov = open_question_overlap(si);
@@ -365,11 +396,31 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
     // -------------------------------------------------------------------------
     // Path B: Dialogue State-Evolution Poset (Dilworth-Fulkerson Chain Cover)
     // -------------------------------------------------------------------------
+    if ctx.implicit_disclosure_locked
+        || ctx.torrens_locked_head
+        || ctx.eff_it.is_event_sequence
+    {
+        return;
+    }
     if !query_requests_current_state(&ctx.q.text, &ctx.eff_it) {
         return;
     }
     if crate::retrieval::eff_summary_request(&ctx.q.text) || ctx.seq_mode_eff {
         return;
+    }
+    // Skip Path B when the query anchors a specific relative/calendar time interval.
+    {
+        let q_toks_iv = raw_tokens(&ctx.q.text);
+        let q_refs_iv: Vec<&str> = q_toks_iv.iter().map(String::as_str).collect();
+        if ctx.eff_it.temporal
+            && crate::retrieval::graph::bitemporal_heideltime::resolve_relative_interval(
+                &q_refs_iv,
+                1_700_000_000,
+            )
+            .is_some()
+        {
+            return;
+        }
     }
 
     let ns_u32 = (ctx.ix.session_turns.len() as u32).max(1);

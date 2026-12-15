@@ -1590,7 +1590,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // Strictly gated to `eff_it.temporal` (never Single-Hop queries that happen to contain "first"/"before").
         if eff_it.temporal && smax > 0.0 {
             use crate::retrieval::graph::bitemporal_heideltime::{
-                interval_overlap_q16, resolve_relative_interval,
+                interval_overlap_q16, resolve_relative_interval, wasserstein1_cauchy_q16,
             };
             let q_toks_ht = raw_tokens(&q.text);
             let q_refs_ht: Vec<&str> = q_toks_ht.iter().map(String::as_str).collect();
@@ -1598,13 +1598,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let q_anchor = parse_date(&q.date).max(max_sts);
             if q_anchor > 0 {
                 if let Some(q_iv) = resolve_relative_interval(&q_refs_ht, q_anchor) {
-                    let ht_cap = 0.18 * smax;
+                    let ht_cap = 0.22 * smax;
                     for si in 0..ns {
                         let sts = ix.session_ts[si];
                         if sts <= 0 || (s_score[si] <= 0.0 && bridge_boost[si] <= 0.0) {
                             continue;
                         }
-                        let mut best_ov = interval_overlap_q16(q_iv, (sts, sts + 86_400));
+                        let mut best_ov = interval_overlap_q16(q_iv, (sts, sts + 86_400))
+                            .max((wasserstein1_cauchy_q16(q_iv, (sts, sts + 86_400)) * 3) / 4);
                         let mut best_timex_turn: Option<(usize, u64)> = None;
                         for &ti in &ix.session_turns[si] {
                             let tr = &ix.turns[ti];
@@ -1614,7 +1615,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             {
                                 let mut t_ov: u64 = 0;
                                 for &t_iv in &tr.resolved_timex {
-                                    let ov = interval_overlap_q16(q_iv, t_iv);
+                                    let ov = interval_overlap_q16(q_iv, t_iv)
+                                        .max((wasserstein1_cauchy_q16(q_iv, t_iv) * 3) / 4);
                                     if ov > t_ov {
                                         t_ov = ov;
                                     }
@@ -1622,19 +1624,23 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                 if t_ov > best_ov {
                                     best_ov = t_ov;
                                 }
-                                if t_ov > 0 && best_timex_turn.is_none_or(|(_, bo)| t_ov > bo) {
+                                if t_ov > 16_384 && best_timex_turn.is_none_or(|(_, bo)| t_ov > bo) {
                                     best_timex_turn = Some((ti, t_ov));
                                 }
                             }
                         }
-                        if best_ov > 0 {
-                            let lift = ht_cap * ((best_ov as f32) / 65_536.0);
+                        // Couple W1 temporal transport with user-origin topical relevance so
+                        // chronologically nearby distractors cannot hijack topically unrelated queries.
+                        let rel_ratio = ((s_score[si].max(0.0)) / smax).clamp(0.0, 1.0);
+                        if best_ov > 16_384 && rel_ratio >= 0.35 {
+                            let lift = ht_cap * ((best_ov as f32) / 65_536.0) * rel_ratio;
                             bridge_boost[si] += lift;
                         }
                         if let Some((ti, t_ov)) = best_timex_turn
                             && lexical_tmax > 0.0
+                            && rel_ratio >= 0.35
                         {
-                            let t_lift = 0.16 * lexical_tmax * ((t_ov as f32) / 65_536.0);
+                            let t_lift = 0.18 * lexical_tmax * ((t_ov as f32) / 65_536.0) * rel_ratio;
                             t_scene[ti] += t_lift;
                             t_scene_sess[ti] += t_lift;
                         }
