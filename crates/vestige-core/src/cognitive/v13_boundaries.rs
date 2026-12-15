@@ -175,8 +175,13 @@ impl BatesonDoubleBindSolver {
                 conflicting.push("VESTIGE-RULES");
                 conflicting.push("EXECUTION-LEASE");
             }
+            if (op_allowed_mask & lease_required_mask) == 0 {
+                conflicting.push("OP-GATE");
+                conflicting.push("EXECUTION-LEASE");
+            }
             if conflicting.is_empty() {
                 conflicting.push("OP-GATE");
+                conflicting.push("VESTIGE-RULES");
                 conflicting.push("EXECUTION-LEASE");
             }
         }
@@ -238,10 +243,8 @@ impl WeickDropToolsReset {
         dirty_files: usize,
         unanchored_lines: usize,
     ) -> WeickResetDecision {
-        let collapse = falsified_verifications >= 3
-            && (dirty_files >= 4
-                || unanchored_lines >= 200
-                || (dirty_files == 0 && unanchored_lines == 0));
+        let collapse = falsified_verifications >= 5
+            || (falsified_verifications >= 3 && (dirty_files >= 3 || unanchored_lines >= 200));
         WeickResetDecision {
             reset_required: collapse,
             safe_action: if collapse {

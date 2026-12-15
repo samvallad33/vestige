@@ -177,11 +177,18 @@ fn chain_phrase_digest(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"vestige:lzend:phrase:v1");
     hasher.update(prev);
-    let src_tag = source_phrase.map_or(u64::MAX, |s| u64::try_from(s).unwrap_or(u64::MAX));
-    hasher.update(&src_tag.to_le_bytes());
-    hasher.update(&(len as u64).to_le_bytes());
+    match source_phrase {
+        None => {
+            hasher.update(&[0_u8]);
+        }
+        Some(s) => {
+            hasher.update(&[1_u8]);
+            hasher.update(&u64::try_from(s).unwrap_or(u64::MAX).to_le_bytes());
+        }
+    }
+    hasher.update(&u64::try_from(len).unwrap_or(u64::MAX).to_le_bytes());
     hasher.update(&[trailing_byte]);
-    hasher.update(&(end_offset as u64).to_le_bytes());
+    hasher.update(&u64::try_from(end_offset).unwrap_or(u64::MAX).to_le_bytes());
     *hasher.finalize().as_bytes()
 }
 
@@ -194,6 +201,7 @@ pub struct LzEndLog {
     phrases: Vec<LzEndPhrase>,
     phrase_depths: Vec<u16>,
     merkle_tip: [u8; 32],
+    sealed: bool,
     /// Encoder-only sliding lookup window (never touched during `extract_slice`).
     encoder_history: Vec<u8>,
     encoder_gram_first: HashMap<u32, usize>,
@@ -212,6 +220,7 @@ impl LzEndLog {
             phrases: Vec::new(),
             phrase_depths: Vec::new(),
             merkle_tip: *blake3::hash(b"vestige:lzend:genesis:v1").as_bytes(),
+            sealed: false,
             encoder_history: Vec::new(),
             encoder_gram_first: HashMap::new(),
         }
@@ -227,26 +236,46 @@ impl LzEndLog {
         self.phrases.len()
     }
 
-    /// Drops the encoder lookup scratchpad while keeping compressed phrases intact for zero-copy reading.
+    /// Drops the encoder lookup scratchpad while marking the log read-only for zero-copy reading.
     pub fn seal_for_read_only(&mut self) {
+        self.sealed = true;
         self.encoder_history.clear();
         self.encoder_history.shrink_to_fit();
         self.encoder_gram_first.clear();
         self.encoder_gram_first.shrink_to_fit();
     }
 
+    /// Returns true once `seal_for_read_only` has frozen the compressed log against further appends.
+    pub fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+
     /// Appends `bytes` as immutable phrase-aligned `LZ-End` records without rewriting prior phrases.
+    /// Rejects mutations once `seal_for_read_only` has dropped the encoder history window.
+    pub fn try_append_segment(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        if self.sealed {
+            return Err("lzend_log_sealed_read_only");
+        }
+        self.append_segment(bytes);
+        Ok(())
+    }
+
+    /// Appends `bytes` as immutable phrase-aligned `LZ-End` records without rewriting prior phrases.
+    /// No-op if `seal_for_read_only` has been called.
     pub fn append_segment(&mut self, bytes: &[u8]) {
         const MAX_DEPTH: u16 = 12;
         const MAX_LOOKAHEAD: usize = 512;
 
+        if self.sealed {
+            return;
+        }
         let base_offset = self.encoder_history.len();
         self.encoder_history.extend_from_slice(bytes);
         let total_len = self.encoder_history.len();
 
         let mut pos = base_offset;
         while pos < total_len {
-            let mut chosen: Option<(usize, usize)> = None;
+            let mut chosen: Option<(usize, usize, u16)> = None;
             if pos + 4 <= total_len
                 && let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) = (
                     self.encoder_history.get(pos),
@@ -273,14 +302,23 @@ impl LzEndLog {
                         let upper = self.phrases.partition_point(|p| p.end_offset <= limit_end);
                         if upper > 0 {
                             let cand_idx = upper - 1;
-                            if let (Some(p_ref), Some(&depth)) =
-                                (self.phrases.get(cand_idx), self.phrase_depths.get(cand_idx))
+                            let span_first =
+                                self.phrases.partition_point(|p| p.end_offset <= src_start);
+                            let max_span_depth = self
+                                .phrase_depths
+                                .get(span_first..=cand_idx)
+                                .unwrap_or(&[])
+                                .iter()
+                                .copied()
+                                .max()
+                                .unwrap_or(MAX_DEPTH);
+                            if let Some(p_ref) = self.phrases.get(cand_idx)
                                 && p_ref.end_offset > src_start
-                                && depth < MAX_DEPTH
+                                && max_span_depth < MAX_DEPTH
                             {
                                 let copy_k = p_ref.end_offset - src_start;
                                 if copy_k > 0 && pos + copy_k < total_len {
-                                    chosen = Some((cand_idx, copy_k));
+                                    chosen = Some((cand_idx, copy_k, max_span_depth));
                                 }
                             }
                         }
@@ -289,15 +327,12 @@ impl LzEndLog {
             }
 
             let (source_phrase, len, trailing_pos, depth) = match chosen {
-                Some((src_idx, copy_k)) => {
-                    let d = self
-                        .phrase_depths
-                        .get(src_idx)
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_add(1);
-                    (Some(src_idx), copy_k + 1, pos + copy_k, d)
-                }
+                Some((src_idx, copy_k, max_span_depth)) => (
+                    Some(src_idx),
+                    copy_k + 1,
+                    pos + copy_k,
+                    max_span_depth.saturating_add(1),
+                ),
                 None => (None, 1, pos, 0),
             };
 

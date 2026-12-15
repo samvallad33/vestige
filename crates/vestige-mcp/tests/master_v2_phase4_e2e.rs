@@ -146,4 +146,63 @@ fn pid_aimd_controller_and_cached_prefix_voi_knapsack_optimize_budget() {
     ];
     let packed = pack_voi_knapsack_q16(&items, 200);
     assert_eq!(packed, vec![1]);
+
+    // Audit regressions: inverted bounds do not panic, 100%-free items pack on zero budget,
+    // high-gain singletons beat dense tiny items, and dead terminal self-cycles prune cleanly.
+    let inv_ctrl = TokenBudgetController::new(500, 1_000, 200, 49_152);
+    assert_eq!(inv_ctrl.budget_tokens, 1_000);
+    let free_packed = pack_voi_knapsack_q16(
+        &[VoiItem {
+            id: 7,
+            gain_q16: 10_000,
+            raw_tokens: 500,
+            cache_discount_q16: 65_536,
+        }],
+        0,
+    );
+    assert_eq!(free_packed, vec![7]);
+    let best_single = pack_voi_knapsack_q16(
+        &[
+            VoiItem {
+                id: 1,
+                gain_q16: 2,
+                raw_tokens: 1,
+                cache_discount_q16: 0,
+            },
+            VoiItem {
+                id: 2,
+                gain_q16: 100,
+                raw_tokens: 100,
+                cache_discount_q16: 0,
+            },
+        ],
+        100,
+    );
+    assert_eq!(best_single, vec![2]);
+
+    let self_cycle = compress_causal_topology(
+        &[
+            WeightedCausalEdge {
+                from: 0,
+                to: 4,
+                relation: "causes".into(),
+                weight_q16: 50_000,
+            },
+            WeightedCausalEdge {
+                from: 0,
+                to: 50,
+                relation: "causes".into(),
+                weight_q16: 50_000,
+            },
+            WeightedCausalEdge {
+                from: 50,
+                to: 0,
+                relation: "causes".into(),
+                weight_q16: 50_000,
+            },
+        ],
+        &[0, 4],
+    );
+    assert_eq!(self_cycle.edges.len(), 1);
+    assert_eq!(self_cycle.edges[0].wire, "@0<@4|causes|1|76");
 }

@@ -123,4 +123,18 @@ fn compact_passport_conditional_304_absence_oracle_and_kv_determinism() {
     )
     .unwrap();
     assert_ne!(kv_digest, [0_u8; 32]);
+
+    // Audit regressions: trailing spaces round-trip in VWC-2 and zero-expiry passports are rejected at t=0.
+    let space_entries = vec![Vwc2Entry {
+        score_q16: 65_536,
+        dt_secs: 5,
+        summary: "trailing space preserved  ".into(),
+    }];
+    let encoded_sp = encode_vwc2_slate(&space_entries);
+    let decoded_sp = decode_vwc2_slate(&encoded_sp);
+    assert_eq!(decoded_sp.len(), 1);
+    assert_eq!(decoded_sp[0].summary, "trailing space preserved  ");
+
+    let zero_exp = CompactPassport::issue(&secret, 1, 0, 1);
+    assert!(!zero_exp.verify(&secret, 0));
 }

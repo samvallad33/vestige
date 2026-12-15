@@ -67,7 +67,7 @@ pub fn int_log2_q16(val: u64) -> u64 {
     let exp = val.ilog2();
     let base = 1_u64 << exp;
     let rem = val.saturating_sub(base);
-    let frac = (rem << 16) >> exp;
+    let frac = u64::try_from((u128::from(rem) << 16) >> exp).unwrap_or(u64::MAX);
     (u64::from(exp) << 16).saturating_add(frac)
 }
 
@@ -178,11 +178,22 @@ pub fn evaluate_cognitive_suite(input: &CognitiveSuiteInput) -> CognitiveGoverna
         input.has_walk_proof,
         input.falsified_streak >= 3,
     );
-    if !aff.can_edit && !input.has_walk_proof && input.target_out_degree >= 6 {
+    if !aff.can_edit {
+        let (decision, witness_val) = if input.falsified_streak >= 3 {
+            (
+                CognitiveDecision::Quarantine,
+                usize::try_from(input.falsified_streak).unwrap_or(usize::MAX),
+            )
+        } else {
+            (
+                CognitiveDecision::RequireInspection,
+                input.target_out_degree,
+            )
+        };
         push_r(seal_cognitive_receipt(
             "V9-04",
-            CognitiveDecision::RequireInspection,
-            &input.target_out_degree.to_le_bytes(),
+            decision,
+            &witness_val.to_le_bytes(),
         ));
     }
 
@@ -190,7 +201,7 @@ pub fn evaluate_cognitive_suite(input: &CognitiveSuiteInput) -> CognitiveGoverna
     let danger = v11_activity::DangerCoStimulator::evaluate(
         true,
         &v11_activity::DangerSignals {
-            assertion_drop: input.expected_min_tests > input.executed_tests,
+            assertion_drop: input.exit_code == 0 && input.expected_min_tests > input.executed_tests,
             labile_drift_count: input.drifted_fences,
             sensitive_path_touched: input.signal2_damage_active,
             unclosed_failure_burst: input.open_failures,
@@ -205,7 +216,9 @@ pub fn evaluate_cognitive_suite(input: &CognitiveSuiteInput) -> CognitiveGoverna
     }
 
     // V13-06 Weick Drop-Tools Reset check.
-    let weick = v13_boundaries::WeickDropToolsReset::evaluate(input.falsified_streak, 0, 0);
+    let diff_pressure = input.drifted_fences.saturating_add(input.open_failures);
+    let weick =
+        v13_boundaries::WeickDropToolsReset::evaluate(input.falsified_streak, diff_pressure, 0);
     if weick.reset_required {
         push_r(seal_cognitive_receipt(
             "V13-06",

@@ -142,7 +142,7 @@ fn split_statements(input: &str) -> Vec<String> {
             continue;
         }
         let next = chars.get(i + 1).copied();
-        if ch == ';' || ch == '\n' {
+        if ch == ';' || ch == '\n' || ch == '`' || ch == '(' || ch == ')' {
             let trimmed = cur.trim();
             if !trimmed.is_empty() {
                 stmts.push(trimmed.to_string());
@@ -151,13 +151,25 @@ fn split_statements(input: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if (ch == '&' && next == Some('&')) || (ch == '|' && next == Some('|')) {
+        if (ch == '&' && next == Some('&'))
+            || (ch == '|' && next == Some('|'))
+            || (ch == '|' && next == Some('&'))
+        {
             let trimmed = cur.trim();
             if !trimmed.is_empty() {
                 stmts.push(trimmed.to_string());
             }
             cur.clear();
             i += 2;
+            continue;
+        }
+        if ch == '|' || ch == '&' {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                stmts.push(trimmed.to_string());
+            }
+            cur.clear();
+            i += 1;
             continue;
         }
         cur.push(ch);
@@ -170,10 +182,18 @@ fn split_statements(input: &str) -> Vec<String> {
     stmts
 }
 
-fn tokenize_words(stmt: &str) -> Vec<String> {
+#[derive(Clone, Debug)]
+struct WordToken {
+    text: String,
+    single_quoted: bool,
+}
+
+fn tokenize_words(stmt: &str) -> Vec<WordToken> {
     let mut toks = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
+    let mut cur_single_only = true;
+    let mut saw_any_quote = false;
     let mut escaped = false;
     for ch in stmt.chars() {
         if escaped {
@@ -183,6 +203,7 @@ fn tokenize_words(stmt: &str) -> Vec<String> {
         }
         if ch == '\\' && quote != Some('\'') {
             escaped = true;
+            cur_single_only = false;
             continue;
         }
         if let Some(q) = quote {
@@ -194,19 +215,46 @@ fn tokenize_words(stmt: &str) -> Vec<String> {
             continue;
         }
         if ch == '\'' || ch == '"' {
+            saw_any_quote = true;
+            if ch == '"' {
+                cur_single_only = false;
+            }
             quote = Some(ch);
             continue;
         }
         if ch.is_whitespace() {
             if !cur.is_empty() {
-                toks.push(std::mem::take(&mut cur));
+                toks.push(WordToken {
+                    text: std::mem::take(&mut cur),
+                    single_quoted: saw_any_quote && cur_single_only,
+                });
+                cur_single_only = true;
+                saw_any_quote = false;
             }
+            continue;
+        }
+        if ch == '<' || ch == '>' {
+            if !cur.is_empty() {
+                toks.push(WordToken {
+                    text: std::mem::take(&mut cur),
+                    single_quoted: saw_any_quote && cur_single_only,
+                });
+                cur_single_only = true;
+                saw_any_quote = false;
+            }
+            toks.push(WordToken {
+                text: ch.to_string(),
+                single_quoted: false,
+            });
             continue;
         }
         cur.push(ch);
     }
     if !cur.is_empty() {
-        toks.push(cur);
+        toks.push(WordToken {
+            text: cur,
+            single_quoted: saw_any_quote && cur_single_only,
+        });
     }
     toks
 }
@@ -296,6 +344,16 @@ fn substitute_vars(
     out
 }
 
+fn flag_requests_command_string(flag: &str) -> bool {
+    if flag == "-c" {
+        return true;
+    }
+    flag.starts_with('-')
+        && !flag.starts_with("--")
+        && flag.len() > 1
+        && flag.chars().skip(1).any(|ch| ch == 'c')
+}
+
 fn unwrap_shell_and_normalize_into(
     expr: &str,
     depth: usize,
@@ -305,6 +363,10 @@ fn unwrap_shell_and_normalize_into(
     out_stmts: &mut Vec<Vec<String>>,
 ) {
     if depth >= 8 {
+        out_stmts.push(vec![
+            "__depth_limit_exceeded__".to_string(),
+            expr.trim().to_string(),
+        ]);
         return;
     }
     for stmt in split_statements(expr) {
@@ -312,46 +374,38 @@ fn unwrap_shell_and_normalize_into(
         if raw_tokens.is_empty() {
             continue;
         }
-        // Unwrap nested shell wrapper (`sh -c ...` / `bash -c ...` / `eval ...`).
-        let head = raw_tokens.first().map_or("", String::as_str);
-        let base = shell_base(head).to_ascii_lowercase();
-        if matches!(base.as_str(), "sh" | "bash" | "zsh" | "dash")
-            && raw_tokens.get(1).map(String::as_str) == Some("-c")
-            && raw_tokens.len() >= 3
-        {
-            let nested = raw_tokens.get(2..).unwrap_or(&[]).join(" ");
-            unwrap_shell_and_normalize_into(
-                &nested,
-                depth + 1,
-                bindings,
-                free_slots,
-                next_slot,
-                out_stmts,
-            );
-            continue;
-        }
-        if base == "eval" && raw_tokens.len() >= 2 {
-            let nested = raw_tokens.get(1..).unwrap_or(&[]).join(" ");
-            unwrap_shell_and_normalize_into(
-                &nested,
-                depth + 1,
-                bindings,
-                free_slots,
-                next_slot,
-                out_stmts,
-            );
-            continue;
-        }
 
-        // Consume leading `VAR=VALUE` shell environment assignments cleanly.
-        while let Some(first) = raw_tokens.first().cloned() {
-            if let Some((lhs, rhs)) = first.split_once('=')
+        // Consume leading `VAR=VALUE` shell assignments and wrapper binaries (`env`, `command`, `exec`).
+        loop {
+            if let Some(first) = raw_tokens.first().cloned()
+                && let Some((lhs, rhs)) = first.text.split_once('=')
                 && is_valid_ident(lhs)
             {
-                let resolved = substitute_vars(rhs, bindings, free_slots, next_slot);
+                let resolved = if first.single_quoted {
+                    rhs.to_string()
+                } else {
+                    substitute_vars(rhs, bindings, free_slots, next_slot)
+                };
                 bindings.insert(lhs.to_string(), resolved);
                 raw_tokens.remove(0);
                 continue;
+            }
+            if let Some(first) = raw_tokens.first() {
+                let first_base = shell_base(&first.text).to_ascii_lowercase();
+                if matches!(first_base.as_str(), "env" | "command" | "exec" | "builtin") {
+                    raw_tokens.remove(0);
+                    while raw_tokens
+                        .first()
+                        .is_some_and(|tok| tok.text.starts_with('-') && tok.text != "-")
+                    {
+                        let stop = raw_tokens.first().is_some_and(|tok| tok.text == "--");
+                        raw_tokens.remove(0);
+                        if stop {
+                            break;
+                        }
+                    }
+                    continue;
+                }
             }
             break;
         }
@@ -359,23 +413,92 @@ fn unwrap_shell_and_normalize_into(
             continue;
         }
 
-        // Normalize command & arguments alpha-invariantly and intern into statements.
-        let mut normalized_toks = Vec::with_capacity(raw_tokens.len());
-        let first_lower = raw_tokens
-            .first()
-            .map_or_default(|t| t.to_ascii_lowercase());
-        let is_sql_casefold = matches!(
-            first_lower.as_str(),
-            "drop" | "delete" | "truncate" | "alter" | "select" | "insert" | "update"
-        );
-        for (idx, tok) in raw_tokens.into_iter().enumerate() {
-            let sub = substitute_vars(&tok, bindings, free_slots, next_slot);
-            if idx == 0 || is_sql_casefold {
-                normalized_toks.push(sub.to_ascii_lowercase());
-            } else {
-                normalized_toks.push(sub);
+        // Unwrap nested shell wrapper (`sh`/`bash`/`zsh`/`dash` with `-c`/`-lc`/`-x -c` or `eval`).
+        let head = raw_tokens.first().map_or("", |tok| tok.text.as_str());
+        let base = shell_base(head).to_ascii_lowercase();
+        if matches!(base.as_str(), "sh" | "bash" | "zsh" | "dash") {
+            let mut flag_idx = 1_usize;
+            let mut c_payload_idx: Option<usize> = None;
+            while let Some(arg) = raw_tokens.get(flag_idx) {
+                if arg.text == "--" || !arg.text.starts_with('-') {
+                    break;
+                }
+                if flag_requests_command_string(&arg.text) {
+                    c_payload_idx = Some(flag_idx + 1);
+                    break;
+                }
+                flag_idx += 1;
+            }
+            if let Some(start_idx) = c_payload_idx
+                && start_idx < raw_tokens.len()
+            {
+                let nested: Vec<&str> = raw_tokens
+                    .get(start_idx..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|tok| tok.text.as_str())
+                    .collect();
+                let joined = nested.join(" ");
+                unwrap_shell_and_normalize_into(
+                    &joined,
+                    depth + 1,
+                    bindings,
+                    free_slots,
+                    next_slot,
+                    out_stmts,
+                );
+                continue;
             }
         }
+        if base == "eval" && raw_tokens.len() >= 2 {
+            let nested: Vec<&str> = raw_tokens
+                .get(1..)
+                .unwrap_or(&[])
+                .iter()
+                .map(|tok| tok.text.as_str())
+                .collect();
+            let joined = nested.join(" ");
+            unwrap_shell_and_normalize_into(
+                &joined,
+                depth + 1,
+                bindings,
+                free_slots,
+                next_slot,
+                out_stmts,
+            );
+            continue;
+        }
+
+        // Substitute variables first (respecting single quotes) then normalize basename and SQL casefolding.
+        let mut substituted: Vec<String> = raw_tokens
+            .into_iter()
+            .map(|tok| {
+                if tok.single_quoted {
+                    tok.text
+                } else {
+                    substitute_vars(&tok.text, bindings, free_slots, next_slot)
+                }
+            })
+            .collect();
+        if let Some(cmd_tok) = substituted.first_mut() {
+            let norm_cmd = shell_base(cmd_tok).to_ascii_lowercase();
+            *cmd_tok = norm_cmd;
+        }
+        let is_sql_casefold = matches!(
+            substituted.first().map(String::as_str),
+            Some("drop" | "delete" | "truncate" | "alter" | "select" | "insert" | "update")
+        );
+        let normalized_toks: Vec<String> = substituted
+            .into_iter()
+            .enumerate()
+            .map(|(idx, tok)| {
+                if idx == 0 || is_sql_casefold {
+                    tok.to_ascii_lowercase()
+                } else {
+                    tok
+                }
+            })
+            .collect();
         out_stmts.push(normalized_toks);
     }
 }

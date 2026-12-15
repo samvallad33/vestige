@@ -30,11 +30,18 @@ fn contains_bytes_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
         return false;
     }
-    haystack.windows(needle_lower.len()).any(|win| {
-        win.iter()
-            .zip(needle_lower.iter())
-            .all(|(&h, &n)| h.to_ascii_lowercase() == n)
-    })
+    let digit_start = needle_lower.first().is_some_and(u8::is_ascii_digit);
+    haystack
+        .windows(needle_lower.len())
+        .enumerate()
+        .any(|(idx, win)| {
+            if digit_start && idx > 0 && haystack.get(idx - 1).is_some_and(u8::is_ascii_digit) {
+                return false;
+            }
+            win.iter()
+                .zip(needle_lower.iter())
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        })
 }
 
 impl ProtentionalEnvelope {

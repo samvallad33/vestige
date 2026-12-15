@@ -100,4 +100,10 @@ fn lzend_log_extracts_historical_slice_without_decompressing_from_byte_zero() {
         "random-access extraction took too long: {:?}",
         elapsed
     );
+
+    // Audit regression: sealed log rejects post-seal appends and keeps total_uncompressed_bytes monotonic.
+    let bytes_before = log.total_uncompressed_bytes();
+    assert!(log.is_sealed());
+    assert!(log.try_append_segment(b"tamper").is_err());
+    assert_eq!(log.total_uncompressed_bytes(), bytes_before);
 }

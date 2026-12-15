@@ -270,10 +270,12 @@ fn format_folded_wire(from: u64, to: u64, rel: &str, hops: usize, min_weight_q16
 
 fn has_strong_alternative_path(
     edges: &[WeightedCausalEdge],
+    drop_flags: &[bool],
     skip_idx: usize,
     src: u64,
     dst: u64,
     min_weight_q16: u64,
+    relation: &str,
 ) -> bool {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
@@ -284,7 +286,12 @@ fn has_strong_alternative_path(
             return true;
         }
         for (idx, edge) in edges.iter().enumerate() {
-            if idx == skip_idx || edge.from != cur || edge.weight_q16 < min_weight_q16 {
+            if idx == skip_idx
+                || drop_flags.get(idx).copied().unwrap_or(false)
+                || edge.from != cur
+                || edge.relation != relation
+                || edge.weight_q16 < min_weight_q16
+            {
                 continue;
             }
             if visited.insert(edge.to) {
@@ -299,96 +306,124 @@ fn has_strong_alternative_path(
 }
 
 /// Executes 3-stage pre-serialization causal graph compression:
-/// 1. Weight-guarded Transitive Reduction,
-/// 2. Steiner backbone pruning preserving reachability across `terminals`,
+/// 1. Weight-guarded and relation-guarded Transitive Reduction,
+/// 2. Steiner backbone pruning preserving distinct-terminal paths,
 /// 3. Degree-2 chain folding (`@from<@to|rel|hops|pct`).
 pub fn compress_causal_topology(
     edges: &[WeightedCausalEdge],
     terminals: &[u64],
 ) -> CompressedTopology {
-    // Stage 1: Weight-guarded Transitive Reduction (process ascending weight so weaker bypasses drop first).
-    let mut ordered: Vec<(usize, WeightedCausalEdge)> = edges.iter().cloned().enumerate().collect();
+    // Stage 1: Relation-guarded & weight-guarded Transitive Reduction (ascending weight).
+    let mut ordered: Vec<(usize, &WeightedCausalEdge)> = edges.iter().enumerate().collect();
     ordered.sort_by_key(|a| a.1.weight_q16);
 
-    let active: Vec<WeightedCausalEdge> = edges.to_vec();
-    let mut drop_flags = vec![false; active.len()];
+    let mut drop_flags = vec![false; edges.len()];
     for (orig_idx, edge) in ordered {
-        let mut temp = Vec::new();
-        for (i, e) in active.iter().enumerate() {
-            if !drop_flags.get(i).copied().unwrap_or(false) {
-                temp.push((i, e.clone()));
-            }
-        }
-        let check_slice: Vec<WeightedCausalEdge> = temp.iter().map(|(_, e)| e.clone()).collect();
-        let skip_pos = temp
-            .iter()
-            .position(|(i, _)| *i == orig_idx)
-            .unwrap_or(usize::MAX);
-        if skip_pos != usize::MAX
-            && has_strong_alternative_path(
-                &check_slice,
-                skip_pos,
-                edge.from,
-                edge.to,
-                edge.weight_q16,
-            )
-            && let Some(flag) = drop_flags.get_mut(orig_idx)
+        if has_strong_alternative_path(
+            edges,
+            &drop_flags,
+            orig_idx,
+            edge.from,
+            edge.to,
+            edge.weight_q16,
+            &edge.relation,
+        ) && let Some(flag) = drop_flags.get_mut(orig_idx)
         {
             *flag = true;
         }
     }
 
-    let mut folded: Vec<FoldedEdge> = active
-        .into_iter()
+    let mut folded: Vec<FoldedEdge> = edges
+        .iter()
         .enumerate()
         .filter(|(i, _)| !drop_flags.get(*i).copied().unwrap_or(false))
         .map(|(_, e)| FoldedEdge {
             wire: format_folded_wire(e.from, e.to, &e.relation, 1, e.weight_q16),
             from: e.from,
             to: e.to,
-            relation: e.relation,
+            relation: e.relation.clone(),
             hops: 1,
             min_weight_q16: e.weight_q16,
         })
         .collect();
 
-    // Stage 2: Steiner backbone pruning preserving paths between requested terminals
+    // Stage 2: Steiner backbone pruning preserving distinct-terminal reachability
     // before folding newly linearized interior chains.
     let term_set: BTreeSet<u64> = terminals.iter().copied().collect();
     if term_set.len() >= 2 {
-        let mut from_term = HashSet::new();
-        let mut q_fwd = VecDeque::new();
+        let mut fwd_reach: HashMap<u64, (u64, bool)> = HashMap::new();
+        let mut q_fwd: VecDeque<(u64, u64)> = VecDeque::new();
         for &t in &term_set {
-            from_term.insert(t);
-            q_fwd.push_back(t);
+            fwd_reach.insert(t, (t, false));
+            q_fwd.push_back((t, t));
         }
-        while let Some(u) = q_fwd.pop_front() {
+        while let Some((u, origin)) = q_fwd.pop_front() {
+            if u != origin && term_set.contains(&u) {
+                continue;
+            }
             for e in &folded {
-                if e.from == u && from_term.insert(e.to) {
-                    q_fwd.push_back(e.to);
+                if e.from != u {
+                    continue;
+                }
+                let changed = match fwd_reach.get_mut(&e.to) {
+                    None => {
+                        fwd_reach.insert(e.to, (origin, false));
+                        true
+                    }
+                    Some(entry) if !entry.1 && entry.0 != origin => {
+                        entry.1 = true;
+                        true
+                    }
+                    _ => false,
+                };
+                if changed {
+                    q_fwd.push_back((e.to, origin));
                 }
             }
         }
 
-        let mut to_term = HashSet::new();
-        let mut q_rev = VecDeque::new();
+        let mut rev_reach: HashMap<u64, (u64, bool)> = HashMap::new();
+        let mut q_rev: VecDeque<(u64, u64)> = VecDeque::new();
         for &t in &term_set {
-            to_term.insert(t);
-            q_rev.push_back(t);
+            rev_reach.insert(t, (t, false));
+            q_rev.push_back((t, t));
         }
-        while let Some(v) = q_rev.pop_front() {
+        while let Some((v, dest)) = q_rev.pop_front() {
+            if v != dest && term_set.contains(&v) {
+                continue;
+            }
             for e in &folded {
-                if e.to == v && to_term.insert(e.from) {
-                    q_rev.push_back(e.from);
+                if e.to != v {
+                    continue;
+                }
+                let changed = match rev_reach.get_mut(&e.from) {
+                    None => {
+                        rev_reach.insert(e.from, (dest, false));
+                        true
+                    }
+                    Some(entry) if !entry.1 && entry.0 != dest => {
+                        entry.1 = true;
+                        true
+                    }
+                    _ => false,
+                };
+                if changed {
+                    q_rev.push_back((e.from, dest));
                 }
             }
         }
 
         folded.retain(|e| {
-            from_term.contains(&e.from)
-                && to_term.contains(&e.to)
-                && from_term.contains(&e.to)
-                && to_term.contains(&e.from)
+            let Some(&(src_t, src_multi)) = fwd_reach.get(&e.from) else {
+                return false;
+            };
+            let Some(&(dst_t, dst_multi)) = rev_reach.get(&e.to) else {
+                return false;
+            };
+            if !src_multi && term_set.contains(&e.to) && src_t == e.to {
+                return false;
+            }
+            src_multi || dst_multi || src_t != dst_t
         });
     }
 
@@ -455,7 +490,14 @@ pub fn compress_causal_topology(
         }
     }
 
-    folded.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
+    folded.sort_by(|a, b| {
+        a.from
+            .cmp(&b.from)
+            .then_with(|| a.to.cmp(&b.to))
+            .then_with(|| a.relation.cmp(&b.relation))
+            .then_with(|| a.hops.cmp(&b.hops))
+            .then_with(|| b.min_weight_q16.cmp(&a.min_weight_q16))
+    });
     let mut kept = BTreeSet::new();
     for e in &folded {
         kept.insert(e.from);
@@ -497,10 +539,11 @@ impl TokenBudgetController {
         max_budget: u64,
         target_util_q16: u64,
     ) -> Self {
+        let clamped_max = max_budget.max(min_budget);
         Self {
-            budget_tokens: initial_budget.clamp(min_budget, max_budget),
+            budget_tokens: initial_budget.clamp(min_budget, clamped_max),
             min_budget,
-            max_budget,
+            max_budget: clamped_max,
             target_util_q16: target_util_q16.clamp(1, Q16_ONE),
             prev_error_q16: 0,
             prev2_error_q16: 0,
@@ -563,30 +606,52 @@ pub struct VoiItem {
 /// Packs highest VoI/effective-cost items within `budget_tokens`, applying exact `Q16.16`
 /// cached-prefix cost discounting `raw_tokens * (1 - cache_discount)`.
 pub fn pack_voi_knapsack_q16(items: &[VoiItem], budget_tokens: u64) -> Vec<u64> {
-    let mut ranked: Vec<(u128, u64, u64)> = items
+    let mut ranked: Vec<(u128, u64, u64, u64)> = items
         .iter()
-        .map(|item| {
+        .filter(|item| item.gain_q16 > 0)
+        .filter_map(|item| {
             let discount = item.cache_discount_q16.min(Q16_ONE);
             let factor = Q16_ONE.saturating_sub(discount);
-            let eff_cost = ((item.raw_tokens.saturating_mul(factor)) >> 16).max(1);
-            let density = (u128::from(item.gain_q16) << 16) / u128::from(eff_cost);
-            (density, eff_cost, item.id)
+            let scaled = u128::from(item.raw_tokens).saturating_mul(u128::from(factor));
+            let eff_cost = u64::try_from(scaled >> 16).unwrap_or(u64::MAX);
+            if eff_cost > budget_tokens {
+                return None;
+            }
+            let density = if eff_cost == 0 {
+                u128::MAX
+            } else {
+                (u128::from(item.gain_q16) << 16) / u128::from(eff_cost)
+            };
+            Some((density, eff_cost, item.id, item.gain_q16))
         })
         .collect();
 
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0)
+            .then_with(|| b.3.cmp(&a.3))
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
 
     let mut chosen = Vec::new();
     let mut spent = 0_u64;
-    for (_, eff_cost, id) in ranked {
+    let mut greedy_gain: u128 = 0;
+    for &(_, eff_cost, id, gain) in &ranked {
         if spent.saturating_add(eff_cost) <= budget_tokens {
             spent = spent.saturating_add(eff_cost);
+            greedy_gain = greedy_gain.saturating_add(u128::from(gain));
             chosen.push(id);
         }
+    }
+
+    // 0-1 knapsack 2-approximation guard: never lose to a single feasible high-gain item.
+    let best_single = ranked
+        .iter()
+        .max_by(|a, b| a.3.cmp(&b.3).then_with(|| b.2.cmp(&a.2)));
+    if let Some(&(_, _, best_id, best_gain)) = best_single
+        && u128::from(best_gain) > greedy_gain
+    {
+        return vec![best_id];
     }
     chosen
 }

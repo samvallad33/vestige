@@ -25,7 +25,7 @@ class VestigeAudioWorklet extends AudioWorkletProcessor {
 					msg.azimuth || 0,
 					msg.elevation || 0,
 					msg.distance || 1,
-					msg.paramA || 0.5,
+					msg.paramA ?? 0.5,
 					msg.paramB || 0
 				);
 			}

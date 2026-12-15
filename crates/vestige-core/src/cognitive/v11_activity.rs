@@ -46,6 +46,9 @@ impl OvsiankinaResumeQuarantine {
                 drifted.push(path.clone());
             }
         }
+        for failure in &snapshot.unresolved_failures {
+            drifted.push(format!("UNRESOLVED:{failure}"));
+        }
         if drifted.is_empty() {
             ResumeVerdict::Clean
         } else {
@@ -288,7 +291,7 @@ impl JanetFixedIdeaLiquidator {
         Ok(())
     }
 
-    /// Returns cumulative active retry tension across quarantined ideas.
+    /// Returns the number of distinct active fixed-idea signatures queued for liquidation.
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.active_ideas.len()

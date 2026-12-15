@@ -116,6 +116,8 @@ jobs:
       - name: Test
         run: |
           cargo test -p vestige-hook
+          cargo test -p vestige-audio
+          cargo test -p vestige-observatory
           cargo test -p strata --all-features
           cargo test -p vestige-core --features connectors,codebase-git --tests
           cargo test -p vestige-mcp --test three_tool_surface_e2e
@@ -380,6 +382,7 @@ jobs:
 
       - name: Build release
         run: |
+          cargo check -p vestige-mcp --no-default-features
           cargo build --release -p vestige-mcp
           cargo build --release -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade
 

@@ -17,20 +17,26 @@ const ENTRY_SHADERS: &[&str] = &[
     "tonemap",
 ];
 
-fn find_slangc() -> PathBuf {
+fn find_slangc() -> Option<PathBuf> {
     if let Ok(p) = env::var("SLANGC") {
         let pb = PathBuf::from(p);
         if pb.is_file() {
-            return pb;
+            return Some(pb);
         }
     }
-    if let Ok(home) = env::var("HOME") {
-        let local = Path::new(&home).join(".local/bin/slangc");
-        if local.is_file() {
-            return local;
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = env::var(env_key) {
+            let local = Path::new(&home).join(".local/bin/slangc");
+            if local.is_file() {
+                return Some(local);
+            }
+            let local_exe = Path::new(&home).join(".local/bin/slangc.exe");
+            if local_exe.is_file() {
+                return Some(local_exe);
+            }
         }
     }
-    PathBuf::from("slangc")
+    None
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -39,12 +45,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let prebuilt_dir = shader_dir.join("prebuilt");
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
+    println!("cargo:rerun-if-env-changed=SLANGC");
     println!(
         "cargo:rerun-if-changed={}",
         shader_dir.join("common.slang").display()
     );
 
-    let slangc = find_slangc();
+    let slangc = find_slangc().unwrap_or_else(|| PathBuf::from("slangc"));
 
     for name in ENTRY_SHADERS {
         let src = shader_dir.join(format!("{name}.slang"));
@@ -53,7 +60,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("cargo:rerun-if-changed={}", src.display());
         println!("cargo:rerun-if-changed={}", prebuilt.display());
 
-        let slang_ok = Command::new(&slangc)
+        match Command::new(&slangc)
             .arg(&src)
             .arg("-I")
             .arg(&shader_dir)
@@ -62,15 +69,26 @@ fn main() -> Result<(), Box<dyn Error>> {
             .arg("-o")
             .arg(&dst)
             .output()
-            .is_ok_and(|out| out.status.success());
-
-        if !slang_ok {
-            fs::copy(&prebuilt, &dst).map_err(|e| {
-                format!(
-                    "slangc unavailable and prebuilt WGSL fallback failed for {}: {e}",
-                    prebuilt.display()
+        {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(format!(
+                    "slangc failed compiling {} (status {}): {}",
+                    src.display(),
+                    out.status,
+                    stderr.trim()
                 )
-            })?;
+                .into());
+            }
+            Err(_) => {
+                fs::copy(&prebuilt, &dst).map_err(|e| {
+                    format!(
+                        "slangc unavailable and prebuilt WGSL fallback failed for {}: {e}",
+                        prebuilt.display()
+                    )
+                })?;
+            }
         }
     }
     Ok(())

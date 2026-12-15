@@ -101,7 +101,11 @@ impl BehaviorSettingSynomorph {
     /// Classifies canonical repo path prefix deterministically into its Behavior Zone.
     #[must_use]
     pub fn classify_path(path: &str) -> BehaviorZone {
-        let norm = path.replace('\\', "/");
+        let replaced = path.replace('\\', "/");
+        let mut norm = replaced.as_str();
+        while let Some(rest) = norm.strip_prefix("./").or_else(|| norm.strip_prefix('/')) {
+            norm = rest;
+        }
         if norm.starts_with("crates/vestige-hook/") || norm.contains("native_gate.rs") {
             BehaviorZone::SecurityGate
         } else if norm.starts_with("crates/vestige-core/src/retrieval/")

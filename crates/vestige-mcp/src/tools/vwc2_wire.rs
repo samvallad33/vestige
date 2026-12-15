@@ -88,14 +88,17 @@ pub fn encode_vwc2_slate(entries: &[Vwc2Entry]) -> String {
 pub fn decode_vwc2_slate(wire: &str) -> Vec<Vwc2Entry> {
     let mut entries = Vec::new();
     for line in wire.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        if clean.trim().is_empty() {
             continue;
         }
-        let mut parts = trimmed.splitn(4, '|');
-        let Some(_handle) = parts.next() else {
+        let mut parts = clean.splitn(4, '|');
+        let Some(handle) = parts.next() else {
             continue;
         };
+        if !handle.starts_with('@') {
+            continue;
+        }
         let Some(score_str) = parts.next() else {
             continue;
         };
@@ -105,13 +108,14 @@ pub fn decode_vwc2_slate(wire: &str) -> Vec<Vwc2Entry> {
         let Some(raw_summary) = parts.next() else {
             continue;
         };
-        let score_pct = score_str.parse::<u64>().unwrap_or(0).min(100);
+        let Ok(raw_pct) = score_str.parse::<u64>() else {
+            continue;
+        };
+        let score_pct = raw_pct.min(100);
         let score_q16 = (score_pct.saturating_mul(Q16_ONE)) / 100;
-        let dt_secs = dt_str
-            .strip_suffix('s')
-            .unwrap_or(dt_str)
-            .parse::<i64>()
-            .unwrap_or(0);
+        let Ok(dt_secs) = dt_str.strip_suffix('s').unwrap_or(dt_str).parse::<i64>() else {
+            continue;
+        };
         entries.push(Vwc2Entry {
             score_q16,
             dt_secs,
@@ -165,7 +169,7 @@ impl GearCdcIndex {
     pub fn ingest_or_ref(&mut self, data: &[u8]) -> Vec<String> {
         const MIN_CHUNK: usize = 32;
         const MAX_CHUNK: usize = 256;
-        const MASK: u64 = 0x3F;
+        const MASK: u64 = 0xFC00_0000_0000_0000;
 
         let mut tokens = Vec::new();
         let mut start = 0_usize;
@@ -324,7 +328,7 @@ impl CompactPassport {
             *dst = *src;
         }
         let expiry = u64::from_le_bytes(exp_bytes);
-        now_unix <= expiry
+        expiry > 0 && now_unix <= expiry
     }
 
     /// Encodes as compact URL-safe unpadded 48-char token (`<= 16` BPE tokens).
@@ -382,7 +386,9 @@ impl StrataAbsenceOracle {
 
     /// Builds absence oracle over `keys` with >=16 bits per entry and power-of-two modulus.
     pub fn build(keys: &[&[u8]]) -> Self {
-        let min_bits = keys.len().saturating_mul(16).max(512).next_power_of_two();
+        let raw_bits = keys.len().saturating_mul(16).max(512);
+        let max_pow2 = 1_usize << (usize::BITS.saturating_sub(2));
+        let min_bits = raw_bits.checked_next_power_of_two().unwrap_or(max_pow2);
         let words_len = min_bits / 64;
         let bit_mask = min_bits - 1;
         let mut words = vec![0_u64; words_len];

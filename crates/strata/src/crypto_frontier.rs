@@ -10,6 +10,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 const VDF_STEP_DOMAIN: &[u8] = b"vestige:vdf:step:v1";
 const VDF_PROOF_DOMAIN: &[u8] = b"vestige:vdf:proof:v1";
 const BFT_ROOT_DOMAIN: &[u8] = b"vestige:bft:root:v1";
+const MAX_VDF_STEPS: u64 = 1_000_000;
 
 /// Errors returned by `crypto_frontier` clocks, VDF verifiers, and BFT guards.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,9 +340,16 @@ impl HlcTimestamp {
                 node_id: self.node_id,
             })
         } else {
+            let next_logical =
+                self.logical
+                    .checked_add(1)
+                    .ok_or(CryptoFrontierError::ClockDriftExceeded {
+                        delta_ms: u64::MAX,
+                        max_delta_ms: max_drift_ms,
+                    })?;
             Ok(Self {
                 physical_ms: self.physical_ms,
-                logical: self.logical.saturating_add(1),
+                logical: next_logical,
                 node_id: self.node_id,
             })
         }
@@ -354,6 +362,13 @@ impl HlcTimestamp {
         remote: Self,
         max_drift_ms: u64,
     ) -> Result<Self, CryptoFrontierError> {
+        let local_ahead = self.physical_ms.saturating_sub(wall_ms);
+        if local_ahead > max_drift_ms {
+            return Err(CryptoFrontierError::ClockDriftExceeded {
+                delta_ms: local_ahead,
+                max_delta_ms: max_drift_ms,
+            });
+        }
         let ahead = remote.physical_ms.saturating_sub(wall_ms);
         if ahead > max_drift_ms {
             return Err(CryptoFrontierError::ClockDriftExceeded {
@@ -363,11 +378,27 @@ impl HlcTimestamp {
         }
         let new_phys = wall_ms.max(self.physical_ms).max(remote.physical_ms);
         let new_logical = if new_phys == self.physical_ms && new_phys == remote.physical_ms {
-            self.logical.max(remote.logical).saturating_add(1)
+            self.logical.max(remote.logical).checked_add(1).ok_or(
+                CryptoFrontierError::ClockDriftExceeded {
+                    delta_ms: u64::MAX,
+                    max_delta_ms: max_drift_ms,
+                },
+            )?
         } else if new_phys == self.physical_ms {
-            self.logical.saturating_add(1)
+            self.logical
+                .checked_add(1)
+                .ok_or(CryptoFrontierError::ClockDriftExceeded {
+                    delta_ms: u64::MAX,
+                    max_delta_ms: max_drift_ms,
+                })?
         } else if new_phys == remote.physical_ms {
-            remote.logical.saturating_add(1)
+            remote
+                .logical
+                .checked_add(1)
+                .ok_or(CryptoFrontierError::ClockDriftExceeded {
+                    delta_ms: u64::MAX,
+                    max_delta_ms: max_drift_ms,
+                })?
         } else {
             0
         };
@@ -417,6 +448,11 @@ fn vdf_proof_commitment(
     h.update(output);
     h.update(&steps.to_le_bytes());
     h.update(&checkpoint_stride.to_le_bytes());
+    h.update(
+        &u64::try_from(checkpoints.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
     for (idx, dig) in checkpoints {
         h.update(&idx.to_le_bytes());
         h.update(dig);
@@ -427,29 +463,34 @@ fn vdf_proof_commitment(
 impl HashChainVdfProof {
     /// Computes a deterministic sequential BLAKE3 VDF proof for `steps` iterations.
     pub fn prove(challenge: [u8; 32], steps: u64, checkpoint_stride: u64) -> Self {
+        let bounded_steps = steps.clamp(1, MAX_VDF_STEPS);
         let stride = checkpoint_stride.max(1);
         let mut state = challenge;
         let mut checkpoints = Vec::new();
-        for step_idx in 0..steps {
+        for step_idx in 0..bounded_steps {
             state = vdf_step(&state, step_idx);
             let done = step_idx.saturating_add(1);
-            if done % stride == 0 || done == steps {
+            if done % stride == 0 || done == bounded_steps {
                 checkpoints.push((done, state));
             }
         }
-        let commitment = vdf_proof_commitment(&challenge, &state, steps, stride, &checkpoints);
+        let commitment =
+            vdf_proof_commitment(&challenge, &state, bounded_steps, stride, &checkpoints);
         Self {
             challenge,
             output: state,
-            steps,
+            steps: bounded_steps,
             checkpoint_stride: stride,
             checkpoints,
             commitment,
         }
     }
 
-    /// Deterministically verifies envelope integrity, checkpoints, and terminal VDF output.
+    /// Deterministically verifies envelope integrity, exact checkpoint schedule, and terminal VDF output.
     pub fn verify(&self) -> Result<(), CryptoFrontierError> {
+        if self.steps == 0 || self.steps > MAX_VDF_STEPS || self.checkpoint_stride == 0 {
+            return Err(CryptoFrontierError::InvalidVdfProof);
+        }
         let expected_commit = vdf_proof_commitment(
             &self.challenge,
             &self.output,
@@ -465,10 +506,11 @@ impl HashChainVdfProof {
         for step_idx in 0..self.steps {
             state = vdf_step(&state, step_idx);
             let done = step_idx.saturating_add(1);
-            if let Some(&(cp_step, cp_dig)) = self.checkpoints.get(next_cp_idx)
-                && cp_step == done
-            {
-                if cp_dig != state {
+            if done % self.checkpoint_stride == 0 || done == self.steps {
+                let Some(&(cp_step, cp_dig)) = self.checkpoints.get(next_cp_idx) else {
+                    return Err(CryptoFrontierError::InvalidVdfProof);
+                };
+                if cp_step != done || cp_dig != state {
                     return Err(CryptoFrontierError::InvalidVdfProof);
                 }
                 next_cp_idx = next_cp_idx.saturating_add(1);
@@ -532,13 +574,16 @@ impl PathOramVault {
 
     /// Reads or writes `block_id` along a full leaf-to-root oblivious path and evicts greedily.
     pub fn access(&mut self, block_id: u64, write_payload: Option<[u8; 64]>) -> Option<[u8; 64]> {
+        let known = self.position_map.contains_key(&block_id);
         let old_leaf = self
             .position_map
             .get(&block_id)
             .copied()
             .unwrap_or_else(|| self.next_leaf());
         let new_leaf = self.next_leaf();
-        self.position_map.insert(block_id, new_leaf);
+        if known || write_payload.is_some() {
+            self.position_map.insert(block_id, new_leaf);
+        }
 
         for level in 0..=self.depth {
             let bidx = bucket_index_for_leaf_level(old_leaf, level, self.depth);

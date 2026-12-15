@@ -164,6 +164,7 @@ impl SequiturGrammar {
     /// Compresses repetitive token sequences by folding repeated digrams and enforcing
     /// digram uniqueness and rule utility (`usage >= 2`).
     pub fn induce(tokens: &[u32]) -> Self {
+        let reserved: std::collections::BTreeSet<u32> = tokens.iter().copied().collect();
         let mut seq = tokens.to_vec();
         let mut rules: BTreeMap<u32, SequiturRule> = BTreeMap::new();
         let mut next_rule_id = NON_TERMINAL_BASE;
@@ -192,8 +193,11 @@ impl SequiturGrammar {
                 break;
             };
 
+            while reserved.contains(&next_rule_id) || rules.contains_key(&next_rule_id) {
+                next_rule_id = next_rule_id.wrapping_add(1);
+            }
             let rid = next_rule_id;
-            next_rule_id = next_rule_id.saturating_add(1);
+            next_rule_id = next_rule_id.wrapping_add(1);
 
             let mut replaced = Vec::with_capacity(seq.len());
             let mut idx = 0_usize;
@@ -227,13 +231,13 @@ impl SequiturGrammar {
         loop {
             let mut counts: HashMap<u32, usize> = HashMap::new();
             for &sym in &seq {
-                if sym >= NON_TERMINAL_BASE {
+                if rules.contains_key(&sym) {
                     *counts.entry(sym).or_insert(0) += 1;
                 }
             }
             for rule in rules.values() {
                 for &sym in &rule.rhs {
-                    if sym >= NON_TERMINAL_BASE {
+                    if rules.contains_key(&sym) {
                         *counts.entry(sym).or_insert(0) += 1;
                     }
                 }
@@ -296,7 +300,10 @@ fn integer_log2_q16(val: u64) -> u64 {
         return 0;
     }
     let k = val.ilog2();
-    let frac = ((val.saturating_sub(1_u64 << k)) << 16) >> k;
+    let rem = val.saturating_sub(1_u64 << k);
+    let lin = u64::try_from((u128::from(rem) << 16) >> k).unwrap_or(u64::MAX);
+    let sq_corr = (lin.saturating_mul(65_536_u64.saturating_sub(lin)) / 3) >> 16;
+    let frac = lin.saturating_add(sq_corr);
     (u64::from(k) << 16).saturating_add(frac)
 }
 
@@ -308,38 +315,51 @@ impl CtwSurpriseScorer {
         }
     }
 
-    /// Scores `payload` in `Q16.16` bits per byte (`KT` predictor over sliding context window).
+    /// Scores `payload` in `Q16.16` bits per byte via hierarchical `0..=depth` CTW mixture.
     pub fn bits_per_byte_q16(&self, payload: &[u8]) -> u64 {
         if payload.is_empty() {
             return 0;
         }
-        let mut ctx_counts: HashMap<u64, [u32; 256]> = HashMap::new();
-        let mut ctx_totals: HashMap<u64, u32> = HashMap::new();
+        let mut ctx_counts: HashMap<(u8, u64), [u32; 256]> = HashMap::new();
+        let mut ctx_totals: HashMap<(u8, u64), u32> = HashMap::new();
         let mut total_bits_q16 = 0_u64;
 
         for (i, &byte) in payload.iter().enumerate() {
-            let mut ctx = 0_u64;
-            let start = i.saturating_sub(self.depth);
-            for b in payload.get(start..i).unwrap_or(&[]) {
-                ctx = (ctx << 8) | u64::from(*b);
-            }
-            let counts = ctx_counts.entry(ctx).or_insert([0_u32; 256]);
-            let total = ctx_totals.entry(ctx).or_insert(0);
-            let sym_cnt = counts.get(usize::from(byte)).copied().unwrap_or(0);
+            let max_d = self.depth.min(i);
+            let mut p_mix_q24 = 65_536_u64;
+            let mut ctx_packed = 0_u64;
 
-            let denom = 2_u64.saturating_mul(u64::from(*total)).saturating_add(256);
-            let numer = 2_u64.saturating_mul(u64::from(sym_cnt)).saturating_add(1);
-            let neg_log2 = integer_log2_q16(denom).saturating_sub(integer_log2_q16(numer));
+            for d in 0..=max_d {
+                if d > 0 {
+                    let prev_b = payload.get(i - d).copied().unwrap_or(0);
+                    ctx_packed |= u64::from(prev_b) << ((d - 1) * 8);
+                }
+                let key = (u8::try_from(d).unwrap_or(8), ctx_packed);
+                let counts = ctx_counts.entry(key).or_insert([0_u32; 256]);
+                let total = ctx_totals.entry(key).or_insert(0);
+                let sym_cnt = counts.get(usize::from(byte)).copied().unwrap_or(0);
+
+                let denom = 2_u64.saturating_mul(u64::from(*total)).saturating_add(256);
+                let numer = 2_u64.saturating_mul(u64::from(sym_cnt)).saturating_add(1);
+                let p_d_q24 = ((numer << 24).checked_div(denom).unwrap_or(65_536)).max(1);
+                if d == 0 {
+                    p_mix_q24 = p_d_q24;
+                } else if *total > 0 {
+                    p_mix_q24 = ((p_mix_q24.saturating_add(p_d_q24.saturating_mul(3))) / 4).max(1);
+                }
+
+                if let Some(slot) = counts.get_mut(usize::from(byte)) {
+                    *slot = slot.saturating_add(1);
+                }
+                *total = total.saturating_add(1);
+            }
+
+            let neg_log2 = (24_u64 << 16).saturating_sub(integer_log2_q16(p_mix_q24));
             total_bits_q16 = total_bits_q16.saturating_add(neg_log2);
-
-            if let Some(slot) = counts.get_mut(usize::from(byte)) {
-                *slot = slot.saturating_add(1);
-            }
-            *total = total.saturating_add(1);
         }
 
         total_bits_q16
-            .checked_div(payload.len() as u64)
+            .checked_div(u64::try_from(payload.len()).unwrap_or(u64::MAX).max(1))
             .unwrap_or(0)
     }
 
@@ -366,12 +386,12 @@ impl TropicalQ16 {
         Self(self.0.min(other.0))
     }
 
-    /// Tropical multiplication: saturating `self + other` preserving `+INF` absorption.
+    /// Tropical multiplication: saturating `self + other` preserving `+INF` absorption without aliasing `INF`.
     pub fn tropical_mul(self, other: Self) -> Self {
         if self.0 == i32::MAX || other.0 == i32::MAX {
             return Self::INF;
         }
-        Self(self.0.saturating_add(other.0))
+        Self(self.0.saturating_add(other.0).min(i32::MAX - 1))
     }
 }
 
@@ -471,7 +491,7 @@ pub fn karp_max_cycle_mean_q16(n: usize, weights: &[Vec<Option<i32>>]) -> Option
         for m in 0..n {
             if let Some(dm) = dp.get(m).and_then(|r| r.get(v).copied()).flatten() {
                 let len_diff = i64::try_from(n - m).unwrap_or(i64::MAX);
-                let ratio = dn.saturating_sub(dm) / len_diff;
+                let ratio = dn.saturating_sub(dm).div_euclid(len_diff.max(1));
                 vertex_min = Some(vertex_min.map_or(ratio, |prev| prev.min(ratio)));
             }
         }

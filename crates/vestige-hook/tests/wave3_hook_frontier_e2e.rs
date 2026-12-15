@@ -104,4 +104,30 @@ fn binary_forensics_classifies_formats_and_blocks_packed_entropy_sub_5ms() {
         "binary forensics exceeded 5ms budget: {:?}",
         elapsed
     );
+
+    // Audit regressions: trailing /.. containment escape blocked, zero-overlay dilution caught by sliding window,
+    // and Robdd var(u16::MAX) does not alias u16::MAX - 1.
+    let strict_profile = ContainmentProfile {
+        allow_network: false,
+        allow_exec: false,
+        allowed_roots: vec!["/workspace/repo".into()],
+    };
+    assert!(!strict_profile.check_access("fs_read", "/workspace/repo/.."));
+
+    let mut overlay_elf = vec![0x7F, b'E', b'L', b'F'];
+    for rep in 0..20_usize {
+        for b in 0..=255_u8 {
+            overlay_elf.push(b ^ u8::try_from(rep).unwrap_or(0));
+        }
+    }
+    overlay_elf.extend(std::iter::repeat_n(0_u8, 65_536));
+    let overlay_report = inspect_binary_bytes(&overlay_elf);
+    assert!(overlay_report.high_entropy_packed);
+    assert!(overlay_report.blocked);
+
+    let mut bdd = Robdd::new();
+    let v_penult = bdd.var(u16::MAX - 1);
+    let v_last = bdd.var(u16::MAX);
+    assert_ne!(v_penult, v_last);
+    assert!(!bdd.rule_subsumes(v_penult, v_last));
 }

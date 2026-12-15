@@ -9,8 +9,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 const VAULT_COMMIT_DOMAIN: &[u8] = b"vestige:chet:leaf-commit:v1";
 const VAULT_ADAPT_DOMAIN: &[u8] = b"vestige:chet:adapt-payload:v1";
 const BFE_INDEX_DOMAIN: &[u8] = b"vestige:bfe:slot-index:v1";
+const BFE_WRAP_DOMAIN: &[u8] = b"vestige:bfe:slot-wrap:v1";
 const BFE_STREAM_DOMAIN: &[u8] = b"vestige:bfe:keystream:v1";
 const BFE_MAC_DOMAIN: &[u8] = b"vestige:bfe:mac:v1";
+const BFE_NONCE_LEN: usize = 16;
 
 /// Fixed Bloom slot count for `BloomFilterEncryption` (`16 KiB` total, zero growth across punctures).
 pub const BFE_SLOT_COUNT: usize = 512;
@@ -18,7 +20,7 @@ pub const BFE_SLOT_COUNT: usize = 512;
 /// Number of keyed Bloom slots punctured per capability token (`O(k)` per operation).
 pub const BFE_K_SLOTS: usize = 5;
 
-fn wipe_bytes_32(buf: &mut [u8; 32]) {
+fn wipe_slice(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         *b = 0;
     }
@@ -26,10 +28,28 @@ fn wipe_bytes_32(buf: &mut [u8; 32]) {
     let _ = std::hint::black_box(buf);
 }
 
+fn wipe_bytes_32(buf: &mut [u8; 32]) {
+    wipe_slice(buf);
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn fill_random_32() -> Result<[u8; 32], &'static str> {
     let mut seed = [0_u8; 32];
     getrandom::fill(&mut seed).map_err(|_| "entropy_unavailable")?;
     Ok(seed)
+}
+
+fn fill_random_16() -> Result<[u8; 16], &'static str> {
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| "entropy_unavailable")?;
+    Ok(nonce)
 }
 
 /// Authority keypair governing `CHET` leaf commitments and authorized tombstone adaptation.
@@ -61,6 +81,12 @@ impl ChetKeypair {
     }
 }
 
+impl Drop for ChetKeypair {
+    fn drop(&mut self) {
+        wipe_bytes_32(&mut self.sk_ch);
+    }
+}
+
 /// Immutable-commitment leaf holding either redactable user data (`ephemeral_trapdoor` present)
 /// or permanently frozen security records (`ephemeral_trapdoor` immediately zeroized).
 #[derive(Clone, Debug)]
@@ -82,41 +108,40 @@ pub struct ChetLeaf {
     pub frozen_security_record: bool,
 }
 
+impl Drop for ChetLeaf {
+    fn drop(&mut self) {
+        if let Some(ref mut slot) = self.ephemeral_trapdoor {
+            wipe_bytes_32(slot);
+        }
+        self.ephemeral_trapdoor = None;
+    }
+}
+
 fn sign_leaf_state(
     etd_sk: &SigningKey,
     commitment: &[u8; 32],
     payload: &[u8],
     redacted: bool,
+    frozen_security_record: bool,
 ) -> [u8; 64] {
-    let payload_digest = blake3::hash(payload);
-    let mut msg = [0_u8; 65];
-    let domain_hash = blake3::hash(VAULT_ADAPT_DOMAIN);
-    let mut h = blake3::Hasher::new();
-    h.update(domain_hash.as_bytes());
-    h.update(commitment);
-    h.update(payload_digest.as_bytes());
-    h.update(&[u8::from(redacted)]);
-    let digest = h.finalize();
-    for (dst, src) in msg.iter_mut().take(32).zip(digest.as_bytes().iter()) {
-        *dst = *src;
-    }
-    for (dst, src) in msg.iter_mut().skip(32).take(32).zip(commitment.iter()) {
-        *dst = *src;
-    }
-    if let Some(last) = msg.get_mut(64) {
-        *last = u8::from(redacted);
-    }
+    let msg = verify_msg_for_state(commitment, payload, redacted, frozen_security_record);
     etd_sk.sign(&msg).to_bytes()
 }
 
-fn verify_msg_for_state(commitment: &[u8; 32], payload: &[u8], redacted: bool) -> [u8; 65] {
+fn verify_msg_for_state(
+    commitment: &[u8; 32],
+    payload: &[u8],
+    redacted: bool,
+    frozen_security_record: bool,
+) -> [u8; 65] {
+    let flags = u8::from(redacted) | (u8::from(frozen_security_record) << 1);
     let payload_digest = blake3::hash(payload);
     let domain_hash = blake3::hash(VAULT_ADAPT_DOMAIN);
     let mut h = blake3::Hasher::new();
     h.update(domain_hash.as_bytes());
     h.update(commitment);
     h.update(payload_digest.as_bytes());
-    h.update(&[u8::from(redacted)]);
+    h.update(&[flags]);
     let digest = h.finalize();
     let mut msg = [0_u8; 65];
     for (dst, src) in msg.iter_mut().take(32).zip(digest.as_bytes().iter()) {
@@ -126,7 +151,7 @@ fn verify_msg_for_state(commitment: &[u8; 32], payload: &[u8], redacted: bool) -
         *dst = *src;
     }
     if let Some(last) = msg.get_mut(64) {
-        *last = u8::from(redacted);
+        *last = flags;
     }
     msg
 }
@@ -146,7 +171,7 @@ impl ChetLeaf {
         let etd_sk = SigningKey::from_bytes(&etd_seed);
         let etd_pub = etd_sk.verifying_key().to_bytes();
         let commitment = leaf_commitment_hash(&kp.pk_ch, &etd_pub);
-        let payload_sig = sign_leaf_state(&etd_sk, &commitment, payload, false);
+        let payload_sig = sign_leaf_state(&etd_sk, &commitment, payload, false, false);
         let auth_digest = *blake3::hash(&kp.authority_proof(&commitment)).as_bytes();
         Ok(Self {
             payload: payload.to_vec(),
@@ -166,7 +191,7 @@ impl ChetLeaf {
         let etd_sk = SigningKey::from_bytes(&etd_seed);
         let etd_pub = etd_sk.verifying_key().to_bytes();
         let commitment = leaf_commitment_hash(&kp.pk_ch, &etd_pub);
-        let payload_sig = sign_leaf_state(&etd_sk, &commitment, payload, false);
+        let payload_sig = sign_leaf_state(&etd_sk, &commitment, payload, false, true);
         let auth_digest = *blake3::hash(&kp.authority_proof(&commitment)).as_bytes();
         wipe_bytes_32(&mut etd_seed);
         drop(etd_sk);
@@ -190,7 +215,12 @@ impl ChetLeaf {
         let Ok(vk) = VerifyingKey::from_bytes(&self.etd_pub) else {
             return false;
         };
-        let msg = verify_msg_for_state(&self.commitment, &self.payload, self.redacted);
+        let msg = verify_msg_for_state(
+            &self.commitment,
+            &self.payload,
+            self.redacted,
+            self.frozen_security_record,
+        );
         let sig = Signature::from_bytes(&self.payload_sig);
         vk.verify_strict(&msg, &sig).is_ok()
     }
@@ -207,19 +237,25 @@ impl ChetLeaf {
         if self.redacted {
             return Err("leaf_already_redacted");
         }
-        if *blake3::hash(&kp.authority_proof(&self.commitment)).as_bytes() != self.auth_digest {
+        let presented_auth = *blake3::hash(&kp.authority_proof(&self.commitment)).as_bytes();
+        if !ct_eq_32(&presented_auth, &self.auth_digest) {
             return Err("invalid_chameleon_authority");
         }
-        let mut etd_seed = self
-            .ephemeral_trapdoor
-            .take()
-            .ok_or("ephemeral_trapdoor_zeroized")?;
+        let mut etd_seed = match self.ephemeral_trapdoor.as_mut() {
+            Some(slot) => {
+                let copy = *slot;
+                wipe_bytes_32(slot);
+                copy
+            }
+            None => return Err("ephemeral_trapdoor_zeroized"),
+        };
+        self.ephemeral_trapdoor = None;
         let etd_sk = SigningKey::from_bytes(&etd_seed);
         if etd_sk.verifying_key().to_bytes() != self.etd_pub {
             wipe_bytes_32(&mut etd_seed);
             return Err("ephemeral_trapdoor_mismatch");
         }
-        let new_sig = sign_leaf_state(&etd_sk, &self.commitment, tombstone, true);
+        let new_sig = sign_leaf_state(&etd_sk, &self.commitment, tombstone, true, false);
         wipe_bytes_32(&mut etd_seed);
         drop(etd_sk);
 
@@ -237,34 +273,57 @@ pub struct ChetMerkleTree {
     pub leaves: Vec<ChetLeaf>,
 }
 
+fn chet_merkle_split_pow2(hs: &[[u8; 32]]) -> (&[[u8; 32]], &[[u8; 32]]) {
+    let mut k = 1_usize;
+    while k.saturating_mul(2) < hs.len() {
+        k = k.saturating_mul(2);
+    }
+    let left = hs.get(..k).unwrap_or(hs);
+    let right = hs.get(k..).unwrap_or(&[]);
+    (left, right)
+}
+
+fn chet_merkle_fold(hs: &[[u8; 32]]) -> [u8; 32] {
+    match hs {
+        [] => *blake3::hash(b"vestige:chet:empty-merkle-root:v1").as_bytes(),
+        [single] => *single,
+        hs => {
+            let (left, right) = chet_merkle_split_pow2(hs);
+            let left_h = chet_merkle_fold(left);
+            let right_h = chet_merkle_fold(right);
+            let mut h = blake3::Hasher::new();
+            h.update(b"vestige:chet:merkle-inner:v1");
+            h.update(&left_h);
+            h.update(&right_h);
+            *h.finalize().as_bytes()
+        }
+    }
+}
+
 impl ChetMerkleTree {
     /// Appends a leaf into the verifiable vault tree.
     pub fn push(&mut self, leaf: ChetLeaf) {
         self.leaves.push(leaf);
     }
 
-    /// Computes deterministic BLAKE3 Merkle root over all leaf commitments.
+    /// Computes RFC 6962 `split_pow2` BLAKE3 Merkle root over indexed leaf commitments without odd-node duplication.
     pub fn root(&self) -> [u8; 32] {
         if self.leaves.is_empty() {
             return *blake3::hash(b"vestige:chet:empty-merkle-root:v1").as_bytes();
         }
-        let mut level: Vec<[u8; 32]> = self.leaves.iter().map(|l| l.commitment).collect();
-        while level.len() > 1 {
-            let mut next = Vec::with_capacity(level.len().div_ceil(2));
-            let mut idx = 0_usize;
-            while idx < level.len() {
-                let left = level.get(idx).copied().unwrap_or([0_u8; 32]);
-                let right = level.get(idx + 1).copied().unwrap_or(left);
+        let leaves: Vec<[u8; 32]> = self
+            .leaves
+            .iter()
+            .enumerate()
+            .map(|(idx, leaf)| {
                 let mut h = blake3::Hasher::new();
-                h.update(b"vestige:chet:merkle-inner:v1");
-                h.update(&left);
-                h.update(&right);
-                next.push(*h.finalize().as_bytes());
-                idx += 2;
-            }
-            level = next;
-        }
-        level.first().copied().unwrap_or([0_u8; 32])
+                h.update(b"vestige:chet:merkle-leaf:v1");
+                h.update(&u64::try_from(idx).unwrap_or(u64::MAX).to_le_bytes());
+                h.update(&leaf.commitment);
+                *h.finalize().as_bytes()
+            })
+            .collect();
+        chet_merkle_fold(&leaves)
     }
 
     /// Verifies both root match against `expected` and Ed25519 signature integrity on every leaf.
@@ -280,6 +339,47 @@ impl ChetMerkleTree {
 pub struct BloomFilterEncryption {
     key_slots: Vec<[u8; 32]>,
     puncture_count: u64,
+}
+
+impl Drop for BloomFilterEncryption {
+    fn drop(&mut self) {
+        for slot in &mut self.key_slots {
+            wipe_bytes_32(slot);
+        }
+    }
+}
+
+fn bfe_slot_wrap_mask(slot: &[u8; 32], nonce: &[u8; BFE_NONCE_LEN], tag: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(slot);
+    h.update(BFE_WRAP_DOMAIN);
+    h.update(nonce);
+    h.update(tag);
+    *h.finalize().as_bytes()
+}
+
+fn bfe_mac_tag(
+    master_key: &[u8; 32],
+    nonce: &[u8; BFE_NONCE_LEN],
+    tag: &[u8],
+    wrapped_slots: &[u8],
+    ciphertext: &[u8],
+) -> [u8; 32] {
+    let mut mac_h = blake3::Hasher::new_keyed(master_key);
+    mac_h.update(BFE_MAC_DOMAIN);
+    mac_h.update(nonce);
+    mac_h.update(&u64::try_from(tag.len()).unwrap_or(u64::MAX).to_le_bytes());
+    mac_h.update(tag);
+    mac_h.update(wrapped_slots);
+    mac_h.update(ciphertext);
+    *mac_h.finalize().as_bytes()
+}
+
+fn bfe_fill_stream(master_key: &[u8; 32], nonce: &[u8; BFE_NONCE_LEN], tag: &[u8], out: &mut [u8]) {
+    let mut xof = blake3::Hasher::new_keyed(master_key);
+    xof.update(BFE_STREAM_DOMAIN);
+    xof.update(nonce);
+    xof.update(tag);
+    xof.finalize_xof().fill(out);
 }
 
 impl BloomFilterEncryption {
@@ -340,72 +440,119 @@ impl BloomFilterEncryption {
         out
     }
 
-    fn derive_tag_key(&self, tag: &[u8]) -> Result<[u8; 32], &'static str> {
-        let indices = Self::tag_indices(tag);
-        let mut h = blake3::Hasher::new();
-        h.update(BFE_STREAM_DOMAIN);
-        h.update(tag);
-        for idx in indices {
-            let slot = self.key_slots.get(idx).ok_or("bfe_slot_missing")?;
-            if *slot == [0_u8; 32] {
-                return Err("bfe_tag_punctured");
-            }
-            h.update(slot);
-        }
-        Ok(*h.finalize().as_bytes())
-    }
-
-    /// Encrypts and authenticates a capability payload under `tag`. Fails if `tag` is already punctured.
+    /// Encrypts and authenticates a capability payload under `tag` with OR-slot encapsulation:
+    /// decryption succeeds while at least one of the `BFE_K_SLOTS` slots remains non-zero.
     pub fn encrypt_for_tag(&self, tag: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
-        let tag_key = self.derive_tag_key(tag)?;
-        let mut xof = blake3::Hasher::new_keyed(&tag_key);
-        xof.update(tag);
-        let mut stream = vec![0_u8; plaintext.len()];
-        xof.finalize_xof().fill(&mut stream);
+        let indices = Self::tag_indices(tag);
+        let has_live_slot = indices
+            .iter()
+            .any(|&idx| self.key_slots.get(idx).is_some_and(|s| *s != [0_u8; 32]));
+        if !has_live_slot {
+            return Err("bfe_tag_punctured");
+        }
 
-        let mut ciphertext: Vec<u8> = plaintext
+        let mut master_key = fill_random_32()?;
+        let nonce = fill_random_16()?;
+        let mut wrapped_slots = Vec::with_capacity(BFE_K_SLOTS * 32);
+        for idx in indices {
+            if let Some(slot) = self.key_slots.get(idx)
+                && *slot != [0_u8; 32]
+            {
+                let mut mask = bfe_slot_wrap_mask(slot, &nonce, tag);
+                for (m, &k) in mask.iter_mut().zip(master_key.iter()) {
+                    *m ^= k;
+                }
+                wrapped_slots.extend_from_slice(&mask);
+                wipe_bytes_32(&mut mask);
+            } else {
+                wrapped_slots.extend_from_slice(&[0_u8; 32]);
+            }
+        }
+
+        let mut stream = vec![0_u8; plaintext.len()];
+        bfe_fill_stream(&master_key, &nonce, tag, &mut stream);
+        let ciphertext: Vec<u8> = plaintext
             .iter()
             .zip(stream.iter())
             .map(|(&p, &s)| p ^ s)
             .collect();
+        wipe_slice(&mut stream);
 
-        let mut mac_h = blake3::Hasher::new_keyed(&tag_key);
-        mac_h.update(BFE_MAC_DOMAIN);
-        mac_h.update(tag);
-        mac_h.update(&ciphertext);
-        let mac = mac_h.finalize();
-        ciphertext.extend_from_slice(mac.as_bytes());
-        Ok(ciphertext)
+        let mac = bfe_mac_tag(&master_key, &nonce, tag, &wrapped_slots, &ciphertext);
+        wipe_bytes_32(&mut master_key);
+
+        let mut out =
+            Vec::with_capacity(BFE_NONCE_LEN + wrapped_slots.len() + ciphertext.len() + 32);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&wrapped_slots);
+        out.extend_from_slice(&ciphertext);
+        out.extend_from_slice(&mac);
+        Ok(out)
     }
 
-    /// Decrypts and verifies a `BFE` capability token for `tag`. Fails once punctured.
+    /// Decrypts and verifies a `BFE` capability token via any surviving non-zero slot. Fails once all `k` slots are punctured.
     pub fn decrypt_for_tag(&self, tag: &[u8], sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
-        if sealed.len() < 32 {
+        let wrap_bytes = BFE_K_SLOTS * 32;
+        let min_len = BFE_NONCE_LEN + wrap_bytes + 32;
+        if sealed.len() < min_len {
             return Err("bfe_ciphertext_truncated");
         }
-        let tag_key = self.derive_tag_key(tag)?;
-        let split = sealed.len() - 32;
-        let (ct, provided_mac) = sealed.split_at(split);
-
-        let mut mac_h = blake3::Hasher::new_keyed(&tag_key);
-        mac_h.update(BFE_MAC_DOMAIN);
-        mac_h.update(tag);
-        mac_h.update(ct);
-        let expected_mac = mac_h.finalize();
-
-        let mut diff: u8 = 0;
-        for (&a, &b) in expected_mac.as_bytes().iter().zip(provided_mac.iter()) {
-            diff |= a ^ b;
+        let mut nonce = [0_u8; BFE_NONCE_LEN];
+        for (dst, src) in nonce.iter_mut().zip(sealed.iter().take(BFE_NONCE_LEN)) {
+            *dst = *src;
         }
-        if diff != 0 {
-            return Err("bfe_mac_verification_failed");
+        let wrapped_slots = sealed
+            .get(BFE_NONCE_LEN..BFE_NONCE_LEN + wrap_bytes)
+            .ok_or("bfe_ciphertext_truncated")?;
+        let ct_end = sealed.len() - 32;
+        let ct = sealed
+            .get(BFE_NONCE_LEN + wrap_bytes..ct_end)
+            .ok_or("bfe_ciphertext_truncated")?;
+        let mut provided_mac = [0_u8; 32];
+        for (dst, src) in provided_mac
+            .iter_mut()
+            .zip(sealed.get(ct_end..).unwrap_or(&[]).iter())
+        {
+            *dst = *src;
         }
 
-        let mut xof = blake3::Hasher::new_keyed(&tag_key);
-        xof.update(tag);
+        let indices = Self::tag_indices(tag);
+        let mut recovered_key: Option<[u8; 32]> = None;
+        for (slot_pos, &slot_idx) in indices.iter().enumerate() {
+            let Some(slot) = self.key_slots.get(slot_idx) else {
+                continue;
+            };
+            if *slot == [0_u8; 32] {
+                continue;
+            }
+            let off = slot_pos * 32;
+            let Some(wrapped_slice) = wrapped_slots.get(off..off + 32) else {
+                continue;
+            };
+            let mask = bfe_slot_wrap_mask(slot, &nonce, tag);
+            let mut cand_key = [0_u8; 32];
+            for (dst, (&w, &m)) in cand_key
+                .iter_mut()
+                .zip(wrapped_slice.iter().zip(mask.iter()))
+            {
+                *dst = w ^ m;
+            }
+            let expected_mac = bfe_mac_tag(&cand_key, &nonce, tag, wrapped_slots, ct);
+            if ct_eq_32(&expected_mac, &provided_mac) {
+                recovered_key = Some(cand_key);
+                break;
+            }
+            wipe_bytes_32(&mut cand_key);
+        }
+
+        let Some(mut master_key) = recovered_key else {
+            return Err("bfe_tag_punctured_or_invalid");
+        };
         let mut stream = vec![0_u8; ct.len()];
-        xof.finalize_xof().fill(&mut stream);
+        bfe_fill_stream(&master_key, &nonce, tag, &mut stream);
         let plaintext = ct.iter().zip(stream.iter()).map(|(&c, &s)| c ^ s).collect();
+        wipe_slice(&mut stream);
+        wipe_bytes_32(&mut master_key);
         Ok(plaintext)
     }
 

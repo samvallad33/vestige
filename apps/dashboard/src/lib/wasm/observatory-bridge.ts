@@ -50,7 +50,7 @@ export interface ObservatoryWasmModule {
 	): number;
 	set_strata_edges(flatQuads: Uint32Array): void;
 	solve_strata_layout?(iterations: number): void;
-	solve_causal_layout?(iterations?: number): void;
+	solve_causal_layout?(iterations: number): void;
 	pick_node_at_ndc(ndcX: number, ndcY: number): number;
 	project_node_to_ndc(idx: number): Float32Array;
 	node_count?(): number;
@@ -1879,7 +1879,7 @@ export class ObservatoryHost {
 				elevation,
 				distance: 1.0,
 				paramA,
-				paramB: 0
+				paramB: this.replay.length % 8
 			});
 		}
 	}
@@ -1920,7 +1920,18 @@ export class ObservatoryHost {
 	}
 
 	ingestFrameBytes(bytes: Uint8Array, recordInReplay = true): void {
+		if (
+			bytes.byteLength !== 64 ||
+			bytes[0] !== 0x56 ||
+			bytes[1] !== 0x45 ||
+			bytes[2] !== 0x53 ||
+			bytes[3] !== 0x54 ||
+			bytes[4] !== 1
+		) {
+			return;
+		}
 		const rec = recordInReplay ? this.replay.push(bytes) : null;
+		if (recordInReplay && !rec) return;
 		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 		const kind = bytes[5];
 		const seq = Number(view.getBigUint64(8, true));
@@ -2154,9 +2165,6 @@ export class ObservatoryHost {
 				uidLo: nodeLo,
 				uidHi: nodeHi
 			};
-			if (!this.wasm) {
-				this.pushAudioTrigger(2, -0.2, 0.25, 0.996);
-			}
 			void this.syncBootstrap(true);
 		} else if (kind === 5) {
 			const pKind = bytes[24];

@@ -124,8 +124,11 @@ impl SimplicialComplexF2 {
         idx
     }
 
-    /// Inserts a 2-simplex witness triangle over nodes `a`, `b`, `c` (adding missing edges).
+    /// Inserts a non-degenerate 2-simplex witness triangle over distinct nodes `a`, `b`, `c` (adding missing edges).
     pub fn add_triangle(&mut self, a: u64, b: u64, c: u64) {
+        if a == b || b == c || a == c {
+            return;
+        }
         let ea = self.add_edge(a, b);
         let eb = self.add_edge(b, c);
         let ec = self.add_edge(a, c);
@@ -151,8 +154,16 @@ impl SimplicialComplexF2 {
             .triangles
             .iter()
             .map(|tri| {
-                let mut col = tri.to_vec();
-                col.sort_unstable();
+                let mut raw = tri.to_vec();
+                raw.sort_unstable();
+                let mut col = Vec::with_capacity(raw.len());
+                for idx_val in raw {
+                    if col.last().copied() == Some(idx_val) {
+                        let _ = col.pop();
+                    } else {
+                        col.push(idx_val);
+                    }
+                }
                 col
             })
             .collect();
@@ -240,17 +251,17 @@ pub struct CellularSheafQ16 {
 fn mat_vec_q16(mat: &[i32], rows: usize, cols: usize, vec_q16: &[i32]) -> Vec<i64> {
     let mut out = vec![0_i64; rows];
     for (r, out_val) in out.iter_mut().enumerate().take(rows) {
-        let mut acc = 0_i64;
+        let mut acc: i128 = 0;
         for c in 0..cols {
-            let m = i64::from(
+            let m = i128::from(
                 mat.get(r.saturating_mul(cols).saturating_add(c))
                     .copied()
                     .unwrap_or(0),
             );
-            let v = i64::from(vec_q16.get(c).copied().unwrap_or(0));
-            acc = acc.saturating_add((m.saturating_mul(v)) >> 16);
+            let v = i128::from(vec_q16.get(c).copied().unwrap_or(0));
+            acc = acc.saturating_add(m.saturating_mul(v));
         }
-        *out_val = acc;
+        *out_val = i64::try_from(acc >> 16).unwrap_or(if acc < 0 { i64::MIN } else { i64::MAX });
     }
     out
 }
@@ -288,13 +299,23 @@ impl CellularSheafQ16 {
             }
             let src_vec = vertex_stalks.get(e.src).map_or(&[][..], Vec::as_slice);
             let dst_vec = vertex_stalks.get(e.dst).map_or(&[][..], Vec::as_slice);
+            let expected_mat_len = self.edge_dim.saturating_mul(self.stalk_dim);
+            if src_vec.len() != self.stalk_dim
+                || dst_vec.len() != self.stalk_dim
+                || e.res_src_q16.len() != expected_mat_len
+                || e.res_dst_q16.len() != expected_mat_len
+            {
+                contradicting_edges.push(edge_idx);
+                max_discrepancy_q16 = max_discrepancy_q16.max(i64::from(Q16_ONE));
+                continue;
+            }
             let proj_src = mat_vec_q16(&e.res_src_q16, self.edge_dim, self.stalk_dim, src_vec);
             let proj_dst = mat_vec_q16(&e.res_dst_q16, self.edge_dim, self.stalk_dim, dst_vec);
             let mut edge_err = 0_i64;
             for dim in 0..self.edge_dim {
                 let a = proj_src.get(dim).copied().unwrap_or(0);
                 let b = proj_dst.get(dim).copied().unwrap_or(0);
-                let diff = a.saturating_sub(b).abs();
+                let diff = i64::try_from(a.abs_diff(b)).unwrap_or(i64::MAX);
                 edge_err = edge_err.max(diff);
             }
             max_discrepancy_q16 = max_discrepancy_q16.max(edge_err);
@@ -371,16 +392,25 @@ impl PetriNetVerifier {
         while let Some(marking) = queue.pop_front() {
             let mut fired_any = false;
             for tr in &self.transitions {
-                let can_fire = tr
-                    .inputs
+                let valid_places = tr.inputs.iter().all(|&(p, _)| p < self.num_places)
+                    && tr.outputs.iter().all(|&(p, _)| p < self.num_places);
+                if !valid_places {
+                    continue;
+                }
+                let mut req_by_place: BTreeMap<usize, u32> = BTreeMap::new();
+                for &(p, req) in &tr.inputs {
+                    let slot = req_by_place.entry(p).or_insert(0);
+                    *slot = slot.saturating_add(req);
+                }
+                let can_fire = req_by_place
                     .iter()
-                    .all(|&(p, req)| marking.get(p).copied().unwrap_or(0) >= req);
+                    .all(|(&p, &req)| marking.get(p).copied().unwrap_or(0) >= req);
                 if !can_fire {
                     continue;
                 }
                 fired_any = true;
                 let mut next = marking.clone();
-                for &(p, req) in &tr.inputs {
+                for (p, req) in req_by_place {
                     if let Some(slot) = next.get_mut(p) {
                         *slot = slot.saturating_sub(req);
                     }

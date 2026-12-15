@@ -236,18 +236,26 @@ impl IntegerDinicFlow {
                 Some(e) => (e.to, e.rev, e.cap),
                 None => break,
             };
-            if let Some(slot) = ptr.get_mut(u) {
-                *slot = idx + 1;
-            }
             if cap == 0 || level.get(to).copied().unwrap_or(-1) != u_lvl + 1 {
+                if let Some(slot) = ptr.get_mut(u) {
+                    *slot = idx + 1;
+                }
                 continue;
             }
             let tr = self.dfs_push(to, sink, pushed.min(cap), level, ptr);
             if tr == 0 {
+                if let Some(slot) = ptr.get_mut(u) {
+                    *slot = idx + 1;
+                }
                 continue;
             }
+            let mut exhausted = false;
             if let Some(edge) = self.adj.get_mut(u).and_then(|es| es.get_mut(idx)) {
                 edge.cap = edge.cap.saturating_sub(tr);
+                exhausted = edge.cap == 0;
+            }
+            if exhausted && let Some(slot) = ptr.get_mut(u) {
+                *slot = idx + 1;
             }
             if let Some(rev_edge) = self.adj.get_mut(to).and_then(|es| es.get_mut(rev)) {
                 rev_edge.cap = rev_edge.cap.saturating_add(tr);
@@ -288,37 +296,34 @@ pub struct AlgebraicBlameReport {
     pub why_no_missing: Vec<EventId>,
 }
 
-fn greedy_max_flow_lower_bound(
+fn disjoint_witness_lower_bound(
     other_witnesses: &[Vec<EventId>],
     allowed_events: &[EventId],
 ) -> usize {
-    // Meliou et al. vertex-disjoint witness capacity via unit Dinic network:
-    // source -> each non-e witness -> allowed event split vertices -> sink.
-    let w_len = other_witnesses.len();
-    let e_len = allowed_events.len();
-    if w_len == 0 || e_len == 0 {
-        return 0;
-    }
-    let source = 0_usize;
-    let sink = 1 + w_len + (e_len * 2);
-    let mut dinic = IntegerDinicFlow::new(sink + 1);
-    for (wi, witness) in other_witnesses.iter().enumerate() {
-        let w_node = 1 + wi;
-        dinic.add_edge(source, w_node, 1);
-        for &ev in witness {
-            if let Ok(ei) = allowed_events.binary_search(&ev) {
-                let ev_in = 1 + w_len + (ei * 2);
-                dinic.add_edge(w_node, ev_in, 1);
+    // Sound hitting-set lower bound: a greedy packing of pairwise-disjoint witnesses projected
+    // onto allowed_events requires at least one hit per disjoint subset.
+    let mut covered: Vec<EventId> = Vec::new();
+    let mut disjoint_count = 0_usize;
+    for witness in other_witnesses {
+        let overlaps = witness.iter().any(|ev| {
+            allowed_events.binary_search(ev).is_ok() && covered.binary_search(ev).is_ok()
+        });
+        if !overlaps {
+            let mut added = false;
+            for &ev in witness {
+                if allowed_events.binary_search(&ev).is_ok() {
+                    covered.push(ev);
+                    added = true;
+                }
+            }
+            if added {
+                covered.sort_unstable();
+                covered.dedup();
+                disjoint_count += 1;
             }
         }
     }
-    for ei in 0..e_len {
-        let ev_in = 1 + w_len + (ei * 2);
-        let ev_out = ev_in + 1;
-        dinic.add_edge(ev_in, ev_out, 1);
-        dinic.add_edge(ev_out, sink, 1);
-    }
-    usize::try_from(dinic.max_flow(source, sink)).unwrap_or(0)
+    disjoint_count
 }
 
 fn search_min_hitting_set(
@@ -357,8 +362,18 @@ pub fn compute_chockler_halpern_responsibility_q16(
     poly: &ProvenancePoly,
     candidates: &[EventId],
 ) -> Vec<(EventId, u64)> {
+    compute_responsibility_and_min_k(poly, candidates)
+        .into_iter()
+        .map(|(ev, score, _)| (ev, score))
+        .collect()
+}
+
+fn compute_responsibility_and_min_k(
+    poly: &ProvenancePoly,
+    candidates: &[EventId],
+) -> Vec<(EventId, u64, Option<usize>)> {
     if !poly.eval_without(&[]) {
-        return candidates.iter().map(|&c| (c, 0)).collect();
+        return candidates.iter().map(|&c| (c, 0, None)).collect();
     }
 
     let mut out = Vec::with_capacity(candidates.len());
@@ -398,7 +413,10 @@ pub fn compute_chockler_halpern_responsibility_q16(
                 break;
             }
 
-            let _flow_lb = greedy_max_flow_lower_bound(&witnesses_without_cand, &allowed_events);
+            let lb = disjoint_witness_lower_bound(&witnesses_without_cand, &allowed_events);
+            if min_gamma.is_some_and(|best| lb >= best) {
+                continue;
+            }
             let mut chosen = Vec::new();
             search_min_hitting_set(
                 &witnesses_without_cand,
@@ -412,7 +430,7 @@ pub fn compute_chockler_halpern_responsibility_q16(
             Some(k) => Q16_ONE / (1_u64.saturating_add(u64::try_from(k).unwrap_or(0))),
             None => 0,
         };
-        out.push((cand, score));
+        out.push((cand, score, min_gamma));
     }
 
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -458,15 +476,11 @@ pub fn build_algebraic_blame_report(
     required_conjunctions: &[Vec<EventId>],
     present: &[EventId],
 ) -> AlgebraicBlameReport {
-    let responsibility_q16 = compute_chockler_halpern_responsibility_q16(poly, candidates);
-    let minimal_contingency_size = responsibility_q16
+    let ranked = compute_responsibility_and_min_k(poly, candidates);
+    let responsibility_q16 = ranked.iter().map(|&(ev, score, _)| (ev, score)).collect();
+    let minimal_contingency_size = ranked
         .iter()
-        .map(|&(ev, score)| {
-            let k = Q16_ONE.checked_div(score).map_or(usize::MAX, |ratio| {
-                usize::try_from(ratio.saturating_sub(1)).unwrap_or(0)
-            });
-            (ev, k)
-        })
+        .map(|&(ev, _, min_k)| (ev, min_k.unwrap_or(usize::MAX)))
         .collect();
     let why_no_missing = why_no_minimal_missing(required_conjunctions, present);
     AlgebraicBlameReport {

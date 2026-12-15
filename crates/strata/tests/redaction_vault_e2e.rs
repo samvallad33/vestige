@@ -63,4 +63,31 @@ fn bfe_punctures_single_use_passport_in_ok_with_zero_key_growth() {
         bfe.encrypt_for_tag(tag, cap_payload).is_err(),
         "punctured BFE capability tag must not re-encrypt"
     );
+
+    // Audit regression: BFE maintains OR survivability when unrelated punctures collide on < k slots,
+    // and CHET 3-leaf Merkle tree does not collide with duplicated 4-leaf extension.
+    for i in 0_u32..8 {
+        bfe.puncture(format!("noise-tag-{i}").as_bytes());
+    }
+    let survivor_tag = b"passport:survivor:or-semantics";
+    let sealed_surv = bfe.encrypt_for_tag(survivor_tag, cap_payload).unwrap();
+    assert_eq!(
+        bfe.decrypt_for_tag(survivor_tag, &sealed_surv).unwrap(),
+        cap_payload
+    );
+
+    let kp = ChetKeypair::generate().unwrap();
+    let mut t3 = ChetMerkleTree::default();
+    let l0 = ChetLeaf::new_redactable(&kp, b"a").unwrap();
+    let l1 = ChetLeaf::new_redactable(&kp, b"b").unwrap();
+    let l2 = ChetLeaf::new_redactable(&kp, b"c").unwrap();
+    t3.push(l0.clone());
+    t3.push(l1.clone());
+    t3.push(l2.clone());
+    let mut t4 = ChetMerkleTree::default();
+    t4.push(l0);
+    t4.push(l1);
+    t4.push(l2.clone());
+    t4.push(l2);
+    assert_ne!(t3.root(), t4.root());
 }

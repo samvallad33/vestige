@@ -92,11 +92,11 @@ fn hash_prolly_root(page_hashes: &[[u8; 32]]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn key_breaks_page(key: &[u8], accumulated_bytes: usize) -> bool {
-    if accumulated_bytes >= PROLLY_MAX_PAGE_BYTES {
+fn key_breaks_page(key: &[u8], candidate_bytes: usize) -> bool {
+    if candidate_bytes >= PROLLY_MAX_PAGE_BYTES {
         return true;
     }
-    if accumulated_bytes < PROLLY_MIN_PAGE_BYTES {
+    if candidate_bytes < PROLLY_MIN_PAGE_BYTES {
         return false;
     }
     let digest = blake3::hash(key);
@@ -105,7 +105,7 @@ fn key_breaks_page(key: &[u8], accumulated_bytes: usize) -> bool {
         b.first().copied().unwrap_or(0),
         b.get(1).copied().unwrap_or(0),
     ]);
-    (tag & 0x0FFF) < 1024
+    tag.trailing_zeros() >= 8
 }
 
 impl Default for ProllyTree {
@@ -148,7 +148,8 @@ impl ProllyTree {
         let mut acc_bytes = 0_usize;
 
         for (k, v) in &self.active_entries {
-            if !current.is_empty() && key_breaks_page(k, acc_bytes) {
+            let entry_bytes = k.len().saturating_add(v.len());
+            if !current.is_empty() && key_breaks_page(k, acc_bytes.saturating_add(entry_bytes)) {
                 let ph = hash_prolly_page(&current);
                 self.pages.entry(ph).or_insert_with(|| ProllyPage {
                     page_hash: ph,
@@ -158,7 +159,7 @@ impl ProllyTree {
                 current.clear();
                 acc_bytes = 0;
             }
-            acc_bytes = acc_bytes.saturating_add(k.len()).saturating_add(v.len());
+            acc_bytes = acc_bytes.saturating_add(entry_bytes);
             current.push((k.clone(), v.clone()));
         }
         if !current.is_empty() {
@@ -292,6 +293,9 @@ impl SuccinctBitVec {
     pub fn from_words(mut words: Vec<u64>, bit_len: usize) -> Self {
         let needed_words = bit_len.div_ceil(64);
         words.truncate(needed_words);
+        if words.len() < needed_words {
+            words.resize(needed_words, 0);
+        }
         let rem = bit_len % 64;
         if rem != 0
             && let Some(last) = words.last_mut()
@@ -660,10 +664,18 @@ pub struct FrostThresholdReceipt {
     pub shares: Vec<QuorumSignerShare>,
 }
 
-fn quorum_signing_message(payload_digest: &[u8; 32]) -> [u8; 32] {
+fn quorum_signing_message(
+    payload_digest: &[u8; 32],
+    threshold: usize,
+    signer_id: u32,
+    verifying_key: &[u8; 32],
+) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(QUORUM_MSG_DOMAIN);
     h.update(payload_digest);
+    h.update(&u64::try_from(threshold).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(&signer_id.to_le_bytes());
+    h.update(verifying_key);
     *h.finalize().as_bytes()
 }
 
@@ -675,13 +687,16 @@ impl FrostThresholdReceipt {
         signers: &[(u32, &SigningKey)],
     ) -> Self {
         let payload_digest = *blake3::hash(payload).as_bytes();
-        let msg = quorum_signing_message(&payload_digest);
         let shares = signers
             .iter()
-            .map(|(id, sk)| QuorumSignerShare {
-                signer_id: *id,
-                verifying_key: sk.verifying_key().to_bytes(),
-                signature: sk.sign(&msg).to_bytes(),
+            .map(|(id, sk)| {
+                let verifying_key = sk.verifying_key().to_bytes();
+                let msg = quorum_signing_message(&payload_digest, threshold, *id, &verifying_key);
+                QuorumSignerShare {
+                    signer_id: *id,
+                    verifying_key,
+                    signature: sk.sign(&msg).to_bytes(),
+                }
             })
             .collect();
         Self {
@@ -691,11 +706,18 @@ impl FrostThresholdReceipt {
         }
     }
 
-    /// Strictly verifies quorum uniqueness (`signer_id` and `verifying_key`) and Ed25519 signatures.
-    pub fn verify(&self, payload: &[u8]) -> Result<(), ProllyFrostError> {
-        if self.threshold == 0 {
+    /// Strictly verifies quorum against a trusted committee roster (`allowed_signers`)
+    /// and minimum policy threshold (`min_threshold`).
+    pub fn verify(
+        &self,
+        payload: &[u8],
+        allowed_signers: &[[u8; 32]],
+        min_threshold: usize,
+    ) -> Result<(), ProllyFrostError> {
+        let required = min_threshold.max(1);
+        if self.threshold < required {
             return Err(ProllyFrostError::InsufficientQuorum {
-                required: 1,
+                required,
                 verified: 0,
             });
         }
@@ -703,15 +725,23 @@ impl FrostThresholdReceipt {
         if actual_digest != self.payload_digest {
             return Err(ProllyFrostError::InvalidSignature);
         }
-        let msg = quorum_signing_message(&self.payload_digest);
         let mut seen_ids = BTreeSet::new();
         let mut seen_keys = BTreeSet::new();
         let mut valid_count = 0_usize;
 
         for share in &self.shares {
+            if !allowed_signers.contains(&share.verifying_key) {
+                return Err(ProllyFrostError::InvalidSignature);
+            }
             if !seen_ids.insert(share.signer_id) || !seen_keys.insert(share.verifying_key) {
                 return Err(ProllyFrostError::DuplicateSigner);
             }
+            let msg = quorum_signing_message(
+                &self.payload_digest,
+                self.threshold,
+                share.signer_id,
+                &share.verifying_key,
+            );
             let vk = VerifyingKey::from_bytes(&share.verifying_key)
                 .map_err(|_| ProllyFrostError::InvalidSignature)?;
             let sig = Signature::from_bytes(&share.signature);
@@ -752,7 +782,7 @@ pub struct HardwareRotDescriptor {
     pub fw_epoch: u32,
     /// Hardware attestation public key.
     pub rot_pubkey: [u8; 32],
-    /// Strict Ed25519 signature binding kind, device ID, PCR measurement, and epoch.
+    /// Strict Ed25519 signature binding kind, device ID, PCR measurement, epoch, and RoT key.
     pub signature: [u8; 64],
 }
 
@@ -761,6 +791,7 @@ fn rot_attest_digest(
     device_id: &[u8; 16],
     pcr_digest: &[u8; 32],
     fw_epoch: u32,
+    rot_pubkey: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(ROT_ATTEST_DOMAIN);
@@ -768,6 +799,7 @@ fn rot_attest_digest(
     h.update(device_id);
     h.update(pcr_digest);
     h.update(&fw_epoch.to_le_bytes());
+    h.update(rot_pubkey);
     *h.finalize().as_bytes()
 }
 
@@ -780,23 +812,38 @@ impl HardwareRotDescriptor {
         fw_epoch: u32,
         sk: &SigningKey,
     ) -> Self {
-        let digest = rot_attest_digest(kind, &device_id, &pcr_digest, fw_epoch);
+        let rot_pubkey = sk.verifying_key().to_bytes();
+        let digest = rot_attest_digest(kind, &device_id, &pcr_digest, fw_epoch, &rot_pubkey);
         Self {
             kind,
             device_id,
             pcr_digest,
             fw_epoch,
-            rot_pubkey: sk.verifying_key().to_bytes(),
+            rot_pubkey,
             signature: sk.sign(&digest).to_bytes(),
         }
     }
 
-    /// Verifies the hardware attestation signature against expected PCR/slot state.
-    pub fn verify(&self, expected_pcr: &[u8; 32]) -> Result<(), ProllyFrostError> {
-        if &self.pcr_digest != expected_pcr {
+    /// Verifies hardware attestation against expected PCR, pinned trusted RoT key, and min epoch.
+    pub fn verify(
+        &self,
+        expected_pcr: &[u8; 32],
+        trusted_rot_pubkey: &[u8; 32],
+        min_fw_epoch: u32,
+    ) -> Result<(), ProllyFrostError> {
+        if &self.pcr_digest != expected_pcr
+            || &self.rot_pubkey != trusted_rot_pubkey
+            || self.fw_epoch < min_fw_epoch
+        {
             return Err(ProllyFrostError::InvalidRotAttestation);
         }
-        let digest = rot_attest_digest(self.kind, &self.device_id, &self.pcr_digest, self.fw_epoch);
+        let digest = rot_attest_digest(
+            self.kind,
+            &self.device_id,
+            &self.pcr_digest,
+            self.fw_epoch,
+            &self.rot_pubkey,
+        );
         let vk = VerifyingKey::from_bytes(&self.rot_pubkey)
             .map_err(|_| ProllyFrostError::InvalidRotAttestation)?;
         let sig = Signature::from_bytes(&self.signature);

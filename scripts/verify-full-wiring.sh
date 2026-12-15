@@ -51,6 +51,7 @@ python3 ./scripts/prepare-release.py check-version --version "$WORKSPACE_VER"
 echo "==> 6/10 Running vestige-telemetry, vestige-audio, vestige-core, vestige-hook, and strata (--all-features) E2E suites"
 cargo test --locked -p vestige-telemetry --tests
 cargo test --locked -p vestige-audio --tests
+cargo test --locked -p vestige-observatory --tests
 cargo test --locked -p vestige-core --features connectors,codebase-git --tests
 find -L target/debug/build/vestige-core -type f -executable ! -name "build-script-build" -delete 2>/dev/null || true
 cargo test --locked -p vestige-hook --tests

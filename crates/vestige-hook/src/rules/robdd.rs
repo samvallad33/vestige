@@ -15,10 +15,12 @@ pub const TRUE_BDD: BddId = 1;
 const OP_AND: u8 = 0;
 const OP_OR: u8 = 1;
 const OP_XOR: u8 = 2;
+const TERMINAL_VAR: u32 = u32::MAX;
+const MAX_APPLY_DEPTH: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct BddNode {
-    var: u16,
+    var: u32,
     low: BddId,
     high: BddId,
 }
@@ -41,12 +43,12 @@ impl Robdd {
     /// Initializes canonical `ROBDD` with fixed terminal indices `0 = FALSE` and `1 = TRUE`.
     pub fn new() -> Self {
         let false_node = BddNode {
-            var: u16::MAX,
+            var: TERMINAL_VAR,
             low: FALSE_BDD,
             high: FALSE_BDD,
         };
         let true_node = BddNode {
-            var: u16::MAX,
+            var: TERMINAL_VAR,
             low: TRUE_BDD,
             high: TRUE_BDD,
         };
@@ -57,14 +59,29 @@ impl Robdd {
         }
     }
 
-    fn node_var(&self, id: BddId) -> u16 {
-        self.nodes.get(id).map_or(u16::MAX, |n| n.var)
+    fn node_var(&self, id: BddId) -> u32 {
+        self.nodes.get(id).map_or(TERMINAL_VAR, |n| n.var)
     }
 
-    /// Canonical `mk` constructor collapsing redundant tests (`low == high`) and deduplicating isomorphic nodes.
+    fn valid_id(&self, id: BddId) -> bool {
+        id < self.nodes.len()
+    }
+
+    /// Canonical `mk` constructor collapsing redundant tests (`low == high`), validating bounds
+    /// and strict variable ordering, and deduplicating isomorphic nodes.
     pub fn mk(&mut self, var: u16, low: BddId, high: BddId) -> BddId {
+        self.mk_raw(u32::from(var), low, high)
+    }
+
+    fn mk_raw(&mut self, var: u32, low: BddId, high: BddId) -> BddId {
+        if !self.valid_id(low) || !self.valid_id(high) || var == TERMINAL_VAR {
+            return FALSE_BDD;
+        }
         if low == high {
             return low;
+        }
+        if var >= self.node_var(low) || var >= self.node_var(high) {
+            return FALSE_BDD;
         }
         let node = BddNode { var, low, high };
         if let Some(&existing) = self.unique.get(&node) {
@@ -76,34 +93,42 @@ impl Robdd {
         id
     }
 
-    /// Constructs positive literal atom `x_var`.
+    /// Constructs positive literal atom `x_var` for all 16-bit indices without aliasing.
     pub fn var(&mut self, var: u16) -> BddId {
-        let clamped = var.min(u16::MAX - 1);
-        self.mk(clamped, FALSE_BDD, TRUE_BDD)
+        self.mk_raw(u32::from(var), FALSE_BDD, TRUE_BDD)
     }
 
     /// Logical negation (`!a`) evaluated via canonical `XOR(a, TRUE)`.
     pub fn not(&mut self, a: BddId) -> BddId {
-        self.apply_op(OP_XOR, a, TRUE_BDD)
+        if !self.valid_id(a) {
+            return FALSE_BDD;
+        }
+        self.apply_op(OP_XOR, a, TRUE_BDD, 0)
     }
 
     /// Logical conjunction (`a && b`).
     pub fn and(&mut self, a: BddId, b: BddId) -> BddId {
-        self.apply_op(OP_AND, a, b)
+        self.apply_op(OP_AND, a, b, 0)
     }
 
     /// Logical disjunction (`a || b`).
     pub fn or(&mut self, a: BddId, b: BddId) -> BddId {
-        self.apply_op(OP_OR, a, b)
+        self.apply_op(OP_OR, a, b, 0)
     }
 
     /// Material implication (`a -> b`, equivalent to `!a || b`).
     pub fn implies(&mut self, a: BddId, b: BddId) -> BddId {
+        if !self.valid_id(a) || !self.valid_id(b) {
+            return FALSE_BDD;
+        }
         let neg_a = self.not(a);
         self.or(neg_a, b)
     }
 
-    fn apply_op(&mut self, op: u8, a: BddId, b: BddId) -> BddId {
+    fn apply_op(&mut self, op: u8, a: BddId, b: BddId, depth: usize) -> BddId {
+        if !self.valid_id(a) || !self.valid_id(b) || depth >= MAX_APPLY_DEPTH {
+            return FALSE_BDD;
+        }
         match op {
             OP_AND => {
                 if a == FALSE_BDD || b == FALSE_BDD {
@@ -147,14 +172,15 @@ impl Robdd {
             _ => return FALSE_BDD,
         }
 
-        if let Some(&cached) = self.apply_cache.get(&(op, a, b)) {
+        let cache_key = (op, a.min(b), a.max(b));
+        if let Some(&cached) = self.apply_cache.get(&cache_key) {
             return cached;
         }
 
         let va = self.node_var(a);
         let vb = self.node_var(b);
         let top = va.min(vb);
-        if top == u16::MAX {
+        if top == TERMINAL_VAR {
             let res = match op {
                 OP_AND => usize::from(a == TRUE_BDD && b == TRUE_BDD),
                 OP_OR => usize::from(a == TRUE_BDD || b == TRUE_BDD),
@@ -166,7 +192,7 @@ impl Robdd {
 
         let (a_low, a_high) = if va == top {
             let node = self.nodes.get(a).copied().unwrap_or(BddNode {
-                var: u16::MAX,
+                var: TERMINAL_VAR,
                 low: a,
                 high: a,
             });
@@ -176,7 +202,7 @@ impl Robdd {
         };
         let (b_low, b_high) = if vb == top {
             let node = self.nodes.get(b).copied().unwrap_or(BddNode {
-                var: u16::MAX,
+                var: TERMINAL_VAR,
                 low: b,
                 high: b,
             });
@@ -185,21 +211,21 @@ impl Robdd {
             (b, b)
         };
 
-        let low = self.apply_op(op, a_low, b_low);
-        let high = self.apply_op(op, a_high, b_high);
-        let out = self.mk(top, low, high);
-        self.apply_cache.insert((op, a, b), out);
+        let low = self.apply_op(op, a_low, b_low, depth + 1);
+        let high = self.apply_op(op, a_high, b_high, depth + 1);
+        let out = self.mk_raw(top, low, high);
+        self.apply_cache.insert(cache_key, out);
         out
     }
 
-    /// True iff `a` has at least one satisfying variable assignment (O(1) on canonical ROBDD!).
+    /// True iff `a` is a valid BDD handle with at least one satisfying variable assignment (O(1) on canonical ROBDD!).
     pub fn is_satisfiable(&self, a: BddId) -> bool {
-        a != FALSE_BDD
+        self.valid_id(a) && a != FALSE_BDD
     }
 
     /// True iff `a` holds under all assignments (O(1) on canonical ROBDD!).
     pub fn is_tautology(&self, a: BddId) -> bool {
-        a == TRUE_BDD
+        self.valid_id(a) && a == TRUE_BDD
     }
 
     /// Exact proof checking whether an ALLOW policy rule conflicts with a DENY policy rule.

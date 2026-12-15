@@ -87,4 +87,17 @@ fn tropical_q16_kleene_closure_and_karp_cycle_mean_solve_deterministically() {
 
     let cycle_weights = vec![vec![None, Some(65_536)], vec![Some(65_536), None]];
     assert_eq!(karp_max_cycle_mean_q16(2, &cycle_weights), Some(65_536));
+
+    // Audit regression: negative non-integer cycle mean floors (-1 instead of truncating toward 0).
+    let neg_cycle = vec![vec![None, Some(-1)], vec![Some(0), None]];
+    assert_eq!(karp_max_cycle_mean_q16(2, &neg_cycle), Some(-1));
+
+    // Audit regression: Sequitur handles terminals >= 0x8000_0000 cleanly without rule collision.
+    let high_trace = vec![0x8000_0000_u32, 0x8000_0001, 0x8000_0000, 0x8000_0001];
+    let high_gram = SequiturGrammar::induce(&high_trace);
+    assert_eq!(high_gram.expand(), high_trace);
+
+    // Audit regression: finite TropicalQ16 saturation never aliases INF.
+    let almost_inf = TropicalQ16(i32::MAX - 10).tropical_mul(TropicalQ16(50));
+    assert_ne!(almost_inf, TropicalQ16::INF);
 }

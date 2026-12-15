@@ -98,10 +98,36 @@ fn classify_format(bytes: &[u8]) -> BinaryFormat {
         || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
         || bytes.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
         || bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
+        || bytes.starts_with(&[0xBE, 0xBA, 0xFE, 0xCA])
+        || bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBF])
+        || bytes.starts_with(&[0xBF, 0xBA, 0xFE, 0xCA])
     {
         return BinaryFormat::MachO;
     }
     BinaryFormat::Unknown
+}
+
+fn max_window_entropy_q16(bytes: &[u8]) -> u64 {
+    const WINDOW_BYTES: usize = 4096;
+    const STEP_BYTES: usize = 1024;
+    let mut best = shannon_entropy_q16(bytes);
+    if bytes.len() <= WINDOW_BYTES {
+        return best;
+    }
+    let mut off = 0_usize;
+    while off < bytes.len() {
+        let end = off.saturating_add(WINDOW_BYTES).min(bytes.len());
+        if let Some(slice) = bytes.get(off..end)
+            && slice.len() >= 256
+        {
+            best = best.max(shannon_entropy_q16(slice));
+        }
+        if end == bytes.len() {
+            break;
+        }
+        off = off.saturating_add(STEP_BYTES);
+    }
+    best
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -111,10 +137,10 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Inspects an executable payload for format header, high-entropy packing, and injection markers.
+/// Inspects an executable payload for format header, max sliding-window entropy, and injection markers.
 pub fn inspect_binary_bytes(bytes: &[u8]) -> BinaryForensicsReport {
     let format = classify_format(bytes);
-    let entropy_q16 = shannon_entropy_q16(bytes);
+    let entropy_q16 = max_window_entropy_q16(bytes);
     let high_entropy_packed = entropy_q16 >= PACKED_ENTROPY_THRESHOLD_Q16;
 
     let mut suspicious_markers = Vec::new();
@@ -128,8 +154,7 @@ pub fn inspect_binary_bytes(bytes: &[u8]) -> BinaryForensicsReport {
         suspicious_markers.push("PTRACE_ATTACH");
     }
 
-    let blocked =
-        (format != BinaryFormat::Unknown && high_entropy_packed) || !suspicious_markers.is_empty();
+    let blocked = high_entropy_packed || !suspicious_markers.is_empty();
 
     BinaryForensicsReport {
         format,

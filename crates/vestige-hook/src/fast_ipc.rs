@@ -122,6 +122,12 @@ impl FastIpcFrame {
         if frame_checksum(seq, opcode, payload_len, &payload) != checksum {
             return Err("ipc_checksum_mismatch");
         }
+        if payload
+            .get(usize::from(payload_len)..)
+            .is_some_and(|rest| rest.iter().any(|&b| b != 0))
+        {
+            return Err("ipc_trailing_padding_nonzero");
+        }
         Ok(Self {
             seq,
             opcode,
@@ -205,13 +211,47 @@ impl ContainmentProfile {
             "net" => self.allow_network,
             "exec" => self.allow_exec,
             "fs_read" | "fs_write" => {
-                let norm = target.replace('\\', "/");
-                if norm.contains("/../") || norm.starts_with("../") || norm == ".." {
+                let replaced = target.replace('\\', "/");
+                if replaced.is_empty() || replaced.contains(':') {
                     return false;
                 }
+                let leading_slash = replaced.starts_with('/');
+                let mut stack: Vec<&str> = Vec::new();
+                for seg in replaced.split('/') {
+                    if seg.is_empty() || seg == "." {
+                        continue;
+                    }
+                    if seg == ".." {
+                        return false;
+                    }
+                    stack.push(seg);
+                }
+                let norm = if leading_slash {
+                    format!("/{}", stack.join("/"))
+                } else {
+                    stack.join("/")
+                };
                 self.allowed_roots.iter().any(|root| {
-                    let norm_root = root.replace('\\', "/");
-                    let trimmed = norm_root.trim_end_matches('/');
+                    let r_rep = root.replace('\\', "/");
+                    let r_lead = r_rep.starts_with('/');
+                    let mut r_stack: Vec<&str> = Vec::new();
+                    for seg in r_rep.split('/') {
+                        if seg.is_empty() || seg == "." {
+                            continue;
+                        }
+                        if seg == ".." {
+                            return false;
+                        }
+                        r_stack.push(seg);
+                    }
+                    if r_stack.is_empty() {
+                        return false;
+                    }
+                    let trimmed = if r_lead {
+                        format!("/{}", r_stack.join("/"))
+                    } else {
+                        r_stack.join("/")
+                    };
                     norm == trimmed || norm.starts_with(&format!("{trimmed}/"))
                 })
             }

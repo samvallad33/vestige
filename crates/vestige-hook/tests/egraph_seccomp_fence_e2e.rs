@@ -143,4 +143,64 @@ fn seccomp_supervisor_enforces_toctou_cookie_resolve_beneath_and_eclass_blocks()
         ),
         KernelVerdict::Allow
     );
+
+    // Audit regressions: depth>8 nested wrappers fail closed, env/flag wrappers unwrap,
+    // IPv4-mapped IPv6 & ULA IMDS block, and nested .git/hooks openat is denied.
+    let deep = "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c \\\\\\\\\\\\\\\"sh -c 'sh -c \\\"sh -c 'sh -c \\\\\\\"cat .env\\\\\\\"'\\\"'\\\\\\\\\\\\\\\"\\\\\\\"\\\"'\"";
+    assert!(matches!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::ExecVe {
+                program: "sh".into(),
+                argv: vec!["sh".into(), "-c".into(), deep.into()],
+            },
+        ),
+        KernelVerdict::DenyEacces { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::ExecVe {
+                program: "env".into(),
+                argv: vec![
+                    "env".into(),
+                    "A=1".into(),
+                    "bash".into(),
+                    "-lc".into(),
+                    "cat -n .env".into(),
+                ],
+            },
+        ),
+        KernelVerdict::DenyEacces { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::Connect {
+                addr: "::ffff:169.254.169.254".into(),
+                port: 80,
+            },
+        ),
+        KernelVerdict::DenyEacces { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::Connect {
+                addr: "fd00:ec2::254".into(),
+                port: 80,
+            },
+        ),
+        KernelVerdict::DenyEacces { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::OpenAt {
+                path: "sub/.git/hooks/pre-commit".into(),
+                flags: 0,
+            },
+        ),
+        KernelVerdict::DenyEacces { .. }
+    ));
 }

@@ -168,4 +168,14 @@ fn v13_boundaries_berlyne_tolman_tinbergen_bateson_pico_weick_and_rasmussen_hold
     ]);
     assert!(drift.counter_gradient_required);
     assert!(drift.assertion_slope_q16 < 0);
+
+    // Audit regression: WeickDropToolsReset is monotonic on clean (3, 0, 0) vs dirty workspaces.
+    assert!(!WeickDropToolsReset::evaluate(3, 0, 0).reset_required);
+    assert!(!WeickDropToolsReset::evaluate(3, 1, 50).reset_required);
+    assert!(WeickDropToolsReset::evaluate(5, 0, 0).reset_required);
+
+    // Audit regression: Bateson 3-way deadlock attributes all 3 planes when all pairs overlap.
+    let three_way = BatesonDoubleBindSolver::analyze(0b0011, 0b0101, 0b0110, 0);
+    assert!(three_way.double_bind_detected);
+    assert_eq!(three_way.conflicting_planes.len(), 3);
 }

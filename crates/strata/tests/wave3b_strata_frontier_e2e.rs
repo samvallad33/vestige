@@ -68,29 +68,62 @@ fn prolly_rollback_merge_succinct_frost_and_rot_verify_end_to_end() {
     let top = hk.top_k(2);
     assert_eq!(top.first().map(|x| x.0.as_str()), Some("git_status"));
 
-    // FROST threshold Ed25519 quorum verification & duplicate rejection.
+    // FROST threshold Ed25519 quorum verification, trusted roster, & duplicate rejection.
     let sk1 = SigningKey::from_bytes(&[11_u8; 32]);
     let sk2 = SigningKey::from_bytes(&[22_u8; 32]);
     let sk3 = SigningKey::from_bytes(&[33_u8; 32]);
+    let rogue_sk = SigningKey::from_bytes(&[99_u8; 32]);
+    let roster = [
+        sk1.verifying_key().to_bytes(),
+        sk2.verifying_key().to_bytes(),
+        sk3.verifying_key().to_bytes(),
+    ];
     let payload = b"passport:grant:write:crates/strata";
-    let receipt = FrostThresholdReceipt::sign_with_shares(payload, 2, &[(1, &sk1), (2, &sk2)]);
-    assert_eq!(receipt.verify(payload), Ok(()));
+    let mut receipt = FrostThresholdReceipt::sign_with_shares(payload, 2, &[(1, &sk1), (2, &sk2)]);
+    assert_eq!(receipt.verify(payload, &roster, 2), Ok(()));
+
+    // Self-minted signer outside roster fails, and lowering min_threshold fails.
+    let rogue_receipt = FrostThresholdReceipt::sign_with_shares(payload, 1, &[(99, &rogue_sk)]);
+    assert_eq!(
+        rogue_receipt.verify(payload, &roster, 1),
+        Err(ProllyFrostError::InvalidSignature)
+    );
+    receipt.threshold = 1;
+    assert!(matches!(
+        receipt.verify(payload, &roster, 1),
+        Err(ProllyFrostError::InvalidSignature)
+    ));
 
     let dup_receipt = FrostThresholdReceipt::sign_with_shares(payload, 2, &[(1, &sk1), (2, &sk1)]);
     assert_eq!(
-        dup_receipt.verify(payload),
+        dup_receipt.verify(payload, &roster, 2),
         Err(ProllyFrostError::DuplicateSigner)
     );
-    let _ = sk3;
 
-    // Hardware RoT TPM 2.0 attestation.
+    // Hardware RoT TPM 2.0 attestation pinned against trusted RoT public key + min epoch.
     let pcr = *blake3::hash(b"pcr0:measured-boot").as_bytes();
+    let trusted_rot_pk = sk3.verifying_key().to_bytes();
     let rot = HardwareRotDescriptor::issue(HardwareRotKind::Tpm2, [9_u8; 16], pcr, 7, &sk3);
-    assert_eq!(rot.verify(&pcr), Ok(()));
+    assert_eq!(rot.verify(&pcr, &trusted_rot_pk, 7), Ok(()));
     assert_eq!(
-        rot.verify(&[0_u8; 32]),
+        rot.verify(&[0_u8; 32], &trusted_rot_pk, 7),
         Err(ProllyFrostError::InvalidRotAttestation)
     );
+    let rogue_rot =
+        HardwareRotDescriptor::issue(HardwareRotKind::Tpm2, [9_u8; 16], pcr, 9, &rogue_sk);
+    assert_eq!(
+        rogue_rot.verify(&pcr, &trusted_rot_pk, 7),
+        Err(ProllyFrostError::InvalidRotAttestation)
+    );
+    assert_eq!(
+        rot.verify(&pcr, &trusted_rot_pk, 8),
+        Err(ProllyFrostError::InvalidRotAttestation)
+    );
+
+    // Audit regression: short word vec in SuccinctBitVec::from_words keeps all low bits intact.
+    let short_bv = SuccinctBitVec::from_words(vec![0b1011], 70);
+    assert_eq!(short_bv.len(), 70);
+    assert_eq!(short_bv.total_ones(), 3);
 }
 
 #[test]
@@ -230,4 +263,22 @@ fn itc_hlc_vdf_path_oram_and_bft_equivocation_hold_cryptographic_invariants() {
             seq: 4,
         })
     );
+
+    // Audit regression: degenerate triangle never loops infinitely in compute_betti_f2.
+    let mut degen = SimplicialComplexF2::new();
+    degen.add_triangle(2, 2, 2);
+    degen.add_triangle(1, 1, 2);
+    let degen_rep = degen.compute_betti_f2();
+    assert_eq!(degen_rep.beta_1, 0);
+
+    // Audit regression: VDF rejects 0-step and stride-malleated commitments.
+    let zero_vdf = HashChainVdfProof {
+        challenge: [1_u8; 32],
+        output: [1_u8; 32],
+        steps: 0,
+        checkpoint_stride: 1,
+        checkpoints: Vec::new(),
+        commitment: [0_u8; 32],
+    };
+    assert_eq!(zero_vdf.verify(), Err(CryptoFrontierError::InvalidVdfProof));
 }

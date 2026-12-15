@@ -182,4 +182,37 @@ fn v11_activity_theory_resume_acceptor_reafference_danger_galperin_and_janet_hol
     });
     assert_eq!(report.highest_decision, CognitiveDecision::Block);
     assert!(report.receipts.len() >= 3);
+
+    // Audit regression: 10 passed; 0 failed must not false-trigger vacuous "0 passed; 0 failed".
+    let env_ten = ProtentionalEnvelope::new(2, 65_536, 1);
+    let ten_ok = env_ten.evaluate(
+        0,
+        10,
+        b"test result: ok. 10 passed; 0 failed; alpha beta gamma",
+        1,
+    );
+    assert!(
+        !ten_ok.ruptured,
+        "10 passed misclassified: {}",
+        ten_ok.reason
+    );
+
+    // Audit regression: int_log2_q16 must not overflow u64 for values >= 2^48.
+    let huge_log = vestige_core::cognitive::int_log2_q16((1_u64 << 50) + (1_u64 << 49));
+    assert!(huge_log > (50_u64 << 16));
+
+    // Audit regression: quarantined low-degree file still emits V9-04 Quarantine.
+    let low_deg_q = evaluate_cognitive_suite(&CognitiveSuiteInput {
+        expected_min_tests: 1,
+        executed_tests: 2,
+        exit_code: 0,
+        stdout: b"ok beta gamma delta verified 2 tests passed".to_vec(),
+        open_failures: 0,
+        drifted_fences: 0,
+        target_out_degree: 2,
+        has_walk_proof: true,
+        signal2_damage_active: false,
+        falsified_streak: 3,
+    });
+    assert_eq!(low_deg_q.highest_decision, CognitiveDecision::Quarantine);
 }
