@@ -152,7 +152,11 @@ fn sandboxed_oracle_argv_firewall_ring_capture_and_in_memory_hunk_patch() {
     )
     .expect("sandboxed oracle");
     assert!(res.passed, "expected git --version to pass: {res:?}");
-    assert!(res.stdout_excerpt.to_ascii_lowercase().contains("git version"));
+    assert!(
+        res.stdout_excerpt
+            .to_ascii_lowercase()
+            .contains("git version")
+    );
 
     // Bounded 4KB head + 4KB tail RingCapture.
     let mut ring = RingCapture::default();
@@ -270,7 +274,10 @@ fn blake3_mmr_verified_tip_dsse_c2sp_uuidv7_cycles_and_redaction() {
     std::thread::sleep(Duration::from_millis(2));
     let id2 = new_receipt_id_v7();
     assert!(id1.starts_with("rcpt_"));
-    assert!(id2 > id1, "UUIDv7 receipt IDs must be chronologically sortable");
+    assert!(
+        id2 > id1,
+        "UUIDv7 receipt IDs must be chronologically sortable"
+    );
 
     // 5. Cycle-guarded `resolve_active_node`.
     let mut sup = BTreeMap::new();
@@ -286,7 +293,10 @@ fn blake3_mmr_verified_tip_dsse_c2sp_uuidv7_cycles_and_redaction() {
     }
     let (term, cyclic) = resolve_active_node("n0", &chain);
     assert!(!cyclic);
-    assert_eq!(term, "n10", "deep chain past 5 hops must resolve completely");
+    assert_eq!(
+        term, "n10",
+        "deep chain past 5 hops must resolve completely"
+    );
 
     // 6. Token-boundary keyed-BLAKE3 `redact_memory_ids`.
     let key = [0x99u8; 32];

@@ -39,9 +39,8 @@ fn is_inflected_past_ed(word: &str) -> bool {
     if root.ends_with('e') {
         return false;
     }
-    let is_vowel = |b: u8, idx: usize| {
-        matches!(b, b'a' | b'e' | b'i' | b'o' | b'u') || (b == b'y' && idx > 0)
-    };
+    let is_vowel =
+        |b: u8, idx: usize| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u') || (b == b'y' && idx > 0);
     let bytes = root.as_bytes();
     let has_vowel = bytes.iter().enumerate().any(|(i, &b)| is_vowel(b, i));
     if !has_vowel {
@@ -49,11 +48,17 @@ fn is_inflected_past_ed(word: &str) -> bool {
     }
     // Snowball R1 check: after the first vowel in `root`, there must be at least one
     // consonant (so bare CV roots like `"sh"` or `"b"` never trigger).
-    let first_v = bytes.iter().enumerate().find(|&(i, &b)| is_vowel(b, i)).map(|(i, _)| i);
+    let first_v = bytes
+        .iter()
+        .enumerate()
+        .find(|&(i, &b)| is_vowel(b, i))
+        .map(|(i, _)| i);
     first_v.is_some_and(|vi| {
-        bytes
-            .get(vi + 1..)
-            .is_some_and(|tail| tail.iter().enumerate().any(|(j, &b)| !is_vowel(b, vi + 1 + j)))
+        bytes.get(vi + 1..).is_some_and(|tail| {
+            tail.iter()
+                .enumerate()
+                .any(|(j, &b)| !is_vowel(b, vi + 1 + j))
+        })
     })
 }
 
@@ -61,8 +66,8 @@ fn is_inflected_past_ed(word: &str) -> bool {
 /// (e.g. `"Never push to main"`, `"Always log in via SSO"`, `"Do not write into /etc"`).
 // hardcode-scan: closed-class (phrasal verb particles and prepositions)
 const PHRASAL_COMPLEMENT_PREPS: &[&str] = &[
-    "to", "into", "onto", "from", "on", "in", "at", "by", "for", "with", "without", "via",
-    "over", "under", "through", "up", "down", "out", "off", "back", "away",
+    "to", "into", "onto", "from", "on", "in", "at", "by", "for", "with", "without", "via", "over",
+    "under", "through", "up", "down", "out", "off", "back", "away",
 ];
 
 /// Standing-policy shape from closed-class grammar only: a declarative (not a

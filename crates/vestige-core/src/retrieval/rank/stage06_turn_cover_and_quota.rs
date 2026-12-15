@@ -62,7 +62,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let mut t_scene = std::mem::take(&mut ctx.t_scene);
 
     // Wave 3.3: Weighted Partition-x-Transversal Matroid Intersection Seating (pre-Q4 & pre-stage08).
-    if !has_named_speakers_top && !eff_it.is_event_sequence && !pref_on && !eff_it.task_under_rules {
+    if !has_named_speakers_top && !eff_it.is_event_sequence && !pref_on && !eff_it.task_under_rules
+    {
         crate::retrieval::seating::matroid_ir_q16::apply_stage06_matroid_ir_seat(
             ix,
             plan,
@@ -234,7 +235,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    if !has_named_speakers_top && !eff_it.is_event_sequence && !pref_on && !eff_it.task_under_rules {
+    if !has_named_speakers_top && !eff_it.is_event_sequence && !pref_on && !eff_it.task_under_rules
+    {
         let gl = {
             let g = plan.groups.len().min(64);
             if g == 64 { u64::MAX } else { (1u64 << g) - 1 }

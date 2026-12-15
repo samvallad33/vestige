@@ -36,10 +36,7 @@ fn score_to_q16(v: f32) -> i64 {
 /// - Bit `48`: substantive declarative non-question assertion (`SUBSTANTIVE_DECL`)
 /// - Bit `49`: carries proper entity or numeric specificity (`SPECIFIC_FACT`)
 /// - Bit `50`: non-backchannel user/named-speaker first-person assertion
-fn turn_hyperedge_mask(
-    tr: &TurnIx,
-    focal: &[(Option<u32>, Option<u32>, i64)],
-) -> u64 {
+fn turn_hyperedge_mask(tr: &TurnIx, focal: &[(Option<u32>, Option<u32>, i64)]) -> u64 {
     let mut mask = 0u64;
     for (i, &(ex, st, _)) in focal.iter().enumerate().take(44) {
         if ex.is_some_and(|id| tr.content.contains(&id))
@@ -101,7 +98,8 @@ pub(in crate::retrieval) fn method_of_equal_shares_q16(
     let nf = num_facets.min(60);
     let mut budget = vec![Q16_ONE; nf];
     // Cost of seating 1 slate slot = `(nf * Q16_ONE) / k` so `k` slots exhaust total budget.
-    let slot_cost = Q16_ONE.min(((nf as i64).saturating_mul(Q16_ONE) / (k.max(1) as i64)).max(Q16_ONE / 4));
+    let slot_cost =
+        Q16_ONE.min(((nf as i64).saturating_mul(Q16_ONE) / (k.max(1) as i64)).max(Q16_ONE / 4));
     let mut chosen: Vec<usize> = Vec::with_capacity(k);
     let mut used = vec![false; cand_masks.len()];
 
@@ -206,7 +204,9 @@ pub(in crate::retrieval) fn apply_hypergraph_mes_q16(ctx: &mut RankCtx<'_>) {
     // -------------------------------------------------------------------------
     let s0 = ctx.final_session_indices[0];
     let head_ti = ctx.final_turn_indices[0];
-    if !ctx.eff_it.temporal && !ctx.eff_it.current_state && ctx.ix.turns[head_ti].session == s0
+    if !ctx.eff_it.temporal
+        && !ctx.eff_it.current_state
+        && ctx.ix.turns[head_ti].session == s0
         && let Some(members) = ctx.ix.session_turns.get(s0)
         && members.len() >= 3
         && members.len() <= 80
@@ -236,7 +236,9 @@ pub(in crate::retrieval) fn apply_hypergraph_mes_q16(ctx: &mut RankCtx<'_>) {
             if best_ti != head_ti && best_c > Q16_ONE {
                 let head_idx = members.iter().position(|&t| t == head_ti);
                 let head_c = head_idx.map(|i| cent[i]).unwrap_or(0);
-                let head_q_bits = head_idx.map(|i| (edges[i] & ((1u64 << 44) - 1)).count_ones()).unwrap_or(0);
+                let head_q_bits = head_idx
+                    .map(|i| (edges[i] & ((1u64 << 44) - 1)).count_ones())
+                    .unwrap_or(0);
                 let best_q_bits = (edges[best_idx] & ((1u64 << 44) - 1)).count_ones();
                 let head_scene = score_to_q16(ctx.t_scene.get(head_ti).copied().unwrap_or(0.0));
                 let best_scene = score_to_q16(ctx.t_scene.get(best_ti).copied().unwrap_or(0.0));
@@ -244,7 +246,8 @@ pub(in crate::retrieval) fn apply_hypergraph_mes_q16(ctx: &mut RankCtx<'_>) {
                     && ctx.ix.turns[head_ti].has_temporal
                     && !ctx.ix.turns[best_ti].has_temporal;
                 let scene_ok = !temp_clash
-                    && (head_scene <= 0 || best_scene.saturating_mul(100) >= head_scene.saturating_mul(96));
+                    && (head_scene <= 0
+                        || best_scene.saturating_mul(100) >= head_scene.saturating_mul(96));
                 let head_is_q = scene_ok
                     && ctx.ix.turns[head_ti].is_question
                     && !ctx.ix.turns[best_ti].is_question;

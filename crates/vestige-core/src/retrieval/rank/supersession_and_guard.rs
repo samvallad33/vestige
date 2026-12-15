@@ -475,8 +475,7 @@ fn apply_forward_supersession_chain(ctx: &mut RankCtx<'_>, topical_mask: u64, st
     let t0_stale = has_initial_or_stale_cue(&tr0.body_for_headers);
     let t0_topical_cnt = (ctx.t_mask[t0] & topical_mask).count_ones();
 
-    let topical_group_mask =
-        crate::retrieval::materialized_view::GroupMask::from_u64(topical_mask);
+    let topical_group_mask = crate::retrieval::materialized_view::GroupMask::from_u64(topical_mask);
     let mut query_topical_tids: Vec<u32> = Vec::new();
     for qt in &ctx.plan.terms {
         if let Some(gi) = qt.group

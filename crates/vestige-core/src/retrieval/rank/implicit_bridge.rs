@@ -892,9 +892,7 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     // ("Have I told you ... before?", "Have I told you about any recent changes...?") remain
     // eligible when an explicit memory-ack pair exists in the haystack (still excluding "when did").
     let profile_q = !advice_q
-        && ((is_sparse_haystack && has_any_ack)
-            || is_sparse_1sg_schedule
-            || !ctx.eff_it.temporal)
+        && ((is_sparse_haystack && has_any_ack) || is_sparse_1sg_schedule || !ctx.eff_it.temporal)
         && (!ctx.eff_it.sniper_when || is_sparse_1sg_schedule)
         && !ctx.eff_it.sniper_how_many
         && (is_personal_profile_recall_query(&ctx.q.text) || is_sparse_1sg_schedule);
@@ -988,11 +986,8 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
                 || (pair_in_top5_sess && ((ud + ad) >= 1.1 || g_meet >= 1.4))
         };
         let ack_bonus = if mem_ack { 18.0 } else { 1.5 };
-        let has_any_bridge = (ud + ad) > 0.0
-            || (uf + af) > 0.0
-            || haz > 0.0
-            || g_meet > 0.0
-            || tax_sub_score > 0.0;
+        let has_any_bridge =
+            (ud + ad) > 0.0 || (uf + af) > 0.0 || haz > 0.0 || g_meet > 0.0 || tax_sub_score > 0.0;
         let sc = (ud + ad) * 2.0
             + (uf + af) * 1.15
             + haz
@@ -1027,8 +1022,8 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
             .final_turn_indices
             .first()
             .is_some_and(|&t0| t0 == u_star || t0 == a_star);
-        let u_ex = (ctx.t_exact_mask.get(u_star).copied().unwrap_or(0) & ctx.q_group_mask)
-            .count_ones();
+        let u_ex =
+            (ctx.t_exact_mask.get(u_star).copied().unwrap_or(0) & ctx.q_group_mask).count_ones();
         // Zero-Steal Guard for multi-pair / dense haystacks (prevents ShareGPT memory-ack hijacks
         // when the current top session already has an exact topical match and the candidate pair
         // has zero lexical or conceptual link).
@@ -1134,14 +1129,20 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
                             })
                         })
                 });
-                !ctx.plan.intent.current_state && (t0_is_winner || pair_prefix_hit || !top3_rare_cov)
+                !ctx.plan.intent.current_state
+                    && (t0_is_winner || pair_prefix_hit || !top3_rare_cov)
             } else {
                 false
             }
         } else {
             false
         };
-        if !best_ack && !t0_is_winner && t0_user_multi_exact && best_direct == 0.0 && !sparse_surprisal_pass {
+        if !best_ack
+            && !t0_is_winner
+            && t0_user_multi_exact
+            && best_direct == 0.0
+            && !sparse_surprisal_pass
+        {
             return false;
         }
         if !best_ack

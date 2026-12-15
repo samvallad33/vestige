@@ -100,7 +100,14 @@ impl ElderUnionFind {
 
     /// Merge two active components at saddle height `saddle_h`, recording persistence of the
     /// younger peak under the Elder Rule (`(height[p], Reverse(p))` total order).
-    fn unite(&mut self, a: usize, b: usize, saddle_h: i64, heights: &[i64], persistence: &mut [i64]) {
+    fn unite(
+        &mut self,
+        a: usize,
+        b: usize,
+        saddle_h: i64,
+        heights: &[i64],
+        persistence: &mut [i64],
+    ) {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra == rb {

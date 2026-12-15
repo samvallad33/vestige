@@ -195,14 +195,9 @@ pub(in crate::retrieval) fn solve_weighted_matroid_intersection_q16(
                         visited[g] = true;
                         let can_assign = match facet_owner[g] {
                             None => true,
-                            Some(owner) => dfs_match(
-                                owner,
-                                items,
-                                f,
-                                visited,
-                                facet_owner,
-                                item_facet,
-                            ),
+                            Some(owner) => {
+                                dfs_match(owner, items, f, visited, facet_owner, item_facet)
+                            }
                         };
                         if can_assign {
                             facet_owner[g] = Some(u);
@@ -291,7 +286,9 @@ pub(in crate::retrieval) fn apply_stage06_matroid_ir_seat(
         items.push(MatroidItem {
             partition_id: pid,
             facet_mask: fmask,
-            weight_q16: (ic_sum as i64).saturating_add(sc_q16).saturating_sub(penalty),
+            weight_q16: (ic_sum as i64)
+                .saturating_add(sc_q16)
+                .saturating_sub(penalty),
         });
     }
 
@@ -336,9 +333,21 @@ mod tests {
     fn matroid_intersection_selects_disjoint_partition_and_facet_transversal() {
         // Items 0 and 1 share partition 0; item 2 is partition 1 covering facet 1.
         let items = vec![
-            MatroidItem { partition_id: 0, facet_mask: 0b01, weight_q16: 2 * Q16_ONE as i64 },
-            MatroidItem { partition_id: 0, facet_mask: 0b10, weight_q16: Q16_ONE as i64 },
-            MatroidItem { partition_id: 1, facet_mask: 0b10, weight_q16: 2 * Q16_ONE as i64 },
+            MatroidItem {
+                partition_id: 0,
+                facet_mask: 0b01,
+                weight_q16: 2 * Q16_ONE as i64,
+            },
+            MatroidItem {
+                partition_id: 0,
+                facet_mask: 0b10,
+                weight_q16: Q16_ONE as i64,
+            },
+            MatroidItem {
+                partition_id: 1,
+                facet_mask: 0b10,
+                weight_q16: 2 * Q16_ONE as i64,
+            },
         ];
         let sel = solve_weighted_matroid_intersection_q16(&items, 2);
         assert_eq!(sel, vec![0, 2]);

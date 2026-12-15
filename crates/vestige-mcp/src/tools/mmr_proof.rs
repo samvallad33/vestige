@@ -301,10 +301,15 @@ impl VerifiedTip {
 
     /// Incrementally advance an existing `VerifiedTip` over only the delta frames
     /// with `seq > self.last_verified_seq` in $O(\Delta)$ time.
-    pub fn advance_delta(&self, delta_frames: &[(u64, &[u8])], now_ms: i64) -> Result<Self, String> {
+    pub fn advance_delta(
+        &self,
+        delta_frames: &[(u64, &[u8])],
+        now_ms: i64,
+    ) -> Result<Self, String> {
         let mut peaks: Vec<(u32, [u8; 32])> = Vec::with_capacity(self.peaks.len());
         for (h, hex) in &self.peaks {
-            let hash = hex_decode_32(hex).ok_or_else(|| "corrupt peak hash in VerifiedTip".to_string())?;
+            let hash =
+                hex_decode_32(hex).ok_or_else(|| "corrupt peak hash in VerifiedTip".to_string())?;
             peaks.push((*h, hash));
         }
         let mut last_seq = self.last_verified_seq;
@@ -329,17 +334,19 @@ impl VerifiedTip {
         }
         let root = {
             let mut iter = peaks.iter().rev();
-            iter.next()
-                .map_or([0u8; 32], |&(_, first)| {
-                    iter.fold(first, |acc, &(_, peak)| hash_merge(&peak, &acc))
-                })
+            iter.next().map_or([0u8; 32], |&(_, first)| {
+                iter.fold(first, |acc, &(_, peak)| hash_merge(&peak, &acc))
+            })
         };
         Ok(Self {
             schema_version: Self::SCHEMA_VERSION,
             last_verified_seq: last_seq,
             leaf_count: count,
             mmr_root_hex: hex_encode(&root),
-            peaks: peaks.into_iter().map(|(h, d)| (h, hex_encode(&d))).collect(),
+            peaks: peaks
+                .into_iter()
+                .map(|(h, d)| (h, hex_encode(&d)))
+                .collect(),
             updated_at_ms: now_ms,
         })
     }
@@ -422,9 +429,7 @@ pub fn format_c2sp_signed_note(
     note_body: &str,
     signing_key: &SigningKey,
 ) -> Result<String, String> {
-    if signer_name.is_empty()
-        || signer_name.chars().any(|c| c.is_whitespace() || c == '+')
-    {
+    if signer_name.is_empty() || signer_name.chars().any(|c| c.is_whitespace() || c == '+') {
         return Err("C2SP signer_name must be non-empty without whitespace or '+'".to_string());
     }
     let body = if note_body.ends_with('\n') {
@@ -472,7 +477,9 @@ pub fn verify_c2sp_signed_note_strict(
             .decode(sig_b64.trim())
             .map_err(|e| format!("invalid C2SP signature base64: {e}"))?;
         if decoded.len() != 68 {
-            return Err("C2SP signature blob must be 68 bytes (4-byte key id + 64-byte sig)".into());
+            return Err(
+                "C2SP signature blob must be 68 bytes (4-byte key id + 64-byte sig)".into(),
+            );
         }
         if decoded.get(..4) != expected_key_prefix.get(..4) {
             return Err("C2SP signature key-id prefix mismatch".into());

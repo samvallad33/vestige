@@ -599,8 +599,7 @@ fn assemble_walk_candidates(
         if node.id == failure_id || node.suppression_count > 0 {
             continue;
         }
-        let (terminal, _cycle) =
-            super::mmr_proof::resolve_active_node(&node.id, &supersession_bt);
+        let (terminal, _cycle) = super::mmr_proof::resolve_active_node(&node.id, &supersession_bt);
         let current: &vestige_core::KnowledgeNode = if terminal == node.id {
             node
         } else {

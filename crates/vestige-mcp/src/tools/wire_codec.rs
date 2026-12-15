@@ -151,8 +151,8 @@ pub struct CursorV2 {
 
 impl CursorV2 {
     pub fn encode(&self, key: &[u8; 32]) -> Result<String, String> {
-        let payload = serde_json::to_vec(self)
-            .map_err(|e| format!("cannot encode CursorV2: {e}"))?;
+        let payload =
+            serde_json::to_vec(self).map_err(|e| format!("cannot encode CursorV2: {e}"))?;
         let mac = blake3::keyed_hash(key, &payload);
         let mut wire = Vec::with_capacity(payload.len() + 16);
         wire.extend_from_slice(mac.as_bytes().get(..16).unwrap_or(&[0u8; 16]));
@@ -192,7 +192,9 @@ impl CursorV2 {
 /// Universal compact `DecisionWhy` classification code (`2-3` BPE tokens).
 #[must_use]
 pub fn decision_why_code(node: &KnowledgeNode) -> &'static str {
-    if node.content.contains(vestige_core::codebase::DECISION_WHY_HEADER)
+    if node
+        .content
+        .contains(vestige_core::codebase::DECISION_WHY_HEADER)
         || node
             .tags
             .iter()
@@ -419,11 +421,7 @@ pub fn build_compact_recall_packet(
     }
     let mut alias_to_val: BTreeMap<String, String> = BTreeMap::new();
     let mut val_to_alias: BTreeMap<String, String> = BTreeMap::new();
-    for (idx, (tag, _freq)) in tag_freq
-        .into_iter()
-        .filter(|(_, c)| *c >= 2)
-        .enumerate()
-    {
+    for (idx, (tag, _freq)) in tag_freq.into_iter().filter(|(_, c)| *c >= 2).enumerate() {
         let alias = format!("E{}", idx + 1);
         val_to_alias.insert(tag.clone(), alias.clone());
         alias_to_val.insert(alias, tag);

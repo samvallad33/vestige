@@ -662,7 +662,9 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                                     };
                                     if let Some(bv) = bval {
                                         let key_str = &receipt[kstart..kend];
-                                        for part in key_str.split(|c: char| !c.is_ascii_alphanumeric()) {
+                                        for part in
+                                            key_str.split(|c: char| !c.is_ascii_alphanumeric())
+                                        {
                                             let pl = part.to_ascii_lowercase();
                                             if pl.len() >= 3 && is_content(&pl) {
                                                 let kid = vocab.intern(&stem_term(&stem(&pl)));

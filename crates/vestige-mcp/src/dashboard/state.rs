@@ -380,9 +380,10 @@ impl AppState {
                 Some(TelemetryFrame::from_pre_tool_use(seq, ts, &p))
             }
             VestigeEvent::MemoryCreated { id, .. } | VestigeEvent::MemoryUpdated { id, .. } => {
-                let real_strata = crate::strata_memory::read_store(self.storage.as_ref(), |store| {
-                    (store.log().head(), store.mesh_digest())
-                });
+                let real_strata =
+                    crate::strata_memory::read_store(self.storage.as_ref(), |store| {
+                        (store.log().head(), store.mesh_digest())
+                    });
                 let p = if let Some((head, mesh_digest)) = real_strata {
                     StrataCommitPayload {
                         merkle_tip: head.last_frame_hash,

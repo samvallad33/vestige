@@ -59,7 +59,8 @@ fn has_retrospective_recap_frame(body: &str) -> bool {
     // hardcode-scan: closed-class (retrospective temporal subordinators and deictic back-references)
     toks.windows(2).any(|w| {
         (w[0] == "ever" && w[1] == "since")
-            || (w[0] == "since" && matches!(w[1].as_str(), "i" | "we" | "my" | "our" | "then" | "that"))
+            || (w[0] == "since"
+                && matches!(w[1].as_str(), "i" | "we" | "my" | "our" | "then" | "that"))
             || (w[0] == "back" && w[1] == "when")
             || (w[0] == "remember" && matches!(w[1].as_str(), "when" | "our" | "my" | "that"))
     })
@@ -135,7 +136,10 @@ pub(in crate::retrieval) fn apply_stage06_sr_cusum_onset_seat(
     }
 
     let onset_tr = &ix.turns[onset_ti];
-    if onset_tr.is_question || onset_tr.is_backchannel || has_retrospective_recap_frame(&onset_tr.body_for_headers) {
+    if onset_tr.is_question
+        || onset_tr.is_backchannel
+        || has_retrospective_recap_frame(&onset_tr.body_for_headers)
+    {
         return;
     }
     let onset_cov = (t_exact_mask.get(onset_ti).copied().unwrap_or(0) & q_mask).count_ones();
@@ -153,14 +157,25 @@ mod tests {
     #[test]
     fn page_cusum_pinpoints_exact_onset_after_background() {
         // Background negative LLR at 0, 1; onset eruption at index 2; continuation at 3.
-        let llr = vec![-(Q16_ONE as i64), -(Q16_ONE as i64), Q16_ONE as i64, Q16_ONE as i64 / 2];
+        let llr = vec![
+            -(Q16_ONE as i64),
+            -(Q16_ONE as i64),
+            Q16_ONE as i64,
+            Q16_ONE as i64 / 2,
+        ];
         assert_eq!(page_cusum_onset_mle_q16(&llr), Some(2));
     }
 
     #[test]
     fn retro_frame_detector_matches_closed_class_recaps() {
-        assert!(has_retrospective_recap_frame("Ever since I started painting last year, I love it."));
-        assert!(has_retrospective_recap_frame("Remember when we went hiking at the lake?"));
-        assert!(!has_retrospective_recap_frame("I went hiking at the lake on June 4."));
+        assert!(has_retrospective_recap_frame(
+            "Ever since I started painting last year, I love it."
+        ));
+        assert!(has_retrospective_recap_frame(
+            "Remember when we went hiking at the lake?"
+        ));
+        assert!(!has_retrospective_recap_frame(
+            "I went hiking at the lake on June 4."
+        ));
     }
 }

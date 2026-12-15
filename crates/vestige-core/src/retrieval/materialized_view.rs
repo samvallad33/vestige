@@ -383,7 +383,10 @@ pub fn sessionize_timestamps_q16(inputs: &[SessionInput]) -> Vec<SessionBucket> 
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            explicit_groups.entry(sid.to_string()).or_default().push(item);
+            explicit_groups
+                .entry(sid.to_string())
+                .or_default()
+                .push(item);
         } else {
             implicit.push(item);
         }
@@ -392,7 +395,11 @@ pub fn sessionize_timestamps_q16(inputs: &[SessionInput]) -> Vec<SessionBucket> 
     let mut buckets: Vec<SessionBucket> = Vec::new();
 
     for (sid, mut items) in explicit_groups {
-        items.sort_by(|a, b| a.timestamp_ms.cmp(&b.timestamp_ms).then_with(|| a.doc_id.cmp(&b.doc_id)));
+        items.sort_by(|a, b| {
+            a.timestamp_ms
+                .cmp(&b.timestamp_ms)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
         let start_ms = items.first().map_or(0, |i| i.timestamp_ms);
         let end_ms = items.last().map_or(start_ms, |i| i.timestamp_ms);
         buckets.push(SessionBucket {
@@ -777,7 +784,8 @@ impl BitemporalIntervalIndex {
             {
                 stack.push(left);
             }
-            if node.entry.valid_from_ms < end_ms && start_ms < node.entry.end_ms()
+            if node.entry.valid_from_ms < end_ms
+                && start_ms < node.entry.end_ms()
                 && (include_superseded || node.entry.superseded_by.is_none())
             {
                 results.push(node.entry.clone());
@@ -836,8 +844,7 @@ impl BitemporalIntervalIndex {
 
     #[must_use]
     pub fn get(&self, scope: &str, node_id: &str) -> Option<&ValidityInterval> {
-        self.entries
-            .get(&(scope.to_string(), node_id.to_string()))
+        self.entries.get(&(scope.to_string(), node_id.to_string()))
     }
 }
 
@@ -997,7 +1004,8 @@ impl MaterializedRetrievalView {
                 continue;
             }
             entries.sort_by_key(|&(ord, _)| ord);
-            let mut blocks: Vec<BmwBlock> = Vec::with_capacity(entries.len().div_ceil(BMW_BLOCK_SIZE));
+            let mut blocks: Vec<BmwBlock> =
+                Vec::with_capacity(entries.len().div_ceil(BMW_BLOCK_SIZE));
             for chunk in entries.chunks(BMW_BLOCK_SIZE) {
                 let mut max_tf = 0u32;
                 let mut min_doc_len = u32::MAX;
@@ -1124,7 +1132,9 @@ impl MaterializedRetrievalView {
         let mut heap: BinaryHeap<Reverse<(i64, String)>> = BinaryHeap::new();
 
         // Collect all candidate doc_ords sorted by block windows; compute admissible upper bound per window.
-        let total_term_ub: i64 = cursors.iter().fold(0i64, |acc, c| acc.saturating_add(c.term_max_q16));
+        let total_term_ub: i64 = cursors
+            .iter()
+            .fold(0i64, |acc, c| acc.saturating_add(c.term_max_q16));
         if total_term_ub == 0 {
             return Vec::new();
         }

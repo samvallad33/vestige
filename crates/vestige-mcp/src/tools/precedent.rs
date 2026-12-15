@@ -610,9 +610,7 @@ fn build_item(rec: &Value, permits: &[Value]) -> Value {
             || obj
                 .get("runtime")
                 .is_some_and(|v| !v.is_null() && !v.is_string());
-        if !has_runtime
-            && let Some(rt) = derive_runtime(rec)
-        {
+        if !has_runtime && let Some(rt) = derive_runtime(rec) {
             obj.insert("runtime".to_string(), json!(rt));
         }
         if let Some(p) = find_permit(permits, rec) {

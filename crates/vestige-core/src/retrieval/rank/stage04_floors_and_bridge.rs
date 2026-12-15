@@ -778,7 +778,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             top0_ceiling_q16,
         );
         if !invariant_crisp_lock && !top0_full_cov && !eff_it.sniper_how_many {
-            let ldpc_lock_top0 = if has_named_speakers_eff { (s_exact_mask[top0] & q_full_mask).count_ones() >= 2 } else { (s_exact_mask[top0] & q_full_mask).count_ones() >= 1 };
+            let ldpc_lock_top0 = if has_named_speakers_eff {
+                (s_exact_mask[top0] & q_full_mask).count_ones() >= 2
+            } else {
+                (s_exact_mask[top0] & q_full_mask).count_ones() >= 1
+            };
             apply_rule8_capped_q16_lifts(
                 &ldpc_res.session_lifts_q16,
                 top0,
@@ -1575,7 +1579,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                 if t_ov > best_ov {
                                     best_ov = t_ov;
                                 }
-                                if t_ov > 16_384 && best_timex_turn.is_none_or(|(_, bo)| t_ov > bo) {
+                                if t_ov > 16_384 && best_timex_turn.is_none_or(|(_, bo)| t_ov > bo)
+                                {
                                     best_timex_turn = Some((ti, t_ov));
                                 }
                             }
@@ -1591,7 +1596,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             && lexical_tmax > 0.0
                             && rel_ratio >= 0.35
                         {
-                            let t_lift = 0.18 * lexical_tmax * ((t_ov as f32) / 65_536.0) * rel_ratio;
+                            let t_lift =
+                                0.18 * lexical_tmax * ((t_ov as f32) / 65_536.0) * rel_ratio;
                             t_scene[ti] += t_lift;
                             t_scene_sess[ti] += t_lift;
                         }

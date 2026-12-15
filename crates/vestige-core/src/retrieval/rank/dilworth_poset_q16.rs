@@ -303,7 +303,8 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
                     ctx.s_score.get(si).copied().unwrap_or(0.0)
                         + ctx.bridge_boost.get(si).copied().unwrap_or(0.0),
                 );
-                if inc_s0_q16 > 0 && cand_s_q16.saturating_mul(100) < inc_s0_q16.saturating_mul(60) {
+                if inc_s0_q16 > 0 && cand_s_q16.saturating_mul(100) < inc_s0_q16.saturating_mul(60)
+                {
                     continue;
                 }
                 let ov = open_question_overlap(si);
@@ -344,7 +345,13 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
                     + ctx.bridge_boost.get(inc_si).copied().unwrap_or(0.0),
             );
             let mut best_open: Option<(usize, usize, i64)> = None;
-            for (pos, &si) in ctx.final_session_indices.iter().enumerate().take(10).skip(1) {
+            for (pos, &si) in ctx
+                .final_session_indices
+                .iter()
+                .enumerate()
+                .take(10)
+                .skip(1)
+            {
                 if !is_open_frontier_session(si) {
                     continue;
                 }
@@ -396,10 +403,7 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
     // -------------------------------------------------------------------------
     // Path B: Dialogue State-Evolution Poset (Dilworth-Fulkerson Chain Cover)
     // -------------------------------------------------------------------------
-    if ctx.implicit_disclosure_locked
-        || ctx.torrens_locked_head
-        || ctx.eff_it.is_event_sequence
-    {
+    if ctx.implicit_disclosure_locked || ctx.torrens_locked_head || ctx.eff_it.is_event_sequence {
         return;
     }
     if !query_requests_current_state(&ctx.q.text, &ctx.eff_it) {
@@ -544,9 +548,13 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
                     shared_focal_cnt += 1;
                 }
             }
-            let shared_any = tri.content.iter().filter(|id| trj.content.contains(*id)).count();
-            let same_stream = shared_focal_ic >= (Q16_ONE * 3) / 2
-                || (shared_focal_cnt >= 1 && shared_any >= 3);
+            let shared_any = tri
+                .content
+                .iter()
+                .filter(|id| trj.content.contains(*id))
+                .count();
+            let same_stream =
+                shared_focal_ic >= (Q16_ONE * 3) / 2 || (shared_focal_cnt >= 1 && shared_any >= 3);
             if !same_stream {
                 continue;
             }

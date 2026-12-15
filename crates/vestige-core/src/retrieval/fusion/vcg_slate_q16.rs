@@ -196,7 +196,11 @@ fn has_second_person_assistant_cue(q_text: &str) -> bool {
 
 /// Closed-class check for multi-session aggregation, counting, collective, or comparative queries.
 /// hardcode-scan: closed-class (quantificational, collective, and multi-episode cues).
-pub(in crate::retrieval) fn is_vcg_slate_eligible_query(q_text: &str, multi_hop: bool, how_many: bool) -> bool {
+pub(in crate::retrieval) fn is_vcg_slate_eligible_query(
+    q_text: &str,
+    multi_hop: bool,
+    how_many: bool,
+) -> bool {
     if multi_hop || how_many {
         return true;
     }
@@ -307,16 +311,19 @@ fn is_taxonomic_hyponym_of(u_name: &str, f: &FocalAspect) -> bool {
     {
         return true;
     }
-    crate::wordnet::upward_hypernyms(u_name, 6).iter().any(|&hyp| {
-        hyp == f.word
-            || hyp == f.stem_word
-            || hyp
-                .split('_')
-                .any(|part| part == f.word || part == f.stem_word || stem(part) == f.stem_word)
-    }) || crate::wordnet::gloss_tokens_of(u_name)
+    crate::wordnet::upward_hypernyms(u_name, 6)
         .iter()
-        .take(8)
-        .any(|&gt| gt == f.word || gt == f.stem_word)
+        .any(|&hyp| {
+            hyp == f.word
+                || hyp == f.stem_word
+                || hyp
+                    .split('_')
+                    .any(|part| part == f.word || part == f.stem_word || stem(part) == f.stem_word)
+        })
+        || crate::wordnet::gloss_tokens_of(u_name)
+            .iter()
+            .take(8)
+            .any(|&gt| gt == f.word || gt == f.stem_word)
 }
 
 /// Evaluate the combinatorial social welfare $W(S)$ of a 5-session slate in `Q16.16`.
@@ -362,8 +369,8 @@ fn compute_slate_welfare_q16(
             }
         }
     }
-    let inst_bonus = (distinct_instances.len().min(10) as i64)
-        .saturating_mul(INSTANCE_DIVERSITY_Q16 >> 1);
+    let inst_bonus =
+        (distinct_instances.len().min(10) as i64).saturating_mul(INSTANCE_DIVERSITY_Q16 >> 1);
     welfare = welfare.saturating_add(inst_bonus);
 
     for &cnt in &aspect_1sg_witness_count {
@@ -397,7 +404,11 @@ pub(in crate::retrieval) fn apply_vcg_clarke_slate_q16(ctx: &mut RankCtx<'_>) {
         return;
     }
 
-    if !is_vcg_slate_eligible_query(&ctx.q.text, ctx.eff_it.multi_hop, ctx.eff_it.sniper_how_many) {
+    if !is_vcg_slate_eligible_query(
+        &ctx.q.text,
+        ctx.eff_it.multi_hop,
+        ctx.eff_it.sniper_how_many,
+    ) {
         return;
     }
 
@@ -716,7 +727,9 @@ pub(in crate::retrieval) fn apply_vcg_clarke_slate_q16(ctx: &mut RankCtx<'_>) {
             }
             let victim_tslot = (min_tslot..5)
                 .rev()
-                .find(|&slot| !top5_set.contains(&ctx.ix.turns[ctx.final_turn_indices[slot]].session))
+                .find(|&slot| {
+                    !top5_set.contains(&ctx.ix.turns[ctx.final_turn_indices[slot]].session)
+                })
                 .or_else(|| {
                     (min_tslot..5).rev().find(|&slot| {
                         let s = ctx.ix.turns[ctx.final_turn_indices[slot]].session;

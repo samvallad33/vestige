@@ -1324,8 +1324,7 @@ fn write_enveloped_atomic<T: Serialize>(
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(&encoded)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(dir.join(filename))
-        .map_err(|e| e.error)?;
+    tmp.persist(dir.join(filename)).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -1354,8 +1353,8 @@ pub(crate) fn load_enveloped_state<T: serde::de::DeserializeOwned>(
         let payload = obj
             .get("payload")
             .ok_or_else(|| "STATE_ENVELOPE_TAMPERED: missing payload".to_string())?;
-        let canonical = serde_json::to_string(payload)
-            .map_err(|e| format!("serialize payload: {e}"))?;
+        let canonical =
+            serde_json::to_string(payload).map_err(|e| format!("serialize payload: {e}"))?;
         let computed = blake3::hash(canonical.as_bytes()).to_hex().to_string();
         if !bool::from(stored_hash.as_bytes().ct_eq(computed.as_bytes())) {
             return Err(format!(

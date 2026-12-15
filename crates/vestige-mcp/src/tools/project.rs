@@ -465,7 +465,8 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                     let _ = std::fs::remove_file(&path);
                 }
             };
-            let receipt = match admit_if_strata(storage.as_ref(), &proj.items, &path, &proj.region) {
+            let receipt = match admit_if_strata(storage.as_ref(), &proj.items, &path, &proj.region)
+            {
                 Ok(Ok(rec)) => rec,
                 Ok(Err(refused_json)) => {
                     rollback();

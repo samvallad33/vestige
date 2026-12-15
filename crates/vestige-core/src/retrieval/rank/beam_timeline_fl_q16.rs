@@ -225,7 +225,10 @@ pub(in crate::retrieval) fn apply_beam_timeline_fl_q16(ctx: &mut RankCtx<'_>) {
     for i in 0..m {
         dist[i][i] = 0;
         for j in (i + 1)..m {
-            let inter = sess_sets[i].iter().filter(|id| sess_sets[j].contains(*id)).count() as i64;
+            let inter = sess_sets[i]
+                .iter()
+                .filter(|id| sess_sets[j].contains(*id))
+                .count() as i64;
             let union = (sess_sets[i].len() + sess_sets[j].len()) as i64 - inter;
             let d = if union <= 0 {
                 Q16_ONE
@@ -272,7 +275,8 @@ pub(in crate::retrieval) fn apply_beam_timeline_fl_q16(ctx: &mut RankCtx<'_>) {
     let Some(inc_idx) = chrono_sessions.iter().position(|&s| s == inc_si) else {
         return;
     };
-    let inc_is_recap = sess_user_focal[inc_idx] == 0 && opening_cost_q16[inc_idx] >= (Q16_ONE * 3) / 4;
+    let inc_is_recap =
+        sess_user_focal[inc_idx] == 0 && opening_cost_q16[inc_idx] >= (Q16_ONE * 3) / 4;
     if !inc_is_recap {
         return;
     }
@@ -285,7 +289,12 @@ pub(in crate::retrieval) fn apply_beam_timeline_fl_q16(ctx: &mut RankCtx<'_>) {
             continue;
         }
         // Must sit within Top-10 of current ranking and have competitive base score (>= 70% of incumbent).
-        let Some(rank_pos) = ctx.final_session_indices.iter().take(10).position(|&s| s == si) else {
+        let Some(rank_pos) = ctx
+            .final_session_indices
+            .iter()
+            .take(10)
+            .position(|&s| s == si)
+        else {
             continue;
         };
         if inc_base > 0 && sess_base_q16[i].saturating_mul(100) < inc_base.saturating_mul(70) {

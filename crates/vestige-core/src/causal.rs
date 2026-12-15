@@ -779,7 +779,8 @@ pub fn evaluate_forgotten_at(
             let is_lesson = node.tags.iter().any(|t| {
                 let t = t.trim();
                 t.eq_ignore_ascii_case("lesson")
-                    || t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("lesson:"))
+                    || t.get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("lesson:"))
             });
             if !is_lesson {
                 continue;
@@ -803,7 +804,8 @@ pub fn evaluate_forgotten_at(
             s
         };
 
-        let ret_q16 = retrievability_at_ms_q16(node.stability_days, node.last_accessed_ms, t_fail_ms);
+        let ret_q16 =
+            retrievability_at_ms_q16(node.stability_days, node.last_accessed_ms, t_fail_ms);
         if ret_q16 < FORGOTTEN_THRESHOLD_Q16 {
             out.push(BitemporalForgottenLesson {
                 node_id: node.id.clone(),

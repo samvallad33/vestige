@@ -193,11 +193,7 @@ pub(in crate::retrieval) fn apply_stage08_owen_shapley_attr_seat(
     let mut queried_sp: BTreeSet<String> = BTreeSet::new();
     for t in ix.turns.iter().take(256) {
         let sp = t.speaker.to_ascii_lowercase();
-        if !sp.is_empty()
-            && sp != "user"
-            && sp != "assistant"
-            && q_toks.iter().any(|w| w == &sp)
-        {
+        if !sp.is_empty() && sp != "user" && sp != "assistant" && q_toks.iter().any(|w| w == &sp) {
             queried_sp.insert(sp);
         }
     }
@@ -239,7 +235,9 @@ pub(in crate::retrieval) fn apply_stage08_owen_shapley_attr_seat(
         let tr = &ix.turns[ti];
         let sp_low = tr.speaker.to_ascii_lowercase();
         let next_uid = union_ids.len();
-        let uid = *union_ids.entry((tr.session, sp_low.clone())).or_insert(next_uid);
+        let uid = *union_ids
+            .entry((tr.session, sp_low.clone()))
+            .or_insert(next_uid);
 
         let raw_mask = t_exact_mask.get(ti).copied().unwrap_or(0);
         let is_queried = queried_sp.contains(&sp_low);
@@ -251,7 +249,8 @@ pub(in crate::retrieval) fn apply_stage08_owen_shapley_attr_seat(
             raw_mask
         };
         let non_sp_hits = (devoc_mask & !sp_group_mask).count_ones();
-        let is_agent_subject = is_queried && !tr.is_question && !tr.is_backchannel && non_sp_hits >= 1;
+        let is_agent_subject =
+            is_queried && !tr.is_question && !tr.is_backchannel && non_sp_hits >= 1;
 
         players.push(OwenPlayer {
             union_id: uid,
@@ -329,8 +328,14 @@ mod tests {
     fn vocative_detector_matches_greeting_and_direct_address() {
         let mut qsp = BTreeSet::new();
         qsp.insert("melanie".to_string());
-        assert!(is_vocative_address_to("Hey Melanie, how was your trip?", &qsp));
+        assert!(is_vocative_address_to(
+            "Hey Melanie, how was your trip?",
+            &qsp
+        ));
         assert!(is_vocative_address_to("Melanie, did you paint that?", &qsp));
-        assert!(!is_vocative_address_to("I went hiking with Melanie yesterday.", &qsp));
+        assert!(!is_vocative_address_to(
+            "I went hiking with Melanie yesterday.",
+            &qsp
+        ));
     }
 }

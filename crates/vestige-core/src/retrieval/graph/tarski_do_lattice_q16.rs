@@ -142,7 +142,8 @@ pub(in crate::retrieval) fn apply_stage11_tarski_do_lattice_q16(
             let confirms_tool_or_prompt = ix.has_tool_calls
                 && tr_u.has_tool_call
                 && !tr_v.has_tool_call
-                && (tr_v.answers == Some(ti_u) || (tr_v.session == tr_u.session && ti_v <= ti_u + 3));
+                && (tr_v.answers == Some(ti_u)
+                    || (tr_v.session == tr_u.session && ti_v <= ti_u + 3));
 
             // 3. Shared rare entity / fluent key across sessions where `v` updates `u`.
             let shared_fluent = !tr_u.fluent_atoms.is_empty()
@@ -157,7 +158,8 @@ pub(in crate::retrieval) fn apply_stage11_tarski_do_lattice_q16(
                         fa.kind == fb.kind
                             && fa.unit == fb.unit
                             && fa.norm_val_hash != fb.norm_val_hash
-                            && (shared_cnt >= 2 || (shared_cnt >= 1 && tr_u.session == tr_v.session))
+                            && (shared_cnt >= 2
+                                || (shared_cnt >= 1 && tr_u.session == tr_v.session))
                     })
                 });
 

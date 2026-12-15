@@ -88,12 +88,8 @@ fn surface_1_and_2_recall_toon_evidence_aliases_and_merkle_delta() {
     );
 
     // Merkle `etag` 304_UNCHANGED short-circuit achieves >= 98% token reduction!
-    let cached = build_compact_recall_packet(
-        &nodes,
-        DetailTier::Index,
-        Some(&l0.etag),
-        &BTreeSet::new(),
-    );
+    let cached =
+        build_compact_recall_packet(&nodes, DetailTier::Index, Some(&l0.etag), &BTreeSet::new());
     assert!(cached.unchanged);
     let cached_tokens = count_tokens_o200k(&cached.toon);
     let cached_savings = 100.0 * (1.0 - (cached_tokens as f64 / verbose_tokens as f64));
@@ -230,8 +226,8 @@ fn surface_5_6_7_8_vwc1_proof_digest_remember_ack_fence_hashline_and_coaching() 
         .collect();
     let verbose_walk = serde_json::to_string_pretty(&causes).expect("json");
     let vwc1 = format_vwc1_chain("mem-sym", "EXACT", &causes);
-    let walk_savings =
-        100.0 * (1.0 - (count_tokens_o200k(&vwc1) as f64 / count_tokens_o200k(&verbose_walk) as f64));
+    let walk_savings = 100.0
+        * (1.0 - (count_tokens_o200k(&vwc1) as f64 / count_tokens_o200k(&verbose_walk) as f64));
     assert!(
         walk_savings >= 65.0,
         "VWC-1 must compress causal walk dramatically (got {walk_savings:.1}%)"
@@ -269,7 +265,8 @@ fn surface_5_6_7_8_vwc1_proof_digest_remember_ack_fence_hashline_and_coaching() 
         .collect();
     let telegraphic = render_telegraphic_fence("user", &nodes);
     let fence_savings = 100.0
-        * (1.0 - (count_tokens_o200k(&telegraphic) as f64 / count_tokens_o200k(&verbose_md) as f64));
+        * (1.0
+            - (count_tokens_o200k(&telegraphic) as f64 / count_tokens_o200k(&verbose_md) as f64));
     assert!(
         fence_savings >= 60.0,
         "telegraphic fence must cut rule tokens sharply while preserving every ID (got {fence_savings:.1}%)"

@@ -458,10 +458,18 @@ pub fn write_projection(
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "projection target needs a parent directory"))?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "projection target needs a file name"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "projection target needs a parent directory",
+            )
+        })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "projection target needs a file name",
+        )
+    })?;
 
     // Open confined parent directory handle via `cap-std` to defend against parent traversal/TOCTOU.
     let parent_dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;

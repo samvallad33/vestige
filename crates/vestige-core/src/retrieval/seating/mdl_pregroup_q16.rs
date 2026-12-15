@@ -249,9 +249,7 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
             if t0_hole_defect && !t0_q_defect && !t0_role_defect && !can_c {
                 continue;
             }
-            if sc_c >= sc0.saturating_add(Q16_ONE >> 1)
-                && best_s0.is_none_or(|(bs, _)| sc_c > bs)
-            {
+            if sc_c >= sc0.saturating_add(Q16_ONE >> 1) && best_s0.is_none_or(|(bs, _)| sc_c > bs) {
                 best_s0 = Some((sc_c, ti));
             }
         }

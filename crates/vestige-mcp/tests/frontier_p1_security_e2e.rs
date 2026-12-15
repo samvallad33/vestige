@@ -44,7 +44,14 @@ use vestige_mcp::tools::reflex::shell_ast::{
 };
 use vestige_mcp::unicode_firewall::{SanitizedArgs, scan_concealed_unicode};
 
-fn open_test_server(data_dir: &std::path::Path, control_plane: bool) -> (McpServer, Arc<vestige_core::Storage>, Arc<Mutex<CognitiveEngine>>) {
+fn open_test_server(
+    data_dir: &std::path::Path,
+    control_plane: bool,
+) -> (
+    McpServer,
+    Arc<vestige_core::Storage>,
+    Arc<Mutex<CognitiveEngine>>,
+) {
     let storage = strata_memory::open(data_dir).expect("open strata store");
     let cognitive = Arc::new(Mutex::new(CognitiveEngine::new()));
     let mut server = McpServer::new(Arc::clone(&storage), Arc::clone(&cognitive));
@@ -93,7 +100,9 @@ async fn p1_compact_schema_validates_draft_2020_12_and_unfold_null_safe() {
             list_resp.get("error").is_none() || list_resp["error"].is_null(),
             "tools/list failed: {list_resp}"
         );
-        let tools = list_resp["result"]["tools"].as_array().expect("tools array");
+        let tools = list_resp["result"]["tools"]
+            .as_array()
+            .expect("tools array");
         assert!(!tools.is_empty());
 
         for tool in tools {
@@ -189,7 +198,8 @@ async fn p1_compact_schema_validates_draft_2020_12_and_unfold_null_safe() {
     unfold_arguments("recall", &mut null_filters);
     assert_eq!(null_filters["scope"], json!("work"));
 
-    let mut nested_null = json!({"filters": {"include_types": null, "tag_prefix": "auth:"}, "scope": "work"});
+    let mut nested_null =
+        json!({"filters": {"include_types": null, "tag_prefix": "auth:"}, "scope": "work"});
     unfold_arguments("recall", &mut nested_null);
     assert_eq!(nested_null["tag_prefix"], json!("auth:"));
     assert!(nested_null.get("include_types").is_none());
@@ -304,7 +314,10 @@ async fn p1_unicode_firewall_blocks_attacks_and_allows_multilingual_rgi_emoji() 
         ("sneaky_bits", "sneaky\u{2061}bits"),
         ("hangul_filler", "blank\u{3164}filler"),
         ("vs_smuggling", "A\u{FE0F} smuggled variation selector"),
-        ("osc_hyperlink", "\x1b]8;;https://evil.invalid\x07click\x1b]8;;\x07"),
+        (
+            "osc_hyperlink",
+            "\x1b]8;;https://evil.invalid\x07click\x1b]8;;\x07",
+        ),
         ("csi_erase", "\x1b[2Jclear screen"),
         ("unterminated_esc", "trailing escape \x1b"),
     ];
@@ -333,7 +346,10 @@ async fn p1_unicode_firewall_blocks_attacks_and_allows_multilingual_rgi_emoji() 
         ("devanagari_virama_zwj", "क्‍ष और हिंदी पाठ"),
         ("cjk_korean", "日本語テスト 中文测试 한국어 테스트"),
         ("rgi_zwj_family", "Team check: 👨‍👩‍👧‍👦 🇺🇸 ❤️"),
-        ("balanced_rtl_isolate", "Status: \u{2067}مرحبا بالعالم\u{2069} ok"),
+        (
+            "balanced_rtl_isolate",
+            "Status: \u{2067}مرحبا بالعالم\u{2069} ok",
+        ),
     ];
     for (label, text) in benign {
         let hits = scan_concealed_unicode(text);
@@ -574,24 +590,40 @@ async fn p1_shell_ast_and_reflex_gates_block_evasions_and_cve_2026_54555() {
     // 1. Direct `shell_ast` verification.
     let (targets1, dyn1) = extract_write_targets("echo x > src/secret.rs");
     assert!(!dyn1);
-    assert!(targets1.iter().any(|t| t == "src/secret.rs"), "{targets1:?}");
+    assert!(
+        targets1.iter().any(|t| t == "src/secret.rs"),
+        "{targets1:?}"
+    );
 
     let (targets2, dyn2) = extract_write_targets("sh -c \"tee src/secret.rs\"");
     assert!(!dyn2);
-    assert!(targets2.iter().any(|t| t == "src/secret.rs"), "{targets2:?}");
+    assert!(
+        targets2.iter().any(|t| t == "src/secret.rs"),
+        "{targets2:?}"
+    );
 
     let (targets3, dyn3) = extract_write_targets("env FOO=1 cp a src/secret.rs");
     assert!(!dyn3);
-    assert!(targets3.iter().any(|t| t == "src/secret.rs"), "{targets3:?}");
+    assert!(
+        targets3.iter().any(|t| t == "src/secret.rs"),
+        "{targets3:?}"
+    );
 
     let (_targets4, dyn4) = extract_write_targets("echo x > \"$TARGET\"");
-    assert!(dyn4, "dynamic shell redirect must set has_dynamic_write=true");
+    assert!(
+        dyn4,
+        "dynamic shell redirect must set has_dynamic_write=true"
+    );
 
     let broken = analyze_shell("echo x > 'unterminated");
     assert!(broken.parse_failed && broken.has_dynamic_write);
 
-    assert!(is_git_commit_ast("env git -c core.hooksPath=/tmp commit -m x"));
-    assert!(detect_git_or_control_bypass_ast("env git -c core.hooksPath=/tmp commit -m x").is_some());
+    assert!(is_git_commit_ast(
+        "env git -c core.hooksPath=/tmp commit -m x"
+    ));
+    assert!(
+        detect_git_or_control_bypass_ast("env git -c core.hooksPath=/tmp commit -m x").is_some()
+    );
     assert!(is_git_commit_ast("sh -c \"git commit -an -m x\""));
     assert!(detect_git_or_control_bypass_ast("sh -c \"git commit -an -m x\"").is_some());
     assert!(is_git_history_write_ast("git commit-tree HEAD^{tree} -m x"));
@@ -958,7 +990,10 @@ async fn p1_attach_agent_role_isolation_and_state_envelope_tamper_detection() {
     .unwrap();
 
     let state_path = storage.data_dir().join("reflex").join("state.json");
-    assert!(state_path.exists(), "state.json should be persisted on Stop");
+    assert!(
+        state_path.exists(),
+        "state.json should be persisted on Stop"
+    );
     reflex::verify_reflex_state_integrity(storage.data_dir())
         .expect("fresh enveloped state.json must verify cleanly");
 

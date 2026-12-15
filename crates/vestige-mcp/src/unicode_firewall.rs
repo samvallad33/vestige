@@ -181,9 +181,7 @@ fn is_contextj_joiner(
             .is_some_and(|c| {
                 matches!(
                     joining.get(c),
-                    JoiningType::DualJoining
-                        | JoiningType::LeftJoining
-                        | JoiningType::JoinCausing
+                    JoiningType::DualJoining | JoiningType::LeftJoining | JoiningType::JoinCausing
                 )
             });
         let right_joins = chars
@@ -195,9 +193,7 @@ fn is_contextj_joiner(
             .is_some_and(|c| {
                 matches!(
                     joining.get(c),
-                    JoiningType::DualJoining
-                        | JoiningType::RightJoining
-                        | JoiningType::JoinCausing
+                    JoiningType::DualJoining | JoiningType::RightJoining | JoiningType::JoinCausing
                 )
             });
         if left_joins && right_joins {

@@ -64,7 +64,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let ic = (crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16(df, ns_u32_rt)
                 as i64)
                 .max(32_768);
-            rt_ic_q16.entry(qt.id).and_modify(|v| *v = (*v).max(ic)).or_insert(ic);
+            rt_ic_q16
+                .entry(qt.id)
+                .and_modify(|v| *v = (*v).max(ic))
+                .or_insert(ic);
         }
     }
     let mut rt_w_buf: Vec<i64> = Vec::with_capacity(64);
@@ -115,7 +118,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
         // Upstream Ruzzo-Tompa MSS + Karlin-Altschul Verbose-Turn Evidence Island Boost:
         // Rescues dense local evidence clauses buried inside long verbose turns (`seq.len() >= 18`).
-        if sc_own > 0.0 && !t.is_question && !t.is_backchannel && t.seq.len() >= 18 && !rt_ic_q16.is_empty() {
+        if sc_own > 0.0
+            && !t.is_question
+            && !t.is_backchannel
+            && t.seq.len() >= 18
+            && !rt_ic_q16.is_empty()
+        {
             const RT_MU_BG: i64 = 16_384; // 0.25 Q16.16 background drift
             rt_w_buf.clear();
             for &(ex_id, st_id) in &t.seq {
@@ -128,11 +136,16 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 };
                 rt_w_buf.push(w);
             }
-            let (mss_q16, s_i, e_i) = crate::retrieval::seating::ruzzo_theil_q16::ruzzo_tompa_mss_q16(&rt_w_buf);
+            let (mss_q16, s_i, e_i) =
+                crate::retrieval::seating::ruzzo_theil_q16::ruzzo_tompa_mss_q16(&rt_w_buf);
             let span_len = e_i.saturating_sub(s_i);
             if span_len >= 2 && span_len <= 12 {
                 let ka_q16 = mss_q16
-                    .saturating_sub(crate::retrieval::seating::ruzzo_theil_q16::int_log2_q16((t.seq.len() as u64) + 1) >> 1)
+                    .saturating_sub(
+                        crate::retrieval::seating::ruzzo_theil_q16::int_log2_q16(
+                            (t.seq.len() as u64) + 1,
+                        ) >> 1,
+                    )
                     .max(0);
                 if ka_q16 > 131_072 {
                     // Smooth bounded [1.00, 1.14] multiplier in Q16.16

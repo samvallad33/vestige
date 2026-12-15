@@ -3471,9 +3471,7 @@ fn enrich_node(
         .cloned()
         .unwrap_or((None, None));
     let file_anchor = strata_file
-        .or_else(|| {
-            extract_prefixed_tag(&node.tags, "file:").map(|p| p.replace('\\', "/"))
-        })
+        .or_else(|| extract_prefixed_tag(&node.tags, "file:").map(|p| p.replace('\\', "/")))
         .or_else(|| extract_backtick_file_path(&node.content));
     let symbol_anchor = extract_prefixed_tag(&node.tags, "symbol:").or(strata_symbol);
     let commit_anchor = extract_prefixed_tag(&node.tags, "commit:");
@@ -3678,10 +3676,10 @@ pub async fn get_observatory_bootstrap(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
     let nodes = state.storage.get_all_nodes(200, 0).map_err(storage_error)?;
-    let total_memories = state
-        .storage
-        .get_stats()
-        .map_or_else(|_| i64::try_from(nodes.len()).unwrap_or(0), |s| s.total_nodes);
+    let total_memories = state.storage.get_stats().map_or_else(
+        |_| i64::try_from(nodes.len()).unwrap_or(0),
+        |s| s.total_nodes,
+    );
 
     let strata_meta = crate::strata_memory::read_store(state.storage.as_ref(), |store| {
         let head = store.log().head();
@@ -3698,17 +3696,11 @@ pub async fn get_observatory_bootstrap(
     let is_strata =
         is_open_strata || crate::strata_memory::is_strata_backend(state.storage.as_ref());
     let proof_header = crate::resources::proof_header::line(state.storage.as_ref());
-    let (
-        head_seq,
-        head_frame_hash,
-        prev_segment_hash,
-        mesh_digest,
-        clock_ms,
-        checkpoint_count,
-    ) = strata_meta.unwrap_or_else(|| {
-        let zeros = "0".repeat(64);
-        (0, zeros.clone(), zeros.clone(), zeros, 0, 0)
-    });
+    let (head_seq, head_frame_hash, prev_segment_hash, mesh_digest, clock_ms, checkpoint_count) =
+        strata_meta.unwrap_or_else(|| {
+            let zeros = "0".repeat(64);
+            (0, zeros.clone(), zeros.clone(), zeros, 0, 0)
+        });
 
     let strata_anchors = collect_strata_anchors(state.storage.as_ref(), &nodes);
     let mut loaded_ids: HashSet<&str> = HashSet::with_capacity(nodes.len());
@@ -4182,11 +4174,10 @@ pub async fn get_observatory_why(
             }
         }
 
-        let primary_file_anchor = affected_files.first().cloned().or_else(|| {
-            cwd_str
-                .as_deref()
-                .and_then(normalize_file_candidate)
-        });
+        let primary_file_anchor = affected_files
+            .first()
+            .cloned()
+            .or_else(|| cwd_str.as_deref().and_then(normalize_file_candidate));
 
         let mut inputs: Vec<Value> = Vec::new();
         if let Some(ref code) = rule_code {
@@ -4349,8 +4340,7 @@ pub async fn get_observatory_why(
         mem_param,
         file_param,
     ) else {
-        let fallback_files: Vec<String> = file_param
-            .map_or_default(|f| vec![f.replace('\\', "/")]);
+        let fallback_files: Vec<String> = file_param.map_or_default(|f| vec![f.replace('\\', "/")]);
         return Ok(Json(serde_json::json!({
             "focusKind": focus_kind,
             "inputs": [],
@@ -4484,20 +4474,15 @@ pub async fn get_observatory_why(
     for (did, via_rel) in &downstream_ids {
         if let Ok(Some(down_node)) = state.storage.get_node(did) {
             if !all_anchors.contains_key(&down_node.id) {
-                for (k, v) in collect_strata_anchors(
-                    state.storage.as_ref(),
-                    std::slice::from_ref(&down_node),
-                ) {
+                for (k, v) in
+                    collect_strata_anchors(state.storage.as_ref(), std::slice::from_ref(&down_node))
+                {
                     all_anchors.insert(k, v);
                 }
             }
             let down_enriched = enrich_node(&down_node, &all_anchors);
             push_file(down_enriched.file_anchor.as_deref());
-            dependent_memories.push(format_why_memory_entry(
-                &down_node,
-                &down_enriched,
-                via_rel,
-            ));
+            dependent_memories.push(format_why_memory_entry(&down_node, &down_enriched, via_rel));
         }
     }
 

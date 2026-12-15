@@ -34,7 +34,10 @@ fn ingest_node(
         tags: tags.iter().map(|s| (*s).to_string()).collect(),
         ..Default::default()
     };
-    storage.ingest_in_scope(input, scope).expect("ingest node").id
+    storage
+        .ingest_in_scope(input, scope)
+        .expect("ingest node")
+        .id
 }
 
 fn link_nodes(
@@ -111,7 +114,11 @@ async fn contradictions_separates_supersedes_without_self_cancellation() {
     let pairs = out["contradictions"]
         .as_array()
         .expect("contradictions array");
-    assert_eq!(pairs.len(), 1, "active tension edge must be reported: {out}");
+    assert_eq!(
+        pairs.len(),
+        1,
+        "active tension edge must be reported: {out}"
+    );
     assert_eq!(pairs[0]["relation"], "corrects");
 }
 
@@ -121,7 +128,13 @@ async fn why_not_emits_canonical_six_tier_reasons() {
     let storage = strata_memory::open(dir.path()).expect("open strata");
 
     let root_id = ingest_node(&storage, "Root config change", "fact", &["cfg"], "user");
-    let sym_id = ingest_node(&storage, "Observed outage symptom", "fact", &["cfg"], "user");
+    let sym_id = ingest_node(
+        &storage,
+        "Observed outage symptom",
+        "fact",
+        &["cfg"],
+        "user",
+    );
     let downstream_id = ingest_node(&storage, "Followup summary", "fact", &["cfg"], "user");
     let isolated_id = ingest_node(&storage, "Unrelated note", "fact", &["other"], "user");
     let other_scope_id = ingest_node(&storage, "Other project note", "fact", &["cfg"], "proj_b");
@@ -149,7 +162,10 @@ async fn why_not_emits_canonical_six_tier_reasons() {
     )
     .await
     .expect("why_not scope");
-    assert_eq!(out_of_scope["why_not_reason"], "NODE_MISSING_OR_OUT_OF_SCOPE");
+    assert_eq!(
+        out_of_scope["why_not_reason"],
+        "NODE_MISSING_OR_OUT_OF_SCOPE"
+    );
 
     let sup = causal_frontier::execute_why_not(
         &storage,
@@ -260,7 +276,10 @@ async fn project_write_noop_skips_admit_and_commits_last() {
     .await
     .expect("first project write");
     assert_eq!(first["written"], true);
-    assert!(first.get("receipt").is_some(), "real write must admit receipt");
+    assert!(
+        first.get("receipt").is_some(),
+        "real write must admit receipt"
+    );
 
     // Second write with identical store & file must be a true no-op with ZERO receipt admitted!
     let second = project::execute(
@@ -295,7 +314,10 @@ async fn forgotten_lesson_uses_canonical_edges_and_bitemporal_fsrs() {
         ..Default::default()
     };
     lesson_input.valid_from = Some(Utc::now() - Duration::days(60));
-    let lesson_id = storage.ingest_in_scope(lesson_input, "user").expect("lesson").id;
+    let lesson_id = storage
+        .ingest_in_scope(lesson_input, "user")
+        .expect("lesson")
+        .id;
 
     tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     let failure_id = ingest_node(

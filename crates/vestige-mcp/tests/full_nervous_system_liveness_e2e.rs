@@ -794,9 +794,11 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
     // Compile a tiny zero-dependency Rust stdio mock so this test works on every
     // OS (including Windows hosts without `python3` installed).
     let mock_mcp_rs = tmp.path().join("mock_mcp.rs");
-    let mock_mcp_bin = tmp
-        .path()
-        .join(if cfg!(windows) { "mock_mcp.exe" } else { "mock_mcp" });
+    let mock_mcp_bin = tmp.path().join(if cfg!(windows) {
+        "mock_mcp.exe"
+    } else {
+        "mock_mcp"
+    });
     std::fs::write(
         &mock_mcp_rs,
         r##"use std::io::{BufRead, Write};

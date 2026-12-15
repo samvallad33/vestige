@@ -41,8 +41,12 @@ const ORACLE_ENV_ALLOWLIST: &[&str] = &[
 
 /// Canonicalize a repository path without Windows `\\?\` UNC prefixes via `dunce`.
 pub fn canonical_repo_path(path: &Path) -> Result<PathBuf, String> {
-    dunce::canonicalize(path)
-        .map_err(|e| format!("cannot canonicalize repository path {}: {e}", path.display()))
+    dunce::canonicalize(path).map_err(|e| {
+        format!(
+            "cannot canonicalize repository path {}: {e}",
+            path.display()
+        )
+    })
 }
 
 // ============================================================================
@@ -54,10 +58,7 @@ pub fn canonical_repo_path(path: &Path) -> Result<PathBuf, String> {
 #[must_use]
 pub fn unquote_git_c_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    let Some(inner) = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-    else {
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return trimmed.to_string();
     };
     let bytes = inner.as_bytes();
@@ -197,10 +198,7 @@ pub fn stable_patch_id_native(diff_text: &str) -> Option<String> {
         }
         if line.starts_with('+') || line.starts_with('-') || line.starts_with(' ') {
             // Strip ASCII whitespace inside hunk lines (exact `git patch-id` invariant).
-            let stripped: Vec<u8> = line
-                .bytes()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect();
+            let stripped: Vec<u8> = line.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
             if stripped.len() > 1 {
                 cur_hasher.update(&stripped);
                 cur_hasher.update(b"\n");
@@ -300,10 +298,8 @@ fn blame_via_gix(
             gix::blame::BlameRanges::from_one_based_inclusive_range(s..=e)
                 .map_err(|err| format!("invalid blame range: {err}"))?
         }
-        (Some(s), None) if s >= 1 => {
-            gix::blame::BlameRanges::from_one_based_inclusive_range(s..=s)
-                .map_err(|err| format!("invalid blame range: {err}"))?
-        }
+        (Some(s), None) if s >= 1 => gix::blame::BlameRanges::from_one_based_inclusive_range(s..=s)
+            .map_err(|err| format!("invalid blame range: {err}"))?,
         _ => gix::blame::BlameRanges::default(),
     };
     let opts = gix::repository::blame_file::Options {
@@ -707,7 +703,9 @@ pub fn run_sandboxed_oracle(
             }
             Err(e) => {
                 let _ = child.kill();
-                return Err(format!("failed waiting on sandboxed oracle '{program}': {e}"));
+                return Err(format!(
+                    "failed waiting on sandboxed oracle '{program}': {e}"
+                ));
             }
         }
     }
@@ -763,10 +761,7 @@ pub fn parse_unified_hunks(patch: &str) -> Result<Vec<ParsedHunk>, String> {
             if let Some(h) = cur.take() {
                 out.push(h);
             }
-            let header_body = rest
-                .split_once(" @@")
-                .map_or(rest, |(head, _)| head)
-                .trim();
+            let header_body = rest.split_once(" @@").map_or(rest, |(head, _)| head).trim();
             let mut parts = header_body.split_whitespace();
             let old_spec = parts
                 .next()
@@ -858,9 +853,9 @@ pub fn apply_hunks_in_memory(
         for hl in &hunk.lines {
             match (hl, reverse) {
                 (HunkLine::Context(expected), _) => {
-                    let actual = src_lines
-                        .get(src_pos)
-                        .ok_or_else(|| "context line past EOF during in-memory patch".to_string())?;
+                    let actual = src_lines.get(src_pos).ok_or_else(|| {
+                        "context line past EOF during in-memory patch".to_string()
+                    })?;
                     if actual != expected {
                         return Err(format!(
                             "context mismatch at line {}: expected {expected:?}, got {actual:?}",
@@ -871,9 +866,9 @@ pub fn apply_hunks_in_memory(
                     src_pos += 1;
                 }
                 (HunkLine::Removed(expected), false) | (HunkLine::Added(expected), true) => {
-                    let actual = src_lines
-                        .get(src_pos)
-                        .ok_or_else(|| "removed line past EOF during in-memory patch".to_string())?;
+                    let actual = src_lines.get(src_pos).ok_or_else(|| {
+                        "removed line past EOF during in-memory patch".to_string()
+                    })?;
                     if actual != expected {
                         return Err(format!(
                             "line mismatch at line {}: expected {expected:?}, got {actual:?}",
@@ -984,10 +979,9 @@ where
 
         for (i, &(p_q16, _)) in removable.iter().take(max_k).enumerate() {
             let one_minus_p = Q16_ONE.saturating_sub(p_q16);
-            running_prod_q16 = u64::try_from(
-                (u128::from(running_prod_q16) * u128::from(one_minus_p)) >> 16,
-            )
-            .unwrap_or(0);
+            running_prod_q16 =
+                u64::try_from((u128::from(running_prod_q16) * u128::from(one_minus_p)) >> 16)
+                    .unwrap_or(0);
             let k = i + 1;
             let gain = (k as u128).saturating_mul(u128::from(running_prod_q16));
             if gain > best_gain {
@@ -997,11 +991,7 @@ where
             }
         }
 
-        let remove_ids: Vec<usize> = removable
-            .iter()
-            .take(best_k)
-            .map(|&(_, id)| id)
-            .collect();
+        let remove_ids: Vec<usize> = removable.iter().take(best_k).map(|&(_, id)| id).collect();
         let candidate: Vec<usize> = current
             .iter()
             .copied()

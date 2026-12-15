@@ -4487,11 +4487,8 @@ fn run_dispatch_cmd(args: &[String]) {
             &mut post.stdout_diff_slice,
         );
         post.slice_len = u16::try_from(n).unwrap_or(128);
-        let frame = vestige_telemetry::TelemetryFrame::from_post_tool_use(
-            0,
-            now_telemetry_us(),
-            &post,
-        );
+        let frame =
+            vestige_telemetry::TelemetryFrame::from_post_tool_use(0, now_telemetry_us(), &post);
         emit_telemetry_udp_nonblocking(&data_dir, &frame);
     }
 
@@ -4639,11 +4636,8 @@ fn run_dispatch_cmd(args: &[String]) {
             &mut post.stdout_diff_slice,
         );
         post.slice_len = u16::try_from(n).unwrap_or(128);
-        let frame = vestige_telemetry::TelemetryFrame::from_post_tool_use(
-            0,
-            now_telemetry_us(),
-            &post,
-        );
+        let frame =
+            vestige_telemetry::TelemetryFrame::from_post_tool_use(0, now_telemetry_us(), &post);
         emit_telemetry_udp_nonblocking(&data_dir, &frame);
     }
 

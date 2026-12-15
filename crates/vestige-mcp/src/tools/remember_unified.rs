@@ -652,14 +652,14 @@ pub async fn execute_with_authority(
         .or_else(|| raw_args.get("sessionTs"))
         .and_then(Value::as_u64)
         .unwrap_or_else(|| Utc::now().timestamp_millis().max(0).cast_unsigned());
-    let active_receipt_hash =
-        (!raw_content_str.trim().is_empty() || raw_args.get("items").is_some()).then(|| {
-            *blake3::hash(
-                format!("precommit:{prov_session_id}:{prov_session_ts}:{raw_content_str}")
-                    .as_bytes(),
-            )
-            .as_bytes()
-        });
+    let active_receipt_hash = (!raw_content_str.trim().is_empty()
+        || raw_args.get("items").is_some())
+    .then(|| {
+        *blake3::hash(
+            format!("precommit:{prov_session_id}:{prov_session_ts}:{raw_content_str}").as_bytes(),
+        )
+        .as_bytes()
+    });
     let bound_proof = crate::provenance::verify_pre_commit_gate(strata::gate::ProvenanceInput {
         writer_id: if effective_subagent.is_empty() {
             "vestige-mcp".to_string()

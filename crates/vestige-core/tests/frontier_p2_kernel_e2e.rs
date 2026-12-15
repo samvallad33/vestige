@@ -281,12 +281,24 @@ fn bitemporal_allen_interval_supersedes_vs_contradicts() {
 #[test]
 fn canonical_causal_engine_edge_rules_frontier_whynot_and_bitemporal_forgotten() {
     // Single EDGE_RULES symmetry check.
-    assert_eq!(upstream_end("derived_from", "child", "parent", "child"), Some("parent"));
-    assert_eq!(downstream_end("derived_from", "child", "parent", "parent"), Some("child"));
+    assert_eq!(
+        upstream_end("derived_from", "child", "parent", "child"),
+        Some("parent")
+    );
+    assert_eq!(
+        downstream_end("derived_from", "child", "parent", "parent"),
+        Some("child")
+    );
     assert_eq!(upstream_end("evidence_of", "ev", "sym", "sym"), Some("ev"));
-    assert_eq!(downstream_end("evidence_of", "ev", "sym", "ev"), Some("sym"));
+    assert_eq!(
+        downstream_end("evidence_of", "ev", "sym", "ev"),
+        Some("sym")
+    );
     assert_eq!(upstream_end("corrects", "rev", "bad", "rev"), Some("bad"));
-    assert_eq!(upstream_end("corrects", "lesson", "fail", "fail"), Some("lesson"));
+    assert_eq!(
+        upstream_end("corrects", "lesson", "fail", "fail"),
+        Some("lesson")
+    );
 
     let mk = |id: &str, scope: &str, salience: i32, valid_until: Option<i64>, sup: Option<&str>| {
         CausalNode {
@@ -341,44 +353,103 @@ fn canonical_causal_engine_edge_rules_frontier_whynot_and_bitemporal_forgotten()
         1,
         Some(5_000),
     );
-    assert_eq!(capped.watermark, CompletenessWatermark::PartialRankPreserved);
+    assert_eq!(
+        capped.watermark,
+        CompletenessWatermark::PartialRankPreserved
+    );
     assert_eq!(capped.reached.len(), 1);
     assert_eq!(capped.reached[0].id, "high_cause");
 
     // All 6 WhyNotReason tiers + Reached.
     assert_eq!(
-        g.diagnose_why_not("sym", "high_cause", "user", WalkDirection::Backward, 8, 1, Some(5_000))
-            .reason,
+        g.diagnose_why_not(
+            "sym",
+            "high_cause",
+            "user",
+            WalkDirection::Backward,
+            8,
+            1,
+            Some(5_000)
+        )
+        .reason,
         WhyNotReason::Reached
     );
     assert_eq!(
-        g.diagnose_why_not("sym", "other_scope", "user", WalkDirection::Backward, 8, 10, Some(5_000))
-            .reason,
+        g.diagnose_why_not(
+            "sym",
+            "other_scope",
+            "user",
+            WalkDirection::Backward,
+            8,
+            10,
+            Some(5_000)
+        )
+        .reason,
         WhyNotReason::NodeMissingOrOutOfScope
     );
     assert_eq!(
-        g.diagnose_why_not("sym", "expired", "user", WalkDirection::Backward, 8, 10, Some(5_000))
-            .reason,
+        g.diagnose_why_not(
+            "sym",
+            "expired",
+            "user",
+            WalkDirection::Backward,
+            8,
+            10,
+            Some(5_000)
+        )
+        .reason,
         WhyNotReason::TemporallyInvalidAtT
     );
     assert_eq!(
-        g.diagnose_why_not("sym", "superseded", "user", WalkDirection::Backward, 8, 10, Some(5_000))
-            .reason,
+        g.diagnose_why_not(
+            "sym",
+            "superseded",
+            "user",
+            WalkDirection::Backward,
+            8,
+            10,
+            Some(5_000)
+        )
+        .reason,
         WhyNotReason::SuppressedOrSuperseded
     );
     assert_eq!(
-        g.diagnose_why_not("sym", "downstream_only", "user", WalkDirection::Backward, 8, 10, Some(5_000))
-            .reason,
+        g.diagnose_why_not(
+            "sym",
+            "downstream_only",
+            "user",
+            WalkDirection::Backward,
+            8,
+            10,
+            Some(5_000)
+        )
+        .reason,
         WhyNotReason::DirectionReversedObstruction
     );
     assert_eq!(
-        g.diagnose_why_not("sym", "low_cause", "user", WalkDirection::Backward, 8, 1, Some(5_000))
-            .reason,
+        g.diagnose_why_not(
+            "sym",
+            "low_cause",
+            "user",
+            WalkDirection::Backward,
+            8,
+            1,
+            Some(5_000)
+        )
+        .reason,
         WhyNotReason::CutByRankCap
     );
     assert_eq!(
-        g.diagnose_why_not("sym", "isolated", "user", WalkDirection::Backward, 8, 10, Some(5_000))
-            .reason,
+        g.diagnose_why_not(
+            "sym",
+            "isolated",
+            "user",
+            WalkDirection::Backward,
+            8,
+            10,
+            Some(5_000)
+        )
+        .reason,
         WhyNotReason::DisconnectedComponent
     );
 
@@ -463,7 +534,9 @@ fn intention_graph_compaction_past_watermark_without_bricking() {
             coverage_end: None,
         };
         let ts = base + Duration::milliseconds(i as i64);
-        graph.apply(cmd, ts).expect("observe succeeds past watermark");
+        graph
+            .apply(cmd, ts)
+            .expect("observe succeeds past watermark");
     }
     assert!(
         graph.archived_receipts_count >= 4_000,
@@ -479,15 +552,29 @@ fn intention_graph_compaction_past_watermark_without_bricking() {
 #[test]
 fn policy_morphophonology_zero_wordlist_and_projection_cas() {
     // Base verbs ending in `-ed` and phrasal imperatives MUST match.
-    assert!(utterance_is_standing_policy("Always embed schema versions in receipts."));
-    assert!(utterance_is_standing_policy("Never push to main without review."));
-    assert!(utterance_is_standing_policy("Do not write into system directories."));
-    assert!(utterance_is_standing_policy("Please always proceed with atomic writes."));
+    assert!(utterance_is_standing_policy(
+        "Always embed schema versions in receipts."
+    ));
+    assert!(utterance_is_standing_policy(
+        "Never push to main without review."
+    ));
+    assert!(utterance_is_standing_policy(
+        "Do not write into system directories."
+    ));
+    assert!(utterance_is_standing_policy(
+        "Please always proceed with atomic writes."
+    ));
 
     // Regular past-tense `-ed` narratives and non-directives MUST stay rejected.
-    assert!(!utterance_is_standing_policy("Always pushed to main back in 2024."));
-    assert!(!utterance_is_standing_policy("Never walked past the bridge yesterday."));
-    assert!(!utterance_is_standing_policy("Don't worry about that later."));
+    assert!(!utterance_is_standing_policy(
+        "Always pushed to main back in 2024."
+    ));
+    assert!(!utterance_is_standing_policy(
+        "Never walked past the bridge yesterday."
+    ));
+    assert!(!utterance_is_standing_policy(
+        "Don't worry about that later."
+    ));
 
     // Projection BLAKE3 CAS mismatch refusal.
     let dir = tempfile::tempdir().expect("tempdir");

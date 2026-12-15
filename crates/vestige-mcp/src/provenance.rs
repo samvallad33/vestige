@@ -17,7 +17,10 @@ fn boot_key() -> &'static Zeroizing<[u8; 32]> {
         let mut buf = [0u8; 32];
         if getrandom::fill(&mut buf).is_err() {
             let pid = std::process::id().to_le_bytes();
-            let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0).to_le_bytes();
+            let now = chrono::Utc::now()
+                .timestamp_nanos_opt()
+                .unwrap_or(0)
+                .to_le_bytes();
             let mut hasher = blake3::Hasher::new();
             hasher.update(b"vestige.v1.fallback-boot-entropy");
             hasher.update(&pid);
@@ -85,7 +88,9 @@ pub fn verify_pre_commit_gate(mut input: ProvenanceInput) -> Result<BoundGatePro
     }
     match verify_or_autobind(input) {
         ProvenanceOutcome::Admitted(cert) => {
-            let entry = guard.entry(cert.session_id.clone()).or_insert(cert.session_ts);
+            let entry = guard
+                .entry(cert.session_id.clone())
+                .or_insert(cert.session_ts);
             if cert.session_ts > *entry {
                 *entry = cert.session_ts;
             }

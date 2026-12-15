@@ -851,9 +851,7 @@ pub(super) fn decide(
         }
     }
     if inp.no_enforce {
-        if inp.event == "PreToolUse"
-            && (is_edit_tool(&inp.tool) || pairing::is_shell(&inp.tool))
-        {
+        if inp.event == "PreToolUse" && (is_edit_tool(&inp.tool) || pairing::is_shell(&inp.tool)) {
             let pre_t0 = Instant::now();
             pre_tool_security_gates(g, inp, storage, &mut d);
             emit_reflex_pre_tool_telemetry(inp, storage.data_dir(), &d, pre_t0.elapsed());
@@ -886,7 +884,6 @@ pub(super) fn decide(
     }
     d
 }
-
 
 fn extract_reflex_rule_tag(reason: &str) -> &str {
     if let Some(open) = reason.find('[')
@@ -1061,10 +1058,8 @@ fn emit_reflex_post_tool_telemetry(
     } else {
         target
     };
-    let slen = vestige_telemetry::copy_truncated_utf8(
-        preview_src.as_bytes(),
-        &mut post.stdout_diff_slice,
-    );
+    let slen =
+        vestige_telemetry::copy_truncated_utf8(preview_src.as_bytes(), &mut post.stdout_diff_slice);
     post.slice_len = u16::try_from(slen).unwrap_or(128);
 
     let frame = vestige_telemetry::TelemetryFrame::from_post_tool_use(
@@ -1984,7 +1979,8 @@ fn pre_tool_security_gates(
                     || act.eq_ignore_ascii_case("backfill")))
                 || (leaf == "curate" && !matches!(act, "list" | "get" | "status" | "inspect"))
         };
-        let is_mutation = is_edit_tool(&inp.tool) || pre_mem_mut || is_memory_write(inp) || is_shell;
+        let is_mutation =
+            is_edit_tool(&inp.tool) || pre_mem_mut || is_memory_write(inp) || is_shell;
         if let Err(deny_reason) = crate::cognitive_kernel::verify_subagent_tool_ext(
             storage.as_ref(),
             &inp.session,

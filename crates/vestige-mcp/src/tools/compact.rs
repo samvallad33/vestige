@@ -263,10 +263,7 @@ fn compact(
                         out.insert("type".into(), json!("object"));
                     }
                     "properties" if depth == 0 => {
-                        out.insert(
-                            key.clone(),
-                            compact_root_properties(value, defs, visited),
-                        );
+                        out.insert(key.clone(), compact_root_properties(value, defs, visited));
                     }
                     "items" if depth >= ITEMS_FLATTEN_DEPTH => {
                         let resolved = if value.get("$ref").is_some() {

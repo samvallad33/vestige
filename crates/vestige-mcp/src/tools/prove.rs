@@ -246,9 +246,7 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
         let tip = match super::mmr_proof::VerifiedTip::load(&dir) {
             Some(existing) if existing.last_verified_seq < log_seq => existing
                 .advance_delta(&[(log_seq, text.as_bytes())], now_ms)
-                .unwrap_or_else(|_| {
-                    super::mmr_proof::VerifiedTip::from_mmr(&mmr, log_seq, now_ms)
-                }),
+                .unwrap_or_else(|_| super::mmr_proof::VerifiedTip::from_mmr(&mmr, log_seq, now_ms)),
             Some(existing) => existing,
             None => super::mmr_proof::VerifiedTip::from_mmr(&mmr, log_seq, now_ms),
         };

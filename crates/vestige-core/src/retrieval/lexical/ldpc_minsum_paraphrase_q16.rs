@@ -91,7 +91,8 @@ pub(in crate::retrieval) fn run_normalized_minsum_bp_q16(
                     min2 = val;
                 }
             }
-            let deg_denom = Q16_ONE.saturating_add((deg.saturating_sub(1)).saturating_mul(Q16_ONE / 3));
+            let deg_denom =
+                Q16_ONE.saturating_add((deg.saturating_sub(1)).saturating_mul(Q16_ONE / 3));
             for &ei in adj {
                 let w = edges[ei].2;
                 let ext_min = if adj.len() == 1 {
@@ -116,7 +117,9 @@ pub(in crate::retrieval) fn run_normalized_minsum_bp_q16(
                 sum_r = sum_r.saturating_add(r_c2v[ei]);
             }
             for &ei in &var_adj[v] {
-                q_v2c[ei] = sum_r.saturating_sub(r_c2v[ei]).saturating_add(edges[ei].2 >> 1);
+                q_v2c[ei] = sum_r
+                    .saturating_sub(r_c2v[ei])
+                    .saturating_add(edges[ei].2 >> 1);
             }
         }
     }
@@ -197,8 +200,8 @@ pub(in crate::retrieval) fn compute_ldpc_paraphrase_lifts_q16(
                     let df = ix.s_stats.df.get(&lid).copied().unwrap_or(0);
                     if (1..=max_df).contains(&df) {
                         let ic = aspect_ic_q16(df, ns_u32);
-                        let w = ((ic as u128).saturating_mul(BRIDGE_DISCOUNT_Q16 as u128) >> 16)
-                            as u64;
+                        let w =
+                            ((ic as u128).saturating_mul(BRIDGE_DISCOUNT_Q16 as u128) >> 16) as u64;
                         if w > 0 {
                             nbrs.push((lid, w));
                         }
@@ -295,7 +298,14 @@ pub(in crate::retrieval) fn compute_ldpc_paraphrase_lifts_q16(
             && (exact_cnt + bridged_cnt) >= 2
             && (exact_cnt + bridged_cnt) > top0_exact_checks
         {
-            sess_syndrome.push((si, exact_cnt + bridged_cnt, bridged_cnt, raw_ic, c_edges, matched_ids));
+            sess_syndrome.push((
+                si,
+                exact_cnt + bridged_cnt,
+                bridged_cnt,
+                raw_ic,
+                c_edges,
+                matched_ids,
+            ));
         }
     }
 

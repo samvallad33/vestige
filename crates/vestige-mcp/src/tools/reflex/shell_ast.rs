@@ -90,10 +90,7 @@ pub fn is_pure_cli_help_ast(command: &str) -> bool {
     };
     let tail = cmd.words.get(1..).unwrap_or(&[]);
     tail.iter().any(|arg| {
-        arg == "--help"
-            || arg == "-h"
-            || arg.eq_ignore_ascii_case("help")
-            || arg == "--version"
+        arg == "--help" || arg == "-h" || arg.eq_ignore_ascii_case("help") || arg == "--version"
     })
 }
 
@@ -345,7 +342,9 @@ fn walk_command(cmd: &Command, depth: usize, analysis: &mut ShellAnalysis) {
 fn walk_compound_command(cmd: &CompoundCommand, depth: usize, analysis: &mut ShellAnalysis) {
     match cmd {
         CompoundCommand::Arithmetic(_) | CompoundCommand::ExtendedTest(_) => {}
-        CompoundCommand::ArithmeticForClause(c) => walk_compound_list(&c.body.list, depth, analysis),
+        CompoundCommand::ArithmeticForClause(c) => {
+            walk_compound_list(&c.body.list, depth, analysis)
+        }
         CompoundCommand::BraceGroup(c) => walk_compound_list(&c.list, depth, analysis),
         CompoundCommand::Subshell(c) => walk_compound_list(&c.list, depth, analysis),
         CompoundCommand::ForClause(c) => walk_compound_list(&c.body.list, depth, analysis),
@@ -604,7 +603,10 @@ fn unwrap_sudo(words: &[String]) -> usize {
         if w == "--" {
             return i + 1;
         }
-        if matches!(w.as_str(), "-u" | "-g" | "-C" | "-p" | "-r" | "-t" | "-h" | "-U") {
+        if matches!(
+            w.as_str(),
+            "-u" | "-g" | "-C" | "-p" | "-r" | "-t" | "-h" | "-U"
+        ) {
             i += 2;
             continue;
         }
@@ -755,7 +757,8 @@ fn extract_mutating_command_targets(
                     after_dashdash = true;
                     continue;
                 }
-                if !after_dashdash && matches!(clean.as_str(), "-s" | "-r" | "--size" | "--reference")
+                if !after_dashdash
+                    && matches!(clean.as_str(), "-s" | "-r" | "--size" | "--reference")
                 {
                     skip_next = true;
                     continue;
@@ -947,15 +950,16 @@ fn record_target_word(raw: &str, analysis: &mut ShellAnalysis) {
 fn push_static_target(clean: &str, analysis: &mut ShellAnalysis) {
     let trimmed = clean.trim();
     if trimmed.is_empty()
-        || matches!(
-            trimmed,
-            "/dev/null" | "/dev/stdout" | "/dev/stderr" | "-"
-        )
+        || matches!(trimmed, "/dev/null" | "/dev/stdout" | "/dev/stderr" | "-")
         || trimmed.starts_with("/dev/fd/")
     {
         return;
     }
-    if !analysis.write_targets.iter().any(|existing| existing == trimmed) {
+    if !analysis
+        .write_targets
+        .iter()
+        .any(|existing| existing == trimmed)
+    {
         analysis.write_targets.push(trimmed.to_string());
     }
 }
@@ -963,7 +967,9 @@ fn push_static_target(clean: &str, analysis: &mut ShellAnalysis) {
 fn exe_basename(raw: &str) -> String {
     let unquoted = unquote_word(raw);
     let base = unquoted.rsplit(['/', '\\']).next().unwrap_or(&unquoted);
-    base.strip_suffix(".exe").unwrap_or(base).to_ascii_lowercase()
+    base.strip_suffix(".exe")
+        .unwrap_or(base)
+        .to_ascii_lowercase()
 }
 
 /// True if `raw` contains unescaped shell expansion (`$`, `` ` ``) outside single quotes.

@@ -220,11 +220,7 @@ pub(in crate::retrieval) fn apply_ruzzo_theil_pinpoint_q16(ctx: &mut RankCtx<'_>
         let ka_q16 = mss_q16.saturating_sub(len_pen).max(0);
 
         // Role & interrogative calibration: questions cannot beat substantive declarative spikes.
-        let mut eff_ka = if tr.is_question {
-            ka_q16 / 2
-        } else {
-            ka_q16
-        };
+        let mut eff_ka = if tr.is_question { ka_q16 / 2 } else { ka_q16 };
         if ctx.user_role && tr.field != 0 {
             eff_ka = (eff_ka * 3) / 4;
         }
@@ -241,8 +237,7 @@ pub(in crate::retrieval) fn apply_ruzzo_theil_pinpoint_q16(ctx: &mut RankCtx<'_>
         return;
     }
 
-    let Some(&(peak_ti, peak_ka, peak_util)) =
-        turn_ka.iter().max_by_key(|&&(_, ka, u)| (u, ka))
+    let Some(&(peak_ti, peak_ka, peak_util)) = turn_ka.iter().max_by_key(|&&(_, ka, u)| (u, ka))
     else {
         return;
     };
@@ -275,17 +270,20 @@ pub(in crate::retrieval) fn apply_ruzzo_theil_pinpoint_q16(ctx: &mut RankCtx<'_>
     let head_scene = score_to_q16(ctx.t_scene.get(head_ti).copied().unwrap_or(0.0));
     let peak_scene = score_to_q16(ctx.t_scene.get(peak_ti).copied().unwrap_or(0.0));
     // Never displace a temporal-anchored head on a temporal query with a non-temporal turn.
-    if ctx.eff_it.temporal && ctx.ix.turns[head_ti].has_temporal && !ctx.ix.turns[peak_ti].has_temporal {
+    if ctx.eff_it.temporal
+        && ctx.ix.turns[head_ti].has_temporal
+        && !ctx.ix.turns[peak_ti].has_temporal
+    {
         return;
     }
     // Require true score tie (>= 96% of head scene) plus decisive KA + Theil margin (>= 1.50x).
-    let scene_ok = head_scene <= 0 || peak_scene.saturating_mul(100) >= head_scene.saturating_mul(96);
+    let scene_ok =
+        head_scene <= 0 || peak_scene.saturating_mul(100) >= head_scene.saturating_mul(96);
     let strong_margin = scene_ok
         && peak_util.saturating_mul(100) >= head_util.saturating_mul(150)
         && peak_ka.saturating_mul(100) >= head_ka.saturating_mul(150);
-    let head_is_defective = scene_ok
-        && ctx.ix.turns[head_ti].is_question
-        && !ctx.ix.turns[peak_ti].is_question;
+    let head_is_defective =
+        scene_ok && ctx.ix.turns[head_ti].is_question && !ctx.ix.turns[peak_ti].is_question;
 
     if !strong_margin && !head_is_defective {
         return;

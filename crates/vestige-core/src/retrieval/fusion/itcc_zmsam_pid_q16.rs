@@ -227,12 +227,12 @@ pub(in crate::retrieval) fn apply_itcc_zmsam_pid_q16(ctx: &mut RankCtx<'_>) {
                 .saturating_add((max_span.saturating_sub(1) as i64).saturating_mul(Q16_ONE / 2))
         };
         let pid_synergy = matched >= 1 && turn_has_1sg_or_directive_stance(tr);
-        let pid_bonus = if pid_synergy && (ctx.user_role || ctx.pref_on || ctx.eff_it.task_under_rules)
-        {
-            Q16_ONE / 2
-        } else {
-            0
-        };
+        let pid_bonus =
+            if pid_synergy && (ctx.user_role || ctx.pref_on || ctx.eff_it.task_under_rules) {
+                Q16_ONE / 2
+            } else {
+                0
+            };
         (zm_q16.saturating_add(pid_bonus), max_span, pid_synergy)
     };
 
@@ -246,7 +246,10 @@ pub(in crate::retrieval) fn apply_itcc_zmsam_pid_q16(ctx: &mut RankCtx<'_>) {
         if head_sc > 0 && cand_sc.saturating_mul(100) < head_sc.saturating_mul(96) {
             continue;
         }
-        if ctx.eff_it.temporal && ctx.ix.turns[head_ti].has_temporal && !ctx.ix.turns[cand_ti].has_temporal {
+        if ctx.eff_it.temporal
+            && ctx.ix.turns[head_ti].has_temporal
+            && !ctx.ix.turns[cand_ti].has_temporal
+        {
             continue;
         }
         let (cand_zm, cand_span, cand_syn) = score_turn_zm_pid(cand_ti, &mut sam_buf);
@@ -344,7 +347,9 @@ pub(in crate::retrieval) fn apply_itcc_zmsam_pid_q16(ctx: &mut RankCtx<'_>) {
                 }
             }
         }
-        let missing_q_hit = q_unique.iter().any(|id| !s0_vocab.contains(id) && s_set.contains(id));
+        let missing_q_hit = q_unique
+            .iter()
+            .any(|id| !s0_vocab.contains(id) && s_set.contains(id));
         if !missing_q_hit {
             continue;
         }

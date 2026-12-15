@@ -69,9 +69,8 @@ pub(in crate::retrieval) fn compute_foster_leverage_q16(
         for i in (j + 1)..n {
             let mut s_ij = a[i][j];
             for k in 0..j {
-                let term = (l_mat[i][k].saturating_mul(l_mat[j][k]) >> 32)
-                    .saturating_mul(d_vec[k])
-                    >> 32;
+                let term =
+                    (l_mat[i][k].saturating_mul(l_mat[j][k]) >> 32).saturating_mul(d_vec[k]) >> 32;
                 s_ij = s_ij.saturating_sub(term);
             }
             l_mat[i][j] = (s_ij.saturating_mul(Q32_ONE)) / d_vec[j];
@@ -126,7 +125,8 @@ pub(in crate::retrieval) fn compute_foster_leverage_q16(
 
         let r_eff_q32 = (x[u].saturating_sub(x[v])).max(0);
         // Foster edge leverage = w(u, v) * R_eff(u, v) in [0, 1] Q16.16.
-        let edge_lev_q16 = (((w_q16 as i128).saturating_mul(r_eff_q32)) >> 32).clamp(0, Q16_ONE as i128) as u64;
+        let edge_lev_q16 =
+            (((w_q16 as i128).saturating_mul(r_eff_q32)) >> 32).clamp(0, Q16_ONE as i128) as u64;
         leverage[s] = leverage[s].saturating_add(edge_lev_q16);
     }
 
@@ -170,8 +170,12 @@ pub(in crate::retrieval) fn apply_stage05_foster_leverage_rebalance(
                 edges.push((local_s, g, ic));
             }
         }
-        let has_num = ix.session_turns[si].iter().any(|&ti| ix.turns[ti].has_numeric);
-        let has_tmp = ix.session_turns[si].iter().any(|&ti| ix.turns[ti].has_temporal);
+        let has_num = ix.session_turns[si]
+            .iter()
+            .any(|&ti| ix.turns[ti].has_numeric);
+        let has_tmp = ix.session_turns[si]
+            .iter()
+            .any(|&ti| ix.turns[ti].has_temporal);
         if has_num && em != 0 {
             edges.push((local_s, w_num_f, Q16_ONE / 2));
         }

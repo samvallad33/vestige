@@ -2818,8 +2818,18 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
     let max_own = own_q16.iter().copied().max().unwrap_or(1).max(1);
     let max_raw = raw_q16.iter().copied().max().unwrap_or(1).max(1);
     let max_sess = sess_q16.iter().copied().max().unwrap_or(1).max(1);
-    let max_t_bridge = t_bridge_q16.iter().copied().max().unwrap_or(4_096).max(4_096);
-    let max_s_bridge = s_bridge_q16.iter().copied().max().unwrap_or(4_096).max(4_096);
+    let max_t_bridge = t_bridge_q16
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(4_096)
+        .max(4_096);
+    let max_s_bridge = s_bridge_q16
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(4_096)
+        .max(4_096);
 
     let turn_prose_and_blip_masks = |ti: usize| -> (u64, u64) {
         let bag = &ix.turn_own_bags[ti];

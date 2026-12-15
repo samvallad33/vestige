@@ -30,7 +30,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
     // Wave 3.3: Spielman-Srivastava Effective Resistance & Foster Electrical Leverage rebalance
     // for multi-session / multi-hop queries (strictly preserves Slot 0 & Slot 1).
-    if ns >= 8 && (ctx.eff_it.multi_hop || ctx.eff_it.is_event_sequence || !ctx.eff_it.task_under_rules) {
+    if ns >= 8
+        && (ctx.eff_it.multi_hop || ctx.eff_it.is_event_sequence || !ctx.eff_it.task_under_rules)
+    {
         crate::retrieval::graph::eff_resistance_leverage_q16::apply_stage05_foster_leverage_rebalance(
             ix,
             plan,

@@ -407,9 +407,7 @@ pub(in crate::retrieval) fn coseat_belnap_bilattice_pair(
         }
         let is_neg = has_closed_class_negation_polarity(&tr.body_for_headers);
         if is_neg {
-            if best_neg.is_none_or(|(_, bex, bsc)| {
-                ex > bex || (ex == bex && sc > bsc)
-            }) {
+            if best_neg.is_none_or(|(_, bex, bsc)| ex > bex || (ex == bex && sc > bsc)) {
                 best_neg = Some((ti, ex, sc));
             }
         } else if best_pos.is_none_or(|(_, bex, bsc)| ex > bex || (ex == bex && sc > bsc)) {

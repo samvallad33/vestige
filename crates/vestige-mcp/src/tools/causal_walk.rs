@@ -1247,12 +1247,7 @@ pub(crate) fn upstream_end<'a>(
     edge: &'a vestige_core::ConnectionRecord,
     node_id: &str,
 ) -> Option<&'a str> {
-    vestige_core::causal::upstream_end(
-        &edge.link_type,
-        &edge.source_id,
-        &edge.target_id,
-        node_id,
-    )
+    vestige_core::causal::upstream_end(&edge.link_type, &edge.source_id, &edge.target_id, node_id)
 }
 
 fn upstream_causal(

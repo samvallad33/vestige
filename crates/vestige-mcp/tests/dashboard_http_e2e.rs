@@ -957,8 +957,12 @@ async fn a_dashboard_this_process_asked_for_outlives_leases() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sanhedrin_symlinked_latest_json_returns_forbidden() {
+    let (_dir, storage) = strata();
+    let app = router(&storage);
     // 6. Symlinked `latest.json` in `VESTIGE_SANHEDRIN_STATE_DIR` returns 403 FORBIDDEN!
-    #[cfg(unix)]
     {
         let sanh_dir = tempfile::tempdir().expect("sanh tempdir");
         let target_secret = sanh_dir.path().join("outside.json");
@@ -1033,10 +1037,7 @@ async fn observatory_coop_coep_cinema_proof_frame_and_precedent_execution_fields
         stop_frame["proof_handle"],
         serde_json::json!("op-receipt-0123456789abcdef")
     );
-    assert_eq!(
-        stop_frame["tool_process_created"],
-        serde_json::json!(false)
-    );
+    assert_eq!(stop_frame["tool_process_created"], serde_json::json!(false));
 
     // 3. precedent::execute_wide_in_home preserves execution fields, derives runtime, and masks secrets.
     let op_home = tempfile::tempdir().unwrap();
@@ -1064,7 +1065,11 @@ async fn observatory_coop_coep_cinema_proof_frame_and_precedent_execution_fields
         "prev": "0".repeat(64),
         "digest": digest_hex,
     });
-    std::fs::write(&today_file, format!("{}\n", serde_json::to_string(&rec).unwrap())).unwrap();
+    std::fs::write(
+        &today_file,
+        format!("{}\n", serde_json::to_string(&rec).unwrap()),
+    )
+    .unwrap();
 
     let wide = vestige_mcp::tools::precedent::execute_wide_in_home(
         op_home.path(),
@@ -1133,9 +1138,9 @@ async fn read_ws_frame(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
 async fn telemetry_spine_udp_to_ws_e2e_burst_and_latency() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use vestige_telemetry::{
-        BlockReason, EventKind, GateVerdict,
-        PassportEventKind, PassportLifecyclePayload, RsbHydrationPayload, RuntimeKind,
-        StrataCommitPayload, TELEMETRY_FRAME_BYTES, TelemetryFrame, fnv1a_64, q16_from_int,
+        BlockReason, EventKind, GateVerdict, PassportEventKind, PassportLifecyclePayload,
+        RsbHydrationPayload, RuntimeKind, StrataCommitPayload, TELEMETRY_FRAME_BYTES,
+        TelemetryFrame, fnv1a_64, q16_from_int,
     };
 
     let (_dir, storage) = strata();
@@ -1364,10 +1369,7 @@ async fn observatory_bootstrap_and_strata_verify_serve_real_empty_and_live_strat
     let node0 = &live["nodes"][0];
     let id0 = node0["id"].as_str().unwrap();
     let expected_uid = fnv1a_64(id0.as_bytes());
-    assert_eq!(
-        node0["uidLo"].as_u64().unwrap(),
-        expected_uid & 0xFFFF_FFFF
-    );
+    assert_eq!(node0["uidLo"].as_u64().unwrap(), expected_uid & 0xFFFF_FFFF);
     assert_eq!(node0["uidHi"].as_u64().unwrap(), expected_uid >> 32);
     assert_eq!(node0["sealed"], true);
 
@@ -1433,13 +1435,15 @@ async fn event_tx_bridges_real_strata_commits_and_early_udp_without_duplicates()
     );
 
     // Emit live McpServer-style events over `event_tx` BEFORE HTTP server starts.
-    let _ = event_tx.send(vestige_mcp::dashboard::events::VestigeEvent::MemoryCreated {
-        id: mem_id.clone(),
-        content_preview: "real strata commit frame".into(),
-        node_type: "fact".into(),
-        tags: vec!["strata".into()],
-        timestamp: chrono::Utc::now(),
-    });
+    let _ = event_tx.send(
+        vestige_mcp::dashboard::events::VestigeEvent::MemoryCreated {
+            id: mem_id.clone(),
+            content_preview: "real strata commit frame".into(),
+            node_type: "fact".into(),
+            tags: vec!["strata".into()],
+            timestamp: chrono::Utc::now(),
+        },
+    );
     let _ = event_tx.send(
         vestige_mcp::dashboard::events::VestigeEvent::HookVerdictRecorded {
             hook: "cursor-pre-tool".into(),
@@ -1528,7 +1532,8 @@ async fn native_gate_and_reflex_post_tool_use_emit_real_udp_telemetry_frames() {
     );
     let op_home = tempfile::tempdir().unwrap();
     let receipt_path = vestige_mcp::native_gate::today_receipts_path(op_home.path());
-    let receipt = vestige_mcp::native_gate::append_receipt_o1(&receipt_path, &req, &verdict).unwrap();
+    let receipt =
+        vestige_mcp::native_gate::append_receipt_o1(&receipt_path, &req, &verdict).unwrap();
     vestige_mcp::native_gate::emit_pre_tool_telemetry_to_dir(
         dir.path(),
         &req,
@@ -1747,7 +1752,9 @@ async fn observatory_why_explains_stops_memories_and_files_with_causal_lineage()
         .id;
     let leaf_dep = storage
         .ingest(IngestInput {
-            content: "Downstream HTTP router registration in `crates/vestige-mcp/src/dashboard/mod.rs`".to_string(),
+            content:
+                "Downstream HTTP router registration in `crates/vestige-mcp/src/dashboard/mod.rs`"
+                    .to_string(),
             node_type: "fact".to_string(),
             tags: vec![],
             ..Default::default()
@@ -1804,15 +1811,15 @@ async fn observatory_why_explains_stops_memories_and_files_with_causal_lineage()
         expected_rule_uid >> 32
     );
     assert!(
-        stop_inputs
-            .iter()
-            .any(|i| i["kind"] == "memory" && i["id"] == root_cause && i["relation"] == "hydrated_in_session"),
+        stop_inputs.iter().any(|i| i["kind"] == "memory"
+            && i["id"] == root_cause
+            && i["relation"] == "hydrated_in_session"),
         "expected session-hydrated memory in inputs: {stop_why}"
     );
     assert!(
-        stop_inputs
-            .iter()
-            .any(|i| i["kind"] == "memory" && i["id"] == mid_anchor && i["relation"] == "file_context"),
+        stop_inputs.iter().any(|i| i["kind"] == "memory"
+            && i["id"] == mid_anchor
+            && i["relation"] == "file_context"),
         "expected file-anchored memory in inputs: {stop_why}"
     );
     assert!(
@@ -1855,9 +1862,7 @@ async fn observatory_why_explains_stops_memories_and_files_with_causal_lineage()
         deps.iter().any(|d| d["id"] == leaf_dep),
         "expected downstream dependent memory in blastRadius: {mem_why}"
     );
-    let files = mem_why["blastRadius"]["affectedFiles"]
-        .as_array()
-        .unwrap();
+    let files = mem_why["blastRadius"]["affectedFiles"].as_array().unwrap();
     assert!(files.contains(&serde_json::json!(
         "crates/vestige-mcp/src/dashboard/handlers.rs"
     )));
@@ -1968,7 +1973,7 @@ async fn strata_delete_endpoint_is_withheld_409_and_sec_fetch_site_cross_site_bl
 
 #[tokio::test]
 async fn dashboard_blocks_get_cross_site_spoofed_origin_symlinks_ws_hijack_and_emits_structured_contracts()
-{
+ {
     let (_dir, storage) = strata();
     let _m1 = remember(&storage, "first dashboard contract record", &["contract"]);
     let _m2 = remember(&storage, "second dashboard contract record", &["contract"]);
@@ -2089,7 +2094,7 @@ async fn dashboard_blocks_get_cross_site_spoofed_origin_symlinks_ws_hijack_and_e
 }
 
 #[tokio::test]
-async fn observatory_coop_coep_cinema_proof_frame_and_precedent_execution_fields() {
+async fn observatory_coop_coep_cinema_proof_frame_and_precedent_execution_fields_stacked() {
     let (_dir, storage) = strata();
     let app = router(&storage);
 
@@ -2136,10 +2141,7 @@ async fn observatory_coop_coep_cinema_proof_frame_and_precedent_execution_fields
         stop_frame["proof_handle"],
         serde_json::json!("op-receipt-0123456789abcdef")
     );
-    assert_eq!(
-        stop_frame["tool_process_created"],
-        serde_json::json!(false)
-    );
+    assert_eq!(stop_frame["tool_process_created"], serde_json::json!(false));
 
     // 3. precedent::execute_wide_in_home preserves execution fields, derives runtime, and masks secrets.
     let op_home = tempfile::tempdir().unwrap();
@@ -2167,7 +2169,11 @@ async fn observatory_coop_coep_cinema_proof_frame_and_precedent_execution_fields
         "prev": "0".repeat(64),
         "digest": digest_hex,
     });
-    std::fs::write(&today_file, format!("{}\n", serde_json::to_string(&rec).unwrap())).unwrap();
+    std::fs::write(
+        &today_file,
+        format!("{}\n", serde_json::to_string(&rec).unwrap()),
+    )
+    .unwrap();
 
     let wide = vestige_mcp::tools::precedent::execute_wide_in_home(
         op_home.path(),

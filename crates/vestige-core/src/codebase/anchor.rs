@@ -661,7 +661,8 @@ fn confine_anchor_path(repo_root: &Path, file_path: &str) -> Result<PathBuf, Str
         .map_err(|e| format!("repository root confinement failed: {e}"))?;
     let candidate = Path::new(file_path);
     let rel = if candidate.is_absolute() {
-        let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let canon_root =
+            std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
         if let Ok(stripped) = candidate.strip_prefix(repo_root) {
             stripped.to_path_buf()
         } else if let Ok(stripped) = candidate.strip_prefix(&canon_root) {
@@ -795,7 +796,10 @@ pub fn verify_anchor(anchor: &CodeAnchor, repo_root: &Path) -> AnchorVerificatio
             return verdict(
                 anchor,
                 AnchorStatus::Unverifiable,
-                format!("`{}` rejected by repo confinement: {reason}.", anchor.file_path),
+                format!(
+                    "`{}` rejected by repo confinement: {reason}.",
+                    anchor.file_path
+                ),
                 None,
             );
         }
