@@ -587,6 +587,17 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         );
     let mut ghostcurrent =
         crate::retrieval::graph::ghostcurrent_mdl_q16::GhostCurrentResult::default();
+    // Wave 3.2: Pearl do-Mutilated Causal-Chain Knaster-Tarski Least Fixed Point (pre-GhostCurrent).
+    if !torrens_locked_head && !ctx.implicit_disclosure_locked {
+        crate::retrieval::graph::tarski_do_lattice_q16::apply_stage11_tarski_do_lattice_q16(
+            ix,
+            plan,
+            &q.text,
+            t_own,
+            t_exact_mask,
+            &mut final_turn_indices,
+        );
+    }
     if !torrens_locked_head && !ctx.implicit_disclosure_locked {
         let gc_inp = crate::retrieval::graph::ghostcurrent_mdl_q16::GhostCurrentInput {
             ix,

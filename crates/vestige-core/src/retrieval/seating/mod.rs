@@ -40,3 +40,6 @@ pub(in crate::retrieval) use self::step15_comparative::*;
 pub(in crate::retrieval) use self::w2_standing_register::*;
 
 pub(in crate::retrieval) mod ruzzo_theil_q16;
+pub(in crate::retrieval) mod owen_shapley_attr_q16;
+pub(in crate::retrieval) mod matroid_ir_q16;
+pub(in crate::retrieval) mod sr_cusum_onset_q16;

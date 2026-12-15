@@ -29,3 +29,6 @@ pub(in crate::retrieval) mod two_hop_rm3_ppr;
 
 pub(in crate::retrieval) use self::bridge::*;
 pub(in crate::retrieval) use self::supersession::*;
+pub(in crate::retrieval) mod tarski_do_lattice_q16;
+pub(in crate::retrieval) mod haar_onset_q16;
+pub(in crate::retrieval) mod eff_resistance_leverage_q16;

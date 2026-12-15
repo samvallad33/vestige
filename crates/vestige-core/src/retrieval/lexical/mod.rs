@@ -20,3 +20,4 @@ pub(in crate::retrieval) mod tier_bridge_q16;
 pub(in crate::retrieval) use self::bm25f::*;
 pub(in crate::retrieval) use self::rungs::*;
 pub(in crate::retrieval) use self::steps::*;
+pub(in crate::retrieval) mod ldpc_minsum_paraphrase_q16;

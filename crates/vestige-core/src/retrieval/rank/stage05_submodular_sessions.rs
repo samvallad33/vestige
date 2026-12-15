@@ -28,6 +28,19 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             mask_limit,
         );
 
+    // Wave 3.3: Spielman-Srivastava Effective Resistance & Foster Electrical Leverage rebalance
+    // for multi-session / multi-hop queries (strictly preserves Slot 0 & Slot 1).
+    if ns >= 8 && (ctx.eff_it.multi_hop || ctx.eff_it.is_event_sequence || !ctx.eff_it.task_under_rules) {
+        crate::retrieval::graph::eff_resistance_leverage_q16::apply_stage05_foster_leverage_rebalance(
+            ix,
+            plan,
+            &ctx.s_exact_mask,
+            s_score,
+            bridge_boost,
+            &mut final_session_indices,
+        );
+    }
+
     // `S8-006` Cadastral disjoint session admission:
     // Admit at most 1 scored session outside Top-10 whose entity-id set is disjoint from Top-10
     // and whose query mask covers a content group none of Top-10 covers.

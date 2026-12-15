@@ -191,6 +191,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         (vec![false; ns], vec![false; nt])
     };
     if eff_it.is_event_sequence {
+        // Wave 3.3: Causal Multi-Resolution Haar Wavelet Innovation Energy + VisuShrink onset boost.
+        crate::retrieval::graph::haar_onset_q16::apply_stage04_haar_onset_q16(&mut s_score);
         let _ = raise_floor(&mut s_score, lexical_smax, 0.42, |si| {
             ix.session_turns[si]
                 .iter()
@@ -784,6 +786,66 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         } else {
             vec![0u64; ns]
         };
+
+        // Wave 3.2: Normalized Min-Sum LDPC Belief Propagation over Query-Lexicon-Turn Tanner Graph
+        // (un-gated from named speakers; enforces Pigeonhole check-surplus over top0).
+        let ldpc_res = crate::retrieval::lexical::ldpc_minsum_paraphrase_q16::compute_ldpc_paraphrase_lifts_q16(
+            ix,
+            plan,
+            s_exact_mask,
+            &s_score,
+            &s_ord_base,
+            top0,
+            top0_ceiling_q16,
+        );
+        if !invariant_crisp_lock && !top0_full_cov && !eff_it.sniper_how_many {
+            let ldpc_lock_top0 = if has_named_speakers_eff { (s_exact_mask[top0] & q_full_mask).count_ones() >= 2 } else { (s_exact_mask[top0] & q_full_mask).count_ones() >= 1 };
+            apply_rule8_capped_q16_lifts(
+                &ldpc_res.session_lifts_q16,
+                top0,
+                top0_ceiling_q16,
+                ldpc_lock_top0,
+                &s_score,
+                &mut bridge_boost,
+            );
+            let ldpc_tmax = t_scene.iter().cloned().fold(0.0f32, f32::max);
+            if ldpc_tmax > 0.0 && !ldpc_res.session_matched_ids.is_empty() {
+                for (si, lids) in &ldpc_res.session_matched_ids {
+                    if ldpc_res.session_lifts_q16[*si] == 0 {
+                        continue;
+                    }
+                    let best_ti = ix.session_turns[*si]
+                        .iter()
+                        .copied()
+                        .filter(|&ti| {
+                            let tr = &ix.turns[ti];
+                            !tr.is_question
+                                && !tr.is_backchannel
+                                && !tr.is_standing_policy
+                                && lids.iter().any(|id| {
+                                    tr.content.contains(id) || tr.feats.iter().any(|f| f.id == *id)
+                                })
+                        })
+                        .max_by(|&a, &b| {
+                            t_scene[a]
+                                .partial_cmp(&t_scene[b])
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| b.cmp(&a))
+                        });
+                    if let Some(ti) = best_ti {
+                        let lift_f = 0.16
+                            * ldpc_tmax
+                            * (ldpc_res.session_lifts_q16[*si] as f32
+                                / (top0_ceiling_q16.max(1) as f32))
+                                .min(1.0);
+                        t_scene[ti] += lift_f;
+                        if t_scene[ti] > t_scene_sess[*si] {
+                            t_scene_sess[*si] = t_scene[ti];
+                        }
+                    }
+                }
+            }
+        }
 
         // C11: Deformed Bethe-Hessian Resolvent above Kesten-Stigum `r_c` + Non-Hermitian Hatano-Nelson
         // Causal Transport + Marchenko-Pastur Random Matrix Bulk Deflation for 100K-1M haystacks.

@@ -61,6 +61,27 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     );
     let mut t_scene = std::mem::take(&mut ctx.t_scene);
 
+    // Wave 3.3: Weighted Partition-x-Transversal Matroid Intersection Seating (pre-Q4 & pre-stage08).
+    if !has_named_speakers_top && !eff_it.is_event_sequence && !pref_on && !eff_it.task_under_rules {
+        crate::retrieval::seating::matroid_ir_q16::apply_stage06_matroid_ir_seat(
+            ix,
+            plan,
+            t_exact_mask,
+            &t_scene,
+            &mut final_turn_indices,
+        );
+    }
+    // Wave 3.3: Shiryaev-Roberts / Page-CUSUM Optimal-Stopping Temporal Onset Detector.
+    if eff_it.temporal && !eff_it.current_state && !eff_it.is_event_sequence {
+        crate::retrieval::seating::sr_cusum_onset_q16::apply_stage06_sr_cusum_onset_seat(
+            ix,
+            plan,
+            t_exact_mask,
+            &t_scene,
+            &mut final_turn_indices,
+        );
+    }
+
     // Q4: Multi-session turn quota guarantee inside top-5 so Session #1 redundant
     // turns cannot crowd out strong Sessions #2..#5 before exact-edge/RSB stages.
     if !eff_it.is_event_sequence
@@ -217,7 +238,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    if !eff_it.is_event_sequence && !pref_on && !eff_it.task_under_rules {
+    if !has_named_speakers_top && !eff_it.is_event_sequence && !pref_on && !eff_it.task_under_rules {
         let gl = {
             let g = plan.groups.len().min(64);
             if g == 64 { u64::MAX } else { (1u64 << g) - 1 }
