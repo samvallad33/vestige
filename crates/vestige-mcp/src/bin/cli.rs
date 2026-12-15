@@ -127,6 +127,13 @@ fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(
+    not(unix),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "Unix chmod propagates io::Error on POSIX targets"
+    )
+)]
 fn set_unix_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {

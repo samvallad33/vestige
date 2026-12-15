@@ -1131,6 +1131,8 @@ fn concurrent_lease_mutex_steer_queue_and_same_pid_atomic_writes_zero_lost_updat
                 is_edit: false,
                 is_shell: true,
                 file: "",
+                extra_files: &[],
+                has_dynamic_write: false,
                 command: "cargo test --workspace",
                 tool_calls_this_turn: 0,
                 last_fail_key: "",

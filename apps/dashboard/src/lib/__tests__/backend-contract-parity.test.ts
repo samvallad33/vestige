@@ -1,49 +1,32 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { api } from '../stores/api';
-import { EVENT_TYPE_COLORS } from '../types';
-
-const BACKEND_WS_EVENTS = [
-	'MemoryCreated',
-	'MemoryUpdated',
-	'MemoryDeleted',
-	'MemoryPromoted',
-	'MemoryDemoted',
-	'MemorySuppressed',
-	'MemoryUnsuppressed',
-	'Rac1CascadeSwept',
-	'SearchPerformed',
-	'DeepReferenceCompleted',
-	'HookVerdictRecorded',
-	'DreamStarted',
-	'DreamProgress',
-	'DreamCompleted',
-	'ConsolidationStarted',
-	'ConsolidationCompleted',
-	'RetentionDecayed',
-	'ConnectionDiscovered',
-	'ActivationSpread',
-	'ImportanceScored',
-	'Heartbeat',
-	'BackfillFired',
-	'TraceEvent',
-	'MemoryPrOpened',
-	'MemoryPrDecided',
-	'MemoryShown',
-	'EventsDropped'
-] as const;
+import {
+	fetchMemoryDetail,
+	suppressStrataMemory,
+	fetchOperatorStops,
+	fetchObservatoryBootstrap,
+	verifyStrataLog,
+	fetchContradictions
+} from '../api/vestige-client';
 
 describe('dashboard backend contract parity', () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
 	});
 
-	it('URL-encodes reserved characters in memory IDs across all mutation and lookup endpoints', async () => {
-		const seenUrls: string[] = [];
+	it('URL-encodes reserved characters in memory IDs across lookup and suppress fallback endpoints', async () => {
+		const calls: Array<{ url: string; method: string; body: string | null }> = [];
 		vi.stubGlobal(
 			'fetch',
-			vi.fn(async (input: RequestInfo | URL) => {
-				seenUrls.push(String(input));
-				return new Response(JSON.stringify({ ok: true, deleted: true }), {
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input);
+				const method = init?.method ?? 'GET';
+				const body = typeof init?.body === 'string' ? init.body : null;
+				calls.push({ url, method, body });
+				if (url === '/api/mcp/suppress' && calls.filter((c) => c.url === '/api/mcp/suppress').length === 2) {
+					return new Response('mcp suppress unavailable', { status: 500 });
+				}
+				return new Response(JSON.stringify({ ok: true, suppressed: true, id: 'mem-1' }), {
 					status: 200,
 					headers: { 'Content-Type': 'application/json' }
 				});
@@ -53,26 +36,46 @@ describe('dashboard backend contract parity', () => {
 		const trickyId = 'mem/alpha?beta=1#gamma%25';
 		const encoded = encodeURIComponent(trickyId);
 
-		await api.memories.get(trickyId);
-		await api.memories.delete(trickyId);
-		await api.memories.promote(trickyId);
-		await api.memories.demote(trickyId);
-		await api.memories.suppress(trickyId, 'stale');
-		await api.memories.unsuppress(trickyId);
+		await fetchMemoryDetail(trickyId);
+		const mcpRes = await suppressStrataMemory(trickyId, 'stale');
+		const fallbackRes = await suppressStrataMemory(trickyId, 'fallback-reason');
 
-		expect(seenUrls).toEqual([
-			`/api/memories/${encoded}`,
-			`/api/memories/${encoded}`,
-			`/api/memories/${encoded}/promote`,
-			`/api/memories/${encoded}/demote`,
-			`/api/memories/${encoded}/suppress`,
-			`/api/memories/${encoded}/unsuppress`
+		expect(mcpRes).toEqual({ suppressed: true, id: trickyId });
+		expect(fallbackRes).toEqual({ suppressed: true, id: 'mem-1' });
+		expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+			`GET /api/memories/${encoded}`,
+			'POST /api/mcp/suppress',
+			'POST /api/mcp/suppress',
+			`POST /api/memories/${encoded}/suppress`
 		]);
+		expect(calls[1].body).toBe(JSON.stringify({ id: trickyId, reason: 'stale' }));
+		expect(calls[3].body).toBe(JSON.stringify({ reason: 'fallback-reason' }));
 	});
 
-	it('defines a hex color for every WsEvent variant emitted by vestige-mcp', () => {
-		for (const variant of BACKEND_WS_EVENTS) {
-			expect(EVENT_TYPE_COLORS[variant]).toMatch(/^#[0-9A-Fa-f]{6}$/);
-		}
+	it('requests live Observatory bootstrap, verify, stops, and contradictions endpoints', async () => {
+		const seenUrls: string[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL) => {
+				seenUrls.push(String(input));
+				return new Response(JSON.stringify({ ok: true, items: [], contradictions: [] }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			})
+		);
+
+		await fetchObservatoryBootstrap();
+		await verifyStrataLog();
+		await fetchOperatorStops(40);
+		await fetchContradictions();
+
+		expect(seenUrls).toEqual([
+			'/api/observatory/bootstrap',
+			'/api/strata/verify',
+			'/api/stops?limit=40',
+			'/api/contradictions'
+		]);
+		expect(seenUrls).toHaveLength(4);
 	});
 });
