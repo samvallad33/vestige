@@ -647,33 +647,40 @@ pub async fn execute_with_authority(
         .or(parsed.scope.as_deref())
         .unwrap_or("user")
         .to_string();
-    let prov_session_ts = raw_args
+    let explicit_session_ts = raw_args
         .get("session_ts")
         .or_else(|| raw_args.get("sessionTs"))
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| Utc::now().timestamp_millis().max(0).cast_unsigned());
-    let active_receipt_hash = (!raw_content_str.trim().is_empty()
-        || raw_args.get("items").is_some())
-    .then(|| {
+        .and_then(Value::as_u64);
+    let prov_session_ts =
+        explicit_session_ts.unwrap_or_else(|| Utc::now().timestamp_millis().max(0).cast_unsigned());
+    let has_receipt_content = !raw_content_str.trim().is_empty() || raw_args.get("items").is_some();
+    let active_receipt_hash = has_receipt_content.then(|| {
         *blake3::hash(
             format!("precommit:{prov_session_id}:{prov_session_ts}:{raw_content_str}").as_bytes(),
         )
         .as_bytes()
     });
-    let bound_proof = crate::provenance::verify_pre_commit_gate(strata::gate::ProvenanceInput {
-        writer_id: if effective_subagent.is_empty() {
-            "vestige-mcp".to_string()
-        } else {
-            format!("subagent:{effective_subagent}")
+    let store_segment =
+        crate::strata_memory::read_store(storage.as_ref(), |store| store.log().head().segment_id);
+    let bound_proof = crate::provenance::verify_pre_commit_gate_for_store(
+        store_segment,
+        explicit_session_ts.is_some(),
+        has_receipt_content.then_some(raw_content_str),
+        strata::gate::ProvenanceInput {
+            writer_id: if effective_subagent.is_empty() {
+                "vestige-mcp".to_string()
+            } else {
+                format!("subagent:{effective_subagent}")
+            },
+            passport_digest,
+            session_id: prov_session_id,
+            prev_session_ts: None,
+            session_ts: prov_session_ts,
+            explicit_links: explicit_links.clone(),
+            explicit_files: explicit_files.clone(),
+            active_tool_receipt: active_receipt_hash,
         },
-        passport_digest,
-        session_id: prov_session_id,
-        prev_session_ts: None,
-        session_ts: prov_session_ts,
-        explicit_links: explicit_links.clone(),
-        explicit_files: explicit_files.clone(),
-        active_tool_receipt: active_receipt_hash,
-    })?;
+    )?;
     let prov_admitted = true;
 
     // Step 1: Execute Smart Ingest

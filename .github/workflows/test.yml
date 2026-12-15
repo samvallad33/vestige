@@ -173,6 +173,7 @@ jobs:
 
   antigravity-hooks-e2e:
     name: Antigravity 6-Tool E2E Hooks (${{ matrix.os }})
+    needs: [native-rust-gate]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:

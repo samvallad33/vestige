@@ -30,20 +30,65 @@ env:
   PRODUCT_VERSION: ${{ inputs.version || '7.2.1' }}
 
 jobs:
+  desktop-windows:
+    name: Prepare x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    steps:
+      - name: Require immutable source and numeric version
+        shell: bash
+        run: |
+          [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PRODUCT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - name: Validate and build dashboard
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+          python3 scripts/prepare-release.py check-version --version "$PRODUCT_VERSION"
+          python3 -B -m unittest discover -s tests -p test_release_no_reqwest.py
+          bash scripts/check-release-no-reqwest.sh
+          pnpm install --frozen-lockfile
+          pnpm --filter @vestige/dashboard check
+          pnpm --filter @vestige/dashboard test
+          pnpm --filter @vestige/dashboard build
+      - name: Build release binaries
+        shell: bash
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --locked --release -p vestige-mcp --target x86_64-pc-windows-msvc --no-default-features
+          cargo build --locked --release -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade --target x86_64-pc-windows-msvc
+          cargo build --locked --release -p vestige-hook --target x86_64-pc-windows-msvc
+          python3 scripts/prepare-release.py archive --target x86_64-pc-windows-msvc --output dist/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vestige-${{ env.PRODUCT_VERSION }}-x86_64-pc-windows-msvc
+          path: dist/release/*
+          if-no-files-found: error
+
   desktop:
     name: Prepare ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            flags: '--no-default-features'
-          - target: x86_64-apple-darwin
+          - target: aarch64-apple-darwin
             os: macos-latest
             flags: ''
-          - target: aarch64-apple-darwin
+          - target: x86_64-apple-darwin
             os: macos-latest
             flags: ''
     steps:

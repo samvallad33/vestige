@@ -281,6 +281,7 @@ jobs:
     needs: [test]
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - os: macos-latest
@@ -315,8 +316,7 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build release
         run: |
@@ -403,6 +403,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo build -p vestige-mcp --bin vestige-mcp --bin vestige
           cargo test -p strata --all-features
           cargo test -p vestige-mcp --features migrate-to-strata --test upgrade
           cargo test -p vestige-mcp --test attach_stdio
