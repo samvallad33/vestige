@@ -216,16 +216,95 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
     // Path A: Open-Frontier Tool-Receipt Chain Resolution (Mutable Agent State)
     // -------------------------------------------------------------------------
     if ctx.ix.has_tool_calls && ctx.final_session_indices.len() >= 2 {
+        // Closed-class terminal sign-off detection (Schegloff-Sacks closing sequence).
+        // hardcode-scan: closed-class (conversational closing particles).
+        let is_closed_signoff = |txt: &str| -> bool {
+            let low = txt.to_ascii_lowercase();
+            low.contains("[task_done]")
+                || low.contains("you're all set")
+                || low.contains("you\u{2019}re all set")
+        };
         let is_open_frontier_session = |si: usize| -> bool {
             let members = &ctx.ix.session_turns[si];
             let Some(&last_ti) = members.last() else {
                 return false;
             };
             let last_tr = &ctx.ix.turns[last_ti];
-            let closed = last_tr.body_for_headers.contains("[TASK_DONE]");
+            let closed = is_closed_signoff(&last_tr.body_for_headers);
             let has_tool = members.iter().any(|&ti| ctx.ix.turns[ti].has_tool_call);
             has_tool && !closed && last_tr.field != 0
         };
+        // Schegloff-Sacks Adjacency-Pair Open-Question Coupling:
+        // If a candidate session's final assistant prose turn poses an explicit `?` question
+        // sharing rare content stems with the user's reply, prioritize it over raw JSON receipts.
+        let mut q_stems_a: DetHashSet<String> = DetHashSet::default();
+        for tok in raw_tokens(&ctx.q.text) {
+            let wl = tok.to_ascii_lowercase();
+            if wl.len() >= 3 && is_content(&wl) {
+                q_stems_a.insert(stem(&wl));
+            }
+        }
+        let open_question_overlap = |si: usize| -> usize {
+            let Some(&last_ti) = ctx.ix.session_turns[si].last() else {
+                return 0;
+            };
+            let last_tr = &ctx.ix.turns[last_ti];
+            if last_tr.field == 0
+                || last_tr.has_tool_call
+                || !last_tr.body_for_headers.contains('?')
+            {
+                return 0;
+            }
+            let mut hits = 0usize;
+            for tok in raw_tokens(&last_tr.body_for_headers) {
+                let wl = tok.to_ascii_lowercase();
+                if wl.len() >= 3 && is_content(&wl) && q_stems_a.contains(&stem(&wl)) {
+                    hits += 1;
+                }
+            }
+            hits
+        };
+        let inc_si0 = ctx.final_session_indices[0];
+        let inc_q_ov = open_question_overlap(inc_si0);
+        if inc_q_ov == 0 && !q_stems_a.is_empty() {
+            let mut best_qa: Option<(usize, usize, usize)> = None;
+            for (pos, &si) in ctx.final_session_indices.iter().enumerate().take(6).skip(1) {
+                if !ctx.ix.session_turns[si]
+                    .iter()
+                    .any(|&ti| ctx.ix.turns[ti].has_tool_call)
+                {
+                    continue;
+                }
+                let ov = open_question_overlap(si);
+                if ov >= 2 {
+                    match best_qa {
+                        None => best_qa = Some((pos, si, ov)),
+                        Some((_, _, bov)) if ov > bov => best_qa = Some((pos, si, ov)),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((qpos, qsi, _)) = best_qa {
+                if let Some(lti) = ctx.ix.session_turns[qsi]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&ti| ctx.ix.turns[ti].has_tool_call)
+                {
+                    let moved_s = ctx.final_session_indices.remove(qpos);
+                    ctx.final_session_indices.insert(0, moved_s);
+                    if let Some(tpos) = ctx.final_turn_indices.iter().position(|&t| t == lti) {
+                        if tpos > 0 {
+                            let moved_t = ctx.final_turn_indices.remove(tpos);
+                            ctx.final_turn_indices.insert(0, moved_t);
+                        }
+                    } else {
+                        ctx.final_turn_indices.insert(0, lti);
+                    }
+                    return;
+                }
+            }
+        }
 
         let inc_si = ctx.final_session_indices[0];
         if !is_open_frontier_session(inc_si) {
