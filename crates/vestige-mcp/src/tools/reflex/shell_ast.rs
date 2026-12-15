@@ -343,7 +343,7 @@ fn walk_compound_command(cmd: &CompoundCommand, depth: usize, analysis: &mut She
     match cmd {
         CompoundCommand::Arithmetic(_) | CompoundCommand::ExtendedTest(_) => {}
         CompoundCommand::ArithmeticForClause(c) => {
-            walk_compound_list(&c.body.list, depth, analysis)
+            walk_compound_list(&c.body.list, depth, analysis);
         }
         CompoundCommand::BraceGroup(c) => walk_compound_list(&c.list, depth, analysis),
         CompoundCommand::Subshell(c) => walk_compound_list(&c.list, depth, analysis),
