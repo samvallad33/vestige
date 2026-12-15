@@ -2,24 +2,14 @@
 
 use crate::retrieval::*;
 
-// ---- moved verbatim from former `src/algos_c2.rs` (was `include!()`d into retrieval.rs) ----
-// Computer 2 algorithm lane (perf/c2-algos): one structural mechanism per commit.
-// Included from retrieval.rs right after steps7_10.rs. Ranking helpers never read
-// `TurnIx.body` (empty under `--no-dump`); they use ingest-time flags only.
-// No domain word lists: closed-class structure and orthographic shape only.
+// ---- moved verbatim from former `src/algos_c2.rs` (was `include!()`d into retrieval.rs) ---- Computer 2 algorithm lane (perf/c2-algos): one structural mechanism per commit.
 
 /// Window (top-k slots) that the numeral seat may draw a challenger from.
 pub(in crate::retrieval) const C2_BULLAE_WINDOW: usize = 5;
 /// Challenger must hold at least this share of the head's scene score.
 pub(in crate::retrieval) const C2_BULLAE_RATIO: f32 = 0.7;
 
-/// Clay-token bullae (numeral attestation seat). A sealed bulla carried tokens that
-/// counted the goods; the token, not the label, was the evidence. When slot 1 is a
-/// digit-free turn and a same-speaker turn already in the top 5 carries a digit and
-/// holds >= 70% of slot 1's scene score, the counted (digit-bearing) attestation takes
-/// slot 1 and the former head follows it. Top-5 membership never changes. Runs after
-/// hearsay and before `rsb_seat_behind`, which then seats behind the new head.
-/// Skipped in named-speaker sessions.
+/// Clay-token bullae (numeral attestation seat).
 pub(in crate::retrieval) fn apply_c2_bullae_numeral_seat(
     ix: &Index,
     list: &mut Vec<usize>,
@@ -33,8 +23,7 @@ pub(in crate::retrieval) fn apply_c2_bullae_numeral_seat(
     if head.form_digit {
         return false;
     }
-    // v2: user/assistant transcripts only. Named-speaker chats keep their own score path
-    // (scene pooling over uncarried t_own), where a digit is not counted evidence.
+    // v2: user/assistant transcripts only.
     let named = ix.session_turns[head.session].iter().any(|&m| {
         let sp = ix.turns[m].speaker.as_str();
         !sp.is_empty() && sp != "user" && sp != "assistant"
@@ -62,11 +51,7 @@ pub(in crate::retrieval) fn apply_c2_bullae_numeral_seat(
     false
 }
 
-/// Patent anticipation ("all elements in a single reference"), same-session form. Inside
-/// slot 1's own session, a same-speaker top-5 turn that attests the query's elements by a
-/// clear IC margin (>= 15% of total query IC more than slot 1) while holding every element
-/// slot 1 holds is the anticipating
-/// reference and takes slot 1. Top-5 membership never changes. Runs before RSB.
+/// Patent anticipation ("all elements in a single reference"), same-session form.
 pub(in crate::retrieval) fn apply_c2_coverage_margin_seat(
     ix: &Index,
     plan: &QueryPlan,
@@ -110,12 +95,7 @@ pub(in crate::retrieval) fn apply_c2_coverage_margin_seat(
     false
 }
 
-/// Transfer-appropriate processing (Morris, Bransford & Franks 1977), when/where arms only:
-/// retrieval succeeds when the test form matches the encoding form. For a when-query the
-/// answer form is a temporal turn (`has_temporal` / `form_clock`); for a where-query a
-/// spatial turn (`has_spatial`). Inside a session that holds a form-matching turn, a
-/// non-matching turn may not stay above 90% of the best matching one. Cap only, never a
-/// boost. HOOK B, after Lex specialis. (The how-many arm belongs to Steps 11-20.)
+/// Transfer-appropriate processing (Morris, Bransford & Franks 1977), when/where arms only: retrieval succeeds when the test form matches the encoding form.
 pub(in crate::retrieval) fn apply_c2_tap_form_precedence(
     ix: &Index,
     it: &QueryIntent,
@@ -129,8 +109,7 @@ pub(in crate::retrieval) fn apply_c2_tap_form_precedence(
         (!it.sniper_when || t.has_temporal || t.form_clock) && (!it.sniper_where || t.has_spatial)
     };
     for turns in &ix.session_turns {
-        // v2: named-speaker chats only. User/assistant transcripts state dates in session
-        // metadata, not in the turn, so a temporal/spatial surface form is not the answer form.
+        // v2: named-speaker chats only.
         let named = turns.iter().any(|&m| {
             let sp = ix.turns[m].speaker.as_str();
             !sp.is_empty() && sp != "user" && sp != "assistant"
@@ -157,10 +136,7 @@ pub(in crate::retrieval) fn apply_c2_tap_form_precedence(
 /// Near-tie band (share of slot 1's scene score) inside which the identification key decides.
 pub(in crate::retrieval) const C2_KEY_TIE: f32 = 0.03;
 
-/// Dichotomous identification key (Lamarck 1778): split the remaining candidates on the single
-/// most decisive character. When slots 1 and 2 are within 3% on scene score, the query term
-/// with the highest turn-own IDF that exactly one of them attests decides: its holder takes
-/// slot 1. Deterministic (IDF desc, term id asc). Runs before RSB.
+/// Dichotomous identification key (Lamarck 1778): split the remaining candidates on the single most decisive character.
 pub(in crate::retrieval) fn apply_c2_dichotomous_key(
     ix: &Index,
     plan: &QueryPlan,
@@ -213,8 +189,7 @@ pub(in crate::retrieval) fn apply_c2_dichotomous_key(
 
 /// Near-tie band for the Mimamsa precedence order (share of slot 1's scene score).
 pub(in crate::retrieval) const C2_MIMAMSA_BAND: f32 = 0.10;
-/// Mimamsa viniyoga precedence key, two strongest means: sruti (focal query terms the turn
-/// states) then linga (focal query terms it carries as named entities).
+/// Mimamsa viniyoga precedence key, two strongest means: sruti (focal query terms the turn states) then linga (focal query terms it carries as named entities).
 pub(in crate::retrieval) fn c2_mimamsa_key(ix: &Index, plan: &QueryPlan, ti: usize) -> (u16, u16) {
     let t = &ix.turns[ti];
     let sruti = plan
@@ -230,12 +205,7 @@ pub(in crate::retrieval) fn c2_mimamsa_key(ix: &Index, plan: &QueryPlan, ti: usi
     (sruti, linga)
 }
 
-/// Mimamsa viniyoga hierarchy (Jaimini 3.3.14): direct statement beats indicatory mark, which
-/// beats syntactic connection, then position; a weaker means never overrules a stronger one.
-/// In named-speaker chats, among slot 1 and its same-session same-speaker top-5 rivals within
-/// 10% of its scene score, a strictly stronger (sruti, linga) key takes slot 1; weaker means
-/// (connection, position) are left to the scored order. Top-5 membership never changes.
-/// Runs before RSB.
+/// Mimamsa viniyoga hierarchy (Jaimini 3.3.14): direct statement beats indicatory mark, which beats syntactic connection, then position; a weaker means never overrules a stronger one.
 pub(in crate::retrieval) fn apply_c2_mimamsa_seat(
     ix: &Index,
     plan: &QueryPlan,

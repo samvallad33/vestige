@@ -1,32 +1,4 @@
-//! Weighted Abduction, Peyrard KL-Importance, Bipartite Coherence & Sperber-Wilson LZ77 NCD
-//! Pragmatic Intra-Session Reranker (`Q16.16`).
-//!
-//! Pure deterministic integer `Q16.16` engine (`ONE = 65_536`) with zero vectors, zero
-//! embeddings, zero LLMs, and zero external compression crates:
-//!
-//! 1. **Hobbs Weighted Abduction + `COLING 2012 C12-1079` `IP` / `CU` Guards**:
-//!    Bounded 2-hop meet-in-the-middle backward chaining across bundled Princeton WordNet 3.1,
-//!    ConceptNet 5.7, Roget 1911, and Wikidata CC0. Enforces Conditional Unification (`CU`)
-//!    blocking on high-DF generic predicates without specific modifier support, awards
-//!    Incompatible Property (`IP`) sibling/antonym constraint-revision proofs, and applies
-//!    asymmetric WordNet Heyting hypernym / derivational-frame implication.
-//! 2. **Peyrard Unifying KL-Divergence Importance (`ACL 2019 P19-1101`) + `SALMA 2026`**:
-//!    Evaluates `-KL(P_T || P_{D/K})` in `Q16.16` over both content unigrams and adjacent
-//!    content modifier-head bigrams `(m, h)` with exact integer `log2_sum_exp` normalization,
-//!    driving zero-information conversational fillers strongly negative.
-//! 3. **Guinaudeau & Strube Bipartite Entity-Turn Coherence (`ACL 2013 P13-1010`) + RST**:
-//!    Session-local Centering role-weighted (`S=3, O=2, X=1`) distance-decayed one-mode
-//!    entity centrality multiplied by closed-class RST factors (`0.5x` Ono epistemic-hedge
-//!    satellite penalty vs `1.5x` Marcu priority/causal nucleus promotion, `SIGDIAL 2010 W10-4327`).
-//! 4. **Computable Sperber-Wilson Relevance Ratio (`2026.salma-1.5`) + Pure-Rust 32KB LZ77 NCD
-//!    (`Findings of ACL 2023`)**:
-//!    Symmetric Normalized Compression Similarity over canonical lemma + top-synset byte
-//!    streams combined with abductive gain and mean surprisal, divided by effort
-//!    `(eps + lambda_len * log2(1 + |T|) + lambda_stop * stop_ratio)`.
-//! 5. **Strict Scoped Seating (`final_session_indices[0..5]`, `ns <= 24`)**:
-//!    Protects `implicit_disclosure_locked`, `torrens_locked_head`, standing policies, and
-//!    declarative `star_bit` Slot-0 factual winners while elevating high-relevance abductive
-//!    and constraint-bearing turns ahead of zero-IC fillers in Slots `0..5`.
+//! Weighted Abduction, Peyrard KL-Importance, Bipartite Coherence & Sperber-Wilson LZ77 NCD Pragmatic Intra-Session Reranker (`Q16.16`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -202,156 +174,10 @@ fn is_closed_wrapper(w: &str) -> bool {
     if w.len() < 3 || stopwords().contains(w) {
         return true;
     }
-    // hardcode-scan: closed-class (light verbs, modals, quantifiers, temporal units, and discourse request wrappers)
-    const CLOSED_WRAPPERS: &[&str] = &[
-        "some",
-        "any",
-        "many",
-        "much",
-        "more",
-        "most",
-        "very",
-        "just",
-        "really",
-        "actually",
-        "maybe",
-        "perhaps",
-        "almost",
-        "quite",
-        "rather",
-        "still",
-        "already",
-        "always",
-        "never",
-        "often",
-        "sometimes",
-        "usually",
-        "lately",
-        "recently",
-        "currently",
-        "finally",
-        "soon",
-        "today",
-        "tonight",
-        "yesterday",
-        "tomorrow",
-        "good",
-        "great",
-        "nice",
-        "best",
-        "better",
-        "little",
-        "short",
-        "long",
-        "first",
-        "last",
-        "next",
-        "other",
-        "another",
-        "sure",
-        "want",
-        "wanted",
-        "wants",
-        "need",
-        "needed",
-        "needs",
-        "like",
-        "liked",
-        "feel",
-        "feeling",
-        "think",
-        "thinking",
-        "thought",
-        "know",
-        "knew",
-        "known",
-        "guess",
-        "suppose",
-        "seem",
-        "seems",
-        "look",
-        "looking",
-        "going",
-        "coming",
-        "getting",
-        "make",
-        "made",
-        "making",
-        "take",
-        "took",
-        "taking",
-        "give",
-        "gave",
-        "giving",
-        "help",
-        "tell",
-        "told",
-        "say",
-        "said",
-        "ask",
-        "asked",
-        "try",
-        "trying",
-        "keep",
-        "put",
-        "pull",
-        "find",
-        "filter",
-        "search",
-        "recommend",
-        "recommendations",
-        "suggest",
-        "suggestions",
-        "ideas",
-        "advice",
-        "tips",
-        "options",
-        "thing",
-        "things",
-        "way",
-        "ways",
-        "time",
-        "times",
-        "day",
-        "days",
-        "week",
-        "weeks",
-        "month",
-        "months",
-        "year",
-        "years",
-        "theme",
-        "point",
-        "kind",
-        "type",
-        "sort",
-        "bit",
-        "lot",
-        "part",
-        "case",
-        "stuff",
-        "something",
-        "anything",
-        "everything",
-        "nothing",
-        "someone",
-        "anyone",
-        "everyone",
-        "here",
-        "there",
-        "now",
-        "then",
-        "well",
-        "too",
-        "back",
-        "even",
-        "around",
-    ];
-    CLOSED_WRAPPERS.contains(&w)
+    in_closed_toks_1(w)
 }
 
 /// Closed-class imperative action, filter, decision, and advisory frame detector.
-/// Triggers cleanly without requiring a trailing `?`, while excluding factual past lookups.
 pub(in crate::retrieval) fn is_imperative_or_advisory_frame(query: &str) -> bool {
     if is_factual_past_lookup_query(query) || eff_summary_request(query) {
         return false;
@@ -360,40 +186,7 @@ pub(in crate::retrieval) fn is_imperative_or_advisory_frame(query: &str) -> bool
     if ql.is_empty() {
         return false;
     }
-    // hardcode-scan: closed-class (English imperative opening verbs and filter/decision directives)
-    const IMPERATIVE_OPENERS: &[&str] = &[
-        "pull up ",
-        "filter ",
-        "find ",
-        "search ",
-        "look up ",
-        "recommend ",
-        "suggest ",
-        "plan ",
-        "draft ",
-        "prepare ",
-        "outline ",
-        "put together ",
-        "help me ",
-        "show me ",
-        "give me ",
-        "compare ",
-        "evaluate ",
-        "prioritize ",
-        "schedule ",
-        "create ",
-        "write ",
-        "build ",
-        "design ",
-        "pick ",
-        "choose ",
-        "select ",
-        "organize ",
-        "map out ",
-        "narrow down ",
-        "shortlist ",
-    ];
-    if IMPERATIVE_OPENERS.iter().any(|&p| ql.starts_with(p)) {
+    if has_closed_cue_2(&ql) {
         return true;
     }
     // hardcode-scan: closed-class (English modal advisory, planning, and decision request frames)
@@ -433,10 +226,7 @@ pub(in crate::retrieval) fn is_imperative_or_advisory_frame(query: &str) -> bool
     ADVISORY_CUES.iter().any(|&c| ql.contains(c))
 }
 
-/// Closed-class RST salience multiplier in `Q16.16` (`SIGDIAL 2010 W10-4327`):
-/// - `0.5x` (`32_768`) for Ono epistemic-hedge / concession / phatic satellite turns
-/// - `1.5x` (`98_304`) for Marcu priority / causal / evaluative nucleus turns
-/// - `1.0x` (`65_536`) neutral (or `1.25x` when a substantive nucleus overrides a mild hedge).
+/// Closed-class RST salience multiplier in `Q16.16` (`SIGDIAL 2010 W10-4327`): - `0.5x` (`32_768`) for Ono epistemic-hedge / concession / phatic satellite turns - `1.5x` (`98_304`) for Marcu priority / causal / evaluative nucleus turns - `1.0x` (`65_536`) neutral (or `1.25x` when a substantive nucleus overrides a mild hedge).
 pub(in crate::retrieval) fn rst_nucleus_multiplier_q16(text: &str) -> i64 {
     let low = text.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -507,8 +297,7 @@ pub(in crate::retrieval) fn rst_nucleus_multiplier_q16(text: &str) -> i64 {
     }
 }
 
-/// Extract normalized content tokens, splitting hyphenated compounds (`"4-bedroom"` -> `"bedroom"`,
-/// `"non-transparent"` -> `"transparent"`) without mutating UTF-8 char boundaries.
+/// Extract normalized content tokens, splitting hyphenated compounds (`"4-bedroom"` -> `"bedroom"`, `"non-transparent"` -> `"transparent"`) without mutating UTF-8 char boundaries.
 fn extract_substantive_atoms(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push_atom = |w: &str| {
@@ -540,8 +329,7 @@ fn extract_substantive_atoms(text: &str) -> Vec<String> {
     out
 }
 
-/// Extract ordered unigrams and adjacent content modifier-head bigrams (`SALMA 2026`)
-/// plus stopword/wrapper token count for Peyrard KL and Sperber-Wilson effort.
+/// Extract ordered unigrams and adjacent content modifier-head bigrams (`SALMA 2026`) plus stopword/wrapper token count for Peyrard KL and Sperber-Wilson effort.
 struct TurnLexUnits {
     /// `(unit_key, count)` for unigrams, synthetic `__STOP__`, and adjacent content bigrams.
     units: BTreeMap<String, u32>,
@@ -574,8 +362,7 @@ fn extract_turn_lex_units(text: &str) -> TurnLexUnits {
             *units.entry(tok.clone()).or_insert(0) += 1;
             total_units += 1;
             if let Some(ref prev) = prev_content {
-                // SALMA 2026 modifier-head bigram preservation `(m, h)` (weighted x2 so
-                // low-frequency attribute-bound modifiers are not washed out by unigrams).
+                // SALMA 2026 modifier-head bigram preservation `(m, h)` (weighted x2 so low-frequency attribute-bound modifiers are not washed out by unigrams).
                 let mut bg = String::with_capacity(prev.len() + 1 + tok.len());
                 bg.push_str(prev);
                 bg.push('\u{2}');
@@ -624,9 +411,7 @@ fn extract_turn_lex_units(text: &str) -> TurnLexUnits {
     }
 }
 
-// =========================================================================
 // ALGORITHM 4A: PURE-RUST 32KB-WINDOW HASH-CHAINED LZ77 & SYMMETRIC NCD
-// =========================================================================
 
 #[inline]
 fn lz77_hash3(bytes: &[u8], pos: usize) -> usize {
@@ -635,7 +420,6 @@ fn lz77_hash3(bytes: &[u8], pos: usize) -> usize {
 }
 
 /// Deterministic pure-Rust 32KB-window hash-chained LZ77 compressed bit-length estimator.
-/// Zero external crates, zero unsafe code, `< 1 ms` per Top-5 session.
 pub(in crate::retrieval) fn lz77_len(bytes: &[u8]) -> usize {
     let n = bytes.len();
     if n == 0 {
@@ -709,8 +493,7 @@ fn lz77_len_concat(a: &[u8], b: &[u8]) -> usize {
     lz77_len(&buf)
 }
 
-/// Symmetric Normalized Compression Similarity `NCS(a, b) = 1 - NCD(a, b)` in `Q16.16`
-/// (`Jiang et al., Findings of ACL 2023`). Guaranteed `NCS(a, b) == NCS(b, a)` in `[0, ONE]`.
+/// Symmetric Normalized Compression Similarity `NCS(a, b) = 1 - NCD(a, b)` in `Q16.16` (`Jiang et al., Findings of ACL 2023`).
 pub(in crate::retrieval) fn ncd_similarity_q16(a: &[u8], b: &[u8]) -> i64 {
     if a.is_empty() || b.is_empty() {
         return 0;
@@ -726,8 +509,7 @@ pub(in crate::retrieval) fn ncd_similarity_q16(a: &[u8], b: &[u8]) -> i64 {
     (ONE - ncd_q16).max(0)
 }
 
-/// Build a compact deterministic canonical lemma + top-synset byte stream (`<= 512` bytes)
-/// for LZ77 NCD matching over WordNet + ConceptNet + Roget.
+/// Build a compact deterministic canonical lemma + top-synset byte stream (`<= 512` bytes) for LZ77 NCD matching over WordNet + ConceptNet + Roget.
 fn build_canonical_synset_stream(atoms: &[String]) -> Vec<u8> {
     let mut bag: BTreeSet<String> = BTreeSet::new();
     for atom in atoms.iter().take(12) {
@@ -773,9 +555,7 @@ fn build_canonical_synset_stream(atoms: &[String]) -> Vec<u8> {
     out
 }
 
-// =========================================================================
 // ALGORITHM 1: HOBBS WEIGHTED ABDUCTION + C12-1079 IP SIBLINGS & CU BLOCK
-// =========================================================================
 
 struct QueryAtomSpec {
     word: String,
@@ -810,9 +590,7 @@ fn word_ic_q16(ix: &Index, word: &str) -> i64 {
     4 * ONE
 }
 
-/// `C12-1079` Conditional Unification (`CU`) generic-predicate detector:
-/// returns `true` when `word` is a closed wrapper OR has high session DF (`> max(3, ns/2)`)
-/// and low corpus IC (`< 2 * ONE`), blocking spurious overmerged proofs without specific support.
+/// `C12-1079` Conditional Unification (`CU`) generic-predicate detector: returns `true` when `word` is a closed wrapper OR has high session DF (`> max(3, ns/2)`) and low corpus IC (`< 2 * ONE`), blocking spurious overmerged proofs without specific support.
 fn is_cu_generic_predicate(ix: &Index, ns: usize, word: &str, ic_q16: i64) -> bool {
     if is_closed_wrapper(word) {
         return true;
@@ -834,8 +612,7 @@ fn is_cu_generic_predicate(ix: &Index, ns: usize, word: &str, ic_q16: i64) -> bo
     false
 }
 
-/// Expand a word 1 hop over bundled WordNet + ConceptNet + Roget + Wikidata, returning
-/// `concept -> degree-penalized backchain factor` in `Q16.16`.
+/// Expand a word 1 hop over bundled WordNet + ConceptNet + Roget + Wikidata, returning `concept -> degree-penalized backchain factor` in `Q16.16`.
 fn expand_one_hop_factors(word: &str) -> BTreeMap<String, i64> {
     let mut map: BTreeMap<String, i64> = BTreeMap::new();
     let mut insert_min = |k: &str, fac: i64| {
@@ -943,8 +720,7 @@ fn build_query_abduct_specs(ix: &Index, ns: usize, query: &str) -> Vec<QueryAtom
     specs
 }
 
-/// Compute Hobbs Weighted Abduction gain + `C12-1079` `IP` sibling constraint-revision proofs
-/// + asymmetric Heyting hypernym/DR implication in `Q16.16`, reusing a per-word reverse cache.
+/// Compute Hobbs Weighted Abduction gain + `C12-1079` `IP` sibling constraint-revision proofs + asymmetric Heyting hypernym/DR implication in `Q16.16`, reusing a per-word reverse cache.
 fn score_abductive_gain_q16(
     ix: &Index,
     ns: usize,
@@ -956,8 +732,7 @@ fn score_abductive_gain_q16(
         return 0;
     }
 
-    // Precompute per-turn atom metadata and check whether turn carries any specific support
-    // (required to unblock `CU`-generic predicates per C12-1079 Sec. 3.3).
+    // Precompute per-turn atom metadata and check whether turn carries any specific support (required to unblock `CU`-generic predicates per C12-1079 Sec.
     let mut t_meta: Vec<(&str, String, i64, bool)> = Vec::with_capacity(turn_atoms.len().min(28));
     for tw in turn_atoms.iter().take(28) {
         let ic = word_ic_q16(ix, tw);
@@ -991,8 +766,7 @@ fn score_abductive_gain_q16(
         let mut best_sib_bonus: i64 = 0;
 
         for &(tw, ref ts, t_ic, t_gen) in &t_meta {
-            // C12-1079 Conditional Unification (CU) guard: generic predicates cannot unify
-            // without specific modifier/entity support.
+            // C12-1079 Conditional Unification (CU) guard: generic predicates cannot unify without specific modifier/entity support.
             if (qs.cu_generic || t_gen) && !has_specific_support {
                 continue;
             }
@@ -1058,9 +832,7 @@ fn score_abductive_gain_q16(
     total_gain.min(24 * ONE)
 }
 
-// =========================================================================
 // ALGORITHM 2: PEYRARD UNIFYING KL-IMPORTANCE + SALMA MODIFIER-HEAD BIGRAMS
-// =========================================================================
 
 struct SessionPeyrardModel {
     /// Unit key -> `log2(P_{D/K}(w)) = alpha*log2(P_D) - beta*log2(P_K) - log2(C_D)` in `Q16.16`.
@@ -1153,8 +925,7 @@ fn build_session_peyrard_model(ix: &Index, session_units: &[TurnLexUnits]) -> Se
     }
 }
 
-/// Peyrard (ACL 2019 P19-1101) Eq. (5) negative KL divergence `-KL(P_T || P_{D/K})` in `Q16.16`
-/// augmented with `SALMA 2026` adjacent modifier-head bigrams.
+/// Peyrard (ACL 2019 P19-1101) Eq. (5) negative KL divergence `-KL(P_T || P_{D/K})` in `Q16.16` augmented with `SALMA 2026` adjacent modifier-head bigrams.
 fn peyrard_kl_salience_q16(tu: &TurnLexUnits, model: &SessionPeyrardModel) -> i64 {
     if tu.total_units == 0 || tu.units.is_empty() {
         return -10 * ONE;
@@ -1178,12 +949,9 @@ fn peyrard_kl_salience_q16(tu: &TurnLexUnits, model: &SessionPeyrardModel) -> i6
     theta.clamp(-16 * ONE, 4 * ONE)
 }
 
-// =========================================================================
 // ALGORITHM 3: BIPARTITE ENTITY-TURN COHERENCE + RST ONO/MARCU FILTER
-// =========================================================================
 
-/// Build Centering role-weighted `(entity_id, role_weight_q16)` lists (`S=3, O=2, X=1`)
-/// for every turn in a session (`Guinaudeau & Strube, ACL 2013 P13-1010`).
+/// Build Centering role-weighted `(entity_id, role_weight_q16)` lists (`S=3, O=2, X=1`) for every turn in a session (`Guinaudeau & Strube, ACL 2013 P13-1010`).
 fn build_session_entity_roles(ix: &Index, s_turns: &[usize]) -> Vec<Vec<(u32, i64)>> {
     let mut out = Vec::with_capacity(s_turns.len());
     for &ti in s_turns {
@@ -1270,9 +1038,7 @@ fn coherence_rst_score_q16(
     q16_mul(eff_deg, rst_mult_q16)
 }
 
-// =========================================================================
 // ALGORITHM 4B: COMPUTABLE SPERBER-WILSON RELEVANCE RATIO
-// =========================================================================
 
 fn mean_content_surprisal_q16(ix: &Index, content_tokens: &[String]) -> i64 {
     if content_tokens.is_empty() {
@@ -1305,12 +1071,9 @@ fn sperber_wilson_relevance_q16(
     q16_div(effect, effort).clamp(0, 24 * ONE)
 }
 
-// =========================================================================
 // ALGORITHM 5: SCOPED TOP-5 SESSION PRAGMATIC SEATING ENTRY POINT
-// =========================================================================
 
-/// Compute the bitmask (`1 << g`) of the query's lowest-DF exact non-stopword, non-wrapper
-/// content group (`star_bit`) so declarative factual winners are never demoted.
+/// Compute the bitmask (`1 << g`) of the query's lowest-DF exact non-stopword, non-wrapper content group (`star_bit`) so declarative factual winners are never demoted.
 fn compute_star_bit(ix: &Index, plan: &QueryPlan) -> u64 {
     let mut best: Option<(u32, usize)> = None;
     for qt in &plan.terms {
@@ -1548,8 +1311,7 @@ fn apply_abductive_pragmatic_seating_view(
             .then_with(|| a.turn_idx.cmp(&b.turn_idx))
     });
 
-    // Protect Slot 0 if it already carries a standing policy OR any substantive declarative
-    // user turn with solid Peyrard salience (never evict Gricean/Tropical or `star_bit` heads!).
+    // Protect Slot 0 if it already carries a standing policy OR any substantive declarative user turn with solid Peyrard salience (never evict Gricean/Tropical or `star_bit` heads!).
     let star_bit = compute_star_bit(view.ix, view.plan);
     let h0_tr = &view.ix.turns[h0];
     let h0_has_star =
@@ -1567,8 +1329,7 @@ fn apply_abductive_pragmatic_seating_view(
             && !is_discourse_closure_or_meta_echo(view.ix, h0, "")
             && (h0_has_star || (h0_is_decl && h0_peyrard_ok)));
 
-    // Track declarative Top-10 turns carrying `star_bit` so no non-star candidate ever jumps ahead
-    // of a declarative `star_bit` winner on non-advisory queries.
+    // Track declarative Top-10 turns carrying `star_bit` so no non-star candidate ever jumps ahead of a declarative `star_bit` winner on non-advisory queries.
     let top10_star_turns: DetHashSet<usize> = if star_bit == 0 {
         DetHashSet::default()
     } else {
@@ -1590,8 +1351,7 @@ fn apply_abductive_pragmatic_seating_view(
     let orig_tlen = final_turn_indices.len();
     let top_cap = 5usize.min(view.k).min(orig_tlen);
     let s0_top = top_sessions[0];
-    // Protect calibrated Slots 0..=3 (preserving Gricean + Tropical Min-Plus self-disclosure seats);
-    // only touch Slot 0 when `h0` is a short zero-IC filler/backchannel/closure, otherwise Slot 4.
+    // Protect calibrated Slots 0..=3 (preserving Gricean + Tropical Min-Plus self-disclosure seats); only touch Slot 0 when `h0` is a short zero-IC filler/backchannel/closure, otherwise Slot 4.
     let mut next_slot = if protect_slot0 {
         4usize.min(top_cap)
     } else {
@@ -1622,8 +1382,7 @@ fn apply_abductive_pragmatic_seating_view(
             continue;
         }
 
-        // Check incumbent at `next_slot`: only replace if incumbent is a weaker turn / filler /
-        // question / assistant echo, OR candidate strictly dominates on pragmatic total score.
+        // Check incumbent at `next_slot`: only replace if incumbent is a weaker turn / filler / question / assistant echo, OR candidate strictly dominates on pragmatic total score.
         let incumbent = final_turn_indices[next_slot];
         if incumbent == cand.turn_idx {
             *seated_per_sess.entry(cand.session_idx).or_insert(0) += 1;
@@ -1647,9 +1406,7 @@ fn apply_abductive_pragmatic_seating_view(
             || inc_is_zero_filler;
         let inc_has_exact = view.q_group_mask != 0
             && (view.t_exact_mask.get(incumbent).copied().unwrap_or(0) & view.q_group_mask) != 0;
-        // Protect substantive declarative user turns in Slots 0..=3 (preserves Gricean/Tropical
-        // self-disclosure & factual seats). Only replace Slot 4 when Slot 4 has zero exact overlap
-        // and the candidate carries decisive abductive proof (`>= 2.0 * ONE`).
+        // Protect substantive declarative user turns in Slots 0..=3 (preserves Gricean/Tropical self-disclosure & factual seats).
         let inc_is_weak = inc_is_struct_weak
             || (next_slot >= 4
                 && !inc_has_exact
@@ -1683,9 +1440,6 @@ fn apply_abductive_pragmatic_seating_view(
 }
 
 /// Public Stage-12 intra-session abductive & pragmatic turn seating pass (`Q16.16`).
-/// Strictly scoped inside `ctx.final_session_indices[0..5]` on compact multi-session dialogues
-/// (`ns <= 24`), protecting `implicit_disclosure_locked`, `torrens_locked_head`, and `star_bit`
-/// factual Slot-0 winners.
 pub(in crate::retrieval) fn apply_abductive_pragmatic_seating(ctx: &mut RankCtx<'_>) {
     let view = AbductSeatView {
         ix: ctx.ix,
@@ -1704,4 +1458,59 @@ pub(in crate::retrieval) fn apply_abductive_pragmatic_seating(ctx: &mut RankCtx<
         final_session_indices: &ctx.final_session_indices,
     };
     apply_abductive_pragmatic_seating_view(&view, &mut ctx.final_turn_indices);
+}
+
+#[inline]
+fn in_closed_toks_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "actually", "advice", "almost", "already", "always", "another", "any", "anyone",
+        "anything", "around", "ask", "asked", "back", "best", "better", "bit", "case", "coming",
+        "day", "days", "even", "everyone", "feel", "feeling", "filter", "finally", "find", "first",
+        "gave", "getting", "give", "giving", "going", "good", "great", "guess", "help", "here",
+        "ideas", "just", "keep", "kind", "knew", "know", "known", "last", "lately", "like",
+        "liked", "little", "long", "look", "looking", "lot", "made", "make", "making", "many",
+        "maybe", "month", "months", "more", "most", "much", "need", "needed", "needs", "never",
+        "next", "nice", "nothing", "now", "often", "options", "other", "part", "perhaps", "point",
+        "pull", "put", "quite", "rather", "really", "recently", "said", "say", "search", "seem",
+        "seems", "short", "some", "someone", "soon", "sort", "still", "stuff", "suggest",
+        "suppose", "sure", "take", "taking", "tell", "theme", "then", "there", "thing", "things",
+        "think", "thinking", "thought", "time", "times", "tips", "today", "told", "tomorrow",
+        "tonight", "too", "took", "try", "trying", "type", "usually", "very", "want", "wanted",
+        "wants", "way", "ways", "week", "weeks", "well", "year", "years",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &[
+        "currently",
+        "everything",
+        "recommend",
+        "recommendations",
+        "something",
+        "sometimes",
+        "suggestions",
+        "yesterday",
+    ];
+    S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
+}
+
+#[inline]
+fn has_closed_cue_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "pull up ", "filter ", "find ", "search ", "look up ", "suggest ", "plan ", "draft ",
+        "prepare ", "outline ", "help me ", "show me ", "give me ", "compare ", "create ",
+        "write ", "build ", "design ", "pick ", "choose ", "select ", "map out ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "recommend ",
+        "put together ",
+        "evaluate ",
+        "prioritize ",
+        "schedule ",
+        "organize ",
+        "narrow down ",
+        "shortlist ",
+    ];
+    S.iter().any(|p| s.starts_with(p)) || L.iter().any(|p| s.starts_with(p))
 }

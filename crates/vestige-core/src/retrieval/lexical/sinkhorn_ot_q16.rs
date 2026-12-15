@@ -1,11 +1,4 @@
 //! Discrete Sinkhorn-Knopp Optimal Transport over Pinned Lexical/Graph Ground Metric (Q16.16).
-//!
-//! Inspired by Sinkhorn Associative Memory / Optimal Transport (`2603.20656`, Mar 2026) and
-//! GeoRAG multi-demand coverage (`2606.29328`, Jun 2026).
-//! Runs 4 pure-integer Q16 Sinkhorn scaling iterations over the small `(m x n)` discrete kernel
-//! `K_{ab}` linking query content tokens `q_a` to candidate turn tokens `d_b` via exact match,
-//! WordNet Heyting implication, and shared WordNet ancestor synsets — rewarding turns that
-//! holistically transport ALL query demand instead of repeating one surface token.
 
 use crate::retrieval::{Index, is_content, raw_tokens};
 use std::collections::BTreeSet;
@@ -89,8 +82,7 @@ impl SinkhornQuery {
         }
     }
 
-    /// Compute Q16 discrete Sinkhorn Optimal Transport alignment score `in [0, Q16_ONE]`
-    /// between `self` and turn `ti`.
+    /// Compute Q16 discrete Sinkhorn Optimal Transport alignment score `in [0, Q16_ONE]` between `self` and turn `ti`.
     pub(in crate::retrieval) fn score_turn_q16(&self, ix: &Index, ti: usize) -> u64 {
         let m = self.words.len();
         if m == 0 || ti >= ix.turns.len() {

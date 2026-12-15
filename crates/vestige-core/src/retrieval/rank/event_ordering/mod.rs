@@ -1,6 +1,4 @@
-//! Chronological event-ordering stack: Genette-Reichenbach Fabula Point Algebra,
-//! Vilain-Kautz / Verhagen transitive closure, Eades-Lin-Smyth `GreedyFAS`, and
-//! exact `5! = 120` Kendall `tau-b` minimum-violation linear extension.
+//! Chronological event-ordering stack: Genette-Reichenbach Fabula Point Algebra, Vilain-Kautz / Verhagen transitive closure, Eades-Lin-Smyth `GreedyFAS`, and exact `5! = 120` Kendall `tau-b` minimum-violation linear extension.
 
 pub(in crate::retrieval) mod chen_signature;
 pub(in crate::retrieval) mod topic_thread;
@@ -172,9 +170,7 @@ fn search_exact(
     }
 }
 
-/// Applies Vilain-Kautz / Verhagen transitive closure on high-confidence precedence arcs,
-/// strips any directed cycles via Eades-Lin-Smyth (1993) `GreedyFAS`, and solves exact
-/// `m! <= 120` Kendall `tau-b` minimum-violation ranking with deterministic ID tie-breaking.
+/// Applies Vilain-Kautz / Verhagen transitive closure on high-confidence precedence arcs, strips any directed cycles via Eades-Lin-Smyth (1993) `GreedyFAS`, and solves exact `m! <= 120` Kendall `tau-b` minimum-violation ranking with deterministic ID tie-breaking.
 #[allow(
     clippy::needless_range_loop,
     reason = "indexed 2D preference matrix closure loops cleanly over k_mid, i, j"
@@ -301,8 +297,6 @@ pub(in crate::retrieval) fn solve_fabula_fas_kendall_order(
 }
 
 /// Applies event-ordering passes after session late-sync and diversity coverage.
-/// Strictly gated to multi-event sequence queries; leaves `t_own`, `t_turn_raw`,
-/// and `final_turn_indices[0..5]` untouched.
 pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
     let total_m = ctx.final_session_indices.len().min(KENDALL_ORDER_WINDOW);
     if total_m < 2 {
@@ -327,12 +321,7 @@ pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
     let s_exact_mask = &ctx.s_exact_mask;
     let final_session_indices = &mut ctx.final_session_indices;
 
-    // Bysani (NAACL 2010) Query-Conditioned Future-Share + Concept Birth-Time Genesis Injection:
-    // On long multi-session dialogues (`ns >= 16`), late high-TF wrap-up sessions crowd out the
-    // earliest topical genesis sessions (`turns 4..32`). Compute each session's first-appearance
-    // birth mass over rare exact query terms (`1 <= df <= max(6, ns/3)`) weighted by
-    // `IC(t) * FutureShare(t, s)` in pure `Q16.16`, and promote up to 2 unseated early genesis
-    // sessions into Slots 3..4 (protecting Slots 0..2).
+    // Bysani (NAACL 2010) Query-Conditioned Future-Share + Concept Birth-Time Genesis Injection: On long multi-session dialogues (`ns >= 16`), late high-TF wrap-up sessions crowd out the earliest topical genesis sessions (`turns 4..32`).
     let ns_total = ix.session_turns.len();
     if is_multi_sess_summary
         && !ctx.has_named_speakers_eff
@@ -435,11 +424,7 @@ pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // Multi-session summarization (`eff_summary_request`): preserve Top-2 incumbent turns (both
-    // `field == 0` user and `field == 1` assistant summaries!), then compute First-Story Detection
-    // (FSD) Concept Birth-Time scores over Top-8 sessions (either role) and seat up to 3 unseated
-    // distinct-session genesis turns into Slots 2..4 while keeping all remaining incumbent turns
-    // up to `target_k` (zero Top-10 drop).
+    // Multi-session summarization (`eff_summary_request`): preserve Top-2 incumbent turns (both `field == 0` user and `field == 1` assistant summaries!), then compute First-Story Detection (FSD) Concept Birth-Time scores over Top-8 sessions (either role) and seat up to 3 unseated distinct-session genesis turns into Slots 2..4 while keeping all remaining incumbent turns up to `target_k` (zero Top-10 drop).
     if is_multi_sess_summary {
         use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
         let target_k = ctx.k.max(ctx.final_turn_indices.len()).max(5);
@@ -568,9 +553,7 @@ pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
         return;
     }
 
-    // Deep-Pool Top-12 Milestone Promotion (before Kendall-Tau sort):
-    // Inspect Ranks 6..12 and promote up to 2 `is_initiative` sessions from uncovered chronological
-    // quintiles scoring >= 70% of Rank 5 and sharing a topic/entity token (`df <= ns / 3`).
+    // Deep-Pool Top-12 Milestone Promotion (before Kendall-Tau sort): Inspect Ranks 6..12 and promote up to 2 `is_initiative` sessions from uncovered chronological quintiles scoring >= 70% of Rank 5 and sharing a topic/entity token (`df <= ns / 3`).
     let ns_total = ix.session_turns.len();
     if final_session_indices.len() >= 6 && ns_total >= 10 {
         let quintile_of = |si: usize| -> usize { ((si * 5) / ns_total).min(4) };
@@ -646,9 +629,7 @@ pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
         .collect();
     let q_prof = inspect_closed_class_tense_tokens(&q_toks);
 
-    // Zero-regression `sA1` shield: allow reordering `S[0]` when an earlier candidate in
-    // `1..total_m` covers `S[0]`'s exact query-group mask with >= 3/4 lexical score, OR on
-    // explicit closed-class sequence queries when an earlier candidate hits >= 1 group with >= 3/5 score.
+    // Zero-regression `sA1` shield: allow reordering `S[0]` when an earlier candidate in `1..total_m` covers `S[0]`'s exact query-group mask with >= 3/4 lexical score, OR on explicit closed-class sequence queries when an earlier candidate hits >= 1 group with >= 3/5 score.
     let s0 = final_session_indices[0];
     let s0_mask = s_exact_mask.get(s0).copied().unwrap_or(0);
     let s0_lex = ieee754_bits_to_q16(s_score.get(s0).map_or(0u32, |v| v.to_bits()));
@@ -845,9 +826,7 @@ pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
     merged_ord.extend(weak_tail);
     final_session_indices[start_idx..total_m].copy_from_slice(&merged_ord);
 
-    // Re-project `final_turn_indices` onto the Kendall-ordered milestone sessions on user/assistant
-    // multi-session streams so Turn @1 / @5 / @10 track the chronological session order 1-for-1
-    // (prioritizing each session's opening `field == 0` user initiative turn).
+    // Re-project `final_turn_indices` onto the Kendall-ordered milestone sessions on user/assistant multi-session streams so Turn @1 / @5 / @10 track the chronological session order 1-for-1 (prioritizing each session's opening `field == 0` user initiative turn).
     if !ctx.has_named_speakers_eff
         && !ctx.is_monologue_corpus
         && !crate::retrieval::eff_summary_request(query)
@@ -943,9 +922,7 @@ pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
             if !user_turns.is_empty() {
                 let open_u = user_turns[0];
                 let open_sc = ctx.t_scene.get(open_u).copied().unwrap_or(0.0);
-                // First-Story Opener Priority: on chronological event-ordering queries, a session's
-                // opening substantive user turn (`open_u`) introduces the milestone event, whereas
-                // mid-session `pos >= 2` turns are follow-up clarifications or sample excerpts.
+                // First-Story Opener Priority: on chronological event-ordering queries, a session's opening substantive user turn (`open_u`) introduces the milestone event, whereas mid-session `pos >= 2` turns are follow-up clarifications or sample excerpts.
                 let chosen = if max_u_sc <= 0.0 || open_sc >= 0.15 * max_u_sc {
                     open_u
                 } else {

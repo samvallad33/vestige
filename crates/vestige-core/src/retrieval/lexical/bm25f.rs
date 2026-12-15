@@ -2,18 +2,14 @@
 
 use crate::retrieval::*;
 
-// =========================================================================
 // SCORING
-// =========================================================================
 
 pub(in crate::retrieval) struct Fields {
     pub(in crate::retrieval) w: [f32; 3],
     pub(in crate::retrieval) b: [f32; 3],
 }
 
-/// 3-Field BM25F (`user`, `assistant`, `blip_caption`) with IDF power law, IDF-weighted
-/// distinct-term coverage, and separate `(any_mask, exact_mask)` so 0.45 hypernym hits
-/// never poison submodular coverage masks (`covered_mask` / `covered_query_terms`).
+/// 3-Field BM25F (`user`, `assistant`, `blip_caption`) with IDF power law, IDF-weighted distinct-term coverage, and separate `(any_mask, exact_mask)` so 0.45 hypernym hits never poison submodular coverage masks (`covered_mask` / `covered_query_terms`).
 pub(in crate::retrieval) struct PreparedPlan {
     /// `Some(idf)` when `qt.id` exists in `st.df`, else `None`.
     pub(in crate::retrieval) term_idf: Vec<Option<f32>>,
@@ -172,9 +168,7 @@ pub(in crate::retrieval) fn named_partner(a: &str, b: &str) -> bool {
     !role(a) && !role(b) && a != b
 }
 
-/// Stratified Governing Channel (Satchel SCR 2026; Laird SOAR 2012; Forgy Rete 1982):
-/// Ranks active standing imperative policies into `RankResult.standing_rules` without
-/// consuming or distorting episodic `sessions` / `turns` slots.
+/// Stratified Governing Channel (Satchel SCR 2026; Laird SOAR 2012; Forgy Rete 1982): Ranks active standing imperative policies into `RankResult.standing_rules` without consuming or distorting episodic `sessions` / `turns` slots.
 pub(in crate::retrieval) fn rank_standing_rules(
     ix: &Index,
     q_text: &str,
@@ -190,9 +184,7 @@ pub(in crate::retrieval) fn rank_standing_rules(
     let it = eff_it;
     let multi_evidence = it.multi_hop || it.sniper_how_many || it.temporal || it.is_event_sequence;
 
-    // Precompute query words (combining `plan.groups` AND raw query content tokens so high-DF
-    // conversation-domain nouns stripped by `corpus_frame` still activate their conditioned
-    // standing rules!) + human-knowledge lexicon (WordNet 3.1 + Roget + ConceptNet) once per query.
+    // Precompute query words (combining `plan.groups` AND raw query content tokens so high-DF conversation-domain nouns stripped by `corpus_frame` still activate their conditioned standing rules!) + human-knowledge lexicon (WordNet 3.1 + Roget + ConceptNet) once per query.
     let mut q_words_owned: Vec<String> = Vec::with_capacity(plan.groups.len() + 8);
     let mut q_seen: DetHashSet<String> = DetHashSet::default();
     for w in &plan.groups {
@@ -263,9 +255,7 @@ pub(in crate::retrieval) fn rank_standing_rules(
             rst.len() >= 4 && q_lex_words.contains(&rst)
         }
     };
-    // Closed-class temporal WH / calendar-date query trigger ("When is/was...", "date of..."):
-    // asks for a calendar date/time, so standing rules carrying >= 2 closed-class
-    // calendar-unit tokens ("month", "day", "year") govern its formatting.
+    // Closed-class temporal WH / calendar-date query trigger ("When is/was...", "date of..."): asks for a calendar date/time, so standing rules carrying >= 2 closed-class calendar-unit tokens ("month", "day", "year") govern its formatting.
     let q_is_temporal_when = it.sniper_when
         || it.temporal
         || (!multi_evidence && q_words.iter().any(|&w| w == "date" || w == "dates"));
@@ -457,8 +447,6 @@ pub(in crate::retrieval) fn rank_standing_rules(
 }
 
 /// Closed-class universal spelling-typo check (restricted Damerau-Levenshtein <= 1 for len >= 5).
-/// Catches single adjacent transposition (`desing` <-> `design`) or single insertion/deletion
-/// (`editting` <-> `editing`) without any word list.
 pub(in crate::retrieval) fn damerau_levenshtein_le_1(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -506,9 +494,7 @@ pub(in crate::retrieval) fn damerau_levenshtein_le_1(a: &str, b: &str) -> bool {
     true
 }
 
-/// Does a single rule condition word `cw` match a query/context content word `qw`
-/// via exact equality, stem, derivational morphology, edit-distance <= 1, WordNet 1-hop /
-/// 2-hop hypernym, or ConceptNet 2-hop?
+/// Does a single rule condition word `cw` match a query/context content word `qw` via exact equality, stem, derivational morphology, edit-distance <= 1, WordNet 1-hop / 2-hop hypernym, or ConceptNet 2-hop?.
 pub(in crate::retrieval) fn rule_condition_word_matches(cw: &str, qw: &str) -> bool {
     fn derives(a: &str, b: &str) -> bool {
         let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
@@ -517,29 +503,7 @@ pub(in crate::retrieval) fn rule_condition_word_matches(cw: &str, qw: &str) -> b
         }
         long.strip_prefix(short).is_some_and(|rest| {
             // hardcode-scan: closed-class (English inflectional/derivational suffixes)
-            matches!(
-                rest,
-                "" | "s"
-                    | "es"
-                    | "ed"
-                    | "ing"
-                    | "er"
-                    | "ers"
-                    | "al"
-                    | "ally"
-                    | "ly"
-                    | "ment"
-                    | "ments"
-                    | "tion"
-                    | "tions"
-                    | "ation"
-                    | "ations"
-                    | "ion"
-                    | "ions"
-                    | "ism"
-                    | "ist"
-                    | "ists"
-            )
+            in_closed_set_1(rest)
         })
     }
     let morph_eq = |a: &str, b: &str| {
@@ -607,11 +571,7 @@ pub(in crate::retrieval) fn rule_condition_word_matches(cw: &str, qw: &str) -> b
     matched
 }
 
-/// Rule-condition gate: does this standing rule's own "when I ask about X"
-/// condition match the query? Exact/stem id overlap with the query focal ids,
-/// a shared stem, edit-distance <= 1, WordNet/ConceptNet relation, or strict high-IC
-/// rule-turn binding (`>= 2` matched rare terms or single ultra-rare `df <= 3`, IC >= 5 bits).
-/// Unconditional rules never match here.
+/// Rule-condition gate: does this standing rule's own "when I ask about X" condition match the query? Exact/stem id overlap with the query focal ids, a shared stem, edit-distance <= 1, WordNet/ConceptNet relation, or strict high-IC rule-turn binding (`>= 2` matched rare terms or single ultra-rare `df <= 3`, IC >= 5 bits).
 pub(in crate::retrieval) fn rule_condition_matches(
     ix: &Index,
     r: &StandingRule,
@@ -622,8 +582,7 @@ pub(in crate::retrieval) fn rule_condition_matches(
     use crate::retrieval::seating::standing_constraint_q16::score_standing_constraint_q16;
     use std::collections::{BTreeMap, BTreeSet};
 
-    // Two or more rare elicitation-context hits (rule scope enriched from the
-    // turns around the rule) are as specific as a condition match.
+    // Two or more rare elicitation-context hits (rule scope enriched from the turns around the rule) are as specific as a condition match.
     if r.scope
         .iter()
         .filter(|id| plan.focal_ids.contains(id))
@@ -633,10 +592,7 @@ pub(in crate::retrieval) fn rule_condition_matches(
         return true;
     }
 
-    // Strict Domain F high-IC binding on the rule turn's OWN content (including `<alpha><digit>`
-    // splits like `HTML5 -> html`), NEVER ambient surrounding-turn scope:
-    // requires either >= 2 matched rare query tokens (`df <= max(3, ns/8)`) OR total shared IC >= 5.0 bits
-    // (ultra-rare exact entity like `html` in a 100-session chat) so generic words never hijack.
+    // Strict Domain F high-IC binding on the rule turn's OWN content (including `<alpha><digit>` splits like `HTML5 -> html`), NEVER ambient surrounding-turn scope: requires either >= 2 matched rare query tokens (`df <= max(3, ns/8)`) OR total shared IC >= 5.0 bits (ultra-rare exact entity like `html` in a 100-session chat) so generic words never hijack.
     let ns = (ix.session_turns.len() as u32).max(1);
     let hi_df_cap = (ns / 8).clamp(2, 8);
     let mut q_hi_ic: BTreeMap<u32, u64> = BTreeMap::new();
@@ -786,10 +742,7 @@ pub(in crate::retrieval) fn carry_mode_is_parity() -> bool {
     })
 }
 
-// ---- moved verbatim from former `src/rungs.rs` (was `include!()`d into retrieval.rs) ----
-// crates/vestige-core/src/rungs.rs
-// Included inside `crates/vestige-core/src/retrieval.rs` via `include!("rungs.rs");`
-// Active structural ranking refinements (Rungs 1, 2, 4 + Step 3A Panini karaka / clean slots / AdjPartnerDiv).
+// ---- moved verbatim from former `src/rungs.rs` (was `include!()`d into retrieval.rs) ---- crates/vestige-core/src/rungs.rs Included inside `crates/vestige-core/src/retrieval.rs` via `include!("rungs.rs");` Active structural ranking refinements (Rungs 1, 2, 4 + Step 3A Panini karaka / clean slots / AdjPartnerDiv).
 
 #[inline]
 pub(in crate::retrieval) fn is_first_person_pronoun_cap(trimmed: &str) -> bool {
@@ -800,8 +753,7 @@ pub(in crate::retrieval) fn is_first_person_pronoun_cap(trimmed: &str) -> bool {
     matches!(norm.as_str(), "I" | "I'm" | "I've" | "I'll" | "I'd")
 }
 
-/// Counts non-sentence-initial capitalized proper nouns, digits, or quoted titles at ingest time
-/// so `--no-dump` (where `TurnIx.body` is empty) receives the exact same slot count as `--dump`.
+/// Counts non-sentence-initial capitalized proper nouns, digits, or quoted titles at ingest time so `--no-dump` (where `TurnIx.body` is empty) receives the exact same slot count as `--dump`.
 pub(in crate::retrieval) fn count_slot_entities_mode(
     prose: &str,
     exclude_first_person: bool,
@@ -829,4 +781,14 @@ pub(in crate::retrieval) fn count_slot_entities_mode(
         at_sent_start = raw_tok.ends_with('.') || raw_tok.ends_with('!') || raw_tok.ends_with('?');
     }
     slot_entities
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "", "al", "ally", "ation", "ations", "ed", "er", "ers", "es", "ing", "ion", "ions", "ism",
+        "ist", "ists", "ly", "ment", "ments", "s", "tion", "tions",
+    ];
+    S.binary_search(&k.as_ref()).is_ok()
 }

@@ -1,13 +1,10 @@
 //! Retroactive Salience Backfill: bounded hindsight over exact recorded identities.
-//!
-//! `causal_walk` remains the investigation tool. This planner reuses its recorded
-//! backward BFS, then considers direct exact-entity predecessors without declaring
-//! those co-mentions to be causes. Every score change has an admitted receipt.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
 use vestige_core::advanced::retroactive_backfill::{
     self, SalienceChange, SalienceMemory, plan_salience,
 };
@@ -25,17 +22,20 @@ fn backfill_watermarks() -> &'static BackfillWatermarkMap {
 }
 
 pub fn schema() -> Value {
-    json!({"type":"object","properties":{
-        "action":{"type":"string","enum":["run","undo","receipts"],"default":"run"},
-        "trigger_id":{"type":"string","description":"Exact newly saved memory id. failure_id is a legacy alias."},
-        "failure_id":{"type":"string"},
-        "receipt_id":{"type":"string","description":"Exact salience receipt for undo."},
-        "scope":{"type":"string","default":"user"},
-        "manual":{"type":"boolean","default":false},
-        "dry_run":{"type":"boolean","default":false,"description":"Preview only; append nothing, including no tool trace."},
-        "lookback_days":{"type":"integer","minimum":1,"maximum":365,"default":30},
-        "scan_limit":{"type":"integer","minimum":1,"maximum":500,"default":500}
-    }})
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["run", "undo", "receipts"], "default": "run"},
+            "trigger_id": {"type": "string", "description": "Exact newly saved memory id. failure_id is a legacy alias."},
+            "failure_id": {"type": "string"},
+            "receipt_id": {"type": "string", "description": "Exact salience receipt for undo."},
+            "scope": {"type": "string", "default": "user"},
+            "manual": {"type": "boolean", "default": false},
+            "dry_run": {"type": "boolean", "default": false, "description": "Preview only; append nothing, including no tool trace."},
+            "lookback_days": {"type": "integer", "minimum": 1, "maximum": 365, "default": 30},
+            "scan_limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 500}
+        }
+    })
 }
 
 #[derive(Default, Deserialize)]
@@ -51,7 +51,6 @@ struct Args {
     dry_run: bool,
     lookback_days: Option<i64>,
     scan_limit: Option<usize>,
-    // Old clients explicitly requested promote=false for a preview.
     promote: Option<bool>,
 }
 
@@ -60,9 +59,9 @@ pub fn looks_like_failure(node: &KnowledgeNode) -> bool {
 }
 
 pub(crate) fn autofire_enabled() -> bool {
-    !std::env::var("VESTIGE_BACKFILL_AUTOFIRE").is_ok_and(|value| {
+    !std::env::var("VESTIGE_BACKFILL_AUTOFIRE").is_ok_and(|v| {
         matches!(
-            value.trim().to_ascii_lowercase().as_str(),
+            v.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"
         )
     })
@@ -78,8 +77,6 @@ fn salience_view(node: &KnowledgeNode) -> SalienceMemory {
     }
 }
 
-/// Cheap mirror of the planner's trigger bounds, before graph/store scans.
-/// Retrieval indexing retains every original tag.
 pub(crate) fn salience_eligible(node: &KnowledgeNode) -> bool {
     let tags = retroactive_backfill::salience_metadata_tags(&node.tags);
     node.content.len() <= retroactive_backfill::MAX_SALIENCE_CONTENT_BYTES
@@ -87,12 +84,37 @@ pub(crate) fn salience_eligible(node: &KnowledgeNode) -> bool {
         && tags.iter().all(|tag| tag.len() <= 512)
 }
 
-fn preview(change: &SalienceChange) -> Value {
-    json!({"memory_id":change.memory_id,"trigger_id":change.trigger_id,
-        "shared_entity":change.shared_entity,"reason":change.reason,
-        "old_score":change.old_stability,"new_score":change.new_stability,
-        "direction":if change.new_stability > change.old_stability {"raise"} else {"lower"},
-        "receipt_id":Value::Null})
+fn preview(c: &SalienceChange) -> Value {
+    json!({
+        "memory_id": c.memory_id,
+        "trigger_id": c.trigger_id,
+        "shared_entity": c.shared_entity,
+        "reason": c.reason,
+        "old_score": c.old_stability,
+        "new_score": c.new_stability,
+        "direction": if c.new_stability > c.old_stability { "raise" } else { "lower" },
+        "receipt_id": Value::Null
+    })
+}
+
+fn empty_run_result(trigger_id: &str, scope: &str, dry_run: bool, reason: Option<&str>) -> Value {
+    let mut out = json!({
+        "trigger_id": trigger_id, "scope": scope, "dry_run": dry_run,
+        "changes": [], "changed": 0, "would_change": 0, "scanned": 0,
+        "truncated": false, "causality_verified": false,
+    });
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(r) = reason {
+            obj.insert("reason".to_string(), json!(r));
+        } else {
+            obj.insert("change_budget_reached".to_string(), json!(false));
+            obj.insert(
+                "ranking_signal".to_string(),
+                json!("bounded_salience_from_exact_shared_entities"),
+            );
+        }
+    }
+    out
 }
 
 fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<Value, String> {
@@ -113,39 +135,35 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
     let lookback = args.lookback_days.unwrap_or(30).clamp(1, 365);
     let manual_eligible = args.manual || looks_like_failure(&trigger);
     let dry_run = args.dry_run || args.promote == Some(false);
-    // Every save evaluates eligibility, but an ordinary unrelated save need
-    // not walk or clone the entire log merely to produce an empty plan.
+
     if !manual_eligible && !retroactive_backfill::has_salient_personal_attribute(&trigger.tags) {
-        return Ok(
-            json!({"trigger_id":trigger_id,"scope":scope,"dry_run":dry_run,
-            "changes":[],"changed":0,"would_change":0,"scanned":0,"truncated":false,
-            "reason":"no salient personal attribute or recorded failure","causality_verified":false}),
-        );
+        return Ok(empty_run_result(
+            trigger_id,
+            scope,
+            dry_run,
+            Some("no salient personal attribute or recorded failure"),
+        ));
     }
     if !salience_eligible(&trigger) {
-        return Ok(
-            json!({"trigger_id":trigger_id,"scope":scope,"dry_run":dry_run,
-            "changes":[],"changed":0,"would_change":0,"scanned":0,"truncated":false,
-            "reason":"trigger exceeds native salience bounds","causality_verified":false}),
-        );
+        return Ok(empty_run_result(
+            trigger_id,
+            scope,
+            dry_run,
+            Some("trigger exceeds native salience bounds"),
+        ));
     }
     let identities: HashSet<&str> = trigger
         .tags
         .iter()
         .map(String::as_str)
-        .filter(|tag| {
+        .filter(|t| {
             ["person:", "place:", "food:", "file:", "service:", "symbol:"]
                 .iter()
-                .any(|prefix| tag.starts_with(prefix))
+                .any(|p| t.starts_with(p))
         })
         .collect();
     if identities.is_empty() {
-        return Ok(
-            json!({"trigger_id":trigger_id,"scope":scope,"dry_run":dry_run,
-            "changes":[],"changed":0,"would_change":0,"scanned":0,"truncated":false,
-            "change_budget_reached":false,"causality_verified":false,
-            "ranking_signal":"bounded_salience_from_exact_shared_entities"}),
-        );
+        return Ok(empty_run_result(trigger_id, scope, dry_run, None));
     }
     let head_info = crate::strata_memory::read_store(storage, |store| {
         let head = store.log().head();
@@ -173,17 +191,26 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
             "ranking_signal": "bounded_salience_from_exact_shared_entities"
         }));
     }
-    let receipts = storage.salience_receipts().map_err(|e| e.to_string())?;
-    let used: HashSet<String> = receipts
+    let used: HashSet<String> = storage
+        .salience_receipts()
+        .map_err(|e| e.to_string())?
         .iter()
-        .filter(|row| row["trigger_id"] == trigger_id)
-        .filter_map(|row| row["memory_id"].as_str().map(str::to_owned))
+        .filter(|r| r.get("trigger_id").and_then(Value::as_str) == Some(trigger_id))
+        .filter_map(|r| {
+            r.get("memory_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .collect();
-    // The same BFS as causal_walk, including its one-touch and depth bounds.
     let walked: HashSet<String> =
         super::causal_walk::salience_candidate_ids(storage, scope, trigger_id, limit)?
             .into_iter()
             .collect();
+    let within_window = |node: &KnowledgeNode| {
+        let age = trigger.created_at.signed_duration_since(node.created_at);
+        age.num_milliseconds() > 0 && age.num_days() <= lookback
+    };
+
     // Deduplicate, sort deterministically, and truncate to `limit` (<= 500) BEFORE
     // issuing `storage.get_node` fetches to eliminate N+1 over-fetching.
     let (predecessors, truncated) = if let Some((candidate_ids, was_truncated)) =
@@ -221,11 +248,10 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
         }) {
         let mut nodes = Vec::with_capacity(candidate_ids.len());
         for id in candidate_ids {
-            if let Some(node) = storage.get_node(&id).map_err(|e| e.to_string())? {
-                let age = trigger.created_at.signed_duration_since(node.created_at);
-                if age.num_milliseconds() > 0 && age.num_days() <= lookback {
-                    nodes.push(node);
-                }
+            if let Some(node) = storage.get_node(&id).map_err(|e| e.to_string())?
+                && within_window(&node)
+            {
+                nodes.push(node);
             }
         }
         (nodes, was_truncated)
@@ -233,16 +259,11 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
         let mut all = storage
             .get_all_nodes_in_scope(scope, i32::MAX, 0)
             .map_err(|e| e.to_string())?;
-        all.retain(|node| {
-            let age = trigger.created_at.signed_duration_since(node.created_at);
-            node.id != trigger_id
-                && !used.contains(&node.id)
-                && age.num_milliseconds() > 0
-                && age.num_days() <= lookback
-                && node
-                    .tags
-                    .iter()
-                    .any(|tag| identities.contains(tag.as_str()))
+        all.retain(|n| {
+            n.id != trigger_id
+                && !used.contains(&n.id)
+                && within_window(n)
+                && n.tags.iter().any(|t| identities.contains(t.as_str()))
         });
         all.sort_by(|a, b| {
             walked
@@ -255,22 +276,15 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
         all.truncate(limit);
         (all, was_truncated)
     };
+
     let candidates: Vec<_> = predecessors.iter().map(salience_view).collect();
-    // Validate candidates independently: one malformed old record cannot
-    // silence valid neighbors. Consumed pairs were removed before this cap,
-    // so a resumed pass progresses instead of spending its budget on them.
     let trigger_view = salience_view(&trigger);
     let changes: Vec<_> = candidates
         .iter()
-        .flat_map(|candidate| {
-            plan_salience(
-                &trigger_view,
-                std::slice::from_ref(candidate),
-                manual_eligible,
-            )
-        })
+        .flat_map(|c| plan_salience(&trigger_view, std::slice::from_ref(c), manual_eligible))
         .take(retroactive_backfill::MAX_PLANNED_SALIENCE_CHANGES)
         .collect();
+
     let mut rows = Vec::new();
     for change in &changes {
         if dry_run {
@@ -290,18 +304,18 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
     {
         guard.insert(key, seq);
     }
-    Ok(
-        json!({"trigger_id":trigger_id,"scope":scope,"dry_run":dry_run,
-        "changes":rows,"changed":if dry_run {0} else {rows.len()},
-        "would_change":rows.len(),"scanned":candidates.len(),"truncated":truncated,
-        "watermark_seq":final_log_seq.or(current_log_seq),
-        "change_budget_reached":changes.len()==retroactive_backfill::MAX_PLANNED_SALIENCE_CHANGES,
-        "causality_verified":false,"ranking_signal":"bounded_salience_from_exact_shared_entities"}),
-    )
+    Ok(json!({
+        "trigger_id": trigger_id, "scope": scope, "dry_run": dry_run,
+        "changes": rows, "changed": if dry_run { 0 } else { rows.len() },
+        "would_change": rows.len(), "scanned": candidates.len(),
+        "truncated": truncated,
+        "watermark_seq": final_log_seq.or(current_log_seq),
+        "change_budget_reached": changes.len() == retroactive_backfill::MAX_PLANNED_SALIENCE_CHANGES,
+        "causality_verified": false,
+        "ranking_signal": "bounded_salience_from_exact_shared_entities"
+    }))
 }
 
-/// Central every-save/consolidation entry. Manual overrides ignore the optout;
-/// neither entry may override chronology, exact identity or stability bounds.
 pub(crate) fn autofire(storage: &Storage, trigger_id: &str, scope: &str) -> Result<(), String> {
     if !autofire_enabled() {
         return Ok(());
@@ -342,12 +356,12 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .filter(|r| {
-                    r["memory_id"]
-                        .as_str()
+                    r.get("memory_id")
+                        .and_then(Value::as_str)
                         .is_some_and(|id| storage.node_is_in_scope(id, scope).unwrap_or(false))
                 })
                 .collect();
-            Ok(json!({"scope":scope,"receipts":rows}))
+            Ok(json!({"scope": scope, "receipts": rows}))
         }
         "undo" => {
             let id = args
@@ -357,10 +371,11 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             let rows = storage.salience_receipts().map_err(|e| e.to_string())?;
             let receipt = rows
                 .iter()
-                .find(|r| r["receipt_id"] == id)
+                .find(|r| r.get("receipt_id").and_then(Value::as_str) == Some(id))
                 .ok_or("salience receipt not found")?;
-            let target = receipt["memory_id"]
-                .as_str()
+            let target = receipt
+                .get("memory_id")
+                .and_then(Value::as_str)
                 .ok_or("invalid receipt target")?;
             if !storage
                 .node_is_in_scope(target, scope)
@@ -369,7 +384,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 return Err("salience receipt is outside scope".into());
             }
             if args.dry_run {
-                return Ok(json!({"dry_run":true,"would_undo":receipt,"changed":0}));
+                return Ok(json!({"dry_run": true, "would_undo": receipt, "changed": 0}));
             }
             storage.undo_salience_change(id).map_err(|e| e.to_string())
         }

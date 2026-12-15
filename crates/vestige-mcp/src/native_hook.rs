@@ -1,11 +1,4 @@
 //! Unified native Rust hook dispatcher (`vestige hook dispatch <runtime> <event>`).
-//!
-//! Normalizes payloads across all 24 supported AI coding runtimes into one canonical
-//! representation, routes `PreToolUse` directly through [`crate::native_gate`] (`<1ms`,
-//! zero Python), automatically captures imperative mission contracts on `UserPromptSubmit`,
-//! verifies unfinished mission targets on `Stop` (blocking premature termination without
-//! relying on the agent to voluntarily register goals), and emits each host's exact wire
-//! JSON schema.
 
 use std::path::{Path, PathBuf};
 
@@ -23,7 +16,6 @@ use crate::native_gate::{
     try_consume_single_use_permit,
 };
 
-/// Canonical hook event kind normalized from any host dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum CanonicalEvent {
@@ -38,7 +30,6 @@ pub enum CanonicalEvent {
 }
 
 impl CanonicalEvent {
-    /// Normalize any host event string into a [`CanonicalEvent`].
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "sessionstart" | "session_start" | "session" | "agentspawn" | "taskstart" => {
@@ -81,12 +72,27 @@ impl CanonicalEvent {
     }
 }
 
-/// Output of a native hook dispatch, ready to print to stdout/stderr with `exit_code`.
 #[derive(Debug, Clone)]
 pub struct HookDispatchResult {
     pub stdout_json: Value,
     pub stderr_message: Option<String>,
     pub exit_code: i32,
+}
+
+fn ok_json(stdout_json: Value) -> HookDispatchResult {
+    HookDispatchResult {
+        stdout_json,
+        stderr_message: None,
+        exit_code: 0,
+    }
+}
+
+fn err_exit2(msg: String) -> HookDispatchResult {
+    HookDispatchResult {
+        stdout_json: json!({}),
+        stderr_message: Some(msg),
+        exit_code: 2,
+    }
 }
 
 fn missions_dir() -> PathBuf {
@@ -95,23 +101,21 @@ fn missions_dir() -> PathBuf {
     {
         return PathBuf::from(dir);
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".vestige").join("missions");
+    for key in ["HOME", "USERPROFILE"] {
+        if let Ok(base) = std::env::var(key)
+            && !base.trim().is_empty()
+        {
+            return PathBuf::from(base).join(".vestige").join("missions");
+        }
     }
-    if let Ok(profile) = std::env::var("USERPROFILE")
-        && !profile.trim().is_empty()
-    {
-        return PathBuf::from(profile).join(".vestige").join("missions");
-    }
-    if let Some(base) = directories::UserDirs::new() {
-        return base.home_dir().join(".vestige").join("missions");
-    }
-    PathBuf::from(".vestige").join("missions")
+    directories::UserDirs::new()
+        .map_or_else(
+            || PathBuf::from(".vestige"),
+            |u| u.home_dir().join(".vestige"),
+        )
+        .join("missions")
 }
 
-/// Automatically capture an imperative mission contract from `UserPromptSubmit` into `dir`.
 pub fn capture_mission_from_prompt(
     dir: &Path,
     session_id: &str,
@@ -127,8 +131,6 @@ pub fn capture_mission_from_prompt(
     )
 }
 
-/// Format a [`GuardEvalVerdict`] and optional context into the exact JSON schema
-/// expected by `runtime` for `event`.
 pub fn format_host_response(
     runtime: &str,
     event: CanonicalEvent,
@@ -139,271 +141,114 @@ pub fn format_host_response(
     let is_denied = verdict.is_some_and(|v| v.decision == GuardDecision::Deny);
     let reason = verdict.map_or("", |v| v.reason.as_str());
     let rule = verdict.and_then(|v| v.rule_id.as_deref()).unwrap_or("GATE");
+    let ctx = additional_context.filter(|c| !c.is_empty());
 
-    // Stop event block format across hosts.
     if event == CanonicalEvent::Stop && is_denied {
         let stop_msg = format!("Vestige mission ({rule}): {reason}");
-        if rt == "antigravity" || rt == "gemini" || rt == "gemini-cli" {
-            return HookDispatchResult {
-                stdout_json: json!({
-                    "decision": "deny",
-                    "reason": stop_msg,
-                }),
-                stderr_message: None,
-                exit_code: 0,
-            };
+        return match rt.as_str() {
+            "antigravity" | "gemini" | "gemini-cli" => {
+                ok_json(json!({ "decision": "deny", "reason": stop_msg }))
+            }
+            "cursor" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp" => {
+                ok_json(json!({ "followup_message": stop_msg }))
+            }
+            "copilot" => ok_json(json!({
+                "permissionDecision": "deny",
+                "permissionDecisionReason": stop_msg,
+            })),
+            "cline" => ok_json(json!({ "cancel": true, "errorMessage": stop_msg })),
+            "windsurf" | "kiro" | "amazon-q" | "goose" | "crush" => err_exit2(stop_msg),
+            _ => ok_json(json!({ "decision": "block", "reason": stop_msg })),
+        };
+    }
+
+    let gate_msg = format!("Vestige gate ({rule}): {reason}");
+    match rt.as_str() {
+        "cline" => {
+            if is_denied {
+                ok_json(json!({ "cancel": true, "errorMessage": gate_msg }))
+            } else if let Some(c) = ctx {
+                ok_json(json!({ "contextModification": c }))
+            } else {
+                ok_json(json!({}))
+            }
         }
-        if matches!(
-            rt.as_str(),
-            "cursor" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp"
-        ) {
-            return HookDispatchResult {
-                stdout_json: json!({ "followup_message": stop_msg }),
-                stderr_message: None,
-                exit_code: 0,
-            };
-        }
-        if rt == "copilot" {
-            return HookDispatchResult {
-                stdout_json: json!({
+        "copilot" => {
+            if is_denied {
+                ok_json(json!({
                     "permissionDecision": "deny",
-                    "permissionDecisionReason": stop_msg,
-                }),
-                stderr_message: None,
-                exit_code: 0,
-            };
+                    "permissionDecisionReason": gate_msg,
+                }))
+            } else if let Some(c) = ctx {
+                ok_json(json!({ "additionalContext": c }))
+            } else {
+                ok_json(json!({}))
+            }
         }
-        if rt == "cline" {
-            return HookDispatchResult {
-                stdout_json: json!({
-                    "cancel": true,
-                    "errorMessage": stop_msg,
-                }),
-                stderr_message: None,
-                exit_code: 0,
-            };
-        }
-        if matches!(
-            rt.as_str(),
-            "windsurf" | "kiro" | "amazon-q" | "goose" | "crush"
-        ) {
-            return HookDispatchResult {
-                stdout_json: json!({}),
-                stderr_message: Some(stop_msg),
-                exit_code: 2,
-            };
-        }
-        return HookDispatchResult {
-            stdout_json: json!({
-                "decision": "block",
-                "reason": stop_msg,
-            }),
-            stderr_message: None,
-            exit_code: 0,
-        };
-    }
-
-    // Cline uses `{ cancel: true, errorMessage }` JSON with exit code 0.
-    if rt == "cline" {
-        if is_denied {
-            return HookDispatchResult {
-                stdout_json: json!({
-                    "cancel": true,
-                    "errorMessage": format!("Vestige gate ({rule}): {reason}"),
-                }),
-                stderr_message: None,
-                exit_code: 0,
-            };
-        }
-        if let Some(ctx) = additional_context
-            && !ctx.is_empty()
-        {
-            return HookDispatchResult {
-                stdout_json: json!({ "contextModification": ctx }),
-                stderr_message: None,
-                exit_code: 0,
-            };
-        }
-        return HookDispatchResult {
-            stdout_json: json!({}),
-            stderr_message: None,
-            exit_code: 0,
-        };
-    }
-
-    // Copilot dialect (`permissionDecision` + `permissionDecisionReason`).
-    if rt == "copilot" {
-        if is_denied {
-            return HookDispatchResult {
-                stdout_json: json!({
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": format!("Vestige gate ({rule}): {reason}"),
-                }),
-                stderr_message: None,
-                exit_code: 0,
-            };
-        }
-        if let Some(ctx) = additional_context
-            && !ctx.is_empty()
-        {
-            return HookDispatchResult {
-                stdout_json: json!({ "additionalContext": ctx }),
-                stderr_message: None,
-                exit_code: 0,
-            };
-        }
-        return HookDispatchResult {
-            stdout_json: json!({}),
-            stderr_message: None,
-            exit_code: 0,
-        };
-    }
-
-    // Cursor / Roo / Kilo / Continue / Zed / Amp dialect (snake_case fields).
-    if matches!(
-        rt.as_str(),
-        "cursor" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp"
-    ) {
-        if is_denied {
-            return HookDispatchResult {
-                stdout_json: json!({
+        "cursor" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp" => {
+            if is_denied {
+                ok_json(json!({
                     "permission": "deny",
-                    "user_message": format!("Vestige gate ({rule}): {reason}"),
+                    "user_message": gate_msg,
                     "agent_message": format!("Blocked by Vestige gate ({rule}): {reason}"),
-                }),
-                stderr_message: None,
-                exit_code: 0,
-            };
+                }))
+            } else if let Some(c) = ctx {
+                ok_json(json!({ "additional_context": c }))
+            } else {
+                ok_json(json!({}))
+            }
         }
-        if let Some(ctx) = additional_context
-            && !ctx.is_empty()
-        {
-            return HookDispatchResult {
-                stdout_json: json!({ "additional_context": ctx }),
-                stderr_message: None,
-                exit_code: 0,
-            };
+        "windsurf" | "kiro" | "amazon-q" | "goose" | "crush" => {
+            if is_denied {
+                err_exit2(gate_msg)
+            } else {
+                ok_json(json!({}))
+            }
         }
-        return HookDispatchResult {
-            stdout_json: json!({}),
-            stderr_message: None,
-            exit_code: 0,
-        };
-    }
-
-    // Windsurf / Kiro / Amazon Q / Goose / Crush dialect: exit code 2 + stderr on deny.
-    if matches!(
-        rt.as_str(),
-        "windsurf" | "kiro" | "amazon-q" | "goose" | "crush"
-    ) {
-        if is_denied {
-            return HookDispatchResult {
-                stdout_json: json!({}),
-                stderr_message: Some(format!("Vestige gate ({rule}): {reason}")),
-                exit_code: 2,
-            };
-        }
-        return HookDispatchResult {
-            stdout_json: json!({}),
-            stderr_message: None,
-            exit_code: 0,
-        };
-    }
-
-    // Gemini CLI dialect (`decision: "deny"` / `reason`).
-    if rt == "gemini" || rt == "gemini-cli" {
-        if is_denied {
-            return HookDispatchResult {
-                stdout_json: json!({
-                    "decision": "deny",
-                    "reason": format!("Vestige gate ({rule}): {reason}"),
-                }),
-                stderr_message: None,
-                exit_code: 0,
-            };
-        }
-        if let Some(ctx) = additional_context
-            && !ctx.is_empty()
-        {
-            return HookDispatchResult {
-                stdout_json: json!({
+        "gemini" | "gemini-cli" => {
+            if is_denied {
+                ok_json(json!({ "decision": "deny", "reason": gate_msg }))
+            } else if let Some(c) = ctx {
+                ok_json(json!({
                     "hookSpecificOutput": {
                         "hookEventName": event.as_str(),
-                        "additionalContext": ctx,
+                        "additionalContext": c,
                     }
-                }),
-                stderr_message: None,
-                exit_code: 0,
-            };
+                }))
+            } else {
+                ok_json(json!({}))
+            }
         }
-        return HookDispatchResult {
-            stdout_json: json!({}),
-            stderr_message: None,
-            exit_code: 0,
-        };
-    }
-
-    // Antigravity native plugin dialect (`decision: "deny"` / `injectSteps`).
-    if rt == "antigravity" {
-        if is_denied {
-            return HookDispatchResult {
-                stdout_json: json!({
-                    "decision": "deny",
-                    "reason": format!("Vestige gate ({rule}): {reason}"),
-                }),
-                stderr_message: None,
-                exit_code: 0,
-            };
+        "antigravity" => {
+            if is_denied {
+                ok_json(json!({ "decision": "deny", "reason": gate_msg }))
+            } else if let Some(c) = ctx {
+                ok_json(json!({
+                    "injectSteps": [{ "systemMessage": { "systemMessage": c } }]
+                }))
+            } else {
+                ok_json(json!({}))
+            }
         }
-        if let Some(ctx) = additional_context
-            && !ctx.is_empty()
-        {
-            return HookDispatchResult {
-                stdout_json: json!({
-                    "injectSteps": [{ "systemMessage": { "systemMessage": ctx } }]
-                }),
-                stderr_message: None,
-                exit_code: 0,
-            };
-        }
-        return HookDispatchResult {
-            stdout_json: json!({}),
-            stderr_message: None,
-            exit_code: 0,
-        };
-    }
-
-    // Default Claude Code / Gemini CLI / Devin / Factory / OpenHands / Goose / Kiro schema.
-    let mut spec = serde_json::Map::new();
-    spec.insert("hookEventName".into(), json!(event.as_str()));
-    if is_denied {
-        spec.insert("permissionDecision".into(), json!("deny"));
-        spec.insert(
-            "permissionDecisionReason".into(),
-            json!(format!("Vestige gate ({rule}): {reason}")),
-        );
-    }
-    if let Some(ctx) = additional_context
-        && !ctx.is_empty()
-    {
-        spec.insert("additionalContext".into(), json!(ctx));
-    }
-    if spec.len() <= 1 {
-        HookDispatchResult {
-            stdout_json: json!({}),
-            stderr_message: None,
-            exit_code: 0,
-        }
-    } else {
-        HookDispatchResult {
-            stdout_json: json!({ "hookSpecificOutput": Value::Object(spec) }),
-            stderr_message: None,
-            exit_code: 0,
+        _ => {
+            let mut spec = serde_json::Map::new();
+            spec.insert("hookEventName".into(), json!(event.as_str()));
+            if is_denied {
+                spec.insert("permissionDecision".into(), json!("deny"));
+                spec.insert("permissionDecisionReason".into(), json!(gate_msg));
+            }
+            if let Some(c) = ctx {
+                spec.insert("additionalContext".into(), json!(c));
+            }
+            if spec.len() <= 1 {
+                ok_json(json!({}))
+            } else {
+                ok_json(json!({ "hookSpecificOutput": Value::Object(spec) }))
+            }
         }
     }
 }
 
-/// Dispatch one native hook invocation from stdin JSON without spawning Python.
 pub fn dispatch_native_hook(
     runtime: &str,
     raw_event: &str,
@@ -425,15 +270,17 @@ pub fn dispatch_native_hook(
             return format_host_response(runtime, event, Some(&deny), None);
         }
     };
-    let session_id = parsed
-        .get("session_id")
-        .or_else(|| parsed.get("sessionId"))
-        .or_else(|| parsed.get("conversationId"))
-        .or_else(|| parsed.get("conversation_id"))
-        .or_else(|| parsed.get("taskId"))
-        .or_else(|| parsed.get("trajectory_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let session_id = [
+        "session_id",
+        "sessionId",
+        "conversationId",
+        "conversation_id",
+        "taskId",
+        "trajectory_id",
+    ]
+    .into_iter()
+    .find_map(|k| parsed.get(k).and_then(Value::as_str))
+    .unwrap_or("");
     let cwd = parsed
         .get("cwd")
         .or_else(|| parsed.pointer("/workspacePaths/0"))
@@ -456,14 +303,12 @@ pub fn dispatch_native_hook(
             req.event = event.as_str().to_string();
             let mut verdict = evaluate_gate_request(req.clone());
             let mut decision_override = None;
-            if verdict.decision == GuardDecision::Deny {
-                let op_home = operator_home_dir();
-                let ad = compute_action_digest(&req);
-                if try_consume_single_use_permit(&op_home, &ad) {
-                    verdict.decision = GuardDecision::Allow;
-                    verdict.reason = "Authorized by single-use owner permit.".into();
-                    decision_override = Some("ALLOW");
-                }
+            if verdict.decision == GuardDecision::Deny
+                && try_consume_single_use_permit(&operator_home_dir(), &compute_action_digest(&req))
+            {
+                verdict.decision = GuardDecision::Allow;
+                verdict.reason = "Authorized by single-use owner permit.".into();
+                decision_override = Some("ALLOW");
             }
             if write_receipt {
                 let _ = append_receipt_with_decision(

@@ -4,8 +4,7 @@ use crate::retrieval::*;
 
 // ---- moved verbatim from former `src/steps11_20.rs` (was `include!()`d into retrieval.rs) ----
 
-/// Closed-class check: returns `true` when `q_text` asks a comparative event-ordering,
-/// interval, or difference question between two events.
+/// Closed-class check: returns `true` when `q_text` asks a comparative event-ordering, interval, or difference question between two events.
 pub(in crate::retrieval) fn step15_is_comparative_query(q_text: &str, it: &QueryIntent) -> bool {
     if !(it.temporal || it.is_event_sequence) {
         return false;
@@ -18,8 +17,7 @@ pub(in crate::retrieval) fn step15_is_comparative_query(q_text: &str, it: &Query
     (slots & (WH_TIME | WH_QTY)) != 0 || digits >= 2 || it.is_event_sequence
 }
 
-/// Split a comparative event query along closed-class coordinators (`before or after`, `or`,
-/// `between ... and`, or interval `before/after ... did I`) into two raw event clauses.
+/// Split a comparative event query along closed-class coordinators (`before or after`, `or`, `between ... and`, or interval `before/after ... did I`) into two raw event clauses.
 pub(in crate::retrieval) fn step15_split_comparative_clauses(
     q_text: &str,
 ) -> Option<(String, String)> {
@@ -96,8 +94,7 @@ pub(in crate::retrieval) fn step15_split_comparative_clauses(
         }
     }
 
-    // Only split on `" before "` / `" after "` for interval/time comparisons (not single-event
-    // `"Where did X move after Y?"`).
+    // Only split on `" before "` / `" after "` for interval/time comparisons (not single-event `"Where did X move after Y?"`).
     let interval_frame = (wh_slots(q_text) & (WH_TIME | WH_QTY)) != 0;
     if interval_frame {
         for prep in [" before ", " after "] {
@@ -142,8 +139,7 @@ pub(in crate::retrieval) fn step15_split_comparative_clauses(
     None
 }
 
-/// Resolve exclusive bitmasks `(disc_a, disc_b)` over `plan.groups` (bits `0..64`) for the two
-/// compared events. Returns `None` unless both exclusive sides contain >= 1 query group.
+/// Resolve exclusive bitmasks `(disc_a, disc_b)` over `plan.groups` (bits `0..64`) for the two compared events.
 pub(in crate::retrieval) fn step15_comparative_event_masks(
     ix: &Index,
     q_text: &str,
@@ -185,8 +181,7 @@ pub(in crate::retrieval) fn step15_comparative_event_masks(
     Some((disc_a, disc_b))
 }
 
-/// Compute `(best_pop_a, max_a, best_pop_b, max_b)` using each side's highest exclusive bit-count
-/// coverage so partial 1-word cross-mentions in the opposite session do not mask a missing side.
+/// Compute `(best_pop_a, max_a, best_pop_b, max_b)` using each side's highest exclusive bit-count coverage so partial 1-word cross-mentions in the opposite session do not mask a missing side.
 pub(in crate::retrieval) fn step15_best_side_coverage(
     ix: &Index,
     t_own: &[f32],
@@ -230,10 +225,7 @@ pub(in crate::retrieval) fn step15_best_side_coverage(
     (best_pop_a, max_a, best_pop_b, max_b)
 }
 
-/// Step 15 (`Comparative Event-Ordering Dual-Slot Balance`, scoring stage):
-/// Balances Side A vs Side B using full exclusive-clause bit coverage (`best_pop_a`, `best_pop_b`)
-/// down to `0.10 * strong`, promoting at most one best turn per weaker-side session toward
-/// `0.90 * strong` (preserving rank #1).
+/// Step 15 (`Comparative Event-Ordering Dual-Slot Balance`, scoring stage): Balances Side A vs Side B using full exclusive-clause bit coverage (`best_pop_a`, `best_pop_b`) down to `0.10 * strong`, promoting at most one best turn per weaker-side session toward `0.90 * strong` (preserving rank #1).
 pub(in crate::retrieval) fn apply_step15_comparative_dual_slot_scores(
     ix: &Index,
     q_text: &str,
@@ -318,11 +310,7 @@ pub(in crate::retrieval) fn apply_step15_comparative_dual_slot_scores(
     }
 }
 
-/// Step 15 (`Comparative Event-Ordering Dual-Slot Seat`, post-Q4 top-5 safeguard):
-/// Ensures `final_turn_indices[..5]` contains best-bit coverage for BOTH Side A and Side B
-/// (not merely 1 shared keyword inside a rival session), replacing a duplicate-session slot
-/// inside `1..5` (never touching slot `0` or floored anchors) and giving the seated turn enough
-/// score headroom to survive Kemeny reordering.
+/// Step 15 (`Comparative Event-Ordering Dual-Slot Seat`, post-Q4 top-5 safeguard): Ensures `final_turn_indices[..5]` contains best-bit coverage for BOTH Side A and Side B (not merely 1 shared keyword inside a rival session), replacing a duplicate-session slot inside `1..5` (never touching slot `0` or floored anchors) and giving the seated turn enough score headroom to survive Kemeny reordering.
 pub(in crate::retrieval) fn apply_step15_comparative_dual_slot_seat(
     ix: &Index,
     q_text: &str,

@@ -1,10 +1,4 @@
-//! Native zero-Node multi-runtime installer (`vestige init`) and fail-closed MCP stdio
-//! firewall (`vestige proxy`).
-//!
-//! Ensures every runtime engine on a machine receives the full Vestige control plane
-//! (MCP server + `vestige-hook` lifecycle dispatch + `SubagentPassport` + `vestige-rules`
-//! and fail-closed `vestige proxy` wrapping for hookless MCP hosts) from a single native
-//! Rust binary installation with zero Node.js or npm dependency.
+//! Native zero-Node multi-runtime installer (`vestige init`) and fail-closed MCP stdio firewall (`vestige proxy`).
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -15,15 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use vestige_core::providers::{GuardAuthority, GuardEvalRequest};
+use vestige_core::providers::{GuardAuthority, GuardDecision, GuardEvalRequest, GuardEvalVerdict};
 
 use crate::native_gate::{
-    append_receipt_o1, evaluate_gate_request, format_stop_stderr, operator_home_dir,
-    today_receipts_path, try_consume_single_use_permit,
+    append_receipt_o1, compute_action_digest, evaluate_gate_request, format_stop_stderr,
+    operator_home_dir, today_receipts_path, try_consume_single_use_permit,
 };
 use crate::store_registry::register_store;
 
-/// Options for native zero-Node multi-runtime installation (`vestige init`).
 #[derive(Debug, Clone)]
 pub struct NativeInitOptions {
     pub home_dir: PathBuf,
@@ -34,7 +27,6 @@ pub struct NativeInitOptions {
     pub wrap_mcp: bool,
 }
 
-/// Per-file change summary produced by [`run_native_runtime_init`].
 #[derive(Debug, Clone, Serialize)]
 pub struct NativeInitFileChange {
     pub runtime_id: String,
@@ -43,7 +35,6 @@ pub struct NativeInitFileChange {
     pub backup: Option<String>,
 }
 
-/// Summary report returned by [`run_native_runtime_init`].
 #[derive(Debug, Clone, Serialize)]
 pub struct NativeInitReport {
     pub data_dir: String,
@@ -89,35 +80,22 @@ struct RuntimeSpec {
     events: &'static [&'static str],
 }
 
-fn exe_suffix() -> &'static str {
-    if cfg!(windows) { ".exe" } else { "" }
-}
-
 fn find_sibling_or_installed_binary(name: &str, home: &Path) -> PathBuf {
-    let filename = format!("{name}{}", exe_suffix());
-    if let Ok(cur) = std::env::current_exe()
-        && let Some(dir) = cur.parent()
-    {
-        let cand = dir.join(&filename);
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    for rel in [".vestige/bin", ".local/bin", ".cargo/bin"] {
-        let cand = home.join(rel).join(&filename);
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    if let Some(path_os) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_os) {
-            let cand = dir.join(&filename);
-            if cand.is_file() {
-                return cand;
-            }
-        }
-    }
-    PathBuf::from(filename)
+    let filename = format!("{name}{}", if cfg!(windows) { ".exe" } else { "" });
+    let cur_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let home_dirs = [".vestige/bin", ".local/bin", ".cargo/bin"].map(|rel| home.join(rel));
+    let path_dirs = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>());
+    cur_dir
+        .into_iter()
+        .chain(home_dirs)
+        .chain(path_dirs)
+        .map(|dir| dir.join(&filename))
+        .find(|cand| cand.is_file())
+        .unwrap_or_else(|| PathBuf::from(filename))
 }
 
 fn shell_quote(arg: &str) -> String {
@@ -144,18 +122,14 @@ fn powershell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "''"))
 }
 
-/// Detect whether a non-empty text file has JSONC `//` or `/*` comments outside string literals.
-/// Consistent with Issue `#515`, commented user configs are reported for manual edit rather than
-/// rewritten with `serde_json` (which would strip user comments).
+/// Detect whether a non-empty text file has JSONC `//` or `/*` comments outside string literals (`#515`).
 pub fn has_jsonc_comments(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || serde_json::from_str::<Value>(trimmed).is_ok() {
         return false;
     }
     let bytes = trimmed.as_bytes();
-    let mut in_str = false;
-    let mut esc = false;
-    let mut idx = 0usize;
+    let (mut in_str, mut esc, mut idx) = (false, false, 0usize);
     while idx < bytes.len() {
         let b = bytes.get(idx).copied().unwrap_or(0);
         let next = bytes.get(idx + 1).copied().unwrap_or(0);
@@ -167,15 +141,9 @@ pub fn has_jsonc_comments(raw: &str) -> bool {
             } else if b == b'"' {
                 in_str = false;
             }
-            idx += 1;
-            continue;
-        }
-        if b == b'"' {
+        } else if b == b'"' {
             in_str = true;
-            idx += 1;
-            continue;
-        }
-        if b == b'/' && (next == b'/' || next == b'*') {
+        } else if b == b'/' && (next == b'/' || next == b'*') {
             return true;
         }
         idx += 1;
@@ -184,368 +152,358 @@ pub fn has_jsonc_comments(raw: &str) -> bool {
 }
 
 fn build_catalog(home: &Path) -> Vec<RuntimeSpec> {
-    let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME")
+    const CLAUDE_FULL: &[&str] = &[
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PermissionRequest",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "SubagentStart",
+        "SubagentStop",
+        "PreCompact",
+        "Stop",
+    ];
+    const CODEX_FULL: &[&str] = &[
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PermissionRequest",
+        "PostToolUse",
+        "SubagentStart",
+        "SubagentStop",
+        "PreCompact",
+        "Stop",
+    ];
+    const CURSOR_FULL: &[&str] = &[
+        "sessionStart",
+        "beforeSubmitPrompt",
+        "preToolUse",
+        "beforeShellExecution",
+        "beforeMCPExecution",
+        "beforeReadFile",
+        "postToolUse",
+        "postToolUseFailure",
+        "subagentStart",
+        "subagentStop",
+        "preCompact",
+        "stop",
+    ];
+    const GEMINI_EVENTS: &[&str] = &[
+        "SessionStart",
+        "BeforeAgent",
+        "BeforeTool",
+        "AfterTool",
+        "PreCompress",
+        "AfterAgent",
+    ];
+    const COPILOT_EVENTS: &[&str] = &[
+        "sessionStart",
+        "userPromptSubmitted",
+        "preToolUse",
+        "postToolUse",
+        "errorOccurred",
+        "preCompact",
+        "subagentStart",
+        "subagentStop",
+        "agentStop",
+    ];
+    const WINDSURF_EVENTS: &[&str] = &[
+        "pre_user_prompt",
+        "pre_read_code",
+        "pre_write_code",
+        "pre_run_command",
+        "pre_mcp_tool_use",
+        "post_write_code",
+        "post_run_command",
+        "post_mcp_tool_use",
+        "post_cascade_response",
+    ];
+    const KIRO_EVENTS: &[&str] = &[
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PostFileSave",
+        "SessionEnd",
+    ];
+    const ROO_EVENTS: &[&str] = &[
+        "sessionStart",
+        "beforeSubmitPrompt",
+        "preToolUse",
+        "postToolUse",
+        "preCompact",
+        "stop",
+    ];
+    const AMZQ_EVENTS: &[&str] = &[
+        "agentSpawn",
+        "userPromptSubmit",
+        "preToolUse",
+        "postToolUse",
+        "stop",
+    ];
+    const CLAUDE_STD: &[&str] = &[
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PreCompact",
+        "Stop",
+    ];
+    const CLAUDE_5: &[&str] = &[
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+    ];
+    const CURSOR_5: &[&str] = &[
+        "sessionStart",
+        "beforeSubmitPrompt",
+        "preToolUse",
+        "postToolUse",
+        "stop",
+    ];
+
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map_or_else(|| home.join(".config"), PathBuf::from);
     let app_support = if cfg!(target_os = "macos") {
-        home.join("Library").join("Application Support")
+        home.join("Library/Application Support")
     } else if cfg!(windows) {
         std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
-            .map_or_else(|| home.join("AppData").join("Roaming"), PathBuf::from)
+            .map_or_else(|| home.join("AppData/Roaming"), PathBuf::from)
     } else {
-        xdg_cfg.clone()
+        xdg.clone()
     };
-    let copilot_home = std::env::var_os("COPILOT_HOME")
+    let copilot = std::env::var_os("COPILOT_HOME")
         .filter(|v| !v.is_empty())
         .map_or_else(|| home.join(".copilot"), PathBuf::from);
 
+    let rt = |id: &'static str,
+              marker_rel: Option<&'static str>,
+              mcp_file: PathBuf,
+              mcp_shape: McpShape,
+              hook_file: Option<PathBuf>,
+              hook_shape: HookShape,
+              events: &'static [&'static str]| RuntimeSpec {
+        id,
+        marker_rel,
+        mcp_file,
+        mcp_shape,
+        hook_file,
+        hook_shape,
+        events,
+    };
+
     vec![
-        RuntimeSpec {
-            id: "claude-code",
-            marker_rel: Some(".claude"),
-            mcp_file: home.join(".claude.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(home.join(".claude").join("settings.json")),
-            hook_shape: HookShape::Claude,
-            events: &[
-                "SessionStart",
-                "UserPromptSubmit",
-                "PreToolUse",
-                "PermissionRequest",
-                "PostToolUse",
-                "PostToolUseFailure",
-                "SubagentStart",
-                "SubagentStop",
-                "PreCompact",
-                "Stop",
-            ],
-        },
-        RuntimeSpec {
-            id: "codex",
-            marker_rel: Some(".codex"),
-            mcp_file: home.join(".codex").join("config.toml"),
-            mcp_shape: McpShape::CodexToml,
-            hook_file: Some(home.join(".codex").join("hooks.json")),
-            hook_shape: HookShape::Claude,
-            events: &[
-                "SessionStart",
-                "UserPromptSubmit",
-                "PreToolUse",
-                "PermissionRequest",
-                "PostToolUse",
-                "SubagentStart",
-                "SubagentStop",
-                "PreCompact",
-                "Stop",
-            ],
-        },
-        RuntimeSpec {
-            id: "cursor",
-            marker_rel: Some(".cursor"),
-            mcp_file: home.join(".cursor").join("mcp.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(home.join(".cursor").join("hooks.json")),
-            hook_shape: HookShape::Cursor,
-            events: &[
-                "sessionStart",
-                "beforeSubmitPrompt",
-                "preToolUse",
-                "beforeShellExecution",
-                "beforeMCPExecution",
-                "beforeReadFile",
-                "postToolUse",
-                "postToolUseFailure",
-                "subagentStart",
-                "subagentStop",
-                "preCompact",
-                "stop",
-            ],
-        },
-        RuntimeSpec {
-            id: "gemini-cli",
-            marker_rel: Some(".gemini"),
-            mcp_file: home.join(".gemini").join("settings.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(home.join(".gemini").join("settings.json")),
-            hook_shape: HookShape::GeminiMs,
-            events: &[
-                "SessionStart",
-                "BeforeAgent",
-                "BeforeTool",
-                "AfterTool",
-                "PreCompress",
-                "AfterAgent",
-            ],
-        },
-        RuntimeSpec {
-            id: "copilot",
-            marker_rel: Some(".copilot"),
-            mcp_file: copilot_home.join("mcp-config.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(copilot_home.join("hooks").join("vestige.json")),
-            hook_shape: HookShape::Copilot,
-            events: &[
-                "sessionStart",
-                "userPromptSubmitted",
-                "preToolUse",
-                "postToolUse",
-                "errorOccurred",
-                "preCompact",
-                "subagentStart",
-                "subagentStop",
-                "agentStop",
-            ],
-        },
-        RuntimeSpec {
-            id: "vscode",
-            marker_rel: None,
-            mcp_file: app_support.join("Code").join("User").join("mcp.json"),
-            mcp_shape: McpShape::VsCodeServers,
-            hook_file: None,
-            hook_shape: HookShape::None,
-            events: &[],
-        },
-        RuntimeSpec {
-            id: "claude-desktop",
-            marker_rel: None,
-            mcp_file: app_support
-                .join("Claude")
-                .join("claude_desktop_config.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: None,
-            hook_shape: HookShape::None,
-            events: &[],
-        },
-        RuntimeSpec {
-            id: "windsurf",
-            marker_rel: Some(".codeium/windsurf"),
-            mcp_file: home
-                .join(".codeium")
-                .join("windsurf")
-                .join("mcp_config.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(home.join(".codeium").join("windsurf").join("hooks.json")),
-            hook_shape: HookShape::Windsurf,
-            events: &[
-                "pre_user_prompt",
-                "pre_read_code",
-                "pre_write_code",
-                "pre_run_command",
-                "pre_mcp_tool_use",
-                "post_write_code",
-                "post_run_command",
-                "post_mcp_tool_use",
-                "post_cascade_response",
-            ],
-        },
-        RuntimeSpec {
-            id: "opencode",
-            marker_rel: Some(".config/opencode"),
-            mcp_file: xdg_cfg.join("opencode").join("opencode.json"),
-            mcp_shape: McpShape::OpenCodeMcp,
-            hook_file: None,
-            hook_shape: HookShape::None,
-            events: &[],
-        },
-        RuntimeSpec {
-            id: "junie",
-            marker_rel: Some(".junie"),
-            mcp_file: home.join(".junie").join("mcp").join("mcp.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: None,
-            hook_shape: HookShape::None,
-            events: &[],
-        },
-        RuntimeSpec {
-            id: "zed",
-            marker_rel: Some(".config/zed"),
-            mcp_file: xdg_cfg.join("zed").join("settings.json"),
-            mcp_shape: McpShape::ZedContextServers,
-            hook_file: Some(xdg_cfg.join("zed").join("hooks.json")),
-            hook_shape: HookShape::Cursor,
-            events: &["sessionStart", "preToolUse", "postToolUse", "stop"],
-        },
-        RuntimeSpec {
-            id: "kiro",
-            marker_rel: Some(".kiro"),
-            mcp_file: home.join(".kiro").join("settings").join("mcp.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(home.join(".kiro").join("hooks").join("vestige.json")),
-            hook_shape: HookShape::Kiro,
-            events: &[
-                "UserPromptSubmit",
-                "PreToolUse",
-                "PostToolUse",
-                "PostFileSave",
-                "SessionEnd",
-            ],
-        },
-        RuntimeSpec {
-            id: "factory-droid",
-            marker_rel: Some(".factory"),
-            mcp_file: home.join(".factory").join("mcp.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(home.join(".factory").join("hooks.json")),
-            hook_shape: HookShape::Claude,
-            events: &[
-                "SessionStart",
-                "UserPromptSubmit",
-                "PreToolUse",
-                "PostToolUse",
-                "PreCompact",
-                "Stop",
-            ],
-        },
-        RuntimeSpec {
-            id: "devin",
-            marker_rel: Some(".config/devin"),
-            mcp_file: xdg_cfg.join("devin").join("config.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(xdg_cfg.join("devin").join("hooks.v1.json")),
-            hook_shape: HookShape::Claude,
-            events: &[
-                "SessionStart",
-                "UserPromptSubmit",
-                "PreToolUse",
-                "PostToolUse",
-                "PreCompact",
-                "Stop",
-            ],
-        },
-        RuntimeSpec {
-            id: "cline",
-            marker_rel: Some(".cline"),
-            mcp_file: home
-                .join(".cline")
-                .join("data")
-                .join("settings")
-                .join("cline_mcp_settings.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: None,
-            hook_shape: HookShape::None,
-            events: &[],
-        },
-        RuntimeSpec {
-            id: "roo-code",
-            marker_rel: Some(".roo"),
-            mcp_file: home.join(".roo").join("mcp.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(home.join(".roo").join("hooks.json")),
-            hook_shape: HookShape::Cursor,
-            events: &[
-                "sessionStart",
-                "beforeSubmitPrompt",
-                "preToolUse",
-                "postToolUse",
-                "preCompact",
-                "stop",
-            ],
-        },
-        RuntimeSpec {
-            id: "kilo-code",
-            marker_rel: Some(".kilocode"),
-            mcp_file: home.join(".kilocode").join("mcp.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(home.join(".kilocode").join("hooks.json")),
-            hook_shape: HookShape::Cursor,
-            events: &[
-                "sessionStart",
-                "beforeSubmitPrompt",
-                "preToolUse",
-                "postToolUse",
-                "stop",
-            ],
-        },
-        RuntimeSpec {
-            id: "goose",
-            marker_rel: Some(".config/goose"),
-            mcp_file: xdg_cfg.join("goose").join("config.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(xdg_cfg.join("goose").join("hooks.json")),
-            hook_shape: HookShape::Claude,
-            events: &[
-                "SessionStart",
-                "UserPromptSubmit",
-                "PreToolUse",
-                "PostToolUse",
-                "Stop",
-            ],
-        },
-        RuntimeSpec {
-            id: "crush",
-            marker_rel: Some(".config/crush"),
-            mcp_file: xdg_cfg.join("crush").join("crush.json"),
-            mcp_shape: McpShape::CrushMcp,
-            hook_file: Some(xdg_cfg.join("crush").join("crush.json")),
-            hook_shape: HookShape::Crush,
-            events: &["PreToolUse", "PostToolUse"],
-        },
-        RuntimeSpec {
-            id: "openhands",
-            marker_rel: Some(".openhands"),
-            mcp_file: home.join(".openhands").join("settings.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(home.join(".openhands").join("hooks.json")),
-            hook_shape: HookShape::Claude,
-            events: &[
-                "SessionStart",
-                "UserPromptSubmit",
-                "PreToolUse",
-                "PostToolUse",
-                "Stop",
-            ],
-        },
-        RuntimeSpec {
-            id: "amazon-q",
-            marker_rel: Some(".aws/amazonq"),
-            mcp_file: home.join(".aws").join("amazonq").join("mcp.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(
-                home.join(".aws")
-                    .join("amazonq")
-                    .join("cli-agents")
-                    .join("q_cli_default.json"),
-            ),
-            hook_shape: HookShape::AmazonQ,
-            events: &[
-                "agentSpawn",
-                "userPromptSubmit",
-                "preToolUse",
-                "postToolUse",
-                "stop",
-            ],
-        },
-        RuntimeSpec {
-            id: "continue",
-            marker_rel: Some(".continue"),
-            mcp_file: home.join(".continue").join("mcp.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(home.join(".continue").join("hooks.json")),
-            hook_shape: HookShape::Cursor,
-            events: &[
-                "sessionStart",
-                "beforeSubmitPrompt",
-                "preToolUse",
-                "postToolUse",
-                "stop",
-            ],
-        },
-        RuntimeSpec {
-            id: "amp",
-            marker_rel: Some(".config/amp"),
-            mcp_file: xdg_cfg.join("amp").join("settings.json"),
-            mcp_shape: McpShape::McpServers,
-            hook_file: Some(xdg_cfg.join("amp").join("hooks.json")),
-            hook_shape: HookShape::Cursor,
-            events: &[
-                "sessionStart",
-                "beforeSubmitPrompt",
-                "preToolUse",
-                "postToolUse",
-                "stop",
-            ],
-        },
+        rt(
+            "claude-code",
+            Some(".claude"),
+            home.join(".claude.json"),
+            McpShape::McpServers,
+            Some(home.join(".claude/settings.json")),
+            HookShape::Claude,
+            CLAUDE_FULL,
+        ),
+        rt(
+            "codex",
+            Some(".codex"),
+            home.join(".codex/config.toml"),
+            McpShape::CodexToml,
+            Some(home.join(".codex/hooks.json")),
+            HookShape::Claude,
+            CODEX_FULL,
+        ),
+        rt(
+            "cursor",
+            Some(".cursor"),
+            home.join(".cursor/mcp.json"),
+            McpShape::McpServers,
+            Some(home.join(".cursor/hooks.json")),
+            HookShape::Cursor,
+            CURSOR_FULL,
+        ),
+        rt(
+            "gemini-cli",
+            Some(".gemini"),
+            home.join(".gemini/settings.json"),
+            McpShape::McpServers,
+            Some(home.join(".gemini/settings.json")),
+            HookShape::GeminiMs,
+            GEMINI_EVENTS,
+        ),
+        rt(
+            "copilot",
+            Some(".copilot"),
+            copilot.join("mcp-config.json"),
+            McpShape::McpServers,
+            Some(copilot.join("hooks/vestige.json")),
+            HookShape::Copilot,
+            COPILOT_EVENTS,
+        ),
+        rt(
+            "vscode",
+            None,
+            app_support.join("Code/User/mcp.json"),
+            McpShape::VsCodeServers,
+            None,
+            HookShape::None,
+            &[],
+        ),
+        rt(
+            "claude-desktop",
+            None,
+            app_support.join("Claude/claude_desktop_config.json"),
+            McpShape::McpServers,
+            None,
+            HookShape::None,
+            &[],
+        ),
+        rt(
+            "windsurf",
+            Some(".codeium/windsurf"),
+            home.join(".codeium/windsurf/mcp_config.json"),
+            McpShape::McpServers,
+            Some(home.join(".codeium/windsurf/hooks.json")),
+            HookShape::Windsurf,
+            WINDSURF_EVENTS,
+        ),
+        rt(
+            "opencode",
+            Some(".config/opencode"),
+            xdg.join("opencode/opencode.json"),
+            McpShape::OpenCodeMcp,
+            None,
+            HookShape::None,
+            &[],
+        ),
+        rt(
+            "junie",
+            Some(".junie"),
+            home.join(".junie/mcp/mcp.json"),
+            McpShape::McpServers,
+            None,
+            HookShape::None,
+            &[],
+        ),
+        rt(
+            "zed",
+            Some(".config/zed"),
+            xdg.join("zed/settings.json"),
+            McpShape::ZedContextServers,
+            Some(xdg.join("zed/hooks.json")),
+            HookShape::Cursor,
+            &["sessionStart", "preToolUse", "postToolUse", "stop"],
+        ),
+        rt(
+            "kiro",
+            Some(".kiro"),
+            home.join(".kiro/settings/mcp.json"),
+            McpShape::McpServers,
+            Some(home.join(".kiro/hooks/vestige.json")),
+            HookShape::Kiro,
+            KIRO_EVENTS,
+        ),
+        rt(
+            "factory-droid",
+            Some(".factory"),
+            home.join(".factory/mcp.json"),
+            McpShape::McpServers,
+            Some(home.join(".factory/hooks.json")),
+            HookShape::Claude,
+            CLAUDE_STD,
+        ),
+        rt(
+            "devin",
+            Some(".config/devin"),
+            xdg.join("devin/config.json"),
+            McpShape::McpServers,
+            Some(xdg.join("devin/hooks.v1.json")),
+            HookShape::Claude,
+            CLAUDE_STD,
+        ),
+        rt(
+            "cline",
+            Some(".cline"),
+            home.join(".cline/data/settings/cline_mcp_settings.json"),
+            McpShape::McpServers,
+            None,
+            HookShape::None,
+            &[],
+        ),
+        rt(
+            "roo-code",
+            Some(".roo"),
+            home.join(".roo/mcp.json"),
+            McpShape::McpServers,
+            Some(home.join(".roo/hooks.json")),
+            HookShape::Cursor,
+            ROO_EVENTS,
+        ),
+        rt(
+            "kilo-code",
+            Some(".kilocode"),
+            home.join(".kilocode/mcp.json"),
+            McpShape::McpServers,
+            Some(home.join(".kilocode/hooks.json")),
+            HookShape::Cursor,
+            CURSOR_5,
+        ),
+        rt(
+            "goose",
+            Some(".config/goose"),
+            xdg.join("goose/config.json"),
+            McpShape::McpServers,
+            Some(xdg.join("goose/hooks.json")),
+            HookShape::Claude,
+            CLAUDE_5,
+        ),
+        rt(
+            "crush",
+            Some(".config/crush"),
+            xdg.join("crush/crush.json"),
+            McpShape::CrushMcp,
+            Some(xdg.join("crush/crush.json")),
+            HookShape::Crush,
+            &["PreToolUse", "PostToolUse"],
+        ),
+        rt(
+            "openhands",
+            Some(".openhands"),
+            home.join(".openhands/settings.json"),
+            McpShape::McpServers,
+            Some(home.join(".openhands/hooks.json")),
+            HookShape::Claude,
+            CLAUDE_5,
+        ),
+        rt(
+            "amazon-q",
+            Some(".aws/amazonq"),
+            home.join(".aws/amazonq/mcp.json"),
+            McpShape::McpServers,
+            Some(home.join(".aws/amazonq/cli-agents/q_cli_default.json")),
+            HookShape::AmazonQ,
+            AMZQ_EVENTS,
+        ),
+        rt(
+            "continue",
+            Some(".continue"),
+            home.join(".continue/mcp.json"),
+            McpShape::McpServers,
+            Some(home.join(".continue/hooks.json")),
+            HookShape::Cursor,
+            CURSOR_5,
+        ),
+        rt(
+            "amp",
+            Some(".config/amp"),
+            xdg.join("amp/settings.json"),
+            McpShape::McpServers,
+            Some(xdg.join("amp/hooks.json")),
+            HookShape::Cursor,
+            CURSOR_5,
+        ),
     ]
 }
 
@@ -563,20 +521,9 @@ fn normalize_runtime_id(raw: &str) -> &str {
 }
 
 fn runtime_is_detected(rt: &RuntimeSpec, home: &Path) -> bool {
-    if rt.mcp_file.exists() {
-        return true;
-    }
-    if let Some(hf) = &rt.hook_file
-        && hf.exists()
-    {
-        return true;
-    }
-    if let Some(marker) = rt.marker_rel
-        && home.join(marker).exists()
-    {
-        return true;
-    }
-    false
+    rt.mcp_file.exists()
+        || rt.hook_file.as_ref().is_some_and(|hf| hf.exists())
+        || rt.marker_rel.is_some_and(|m| home.join(m).exists())
 }
 
 fn backup_and_write_atomic(
@@ -625,35 +572,60 @@ fn backup_and_write_atomic(
     Ok((true, backup))
 }
 
-#[allow(
-    clippy::expect_used,
-    reason = "entry was inserted as Value::Object on the preceding line"
-)]
+fn read_json_object_or_empty(path: &Path) -> Result<Map<String, Value>, String> {
+    if !path.is_file() {
+        return Ok(Map::new());
+    }
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if raw.trim().is_empty() {
+        Ok(Map::new())
+    } else {
+        serde_json::from_str::<Map<String, Value>>(&raw)
+            .map_err(|e| format!("{} must contain a JSON object: {e}", path.display()))
+    }
+}
+
+fn write_json_doc(
+    path: &Path,
+    doc: Map<String, Value>,
+    runtime_id: &str,
+    action: &str,
+    dry_run: bool,
+    changes: &mut Vec<NativeInitFileChange>,
+) -> Result<(), String> {
+    let rendered =
+        serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())? + "\n";
+    let (changed, backup) = backup_and_write_atomic(path, &rendered, dry_run)?;
+    if changed {
+        changes.push(NativeInitFileChange {
+            runtime_id: runtime_id.into(),
+            file: path.display().to_string(),
+            action: action.into(),
+            backup,
+        });
+    }
+    Ok(())
+}
+
 fn ensure_obj_field<'a>(
     parent: &'a mut Map<String, Value>,
     key: &str,
-) -> &'a mut Map<String, Value> {
+) -> Option<&'a mut Map<String, Value>> {
     if !parent.get(key).is_some_and(Value::is_object) {
         parent.insert(key.to_string(), Value::Object(Map::new()));
     }
-    parent
-        .get_mut(key)
-        .and_then(Value::as_object_mut)
-        .expect("object field inserted")
+    parent.get_mut(key).and_then(Value::as_object_mut)
 }
 
-#[allow(
-    clippy::expect_used,
-    reason = "entry was inserted as Value::Array on the preceding line"
-)]
-fn ensure_arr_field<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Vec<Value> {
+fn ensure_arr_field<'a>(
+    parent: &'a mut Map<String, Value>,
+    key: &str,
+) -> Option<&'a mut Vec<Value>> {
     if !parent.get(key).is_some_and(Value::is_array) {
         parent.insert(key.to_string(), Value::Array(Vec::new()));
     }
-    parent
-        .get_mut(key)
-        .and_then(Value::as_array_mut)
-        .expect("array field inserted")
+    parent.get_mut(key).and_then(Value::as_array_mut)
 }
 
 fn push_unique_hook(arr: &mut Vec<Value>, candidate: Value, hook_cmd_marker: &str) {
@@ -663,6 +635,12 @@ fn push_unique_hook(arr: &mut Vec<Value>, candidate: Value, hook_cmd_marker: &st
     });
     if !already {
         arr.push(candidate);
+    }
+}
+
+fn push_event_hook(hooks_obj: &mut Map<String, Value>, ev: &str, candidate: Value, marker: &str) {
+    if let Some(arr) = ensure_arr_field(hooks_obj, ev) {
+        push_unique_hook(arr, candidate, marker);
     }
 }
 
@@ -681,31 +659,31 @@ fn wrap_other_mcp_servers(
         let Some(obj) = entry.as_object_mut() else {
             continue;
         };
-        let Some(cmd_val) = obj.get("command").cloned() else {
+        let Some(cmd_str) = obj
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|s| !s.contains("vestige"))
+            .map(str::to_string)
+        else {
             continue;
         };
-        if let Some(cmd_str) = cmd_val.as_str() {
-            if cmd_str.contains("vestige") {
-                continue;
-            }
-            let mut orig_args: Vec<Value> = obj
-                .get("args")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mut wrapped_args = vec![
-                json!("--data-dir"),
-                json!(data_str),
-                json!("proxy"),
-                json!("--runtime"),
-                json!(runtime_id),
-                json!("--"),
-                json!(cmd_str),
-            ];
-            wrapped_args.append(&mut orig_args);
-            obj.insert("command".into(), json!(vestige_str));
-            obj.insert("args".into(), Value::Array(wrapped_args));
-        }
+        let mut orig_args = obj
+            .get("args")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut wrapped_args = vec![
+            json!("--data-dir"),
+            json!(data_str),
+            json!("proxy"),
+            json!("--runtime"),
+            json!(runtime_id),
+            json!("--"),
+            json!(cmd_str),
+        ];
+        wrapped_args.append(&mut orig_args);
+        obj.insert("command".into(), json!(vestige_str));
+        obj.insert("args".into(), Value::Array(wrapped_args));
     }
 }
 
@@ -720,19 +698,15 @@ fn merge_hooks_into_json(
     }
     let hook_str = hook_bin.display().to_string();
     let data_str = data_dir.display().to_string();
-    let mk_cmd = |ev: &str| -> String {
-        [
+    let mk_cmd = |ev: &str| {
+        format!(
+            "{} dispatch {} {ev} --data-dir {} --with-reflex",
             shell_quote(&hook_str),
-            "dispatch".to_string(),
-            rt.id.to_string(),
-            ev.to_string(),
-            "--data-dir".to_string(),
-            shell_quote(&data_str),
-            "--with-reflex".to_string(),
-        ]
-        .join(" ")
+            rt.id,
+            shell_quote(&data_str)
+        )
     };
-    let mk_ps_cmd = |ev: &str| -> String {
+    let mk_ps_cmd = |ev: &str| {
         format!(
             "& {} dispatch {} {} --data-dir {} --with-reflex",
             powershell_quote(&hook_str),
@@ -746,9 +720,10 @@ fn merge_hooks_into_json(
         HookShape::None => {}
         HookShape::Claude | HookShape::GeminiMs => {
             let is_ms = rt.hook_shape == HookShape::GeminiMs;
-            let hooks_obj = ensure_obj_field(doc, "hooks");
+            let Some(hooks_obj) = ensure_obj_field(doc, "hooks") else {
+                return;
+            };
             for &ev in rt.events {
-                let cmd = mk_cmd(ev);
                 let marker = format!("dispatch {} {ev}", rt.id);
                 let is_pre = matches!(ev, "PreToolUse" | "PermissionRequest" | "BeforeTool");
                 let is_post = matches!(ev, "PostToolUse" | "PostToolUseFailure" | "AfterTool");
@@ -760,7 +735,7 @@ fn merge_hooks_into_json(
                     );
                 }
                 handler.insert("type".into(), json!("command"));
-                handler.insert("command".into(), json!(cmd));
+                handler.insert("command".into(), json!(mk_cmd(ev)));
                 handler.insert("timeout".into(), json!(if is_ms { 15000 } else { 15 }));
                 if is_pre && !is_ms {
                     handler.insert("onFailure".into(), json!("block"));
@@ -770,17 +745,15 @@ fn merge_hooks_into_json(
                     group.insert("matcher".into(), json!(if is_ms { ".*" } else { "*" }));
                 }
                 group.insert("hooks".into(), json!([Value::Object(handler)]));
-                let arr = ensure_arr_field(hooks_obj, ev);
-                push_unique_hook(arr, Value::Object(group), &marker);
+                push_event_hook(hooks_obj, ev, Value::Object(group), &marker);
             }
         }
         HookShape::Cursor => {
-            if !doc.contains_key("version") {
-                doc.insert("version".into(), json!(1));
-            }
-            let hooks_obj = ensure_obj_field(doc, "hooks");
+            doc.entry("version".to_string()).or_insert_with(|| json!(1));
+            let Some(hooks_obj) = ensure_obj_field(doc, "hooks") else {
+                return;
+            };
             for &ev in rt.events {
-                let cmd = mk_cmd(ev);
                 let marker = format!("dispatch {} {ev}", rt.id);
                 let fail_closed = matches!(
                     ev,
@@ -790,24 +763,24 @@ fn merge_hooks_into_json(
                         | "beforeReadFile"
                         | "stop"
                 );
-                let mut entry = Map::new();
-                entry.insert("command".into(), json!(cmd));
-                entry.insert("timeout".into(), json!(12));
-                entry.insert("failClosed".into(), json!(fail_closed));
+                let mut entry = Map::from_iter([
+                    ("command".into(), json!(mk_cmd(ev))),
+                    ("timeout".into(), json!(12)),
+                    ("failClosed".into(), json!(fail_closed)),
+                ]);
                 if matches!(ev, "preToolUse" | "postToolUse" | "postToolUseFailure") {
                     entry.insert("matcher".into(), json!(".*"));
                 } else if ev == "beforeShellExecution" {
                     entry.insert("matcher".into(), json!("*"));
                 }
-                let arr = ensure_arr_field(hooks_obj, ev);
-                push_unique_hook(arr, Value::Object(entry), &marker);
+                push_event_hook(hooks_obj, ev, Value::Object(entry), &marker);
             }
         }
         HookShape::Copilot => {
-            if !doc.contains_key("version") {
-                doc.insert("version".into(), json!(1));
-            }
-            let hooks_obj = ensure_obj_field(doc, "hooks");
+            doc.entry("version".to_string()).or_insert_with(|| json!(1));
+            let Some(hooks_obj) = ensure_obj_field(doc, "hooks") else {
+                return;
+            };
             for &ev in rt.events {
                 let marker = format!("dispatch {} {ev}", rt.id);
                 let entry = json!({
@@ -816,35 +789,37 @@ fn merge_hooks_into_json(
                     "powershell": mk_ps_cmd(ev),
                     "timeoutSec": 15,
                 });
-                let arr = ensure_arr_field(hooks_obj, ev);
-                push_unique_hook(arr, entry, &marker);
+                push_event_hook(hooks_obj, ev, entry, &marker);
             }
         }
         HookShape::Windsurf => {
-            let hooks_obj = ensure_obj_field(doc, "hooks");
+            let Some(hooks_obj) = ensure_obj_field(doc, "hooks") else {
+                return;
+            };
             for &ev in rt.events {
                 let marker = format!("dispatch {} {ev}", rt.id);
                 let entry = json!({
                     "command": mk_cmd(ev),
                     "show_output": ev == "pre_user_prompt",
                 });
-                let arr = ensure_arr_field(hooks_obj, ev);
-                push_unique_hook(arr, entry, &marker);
+                push_event_hook(hooks_obj, ev, entry, &marker);
             }
         }
         HookShape::Kiro => {
-            if !doc.contains_key("version") {
-                doc.insert("version".into(), json!("v1"));
-            }
-            let arr = ensure_arr_field(doc, "hooks");
+            doc.entry("version".to_string())
+                .or_insert_with(|| json!("v1"));
+            let Some(arr) = ensure_arr_field(doc, "hooks") else {
+                return;
+            };
             for &ev in rt.events {
                 let marker = format!("dispatch {} {ev}", rt.id);
-                let mut entry = Map::new();
-                entry.insert(
-                    "name".into(),
-                    json!(format!("vestige-{}", ev.to_ascii_lowercase())),
-                );
-                entry.insert("trigger".into(), json!(ev));
+                let mut entry = Map::from_iter([
+                    (
+                        "name".into(),
+                        json!(format!("vestige-{}", ev.to_ascii_lowercase())),
+                    ),
+                    ("trigger".into(), json!(ev)),
+                ]);
                 if matches!(ev, "PreToolUse" | "PostToolUse" | "PostFileSave") {
                     entry.insert("matcher".into(), json!(".*"));
                 }
@@ -856,10 +831,11 @@ fn merge_hooks_into_json(
             }
         }
         HookShape::Crush => {
-            if !doc.contains_key("$schema") {
-                doc.insert("$schema".into(), json!("https://charm.land/crush.json"));
-            }
-            let hooks_obj = ensure_obj_field(doc, "hooks");
+            doc.entry("$schema".to_string())
+                .or_insert_with(|| json!("https://charm.land/crush.json"));
+            let Some(hooks_obj) = ensure_obj_field(doc, "hooks") else {
+                return;
+            };
             for &ev in rt.events {
                 let marker = format!("dispatch {} {ev}", rt.id);
                 let entry = json!({
@@ -868,15 +844,15 @@ fn merge_hooks_into_json(
                     "command": mk_cmd(ev),
                     "timeout": 12,
                 });
-                let arr = ensure_arr_field(hooks_obj, ev);
-                push_unique_hook(arr, entry, &marker);
+                push_event_hook(hooks_obj, ev, entry, &marker);
             }
         }
         HookShape::AmazonQ => {
-            if !doc.contains_key("name") {
-                doc.insert("name".into(), json!("q_cli_default"));
-            }
-            let hooks_obj = ensure_obj_field(doc, "hooks");
+            doc.entry("name".to_string())
+                .or_insert_with(|| json!("q_cli_default"));
+            let Some(hooks_obj) = ensure_obj_field(doc, "hooks") else {
+                return;
+            };
             for &ev in rt.events {
                 let marker = format!("dispatch {} {ev}", rt.id);
                 let mut entry = Map::new();
@@ -885,15 +861,13 @@ fn merge_hooks_into_json(
                 }
                 entry.insert("command".into(), json!(mk_cmd(ev)));
                 entry.insert("timeout_ms".into(), json!(12000));
-                let arr = ensure_arr_field(hooks_obj, ev);
-                push_unique_hook(arr, Value::Object(entry), &marker);
+                push_event_hook(hooks_obj, ev, Value::Object(entry), &marker);
             }
         }
     }
 }
 
-/// Configure MCP server + native Rust `vestige-hook` lifecycle hooks across detected
-/// (or explicitly requested) runtimes with zero Node.js dependency.
+/// Configure MCP server + native Rust `vestige-hook` lifecycle hooks across detected/requested runtimes.
 pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitReport, String> {
     if !opts.dry_run {
         fs::create_dir_all(&opts.data_dir)
@@ -935,11 +909,9 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
             continue;
         }
 
-        // Check for JSONC comments (#515) before modifying any JSON config file.
         if rt.mcp_shape != McpShape::CodexToml
             && rt.mcp_file.is_file()
-            && let Ok(raw) = fs::read_to_string(&rt.mcp_file)
-            && has_jsonc_comments(&raw)
+            && fs::read_to_string(&rt.mcp_file).is_ok_and(|raw| has_jsonc_comments(&raw))
         {
             skipped_commented.push(format!("{}: {}", rt.id, rt.mcp_file.display()));
             continue;
@@ -947,8 +919,7 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
         if let Some(hf) = &rt.hook_file
             && hf != &rt.mcp_file
             && hf.is_file()
-            && let Ok(raw) = fs::read_to_string(hf)
-            && has_jsonc_comments(&raw)
+            && fs::read_to_string(hf).is_ok_and(|raw| has_jsonc_comments(&raw))
         {
             skipped_commented.push(format!("{}: {}", rt.id, hf.display()));
             continue;
@@ -957,7 +928,6 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
         detected_runtimes.push(rt.id.to_string());
         let same_file = rt.hook_file.as_ref() == Some(&rt.mcp_file);
 
-        // 1. Update MCP configuration file (and hooks if same_file)
         if rt.mcp_shape == McpShape::CodexToml {
             let prev = fs::read_to_string(&rt.mcp_file).unwrap_or_default();
             if !prev.contains("[mcp_servers.vestige") {
@@ -965,15 +935,16 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
                     .unwrap_or_else(|_| "\"vestige-mcp\"".into());
                 let dir_str = serde_json::to_string(&opts.data_dir.display().to_string())
                     .unwrap_or_else(|_| "\"\"".into());
-                let block = format!(
-                    "{}[mcp_servers.vestige]\ncommand = {mcp_str}\nargs = [\"--data-dir\", {dir_str}]\n",
-                    if prev.is_empty() || prev.ends_with('\n') {
-                        if prev.is_empty() { "" } else { "\n" }
-                    } else {
-                        "\n\n"
-                    }
+                let lead = if prev.is_empty() {
+                    ""
+                } else if prev.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                let next = format!(
+                    "{prev}{lead}[mcp_servers.vestige]\ncommand = {mcp_str}\nargs = [\"--data-dir\", {dir_str}]\n"
                 );
-                let next = format!("{prev}{block}");
                 let (changed, backup) = backup_and_write_atomic(&rt.mcp_file, &next, opts.dry_run)?;
                 if changed {
                     changes.push(NativeInitFileChange {
@@ -985,50 +956,12 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
                 }
             }
         } else {
-            let mut doc: Map<String, Value> = if rt.mcp_file.is_file() {
-                let raw = fs::read_to_string(&rt.mcp_file)
-                    .map_err(|e| format!("failed to read {}: {e}", rt.mcp_file.display()))?;
-                if raw.trim().is_empty() {
-                    Map::new()
-                } else {
-                    serde_json::from_str::<Map<String, Value>>(&raw).map_err(|e| {
-                        format!("{} must contain a JSON object: {e}", rt.mcp_file.display())
-                    })?
-                }
-            } else {
-                Map::new()
-            };
-
+            let mut doc = read_json_object_or_empty(&rt.mcp_file)?;
             let mcp_cmd = mcp_bin.display().to_string();
             let data_str = opts.data_dir.display().to_string();
-            match rt.mcp_shape {
-                McpShape::McpServers => {
-                    let servers = ensure_obj_field(&mut doc, "mcpServers");
-                    servers.entry("vestige".to_string()).or_insert_with(|| {
-                        json!({
-                            "command": mcp_cmd,
-                            "args": ["--data-dir", data_str],
-                        })
-                    });
-                    if opts.wrap_mcp {
-                        wrap_other_mcp_servers(servers, &vestige_bin, &opts.data_dir, rt.id);
-                    }
-                }
-                McpShape::VsCodeServers => {
-                    let servers = ensure_obj_field(&mut doc, "servers");
-                    servers.entry("vestige".to_string()).or_insert_with(|| {
-                        json!({
-                            "type": "stdio",
-                            "command": mcp_cmd,
-                            "args": ["--data-dir", data_str],
-                        })
-                    });
-                    if opts.wrap_mcp {
-                        wrap_other_mcp_servers(servers, &vestige_bin, &opts.data_dir, rt.id);
-                    }
-                }
-                McpShape::OpenCodeMcp => {
-                    let servers = ensure_obj_field(&mut doc, "mcp");
+
+            if rt.mcp_shape == McpShape::OpenCodeMcp {
+                if let Some(servers) = ensure_obj_field(&mut doc, "mcp") {
                     servers.entry("vestige".to_string()).or_insert_with(|| {
                         json!({
                             "type": "local",
@@ -1037,85 +970,56 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
                         })
                     });
                 }
-                McpShape::CrushMcp => {
-                    let servers = ensure_obj_field(&mut doc, "mcp");
+            } else {
+                let key = match rt.mcp_shape {
+                    McpShape::VsCodeServers => "servers",
+                    McpShape::CrushMcp => "mcp",
+                    McpShape::ZedContextServers => "context_servers",
+                    McpShape::McpServers | McpShape::OpenCodeMcp | McpShape::CodexToml => {
+                        "mcpServers"
+                    }
+                };
+                if let Some(servers) = ensure_obj_field(&mut doc, key) {
                     servers.entry("vestige".to_string()).or_insert_with(|| {
-                        json!({
-                            "command": mcp_cmd,
-                            "args": ["--data-dir", data_str],
-                        })
+                        if rt.mcp_shape == McpShape::VsCodeServers {
+                            json!({
+                                "type": "stdio",
+                                "command": mcp_cmd,
+                                "args": ["--data-dir", data_str],
+                            })
+                        } else {
+                            json!({
+                                "command": mcp_cmd,
+                                "args": ["--data-dir", data_str],
+                            })
+                        }
                     });
                     if opts.wrap_mcp {
                         wrap_other_mcp_servers(servers, &vestige_bin, &opts.data_dir, rt.id);
                     }
                 }
-                McpShape::ZedContextServers => {
-                    let servers = ensure_obj_field(&mut doc, "context_servers");
-                    servers.entry("vestige".to_string()).or_insert_with(|| {
-                        json!({
-                            "command": mcp_cmd,
-                            "args": ["--data-dir", data_str],
-                        })
-                    });
-                    if opts.wrap_mcp {
-                        wrap_other_mcp_servers(servers, &vestige_bin, &opts.data_dir, rt.id);
-                    }
-                }
-                McpShape::CodexToml => {}
             }
 
             if same_file {
                 merge_hooks_into_json(&mut doc, rt, &hook_bin, &opts.data_dir);
             }
-
-            let rendered = serde_json::to_string_pretty(&Value::Object(doc))
-                .map_err(|e| e.to_string())?
-                + "\n";
-            let (changed, backup) = backup_and_write_atomic(&rt.mcp_file, &rendered, opts.dry_run)?;
-            if changed {
-                changes.push(NativeInitFileChange {
-                    runtime_id: rt.id.into(),
-                    file: rt.mcp_file.display().to_string(),
-                    action: if same_file {
-                        "mcp+hooks".into()
-                    } else {
-                        "mcp".into()
-                    },
-                    backup,
-                });
-            }
+            write_json_doc(
+                &rt.mcp_file,
+                doc,
+                rt.id,
+                if same_file { "mcp+hooks" } else { "mcp" },
+                opts.dry_run,
+                &mut changes,
+            )?;
         }
 
-        // 2. Update separate lifecycle hook config file when distinct from mcp_file
         if !same_file
             && let Some(hf) = &rt.hook_file
             && rt.hook_shape != HookShape::None
         {
-            let mut hdoc: Map<String, Value> = if hf.is_file() {
-                let raw = fs::read_to_string(hf)
-                    .map_err(|e| format!("failed to read {}: {e}", hf.display()))?;
-                if raw.trim().is_empty() {
-                    Map::new()
-                } else {
-                    serde_json::from_str::<Map<String, Value>>(&raw)
-                        .map_err(|e| format!("{} must contain a JSON object: {e}", hf.display()))?
-                }
-            } else {
-                Map::new()
-            };
+            let mut hdoc = read_json_object_or_empty(hf)?;
             merge_hooks_into_json(&mut hdoc, rt, &hook_bin, &opts.data_dir);
-            let rendered = serde_json::to_string_pretty(&Value::Object(hdoc))
-                .map_err(|e| e.to_string())?
-                + "\n";
-            let (changed, backup) = backup_and_write_atomic(hf, &rendered, opts.dry_run)?;
-            if changed {
-                changes.push(NativeInitFileChange {
-                    runtime_id: rt.id.into(),
-                    file: hf.display().to_string(),
-                    action: "hooks".into(),
-                    backup,
-                });
-            }
+            write_json_doc(hf, hdoc, rt.id, "hooks", opts.dry_run, &mut changes)?;
         }
     }
 
@@ -1132,11 +1036,9 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
 }
 
 fn extract_proxy_fields(tool_input: &Value) -> (Option<String>, Option<String>) {
-    let command = tool_input
-        .get("command")
-        .or_else(|| tool_input.get("cmd"))
-        .or_else(|| tool_input.get("command_line"))
-        .and_then(Value::as_str)
+    let command = ["command", "cmd", "command_line"]
+        .into_iter()
+        .find_map(|k| tool_input.get(k).and_then(Value::as_str))
         .map(str::to_string);
     let primary_path = [
         "file_path",
@@ -1147,24 +1049,20 @@ fn extract_proxy_fields(tool_input: &Value) -> (Option<String>, Option<String>) 
         "AbsolutePath",
         "uri",
     ]
-    .iter()
-    .find_map(|k| tool_input.get(*k).and_then(Value::as_str))
+    .into_iter()
+    .find_map(|k| tool_input.get(k).and_then(Value::as_str))
     .map(str::to_string);
     (command, primary_path)
 }
 
 /// Evaluate one JSON-RPC line inside the `vestige proxy` MCP stdio firewall.
-///
-/// Returns `Ok(None)` when the message is allowed (passing along the original or
-/// rewritten JSON-RPC line via `Ok(Some((true, forward_line)))`), or
-/// `Ok(Some((false, error_response_line)))` when the call is blocked fail-closed
-/// before reaching the downstream MCP server.
 pub fn evaluate_proxy_jsonrpc_line(
     line: &str,
     data_dir: &Path,
     runtime: &str,
     write_receipt: bool,
 ) -> (bool, String) {
+    let _ = data_dir;
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return (true, String::new());
@@ -1172,12 +1070,7 @@ pub fn evaluate_proxy_jsonrpc_line(
     let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
         return (true, format!("{trimmed}\n"));
     };
-    let method = msg
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if method != "tools/call" {
+    if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
         return (true, format!("{trimmed}\n"));
     }
 
@@ -1203,7 +1096,6 @@ pub fn evaluate_proxy_jsonrpc_line(
                 .filter(|s| !s.trim().is_empty())
         });
 
-    let _ = data_dir;
     let (command, file_path) = extract_proxy_fields(&tool_args);
     let cwd = tool_args
         .get("cwd")
@@ -1220,19 +1112,14 @@ pub fn evaluate_proxy_jsonrpc_line(
     } else {
         GuardAuthority::Agent
     };
-    let payload_json = json!({
-        "tool_name": tool_name,
-        "tool_input": tool_args,
-    })
-    .to_string();
     let req = GuardEvalRequest {
         event: "PreToolUse".to_string(),
         runtime: runtime.to_string(),
+        payload_json: json!({ "tool_name": tool_name, "tool_input": tool_args }).to_string(),
         tool_name,
         command,
         file_path,
         cwd,
-        payload_json,
         session_id: format!("proxy-{}", std::process::id()),
         authority,
         deterministic_rule_hit: None,
@@ -1243,25 +1130,17 @@ pub fn evaluate_proxy_jsonrpc_line(
     };
 
     let mut verdict = evaluate_gate_request(req.clone());
-    if verdict.decision != vestige_core::providers::GuardDecision::Allow {
-        let op_home = operator_home_dir();
-        let action_digest = crate::native_gate::compute_action_digest(&req);
-        if try_consume_single_use_permit(&op_home, &action_digest) {
-            verdict = vestige_core::providers::GuardEvalVerdict::allow(
-                "vestige-owner-permit",
-                verdict.latency_us,
-            );
-        }
+    if verdict.decision != GuardDecision::Allow
+        && try_consume_single_use_permit(&operator_home_dir(), &compute_action_digest(&req))
+    {
+        verdict = GuardEvalVerdict::allow("vestige-owner-permit", verdict.latency_us);
     }
 
-    let receipt = if write_receipt {
-        let rpath = today_receipts_path(&operator_home_dir());
-        append_receipt_o1(&rpath, &req, &verdict).ok()
-    } else {
-        None
-    };
+    let receipt = write_receipt
+        .then(|| append_receipt_o1(&today_receipts_path(&operator_home_dir()), &req, &verdict).ok())
+        .flatten();
 
-    if verdict.decision != vestige_core::providers::GuardDecision::Allow {
+    if verdict.decision != GuardDecision::Allow {
         let stop_text = format_stop_stderr(&verdict, receipt.as_ref(), &req);
         let resp = json!({
             "jsonrpc": "2.0",
@@ -1306,8 +1185,7 @@ pub fn run_mcp_stdio_proxy(
     let out_mutex: Arc<Mutex<std::io::Stdout>> = Arc::new(Mutex::new(std::io::stdout()));
     let out_relay = Arc::clone(&out_mutex);
     let relay_handle = std::thread::spawn(move || {
-        let reader = BufReader::new(child_stdout);
-        for line in reader.lines() {
+        for line in BufReader::new(child_stdout).lines() {
             let Ok(text) = line else {
                 break;
             };
@@ -1319,8 +1197,7 @@ pub fn run_mcp_stdio_proxy(
     });
 
     let stdin = std::io::stdin();
-    let reader = BufReader::new(stdin.lock());
-    for line in reader.lines() {
+    for line in BufReader::new(stdin.lock()).lines() {
         let Ok(raw_line) = line else {
             break;
         };

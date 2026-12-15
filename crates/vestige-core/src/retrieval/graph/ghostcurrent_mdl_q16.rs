@@ -1,17 +1,4 @@
-//! GhostCurrent — Arbitrary-Depth Absorbing Kirchhoff–MDL Multi-Hop Engine (Q16.16)
-//!
-//! Replaces depth-capped 2-hop heuristics with a single principled integer electrical-network
-//! and Rissanen MDL solver:
-//!   1. **Epistemic Deficit Gate**: seals Slot 0 on solved single-hop queries (zero regression),
-//!      opens strictly on coverage/type/supersession/multi-hop epistemic deficits.
-//!   2. **4-Tier Typed Carrier Graph + Logarithmic Hub Conductance**:
-//!      `g(c) = tier_w * Q16^2 / (isqrt(df * Q16) * (1 + floor(log2(df))) * 128)`.
-//!   3. **Dual Current Injection**: lexical seed turns + virtual query node `Q` via KITE/WordNet/GeoNames.
-//!   4. **Strata Live-Leaf Law**: superseded turns (`g_sink = 0`) forward current along
-//!      arbitrary-depth `2..=16` revision chains until reaching an un-superseded live leaf.
-//!   5. **Hashimoto Non-Backtracking (`c_in != c_out`) + Series/Parallel Kirchhoff Summation**:
-//!      multiple independent clue paths converging on one turn ADD their conductances.
-//!   6. **Rissanen MDL Branch-and-Bound Dijkstra**: bounded `<= 128` settled states, zero floats.
+//! GhostCurrent — Arbitrary-Depth Absorbing Kirchhoff–MDL Multi-Hop Engine (Q16.16) Replaces depth-capped 2-hop heuristics with a single principled integer electrical-network and Rissanen MDL solver: 1. **Epistemic Deficit Gate**: seals Slot 0 on solved single-hop queries (zero regression), opens strictly on coverage/type/supersession/multi-hop epistemic deficits.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -281,8 +268,7 @@ struct SearchState {
     last_carrier: u32,
     origin_sess: usize,
     path_idx: usize,
-    /// AC GhostCurrent (`#853`): false = constructive truth channel (`G_t`),
-    /// true = refuted / negated / analepsis-clashing falsity channel (`G_f`).
+    /// AC GhostCurrent (`#853`): false = constructive truth channel (`G_t`), true = refuted / negated / analepsis-clashing falsity channel (`G_f`).
     polarity_false: bool,
     /// Reichenbach temporal phase `theta_time in {-1, 0, +1}` of current turn's session.
     phase: i8,
@@ -348,9 +334,7 @@ fn reconstruct_receipt_ids(paths: &[PathNode], idx: usize) -> Vec<String> {
     receipts
 }
 
-/// Self-Plasticizing Strata Conductance (`#854`): deterministic `Q16.16` outcome multiplier
-/// `M_outcome(u, v)` and exact proof receipt IDs for hop `(u, v)`.
-/// Returns `(CONDUCTANCE_Q16_ONE, [])` in O(1) whenever no outcome receipts exist (0.00% drift).
+/// Self-Plasticizing Strata Conductance (`#854`): deterministic `Q16.16` outcome multiplier `M_outcome(u, v)` and exact proof receipt IDs for hop `(u, v)`.
 fn edge_outcome_plasticity_q16(ix: &Index, u: usize, v: usize) -> (u64, Vec<String>) {
     let edges = &ix.turns[u].outcome_edges;
     if edges.is_empty() {
@@ -575,14 +559,11 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
         }
     }
 
-    // Parallel AC Kirchhoff accumulation (#853): per-target per-carrier 2-channel `(g_true, g_false)`
-    // so distinct agreeing clue paths ADD constructively into `g_true_q16` while negated/refuted/
-    // analepsis-clashing paths accumulate into `g_false_q16`.
+    // Parallel AC Kirchhoff accumulation (#853): per-target per-carrier 2-channel `(g_true, g_false)` so distinct agreeing clue paths ADD constructively into `g_true_q16` while negated/refuted/ analepsis-clashing paths accumulate into `g_false_q16`.
     let mut per_target_carrier: BTreeMap<(usize, u32), (u64, u64)> = BTreeMap::new();
     let mut best_path_for_target: BTreeMap<usize, (u64, usize)> = BTreeMap::new();
     let mut target_receipt_ids: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    // Open-Circuit Back-EMF (#855): track settled node conductance/depth/solved-mask, grounded live
-    // sinks, WH slot satisfaction, and OOV open-class query terms missing from the corpus.
+    // Open-Circuit Back-EMF (#855): track settled node conductance/depth/solved-mask, grounded live sinks, WH slot satisfaction, and OOV open-class query terms missing from the corpus.
     let required_wh_slot = wh_slot_type_label(&inp.q.text);
     let oov_query_words: Vec<String> = {
         let mut oov = Vec::new();
@@ -603,10 +584,7 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
         }
         oov
     };
-    // Strong WH answer-class grounding for #855 Open-Circuit Back-EMF:
-    // requires verified class match (`lr >= 2 || dur >= 2`, e.g. GeoNames/Wikidata/WordNet place,
-    // inline date/clock, explicit unit-quantity, or person/org entity) — never a bare `form_midcap`
-    // (`lr == 1`) heuristic — so ungrounded bridge turns carrying capitalized entities stay open!
+    // Strong WH answer-class grounding for #855 Open-Circuit Back-EMF: requires verified class match (`lr >= 2 || dur >= 2`, e.g. GeoNames/Wikidata/WordNet place, inline date/clock, explicit unit-quantity, or person/org entity) — never a bare `form_midcap` (`lr == 1`) heuristic — so ungrounded bridge turns carrying capitalized entities stay open!
     let turn_satisfies_wh_slot = |ti: usize| -> bool {
         if spec.has_wh_answer_class() {
             let (lr, dur) = eval_li_roth_turn(inp.ix, &spec, ti);
@@ -668,8 +646,7 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
             }
         }
 
-        // Strata Live-Leaf Law: superseded turns have g_sink = 0 and forward current along
-        // arbitrary-depth revision chains up to MAX_SUP_HOPS.
+        // Strata Live-Leaf Law: superseded turns have g_sink = 0 and forward current along arbitrary-depth revision chains up to MAX_SUP_HOPS.
         if is_sup {
             if st.sup_hops < MAX_SUP_HOPS
                 && let Some(nexts) = fwd_sup.get(&st.turn)
@@ -716,9 +693,7 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
                     }
                 }
             }
-            // Strata Live-Leaf Law keeps `g_sink = 0` on superseded nodes for all normal/current-state
-            // queries; on contradiction/audit queries (#853), superseded theses also deposit so Belnap
-            // `Both` captures both the superseded thesis and its contradicting antithesis.
+            // Strata Live-Leaf Law keeps `g_sink = 0` on superseded nodes for all normal/current-state queries; on contradiction/audit queries (#853), superseded theses also deposit so Belnap `Both` captures both the superseded thesis and its contradicting antithesis.
             if !is_contradiction_q {
                 continue;
             }
@@ -862,8 +837,7 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
                 if path_contains(&paths, st.path_idx, v) {
                     continue;
                 }
-                // #854 Self-Plasticizing Strata Conductance: scale wire conductance by recorded
-                // outcome multiplier BEFORE Ohm/Kirchhoff series combination (`r = Q16^2 / kappa_eff`).
+                // #854 Self-Plasticizing Strata Conductance: scale wire conductance by recorded outcome multiplier BEFORE Ohm/Kirchhoff series combination (`r = Q16^2 / kappa_eff`).
                 let (m_q16, rcpts) = edge_outcome_plasticity_q16(inp.ix, st.turn, v);
                 let g_edge_eff = crate::composition::apply_outcome_conductance_q16(g_edge, m_q16);
                 let g_series = series_conductance_q16(st.conductance_q16, g_edge_eff);
@@ -874,8 +848,7 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
                 let u_sess = inp.ix.turns[st.turn].session;
                 let v_sess = inp.ix.turns[v].session;
                 let v_phase = sess_phase.get(v_sess).copied().unwrap_or(0);
-                // #853 AC Reichenbach-Belnap phase transition: analepsis clash (prospective -> flashback
-                // or flashback target on current_state) or negated/refuted turn routes into `G_f`.
+                // #853 AC Reichenbach-Belnap phase transition: analepsis clash (prospective -> flashback or flashback target on current_state) or negated/refuted turn routes into `G_f`.
                 let analepsis_clash =
                     (st.phase == 1 && v_phase == -1) || (inp.eff_it.current_state && v_phase == -1);
                 let v_negated = strict_false_channel
@@ -974,14 +947,9 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
         ent.1 = ent.1.saturating_add(gf);
     }
 
-    // Compute Belnap FOUR_2 effective ranking scores:
-    // - On contradiction/audit queries: Belnap `Both` (`g_true >= tau && g_false >= tau`) ranks by
-    //   Knowledge Order `g_true + g_false`, and conflicting `(v_thesis, v_antithesis)` pairs are
-    //   extracted for Slots 0 & 1 co-seating.
-    // - On normal / `current_state` / `knowledge_update` queries: Truth Order `g_true - g_false`.
+    // Compute Belnap FOUR_2 effective ranking scores: - On contradiction/audit queries: Belnap `Both` (`g_true >= tau && g_false >= tau`) ranks by Knowledge Order `g_true + g_false`, and conflicting `(v_thesis, v_antithesis)` pairs are extracted for Slots 0 & 1 co-seating.
     let mut totals: BTreeMap<usize, u64> = BTreeMap::new();
-    // `(ti, is_belnap_both, knowledge_or_truth_score)` so Belnap `Both` theses (`gt >= tau && gf >= tau`)
-    // rank by Knowledge Order `gt + gf` ahead of incidental seed turns.
+    // `(ti, is_belnap_both, knowledge_or_truth_score)` so Belnap `Both` theses (`gt >= tau && gf >= tau`) rank by Knowledge Order `gt + gf` ahead of incidental seed turns.
     let mut best_thesis: Option<(usize, bool, u64)> = None;
     let mut best_antithesis: Option<(usize, u64)> = None;
     for (&ti, &(gt, gf)) in &target_admittance {
@@ -1065,8 +1033,7 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
     witness_receipt_ids.sort();
     witness_receipt_ids.dedup();
 
-    // #855 Open-Circuit Back-EMF: compute best grounded absorbed current, residual MDL energy,
-    // circuit closure status, ungrounded frontier `u_frontier`, missing query groups, and WH slot.
+    // #855 Open-Circuit Back-EMF: compute best grounded absorbed current, residual MDL energy, circuit closure status, ungrounded frontier `u_frontier`, missing query groups, and WH slot.
     let best_absorbed_q16: u64 = grounded_sinks
         .iter()
         .map(|(&ti, &sink_g)| totals.get(&ti).copied().unwrap_or(sink_g))
@@ -1306,14 +1273,6 @@ pub(in crate::retrieval) fn apply_ghostcurrent_stage11_injection(
 }
 
 /// Stage-12 post-AT1 Slot-0 & witness-spine co-seating (strict zero-regression Epistemic Deficit law).
-///
-/// Only overrides Slot 0 when EITHER:
-///   0. `#853` Belnap `Both` dual-witness co-seating on explicit contradiction/audit queries, OR
-///   1. `h0` is directly superseded AND GhostCurrent proved `sup_live_leaf_of_h0` along `h0`'s own
-///      forward revision chain (never a random unrelated hop!), OR
-///   2. `h0` has TRUE zero-signal deficit (`h0_cov == 0 && h0_any_mask == 0 && t_own[h0] <= 0.0`),
-///      is a meta-echo/sign-off closure, only matches excluded terms, or is overridden by a proven
-///      `#854` Strata outcome receipt spine.
 pub(in crate::retrieval) fn apply_ghostcurrent_slot0_promotion(ctx: &mut GhostCurrentSlot0Ctx<'_>) {
     if !ctx.res.can_override_slot0 {
         return;
@@ -1323,7 +1282,6 @@ pub(in crate::retrieval) fn apply_ghostcurrent_slot0_promotion(ctx: &mut GhostCu
     };
 
     // Case 0 (#853 AC GhostCurrent): Belnap `Both` contradiction/audit dual-witness co-seating.
-    // Co-seats BOTH `[v_thesis, v_antithesis]` into Slots 0 & 1 (and syncs their owning sessions).
     if is_contradiction_or_audit_query(&ctx.q.text)
         && let Some((v_thesis, v_antithesis)) = ctx.res.belnap_dual_pair
         && v_thesis < ctx.ix.turns.len()
@@ -1418,8 +1376,7 @@ pub(in crate::retrieval) fn apply_ghostcurrent_slot0_promotion(ctx: &mut GhostCu
             || ql_gc.starts_with("what are the different ways")
             || (ql_gc.contains("which ") && ql_gc.contains(" should i")));
 
-    // Case 1: Proven live-leaf terminating h0's own forward supersession chain (strictly on current-state queries
-    // where the live leaf shares query topic coverage so unrelated revision links never hijack IF/IE/MSR/KU heads)
+    // Case 1: Proven live-leaf terminating h0's own forward supersession chain (strictly on current-state queries where the live leaf shares query topic coverage so unrelated revision links never hijack IF/IE/MSR/KU heads)
     let proven_sup_leaf =
         if h0_sup && ctx.eff_it.current_state && !ctx.eff_it.temporal && !h0_protected {
             ctx.res.sup_live_leaf_of_h0.filter(|&leaf| {
@@ -1437,8 +1394,7 @@ pub(in crate::retrieval) fn apply_ghostcurrent_slot0_promotion(ctx: &mut GhostCu
             None
         };
 
-    // Case 2: Un-handcuffed epistemic deficit rescue (`h0_non_sp_cov == 0`, meta-echo, or excluded-only head)
-    // gated by speaker alignment and strict `>= 1.25x` integer Kirchhoff current margin over `h0`.
+    // Case 2: Un-handcuffed epistemic deficit rescue (`h0_non_sp_cov == 0`, meta-echo, or excluded-only head) gated by speaker alignment and strict `>= 1.25x` integer Kirchhoff current margin over `h0`.
     let zero_cov_rescue = if proven_sup_leaf.is_none() && h0_deficit && !h0_protected && !pref_guard
     {
         let h0_g = ctx.res.target_scores.get(&h0).copied().unwrap_or(0);

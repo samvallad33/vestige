@@ -1,4 +1,4 @@
-//! Dashboard shared state
+//! Dashboard shared state.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -84,7 +84,6 @@ fn node_stability_q16(storage: &Storage, id: &str) -> i32 {
     scaled as i32
 }
 
-/// Shared application state for the dashboard
 #[derive(Clone)]
 pub struct AppState {
     pub storage: Arc<Storage>,
@@ -94,12 +93,7 @@ pub struct AppState {
     telemetry_replay: Arc<StdMutex<VecDeque<TelemetryFrame>>>,
     telemetry_seq: Arc<AtomicU64>,
     pub start_time: Instant,
-    /// Flips to `true` once when this dashboard stops serving: the listener
-    /// closes and every open WebSocket ends.
     stopped: Arc<watch::Sender<bool>>,
-    /// The tool bridge: one MCP server over the same store, cognitive engine
-    /// and event channel, built on first use, so a dashboard tool call runs
-    /// the exact path an agent's call runs.
     mcp: Arc<OnceLock<Arc<McpServer>>>,
     /// True when an async `event_tx` subscriber task converts every emitted
     /// `VestigeEvent` (both REST and `McpServer::emit`) into binary telemetry.
@@ -110,13 +104,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Create a new AppState with event broadcasting.
     pub fn new(storage: Arc<Storage>, cognitive: Option<Arc<Mutex<CognitiveEngine>>>) -> Self {
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self::with_event_tx(storage, cognitive, event_tx)
     }
 
-    /// Get a new event receiver (for WebSocket connections).
     pub fn subscribe(&self) -> broadcast::Receiver<VestigeEvent> {
         self.event_tx.subscribe()
     }
@@ -219,7 +211,6 @@ impl AppState {
             .map_or_default(|ring| ring.iter().copied().collect())
     }
 
-    /// The dashboard's MCP server (see the `mcp` field).
     pub fn mcp_server(&self) -> Arc<McpServer> {
         self.mcp
             .get_or_init(|| {
@@ -237,15 +228,12 @@ impl AppState {
             .clone()
     }
 
-    /// Stop serving: the listener closes and open WebSockets end.
     pub fn stop(&self) {
         self.stopped.send_replace(true);
     }
 
-    /// Resolves once [`AppState::stop`] has been called (at once if it was).
     pub async fn stopped(&self) {
         let mut stopped = self.stopped.subscribe();
-        // `wait_for` only errs when the sender is gone, and `self` holds it.
         let _ = stopped.wait_for(|stopped| *stopped).await;
     }
 

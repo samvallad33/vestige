@@ -1,25 +1,15 @@
-//! Failure Pairing. A failed call is saved once as a memory tagged with its
-//! signature, linked to the fix when the same command next succeeds, and the
-//! agent hears about it only when history already holds the answer: an earlier
-//! failure with the same signature that has a recorded fix, told at once, or a
-//! linked lesson that has faded, found in the background and told at the next
-//! firing. Probes that fail by design, interrupts, refusals and gate stops are
-//! never recorded. No model is involved anywhere in this path.
+//! Failure Pairing: records deterministic failure signatures (`fail-<sig>`),
+//! links fixes via `closes` / `closed_by` edges when the command next succeeds,
+//! surfaces prior fixes immediately, and checks for faded linked lessons off-path.
 
 use super::*;
 
-/// Fixes remembered by signature in reflex's own state.
 pub(super) const MAX_FIXES: usize = 1000;
-/// Open failures kept per session, waiting for the command that fixes them.
 const OPEN_KEEP: usize = 32;
-/// Files remembered per open failure as edited before the fix.
 const EDITED_KEEP: usize = 20;
-/// Earlier repeated failure nodes kept per open failure so one fix closes all repeats.
 const EXTRA_KEEP: usize = 64;
-/// A linked lesson below this retention has faded enough to mention.
 const FADED_PCT: f64 = 50.0;
 
-/// A fix reflex recorded for a failure signature.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[allow(
     clippy::struct_field_names,
@@ -33,12 +23,10 @@ pub(super) struct Fix {
     pub ts: String,
 }
 
-/// A failure of this session still waiting for the call that fixes it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct OpenFailure {
     pub sig: String,
     pub node: String,
-    /// Earlier unclosed failure node ids with the same `sig` so one fix closes all repeats.
     pub extra_nodes: Vec<String>,
     pub tool: String,
     pub words: String,
@@ -46,7 +34,6 @@ pub(super) struct OpenFailure {
     pub edited: Vec<String>,
 }
 
-/// What one failed call says about itself.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Failure {
     pub tool: String,
@@ -77,8 +64,6 @@ pub(super) fn is_shell(tool: &str) -> bool {
     )
 }
 
-/// The command reflex attributes the call to: the first segment of a chain
-/// that is not a directory change or a variable assignment.
 fn segment(command: &str) -> Vec<String> {
     for part in command.split(['&', '|', ';', '\n']) {
         let words: Vec<String> = part
@@ -97,21 +82,23 @@ fn segment(command: &str) -> Vec<String> {
 fn program(word: &str) -> String {
     let cleaned = word.trim_matches(|c: char| matches!(c, '"' | '\''));
     let leaf = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
-    if leaf.len() > 4 && leaf[leaf.len() - 4..].eq_ignore_ascii_case(".exe") {
-        leaf[..leaf.len() - 4].to_string()
+    if leaf.len() > 4
+        && leaf
+            .get(leaf.len() - 4..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe"))
+    {
+        leaf.get(..leaf.len() - 4).unwrap_or(leaf).to_string()
     } else {
         leaf.to_string()
     }
 }
 
-/// The first words that name what was run: the program and its first
-/// argument for a shell command, the tool name for anything else.
 pub(super) fn words_of(tool: &str, command: &str) -> String {
     if !is_shell(tool) {
         return tool.to_string();
     }
     let seg = segment(command);
-    let mut out: Vec<String> = Vec::new();
+    let mut out = Vec::new();
     if let Some(first) = seg.first() {
         out.push(program(first));
     }
@@ -123,8 +110,6 @@ pub(super) fn words_of(tool: &str, command: &str) -> String {
     out.join(" ")
 }
 
-/// Paths, numbers and hashes vary between two runs of the same failure, so
-/// they are masked before the signature is taken.
 pub(super) fn mask(line: &str) -> String {
     line.split_whitespace()
         .map(|w| {
@@ -142,40 +127,53 @@ pub(super) fn mask(line: &str) -> String {
         .join(" ")
 }
 
-/// Parse an exit code header line from Claude (`Exit code N`) or Antigravity (`Command exited with code N.`).
 pub(super) fn parse_exit_code_line(line: &str) -> Option<i64> {
-    let rest = line
-        .strip_prefix("Exit code ")
-        .or_else(|| line.strip_prefix("Command exited with code "))?;
-    rest.trim().trim_end_matches('.').parse::<i64>().ok()
+    line.strip_prefix("Exit code ")
+        .or_else(|| line.strip_prefix("Command exited with code "))?
+        .trim()
+        .trim_end_matches('.')
+        .parse::<i64>()
+        .ok()
 }
 
-/// Classify a failed call by a fixed table. `None` means it is not a failure
-/// worth remembering: an interrupt, a refusal, a gate stop, or a probe that
-/// answers by failing.
 pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) -> Option<Failure> {
-    if interrupt || tool.is_empty() {
-        return None;
-    }
-    let lower = error.to_lowercase();
-    let refused = [
+    const IGNORED_MARKERS: &[&str] = &[
         "doesn't want to proceed",
         "user rejected",
         "request interrupted",
         "permission denied by user",
-    ];
-    let stopped = [
         "hook error",
         "operator: stopped",
         "blocked by hook",
         "tool call denied by pre-tool hook",
         "denied by pre-tool hook",
     ];
-    if refused
-        .iter()
-        .chain(stopped.iter())
-        .any(|m| lower.contains(m))
-    {
+    const MISSING_MARKERS: &[&str] = &[
+        "no such file",
+        "does not exist",
+        "cannot find path",
+        "cannot find the path",
+        "itemnotfoundexception",
+        "pathnotfound",
+        "enoent",
+        "not found",
+        "could not find",
+        "not recognized",
+        "commandnotfoundexception",
+    ];
+    const READ_MISSING_MARKERS: &[&str] = &[
+        "does not exist",
+        "no such file",
+        "enoent",
+        "cannot find path",
+        "cannot find the path",
+        "not found",
+    ];
+    if interrupt || tool.is_empty() {
+        return None;
+    }
+    let lower = error.to_lowercase();
+    if IGNORED_MARKERS.iter().any(|m| lower.contains(m)) {
         return None;
     }
     let mut exit = None;
@@ -188,7 +186,7 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
         if l.contains("characters truncated]") {
             continue;
         }
-        line = l.chars().take(200).collect();
+        line = trim_chars(l, 200);
         break;
     }
     let words = words_of(tool, command);
@@ -198,23 +196,12 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
             .first()
             .map_or_default(|w| program(w))
             .to_ascii_lowercase();
-        let missing = lower.contains("no such file")
-            || lower.contains("does not exist")
-            || lower.contains("cannot find path")
-            || lower.contains("cannot find the path")
-            || lower.contains("itemnotfoundexception")
-            || lower.contains("pathnotfound")
-            || lower.contains("enoent")
-            || lower.contains("not found")
-            || lower.contains("could not find")
-            || lower.contains("not recognized")
-            || lower.contains("commandnotfoundexception");
         let probe = match prog.as_str() {
             "ls" | "dir" | "get-childitem" | "gci" | "test" | "[" | "test-path" | "stat"
             | "which" | "where" | "where.exe" | "get-command" | "gcm" | "type" | "command"
             | "file" | "readlink" | "realpath" | "grep" | "egrep" | "fgrep" | "rg" | "ag"
             | "ack" | "select-string" | "findstr" | "pgrep" | "pidof" | "diff" | "cmp" => {
-                missing || exit == Some(1)
+                exit == Some(1) || MISSING_MARKERS.iter().any(|m| lower.contains(m))
             }
             "git" => {
                 let sub = seg.get(1).map_or("", String::as_str);
@@ -231,19 +218,14 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
     } else if matches!(
         tool.to_ascii_lowercase().as_str(),
         "read" | "read_file" | "read_files" | "view" | "view_file" | "list_dir" | "list_files"
-    ) && (lower.contains("does not exist")
-        || lower.contains("no such file")
-        || lower.contains("enoent")
-        || lower.contains("cannot find path")
-        || lower.contains("cannot find the path")
-        || lower.contains("not found"))
+    ) && READ_MISSING_MARKERS.iter().any(|m| lower.contains(m))
     {
         return None;
     }
     if line.is_empty() {
         line = exit.map_or_else(|| "failed".into(), |e| format!("exit {e}"));
     }
-    let sig = sha256_hex(&format!("{tool}\n{words}\n{}", mask(&line)))[..16].to_string();
+    let sig = sha256_prefix(&format!("{tool}\n{words}\n{}", mask(&line)), 16);
     Some(Failure {
         tool: tool.to_string(),
         words,
@@ -253,10 +235,9 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
     })
 }
 
-/// Hide what looks like a credential before a command is saved.
 pub(super) fn redact(command: &str) -> String {
     let mut after_bearer = false;
-    command
+    let joined = command
         .split(' ')
         .map(|w| {
             let lower = w.to_lowercase();
@@ -280,49 +261,14 @@ pub(super) fn redact(command: &str) -> String {
             after_bearer = lower
                 .trim_matches(|c| c == '"' || c == '\'')
                 .ends_with("bearer");
-            if hide {
-                "<redacted>".to_string()
-            } else {
-                w.to_string()
-            }
+            if hide { "<redacted>" } else { w }
         })
         .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(300)
-        .collect()
+        .join(" ");
+    trim_chars(&joined, 300)
 }
 
-/// The checked-out commit for a working directory, read from git's own files.
-pub(super) fn git_head(cwd: &str) -> Option<String> {
-    if cwd.is_empty() {
-        return None;
-    }
-    let mut dir = PathBuf::from(cwd);
-    for _ in 0..12 {
-        let dotgit = dir.join(".git");
-        if dotgit.is_file() {
-            let text = std::fs::read_to_string(&dotgit).ok()?;
-            let gitdir = text.strip_prefix("gitdir:")?.trim();
-            let gitdir = if Path::new(gitdir).is_absolute() {
-                PathBuf::from(gitdir)
-            } else {
-                dir.join(gitdir)
-            };
-            return head_in(&gitdir);
-        }
-        if dotgit.is_dir() {
-            return head_in(&dotgit);
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
-    None
-}
-
-/// The repository root for a working directory, read from git's own files.
-pub(super) fn git_root(cwd: &str) -> Option<String> {
+fn find_dotgit(cwd: &str) -> Option<(PathBuf, PathBuf)> {
     if cwd.is_empty() {
         return None;
     }
@@ -330,13 +276,32 @@ pub(super) fn git_root(cwd: &str) -> Option<String> {
     for _ in 0..12 {
         let dotgit = dir.join(".git");
         if dotgit.is_file() || dotgit.is_dir() {
-            return Some(dir.to_string_lossy().to_string());
+            return Some((dir, dotgit));
         }
         if !dir.pop() {
             return None;
         }
     }
     None
+}
+
+pub(super) fn git_head(cwd: &str) -> Option<String> {
+    let (dir, dotgit) = find_dotgit(cwd)?;
+    if dotgit.is_file() {
+        let text = std::fs::read_to_string(&dotgit).ok()?;
+        let gitdir = text.strip_prefix("gitdir:")?.trim();
+        let resolved = if Path::new(gitdir).is_absolute() {
+            PathBuf::from(gitdir)
+        } else {
+            dir.join(gitdir)
+        };
+        return head_in(&resolved);
+    }
+    head_in(&dotgit)
+}
+
+pub(super) fn git_root(cwd: &str) -> Option<String> {
+    find_dotgit(cwd).map(|(dir, _)| dir.to_string_lossy().to_string())
 }
 
 fn head_in(gitdir: &Path) -> Option<String> {
@@ -354,8 +319,8 @@ fn head_in(gitdir: &Path) -> Option<String> {
                 .map(|s| s.trim().to_string())
                 .ok()
                 .or_else(|| {
-                    let packed = std::fs::read_to_string(common.join("packed-refs")).ok()?;
-                    packed
+                    std::fs::read_to_string(common.join("packed-refs"))
+                        .ok()?
                         .lines()
                         .find(|l| l.ends_with(r))
                         .and_then(|l| l.split_whitespace().next())
@@ -363,7 +328,7 @@ fn head_in(gitdir: &Path) -> Option<String> {
                 })?
         }
     };
-    (sha.len() >= 12 && is_hex(&sha)).then(|| sha[..12].to_string())
+    (sha.len() >= 12 && is_hex(&sha)).then(|| trim_chars(&sha, 12))
 }
 
 fn pairing_tags(inp: &Input, kind: &str, sig: &str) -> Vec<String> {
@@ -391,14 +356,13 @@ fn failure_item(
     last_write: Option<&str>,
     reopen_of: Option<&str>,
 ) -> Value {
-    use std::fmt::Write as _;
-
+    let short_sess = trim_chars(&inp.session, 8);
     let mut content = format!(
         "TOOL FAILURE, recorded by Reflex. When: {} UTC. Session {}{}. Tool: {}. Ran: {}. \
          Error: {}. Exit code: {}. Working directory: {}. Git HEAD: {}. Call {}. Signature fail-{}: \
          the same failure again carries the same tag, so recall(handle='fail-{}') lists every time it happened.",
-        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        or_unknown(&inp.session.chars().take(8).collect::<String>()),
+        now_rfc3339_secs(),
+        or_unknown(&short_sess),
         if inp.agent.is_empty() {
             String::new()
         } else {
@@ -455,6 +419,7 @@ fn fix_item(inp: &Input, open: &OpenFailure) -> Value {
             links.push(json!({"kind": "closes", "to": extra}));
         }
     }
+    let short_sess = trim_chars(&inp.session, 8);
     json!({
         "node_type": "event",
         "tags": pairing_tags(inp, "fix", &open.sig),
@@ -463,11 +428,11 @@ fn fix_item(inp: &Input, open: &OpenFailure) -> Value {
         "content": format!(
             "FIX, recorded by Reflex. When: {} UTC. The failure {} (signature fail-{}) was followed by \
              the same {} call succeeding in session {}. Command that worked: {}. Files edited in between: {}.",
-            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            now_rfc3339_secs(),
             open.node,
             open.sig,
             open.words,
-            or_unknown(&inp.session.chars().take(8).collect::<String>()),
+            or_unknown(&short_sess),
             if inp.command.is_empty() {
                 open.words.clone()
             } else {
@@ -478,9 +443,6 @@ fn fix_item(inp: &Input, open: &OpenFailure) -> Value {
     })
 }
 
-/// The fix recorded for an earlier failure carrying this signature, read
-/// from the store: a failure memory tagged `fail-<sig>` with a `closed_by`
-/// edge to its fix.
 async fn stored_fix(ctx: &Ctx<'_>, sig: &str) -> Option<(String, String, String)> {
     let out = super::super::recall::execute(
         ctx.storage,
@@ -490,40 +452,27 @@ async fn stored_fix(ctx: &Ctx<'_>, sig: &str) -> Option<(String, String, String)
     )
     .await
     .ok()?;
-    let neighbors = out.get("neighbors").and_then(Value::as_array)?;
-    neighbors.iter().find_map(|n| {
-        (n.get("link_type").and_then(Value::as_str) == Some("closed_by")).then(|| {
-            let failure = n
-                .get("from")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let fix = n
-                .get("to")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let content = n
-                .pointer("/node/content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .chars()
-                .take(220)
-                .collect::<String>();
+    out.get("neighbors")?.as_array()?.iter().find_map(|n| {
+        (v_str(n, &["link_type"]) == Some("closed_by")).then(|| {
+            let failure = v_str(n, &["from"]).unwrap_or("").to_string();
+            let fix = v_str(n, &["to"]).unwrap_or("").to_string();
+            let content = trim_chars(
+                n.pointer("/node/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                220,
+            );
             (failure, fix, content)
         })
     })
 }
 
-/// What this firing recorded, for the ledger, and what to tell the agent.
 #[derive(Default)]
 pub(super) struct Paired {
     pub wrote: Vec<Value>,
     pub tell: Vec<String>,
 }
 
-/// Failure Pairing for one firing: record a failure, pair a success with
-/// the failure it fixes, and remember files edited in between.
 pub(super) async fn on_event(
     global: &Arc<std::sync::Mutex<Global>>,
     ctx: &Ctx<'_>,
@@ -550,9 +499,10 @@ pub(super) async fn on_event(
                 let Ok(mut g) = global.lock() else {
                     return out;
                 };
-                let known = lookup(&g.p.fixes, &f.sig).cloned();
-                let last = g.session(&inp.session).last_write.clone();
-                (known, last)
+                (
+                    lookup(&g.p.fixes, &f.sig).cloned(),
+                    g.session(&inp.session).last_write.clone(),
+                )
             };
             let earlier = match known {
                 Some(fx) => Some((
@@ -586,32 +536,25 @@ pub(super) async fn on_event(
                         let mut extra_nodes = Vec::new();
                         let mut prior_edited = Vec::new();
                         s.open_failures.retain(|o| {
-                            if o.sig == f.sig {
-                                if !o.node.is_empty() && !extra_nodes.contains(&o.node) {
-                                    extra_nodes.push(o.node.clone());
-                                }
-                                for ex in &o.extra_nodes {
-                                    if !extra_nodes.contains(ex) {
-                                        extra_nodes.push(ex.clone());
-                                    }
-                                }
-                                for ed in &o.edited {
-                                    if !prior_edited.contains(ed)
-                                        && prior_edited.len() < EDITED_KEEP
-                                    {
-                                        prior_edited.push(ed.clone());
-                                    }
-                                }
-                                false
-                            } else {
-                                true
+                            if o.sig != f.sig {
+                                return true;
                             }
+                            if !o.node.is_empty() && !extra_nodes.contains(&o.node) {
+                                extra_nodes.push(o.node.clone());
+                            }
+                            for ex in &o.extra_nodes {
+                                if !extra_nodes.contains(ex) {
+                                    extra_nodes.push(ex.clone());
+                                }
+                            }
+                            for ed in &o.edited {
+                                if !prior_edited.contains(ed) && prior_edited.len() < EDITED_KEEP {
+                                    prior_edited.push(ed.clone());
+                                }
+                            }
+                            false
                         });
-                        // Keep bounded extra_nodes (newest repeats) so a single fix closes all of them.
-                        if extra_nodes.len() > EXTRA_KEEP {
-                            let drop_n = extra_nodes.len() - EXTRA_KEEP;
-                            extra_nodes.drain(..drop_n);
-                        }
+                        cap_vec_tail(&mut extra_nodes, EXTRA_KEEP);
                         s.open_failures.push(OpenFailure {
                             sig: f.sig.clone(),
                             node: node.clone(),
@@ -621,9 +564,7 @@ pub(super) async fn on_event(
                             agent: inp.agent.clone(),
                             edited: prior_edited,
                         });
-                        while s.open_failures.len() > OPEN_KEEP {
-                            s.open_failures.remove(0);
-                        }
+                        cap_vec_tail(&mut s.open_failures, OPEN_KEEP);
                     }
                     spawn_lessons(global, ctx, inp.session.clone(), node);
                 }
@@ -648,15 +589,10 @@ pub(super) async fn on_event(
                 if words.is_empty() {
                     Vec::new()
                 } else {
-                    let mut closed = Vec::new();
-                    let mut kept = Vec::with_capacity(s.open_failures.len());
-                    for o in s.open_failures.drain(..) {
-                        if o.tool == inp.tool && o.agent == inp.agent && o.words == words {
-                            closed.push(o);
-                        } else {
-                            kept.push(o);
-                        }
-                    }
+                    let (closed, kept): (Vec<_>, Vec<_>) =
+                        s.open_failures.drain(..).partition(|o| {
+                            o.tool == inp.tool && o.agent == inp.agent && o.words == words
+                        });
                     s.open_failures = kept;
                     closed
                 }
@@ -673,9 +609,8 @@ pub(super) async fn on_event(
                                     failure: open.node.clone(),
                                     fix,
                                     command: redact(&inp.command),
-                                    files: open.edited.clone(),
-                                    ts: Utc::now()
-                                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                                    files: open.edited,
+                                    ts: now_rfc3339_secs(),
                                 },
                                 MAX_FIXES,
                             );
@@ -691,30 +626,21 @@ pub(super) async fn on_event(
     out
 }
 
-/// Lessons linked to a failure whose retention has faded below FADED_PCT.
 pub(super) fn faded_lessons(walk: &Value) -> Vec<(String, f64, String)> {
     walk.get("forgotten_lessons")
         .and_then(Value::as_array)
         .map_or_default(|rows| {
             rows.iter()
                 .filter_map(|r| {
-                    let id = r.get("lesson_id").and_then(Value::as_str)?.to_string();
+                    let id = v_str(r, &["lesson_id"])?.to_string();
                     let pct = r.get("retention_pct").and_then(Value::as_f64)?;
-                    let preview = r
-                        .get("content_preview")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .chars()
-                        .take(160)
-                        .collect::<String>();
+                    let preview = trim_chars(v_str(r, &["content_preview"]).unwrap_or(""), 160);
                     (pct < FADED_PCT).then_some((id, pct, preview))
                 })
                 .collect()
         })
 }
 
-/// Walk back from a new failure off the hook's path. A faded lesson becomes
-/// a note told at the session's next firing; the walk's causes are ledgered.
 fn spawn_lessons(
     global: &Arc<std::sync::Mutex<Global>>,
     ctx: &Ctx<'_>,
@@ -743,7 +669,7 @@ fn spawn_lessons(
                 .and_then(Value::as_array)
                 .map_or_default(|c| {
                     c.iter()
-                        .filter_map(|x| x.get("id").and_then(Value::as_str).map(str::to_string))
+                        .filter_map(|x| v_str(x, &["id"]).map(str::to_string))
                         .take(5)
                         .collect()
                 });
@@ -766,7 +692,7 @@ fn spawn_lessons(
         }
         let inp = Input {
             event: "FailureWalk".into(),
-            session: session.clone(),
+            session,
             host: "reflex".into(),
             ..Input::default()
         };

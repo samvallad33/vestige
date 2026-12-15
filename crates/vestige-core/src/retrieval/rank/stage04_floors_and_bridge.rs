@@ -25,9 +25,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let mut t_scene_sess = std::mem::take(&mut ctx.t_scene_sess);
     let t_mask = &ctx.t_mask;
 
-    // Named-Dialogue Speaker-Aligned Session Peak Blend:
-    // Whole-session BM25F (`s_score`) mixes both speakers across all topics before speaker alignment,
-    // sniper boosts, and echo demotion; blend 0.35 (Q16.16) of each session's best declarative `t_scene` peak.
+    // Named-Dialogue Speaker-Aligned Session Peak Blend: Whole-session BM25F (`s_score`) mixes both speakers across all topics before speaker alignment, sniper boosts, and echo demotion; blend 0.35 (Q16.16) of each session's best declarative `t_scene` peak.
     if has_named_speakers_eff && !eff_it.is_event_sequence && !pref_on {
         // 0.35 in Q16.16: speaker-aligned declarative `t_scene` peak blend weight into `s_score`.
         const NAMED_DECL_PEAK_BLEND_Q16: u32 = 22_938;
@@ -52,16 +50,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // Frozen floors for this run (do not retune after BEAM): standing 0.68,
-    // preference 0.50, event-session 0.42, event-turn 0.38. Lexical max is
-    // captured first. 0.68 stays under the 0.72 second-anchor cut so a
-    // zero-overlap rule does not become a PPR anchor. The standing floor is
-    // applied to the policy turn itself, not only its session.
+    // Frozen floors for this run (do not retune after BEAM): standing 0.68, preference 0.50, event-session 0.42, event-turn 0.38.
     let lexical_smax = s_score.iter().cloned().fold(0.0f32, f32::max);
     let lexical_tmax_sess = t_scene_sess.iter().cloned().fold(0.0f32, f32::max);
     let lexical_tmax = t_scene.iter().cloned().fold(0.0f32, f32::max);
-    // Compound/prepositional task wording (" and ", "first ", "before ") must not
-    // drop the standing-policy floor. Only count-snipers and event sequences do.
+    // Compound/prepositional task wording (" and ", "first ", "before ") must not drop the standing-policy floor.
     let policy_blocked = it.sniper_how_many || eff_it.is_event_sequence;
     let mut standing_rules =
         rank_standing_rules(ix, &q.text, &plan, &eff_it, episodic_user_quote, &t_mask, k);
@@ -105,11 +98,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         });
     }
     // Winner floor stays inside task_under_rules, including multi-hop task rules.
-    // v1 moved this seat outside that block and excluded multi-hop. Temporal queries
-    // then received a global policy seat and displaced gold. v2 does not do that.
     let (s_policy_floored, t_policy_floored) = if eff_it.task_under_rules && !policy_blocked {
-        // Rule-condition gate: only rules whose own condition matches the query, or that
-        // share a query term, are floored. Others stay on the standing_rules channel.
+        // Rule-condition gate: only rules whose own condition matches the query, or that share a query term, are floored.
         let rule_live = |ti: usize| {
             ix.turns[ti].is_standing_policy && (t_mask[ti] != 0 || cond_rule_turns.contains(&ti))
         };
@@ -168,8 +158,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             if !matched_pref.is_empty() {
                 pref_turn_set.extend(matched_pref);
             } else if ix.preference_directive_turns.len() <= 16 {
-                // On zero-exact-overlap preference advice queries ("Flask libraries" vs "minimal dependencies"),
-                // keep active user preference turns floored so downstream preference seating can rank them.
+                // On zero-exact-overlap preference advice queries ("Flask libraries" vs "minimal dependencies"), keep active user preference turns floored so downstream preference seating can rank them.
                 for &pti in &ix.preference_directive_turns {
                     if allow_sup_prefs || !turn_is_superseded(ix, pti) {
                         pref_turn_set.insert(pti);
@@ -280,8 +269,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let mut q_idx = 0usize;
                 while q_idx < q_ids.len() {
                     let max_l = ix.header_max_words.min(q_ids.len() - q_idx);
-                    // Every span length, then advance one token. A degree-4 outer phrase
-                    // must not shadow a degree-1 canonical entity header inside it.
+                    // Every span length, then advance one token.
                     for len in 1..=max_l {
                         let slice = &q_ids[q_idx..q_idx + len];
                         if slice.contains(&u32::MAX) {
@@ -449,8 +437,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             sum += 0.75 * a;
                         }
                     }
-                    // Require direct query overlap (s_score > 0), or an explicit proper-entity bridge
-                    // on non-preference/non-user queries, so zero-match distractors never displace personal facts.
+                    // Require direct query overlap (s_score > 0), or an explicit proper-entity bridge on non-preference/non-user queries, so zero-match distractors never displace personal facts.
                     let allow_zero_hit = !it.preference && !it.user_attribution && ent_sum > 0.0;
                     if sum > 0.0 && (s_score[si] > 0.0 || allow_zero_hit) {
                         let slen =
@@ -474,8 +461,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 }
             }
 
-            // Backward-only RSB Handle/CaptureWindow, Structural Contradiction Supersession,
-            // and Temporal Context Episode Contiguity (`later -> earlier` ONLY).
+            // Backward-only RSB Handle/CaptureWindow, Structural Contradiction Supersession, and Temporal Context Episode Contiguity (`later -> earlier` ONLY).
             for &anc in &anchors {
                 let anc_w = (s_score[anc] / smax).clamp(0.35, 1.0);
                 // 1. Exact RSB technical handles & 9h Synaptic Tagging CaptureWindow backward edges
@@ -488,8 +474,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         }
                     }
                 }
-                // 2. Structural contradiction / state-update supersession (`!it.current_state` or
-                //    non-monologue user/assistant chats pull the earlier state partner into Slots 1..4 without replacing top0)
+                // 2. Structural contradiction / state-update supersession (`!it.current_state` or non-monologue user/assistant chats pull the earlier state partner into Slots 1..4 without replacing top0)
                 if !it.current_state || (!has_named_speakers_eff && !ctx.is_monologue_corpus) {
                     for &prev_si in &ix.session_supersedes_back[anc] {
                         if prev_si != top0
@@ -524,9 +509,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // Disclosure-scoped KITE upward-cone session lift on preference/advisory frames (`pref_on`):
-    // unlocks zero-overlap prose preferences (`BEAM PF`, `LME SSP`, `MAB SSP`, `ConvoMem implicit`)
-    // without letting entity-co-occurrence PPR bridge zero-overlap factual distractors.
+    // Disclosure-scoped KITE upward-cone session lift on preference/advisory frames (`pref_on`): unlocks zero-overlap prose preferences (`BEAM PF`, `LME SSP`, `MAB SSP`, `ConvoMem implicit`) without letting entity-co-occurrence PPR bridge zero-overlap factual distractors.
     if pref_on && !eff_it.is_event_sequence && !eff_it.task_under_rules && ns >= 2 && smax > 0.0 {
         let smax_pf_q16 = crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(smax.to_bits());
         let empty_sp: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -604,8 +587,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         let top0_mask_bits = s_exact_mask.get(top0).copied().unwrap_or(0) & q_full_mask;
         let top0_full_cov = q_full_mask != 0 && top0_mask_bits == q_full_mask;
         let top0_misses_group = q_full_mask != 0 && top0_mask_bits != q_full_mask;
-        // True crisp-peak lock for Single-Hop & Adversarial (protects crisp >= 4:3 dominance
-        // and >= 4-group full coverage while allowing 2-3 group ties to resolve via bridge consensus):
+        // True crisp-peak lock for Single-Hop & Adversarial (protects crisp >= 4:3 dominance and >= 4-group full coverage while allowing 2-3 group ties to resolve via bridge consensus)
         let invariant_crisp_lock = top0_lex.saturating_mul(3) >= top1_lex.saturating_mul(4)
             || (top0_full_cov
                 && n_q_groups >= 4
@@ -633,10 +615,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 ix, plan, top0, smax_q16,
             );
 
-        // Co-Witness Cross-Lexical & Bounded Downward Hyponym Voter (`Q16.16`):
-        // Bridges uncovered query groups via WordNet 3.1 (full neighbors + bounded 1-hop hyponyms + gloss),
-        // GeoNames, ConceptNet 5.7, and Roget 1911; fires ONLY when >= 2 distinct query groups are
-        // co-witnessed in `si != top0` with >= 1 newly bridged uncovered group.
+        // Co-Witness Cross-Lexical & Bounded Downward Hyponym Voter (`Q16.16`): Bridges uncovered query groups via WordNet 3.1 (full neighbors + bounded 1-hop hyponyms + gloss), GeoNames, ConceptNet 5.7, and Roget 1911; fires ONLY when >= 2 distinct query groups are co-witnessed in `si != top0` with >= 1 newly bridged uncovered group.
         let mut cw_turn_ids: Vec<(usize, Vec<u32>)> = Vec::new();
         let cowitness_lifts: Vec<u64> = if !plan.groups.is_empty() {
             let mut lifts = vec![0u64; ns];
@@ -785,8 +764,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             vec![0u64; ns]
         };
 
-        // C11: Deformed Bethe-Hessian Resolvent above Kesten-Stigum `r_c` + Non-Hermitian Hatano-Nelson
-        // Causal Transport + Marchenko-Pastur Random Matrix Bulk Deflation for 100K-1M haystacks.
+        // C11: Deformed Bethe-Hessian Resolvent above Kesten-Stigum `r_c` + Non-Hermitian Hatano-Nelson Causal Transport + Marchenko-Pastur Random Matrix Bulk Deflation for 100K-1M haystacks.
         let pre_sight_q16: Vec<u64> = (0..ns)
             .map(|si| {
                 crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(
@@ -824,8 +802,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 hn_forward,
             );
 
-        // Unified evidence-scaled budget: clean surviving voters (`bm25tp`, `fellegi_sunter`,
-        // `centering`, `cowitness`, `bethe_hatano_mp`), capped at 0.30 * sight(top0).
+        // Unified evidence-scaled budget: clean surviving voters (`bm25tp`, `fellegi_sunter`, `centering`, `cowitness`, `bethe_hatano_mp`), capped at 0.30 * sight(top0).
         let budget_lifts = unified_evidence_lift_budget_q16(
             &[
                 (true, &tp_lifts),
@@ -902,14 +879,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
 
-        // Domain D (Step 7B — Berger & Lafferty 1999 Speaker Translation LM + Full WordNet 3.1 +
-        // Roget 1911 + GeoNames + Wikidata CC0 + ConceptNet 5.7 + T51 Self-Description Register + T53 Corpus PPMI):
-        // Strictly gated to named-speaker Open-Domain inferential queries:
-        //   - Strict epistemic modal / binary-choice queries (`would/could/might/may/likely/potentially`
-        //     or `"A or B"` choice) bypass `invariant_crisp_lock` so a false single-word hit (`"park"`,
-        //     `"fields"`, `"books"`) never blocks Domain D!
-        //   - Copular `"Is/Does..."` queries still respect `!top0_full_cov && !invariant_crisp_lock`
-        //     so Single-Hop & Adversarial stay locked >= 85%.
+        // Domain D (Step 7B — Berger & Lafferty 1999 Speaker Translation LM + Full WordNet 3.1 + Roget 1911 + GeoNames + Wikidata CC0 + ConceptNet 5.7 + T51 Self-Description Register + T53 Corpus PPMI): Strictly gated to named-speaker Open-Domain inferential queries: - Strict epistemic modal / binary-choice queries (`would/could/might/may/likely/potentially` or `"A or B"` choice) bypass `invariant_crisp_lock` so a false single-word hit (`"park"`, `"fields"`, `"books"`) never blocks Domain D! - Copular `"Is/Does..."` queries still respect `!top0_full_cov && !invariant_crisp_lock` so Single-Hop & Adversarial stay locked >= 85%.
         let mut od_translation_fired = false;
         let mut is_strict_inferential_od = false;
         let mut od_turn_score_q16 = vec![0u64; nt];
@@ -997,10 +967,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         if is_queried_sp && tr.is_habitual {
                             turn_w = turn_w.saturating_add(turn_w / 2);
                         }
-                        // Index BOTH exact (`tr.content`) AND stemmed (`tr.feats`) IDs so plural/inflected
-                        // matches ("conservative" <-> "conservatives", "camp" <-> "camping") hit!
-                        // Skip 2nd-person `other_speaker_terms` on `is_queried_sp` so compliments about
-                        // the interlocutor do not pollute the queried speaker's trait profile.
+                        // Index BOTH exact (`tr.content`) AND stemmed (`tr.feats`) IDs so plural/inflected matches ("conservative" <-> "conservatives", "camp" <-> "camping") hit! Skip 2nd-person `other_speaker_terms` on `is_queried_sp` so compliments about the interlocutor do not pollute the queried speaker's trait profile.
                         for &cid in &tr.content {
                             if is_queried_sp && tr.other_speaker_terms.contains(&cid) {
                                 continue;
@@ -1025,8 +992,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                 }
                             }
                         }
-                        // Include `[caption]` (`blip_feats`) photo descriptors owned by the speaker
-                        // so Open-Domain persona entailment sees visual evidence shared by the speaker.
+                        // Include `[caption]` (`blip_feats`) photo descriptors owned by the speaker so Open-Domain persona entailment sees visual evidence shared by the speaker.
                         for f in &tr.blip_feats {
                             if is_queried_sp && tr.other_speaker_terms.contains(&f.id) {
                                 continue;
@@ -1094,8 +1060,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         }
                     };
                     for (lemma, rel_w) in crate::wordnet::full_lexicon_neighbors(w) {
-                        // #3 Finite Heyting Algebra Asymmetric Subsumption (`lemma => w`):
-                        // boost specific hyponym/instance entailments (`heyting >= 76`), damp generic superordinates (`38`).
+                        // #3 Finite Heyting Algebra Asymmetric Subsumption (`lemma => w`): boost specific hyponym/instance entailments (`heyting >= 76`), damp generic superordinates (`38`).
                         let heyt = crate::wordnet::heyting_implication_ic_q16(lemma, w);
                         let eff_w = if heyt >= 76 {
                             rel_w.max(heyt)
@@ -1163,8 +1128,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             }
                         }
                     }
-                    // Reciprocal-link filter FIRST at full weight, then residual ConceptNet 2-hop at 0.65x
-                    // so Open-Domain keeps both high precision (Turn R@1) and Session R@1 recall.
+                    // Reciprocal-link filter FIRST at full weight, then residual ConceptNet 2-hop at 0.65x so Open-Domain keeps both high precision (Turn R@1) and Session R@1 recall.
                     let mut cn_seen: BTreeSet<&'static str> = BTreeSet::new();
                     for (cn_lemma, cn_w) in crate::conceptnet::reciprocal_two_hop_neighbors(w, 10) {
                         cn_seen.insert(cn_lemma);
@@ -1196,8 +1160,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         trans_map.insert(synth_qid, nbrs);
                     }
                 }
-                // Scale lift cap to `0.70 * smax` on strict inferential Open-Domain queries (or `0.55 * smax`
-                // on partial-coverage copular OD) so translated speaker evidence can beat a false lexical decoy.
+                // Scale lift cap to `0.70 * smax` on strict inferential Open-Domain queries (or `0.55 * smax` on partial-coverage copular OD) so translated speaker evidence can beat a false lexical decoy.
                 let od_cap_q16 = if is_strict_inferential_od {
                     ((smax_q16 as u128).saturating_mul(45_875) >> 16).max(1) as u64
                 } else if top0_misses_group {
@@ -1218,10 +1181,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         bridge_boost[si] += lift_f32;
                     }
                 }
-                // Speaker-Scoped Standing Trait Bag + Turn-Level Open-Domain Evidence Projection:
-                // Propagate `trans_map` + standing speaker trait predicates down to the exact
-                // trait-bearing turns (`od_turn_score_q16[ti]`) so Turn Exact R@1 & R@5 capture
-                // the Open-Domain evidence turn, not just its session!
+                // Speaker-Scoped Standing Trait Bag + Turn-Level Open-Domain Evidence Projection: Propagate `trans_map` + standing speaker trait predicates down to the exact trait-bearing turns (`od_turn_score_q16[ti]`) so Turn Exact R@1 & R@5 capture the Open-Domain evidence turn, not just its session!
                 if !trans_map.is_empty() {
                     let mut trait_bonus_map: BTreeMap<u32, u64> = BTreeMap::new();
                     for sp_key in &queried_sp {
@@ -1311,9 +1271,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         }
                     }
                 }
-                // Pillar 3 (KITE `2610.41521` Upward-Cone Typed Facet Meet + FCA Closed-Intent Specificity):
-                // Abstract Open-Domain/Multi-Hop query facets intersect concrete declarative turn words
-                // indexed upward through WordNet 3.1 synsets & Wikidata CC0 containers in O(1).
+                // Pillar 3 (KITE `2610.41521` Upward-Cone Typed Facet Meet + FCA Closed-Intent Specificity): Abstract Open-Domain/Multi-Hop query facets intersect concrete declarative turn words indexed upward through WordNet 3.1 synsets & Wikidata CC0 containers in O(1).
                 if is_strict_inferential_od || top0_misses_group || ctx.persona_infer_on {
                     let kite_sess_cap_q16 = if is_strict_inferential_od {
                         ((smax_q16 as u128).saturating_mul(36_045) >> 16).max(1) as u64 // 0.55 * smax
@@ -1351,9 +1309,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         }
                     }
                 }
-                // Pillar 4 (Discrete Sinkhorn-Knopp Optimal Transport over WordNet/ConceptNet Ground Metric):
-                // Holistically aligns ALL query content terms onto the top-16 candidate turns so turns
-                // transporting every predicate beat single-word lexical decoys.
+                // Pillar 4 (Discrete Sinkhorn-Knopp Optimal Transport over WordNet/ConceptNet Ground Metric): Holistically aligns ALL query content terms onto the top-16 candidate turns so turns transporting every predicate beat single-word lexical decoys.
                 if (is_strict_inferential_od || top0_misses_group) && lexical_tmax > 0.0 {
                     let ot_q = crate::retrieval::lexical::sinkhorn_ot_q16::SinkhornQuery::build(
                         ix,
@@ -1406,13 +1362,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
 
-        // Active 2-Round Multi-Hop Residual Postings Lookup (Step 2):
-        // When non-speaker query groups are strictly split across sessions (Pigeonhole:
-        // `union_cov >= 2 && max_sess_cov < union_cov`), take top-6 partial-coverage Pass-1
-        // sessions `s1`, extract top-IC non-query pivot entities `e` (`2 <= s_df <= ns/3`),
-        // and run an active Pass-2 lookup for sessions `s2 != s1` carrying BOTH `e` AND
-        // an uncovered query group `union_mask & !M(s1)` so hidden-pivot Hop-2 sessions
-        // and their Pass-1 partners rise into Top-2 together!
+        // Active 2-Round Multi-Hop Residual Postings Lookup (Step 2): When non-speaker query groups are strictly split across sessions (Pigeonhole: `union_cov >= 2 && max_sess_cov < union_cov`), take top-6 partial-coverage Pass-1 sessions `s1`, extract top-IC non-query pivot entities `e` (`2 <= s_df <= ns/3`), and run an active Pass-2 lookup for sessions `s2 != s1` carrying BOTH `e` AND an uncovered query group `union_mask & !M(s1)` so hidden-pivot Hop-2 sessions and their Pass-1 partners rise into Top-2 together!
         if has_named_speakers_eff && !eff_it.temporal && !top0_full_cov && ns >= 4 && smax > 0.0 {
             let mut non_sp_mask_r2 = 0u64;
             let mut sp_lowers_r2: Vec<String> = Vec::new();
@@ -1524,8 +1474,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
 
-        // Domain E (Step 12B — HeidelTime Relative-Date Valid-Time Interval Overlap):
-        // Strictly gated to `eff_it.temporal` (never Single-Hop queries that happen to contain "first"/"before").
+        // Domain E (Step 12B — HeidelTime Relative-Date Valid-Time Interval Overlap): Strictly gated to `eff_it.temporal` (never Single-Hop queries that happen to contain "first"/"before").
         if eff_it.temporal && smax > 0.0 {
             use crate::retrieval::graph::bitemporal_heideltime::{
                 interval_overlap_q16, resolve_relative_interval,
@@ -1581,10 +1530,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
 
-        // Pure Q16.16 post-bridge `s_ord_base` refresh:
-        // Strictly gated to Multi-Hop (`!invariant_crisp_lock && top0_misses_group`) OR fired Domain-D
-        // Open-Domain translation (`od_translation_fired && (is_strict_inferential_od || (!invariant_crisp_lock && top0_misses_group))`),
-        // NEVER unlocking factual Single-Hop or Adversarial Slot 0!
+        // Pure Q16.16 post-bridge `s_ord_base` refresh: Strictly gated to Multi-Hop (`!invariant_crisp_lock && top0_misses_group`) OR fired Domain-D Open-Domain translation (`od_translation_fired && (is_strict_inferential_od || (!invariant_crisp_lock && top0_misses_group))`), NEVER unlocking factual Single-Hop or Adversarial Slot 0!
         let allow_od_unlock = od_translation_fired
             && (is_strict_inferential_od || (!invariant_crisp_lock && top0_misses_group));
         let allow_mh_unlock = eff_it.multi_hop && !invariant_crisp_lock && top0_misses_group;
@@ -1621,8 +1567,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // Pure Q16.16 turn-level evidence propagation inside bridge-boosted sessions
-    // (closes the Session R@5 -> Turn R@5 gap without touching t_own or t_turn_raw).
+    // Pure Q16.16 turn-level evidence propagation inside bridge-boosted sessions (closes the Session R@5 -> Turn R@5 gap without touching t_own or t_turn_raw).
     let lex_tmax_q16 =
         crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(lexical_tmax.to_bits());
     let smax_prop_q16 = crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(smax.to_bits());
@@ -1737,8 +1682,6 @@ const LIFT_W_MODULE_Q16: u64 = 32_768;
 const LIFT_BUDGET_Q16: u64 = 19_661;
 
 /// Combines module lift votes into one evidence-scaled `Q16.16` budget.
-/// Votes are measured against `smax`, not each module's local maximum. A session needs BM25TP or
-/// two independent module votes, and must add a query group absent from `top0`.
 pub(in crate::retrieval) fn unified_evidence_lift_budget_q16(
     modules: &[(bool, &[u64])],
     s_exact_mask: &[u64],
@@ -1794,8 +1737,7 @@ pub(in crate::retrieval) fn unified_evidence_lift_budget_q16(
     out
 }
 
-/// Applies a `Q16.16` lift vector to `bridge_boost` while strictly enforcing the invariant
-/// Rule-8 crisp-peak ceiling (`s_score[si] + bridge_boost[si] <= 0.90 * sight(top0)`).
+/// Applies a `Q16.16` lift vector to `bridge_boost` while strictly enforcing the invariant Rule-8 crisp-peak ceiling (`s_score[si] + bridge_boost[si] <= 0.90 * sight(top0)`).
 fn apply_rule8_capped_q16_lifts(
     lifts_q16: &[u64],
     top0: usize,

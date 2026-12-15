@@ -22,8 +22,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let final_session_indices = &ctx.final_session_indices;
     let mut final_turn_indices = std::mem::take(&mut ctx.final_turn_indices);
 
-    // [W2-033] Milestone Admission: for long turn histories (`turns >= 64`) or monologues,
-    // use derived `eff_it` so multi-batch conversations (`ns = 3..63`) still activate trajectory seating.
+    // [W2-033] Milestone Admission: for long turn histories (`turns >= 64`) or monologues, use derived `eff_it` so multi-batch conversations (`ns = 3..63`) still activate trajectory seating.
     let seq_intent = if ix.turns.len() >= 64 || is_monologue_corpus {
         &eff_it
     } else {
@@ -45,8 +44,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         &t_exact_mask,
     );
 
-    // Scope-matched / live-task standing_rules head merge (keyed on turn count `turns >= 64`,
-    // never `session_turns.len()`, so coarse 3..5-batch long chats qualify too):
+    // Scope-matched / live-task standing_rules head merge (keyed on turn count `turns >= 64`, never `session_turns.len()`, so coarse 3..5-batch long chats qualify too)
     let allow_chat_task_rule =
         !has_named_speakers_eff && ix.turns.len() >= 64 && eff_it.task_under_rules;
     if (is_monologue_corpus || allow_chat_task_rule)
@@ -57,8 +55,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && !it.sniper_how_many
         && final_turn_indices.len() >= 3
     {
-        // Structural inverse: when `cond_ok` holds, default to `(r_ti, pti)` and only flip
-        // to `(pti, r_ti)` when the query is an explicit preference or recommendation request.
+        // Structural inverse: when `cond_ok` holds, default to `(r_ti, pti)` and only flip to `(pti, r_ti)` when the query is an explicit preference or recommendation request.
         let prefer_pref_over_rule =
             eff_it.preference || crate::retrieval::step14_is_rec_request(&q.text);
         for sr in standing_rules.iter().take(2) {
@@ -77,16 +74,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
             let has_scope_overlap = t_mask[r_ti] != 0
                 || crate::retrieval::seating::c2_policy_inflects_query(ix, r_ti, &plan);
-            // Rule-condition gate: a rule whose own condition does not match the
-            // query and that shares no query term stays on the standing_rules
-            // channel only; it never takes an episodic slot.
+            // Rule-condition gate: a rule whose own condition does not match the query and that shares no query term stays on the standing_rules channel only; it never takes an episodic slot.
             let cond_ok = cond_rule_turns.contains(&r_ti);
             if !cond_ok {
                 continue;
             }
-            // Prevent standing-rule hijacks on topical user preferences: if an active non-superseded
-            // user preference turn shares direct query-topic overlap, seat the preference at Slot 0
-            // and place the standing rule at Slot 1 instead of displacing the preference out of Top-5.
+            // Prevent standing-rule hijacks on topical user preferences: if an active non-superseded user preference turn shares direct query-topic overlap, seat the preference at Slot 0 and place the standing rule at Slot 1 instead of displacing the preference out of Top-5.
             let topical_pref_ti = ix
                 .preference_directive_turns
                 .iter()
@@ -180,10 +173,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         &t_exact_mask,
     );
 
-    // Multi-Hop Session Diversity on Named-Speaker Dialogues:
-    // Cap any single session to at most 2 turns inside `final_turn_indices[0..5]` (leaving Slots 0..2 untouched),
-    // swapping any 3rd+ duplicate-session turn in Slots 2..5 with the highest-scoring declarative turn
-    // from the next uncovered top session (`final_session_indices[..4]`).
+    // Multi-Hop Session Diversity on Named-Speaker Dialogues: Cap any single session to at most 2 turns inside `final_turn_indices[0..5]` (leaving Slots 0..2 untouched), swapping any 3rd+ duplicate-session turn in Slots 2..5 with the highest-scoring declarative turn from the next uncovered top session (`final_session_indices[..4]`).
     if eff_it.multi_hop && has_named_speakers_eff && final_turn_indices.len() >= 5 {
         for slot in (2..5usize).rev() {
             let s_cur = ix.turns[final_turn_indices[slot]].session;

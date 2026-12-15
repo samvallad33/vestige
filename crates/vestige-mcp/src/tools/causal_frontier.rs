@@ -1,34 +1,6 @@
-//! # God-Tier `causal_walk` Frontier Engines
-//!
-//! Deterministic, zero-vector, zero-LLM causal verification engines that turn
-//! Vestige's Strata log + Git history + Reflex witnesses into a complete causal
-//! proof engine:
-//!
-//! 1. **Forward Chesterton's Fence (`action="fence"`)** — `git blame` on target
-//!    lines -> forward Strata BFS across `closes`, `corrects`, `evidence_of`,
-//!    `pinned`, and `supersedes` edges + signed actor provenance (`human-git` vs
-//!    `agent-mcp`) BEFORE an edit lands.
-//! 2. **Zombie-Patch `git patch-id --stable` Tombstone Detector** — hashes a
-//!    proposed diff or working tree and matches it against previously reverted
-//!    (`corrects` target) or `rejected` commits to block whack-a-mole loops.
-//! 3. **Counterfactual Halpern–Pearl Hunk Ablator (`action="ablate"`)** — runs
-//!    inside an isolated temporary `git worktree` (never touches the user's
-//!    checkout), performs a **Red-Before / Green-After Tautology Check** to catch
-//!    self-confirming tests, splits the commit diff into atomic hunks, and tests
-//!    leave-one-hunk-out counterfactuals + joint minimality to separate
-//!    Halpern–Pearl `NECESSARY_CAUSE` hunks from `SUPERSTITIOUS_NOISE`.
-//! 4. **Algebraic "Why-Not" Provenance Minimal-Cut Debugger (`action="why_not"`)**
-//!    — proves mathematically why `expected_id` did not appear in a walk
-//!    (`SCOPE_MISMATCH`, `SUPERSEDED_NODE`, `TOUCHED_EDGE_CAP_OBSTRUCTION`,
-//!    `DEPTH_BOUND_OBSTRUCTION`, `DIRECTION_REVERSED_OBSTRUCTION`, or
-//!    `DISCONNECTED_COMPONENT` with shared exact anchors).
-//! 5. **Walk Enrichments (`enrich_walk_response`)** — additive, deterministic
-//!    frontier analytics attached to every `action="walk"` result:
-//!    - `diverse_causes` (maximally anchor-disjoint why-provenance slice)
-//!    - `interaction_pairs` (`TraceVIC` + `TrAC` multi-commit joint-cause pairs)
-//!    - `zombie_oscillations` (`RETRACE` revert/supersede oscillation cycles)
-//!    - `trust_audit` (compaction-proof cryptographic trust-floor audit)
-//!    - `env_drift` (`OOM-RL II` non-secret `env:*` / `cfg:*` drift detector)
+//! `causal_walk` Frontier Engines — Forward Chesterton's Fence (`fence`),
+//! Zombie-Patch Tombstone Detection, Halpern–Pearl Hunk Ablator (`ablate`),
+//! Algebraic Why-Not Debugger (`why_not`), Walk Enrichments, and PR Causal Audit.
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -38,13 +10,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use vestige_core::{ConnectionRecord, KnowledgeNode, Storage};
+use vestige_core::codebase::{DECISION_WHY_HEADER, DecisionWhy, HAS_DECISION_WHY_TAG};
+use vestige_core::{
+    ConnectionRecord, GuardAuthority, GuardDecision, GuardEvalRequest, KnowledgeNode, Storage,
+};
 
 const WALK_MAX_DEPTH: u32 = 8;
 const FENCE_MAX_DEPTH: u32 = 6;
 const WHY_NOT_DIAG_DEPTH: u32 = 16;
 const MAX_ABLATE_HUNKS_CAP: usize = 32;
-
 const LINEAGE_LINKS: &[&str] = &[
     "derived_from",
     "evidence_of",
@@ -52,10 +26,37 @@ const LINEAGE_LINKS: &[&str] = &[
     "closes",
     "corrects",
 ];
+// hardcode-scan: protocol (conventional-commit & git trailer guard markers)
+const GUARD_PREFIXES: &[&str] = &[
+    "fix", "revert", "hotfix", "security", "sec(", "bugfix", "fix(",
+];
 
-// ---------------------------------------------------------------------------
-// Shared Git Plumbing Helpers (Local-Only, Safe Config Overrides)
-// ---------------------------------------------------------------------------
+type DiagHop = (String, String, String, bool);
+
+fn prefix_str(s: &str, max: usize) -> &str {
+    s.get(..max).unwrap_or(s)
+}
+
+fn is_full_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_nonzero_full_sha(s: &str) -> bool {
+    is_full_sha(s) && s.bytes().any(|b| b != b'0')
+}
+
+fn val_str<'a>(v: &'a Value, key: &str, default: &'a str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or(default)
+}
+
+fn first_trimmed<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+        v.get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
 
 fn git_cmd(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
@@ -90,16 +91,9 @@ fn git_patch_id_stable(_repo: &Path, diff_text: &str) -> Option<String> {
 }
 
 fn validate_repo_dir(args: &Value) -> Result<PathBuf, String> {
-    let raw = args
-        .get("repoPath")
-        .or_else(|| args.get("repo_path"))
-        .or_else(|| args.get("repo"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "repoPath is required and must be an absolute git checkout path".to_string()
-        })?;
+    let raw = first_trimmed(args, &["repoPath", "repo_path", "repo"]).ok_or_else(|| {
+        "repoPath is required and must be an absolute git checkout path".to_string()
+    })?;
     let path = PathBuf::from(raw);
     if !path.is_absolute() {
         return Err(format!("repoPath '{raw}' must be an absolute path"));
@@ -114,26 +108,24 @@ fn validate_repo_dir(args: &Value) -> Result<PathBuf, String> {
 
 fn actor_provenance(node: &KnowledgeNode) -> &'static str {
     if node.tags.iter().any(|t| t == "actor:human-git") {
-        return "human-git";
-    }
-    if node.tags.iter().any(|t| t == "actor:agent-mcp") {
-        return "agent-mcp";
-    }
-    if node
+        "human-git"
+    } else if node.tags.iter().any(|t| t == "actor:agent-mcp") {
+        "agent-mcp"
+    } else if node
         .tags
         .iter()
         .any(|t| t == "operator-stop" || t == "operator-rule")
     {
-        return "operator-gate";
-    }
-    if node
+        "operator-gate"
+    } else if node
         .source
         .as_deref()
         .is_some_and(|s| s.starts_with("vestige hook post-commit"))
     {
-        return "git-hook";
+        "git-hook"
+    } else {
+        "agent-or-user"
     }
-    "agent-or-user"
 }
 
 fn trust_tier(node: &KnowledgeNode) -> &'static str {
@@ -142,23 +134,20 @@ fn trust_tier(node: &KnowledgeNode) -> &'static str {
         .iter()
         .any(|t| t == "pinned" || t == "owner-directive")
     {
-        return "owner_pinned";
-    }
-    if node
+        "owner_pinned"
+    } else if node
         .tags
         .iter()
         .any(|t| t.starts_with("tree-") || t == "reflex-witness" || t == "operator-stop")
     {
-        return "reflex_witness";
-    }
-    if node
+        "reflex_witness"
+    } else if node
         .tags
         .iter()
         .any(|t| t == crate::commit_receipt::RECEIPT_TAG || t == "git-commit")
     {
-        return "commit_receipt";
-    }
-    if node.tags.iter().any(|t| {
+        "commit_receipt"
+    } else if node.tags.iter().any(|t| {
         matches!(
             t.as_str(),
             "untrusted" | "external" | "web" | "scraped" | "third-party"
@@ -167,14 +156,11 @@ fn trust_tier(node: &KnowledgeNode) -> &'static str {
         let lower = s.to_ascii_lowercase();
         lower.starts_with("http://") || lower.starts_with("https://") || lower.contains("untrusted")
     }) {
-        return "untrusted_external";
+        "untrusted_external"
+    } else {
+        "agent_derived"
     }
-    "agent_derived"
 }
-
-// ---------------------------------------------------------------------------
-// 1. Forward "Chesterton's Fence" Pre-Edit Shield + Zombie Patch Tombstones
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 struct FenceTarget {
@@ -280,8 +266,60 @@ fn blame_target(repo: &Path, target: &FenceTarget) -> Result<Vec<BlamedCommit>, 
         .collect())
 }
 
-/// Forward Strata BFS from a set of seed commit/file nodes to find EVERY
-/// decision, closed failure, revert, pinned directive, and witness guarding them.
+fn resolve_commit_handles(storage: &Storage, sha: &str) -> Vec<String> {
+    let short = prefix_str(sha, 7);
+    let mut out = Vec::new();
+    for handle in [format!("commit:{sha}"), format!("commit:{short}")] {
+        for id in storage.resolve_handle(&handle).ids {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+fn collect_fence_seeds(storage: &Storage, blamed: &[BlamedCommit], file_path: &str) -> Vec<String> {
+    let mut seed_ids = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for b in blamed {
+        for id in resolve_commit_handles(storage, &b.sha) {
+            if seen.insert(id.clone()) {
+                seed_ids.push(id);
+            }
+        }
+    }
+    for id in storage.resolve_handle(&format!("file:{file_path}")).ids {
+        if seen.insert(id.clone()) {
+            seed_ids.push(id);
+        }
+    }
+    seed_ids
+}
+
+fn fence_forward_next<'a>(
+    link_type: &str,
+    source_id: &'a str,
+    target_id: &'a str,
+    curr: &str,
+) -> Option<&'a str> {
+    match link_type {
+        "derived_from" | "evidence_of" | "corrects" | "supersedes" => {
+            (target_id == curr).then_some(source_id)
+        }
+        "closes" | "closed_by" => {
+            if source_id == curr {
+                Some(target_id)
+            } else if target_id == curr {
+                Some(source_id)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn forward_fence_walk(
     storage: &Storage,
     scope: &str,
@@ -290,28 +328,20 @@ fn forward_fence_walk(
 ) -> Vec<(KnowledgeNode, String, u32)> {
     let mut adj: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     for e in all_edges {
-        // Forward direction:
-        // - If X `derived_from` Seed, X is downstream of Seed -> follow target -> source.
-        // - If X `evidence_of` Seed, X witnesses Seed -> follow target -> source.
-        // - If X `corrects` Seed, X reverted/corrected Seed -> follow target -> source.
-        // - If Seed `closes` Failure, Failure is the exact bug Seed fixed -> follow source -> target.
-        // - If Seed `closed_by` Fix, Fix guards Seed -> follow source -> target.
-        // - If X `supersedes` Seed, X replaced Seed -> follow target -> source.
-        match e.link_type.as_str() {
-            "derived_from" | "evidence_of" | "corrects" | "supersedes" => {
-                adj.entry(e.target_id.as_str())
-                    .or_default()
-                    .push((e.source_id.as_str(), e.link_type.as_str()));
-            }
-            "closes" | "closed_by" => {
-                adj.entry(e.source_id.as_str())
-                    .or_default()
-                    .push((e.target_id.as_str(), e.link_type.as_str()));
-                adj.entry(e.target_id.as_str())
-                    .or_default()
-                    .push((e.source_id.as_str(), e.link_type.as_str()));
-            }
-            _ => {}
+        if let Some(next) =
+            fence_forward_next(&e.link_type, &e.source_id, &e.target_id, &e.target_id)
+        {
+            adj.entry(e.target_id.as_str())
+                .or_default()
+                .push((next, e.link_type.as_str()));
+        }
+        if e.source_id != e.target_id
+            && let Some(next) =
+                fence_forward_next(&e.link_type, &e.source_id, &e.target_id, &e.source_id)
+        {
+            adj.entry(e.source_id.as_str())
+                .or_default()
+                .push((next, e.link_type.as_str()));
         }
     }
 
@@ -368,22 +398,8 @@ fn forward_fence_walk_local(
                 continue;
             }
             for e in store.get_connections_for_memory(&curr) {
-                let next_opt = match e.link_type.as_str() {
-                    "derived_from" | "evidence_of" | "corrects" | "supersedes" => {
-                        (e.target_id == curr).then_some(e.source_id.as_str())
-                    }
-                    "closes" | "closed_by" => {
-                        if e.source_id == curr {
-                            Some(e.target_id.as_str())
-                        } else if e.target_id == curr {
-                            Some(e.source_id.as_str())
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(next) = next_opt
+                if let Some(next) =
+                    fence_forward_next(&e.link_type, &e.source_id, &e.target_id, &curr)
                     && visited.insert(next.to_string())
                 {
                     queue.push_back((next.to_string(), e.link_type.clone(), depth + 1));
@@ -392,30 +408,28 @@ fn forward_fence_walk_local(
         }
         pairs
     }) {
-        let mut out = Vec::with_capacity(matches.len());
-        for (id, via, depth) in matches {
-            if let Ok(Some(node)) = storage.get_node(&id) {
-                out.push((node, via, depth));
-            }
-        }
-        return out;
+        return matches
+            .into_iter()
+            .filter_map(|(id, via, depth)| {
+                storage
+                    .get_node(&id)
+                    .ok()
+                    .flatten()
+                    .map(|n| (n, via, depth))
+            })
+            .collect();
     }
-    let Ok(all_edges) = storage.get_all_connections() else {
-        return Vec::new();
-    };
-    forward_fence_walk(storage, scope, seeds, &all_edges)
+    storage
+        .get_all_connections()
+        .map_or_default(|edges| forward_fence_walk(storage, scope, seeds, &edges))
 }
 
 fn extract_commit_sha_from_node(node: &KnowledgeNode) -> Option<String> {
-    for tag in &node.tags {
-        if let Some(sha) = tag.strip_prefix("commit:")
-            && sha.len() >= 7
-            && sha.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Some(sha.to_ascii_lowercase());
-        }
-    }
-    None
+    node.tags.iter().find_map(|tag| {
+        let sha = tag.strip_prefix("commit:")?;
+        (sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| sha.to_ascii_lowercase())
+    })
 }
 
 fn detect_zombie_patch(
@@ -428,8 +442,6 @@ fn detect_zombie_patch(
         return (None, Vec::new());
     };
 
-    // Collect every commit SHA that was previously reverted (`corrects` target)
-    // or explicitly tagged `rejected` / `zombie-tombstone`.
     let mut tombstones: BTreeMap<String, (String, String)> = BTreeMap::new();
     for edge in all_edges {
         if edge.link_type == "corrects"
@@ -460,8 +472,7 @@ fn detect_zombie_patch(
     let mut matches = Vec::new();
     for (sha, (reverter_id, reason)) in tombstones {
         if let Ok(commit_diff) = git_stdout(repo, &["show", "--format=", &sha])
-            && let Some(tomb_pid) = git_patch_id_stable(repo, &commit_diff)
-            && tomb_pid == proposed_pid
+            && git_patch_id_stable(repo, &commit_diff).as_deref() == Some(proposed_pid.as_str())
         {
             matches.push(json!({
                 "code": "ZOMBIE_REGRESSION_DETECTED",
@@ -476,15 +487,25 @@ fn detect_zombie_patch(
     (Some(proposed_pid), matches)
 }
 
-/// `causal_walk(action="fence", repoPath=..., targets=[...])`
+fn classify_guard_node(
+    node: &KnowledgeNode,
+    via: &str,
+) -> (bool, bool, Option<DecisionWhy>, &'static str, bool) {
+    let is_pinned = node.tags.iter().any(|t| t == "pinned");
+    let parsed_why = DecisionWhy::parse_from_content(&node.content);
+    let has_dw = parsed_why.is_some()
+        || node.tags.iter().any(|t| t == HAS_DECISION_WHY_TAG)
+        || node.content.contains(DECISION_WHY_HEADER);
+    let is_fix_or_revert = matches!(via, "closes" | "closed_by" | "corrects");
+    let actor = actor_provenance(node);
+    let is_critical = is_pinned || has_dw || is_fix_or_revert || actor == "human-git";
+    (is_pinned, has_dw, parsed_why, actor, is_critical)
+}
+
 pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let raw = args.unwrap_or_else(|| json!({}));
     let repo = validate_repo_dir(&raw)?;
-    let scope = raw
-        .get("scope")
-        .and_then(Value::as_str)
-        .unwrap_or("user")
-        .to_string();
+    let scope = val_str(&raw, "scope", "user").to_string();
     let target_list: Vec<FenceTarget> = raw
         .get("targets")
         .or_else(|| raw.get("files"))
@@ -513,7 +534,6 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
         .unwrap_or(true);
 
     let storage = Arc::clone(storage);
-
     tokio::task::spawn_blocking(move || {
         let all_edges = storage
             .get_all_connections()
@@ -524,26 +544,7 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
 
         for target in &target_list {
             let blamed = blame_target(&repo, target).unwrap_or_default();
-            let mut seed_ids: Vec<String> = Vec::new();
-            let mut seen_seed: HashSet<String> = HashSet::new();
-
-            // Exact commit handles from git blame + exact file anchor handle.
-            for b in &blamed {
-                let short = &b.sha[..b.sha.len().min(7)];
-                for handle in [format!("commit:{}", b.sha), format!("commit:{short}")] {
-                    for id in storage.resolve_handle(&handle).ids {
-                        if seen_seed.insert(id.clone()) {
-                            seed_ids.push(id);
-                        }
-                    }
-                }
-            }
-            for id in storage.resolve_handle(&format!("file:{}", target.path)).ids {
-                if seen_seed.insert(id.clone()) {
-                    seed_ids.push(id);
-                }
-            }
-
+            let seed_ids = collect_fence_seeds(storage.as_ref(), &blamed, &target.path);
             let guarded = forward_fence_walk(storage.as_ref(), &scope, &seed_ids, &all_edges);
             let mut has_critical = false;
             let mut has_guarded = false;
@@ -553,29 +554,14 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
                 if node_scoped_to_other_files(node, &target.path) {
                     continue;
                 }
-                let is_pinned = node.tags.iter().any(|t| t == "pinned");
-                let has_decision_why = node
-                    .tags
-                    .iter()
-                    .any(|t| t == vestige_core::codebase::HAS_DECISION_WHY_TAG)
-                    || node
-                        .content
-                        .contains(vestige_core::codebase::DECISION_WHY_HEADER);
-                let parsed_why =
-                    vestige_core::codebase::DecisionWhy::parse_from_content(&node.content);
-                let is_fix_or_revert = matches!(via.as_str(), "closes" | "closed_by" | "corrects");
-                let actor = actor_provenance(node);
-                let is_human_guard = actor == "human-git";
-                if is_pinned || has_decision_why || is_fix_or_revert || is_human_guard {
+                let (is_pinned, has_dw, parsed_why, actor, is_critical) =
+                    classify_guard_node(node, via);
+                if is_critical {
                     has_critical = true;
                 } else {
                     has_guarded = true;
                 }
-                let summary_cap = if parsed_why.is_some() || has_decision_why {
-                    2_400
-                } else {
-                    240
-                };
+                let summary_cap = if has_dw { 2_400 } else { 240 };
                 let mut rec = json!({
                     "id": node.id,
                     "node_type": node.node_type,
@@ -628,10 +614,10 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
             detect_zombie_patch(storage.as_ref(), &repo, &all_edges, &effective_diff);
         let (_, git_zombies) = git_native_zombie_matches(&repo, &effective_diff);
         for gz in git_zombies {
-            let rev = gz.get("reverted_commit").and_then(Value::as_str).unwrap_or("");
+            let rev = val_str(&gz, "reverted_commit", "");
             if !zombie_matches
                 .iter()
-                .any(|z| z.get("reverted_commit").and_then(Value::as_str) == Some(rev))
+                .any(|z| val_str(z, "reverted_commit", "") == rev)
             {
                 zombie_matches.push(gz);
             }
@@ -658,10 +644,6 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
     .map_err(|e| format!("fence task failed: {e}"))?
 }
 
-// ---------------------------------------------------------------------------
-// 2. Algebraic "Why-Not" Provenance Semiring Minimal-Cut Debugger
-// ---------------------------------------------------------------------------
-
 fn resolve_single_handle_in_scope(storage: &Storage, handle: &str, scope: &str) -> Option<String> {
     if storage.get_node(handle).ok().flatten().is_some() {
         return Some(handle.to_string());
@@ -673,8 +655,6 @@ fn resolve_single_handle_in_scope(storage: &Storage, handle: &str, scope: &str) 
         .or_else(|| ids.into_iter().next())
 }
 
-/// Run constrained backward walk BFS matching `causal_walk.rs` exact law
-/// (`MAX_DEPTH = 8`, `<= 1` `touched` edge, same `scope`).
 fn constrained_backward_path(
     storage: &Storage,
     scope: &str,
@@ -682,11 +662,9 @@ fn constrained_backward_path(
     expected: &str,
     edges: &[ConnectionRecord],
 ) -> Option<Vec<Value>> {
-    // State: (node_id, touched_used, depth, path)
-    let mut visited: HashSet<(String, bool)> = HashSet::new();
-    let mut queue: VecDeque<(String, bool, u32, Vec<Value>)> = VecDeque::new();
-    visited.insert((start.to_string(), false));
-    queue.push_back((start.to_string(), false, 0, Vec::new()));
+    let mut visited: HashSet<(String, bool)> = HashSet::from([(start.to_string(), false)]);
+    let mut queue: VecDeque<(String, bool, u32, Vec<Value>)> =
+        VecDeque::from([(start.to_string(), false, 0, Vec::new())]);
 
     while let Some((curr, touched_used, depth, path)) = queue.pop_front() {
         if curr == expected {
@@ -699,28 +677,23 @@ fn constrained_backward_path(
             let Some(next) = crate::tools::causal_walk::upstream_end(e, curr.as_str()) else {
                 continue;
             };
-            let kind = e.link_type.as_str();
-            let is_touched = kind == "touched";
-            if is_touched && touched_used {
-                continue;
-            }
-            if storage.get_node(next).ok().flatten().is_some()
-                && !storage.node_is_in_scope(next, scope).unwrap_or(false)
+            let is_touched = e.link_type == "touched";
+            if (is_touched && touched_used)
+                || (storage.get_node(next).ok().flatten().is_some()
+                    && !storage.node_is_in_scope(next, scope).unwrap_or(false))
             {
                 continue;
             }
             let next_touched = touched_used || is_touched;
             if visited.insert((next.to_string(), next_touched)) {
                 let mut next_path = path.clone();
-                next_path.push(json!({"from": curr, "to": next, "edge": kind}));
+                next_path.push(json!({"from": curr, "to": next, "edge": e.link_type}));
                 queue.push_back((next.to_string(), next_touched, depth + 1, next_path));
             }
         }
     }
     None
 }
-
-type DiagHop = (String, String, String, bool);
 
 /// Unconstrained diagnostic BFS using canonical `vestige_core::causal::EDGE_RULES`
 /// (`upstream_end` for forward-legal hops, plus reverse hops when `allow_reverse` is true)
@@ -802,57 +775,54 @@ fn unconstrained_diagnostic_path(
     None
 }
 
-/// `causal_walk(action="why_not", from_handle=..., expected_id=...)`
+fn why_not_resp(code: &str, extra: Value) -> Value {
+    let mut base = json!({
+        "tool": "causal_walk",
+        "action": "why_not",
+        "obstruction_code": code,
+    });
+    if let (Some(dst), Value::Object(src)) = (base.as_object_mut(), extra) {
+        dst.extend(src);
+    }
+    base
+}
+
 #[allow(
     clippy::unused_async,
     reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
 )]
 pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let raw = args.unwrap_or_else(|| json!({}));
-    let scope = raw.get("scope").and_then(Value::as_str).unwrap_or("user");
-    let from_raw = raw
-        .get("from_handle")
-        .or_else(|| raw.get("fromHandle"))
-        .or_else(|| raw.get("node_id"))
-        .or_else(|| raw.get("nodeId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let scope = val_str(&raw, "scope", "user");
+    let from_raw = first_trimmed(&raw, &["from_handle", "fromHandle", "node_id", "nodeId"])
         .ok_or_else(|| {
             "causal_walk action='why_not' requires `from_handle` (or `node_id`) and `expected_id`"
                 .to_string()
         })?;
-    let expected_raw = raw
-        .get("expected_id")
-        .or_else(|| raw.get("expectedId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let expected_raw = first_trimmed(&raw, &["expected_id", "expectedId"])
         .ok_or_else(|| "causal_walk action='why_not' requires `expected_id`".to_string())?;
 
     let Some(start_id) = resolve_single_handle_in_scope(storage.as_ref(), from_raw, scope) else {
-        return Ok(json!({
-            "tool": "causal_walk",
-            "action": "why_not",
-            "why_not_reason": vestige_core::causal::WhyNotReason::NodeMissingOrOutOfScope,
-            "obstruction_code": "MISSING_START_NODE",
-            "from_handle": from_raw,
+        return Ok(why_not_resp(
+            "MISSING_START_NODE",
+            json!({
+                "why_not_reason": vestige_core::causal::WhyNotReason::NodeMissingOrOutOfScope,
+                "from_handle": from_raw,
             "expected_id": expected_raw,
-            "detail": format!("Start handle `{from_raw}` does not resolve to any recorded Strata node."),
-        }));
+            "detail": format!("Start handle `{from_raw}` does not resolve to any recorded Strata node."), }),
+        ));
     };
     let Some(expected_id) = resolve_single_handle_in_scope(storage.as_ref(), expected_raw, scope)
     else {
-        return Ok(json!({
-            "tool": "causal_walk",
-            "action": "why_not",
-            "why_not_reason": vestige_core::causal::WhyNotReason::NodeMissingOrOutOfScope,
-            "obstruction_code": "MISSING_EXPECTED_NODE",
-            "from_id": start_id,
+        return Ok(why_not_resp(
+            "MISSING_EXPECTED_NODE",
+            json!({
+                "why_not_reason": vestige_core::causal::WhyNotReason::NodeMissingOrOutOfScope,
+                "from_id": start_id,
             "expected_id": expected_raw,
             "detail": format!("Expected handle `{expected_raw}` does not exist in Strata (never ingested or wrong handle)."),
-            "remedy": "Ingest the commit/memory via remember(action='save') or session(action='codebase', params={'action':'ingest_repo', ...}).",
-        }));
+            "remedy": "Ingest the commit/memory via remember(action='save') or session(action='codebase', params={'action':'ingest_repo', ...}).", }),
+        ));
     };
 
     let start_node = storage
@@ -871,17 +841,16 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         .node_is_in_scope(&expected_id, scope)
         .map_err(|e| e.to_string())?;
     if !start_in_scope || !in_walk_scope {
-        return Ok(json!({
-            "tool": "causal_walk",
-            "action": "why_not",
-            "why_not_reason": vestige_core::causal::WhyNotReason::NodeMissingOrOutOfScope,
-            "obstruction_code": "SCOPE_MISMATCH",
-            "from_id": start_id,
+        return Ok(why_not_resp(
+            "SCOPE_MISMATCH",
+            json!({
+                "why_not_reason": vestige_core::causal::WhyNotReason::NodeMissingOrOutOfScope,
+                "from_id": start_id,
             "expected_id": expected_id,
             "walk_scope": scope,
             "detail": format!("Start node `{start_id}` or expected node `{expected_id}` is outside walk scope `{scope}` (cross-scope traversal is strictly disabled)."),
-            "remedy": "Re-run causal_walk with the matching scope where both nodes were recorded.",
-        }));
+            "remedy": "Re-run causal_walk with the matching scope where both nodes were recorded.", }),
+        ));
     }
 
     // Tier 2: Bitemporal validity check (`valid_until <= now`).
@@ -903,21 +872,19 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         .get_all_connections()
         .map_err(|e| format!("failed to load edges: {e}"))?;
 
-    // Check if already reached under exact constrained causal_walk rules!
     if let Some(path) =
         constrained_backward_path(storage.as_ref(), scope, &start_id, &expected_id, &edges)
     {
-        return Ok(json!({
-            "tool": "causal_walk",
-            "action": "why_not",
-            "why_not_reason": vestige_core::causal::WhyNotReason::Reached,
-            "obstruction_code": "ALREADY_REACHED",
-            "from_id": start_id,
+        return Ok(why_not_resp(
+            "ALREADY_REACHED",
+            json!({
+                "why_not_reason": vestige_core::causal::WhyNotReason::Reached,
+                "from_id": start_id,
             "expected_id": expected_id,
             "hops": path.len(),
             "path": path,
-            "detail": "No obstruction — expected_id IS reachable under standard causal_walk constraints.",
-        }));
+            "detail": "No obstruction — expected_id IS reachable under standard causal_walk constraints.", }),
+        ));
     }
 
     // Tier 3: Check if superseded or suppressed before edge obstructions.
@@ -940,9 +907,8 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         }));
     }
 
-    // Try upstream-only unconstrained (no touched cap, depth up to 16).
     if let Some(diag_path) = unconstrained_diagnostic_path(&start_id, &expected_id, &edges, false) {
-        let touched_hops: Vec<&(String, String, String, bool)> = diag_path
+        let touched_hops: Vec<&DiagHop> = diag_path
             .iter()
             .filter(|(_, _, kind, _)| kind == "touched")
             .collect();
@@ -954,12 +920,11 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         if touched_hops.len() >= 2
             && let Some(cut) = touched_hops.get(1)
         {
-            return Ok(json!({
-                "tool": "causal_walk",
-                "action": "why_not",
-                "why_not_reason": vestige_core::causal::WhyNotReason::DirectionReversedObstruction,
-                "obstruction_code": "TOUCHED_EDGE_CAP_OBSTRUCTION",
-                "from_id": start_id,
+            return Ok(why_not_resp(
+                "TOUCHED_EDGE_CAP_OBSTRUCTION",
+                json!({
+                    "why_not_reason": vestige_core::causal::WhyNotReason::DirectionReversedObstruction,
+                    "from_id": start_id,
                 "expected_id": expected_id,
                 "superseded_by": superseder,
                 "touched_edges_on_path": touched_hops.len(),
@@ -972,16 +937,15 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
                 "remedy": format!(
                     "Promote the blocking co-touch into lineage: curate(action='link', source_id='{}', target_id='{}', link_type='derived_from')",
                     cut.0, cut.1
-                ),
-            }));
+                ), }),
+            ));
         }
         if u32::try_from(diag_path.len()).unwrap_or(u32::MAX) > WALK_MAX_DEPTH {
-            return Ok(json!({
-                "tool": "causal_walk",
-                "action": "why_not",
-                "why_not_reason": vestige_core::causal::WhyNotReason::CutByRankCap,
-                "obstruction_code": "DEPTH_BOUND_OBSTRUCTION",
-                "from_id": start_id,
+            return Ok(why_not_resp(
+                "DEPTH_BOUND_OBSTRUCTION",
+                json!({
+                    "why_not_reason": vestige_core::causal::WhyNotReason::CutByRankCap,
+                    "from_id": start_id,
                 "expected_id": expected_id,
                 "required_depth": diag_path.len(),
                 "max_depth": WALK_MAX_DEPTH,
@@ -989,46 +953,43 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
                 "detail": format!(
                     "Valid lineage path exists at depth {}, exceeding MAX_DEPTH ({WALK_MAX_DEPTH}).",
                     diag_path.len()
-                ),
-            }));
+                ), }),
+            ));
         }
     }
 
-    // Try reverse / undirected path -> catches forward-vs-backward direction inversions!
     if let Some(rev_path) = unconstrained_diagnostic_path(&start_id, &expected_id, &edges, true) {
         let path_json: Vec<Value> = rev_path
             .iter()
             .map(|(u, v, k, rev)| json!({"from": u, "to": v, "edge": k, "reversed": rev}))
             .collect();
-        return Ok(json!({
-            "tool": "causal_walk",
-            "action": "why_not",
-            "why_not_reason": vestige_core::causal::WhyNotReason::DirectionReversedObstruction,
-            "obstruction_code": "DIRECTION_REVERSED_OBSTRUCTION",
-            "from_id": start_id,
+        return Ok(why_not_resp(
+            "DIRECTION_REVERSED_OBSTRUCTION",
+            json!({
+                "why_not_reason": vestige_core::causal::WhyNotReason::DirectionReversedObstruction,
+                "from_id": start_id,
             "expected_id": expected_id,
             "superseded_by": superseder,
             "undirected_path": path_json,
             "detail": format!(
                 "`{expected_id}` is connected to `{start_id}` only by traversing forward/downstream edges (it is downstream or sibling, not an upstream causal ancestor)."
             ),
-            "remedy": "Use causal_walk(action='fence') for forward traversal, or verify edge direction (`derived_from` points from child -> parent).",
-        }));
+            "remedy": "Use causal_walk(action='fence') for forward traversal, or verify edge direction (`derived_from` points from child -> parent).", }),
+        ));
     }
 
     if let Some(sup_id) = superseder {
-        return Ok(json!({
-            "tool": "causal_walk",
-            "action": "why_not",
-            "obstruction_code": "SUPERSEDED_NODE",
-            "from_id": start_id,
+        return Ok(why_not_resp(
+            "SUPERSEDED_NODE",
+            json!({
+                "why_not_reason": vestige_core::causal::WhyNotReason::SuppressedOrSuperseded,
+                "from_id": start_id,
             "expected_id": expected_id,
             "superseded_by": sup_id,
-            "detail": format!("`{expected_id}` has no path from `{start_id}` and was superseded by `{sup_id}`."),
-        }));
+            "detail": format!("`{expected_id}` has no path from `{start_id}` and was superseded by `{sup_id}`."), }),
+        ));
     }
 
-    // Completely disconnected component -> check shared exact anchors (file:/commit:/pkg:).
     let start_tags: HashSet<&str> = start_node.tags.iter().map(String::as_str).collect();
     let shared_anchors: Vec<&str> = expected_node
         .tags
@@ -1037,12 +998,11 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         .filter(|t| start_tags.contains(t))
         .collect();
 
-    Ok(json!({
-        "tool": "causal_walk",
-        "action": "why_not",
-        "why_not_reason": vestige_core::causal::WhyNotReason::DisconnectedComponent,
-        "obstruction_code": "DISCONNECTED_COMPONENT",
-        "from_id": start_id,
+    Ok(why_not_resp(
+        "DISCONNECTED_COMPONENT",
+        json!({
+            "why_not_reason": vestige_core::causal::WhyNotReason::DisconnectedComponent,
+            "from_id": start_id,
         "expected_id": expected_id,
         "shared_exact_tags": shared_anchors,
         "detail": format!(
@@ -1050,13 +1010,9 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         ),
         "remedy": format!(
             "Record the exact causal edge with curate(action='link', source_id='{start_id}', target_id='{expected_id}', link_type='derived_from')."
-        ),
-    }))
+        ), }),
+    ))
 }
-
-// ---------------------------------------------------------------------------
-// 3. Counterfactual Halpern–Pearl Hunk Ablator + Tautology Detector
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AblationHunk {
@@ -1066,8 +1022,6 @@ pub struct AblationHunk {
     pub patch: String,
 }
 
-/// Split a `git diff --unified=3` output into atomic single-hunk patches that
-/// `git apply -R` can revert individually for Halpern–Pearl counterfactual tests.
 pub fn split_unified_diff_into_hunks(diff: &str) -> Vec<AblationHunk> {
     let mut out = Vec::new();
     let mut file_header = String::new();
@@ -1109,9 +1063,7 @@ pub fn split_unified_diff_into_hunks(diff: &str) -> Vec<AblationHunk> {
             current_file.clear();
             file_header.push_str(line);
             file_header.push('\n');
-            continue;
-        }
-        if line.starts_with("@@ ") {
+        } else if line.starts_with("@@ ") {
             flush(
                 &mut out,
                 &file_header,
@@ -1122,9 +1074,7 @@ pub fn split_unified_diff_into_hunks(diff: &str) -> Vec<AblationHunk> {
             current_hunk_header = line.to_string();
             current_hunk_body.push_str(line);
             current_hunk_body.push('\n');
-            continue;
-        }
-        if current_hunk_header.is_empty() {
+        } else if current_hunk_header.is_empty() {
             if let Some(rest) = line.strip_prefix("+++ b/") {
                 current_file = rest.to_string();
             } else if current_file.is_empty()
@@ -1184,6 +1134,26 @@ impl Drop for WorktreeGuard {
     }
 }
 
+fn verify_oracle_gate(cwd: &Path, oracle_cmd: &str) -> Result<(), String> {
+    let gate_verdict = crate::native_gate::evaluate_gate_request(GuardEvalRequest {
+        event: "PreToolUse".into(),
+        runtime: "vestige-mcp-ablate".into(),
+        tool_name: "Bash".into(),
+        command: Some(oracle_cmd.to_string()),
+        cwd: Some(cwd.display().to_string()),
+        authority: GuardAuthority::Agent,
+        ..Default::default()
+    });
+    if gate_verdict.decision != GuardDecision::Allow {
+        let rule = gate_verdict.rule_id.unwrap_or_else(|| "OPERATOR".into());
+        return Err(format!(
+            "oracle_cmd blocked by Operator gate ({rule}): {}",
+            gate_verdict.reason
+        ));
+    }
+    Ok(())
+}
+
 fn run_oracle(
     worktree: &Path,
     oracle_argv: &[String],
@@ -1235,7 +1205,6 @@ fn apply_reverse_patch_hunk(worktree: &Path, hunk: &AblationHunk) -> bool {
     child.wait().is_ok_and(|s| s.success())
 }
 
-/// `causal_walk(action="ablate", repoPath=..., commit="HEAD", oracle_cmd=...)`
 pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
     let raw = args.unwrap_or_else(|| json!({}));
     let repo = validate_repo_dir(&raw)?;
@@ -1292,28 +1261,24 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
                 .clamp(1, MAX_ABLATE_HUNKS_CAP)
         });
 
-    let gate_verdict = crate::native_gate::evaluate_gate_request(vestige_core::GuardEvalRequest {
-        event: "PreToolUse".into(),
-        runtime: "vestige-mcp-ablate".into(),
-        tool_name: "Bash".into(),
-        command: Some(oracle_cmd.clone()),
-        cwd: Some(repo.display().to_string()),
-        authority: vestige_core::GuardAuthority::Agent,
-        ..Default::default()
-    });
-    if gate_verdict.decision != vestige_core::GuardDecision::Allow {
-        let rule = gate_verdict.rule_id.unwrap_or_else(|| "OPERATOR".into());
-        return Err(format!(
-            "oracle_cmd blocked by Operator gate ({rule}): {}",
-            gate_verdict.reason
-        ));
-    }
+    verify_oracle_gate(&repo, &oracle_cmd)?;
 
     tokio::task::spawn_blocking(move || {
-        let target_sha = git_stdout(&repo, &["rev-parse", "--verify", "--end-of-options", &commit_ref])?
-            .trim()
-            .to_ascii_lowercase();
-        let Ok(parent_raw) = git_stdout(&repo, &["rev-parse", "--verify", "--end-of-options", &format!("{target_sha}^")]) else {
+        let target_sha = git_stdout(
+            &repo,
+            &["rev-parse", "--verify", "--end-of-options", &commit_ref],
+        )?
+        .trim()
+        .to_ascii_lowercase();
+        let Ok(parent_raw) = git_stdout(
+            &repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{target_sha}^"),
+            ],
+        ) else {
             return Ok(json!({
                 "tool": "causal_walk",
                 "action": "ablate",
@@ -1324,10 +1289,7 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
                 "detail": "Target commit is a root commit with no parent; differential hunk ablation requires a parent commit.",
             }));
         };
-        let parent_sha = parent_raw
-            .trim()
-            .to_ascii_lowercase();
-
+        let parent_sha = parent_raw.trim().to_ascii_lowercase();
         let guard = WorktreeGuard::create(&repo, &parent_sha)?;
 
         // Step 1: Tautology / Self-Confirming Test Proof (oracle MUST FAIL on parent commit!).
@@ -1361,10 +1323,16 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
             }));
         }
 
-        // Step 3: Split commit diff into atomic single-hunk patches.
         let diff = git_stdout(
             &repo,
-            &["diff", "--no-ext-diff", "--no-color", "--unified=3", &parent_sha, &target_sha],
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "--unified=3",
+                &parent_sha,
+                &target_sha,
+            ],
         )?;
         let hunks = split_unified_diff_into_hunks(&diff);
         if hunks.is_empty() {
@@ -1391,10 +1359,13 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
         let mut coupled = Vec::new();
 
         for hunk in &tested_hunks {
-            let _ = git_stdout(&guard.worktree, &["checkout", "--quiet", "--force", &target_sha]);
+            let _ = git_stdout(
+                &guard.worktree,
+                &["checkout", "--quiet", "--force", &target_sha],
+            );
             let _ = git_stdout(&guard.worktree, &["clean", "-fdq"]);
             if !apply_reverse_patch_hunk(&guard.worktree, hunk) {
-                coupled.push(hunk);
+                coupled.push(*hunk);
                 continue;
             }
             let still_passes =
@@ -1406,11 +1377,13 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
             }
         }
 
-        // Step 4: Joint Minimality Verification — strip ALL superstitious hunks together!
         let (joint_minimality_verified, interacting_hunk_warning) = if superstitious.is_empty() {
             (true, false)
         } else {
-            let _ = git_stdout(&guard.worktree, &["checkout", "--quiet", "--force", &target_sha]);
+            let _ = git_stdout(
+                &guard.worktree,
+                &["checkout", "--quiet", "--force", &target_sha],
+            );
             let _ = git_stdout(&guard.worktree, &["clean", "-fdq"]);
             let all_applied = superstitious
                 .iter()
@@ -1464,13 +1437,6 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
     .map_err(|e| format!("ablate task failed: {e}"))?
 }
 
-// ---------------------------------------------------------------------------
-// 4. Additive Walk Enrichments (Diverse Why-Provenance, Interaction Pairs,
-//    Zombie Oscillations, Cryptographic Trust Floor, Env/Toolchain Drift)
-// ---------------------------------------------------------------------------
-
-/// Enrich a completed `causal_walk(action="walk")` JSON payload with additive,
-/// strictly deterministic frontier analytics without modifying `causes` order.
 pub fn enrich_walk_response(storage: &Storage, response: &mut Value) {
     let Some(causes) = response.get("causes").and_then(Value::as_array) else {
         return;
@@ -1499,24 +1465,11 @@ pub fn enrich_walk_response(storage: &Storage, response: &mut Value) {
         }
     }
 
-    // 4A. Diverse Why-Provenance: greedy maximally anchor-disjoint top-5 witness slice.
     let diverse_causes = select_diverse_causes(causes, &nodes_by_id, 5);
-
-    // 4B. Multi-Commit Joint-Cause / Interaction Pairs (`TraceVIC` + `TrAC`):
-    // distinct commits among reached causes that mutate the same exact `file:` anchor.
     let interaction_pairs = detect_interaction_pairs(&ordered_cause_ids, &nodes_by_id);
-
-    // 4C. Zombie-Bug Oscillation Cycles (`RETRACE`):
-    // reached nodes/commits involved in >= 2 `corrects` or `supersedes` flips.
     let all_edges = storage.get_all_connections().unwrap_or_default();
     let zombie_oscillations = detect_zombie_oscillations(&nodes_by_id, &all_edges);
-
-    // 4D. Compaction-Proof Cryptographic Trust Floor Audit:
-    // grade every reached cause by deterministic trust tier and flag laundering risk.
     let trust_audit = audit_trust_floor(&ordered_cause_ids, &nodes_by_id, &all_edges);
-
-    // 4E. Environment & Toolchain Drift Detector (`OOM-RL II`):
-    // compare exact `env:<key>:<val>` and `cfg:<key>:<val>` tags across reached nodes.
     let env_drift = detect_env_drift(&nodes_by_id);
 
     if let Some(obj) = response.as_object_mut() {
@@ -1562,7 +1515,7 @@ fn select_diverse_causes(
             if used.get(idx).copied().unwrap_or(true) {
                 continue;
             }
-            let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+            let id = val_str(row, "id", "");
             let gain = nodes_by_id.get(id).map_or(0, |n| {
                 anchor_set(n)
                     .into_iter()
@@ -1590,9 +1543,7 @@ fn select_diverse_causes(
             .and_then(Value::as_str)
             && let Some(node) = nodes_by_id.get(id)
         {
-            for a in anchor_set(node) {
-                covered_anchors.insert(a);
-            }
+            covered_anchors.extend(anchor_set(node));
         }
     }
 
@@ -1625,39 +1576,28 @@ fn detect_interaction_pairs(
         let Some(sha) = extract_commit_sha_from_node(node) else {
             continue;
         };
-        for tag in &node.tags {
-            if let Some(file) = tag.strip_prefix("file:") {
-                file_to_commits
-                    .entry(file.to_string())
-                    .or_default()
-                    .push((id.clone(), sha.clone()));
-            }
+        for file in node.tags.iter().filter_map(|t| t.strip_prefix("file:")) {
+            file_to_commits
+                .entry(file.to_string())
+                .or_default()
+                .push((id.clone(), sha.clone()));
         }
     }
 
     let mut pairs: BTreeMap<(String, String), (String, String, BTreeSet<String>)> = BTreeMap::new();
     for (file, commits) in file_to_commits {
-        for i in 0..commits.len() {
-            for j in (i + 1)..commits.len() {
-                let (Some((id_a, sha_a)), Some((id_b, sha_b))) = (commits.get(i), commits.get(j))
-                else {
-                    continue;
-                };
+        for (i, (id_a, sha_a)) in commits.iter().enumerate() {
+            for (id_b, sha_b) in commits.iter().skip(i + 1) {
                 if sha_a == sha_b {
                     continue;
                 }
-                let key = if id_a <= id_b {
-                    (id_a.clone(), id_b.clone())
+                let ((ka, kb), (sa, sb)) = if id_a <= id_b {
+                    ((id_a.clone(), id_b.clone()), (sha_a.clone(), sha_b.clone()))
                 } else {
-                    (id_b.clone(), id_a.clone())
-                };
-                let (sa, sb) = if id_a <= id_b {
-                    (sha_a.clone(), sha_b.clone())
-                } else {
-                    (sha_b.clone(), sha_a.clone())
+                    ((id_b.clone(), id_a.clone()), (sha_b.clone(), sha_a.clone()))
                 };
                 pairs
-                    .entry(key)
+                    .entry((ka, kb))
                     .or_insert_with(|| (sa, sb, BTreeSet::new()))
                     .2
                     .insert(file.clone());
@@ -1690,10 +1630,10 @@ fn detect_zombie_oscillations(
         if !matches!(edge.link_type.as_str(), "corrects" | "supersedes") {
             continue;
         }
-        let Some(src) = nodes_by_id.get(&edge.source_id) else {
-            continue;
-        };
-        let Some(dst) = nodes_by_id.get(&edge.target_id) else {
+        let (Some(src), Some(dst)) = (
+            nodes_by_id.get(&edge.source_id),
+            nodes_by_id.get(&edge.target_id),
+        ) else {
             continue;
         };
         let dst_files: HashSet<&str> = dst
@@ -1749,15 +1689,17 @@ fn audit_trust_floor(
             if LINEAGE_LINKS.contains(&edge.link_type.as_str())
                 && untrusted_ids.contains(edge.target_id.as_str())
                 && let Some(downstream) = nodes_by_id.get(&edge.source_id)
-                && matches!(trust_tier(downstream), "owner_pinned" | "agent_derived")
             {
-                laundering_alerts.push(json!({
-                    "code": "UNTRUSTED_UPSTREAM_LAUNDERING_RISK",
-                    "untrusted_source_id": edge.target_id,
-                    "downstream_id": edge.source_id,
-                    "downstream_tier": trust_tier(downstream),
-                    "edge": edge.link_type,
-                }));
+                let dtier = trust_tier(downstream);
+                if matches!(dtier, "owner_pinned" | "agent_derived") {
+                    laundering_alerts.push(json!({
+                        "code": "UNTRUSTED_UPSTREAM_LAUNDERING_RISK",
+                        "untrusted_source_id": edge.target_id,
+                        "downstream_id": edge.source_id,
+                        "downstream_tier": dtier,
+                        "edge": edge.link_type,
+                    }));
+                }
             }
         }
     }
@@ -1770,7 +1712,6 @@ fn audit_trust_floor(
 }
 
 fn detect_env_drift(nodes_by_id: &BTreeMap<String, KnowledgeNode>) -> Vec<Value> {
-    // Tags of form `env:<key>:<value>` or `cfg:<key>:<value>`.
     let mut key_values: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     for (id, node) in nodes_by_id {
         for tag in &node.tags {
@@ -1780,18 +1721,17 @@ fn detect_env_drift(nodes_by_id: &BTreeMap<String, KnowledgeNode>) -> Vec<Value>
             if !matches!(prefix, "env" | "cfg") {
                 continue;
             }
-            let Some((key, val)) = rest.split_once(':') else {
-                continue;
-            };
-            if key.is_empty() || val.is_empty() {
-                continue;
+            if let Some((key, val)) = rest.split_once(':')
+                && !key.is_empty()
+                && !val.is_empty()
+            {
+                key_values
+                    .entry(format!("{prefix}:{key}"))
+                    .or_default()
+                    .entry(val.to_string())
+                    .or_default()
+                    .push(id.clone());
             }
-            key_values
-                .entry(format!("{prefix}:{key}"))
-                .or_default()
-                .entry(val.to_string())
-                .or_default()
-                .push(id.clone());
         }
     }
 
@@ -1812,12 +1752,6 @@ fn detect_env_drift(nodes_by_id: &BTreeMap<String, KnowledgeNode>) -> Vec<Value>
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// 5. Git-Native Zombie-Patch Guard, Reflex PreToolUse Fence Hook & PR Audit Bot
-// ---------------------------------------------------------------------------
-
-/// Extract every 40-hex commit SHA named by git's standard `This reverts commit <sha>`
-/// trailer across the most recent 250 revert commits in `repo`.
 fn git_reverted_commits(repo: &Path) -> Vec<(String, String)> {
     const SEP: &str = "---VESTIGE-COMMIT-END---";
     let Ok(log) = git_stdout(
@@ -1836,21 +1770,14 @@ fn git_reverted_commits(repo: &Path) -> Vec<(String, String)> {
     let mut seen: HashSet<String> = HashSet::new();
     for block in log.split(SEP) {
         let mut lines = block.trim().lines();
-        let Some(revert_sha) = lines
-            .next()
-            .map(str::trim)
-            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        else {
+        let Some(revert_sha) = lines.next().map(str::trim).filter(|s| is_full_sha(s)) else {
             continue;
         };
         let revert_lower = revert_sha.to_ascii_lowercase();
         for line in lines {
             if let Some(rest) = line.trim().strip_prefix("This reverts commit ") {
                 let target = rest.trim_end_matches('.').trim();
-                if target.len() == 40
-                    && target.bytes().all(|b| b.is_ascii_hexdigit())
-                    && seen.insert(target.to_ascii_lowercase())
-                {
+                if is_full_sha(target) && seen.insert(target.to_ascii_lowercase()) {
                     out.push((target.to_ascii_lowercase(), revert_lower.clone()));
                 }
             }
@@ -1859,9 +1786,6 @@ fn git_reverted_commits(repo: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// Match `proposed_diff` against every previously reverted commit in `repo` using
-/// canonical `git patch-id --stable`. Works offline with zero Strata store required
-/// (powers both `vestige hook pre-commit` and the GitHub Causal Gate PR Bot).
 pub fn git_native_zombie_matches(repo: &Path, proposed_diff: &str) -> (Option<String>, Vec<Value>) {
     let Some(proposed_pid) = git_patch_id_stable(repo, proposed_diff) else {
         return (None, Vec::new());
@@ -1869,15 +1793,18 @@ pub fn git_native_zombie_matches(repo: &Path, proposed_diff: &str) -> (Option<St
     let mut matches = Vec::new();
     for (reverted_sha, revert_by_sha) in git_reverted_commits(repo) {
         if let Ok(commit_diff) = git_stdout(repo, &["show", "--format=", &reverted_sha])
-            && let Some(tomb_pid) = git_patch_id_stable(repo, &commit_diff)
-            && tomb_pid == proposed_pid
+            && git_patch_id_stable(repo, &commit_diff).as_deref() == Some(proposed_pid.as_str())
         {
             matches.push(json!({
                 "code": "ZOMBIE_REGRESSION_DETECTED",
                 "patch_id": proposed_pid,
                 "reverted_commit": reverted_sha,
                 "reverted_by_commit": revert_by_sha,
-                "reason": format!("matches canonical git patch-id of commit {} previously reverted by {}", &reverted_sha[..8], &revert_by_sha[..8]),
+                "reason": format!(
+                    "matches canonical git patch-id of commit {} previously reverted by {}",
+                    prefix_str(&reverted_sha, 8),
+                    prefix_str(&revert_by_sha, 8)
+                ),
                 "action": "STOP — this diff re-introduces a previously reverted commit. Inspect the revert commit before proceeding.",
             }));
         }
@@ -1885,9 +1812,6 @@ pub fn git_native_zombie_matches(repo: &Path, proposed_diff: &str) -> (Option<St
     (Some(proposed_pid), matches)
 }
 
-/// Returns `true` when `node` carries explicit `file:<path>` anchors and NONE of them
-/// match `target_path`. Prevents a file-scoped invariant that also carries `commit:<HEAD>`
-/// from falsely fencing unrelated files committed in the same commit.
 fn node_scoped_to_other_files(node: &KnowledgeNode, target_path: &str) -> bool {
     let norm_target = target_path.trim_start_matches("./").replace('\\', "/");
     let mut has_file_tag = false;
@@ -1906,36 +1830,19 @@ fn node_scoped_to_other_files(node: &KnowledgeNode, target_path: &str) -> bool {
     has_file_tag
 }
 
-/// Synchronous, low-latency Chesterton's Fence check invoked inside Reflex `PreToolUse`
-/// right before an agent calls `Edit` / `Write` / `edit_file` / `write_file`.
 pub fn pre_edit_fence_summary(storage: &Storage, file: &str, cwd: Option<&Path>) -> Option<String> {
-    let base = cwd.or_else(|| Path::new(file).parent())?;
+    let base = cwd.or_else(|| Path::new(file).parent())?.to_path_buf();
     if !base.exists() {
         return None;
     }
-    let repo_root_str = git_stdout(base, &["rev-parse", "--show-toplevel"]).ok()?;
+    let repo_root_str = git_stdout(&base, &["rev-parse", "--show-toplevel"]).ok()?;
     let repo_root = PathBuf::from(strip_windows_verbatim(repo_root_str.trim()));
     let rel = relativize_to_repo_root(file, &repo_root);
 
     let target = parse_fence_target(&rel)?;
-    let blamed = blame_target(&repo_root, &target).unwrap_or_default();
-    let mut seed_ids = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for b in blamed.iter().take(24) {
-        let short = &b.sha[..b.sha.len().min(7)];
-        for handle in [format!("commit:{}", b.sha), format!("commit:{short}")] {
-            for id in storage.resolve_handle(&handle).ids {
-                if seen.insert(id.clone()) {
-                    seed_ids.push(id);
-                }
-            }
-        }
-    }
-    for id in storage.resolve_handle(&format!("file:{}", target.path)).ids {
-        if seen.insert(id.clone()) {
-            seed_ids.push(id);
-        }
-    }
+    let mut blamed = blame_target(&repo_root, &target).unwrap_or_default();
+    blamed.truncate(24);
+    let seed_ids = collect_fence_seeds(storage, &blamed, &target.path);
     if seed_ids.is_empty() {
         return None;
     }
@@ -1961,18 +1868,8 @@ pub fn pre_edit_fence_summary(storage: &Storage, file: &str, cwd: Option<&Path>)
         if node_scoped_to_other_files(node, &target.path) {
             continue;
         }
-        let is_pinned = node.tags.iter().any(|t| t == "pinned");
-        let parsed_why = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content);
-        let has_decision_why = parsed_why.is_some()
-            || node
-                .tags
-                .iter()
-                .any(|t| t == vestige_core::codebase::HAS_DECISION_WHY_TAG);
-        let is_fix = matches!(via.as_str(), "closes" | "closed_by" | "corrects");
-        let is_human = actor_provenance(node) == "human-git";
-        if (is_pinned || has_decision_why || is_fix || is_human)
-            && critical_seen.insert(node.id.clone())
-        {
+        let (_, _, parsed_why, _, is_critical) = classify_guard_node(node, via);
+        if is_critical && critical_seen.insert(node.id.clone()) {
             critical_ids.push(node.id.clone());
             if let Some(dw) = parsed_why
                 && why_clauses.len() < 2
@@ -1991,15 +1888,13 @@ pub fn pre_edit_fence_summary(storage: &Storage, file: &str, cwd: Option<&Path>)
         format!(" Decision-Why: {}.", why_clauses.join(" || "))
     };
     Some(format!(
-        "Chesterton's Fence [CRITICAL_FENCE]: `{}` is guarded by {} pinned/fix/decision-why Strata invariant(s) [{}].{} Run causal_walk(action='fence') before altering guarded lines.",
+        "Chesterton's Fence [CRITICAL_FENCE]: `{}` is guarded by {} pinned/fix/decision-why Strata invariant(s) [{}].{why_suffix} Run causal_walk(action='fence') before altering guarded lines.",
         target.path,
         critical_ids.len(),
         preview.join(", "),
-        why_suffix
     ))
 }
 
-/// Configuration for `vestige pr-audit` (the engine behind the Vestige Causal Gate GitHub Bot).
 #[derive(Debug, Clone)]
 pub struct PrAuditConfig {
     pub repo: PathBuf,
@@ -2009,7 +1904,6 @@ pub struct PrAuditConfig {
     pub max_hunks: usize,
 }
 
-/// Deterministic Pull Request Causal Audit Report.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PrAuditReport {
     pub base_sha: String,
@@ -2024,8 +1918,6 @@ pub struct PrAuditReport {
     pub proof_digest_blake3: String,
 }
 
-/// Parse old-side modified/deleted line ranges from `git diff -U0 base..head`
-/// so we can blame the exact lines at `base` that this PR is overwriting or deleting.
 fn parse_old_side_ranges(diff: &str) -> Vec<(String, Vec<(u32, u32)>)> {
     let mut files: Vec<(String, Vec<(u32, u32)>)> = Vec::new();
     let mut current_path = String::new();
@@ -2035,13 +1927,10 @@ fn parse_old_side_ranges(diff: &str) -> Vec<(String, Vec<(u32, u32)>)> {
             if !current_path.is_empty() && !files.iter().any(|(p, _)| p == &current_path) {
                 files.push((current_path.clone(), Vec::new()));
             }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("@@ ")
+        } else if let Some(rest) = line.strip_prefix("@@ ")
             && !current_path.is_empty()
-            && let Some(minus) = rest.split_whitespace().find(|w| w.starts_with('-'))
+            && let Some(spec) = rest.split_whitespace().find_map(|w| w.strip_prefix('-'))
         {
-            let spec = &minus[1..];
             let (start, count) = match spec.split_once(',') {
                 Some((s, c)) => (s.parse::<u32>().ok(), c.parse::<u32>().ok()),
                 None => (spec.parse::<u32>().ok(), Some(1)),
@@ -2059,10 +1948,6 @@ fn parse_old_side_ranges(diff: &str) -> Vec<(String, Vec<(u32, u32)>)> {
 }
 
 fn commit_subject_is_guard(subject: &str) -> bool {
-    // hardcode-scan: protocol (conventional-commit & git trailer guard markers)
-    const GUARD_PREFIXES: &[&str] = &[
-        "fix", "revert", "hotfix", "security", "sec(", "bugfix", "fix(",
-    ];
     let lower = subject.trim().to_ascii_lowercase();
     GUARD_PREFIXES.iter().any(|p| lower.starts_with(p))
         || lower.contains("fixes #")
@@ -2070,8 +1955,6 @@ fn commit_subject_is_guard(subject: &str) -> bool {
         || lower.contains("regression")
 }
 
-/// Run the full deterministic Pull Request Causal Audit (`base..head`).
-/// Works offline with zero LLM calls, zero vectors, and zero external APIs.
 pub fn run_pr_audit(
     storage: Option<&Storage>,
     cfg: &PrAuditConfig,
@@ -2095,7 +1978,6 @@ pub fn run_pr_audit(
         .map(str::to_ascii_lowercase)
         .collect();
 
-    // 1. Zombie-Patch Scan: check every commit in PR + the net squashed diff!
     let mut zombie_matches = Vec::new();
     let mut seen_zombie: HashSet<(String, String)> = HashSet::new();
     let all_edges = storage
@@ -2109,11 +1991,7 @@ pub fn run_pr_audit(
             found.extend(strata_found);
         }
         for mut z in found {
-            let rev = z
-                .get("reverted_commit")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let rev = val_str(&z, "reverted_commit", "").to_string();
             if seen_zombie.insert((label.to_string(), rev)) {
                 if let Some(obj) = z.as_object_mut() {
                     obj.insert("offending_source".to_string(), json!(label));
@@ -2125,7 +2003,7 @@ pub fn run_pr_audit(
 
     for sha in &commit_shas {
         if let Ok(cdiff) = git_stdout(&cfg.repo, &["show", "--format=", sha]) {
-            check_diff(&sha[..8], &cdiff);
+            check_diff(prefix_str(sha, 8), &cdiff);
         }
     }
     if let Ok(net_diff) = git_stdout(
@@ -2135,7 +2013,6 @@ pub fn run_pr_audit(
         check_diff("pr-net-diff", &net_diff);
     }
 
-    // 2. Forward Chesterton's Fence Audit on old-side overwritten/deleted lines at `base_sha`.
     let diff_u0 = git_stdout(
         &cfg.repo,
         &[
@@ -2155,30 +2032,19 @@ pub fn run_pr_audit(
 
     for (file, ranges) in touched_old.iter().take(24) {
         for &(start, end) in ranges.iter().take(4) {
-            let mut blame_args: Vec<String> = vec![
-                "blame".into(),
-                "--porcelain".into(),
-                base_sha.clone(),
-                "-L".into(),
-                format!("{start},{end}"),
-                "--".into(),
-                file.clone(),
-            ];
-            let refs: Vec<&str> = blame_args.iter().map(String::as_str).collect();
-            let Ok(blame_out) = git_stdout(&cfg.repo, &refs) else {
-                blame_args.clear();
+            let span = format!("{start},{end}");
+            let Ok(blame_out) = git_stdout(
+                &cfg.repo,
+                &["blame", "--porcelain", &base_sha, "-L", &span, "--", file],
+            ) else {
                 continue;
             };
-            let mut blamed_shas: BTreeSet<String> = BTreeSet::new();
-            for line in blame_out.lines() {
-                if let Some(tok) = line.split_whitespace().next()
-                    && tok.len() == 40
-                    && tok.bytes().all(|b| b.is_ascii_hexdigit())
-                    && !tok.bytes().all(|b| b == b'0')
-                {
-                    blamed_shas.insert(tok.to_ascii_lowercase());
-                }
-            }
+            let blamed_shas: BTreeSet<String> = blame_out
+                .lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .filter(|tok| is_nonzero_full_sha(tok))
+                .map(str::to_ascii_lowercase)
+                .collect();
             for sha in blamed_shas {
                 if !seen_fence.insert((file.clone(), sha.clone())) {
                     continue;
@@ -2189,20 +2055,17 @@ pub fn run_pr_audit(
                     || ("unknown".to_string(), String::new()),
                     |(a, s)| (a.to_string(), s.to_string()),
                 );
-
-                let mut strata_guards: Vec<String> = Vec::new();
-                if let Some(st) = storage {
-                    let short = &sha[..7];
-                    for handle in [format!("commit:{sha}"), format!("commit:{short}")] {
-                        for id in st.resolve_handle(&handle).ids {
-                            if !strata_guards.contains(&id) {
-                                strata_guards.push(id);
-                            }
-                        }
-                    }
-                }
+                let strata_guards =
+                    storage.map_or_else(Vec::new, |st| resolve_commit_handles(st, &sha));
 
                 if commit_subject_is_guard(&subject) || !strata_guards.is_empty() {
+                    let severity = if !strata_guards.is_empty()
+                        || subject.to_ascii_lowercase().starts_with("revert")
+                    {
+                        "CRITICAL_FENCE"
+                    } else {
+                        "GUARDED_FENCE"
+                    };
                     chesterton_fences.push(json!({
                         "file": file,
                         "lines_at_base": format!("{start}-{end}"),
@@ -2210,43 +2073,35 @@ pub fn run_pr_audit(
                         "author": author,
                         "subject": subject,
                         "strata_records": strata_guards,
-                        "severity": if !strata_guards.is_empty() || subject.to_ascii_lowercase().starts_with("revert") {
-                            "CRITICAL_FENCE"
-                        } else {
-                            "GUARDED_FENCE"
-                        },
+                        "severity": severity,
                     }));
                 }
             }
         }
     }
 
-    // 3. Signed `refs/notes/vestige-proof` presence check across PR commits.
-    let mut proof_notes_present = 0usize;
-    for sha in &commit_shas {
-        if git_stdout(
-            &cfg.repo,
-            &["notes", "--ref=refs/notes/vestige-proof", "show", sha],
-        )
-        .is_ok()
-        {
-            proof_notes_present += 1;
-        }
-    }
+    let proof_notes_present = commit_shas
+        .iter()
+        .filter(|sha| {
+            git_stdout(
+                &cfg.repo,
+                &["notes", "--ref=refs/notes/vestige-proof", "show", sha],
+            )
+            .is_ok()
+        })
+        .count();
 
-    // 4. Optional Halpern-Pearl Counterfactual Hunk Ablation across HEAD commit.
     let ablation = if let Some(ref oracle) = cfg.oracle_cmd {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("failed to build runtime for ablation: {e}"))?;
-        let val = rt.block_on(execute_ablate(Some(json!({
+        Some(rt.block_on(execute_ablate(Some(json!({
             "repoPath": cfg.repo.display().to_string(),
             "commit": head_sha,
             "oracle_cmd": oracle,
             "max_hunks": cfg.max_hunks,
-        }))))?;
-        Some(val)
+        }))))?)
     } else {
         None
     };
@@ -2274,7 +2129,6 @@ pub fn run_pr_audit(
     })
 }
 
-/// Render a deterministic, proof-carrying Markdown PR comment for the Vestige Causal Gate Bot.
 pub fn render_pr_audit_markdown(report: &PrAuditReport) -> String {
     let status_badge = if report.blocked_by_zombie {
         "🔴 **BLOCKED — ZOMBIE REGRESSION DETECTED**"
@@ -2285,113 +2139,63 @@ pub fn render_pr_audit_markdown(report: &PrAuditReport) -> String {
     };
 
     let mut md = String::new();
-    md.push_str("<!-- vestige-causal-gate -->\n");
-    md.push_str("## ⚡ Vestige Causal Gate — Deterministic Proof Card\n\n");
-    let _ = write!(md, "**Status:** {status_badge}\n\n");
-    md.push_str("| Metric | Value |\n| :--- | :--- |\n");
-    let _ = writeln!(
-        md,
-        "| **Range** | `{}..{}` ({} commits, {} files) |",
-        report.base_sha.get(..8).unwrap_or(&report.base_sha),
-        report.head_sha.get(..8).unwrap_or(&report.head_sha),
-        report.commits_audited,
-        report.files_touched
-    );
-    let _ = writeln!(
-        md,
-        "| **Zombie Regressions (`patch-id --stable`)** | **{}** |",
-        report.zombie_matches.len()
-    );
-    let _ = writeln!(
-        md,
-        "| **Chesterton's Fence Guards Touched** | **{}** |",
-        report.chesterton_fences.len()
-    );
-    let _ = writeln!(
-        md,
-        "| **Signed `refs/notes/vestige-proof` Commits** | **{}/{}** |",
-        report.proof_notes_present, report.commits_audited
-    );
     let _ = write!(
         md,
-        "| **BLAKE3 Audit Digest** | `{}` |\n\n",
-        report
-            .proof_digest_blake3
-            .get(..24)
-            .unwrap_or(&report.proof_digest_blake3)
+        "<!-- vestige-causal-gate -->\n## ⚡ Vestige Causal Gate — Deterministic Proof Card\n\n**Status:** {status_badge}\n\n| Metric | Value |\n| :--- | :--- |\n| **Range** | `{}..{}` ({} commits, {} files) |\n| **Zombie Regressions (`patch-id --stable`)** | **{}** |\n| **Chesterton's Fence Guards Touched** | **{}** |\n| **Signed `refs/notes/vestige-proof` Commits** | **{}/{}** |\n| **BLAKE3 Audit Digest** | `{}` |\n\n",
+        prefix_str(&report.base_sha, 8),
+        prefix_str(&report.head_sha, 8),
+        report.commits_audited,
+        report.files_touched,
+        report.zombie_matches.len(),
+        report.chesterton_fences.len(),
+        report.proof_notes_present,
+        report.commits_audited,
+        prefix_str(&report.proof_digest_blake3, 24),
     );
 
     if !report.zombie_matches.is_empty() {
-        md.push_str("### 🚨 Zombie-Regression Tombstone Hits (`git patch-id --stable`)\n\n");
-        md.push_str("| PR Source | Re-Introduced Commit | Originally Reverted By | Canonical Patch-ID |\n| :--- | :--- | :--- | :--- |\n");
+        md.push_str("### 🚨 Zombie-Regression Tombstone Hits (`git patch-id --stable`)\n\n| PR Source | Re-Introduced Commit | Originally Reverted By | Canonical Patch-ID |\n| :--- | :--- | :--- | :--- |\n");
         for z in &report.zombie_matches {
-            let src = z
-                .get("offending_source")
-                .and_then(Value::as_str)
-                .unwrap_or("?");
-            let rev = z
-                .get("reverted_commit")
-                .and_then(Value::as_str)
-                .unwrap_or("?");
+            let src = val_str(z, "offending_source", "?");
+            let rev = val_str(z, "reverted_commit", "?");
             let by = z
                 .get("reverted_by_commit")
                 .and_then(Value::as_str)
                 .or_else(|| z.get("tombstone_memory_id").and_then(Value::as_str))
                 .unwrap_or("?");
-            let pid = z.get("patch_id").and_then(Value::as_str).unwrap_or("?");
+            let pid = val_str(z, "patch_id", "?");
             let _ = writeln!(
                 md,
                 "| `{src}` | `{}` | `{}` | `{}` |",
-                rev.get(..8).unwrap_or(rev),
-                by.get(..12).unwrap_or(by),
-                pid.get(..12).unwrap_or(pid)
+                prefix_str(rev, 8),
+                prefix_str(by, 12),
+                prefix_str(pid, 12)
             );
         }
         md.push('\n');
     }
 
     if !report.chesterton_fences.is_empty() {
-        md.push_str("### 🛡️ Forward Chesterton's Fence Audit (Prior Fixes/Reverts Modified)\n\n");
-        md.push_str("| Severity | File & Lines (`base`) | Blamed Commit | Author | Original Guard Subject |\n| :--- | :--- | :--- | :--- | :--- |\n");
+        md.push_str("### 🛡️ Forward Chesterton's Fence Audit (Prior Fixes/Reverts Modified)\n\n| Severity | File & Lines (`base`) | Blamed Commit | Author | Original Guard Subject |\n| :--- | :--- | :--- | :--- | :--- |\n");
         for f in report.chesterton_fences.iter().take(20) {
-            let sev = f
-                .get("severity")
-                .and_then(Value::as_str)
-                .unwrap_or("GUARDED_FENCE");
-            let file = f.get("file").and_then(Value::as_str).unwrap_or("?");
-            let lines = f
-                .get("lines_at_base")
-                .and_then(Value::as_str)
-                .unwrap_or("?");
-            let sha = f
-                .get("blamed_commit")
-                .and_then(Value::as_str)
-                .unwrap_or("?");
-            let author = f.get("author").and_then(Value::as_str).unwrap_or("?");
-            let subj = f
-                .get("subject")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .replace('|', "\\|");
+            let sev = val_str(f, "severity", "GUARDED_FENCE");
+            let file = val_str(f, "file", "?");
+            let lines = val_str(f, "lines_at_base", "?");
+            let sha = val_str(f, "blamed_commit", "?");
+            let author = val_str(f, "author", "?");
+            let subj = val_str(f, "subject", "").replace('|', "\\|");
             let _ = writeln!(
                 md,
                 "| `{sev}` | `{file}:{lines}` | `{}` | {author} | {subj} |",
-                sha.get(..8).unwrap_or(sha)
+                prefix_str(sha, 8)
             );
         }
         md.push('\n');
     }
 
     if let Some(ref abl) = report.ablation {
-        md.push_str("### 🔬 Halpern–Pearl Counterfactual Hunk Ablation\n\n");
-        let status = abl
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let taut = abl
-            .get("tautology_check")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
+        let status = val_str(abl, "status", "unknown");
+        let taut = val_str(abl, "tautology_check", "unknown");
         let nec = abl
             .get("necessary_hunks")
             .and_then(Value::as_array)
@@ -2402,7 +2206,7 @@ pub fn render_pr_audit_markdown(report: &PrAuditReport) -> String {
             .map_or(0, Vec::len);
         let _ = write!(
             md,
-            "- **Status:** `{status}` · **Tautology Check:** `{taut}` · **Necessary Hunks:** `{nec}` · **Superstitious Noise Hunks:** `{sup}`\n\n"
+            "### 🔬 Halpern–Pearl Counterfactual Hunk Ablation\n\n- **Status:** `{status}` · **Tautology Check:** `{taut}` · **Necessary Hunks:** `{nec}` · **Superstitious Noise Hunks:** `{sup}`\n\n"
         );
     }
 
@@ -2410,22 +2214,21 @@ pub fn render_pr_audit_markdown(report: &PrAuditReport) -> String {
     md
 }
 
-/// Render a SARIF 2.1.0 report for native GitHub Code Scanning inline PR annotations & Security tab.
 pub fn render_pr_audit_sarif(report: &PrAuditReport) -> Value {
     let mut results: Vec<Value> = Vec::new();
     for z in &report.zombie_matches {
-        let src = z["offending_source"].as_str().unwrap_or("PR");
-        let rev = z["reverted_commit"].as_str().unwrap_or("?");
-        let pid = z["patch_id"].as_str().unwrap_or("?");
-        let uri = z["file"].as_str().unwrap_or("README.md");
+        let src = val_str(z, "offending_source", "PR");
+        let rev = val_str(z, "reverted_commit", "?");
+        let pid = val_str(z, "patch_id", "?");
+        let uri = val_str(z, "file", "README.md");
         results.push(json!({
             "ruleId": "VST-ZOMBIE-001",
             "level": "error",
             "message": {
                 "text": format!(
                     "Zombie regression detected: `{src}` matches canonical `git patch-id --stable` ({}) of previously reverted commit `{}`.",
-                    &pid[..pid.len().min(12)],
-                    &rev[..rev.len().min(8)]
+                    prefix_str(pid, 12),
+                    prefix_str(rev, 8)
                 )
             },
             "locations": [{
@@ -2437,24 +2240,23 @@ pub fn render_pr_audit_sarif(report: &PrAuditReport) -> Value {
         }));
     }
     for f in &report.chesterton_fences {
-        let file = f["file"].as_str().unwrap_or("unknown");
-        let lines = f["lines_at_base"].as_str().unwrap_or("1");
-        let start_line = lines
+        let file = val_str(f, "file", "unknown");
+        let start_line = val_str(f, "lines_at_base", "1")
             .split('-')
             .next()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(1)
             .max(1);
-        let sev = f["severity"].as_str().unwrap_or("GUARDED_FENCE");
-        let sha = f["blamed_commit"].as_str().unwrap_or("?");
-        let subj = f["subject"].as_str().unwrap_or("");
+        let sev = val_str(f, "severity", "GUARDED_FENCE");
+        let sha = val_str(f, "blamed_commit", "?");
+        let subj = val_str(f, "subject", "");
         results.push(json!({
             "ruleId": "VST-FENCE-001",
             "level": if sev == "CRITICAL_FENCE" { "error" } else { "warning" },
             "message": {
                 "text": format!(
                     "Chesterton's Fence ({sev}): modifies lines originally guarded by `{}` ({subj}).",
-                    &sha[..sha.len().min(8)]
+                    prefix_str(sha, 8)
                 )
             },
             "locations": [{

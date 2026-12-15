@@ -2,8 +2,7 @@
 
 use crate::retrieval::*;
 
-/// SessionOpenerLift window: the session opener must already sit inside the top 5 the kernel
-/// selected. Fixed at 5 before any run; the top-5 membership never changes.
+/// SessionOpenerLift window: the session opener must already sit inside the top 5 the kernel selected.
 pub(in crate::retrieval) const SESSION_OPENER_LIFT_WINDOW: usize = 5;
 
 pub(in crate::retrieval) fn session_opener_lift_with_plan(
@@ -51,8 +50,7 @@ pub(in crate::retrieval) fn session_opener_lift_with_plan(
     false
 }
 
-/// Hearsay window: the covering user turn must already sit inside the top 5 the kernel
-/// selected. Fixed at 5 before any run; the top-5 membership never changes.
+/// Hearsay window: the covering user turn must already sit inside the top 5 the kernel selected.
 pub(in crate::retrieval) const HEARSAY_WINDOW: usize = 5;
 
 pub(in crate::retrieval) fn hearsay_with_plan(

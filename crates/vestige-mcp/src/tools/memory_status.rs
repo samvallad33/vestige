@@ -1,54 +1,29 @@
-//! Unified `memory_status` Tool (v2.2 — Tool Consolidation)
-//!
-//! Folds four read-only status/health/temporal tools into one
-//! view-dispatched surface:
-//!
-//!   view = health (default) | retention | timeline | changelog | stats
-//!
-//! - `health` → full system health + statistics (the former `system_status`).
-//!   Returns the byte-for-byte `system_status` shape (audit scripts parse it),
-//!   including `schema_introspection` passthrough.
-//! - `retention` → the lightweight retention dashboard (former `memory_health`).
-//! - `timeline` → chronological browse (former `memory_timeline`).
-//! - `changelog` → audit trail of memory changes (former `memory_changelog`).
-//! - `stats` → full-store hygiene aggregates plus bounded diagnostic lists.
-//! - `tools` → server-resolved progressive discovery from the actual tools/list.
-//!
-//! This is a thin facade: each view forwards the *same* args envelope to the
-//! existing handler. None of the underlying arg structs use
-//! `deny_unknown_fields`, so the discriminator `view` is simply ignored by each
-//! handler — no lossy re-scoping required, and per-view fields validate as
-//! before. The `cognitive` lock is never held across a forwarded call.
+//! Unified `memory_status` Tool — health, retention, timeline, changelog, provenance, coverage, focusing, stats, and tools views.
 
-use serde_json::{Value, json};
-
-const MAX_PROVENANCE_RESULTS: usize = 50;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use vestige_core::{OutputConfig, Storage};
+use serde_json::{Value, json};
+use vestige_core::{DEFAULT_MEMORY_SCOPE, OutputConfig, Storage};
 
 use crate::cognitive::CognitiveEngine;
 
-/// Progressive discovery from the `tools/list` result. Since #212 the
-/// catalog on the wire is compact; a selected tool's `inputSchema` here comes
-/// from the full-schema registry in `tools::compact`, so the complete shape
-/// stays available one call deeper. The parity guard test in `server.rs`
-/// keeps that registry and the catalog name-for-name identical. Tool-level
-/// annotations remain tool-level hints; they are not permission for
-/// individual actions.
+const MAX_PROVENANCE_RESULTS: usize = 50;
+
 pub fn tool_guide(catalog: &Value, args: &Value) -> Result<Value, String> {
     let selected = match args.get("tool") {
         None => None,
         Some(Value::String(name)) if !name.trim().is_empty() => Some(name.as_str()),
         Some(_) => return Err("tool must be a non-empty advertised tool name".into()),
     };
-    let definitions = catalog["tools"]
-        .as_array()
+    let definitions = catalog
+        .get("tools")
+        .and_then(Value::as_array)
         .ok_or("Tool catalog unavailable")?;
     let mut entries = Vec::new();
     for definition in definitions {
-        if selected.is_some_and(|name| definition["name"] != name) {
+        if selected.is_some_and(|name| definition.get("name").and_then(Value::as_str) != Some(name))
+        {
             continue;
         }
         let Some(schema) = definition.get("inputSchema") else {
@@ -61,29 +36,24 @@ pub fn tool_guide(catalog: &Value, args: &Value) -> Result<Value, String> {
             {
                 selectors.insert(
                     field.into(),
-                    serde_json::json!({
+                    json!({
                         "values": values,
                         "default": field_schema.get("default").cloned().unwrap_or(Value::Null),
                     }),
                 );
             }
         }
-        let mut entry = serde_json::json!({
+        let mut entry = json!({
             "name": definition.get("name").cloned().unwrap_or(Value::Null),
             "description": definition.get("description").cloned().unwrap_or(Value::Null),
             "selectors": selectors,
             "toolAnnotations": definition.get("annotations").cloned().unwrap_or(Value::Null),
         });
-        if let Some(name) = selected {
-            // #212: the catalog schema is compact; the selected tool gets the
-            // full registry schema, falling back to the catalog form only if
-            // the registry ever missed a name (the parity test forbids that).
-            if let Some(entry_obj) = entry.as_object_mut() {
-                entry_obj.insert(
-                    "inputSchema".to_string(),
-                    crate::tools::compact::full_schema(name).unwrap_or_else(|| schema.clone()),
-                );
-            }
+        if let (Some(name), Some(entry_obj)) = (selected, entry.as_object_mut()) {
+            entry_obj.insert(
+                "inputSchema".to_string(),
+                crate::tools::compact::full_schema(name).unwrap_or_else(|| schema.clone()),
+            );
         }
         entries.push(entry);
     }
@@ -93,7 +63,7 @@ pub fn tool_guide(catalog: &Value, args: &Value) -> Result<Value, String> {
             selected.unwrap_or_default()
         ));
     }
-    Ok(serde_json::json!({
+    Ok(json!({
         "view": "tools",
         "catalogVersion": env!("CARGO_PKG_VERSION"),
         "source": "tools/list",
@@ -109,9 +79,8 @@ pub fn tool_guide(catalog: &Value, args: &Value) -> Result<Value, String> {
     }))
 }
 
-/// Discriminated-union schema for the unified `memory_status` tool.
 pub fn schema() -> Value {
-    serde_json::json!({
+    json!({
         "type": "object",
         "properties": {
             "view": {
@@ -124,34 +93,15 @@ pub fn schema() -> Value {
                 "type": "string",
                 "description": "[tools view] Exact advertised tool name. Omit for a compact inventory of every tool and action; specify a name for its complete input schema. This is discovery, not tool execution."
             },
-            // --- [health view] ---
-            "schema_introspection": {
-                "type": "boolean",
-                "description": "[health] Include the response-schema description."
-            },
-            // --- [timeline view] ---
-            "start": { "type": "string", "description": "[timeline, changelog] Range start (ISO 8601)." },
-            "end": { "type": "string", "description": "[timeline, changelog] Range end (ISO 8601)." },
-            "node_type": { "type": "string", "description": "[timeline] Filter by node type." },
-            "tags": { "type": "array", "items": { "type": "string" }, "description": "[timeline view] Filter by tags (ANY match)." },
-            "detail_level": {
-                "type": "string", "enum": ["brief", "summary", "full"],
-                "description": "[timeline] Detail level (default 'summary')."
-            },
-            // --- [changelog view] ---
-            "memory_id": { "type": "string", "description": "[changelog] State transitions for this memory only. Legacy engine only; on Strata use view 'provenance' with memoryId." },
-            // --- [stats & focusing views] ---
-            "scope": {
-                "type": "string",
-                "default": "user",
-                "description": "[stats, focusing] Scope to aggregate (default 'user'); ignored when all_scopes."
-            },
-            "all_scopes": {
-                "type": "boolean",
-                "default": false,
-                "description": "[stats, focusing] Aggregate every scope. Default false."
-            },
-            // --- shared: limit (per-view ranges differ; clamped internally) ---
+            "schema_introspection": {"type": "boolean", "description": "[health] Include the response-schema description."},
+            "start": {"type": "string", "description": "[timeline, changelog] Range start (ISO 8601)."},
+            "end": {"type": "string", "description": "[timeline, changelog] Range end (ISO 8601)."},
+            "node_type": {"type": "string", "description": "[timeline] Filter by node type."},
+            "tags": {"type": "array", "items": {"type": "string"}, "description": "[timeline view] Filter by tags (ANY match)."},
+            "detail_level": {"type": "string", "enum": ["brief", "summary", "full"], "description": "[timeline] Detail level (default 'summary')."},
+            "memory_id": {"type": "string", "description": "[changelog] State transitions for this memory only. Legacy engine only; on Strata use view 'provenance' with memoryId."},
+            "scope": {"type": "string", "default": "user", "description": "[stats, focusing] Scope to aggregate (default 'user'); ignored when all_scopes."},
+            "all_scopes": {"type": "boolean", "default": false, "description": "[stats, focusing] Aggregate every scope. Default false."},
             "limit": {
                 "type": "integer",
                 "description": "Max results: timeline 50 (max 200), changelog 20 (max 100), stats lists 50 (max 200), focusing titration cap 8 (max 50). Ignored by health and retention.",
@@ -161,7 +111,6 @@ pub fn schema() -> Value {
     })
 }
 
-/// Unified dispatcher for `memory_status`. Routes on `view` (default `health`).
 pub async fn execute(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -171,23 +120,18 @@ pub async fn execute(
     let view = args
         .as_ref()
         .and_then(|a| a.get("view"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("health")
         .to_string();
 
     match view.as_str() {
-        // Byte-for-byte system_status shape (incl. schema_introspection passthrough).
         "health" => super::maintenance::execute_system_status(storage, cognitive, args).await,
         "retention" => super::health::execute(storage, args).await,
         "timeline" => super::timeline::execute(storage, output_config, args).await,
         "changelog" => super::changelog::execute(storage, args).await,
         "stats" => super::hygiene_stats::execute(storage, args).await,
-        // #252 Phase A: "who said what" — endorsement events with their role
-        // resolution, plus the operator policy snapshot in force.
         "provenance" => execute_provenance(storage, args),
-        // Coverage: anchor coverage, edge counts by type, index freshness.
         "coverage" => execute_coverage(storage),
-        // Focusing: Gendlin Clearing-a-Space crux inventory and EXP 1-7 structural audit.
         "focusing" => execute_focusing(storage, args.as_ref()),
         other => Err(format!(
             "Unknown memory_status view '{other}'. Use health|retention|timeline|changelog|provenance|coverage|focusing|stats|tools."
@@ -195,19 +139,14 @@ pub async fn execute(
     }
 }
 
-/// The `coverage` view: exact store aggregates for how much of the knowledge
-/// graph is anchored to source, how the edge population breaks down by link
-/// type, and how fresh the indexes that feed code memory are. Read-only, no
-/// lists — counts and ages only, so the output shape is constant.
 pub fn execute_coverage(storage: &Arc<Storage>) -> Result<Value, String> {
     let snapshot = storage.coverage_snapshot().map_err(|e| e.to_string())?;
+    let edge_counts: serde_json::Map<String, Value> = snapshot
+        .edge_counts_by_type
+        .iter()
+        .map(|(lt, count)| (lt.clone(), json!(count)))
+        .collect();
 
-    let mut edge_counts = serde_json::Map::new();
-    for (link_type, count) in &snapshot.edge_counts_by_type {
-        edge_counts.insert(link_type.clone(), json!(count));
-    }
-
-    // Deterministic staleness note derived from the two age probes.
     let commit_age = snapshot.newest_git_commit_record_age_days;
     let trace_age = snapshot.newest_agent_trace_age_hours;
     let staleness_note = match (commit_age, trace_age) {
@@ -219,19 +158,19 @@ pub fn execute_coverage(storage: &Arc<Storage>) -> Result<Value, String> {
             "no git-commit records in this store; commit coverage is unknown".to_string()
         }
         (Some(_), None) => "no agent trace events yet; Black Box freshness is unknown".to_string(),
-        (Some(days), Some(hours)) => {
-            let commit_side = if days > 30 {
+        (Some(days), Some(hours)) => format!(
+            "{}; {}",
+            if days > 30 {
                 format!("git-commit records are {days} days old")
             } else {
                 "git-commit records are fresh".to_string()
-            };
-            let trace_side = if hours > 72.0 {
+            },
+            if hours > 72.0 {
                 format!("agent traces are {hours} hours old")
             } else {
                 "agent traces are fresh".to_string()
-            };
-            format!("{commit_side}; {trace_side}")
-        }
+            }
+        ),
     };
 
     Ok(json!({
@@ -251,25 +190,18 @@ pub fn execute_coverage(storage: &Arc<Storage>) -> Result<Value, String> {
     }))
 }
 
-/// The `focusing` view: read-only Gendlin *Clearing a Space* titrated crux inventory
-/// and deterministic EXP 1-7 process depth audit over recorded handles, edges, labile
-/// anchors, and execution receipts.
 pub fn execute_focusing(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, String> {
     let all_scopes = args
         .and_then(|a| a.get("all_scopes"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let scope = if all_scopes {
-        None
-    } else {
-        Some(
-            args.and_then(|a| a.get("scope"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(vestige_core::DEFAULT_MEMORY_SCOPE),
-        )
-    };
+    let scope = (!all_scopes).then(|| {
+        args.and_then(|a| a.get("scope"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_MEMORY_SCOPE)
+    });
     let titration_cap = args
         .and_then(|a| a.get("limit"))
         .and_then(Value::as_u64)
@@ -278,14 +210,10 @@ pub fn execute_focusing(storage: &Arc<Storage>, args: Option<&Value>) -> Result<
     crate::cognitive_kernel::build_focusing_inventory(storage.as_ref(), scope, titration_cap)
 }
 
-/// The `provenance` view (#252 Phase A): actor-attributed endorsement events
-/// ("who said what"), optionally filtered by `memoryId` or `actorId`, with
-/// the operator-controlled role/weight policy snapshot and the process actor
-/// identity. Read-only; every list is bounded.
-pub fn execute_provenance(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    // The schema's snake_case `memory_id` and `actor_id` name the same thing
-    // as `memoryId` and `actorId`; accept either spelling.
-    let mut args = args;
+pub fn execute_provenance(
+    storage: &Arc<Storage>,
+    mut args: Option<Value>,
+) -> Result<Value, String> {
     if let Some(Value::Object(map)) = args.as_mut() {
         for (snake, camel) in [("memory_id", "memoryId"), ("actor_id", "actorId")] {
             if !map.contains_key(camel)
@@ -301,15 +229,15 @@ pub fn execute_provenance(storage: &Arc<Storage>, args: Option<Value>) -> Result
     let memory_id = args
         .as_ref()
         .and_then(|a| a.get("memoryId"))
-        .and_then(|v| v.as_str());
+        .and_then(Value::as_str);
     let actor_id = args
         .as_ref()
         .and_then(|a| a.get("actorId"))
-        .and_then(|v| v.as_str());
+        .and_then(Value::as_str);
     let limit = args
         .as_ref()
         .and_then(|a| a.get("limit"))
-        .and_then(serde_json::Value::as_u64)
+        .and_then(Value::as_u64)
         .map_or(MAX_PROVENANCE_RESULTS, |v| {
             usize::try_from(v).unwrap_or(MAX_PROVENANCE_RESULTS)
         });
@@ -322,22 +250,22 @@ pub fn execute_provenance(storage: &Arc<Storage>, args: Option<Value>) -> Result
 
     let events_json: Vec<Value> = events
         .iter()
-        .map(|event| {
-            serde_json::json!({
-                "eventId": event.event_id,
-                "memoryId": event.memory_id,
-                "actorId": event.actor_did,
-                "claimedRole": event.claimed_role,
-                "effectiveRole": event.effective_role,
-                "resolvedWeight": event.resolved_weight,
-                "resolutionDisposition": event.resolution_disposition,
-                "policyVersion": event.policy_version,
-                "kind": event.endorsement_kind,
-                "revisionDigest": event.revision_digest,
-                "independentPrior": event.independent_prior,
-                "tool": event.tool,
-                "receiptId": event.receipt_id,
-                "createdAt": event.created_at,
+        .map(|ev| {
+            json!({
+                "eventId": ev.event_id,
+                "memoryId": ev.memory_id,
+                "actorId": ev.actor_did,
+                "claimedRole": ev.claimed_role,
+                "effectiveRole": ev.effective_role,
+                "resolvedWeight": ev.resolved_weight,
+                "resolutionDisposition": ev.resolution_disposition,
+                "policyVersion": ev.policy_version,
+                "kind": ev.endorsement_kind,
+                "revisionDigest": ev.revision_digest,
+                "independentPrior": ev.independent_prior,
+                "tool": ev.tool,
+                "receiptId": ev.receipt_id,
+                "createdAt": ev.created_at,
             })
         })
         .collect();
@@ -345,15 +273,15 @@ pub fn execute_provenance(storage: &Arc<Storage>, args: Option<Value>) -> Result
     let weights_json: serde_json::Map<String, Value> = snapshot
         .weights
         .iter()
-        .map(|(role, weight)| (role.clone(), json!(weight)))
+        .map(|(r, w)| (r.clone(), json!(w)))
         .collect();
     let memberships_json: serde_json::Map<String, Value> = snapshot
         .memberships
         .iter()
-        .map(|(actor, roles)| (actor.clone(), json!(roles)))
+        .map(|(a, roles)| (a.clone(), json!(roles)))
         .collect();
 
-    Ok(serde_json::json!({
+    Ok(json!({
         "view": "provenance",
         "processActor": process_actor,
         "processActorBound": process_actor.is_some(),

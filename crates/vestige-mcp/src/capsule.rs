@@ -1,15 +1,10 @@
-//! Session capsule (#395).
+//! Deterministic Strata session capsule (#395).
 //!
-//! A deterministic projection of a Strata log for one session boundary.
-//! Selection is by exact handle, scope, node type, tag, anchor path and
-//! deadline. Nothing here searches, ranks, or reads a wall clock. The same
-//! head and the same inputs render the same bytes on the direct path and
-//! through the running owner.
-//!
-//! `vestige capsule` fails open: no store, a legacy store, a dead owner,
-//! malformed stdin or a refused source print nothing on stdout and exit 0.
+//! Pure projection by exact handle, scope, node type, tag, anchor path, and deadline.
+//! `vestige capsule` fails open: missing/legacy stores or malformed input exit 0 with empty stdout.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,21 +16,12 @@ use strata::store::effect_receipt_id;
 use crate::rulebook;
 use crate::strata_memory::{self, read_store};
 
-/// Claude Code and Codex additionalContext cap, in characters.
 pub const CONTEXT_CAP: usize = 10_000;
-
-/// The command the installer writes. Matched byte for byte on scrub.
 pub const COMMAND: &str = "vestige capsule --harness claude-code --event session-start";
-
-/// Sources the harness fragment lists. Anything else is refused.
 pub const SOURCES: [&str; 5] = ["startup", "resume", "clear", "compact", "fork"];
-
 pub const MATCHER: &str = "startup|resume|clear|compact|fork";
 
-/// Attach budget, under the hook timeout, so the harness never kills a
-/// half-written stdout.
 const ATTACH_BUDGET: Duration = Duration::from_secs(8);
-
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -80,39 +66,29 @@ pub struct Request {
 
 impl Request {
     pub fn from_value(value: &Value) -> Self {
-        let text = |key: &str| {
-            value
-                .get(key)
-                .and_then(Value::as_str)
+        let trim_nonempty = |v: Option<&Value>| {
+            v.and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         };
-        let codebase = text("codebase").or_else(|| {
-            value
-                .pointer("/context/codebase")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        });
-        let changed = value
+        let text = |key: &str| trim_nonempty(value.get(key));
+        let codebase =
+            text("codebase").or_else(|| trim_nonempty(value.pointer("/context/codebase")));
+        let mut changed_files: Vec<String> = value
             .get("changed_files")
             .or_else(|| value.get("changedFiles"))
             .and_then(Value::as_array)
-            .map_or_default(|rows| {
-                let mut files: Vec<String> = rows
-                    .iter()
+            .map_or_else(Vec::new, |rows| {
+                rows.iter()
                     .filter_map(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .collect();
-                files.sort();
-                files.dedup();
-                files
+                    .collect()
             });
-        let since = value.get("since").and_then(Value::as_u64);
+        changed_files.sort();
+        changed_files.dedup();
         Self {
             source: text("source").unwrap_or_default(),
             mode: text("mode").unwrap_or_else(|| "normal".into()),
@@ -120,8 +96,8 @@ impl Request {
             codebase,
             branch: text("branch"),
             head_commit: text("head_commit").or_else(|| text("headCommit")),
-            changed_files: changed,
-            since,
+            changed_files,
+            since: value.get("since").and_then(Value::as_u64),
         }
     }
 
@@ -134,32 +110,26 @@ pub fn accepted_source(source: &str) -> bool {
     SOURCES.contains(&source)
 }
 
-/// `session_start` with `format: "capsule"`. The body is what the CLI adapter
-/// wraps. A legacy store or a refused source yields an empty body and writes
-/// nothing.
+fn skipped_capsule(reason: &str) -> Value {
+    json!({
+        "format": "capsule",
+        "body": "",
+        "handles": [],
+        "skipped": reason,
+        "appended": false,
+    })
+}
+
 pub fn session_tool(
     storage: &vestige_core::Storage,
     args: Option<&Value>,
 ) -> Result<Value, String> {
     if !strata_memory::is_strata_backend(storage) {
-        return Ok(json!({
-            "format": "capsule",
-            "body": "",
-            "handles": [],
-            "skipped": "legacy_store",
-            "appended": false,
-        }));
+        return Ok(skipped_capsule("legacy_store"));
     }
-    let empty = Value::Null;
-    let request = Request::from_value(args.unwrap_or(&empty));
+    let request = Request::from_value(args.unwrap_or(&Value::Null));
     if !accepted_source(&request.source) {
-        return Ok(json!({
-            "format": "capsule",
-            "body": "",
-            "handles": [],
-            "skipped": "refused_source",
-            "appended": false,
-        }));
+        return Ok(skipped_capsule("refused_source"));
     }
     let before = read_store(storage, |store| store.log().head());
     let body = read_store(storage, |store| render(store, &request)).unwrap_or_default();
@@ -174,6 +144,17 @@ pub fn session_tool(
         "handles": handles,
         "appended": false,
     }))
+}
+
+fn origin_receipt(store: &strata::store::StrataStore, id: &str) -> String {
+    store
+        .origin_seq(id)
+        .map(effect_receipt_id)
+        .map_or_else(String::new, |rid| format!(" receipt `vst:{rid}`"))
+}
+
+fn opening_line(content: &str) -> String {
+    content.chars().filter(|c| *c != '\n').take(80).collect()
 }
 
 fn render(store: &strata::store::StrataStore, request: &Request) -> String {
@@ -197,15 +178,12 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
             .or_insert(write.frame_seq);
     }
     let since = if request.full() { None } else { request.since };
-    let keep = |id: &str| match since {
-        None => true,
-        Some(bound) => created.get(id).is_some_and(|seq| *seq > bound),
-    };
+    let keep = |id: &str| since.is_none_or(|bound| created.get(id).is_some_and(|seq| *seq > bound));
 
-    let mut owner: Vec<String> = Vec::new();
-    let mut decisions: Vec<String> = Vec::new();
-    let mut changed: Vec<String> = Vec::new();
-    let mut retired: Vec<String> = Vec::new();
+    let mut owner = Vec::new();
+    let mut decisions = Vec::new();
+    let mut changed = Vec::new();
+    let mut retired = Vec::new();
     for record in store.nodes() {
         if record.tags.iter().any(|tag| tag == rulebook::OWNER_TAG) && keep(&record.id) {
             owner.push(record.content.clone());
@@ -251,32 +229,22 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
     retired.sort();
     owner.sort();
 
-    let mut due: Vec<String> = Vec::new();
+    let mut due = Vec::new();
     if since.is_none() {
         for intention in store.intentions() {
-            if intention.status != "active" {
+            if intention.status != "active"
+                || !in_scope(
+                    intention.scope.as_deref().unwrap_or("").trim(),
+                    &request.scope,
+                )
+            {
                 continue;
             }
-            let scope = intention.scope.as_deref().unwrap_or("").trim();
-            if !in_scope(scope, &request.scope) {
-                continue;
-            }
-            let Some(deadline) = intention.deadline_ms else {
+            let Some(deadline) = intention.deadline_ms.filter(|&d| d <= clock) else {
                 continue;
             };
-            if deadline > clock {
-                continue;
-            }
-            let receipt = store
-                .origin_seq(&intention.id)
-                .map(effect_receipt_id)
-                .map_or_default(|id| format!(" receipt `vst:{id}`"));
-            let opening: String = intention
-                .content
-                .chars()
-                .filter(|c| *c != '\n')
-                .take(80)
-                .collect();
+            let receipt = origin_receipt(store, &intention.id);
+            let opening = opening_line(&intention.content);
             due.push(format!(
                 "- `vst:intention:{}`{receipt} deadline={deadline} {opening}",
                 intention.id
@@ -314,45 +282,40 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
     }
     lines.push("## rulebook".into());
     lines.push(book);
-    push_section(&mut lines, "pinned decisions", &decisions);
-    push_section(&mut lines, "changed files", &changed);
-    push_section(&mut lines, "due obligations", &due);
-    push_section(&mut lines, "retired", &retired);
-    push_section(&mut lines, "dropped", &dropped);
+    for (title, rows) in [
+        ("pinned decisions", &decisions),
+        ("changed files", &changed),
+        ("due obligations", &due),
+        ("retired", &retired),
+        ("dropped", &dropped),
+    ] {
+        lines.push(format!("## {title}"));
+        if rows.is_empty() {
+            lines.push("none".into());
+        } else {
+            lines.extend(rows.iter().cloned());
+        }
+    }
     lines.join("\n")
 }
 
-fn push_section(lines: &mut Vec<String>, title: &str, rows: &[String]) {
-    lines.push(format!("## {title}"));
-    if rows.is_empty() {
-        lines.push("none".into());
-    } else {
-        lines.extend(rows.iter().cloned());
-    }
-}
-
 fn in_scope(record_scope: &str, want: &str) -> bool {
-    let got = if record_scope.is_empty() {
+    (if record_scope.is_empty() {
         "user"
     } else {
         record_scope
-    };
-    got == want
+    }) == want
 }
 
 fn codebase_ok(tags: &[String], codebase: Option<&str>) -> bool {
-    let Some(name) = codebase else {
-        return true;
-    };
-    let want = format!("codebase:{name}");
-    tags.iter().any(|tag| tag == &want)
+    codebase.is_none_or(|name| {
+        let want = format!("codebase:{name}");
+        tags.iter().any(|tag| tag == &want)
+    })
 }
 
 fn decision_line(store: &strata::store::StrataStore, record: &strata::store::NodeRecord) -> String {
-    let receipt = store
-        .origin_seq(&record.id)
-        .map(effect_receipt_id)
-        .map_or_default(|id| format!(" receipt `vst:{id}`"));
+    let receipt = origin_receipt(store, &record.id);
     let mut anchors: Vec<String> = store
         .anchors_for(&record.id)
         .into_iter()
@@ -366,16 +329,11 @@ fn decision_line(store: &strata::store::StrataStore, record: &strata::store::Nod
         })
         .collect();
     anchors.sort();
-    let opening: String = record
-        .content
-        .chars()
-        .filter(|c| *c != '\n')
-        .take(80)
-        .collect();
     format!(
-        "- `vst:{}`{receipt}{} {opening}",
+        "- `vst:{}`{receipt}{} {}",
         record.id,
-        anchors.join("")
+        anchors.join(""),
+        opening_line(&record.content)
     )
 }
 
@@ -384,46 +342,33 @@ fn anchor_line(
     node_id: &str,
     anchor: &strata::store::AnchorRecord,
 ) -> String {
-    let receipt = store
-        .origin_seq(node_id)
-        .map(effect_receipt_id)
-        .map_or_default(|id| format!(" receipt `vst:{id}`"));
+    let receipt = origin_receipt(store, node_id);
     let status = anchor.last_status.as_deref().unwrap_or("unchecked");
     format!(
-        "- `{path}` `vst:{node_id}`{receipt} `vst:anchor:{}` {status}",
-        anchor.id,
-        path = anchor.file_path,
+        "- `{}` `vst:{node_id}`{receipt} `vst:anchor:{}` {status}",
+        anchor.file_path, anchor.id
     )
 }
 
 fn dropped_lines(store: &strata::store::StrataStore) -> Vec<String> {
     let nodes = store.nodes();
-    let mut audits: Vec<&strata::store::NodeRecord> = nodes
+    let Some(audit) = nodes
         .iter()
-        .filter(|record| {
-            record.is_live() && record.tags.iter().any(|tag| tag == "compaction-audit")
-        })
-        .collect();
-    // `mem-` ids encode the log sequence, so the greatest id is the latest audit.
-    audits.sort_by(|a, b| a.id.cmp(&b.id));
-    let Some(audit) = audits.last() else {
+        .filter(|r| r.is_live() && r.tags.iter().any(|tag| tag == "compaction-audit"))
+        .max_by(|a, b| a.id.cmp(&b.id))
+    else {
         return Vec::new();
     };
     let mut dropped: Vec<String> = audit
         .tags
         .iter()
         .filter_map(|tag| tag.strip_prefix("dropped:"))
-        .filter(|id| is_memory_id(id))
+        .filter(|id| id.strip_prefix("mem-").is_some_and(|rest| is_hex(rest, 16)))
         .map(|id| format!("- `vst:{id}`"))
         .collect();
     dropped.sort();
     dropped.dedup();
     dropped
-}
-
-fn is_memory_id(id: &str) -> bool {
-    id.strip_prefix("mem-")
-        .is_some_and(|rest| rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Backtick tokens that match the `vst:` grammar, in order, once each.
@@ -460,26 +405,28 @@ fn accept_handle(token: &str) -> bool {
     }
     if let Some(hex16) = rest.strip_prefix("head:") {
         let mut parts = hex16.split(':');
-        let seq = parts.next().unwrap_or("");
-        let frame = parts.next().unwrap_or("");
-        let segment = parts.next().unwrap_or("");
-        let ckpt = parts.next().unwrap_or("");
+        let (seq, frame, segment, ckpt) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+        );
         return parts.next().is_none()
             && is_hex(seq, 16)
             && is_hex(frame, 64)
             && (segment == "unsealed" || is_hex(segment, 64))
             && (ckpt == "none" || is_hex(ckpt, 64));
     }
-    if let Some(id) = rest.strip_prefix("eff-") {
+    if let Some(id) = rest
+        .strip_prefix("eff-")
+        .or_else(|| rest.strip_prefix("mem-"))
+    {
         return is_hex(id, 16);
     }
-    if let Some(id) = rest.strip_prefix("mem-") {
-        return is_hex(id, 16);
-    }
-    if let Some(id) = rest.strip_prefix("anchor:") {
-        return !id.is_empty() && !id.contains(|c: char| c.is_whitespace() || c == '`');
-    }
-    if let Some(id) = rest.strip_prefix("intention:") {
+    if let Some(id) = rest
+        .strip_prefix("anchor:")
+        .or_else(|| rest.strip_prefix("intention:"))
+    {
         return !id.is_empty() && !id.contains(|c: char| c.is_whitespace() || c == '`');
     }
     false
@@ -499,19 +446,13 @@ pub fn adapt(harness: &str, body: &str) -> String {
                 format!("{body}\n")
             }
         }
-        // Claude Code SessionStart, and the Codex shape recorded by
-        // packages/vestige-init/hooks/reflex.cjs `hostOutput` for every
-        // non-cursor host.
-        "claude-code" | "codex" => {
-            let event = "SessionStart";
-            serde_json::to_string(&json!({
-                "hookSpecificOutput": {
-                    "hookEventName": event,
-                    "additionalContext": body,
-                }
-            }))
-            .unwrap_or_default()
-        }
+        "claude-code" | "codex" => serde_json::to_string(&json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": body,
+            }
+        }))
+        .unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -545,10 +486,7 @@ fn fit(harness: &str, body: &str) -> String {
     }
     let mut note = String::from("omitted:");
     for handle in &omitted {
-        note.push(' ');
-        note.push('`');
-        note.push_str(handle);
-        note.push('`');
+        let _ = write!(note, " `{handle}`");
     }
     loop {
         let extra = note.len() + usize::from(!text.is_empty());
@@ -575,8 +513,6 @@ pub struct RunOutput {
     pub stderr: String,
 }
 
-/// Run one capsule. Never returns an error to the harness: failures are a
-/// stderr line and empty stdout.
 pub fn execute(
     data_dir: &Path,
     harness: &str,
@@ -631,8 +567,8 @@ fn execute_inner(
         request.since = since_from_transcript(Path::new(path));
     }
     let (mode, branch, commit, files) = git_facts(&cwd);
-    if mode_flag.is_some() {
-        request.mode = mode_flag.unwrap_or("normal").to_string();
+    if let Some(flag) = mode_flag {
+        request.mode = flag.to_string();
     } else if request.mode == "normal" {
         request.mode = mode;
     }
@@ -735,14 +671,25 @@ fn since_from_transcript(path: &Path) -> Option<u64> {
     let mut last = None;
     let mut rest = text.as_str();
     while let Some(idx) = rest.find("vst:head:") {
-        let tail = &rest[idx + "vst:head:".len()..];
+        let Some(tail) = rest.get(idx + "vst:head:".len()..) else {
+            break;
+        };
         let seq: String = tail.chars().take(16).collect();
         if is_hex(&seq, 16) {
             last = u64::from_str_radix(&seq, 16).ok();
         }
-        rest = &tail[seq.len().min(tail.len())..];
+        rest = tail.get(seq.len().min(tail.len())..).unwrap_or("");
     }
     last
+}
+
+fn extend_trimmed_lines(files: &mut Vec<String>, text: &str) {
+    files.extend(
+        text.lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    );
 }
 
 fn git_facts(cwd: &Path) -> (String, Option<String>, Option<String>, Vec<String>) {
@@ -751,28 +698,18 @@ fn git_facts(cwd: &Path) -> (String, Option<String>, Option<String>, Vec<String>
     let commit = git_out(cwd, &["rev-parse", "HEAD"]);
     let mut files = Vec::new();
     for args in [
-        &["diff", "--name-only"][..],
-        &["diff", "--name-only", "--cached"][..],
-        &["ls-files", "--others", "--exclude-standard"][..],
+        ["diff", "--name-only"].as_slice(),
+        ["diff", "--name-only", "--cached"].as_slice(),
+        ["ls-files", "--others", "--exclude-standard"].as_slice(),
     ] {
         if let Some(text) = git_out(cwd, args) {
-            files.extend(
-                text.lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-            );
+            extend_trimmed_lines(&mut files, &text);
         }
     }
     if mode == "merge"
         && let Some(text) = git_out(cwd, &["diff", "--name-only", "--diff-filter=U"])
     {
-        files.extend(
-            text.lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-        );
+        extend_trimmed_lines(&mut files, &text);
     }
     files.sort();
     files.dedup();
@@ -791,11 +728,7 @@ fn git_out(cwd: &Path, args: &[&str]) -> Option<String> {
     }
     let text = String::from_utf8(output.stdout).ok()?;
     let text = text.trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_string())
-    }
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn git_mode(cwd: &Path) -> String {
@@ -803,15 +736,14 @@ fn git_mode(cwd: &Path) -> String {
         return "normal".into();
     };
     if git.join("MERGE_HEAD").is_file() {
-        return "merge".into();
+        "merge".into()
+    } else if git.join("rebase-merge").is_dir() || git.join("rebase-apply").is_dir() {
+        "rebase".into()
+    } else if git.join("BISECT_LOG").is_file() {
+        "bisect".into()
+    } else {
+        "normal".into()
     }
-    if git.join("rebase-merge").is_dir() || git.join("rebase-apply").is_dir() {
-        return "rebase".into();
-    }
-    if git.join("BISECT_LOG").is_file() {
-        return "bisect".into();
-    }
-    "normal".into()
 }
 
 fn git_dir(cwd: &Path) -> Option<PathBuf> {
@@ -836,7 +768,6 @@ pub fn is_capsule_command(command: &str) -> bool {
     command == COMMAND
 }
 
-/// Append the fragment's SessionStart groups. Arrays are not replaced.
 pub fn append_fragment(settings: &mut Value, fragment: &Value) -> bool {
     let Some(groups) = fragment
         .pointer("/hooks/SessionStart")
@@ -844,20 +775,19 @@ pub fn append_fragment(settings: &mut Value, fragment: &Value) -> bool {
     else {
         return false;
     };
-    let Some(root) = settings.as_object_mut() else {
-        return false;
-    };
-    let Some(hooks) = root
-        .entry("hooks")
-        .or_insert_with(|| json!({}))
+    let Some(event) = settings
         .as_object_mut()
-    else {
-        return false;
-    };
-    let Some(event) = hooks
-        .entry("SessionStart")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
+        .and_then(|root| {
+            root.entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+        })
+        .and_then(|hooks| {
+            hooks
+                .entry("SessionStart")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+        })
     else {
         return false;
     };

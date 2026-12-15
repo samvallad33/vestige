@@ -1,88 +1,41 @@
-//! # Spreading Activation Network
-//!
-//! Implementation of Collins & Loftus (1975) Spreading Activation Theory
-//! for semantic memory retrieval.
-//!
-//! ## Theory
-//!
-//! Memory is organized as a semantic network where:
-//! - Concepts are nodes with activation levels
-//! - Related concepts are connected by weighted edges
-//! - Activating one concept spreads activation to related concepts
-//! - Activation decays with distance and time
-//!
-//! ## References
-//!
-//! - Collins, A. M., & Loftus, E. F. (1975). A spreading-activation theory of semantic
-//!   processing. Psychological Review, 82(6), 407-428.
+//! Spreading activation associative network (Collins & Loftus, 1975).
+
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
-// ============================================================================
-// CONSTANTS
-// ============================================================================
-
-/// Default decay factor per hop in the network
 const DEFAULT_DECAY_FACTOR: f64 = 0.7;
-
-/// Maximum activation level
 const MAX_ACTIVATION: f64 = 1.0;
-
-/// Minimum activation threshold for propagation
 const MIN_ACTIVATION_THRESHOLD: f64 = 0.1;
 
-// ============================================================================
-// LINK TYPES
-// ============================================================================
-
-/// Types of associative links between memories
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Associative link categories between memories.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[derive(Default)]
 pub enum LinkType {
-    /// Same topic/category
     #[default]
     Semantic,
-    /// Occurred together in time
     Temporal,
-    /// Spatial co-occurrence
     Spatial,
-    /// Causal relationship
     Causal,
-    /// Part-whole relationship
     PartOf,
-    /// User-defined association
     UserDefined,
 }
 
-// ============================================================================
-// ASSOCIATION EDGE
-// ============================================================================
-
-/// An edge connecting two nodes in the activation network
+/// Weighted directed edge connecting two nodes in the activation network.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssociationEdge {
-    /// Source node ID
     pub source_id: String,
-    /// Target node ID
     pub target_id: String,
-    /// Strength of the association (0.0-1.0)
     pub strength: f64,
-    /// Type of association
     pub link_type: LinkType,
-    /// When the association was created
     pub created_at: DateTime<Utc>,
-    /// When the association was last reinforced
     pub last_activated: DateTime<Utc>,
-    /// Number of times this link was traversed
     pub activation_count: u32,
 }
 
 impl AssociationEdge {
-    /// Create a new association edge
     pub fn new(source_id: String, target_id: String, link_type: LinkType, strength: f64) -> Self {
         let now = Utc::now();
         Self {
@@ -96,39 +49,28 @@ impl AssociationEdge {
         }
     }
 
-    /// Reinforce the edge (increases strength)
     pub fn reinforce(&mut self, amount: f64) {
         self.strength = (self.strength + amount).min(1.0);
         self.last_activated = Utc::now();
         self.activation_count += 1;
     }
 
-    /// Decay the edge strength over time
     pub fn apply_decay(&mut self, decay_rate: f64) {
         self.strength *= decay_rate;
     }
 }
 
-// ============================================================================
-// ACTIVATION NODE
-// ============================================================================
-
-/// A node in the activation network
+/// Node in the activation network.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivationNode {
-    /// Unique node ID (typically memory ID)
     pub id: String,
-    /// Current activation level (0.0-1.0)
     pub activation: f64,
-    /// When this node was last activated
     pub last_activated: DateTime<Utc>,
-    /// Outgoing edges
     pub edges: Vec<String>,
 }
 
 impl ActivationNode {
-    /// Create a new node
     pub fn new(id: String) -> Self {
         Self {
             id,
@@ -138,75 +80,48 @@ impl ActivationNode {
         }
     }
 
-    /// Activate this node
     pub fn activate(&mut self, level: f64) {
         self.activation = level.clamp(0.0, MAX_ACTIVATION);
         self.last_activated = Utc::now();
     }
 
-    /// Add activation (accumulates)
     pub fn add_activation(&mut self, amount: f64) {
         self.activation = (self.activation + amount).min(MAX_ACTIVATION);
         self.last_activated = Utc::now();
     }
 
-    /// Check if node is above activation threshold
     pub fn is_active(&self) -> bool {
         self.activation >= MIN_ACTIVATION_THRESHOLD
     }
 }
 
-// ============================================================================
-// ACTIVATED MEMORY
-// ============================================================================
-
-/// A memory that has been activated through spreading activation
+/// Memory activated via spreading activation traversal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivatedMemory {
-    /// Memory ID
     pub memory_id: String,
-    /// Activation level (0.0-1.0)
     pub activation: f64,
-    /// Distance from source (number of hops)
     pub distance: u32,
-    /// Path from source to this memory
     pub path: Vec<String>,
-    /// Type of link that brought activation here
     pub link_type: LinkType,
 }
 
-// ============================================================================
-// ASSOCIATED MEMORY
-// ============================================================================
-
-/// A memory associated with another through the network
+/// Direct neighbor association entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssociatedMemory {
-    /// Memory ID
     pub memory_id: String,
-    /// Association strength
     pub association_strength: f64,
-    /// Type of association
     pub link_type: LinkType,
 }
 
-// ============================================================================
-// ACTIVATION CONFIG
-// ============================================================================
-
-/// Configuration for spreading activation
+/// Configuration for spreading activation propagation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivationConfig {
-    /// Decay factor per hop (0.0-1.0)
     pub decay_factor: f64,
-    /// Maximum hops to propagate
     pub max_hops: u32,
-    /// Minimum activation threshold
     pub min_threshold: f64,
-    /// Whether to allow activation cycles
     pub allow_cycles: bool,
 }
 
@@ -221,39 +136,20 @@ impl Default for ActivationConfig {
     }
 }
 
-// ============================================================================
-// ACTIVATION NETWORK
-// ============================================================================
-
-/// The spreading activation network
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Spreading activation graph.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivationNetwork {
-    /// All nodes in the network
     nodes: HashMap<String, ActivationNode>,
-    /// All edges in the network
     edges: HashMap<(String, String), AssociationEdge>,
-    /// Configuration
     config: ActivationConfig,
 }
 
-impl Default for ActivationNetwork {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ActivationNetwork {
-    /// Create a new empty network
     pub fn new() -> Self {
-        Self {
-            nodes: HashMap::new(),
-            edges: HashMap::new(),
-            config: ActivationConfig::default(),
-        }
+        Self::default()
     }
 
-    /// Create with custom configuration
     pub fn with_config(config: ActivationConfig) -> Self {
         Self {
             nodes: HashMap::new(),
@@ -262,28 +158,23 @@ impl ActivationNetwork {
         }
     }
 
-    /// Add a node to the network
     pub fn add_node(&mut self, id: String) {
         self.nodes
             .entry(id.clone())
             .or_insert_with(|| ActivationNode::new(id));
     }
 
-    /// Add an edge between two nodes
-    #[expect(
+    #[allow(
         clippy::needless_pass_by_value,
         reason = "public signature preserves owned String parameters across edge and map key insertions"
     )]
     pub fn add_edge(&mut self, source: String, target: String, link_type: LinkType, strength: f64) {
-        // Ensure both nodes exist
         self.add_node(source.clone());
         self.add_node(target.clone());
-
-        // Add edge
-        let edge = AssociationEdge::new(source.clone(), target.clone(), link_type, strength);
-        self.edges.insert((source.clone(), target.clone()), edge);
-
-        // Update node's edge list
+        self.edges.insert(
+            (source.clone(), target.clone()),
+            AssociationEdge::new(source.clone(), target.clone(), link_type, strength),
+        );
         if let Some(node) = self.nodes.get_mut(&source)
             && !node.edges.contains(&target)
         {
@@ -291,17 +182,13 @@ impl ActivationNetwork {
         }
     }
 
-    /// Activate a node and spread activation through the network
     pub fn activate(&mut self, source_id: &str, initial_activation: f64) -> Vec<ActivatedMemory> {
         let mut results = Vec::new();
         let mut visited = HashMap::new();
-
-        // Activate source node
         if let Some(node) = self.nodes.get_mut(source_id) {
             node.activate(initial_activation);
         }
 
-        // BFS to spread activation
         let mut queue = vec![(
             source_id.to_string(),
             initial_activation,
@@ -310,114 +197,88 @@ impl ActivationNetwork {
         )];
 
         while let Some((current_id, current_activation, hops, path)) = queue.pop() {
-            // Skip if we've visited this node with higher activation
-            if let Some(&prev_activation) = visited.get(&current_id)
-                && prev_activation >= current_activation
+            if visited
+                .get(&current_id)
+                .is_some_and(|&prev| prev >= current_activation)
             {
                 continue;
             }
             visited.insert(current_id.clone(), current_activation);
-
-            // Check hop limit
             if hops >= self.config.max_hops {
                 continue;
             }
 
-            // Get outgoing edges
-            if let Some(node) = self.nodes.get(&current_id) {
-                for target_id in node.edges.clone() {
-                    let edge_key = (current_id.clone(), target_id.clone());
-                    if let Some(edge) = self.edges.get(&edge_key) {
-                        // Calculate propagated activation
-                        let propagated =
-                            current_activation * edge.strength * self.config.decay_factor;
-
-                        if propagated >= self.config.min_threshold {
-                            // Activate target node
-                            if let Some(target_node) = self.nodes.get_mut(&target_id) {
-                                target_node.add_activation(propagated);
-                            }
-
-                            // Add to results
-                            let mut new_path = path.clone();
-                            new_path.push(target_id.clone());
-
-                            results.push(ActivatedMemory {
-                                memory_id: target_id.clone(),
-                                activation: propagated,
-                                distance: hops + 1,
-                                path: new_path.clone(),
-                                link_type: edge.link_type,
-                            });
-
-                            // Add to queue for further propagation
-                            queue.push((target_id.clone(), propagated, hops + 1, new_path));
-                        }
+            let targets = self
+                .nodes
+                .get(&current_id)
+                .map_or_else(Vec::new, |n| n.edges.clone());
+            for target_id in targets {
+                let Some(edge) = self.edges.get(&(current_id.clone(), target_id.clone())) else {
+                    continue;
+                };
+                let link_type = edge.link_type;
+                let propagated = current_activation * edge.strength * self.config.decay_factor;
+                if propagated >= self.config.min_threshold {
+                    if let Some(target_node) = self.nodes.get_mut(&target_id) {
+                        target_node.add_activation(propagated);
                     }
+                    let mut new_path = path.clone();
+                    new_path.push(target_id.clone());
+                    results.push(ActivatedMemory {
+                        memory_id: target_id.clone(),
+                        activation: propagated,
+                        distance: hops + 1,
+                        path: new_path.clone(),
+                        link_type,
+                    });
+                    queue.push((target_id, propagated, hops + 1, new_path));
                 }
             }
         }
 
-        // Sort by activation level
-        results.sort_by(|a, b| {
-            b.activation
-                .partial_cmp(&a.activation)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        results.sort_by(|a, b| b.activation.total_cmp(&a.activation));
         results
     }
 
-    /// Get directly associated memories for a given memory
     pub fn get_associations(&self, memory_id: &str) -> Vec<AssociatedMemory> {
-        let mut associations = Vec::new();
-
-        if let Some(node) = self.nodes.get(memory_id) {
-            for target_id in &node.edges {
-                let edge_key = (memory_id.to_string(), target_id.clone());
-                if let Some(edge) = self.edges.get(&edge_key) {
-                    associations.push(AssociatedMemory {
+        let mut associations: Vec<_> = self
+            .nodes
+            .get(memory_id)
+            .into_iter()
+            .flat_map(|node| &node.edges)
+            .filter_map(|target_id| {
+                self.edges
+                    .get(&(memory_id.to_string(), target_id.clone()))
+                    .map(|edge| AssociatedMemory {
                         memory_id: target_id.clone(),
                         association_strength: edge.strength,
                         link_type: edge.link_type,
-                    });
-                }
-            }
-        }
-
-        associations.sort_by(|a, b| {
-            b.association_strength
-                .partial_cmp(&a.association_strength)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+                    })
+            })
+            .collect();
+        associations.sort_by(|a, b| b.association_strength.total_cmp(&a.association_strength));
         associations
     }
 
-    /// Reinforce an edge (called when both nodes are accessed together)
     pub fn reinforce_edge(&mut self, source: &str, target: &str, amount: f64) {
-        let key = (source.to_string(), target.to_string());
-        if let Some(edge) = self.edges.get_mut(&key) {
+        if let Some(edge) = self
+            .edges
+            .get_mut(&(source.to_string(), target.to_string()))
+        {
             edge.reinforce(amount);
         }
     }
 
-    /// Get node count
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
-
-    /// Get edge count
     pub fn edge_count(&self) -> usize {
         self.edges.len()
     }
 
-    /// Clear all activations
     pub fn clear_activations(&mut self) {
         for node in self.nodes.values_mut() {
             node.activation = 0.0;
         }
     }
 }
-
-// ============================================================================
-// TESTS
-// ============================================================================

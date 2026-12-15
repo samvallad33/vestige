@@ -1,19 +1,4 @@
 //! Stage 12 QPP-Calibrated 5-Channel HodgeRank-BTL Calibrator (`Q16.16`).
-//!
-//! Converts transitive `R2-R5` near-misses into `R1` hits across anonymous multi-session chats
-//! via 5 orthogonal zero-vector channels:
-//! - Ch 1: Base `t_scene` / `sight_all`
-//! - Ch 2: Scope-Burstiness `SPL + BM25+` (`scope_burst_mdl_q16`)
-//! - Ch 3: `WSDM-Span-IC x Rissanen MDL` (`scope_burst_mdl_q16`)
-//! - Ch 4: Span-Anchored `EAT` Slot Density (`eat_span_density_q16`)
-//! - Ch 5: Exact Query-Group Coverage Count
-//!
-//! Protected by 4 strict zero-regression brakes:
-//! 1. Strict `0..5` rotation (`rotate_right(1)`) — 0.00% regression on `Any@5` / `All@5`.
-//! 2. Crisp-Peak Dominance Lock (`base[0] >= 1.35 * base[1]` with non-inferior exact group count).
-//! 3. Exact Hodge Curl-Ratio Abstention (`gamma_curl <= 0.22`).
-//! 4. Protected regime exclusion (`has_tool_calls`, `torrens_locked_head`, `implicit_disclosure_locked`,
-//!    `is_event_sequence`, `eff_summary_request`, `pref_on`, `task_under_rules`, `is_standing_policy`).
 
 use crate::retrieval::fusion::qpp_hodgerank_q16::solve_qpp_hodgerank_btl_q16;
 use crate::retrieval::lexical::scope_burst_mdl_q16::score_turn_pool_scope_mdl_q16;

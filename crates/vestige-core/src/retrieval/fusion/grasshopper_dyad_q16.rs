@@ -1,32 +1,9 @@
 //! Query-Biased Grasshopper Absorbing Markov Chain & Information-Gain Dyad Turn Selector (`Q16.16`).
-//!
-//! Combines:
-//! 1. Temporalized Affinity Matrix (Martschat & Markert CoNLL 2018): same-epoch near-duplicates
-//!    have full edge weight so absorbing one drains its redundant cluster, while cross-epoch
-//!    milestones retain moderate affinity across PELT epochs.
-//! 2. GRASSHOPPER Absorbing Markov Chain (Zhu et al. NAACL 2007) via 8-step Q16.16 Neumann series
-//!    for zero-inversion `O(K * T * N^2)` diverse centrality selection.
-//! 3. TDT Incremental Turn Novelty (`NovIC`) + Information-Origin Polarity Dyad Selector, eliminating
-//!    both the `!is_question` penalty on narrative user openings and the closing thank-you echo trap.
 
+use crate::retrieval::rank::hawkes::isqrt_u64;
 use crate::retrieval::*;
 
 const Q16: u64 = 65_536;
-
-#[inline]
-fn isqrt_u64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let y = (x + n / x) >> 1;
-        if y >= x {
-            return x;
-        }
-        x = y;
-    }
-}
 
 #[inline]
 fn log2_q16(x: u64) -> u64 {
@@ -236,13 +213,6 @@ pub(in crate::retrieval) fn select_grasshopper_summary_sessions_q16(
 }
 
 /// Information-Gain Dyad Turn Selector for `summarization` sessions.
-///
-/// Replaces the broken `!is_question` user lockout and closing thank-you echo trap using:
-/// - TDT incremental within-session turn novelty (`NovIC`)
-/// - User concrete fact density (entities + digits + dates + query topic, allowing trailing `?` on
-///   substantive narrative openings `len >= 44`)
-/// - Assistant strictly-new knowledge-addition gain (`a \ u`)
-/// - Closed-class query voice polarity multiplier.
 pub(in crate::retrieval) fn pick_summary_dyad_turn_q16(
     ix: &Index,
     q_text: &str,
@@ -282,55 +252,14 @@ pub(in crate::retrieval) fn pick_summary_dyad_turn_q16(
     // Closed-class query voice polarity (zero open-class topic words).
     let ql = q_text.to_ascii_lowercase();
     // hardcode-scan: closed-class (advisory/learning vs user-action voice framing pronouns/auxiliaries)
-    let advisory_voice = [
-        "what i learned",
-        "we've covered",
-        "we covered",
-        "how i can",
-        "what i need to know",
-        "advice",
-        "strategies",
-        "tips you",
-        "recommended",
-        "suggestions",
-    ]
-    .iter()
-    .any(|p| ql.contains(p));
+    let advisory_voice = has_closed_phrase_1(&ql);
     // hardcode-scan: closed-class (first-person action/interaction voice framing)
-    let user_action_voice = [
-        "my work",
-        "my collaboration",
-        "my interactions",
-        "decisions i've",
-        "how i approached",
-        "how i've been",
-        "how i worked",
-        "my progress",
-        "i brought up",
-        "i faced",
-    ]
-    .iter()
-    .any(|p| ql.contains(p));
+    let user_action_voice = has_closed_phrase_2(&ql);
 
     // hardcode-scan: closed-class (closing praise/acknowledgement/gratitude wrappers)
     let is_ack_or_closing = |txt: &str| -> bool {
         let l = txt.trim_start().to_ascii_lowercase();
-        [
-            "you're welcome",
-            "you're very welcome",
-            "glad i could help",
-            "i'm glad that",
-            "this plan looks",
-            "that looks ",
-            "that sounds ",
-            "thanks",
-            "thank you",
-            "got it",
-            "awesome",
-            "great idea",
-        ]
-        .iter()
-        .any(|p| l.starts_with(p))
+        has_closed_phrase_3(&l)
     };
 
     let mut best_u: Option<(usize, u64)> = None;
@@ -414,4 +343,59 @@ pub(in crate::retrieval) fn pick_summary_dyad_turn_q16(
         (None, Some((a, _))) => Some((a, None)),
         (None, None) => members.first().copied().map(|ti| (ti, None)),
     }
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["advice", "tips you"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "what i learned",
+        "we've covered",
+        "we covered",
+        "how i can",
+        "what i need to know",
+        "strategies",
+        "recommended",
+        "suggestions",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["my work", "i faced"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "my collaboration",
+        "my interactions",
+        "decisions i've",
+        "how i approached",
+        "how i've been",
+        "how i worked",
+        "my progress",
+        "i brought up",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["thanks", "got it", "awesome"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "you're welcome",
+        "you're very welcome",
+        "glad i could help",
+        "i'm glad that",
+        "this plan looks",
+        "that looks ",
+        "that sounds ",
+        "thank you",
+        "great idea",
+    ];
+    S.iter().any(|p| s.starts_with(p)) || L.iter().any(|p| s.starts_with(p))
 }

@@ -36,7 +36,7 @@ pub fn ochiai_failure_spectrum(ef: u64, nf: u64, ep: u64) -> f64 {
         return 0.0;
     }
     let denom = (u64_to_f64(ef.saturating_add(nf)) * u64_to_f64(ef.saturating_add(ep))).sqrt();
-    if denom == 0.0 {
+    if denom <= 0.0 {
         0.0
     } else {
         u64_to_f64(ef) / denom

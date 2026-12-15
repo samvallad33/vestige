@@ -1,9 +1,4 @@
 //! Fellegi–Sunter Record Linkage (`Q16.16` integer log-likelihood ratios, JASA 1969).
-//!
-//! Resolves cross-session `(possessive_role_noun, proper_entity)` aliases (e.g. `"my sister"`
-//! <-> `"Mia"`) by scanning `t.body_for_headers` (preserving closed-class possessive determiners
-//! and copulas stripped from `t.feats`), corroborated by `t.role_objs`, speaker identity, entity
-//! rarity, and high-fanout disagreement weights. Zero floats, zero open-class wordlists.
 
 use crate::retrieval::QueryPlan;
 use crate::retrieval::index::Index;
@@ -147,8 +142,7 @@ fn discover_fellegi_sunter_aliases_uncached(ix: &Index) -> Vec<(u32, u32)> {
                 let rpos = i + step;
                 for &(ep, eid) in &ent_pos {
                     if eid != role_id && ep.abs_diff(rpos) <= MAX_WORD_WINDOW {
-                        // The naming verb must CONNECT the role and name, not merely occur
-                        // elsewhere in the turn. Possessive cue is already required above.
+                        // The naming verb must CONNECT the role and name, not merely occur elsewhere in the turn.
                         if !explicit_naming_link(&words, i, rpos, ep) {
                             continue;
                         }

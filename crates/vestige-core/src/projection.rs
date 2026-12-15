@@ -1,31 +1,29 @@
-//! Markdown projection: the durable subset of a scope's memory rendered into
-//! the rule files other agent clients already read (CLAUDE.md, MEMORY.md).
-//!
-//! Vestige stays the source of truth. The projection is a fenced region the
-//! store owns; everything outside the fence belongs to the human and is
-//! never touched. Each projected line ends with the id of the memory it came
-//! from, so a reader can trace a rule back to its evidence, and a later
-//! re-import can tell an edited line from a generated one.
-//!
-//! Selection is deliberately narrow: decisions, patterns, and facts or notes
-//! tagged `rule`, `preference` or `convention`, currently valid, at or above
-//! a retention floor, in the requested scope. A projection that carried every
-//! memory would be the "prompt sludge" the roadmap warns about.
+//! Markdown projection of durable memories into fenced regions (`CLAUDE.md`, `MEMORY.md`).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::Storage;
 use crate::storage::Result;
 
-/// Which client file shape to render.
+pub const BEGIN_MARKER: &str = "<!-- vestige:projection:begin";
+pub const END_MARKER: &str = "<!-- vestige:projection:end -->";
+
+const DURABLE_TYPES: [&str; 2] = ["decision", "pattern"];
+const DURABLE_TAGS: [&str; 3] = ["rule", "preference", "convention"];
+const CANDIDATE_LIMIT: i32 = 500;
+const MAX_LINE_CHARS: usize = 400;
+const MAX_DECISION_WHY_LINE_CHARS: usize = 2_400;
+
+/// Target client Markdown format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProjectionFormat {
-    /// A `## Vestige memory` section grouped by kind, for CLAUDE.md or AGENTS.md.
     ClaudeMd,
-    /// A flat index of one line per memory, for a MEMORY.md style file.
     MemoryMd,
 }
 
@@ -46,14 +44,12 @@ impl ProjectionFormat {
     }
 }
 
-/// What to project and how much.
+/// Scope, format, and budget options for Markdown projection.
 #[derive(Debug, Clone)]
 pub struct ProjectionOptions {
     pub scope: String,
     pub format: ProjectionFormat,
-    /// Memories below this retention strength are left out (default 0.3).
     pub min_retention: f64,
-    /// Upper bound on projected memories (default 60).
     pub max_items: usize,
 }
 
@@ -68,8 +64,7 @@ impl Default for ProjectionOptions {
     }
 }
 
-/// One projected memory, kept alongside the rendered text so callers can
-/// report provenance without re-parsing the Markdown.
+/// One projected memory retained alongside rendered Markdown.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProjectedItem {
     pub id: String,
@@ -80,32 +75,16 @@ pub struct ProjectedItem {
     pub retention: f64,
 }
 
-/// The rendered region plus the items behind it.
+/// Rendered fenced region and backing projected items.
 #[derive(Debug, Clone, Serialize)]
 pub struct Projection {
     pub format: ProjectionFormat,
     pub scope: String,
     pub items: Vec<ProjectedItem>,
-    /// The fenced region, begin marker through end marker, newline-terminated.
     pub region: String,
 }
 
-pub const BEGIN_MARKER: &str = "<!-- vestige:projection:begin";
-pub const END_MARKER: &str = "<!-- vestige:projection:end -->";
-
-/// Node types projected regardless of tags, in output order.
-const DURABLE_TYPES: [&str; 2] = ["decision", "pattern"];
-/// Tags that make a fact or note durable enough to project.
-const DURABLE_TAGS: [&str; 3] = ["rule", "preference", "convention"];
-/// How many candidates to pull per query before filtering.
-const CANDIDATE_LIMIT: i32 = 500;
-/// Longest single projected line before it is cut.
-const MAX_LINE_CHARS: usize = 400;
-/// Extended budget for structured `[DECISION-WHY]` rationale lines so `Invariant`,
-/// `Rejected Alternatives`, and `Verification` are never silently chopped at 400 chars.
-const MAX_DECISION_WHY_LINE_CHARS: usize = 2_400;
-
-/// Pick the durable subset of `opts.scope`.
+/// Select durable memories eligible for projection in `opts.scope`.
 pub fn select_durable(
     storage: &Arc<Storage>,
     opts: &ProjectionOptions,
@@ -114,20 +93,15 @@ pub fn select_durable(
     let candidates =
         storage.projection_candidates(&opts.scope, opts.min_retention, CANDIDATE_LIMIT)?;
 
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut items = Vec::new();
     for node in candidates {
-        if !seen.insert(node.id.clone()) {
+        if !seen.insert(node.id.clone())
+            || node.valid_until.is_some_and(|until| until <= now)
+            || node.retention_strength < opts.min_retention
+        {
             continue;
         }
-        if node.valid_until.is_some_and(|until| until <= now) {
-            continue;
-        }
-        if node.retention_strength < opts.min_retention {
-            continue;
-        }
-        // The tag query is a substring match on the JSON array, so confirm
-        // the tag is really present before trusting it.
         let tagged = node
             .tags
             .iter()
@@ -149,8 +123,8 @@ pub fn select_durable(
     }
 
     items.sort_by(|a, b| {
-        kind_rank(&a.node_type, &a.tags)
-            .cmp(&kind_rank(&b.node_type, &b.tags))
+        kind_rank(&a.node_type)
+            .cmp(&kind_rank(&b.node_type))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -158,7 +132,7 @@ pub fn select_durable(
     Ok(items)
 }
 
-fn kind_rank(node_type: &str, _tags: &[String]) -> u8 {
+fn kind_rank(node_type: &str) -> u8 {
     match node_type {
         "decision" => 0,
         "pattern" => 1,
@@ -174,8 +148,6 @@ fn kind_heading(rank: u8) -> &'static str {
     }
 }
 
-/// One line of Markdown for a memory: whitespace collapsed, cut at
-/// `MAX_LINE_CHARS`, provenance comment at the end.
 fn render_line(item: &ProjectedItem) -> String {
     let collapsed = item
         .content
@@ -201,11 +173,8 @@ fn render_line(item: &ProjectedItem) -> String {
     format!("- {text} <!-- vestige:{} -->", item.id)
 }
 
-/// Render the fenced region for `items`. Deterministic for the same input:
-/// no timestamps inside the fence, so an unchanged store projects to an
-/// unchanged file.
+/// Deterministically render the fenced Markdown projection region for `items`.
 pub fn render(format: ProjectionFormat, scope: &str, items: &[ProjectedItem]) -> String {
-    use std::fmt::Write as _;
     let scope = scope
         .trim()
         .replace('&', "&amp;")
@@ -228,9 +197,9 @@ pub fn render(format: ProjectionFormat, scope: &str, items: &[ProjectedItem]) ->
             );
             let mut current: Option<u8> = None;
             for item in items {
-                let rank = kind_rank(&item.node_type, &item.tags);
+                let rank = kind_rank(&item.node_type);
                 if current != Some(rank) {
-                    let _ = write!(out, "\n### {}\n", kind_heading(rank));
+                    let _ = writeln!(out, "\n### {}", kind_heading(rank));
                     current = Some(rank);
                 }
                 out.push_str(&render_line(item));
@@ -256,7 +225,7 @@ pub fn render(format: ProjectionFormat, scope: &str, items: &[ProjectedItem]) ->
     out
 }
 
-/// Build the full projection for a scope.
+/// Build the full bounded projection for `opts.scope`.
 pub fn project(storage: &Arc<Storage>, opts: &ProjectionOptions) -> Result<Projection> {
     let mut items = select_durable(storage, opts)?;
     let mut region = render(opts.format, &opts.scope, &items);
@@ -272,10 +241,6 @@ pub fn project(storage: &Arc<Storage>, opts: &ProjectionOptions) -> Result<Proje
     })
 }
 
-/// Byte range of the first well-formed fence in `text`: a begin-marker line
-/// and a later end-marker line, both starting at column 0 and outside any
-/// fenced code block. The range runs from the start of the begin line to the
-/// end of the end line, including its line terminator.
 fn find_fence(text: &str) -> Option<(usize, usize)> {
     let mut code_fence: Option<(char, usize)> = None;
     let mut begin: Option<usize> = None;
@@ -284,26 +249,26 @@ fn find_fence(text: &str) -> Option<(usize, usize)> {
         let line_start = offset;
         offset += raw.len();
         let line = raw.trim_end_matches(['\n', '\r']);
+        let body = line.trim_start_matches(' ');
+        let indent = line.len() - body.len();
 
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        let body = &line[indent..];
-        if indent <= 3 {
-            let fence_char = body.chars().next().filter(|c| matches!(c, '`' | '~'));
-            if let Some(c) = fence_char {
-                let run = body.chars().take_while(|&x| x == c).count();
-                match code_fence {
-                    None if run >= 3 && !(c == '`' && body[run..].contains('`')) => {
-                        code_fence = Some((c, run));
-                        continue;
-                    }
-                    Some((open_c, open_run))
-                        if c == open_c && run >= open_run && body[run..].trim().is_empty() =>
-                    {
-                        code_fence = None;
-                        continue;
-                    }
-                    _ => {}
+        if indent <= 3
+            && let Some(c) = body.chars().next().filter(|c| matches!(c, '`' | '~'))
+        {
+            let run = body.chars().take_while(|&x| x == c).count();
+            let after_run = body.get(run..).unwrap_or("");
+            match code_fence {
+                None if run >= 3 && !(c == '`' && after_run.contains('`')) => {
+                    code_fence = Some((c, run));
+                    continue;
                 }
+                Some((open_c, open_run))
+                    if c == open_c && run >= open_run && after_run.trim().is_empty() =>
+                {
+                    code_fence = None;
+                    continue;
+                }
+                _ => {}
             }
         }
         if code_fence.is_some() {
@@ -313,8 +278,6 @@ fn find_fence(text: &str) -> Option<(usize, usize)> {
             rest.starts_with(char::is_whitespace) && line.trim_end().ends_with("-->")
         });
         if is_begin {
-            // The fence starts at the last begin line before the first end
-            // line, so an earlier begin line without an end stays ordinary text.
             begin = Some(line_start);
         } else if let Some(start) = begin
             && line.trim_end() == END_MARKER
@@ -325,19 +288,15 @@ fn find_fence(text: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// Replace the fenced region inside `existing` with `region`, or append it
-/// when the file has no well-formed fence. A begin marker that appears in
-/// prose, in a code block, or without a matching end marker is ordinary text
-/// and is left alone. Text outside the fence is returned byte for byte.
-/// Applying the same region twice yields the same file.
+/// Replace the fenced region inside `existing` with `region`, or append if absent.
 pub fn splice(existing: &str, region: &str) -> String {
     let region = region.strip_suffix('\n').unwrap_or(region);
     if let Some((start, end)) = find_fence(existing) {
         let mut out = String::with_capacity(existing.len() + region.len());
-        out.push_str(&existing[..start]);
+        out.push_str(existing.get(..start).unwrap_or(""));
         out.push_str(region);
         out.push('\n');
-        out.push_str(&existing[end..]);
+        out.push_str(existing.get(end..).unwrap_or(""));
         return out;
     }
     let mut out = existing.to_string();
@@ -352,17 +311,14 @@ pub fn splice(existing: &str, region: &str) -> String {
     out
 }
 
-/// One line of a preview diff.
+/// One line of a preview diff (`'+'`, `'-'`, or `' '`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffLine {
-    /// `'+'`, `'-'` or `' '`.
     pub kind: char,
     pub text: String,
 }
 
-/// Longest-common-subsequence line diff, enough for a rule file. Inputs
-/// larger than `LCS_MAX_LINES` lines fall back to remove-all/add-all so the
-/// quadratic table stays bounded.
+/// Bounded LCS line diff.
 pub fn line_diff(old: &str, new: &str) -> Vec<DiffLine> {
     const LCS_MAX_LINES: usize = 4_000;
     let old_lines: Vec<&str> = old.lines().collect();
@@ -372,15 +328,16 @@ pub fn line_diff(old: &str, new: &str) -> Vec<DiffLine> {
             .iter()
             .map(|l| DiffLine {
                 kind: '-',
-                text: l.to_string(),
+                text: (*l).to_string(),
             })
             .collect();
         out.extend(new_lines.iter().map(|l| DiffLine {
             kind: '+',
-            text: l.to_string(),
+            text: (*l).to_string(),
         }));
         return out;
     }
+
     let (rows, cols_count) = (old_lines.len(), new_lines.len());
     let stride = cols_count + 1;
     let mut table = vec![0u32; (rows + 1) * stride];
@@ -402,15 +359,10 @@ pub fn line_diff(old: &str, new: &str) -> Vec<DiffLine> {
             }
         }
     }
+
     let (mut row, mut col) = (0, 0);
     let mut out = Vec::new();
-    while row < rows && col < cols_count {
-        let Some(&left) = old_lines.get(row) else {
-            break;
-        };
-        let Some(&right) = new_lines.get(col) else {
-            break;
-        };
+    while let (Some(&left), Some(&right)) = (old_lines.get(row), new_lines.get(col)) {
         if left == right {
             out.push(DiffLine {
                 kind: ' ',
@@ -434,48 +386,38 @@ pub fn line_diff(old: &str, new: &str) -> Vec<DiffLine> {
             col += 1;
         }
     }
-    out.extend(
-        old_lines
-            .get(row..)
-            .unwrap_or(&[])
-            .iter()
-            .map(|l| DiffLine {
-                kind: '-',
-                text: l.to_string(),
-            }),
-    );
-    out.extend(
-        new_lines
-            .get(col..)
-            .unwrap_or(&[])
-            .iter()
-            .map(|l| DiffLine {
-                kind: '+',
-                text: l.to_string(),
-            }),
-    );
+    for &l in old_lines.get(row..).unwrap_or(&[]) {
+        out.push(DiffLine {
+            kind: '-',
+            text: l.to_string(),
+        });
+    }
+    for &l in new_lines.get(col..).unwrap_or(&[]) {
+        out.push(DiffLine {
+            kind: '+',
+            text: l.to_string(),
+        });
+    }
     out
 }
 
 /// Counts of added and removed lines in a diff.
 pub fn diff_summary(diff: &[DiffLine]) -> (usize, usize) {
-    let added = diff.iter().filter(|l| l.kind == '+').count();
-    let removed = diff.iter().filter(|l| l.kind == '-').count();
-    (added, removed)
+    (
+        diff.iter().filter(|l| l.kind == '+').count(),
+        diff.iter().filter(|l| l.kind == '-').count(),
+    )
 }
 
-/// The changed lines with one line of context each side, as `+`/`-`/` `
-/// prefixed text; unchanged runs are elided with `...`.
+/// Render changed lines with 1-line context and `...` elision.
 pub fn unified(diff: &[DiffLine], max_lines: usize) -> String {
     let mut keep = vec![false; diff.len()];
-    if !diff.is_empty() {
-        for (i, line) in diff.iter().enumerate() {
-            if line.kind != ' ' {
-                let lo = i.saturating_sub(1);
-                let hi = (i + 1).min(diff.len().saturating_sub(1));
-                if let Some(slice) = keep.get_mut(lo..=hi) {
-                    slice.fill(true);
-                }
+    for (i, line) in diff.iter().enumerate() {
+        if line.kind != ' ' {
+            let lo = i.saturating_sub(1);
+            let hi = (i + 1).min(diff.len().saturating_sub(1));
+            if let Some(slice) = keep.get_mut(lo..=hi) {
+                slice.fill(true);
             }
         }
     }
@@ -507,7 +449,7 @@ pub fn unified(diff: &[DiffLine], max_lines: usize) -> String {
 /// non-symlink target via `cap-std`, enforce BLAKE3 CAS compare, and atomically
 /// replace the target with `tempfile::NamedTempFile` + `sync_all` + `persist`.
 pub fn write_projection(
-    path: &std::path::Path,
+    path: &Path,
     expected: Option<&str>,
     replacement: &str,
 ) -> std::io::Result<()> {

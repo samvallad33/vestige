@@ -3,29 +3,6 @@
 use crate::retrieval::*;
 
 /// Mill's method of agreement (Step 35).
-///
-/// If every instance of a phenomenon shares exactly one circumstance, that
-/// circumstance is its cause. Each surface query anchor is an instance. Its
-/// hit set is the pool turns that post the anchor from their own content or
-/// features (`TurnIx.body` is never read). The circumstance is a session.
-/// The sessions common to every hit set are the agreement. Exactly one such
-/// session is a cause. An empty hit set, a tie, or several common sessions
-/// fix nothing.
-///
-/// A head already inside the agreement session is never displaced. A head
-/// outside it yields slot 1 in exactly one of two shapes:
-///
-/// - Non-instance. The head posts no surface anchor, so it is not an instance
-///   of the phenomenon. The unique top-5 turn of the agreement session that
-///   posts at least one anchor (an instance) takes slot 1.
-/// - Complete instance. The head posts some anchors and misses others. The
-///   unique top-5 turn of the agreement session that posts every anchor, and
-///   that is the same speaker as the head, takes slot 1. A different speaker
-///   is the other role's echo of the same circumstance, not a second witness.
-///
-/// Two qualifying turns are a tie. Top-5 membership is unchanged. No new
-/// constant: the pool cap is the dump's 50 and the window is the existing
-/// top-5. Does not touch `rsb_seat_behind`.
 pub(in crate::retrieval) fn apply_c2_step35_mill_agreement(
     ix: &Index,
     plan: &QueryPlan,

@@ -1,9 +1,4 @@
-//! Hello, segment bytes, ack, admit.
-//!
-//! The bytes on the wire are an export directory: segment files, `writer.pub`,
-//! and `chain.manifest`. `strata.key` is refused before it is written. The
-//! receiver replicates each segment, acks the durable watermark, then admits
-//! the range through the store fold.
+//! Chain export packing, verification, durable replication acks, and admission.
 
 use std::fs;
 use std::io::Write;
@@ -22,16 +17,12 @@ const KEY_FILE: &str = "strata.key";
 /// Why a mesh exchange stopped.
 #[derive(Debug, Error)]
 pub enum MeshError {
-    /// The store refused the bytes.
     #[error("store: {0}")]
     Store(#[from] StoreError),
-    /// The transport failed.
     #[error("transport: {0}")]
     Transport(String),
-    /// A file in the export is not a segment, a manifest, or writer.pub.
     #[error("export: {0}")]
     Export(String),
-    /// The peer sent `strata.key`.
     #[error("peer export contained strata.key; the replica did not read it")]
     SigningSeed,
 }
@@ -39,40 +30,31 @@ pub enum MeshError {
 /// What one side admitted.
 #[derive(Debug)]
 pub struct ImportSide {
-    /// The store's import report.
     pub report: ImportReport,
-    /// Durable `(seq, frame hash)` acks written before the merge.
     pub acks: Vec<(u64, [u8; 32])>,
 }
 
-/// Both sides after one exchange.
+/// Both sides after one direct exchange.
 #[derive(Debug)]
 pub struct SyncReport {
-    /// The side that opened the exchange.
     pub local: ImportSide,
-    /// The side that answered.
     pub remote: ImportSide,
 }
 
-/// Exchange the two stores' chains directly. Tests use this. A socket does not.
+/// Exchange the two stores' chains directly (in-process test helper).
 pub fn exchange(
     local: &mut StrataStore,
     remote: &mut StrataStore,
 ) -> Result<SyncReport, MeshError> {
     let local_bytes = pack_export(local)?;
     let remote_bytes = pack_export(remote)?;
-    let local_side = apply_export(local, &remote_bytes, None, true)?;
-    let remote_side = apply_export(remote, &local_bytes, None, true)?;
     Ok(SyncReport {
-        local: local_side,
-        remote: remote_side,
+        local: apply_export(local, &remote_bytes, None, true)?,
+        remote: apply_export(remote, &local_bytes, None, true)?,
     })
 }
 
 /// Send this store's export and admit the peer's export.
-///
-/// `ack_log`, when set, receives one line per durable replica watermark:
-/// `seq hex-frame-hash`. No key material.
 pub fn sync_over<T: MeshTransport>(
     store: &mut StrataStore,
     transport: &mut T,
@@ -82,7 +64,6 @@ pub fn sync_over<T: MeshTransport>(
     let response = transport
         .roundtrip(&request)
         .map_err(MeshError::Transport)?;
-    // A sync does not grant. Pairing already admitted the writer.
     apply_export(store, &response, ack_log, false)
 }
 
@@ -104,7 +85,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Bytes of this store's chain export. `strata.key` is not included.
+/// Bytes of this store's chain export (`strata.key` is never included).
 pub fn pack_export(store: &StrataStore) -> Result<Vec<u8>, MeshError> {
     let guard = TempDirGuard(tempfile_dir("pack")?);
     store.export_chain(&guard.0)?;
@@ -115,9 +96,6 @@ pub fn pack_export(store: &StrataStore) -> Result<Vec<u8>, MeshError> {
 }
 
 /// Replicate `bytes` one durable frame at a time, then admit the range.
-///
-/// `grant` is the human-confirmed path. A sync leaves it false, so a writer
-/// without a grant is not admitted.
 pub fn apply_export(
     store: &mut StrataStore,
     bytes: &[u8],
@@ -130,16 +108,16 @@ pub fn apply_export(
     if dir.join(KEY_FILE).exists() {
         return Err(MeshError::SigningSeed);
     }
-    let manifest = read_manifest(dir)?;
+    let manifest: ChainManifest = borsh::from_slice(&fs::read(dir.join("chain.manifest"))?)
+        .map_err(|err| MeshError::Export(err.to_string()))?;
     let ctx = if grant {
         mesh_grant_context()
     } else {
         AdmissionContext::default()
     };
     if manifest.policy_hash != store.policy().policy_hash() {
-        let report = store.import_chain(dir, &ctx)?;
         return Ok(ImportSide {
-            report,
+            report: store.import_chain(dir, &ctx)?,
             acks: Vec::new(),
         });
     }
@@ -163,40 +141,22 @@ fn append_ack(path: &Path, seq: u64, frame_hash: &[u8; 32]) -> Result<(), MeshEr
         .create(true)
         .append(true)
         .open(path)?;
-    writeln!(file, "{seq} {}", hex32(frame_hash))?;
+    writeln!(
+        file,
+        "{seq} {}",
+        blake3::Hash::from_bytes(*frame_hash).to_hex()
+    )?;
     file.sync_all()?;
     Ok(())
 }
 
 fn pace() {
-    let Ok(ms) = std::env::var("VESTIGE_MESH_PACE_MS") else {
-        return;
-    };
-    let Ok(ms) = ms.parse::<u64>() else {
-        return;
-    };
-    if ms > 0 {
+    if let Ok(raw) = std::env::var("VESTIGE_MESH_PACE_MS")
+        && let Ok(ms) = raw.parse::<u64>()
+        && ms > 0
+    {
         std::thread::sleep(Duration::from_millis(ms));
     }
-}
-
-fn hex32(bytes: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &byte in bytes {
-        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
-            out.push(char::from(hi));
-        }
-        if let Some(&lo) = HEX.get(usize::from(byte & 0xf)) {
-            out.push(char::from(lo));
-        }
-    }
-    out
-}
-
-fn read_manifest(dir: &Path) -> Result<ChainManifest, MeshError> {
-    let bytes = fs::read(dir.join("chain.manifest"))?;
-    borsh::from_slice(&bytes).map_err(|err| MeshError::Export(err.to_string()))
 }
 
 fn pack_dir(dir: &Path) -> Result<Vec<u8>, MeshError> {
@@ -205,7 +165,7 @@ fn pack_dir(dir: &Path) -> Result<Vec<u8>, MeshError> {
         let path = entry?.path();
         let name = path
             .file_name()
-            .and_then(|name| name.to_str())
+            .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
         if name == KEY_FILE {
@@ -238,12 +198,10 @@ fn is_allowed_export_filename(name: &str) -> bool {
 }
 
 fn read_u32_le(bytes: &[u8], off: usize, label: &str) -> Result<usize, MeshError> {
-    let slice = bytes
+    let arr: [u8; 4] = bytes
         .get(off..off.saturating_add(4))
+        .and_then(|s| s.try_into().ok())
         .ok_or_else(|| MeshError::Export(format!("truncated {label}")))?;
-    let arr: [u8; 4] = slice
-        .try_into()
-        .map_err(|_| MeshError::Export(format!("truncated {label}")))?;
     Ok(usize::try_from(u32::from_le_bytes(arr)).unwrap_or(usize::MAX))
 }
 
@@ -251,7 +209,6 @@ fn unpack_dir(bytes: &[u8], dir: &Path) -> Result<(), MeshError> {
     const MAX_EXPORT_ENTRIES: usize = 65_536;
     fs::create_dir_all(dir)?;
     let count = read_u32_le(bytes, 0, "export archive header")?;
-    // Each Borsh `(String, Vec<u8>)` tuple takes at least 8 bytes (two u32 lengths).
     if count > MAX_EXPORT_ENTRIES || count.saturating_mul(8) > bytes.len().saturating_sub(4) {
         return Err(MeshError::Export(format!(
             "export archive entry count {count} exceeds wire bounds"
@@ -283,12 +240,9 @@ fn unpack_dir(bytes: &[u8], dir: &Path) -> Result<(), MeshError> {
         }
         let clen = read_u32_le(bytes, off, "entry payload length")?;
         off += 4;
-        if clen > bytes.len().saturating_sub(off) {
-            return Err(MeshError::Export(
-                "entry payload length exceeds archive".into(),
-            ));
-        }
-        let content = bytes.get(off..off + clen).unwrap_or(&[]);
+        let content = bytes
+            .get(off..off.saturating_add(clen))
+            .ok_or_else(|| MeshError::Export("entry payload length exceeds archive".into()))?;
         off += clen;
         let mut file = fs::File::create(dir.join(name))?;
         file.write_all(content)?;
@@ -302,12 +256,12 @@ fn unpack_dir(bytes: &[u8], dir: &Path) -> Result<(), MeshError> {
 }
 
 fn tempfile_dir(label: &str) -> Result<PathBuf, MeshError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!(
-        "strata-mesh-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
+        "strata-mesh-{label}-{}-{nanos}",
+        std::process::id()
     ));
     fs::create_dir_all(&dir)?;
     Ok(dir)

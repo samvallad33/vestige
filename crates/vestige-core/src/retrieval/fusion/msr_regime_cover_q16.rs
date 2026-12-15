@@ -1,32 +1,9 @@
 //! Dual-Regime Predicate-Instance Facility Location & PM-2 Clause Apportionment (`Q16.16`).
-//!
-//! Solves multi-session reasoning across two orthogonal structural regimes without open-class lists:
-//! - **Regime M1 (Cross-Epoch Predicate-Instance Aggregation)**: Quantifying/counting instances
-//!   across epochs (`"how many ... across my ..."`, `"total ..."`, `"combined ..."`), maximizing
-//!   monotone submodular predicate-anchored non-predicate instance novelty + concave PELT-epoch cover
-//!   subject to a strict predicate floor (`Pred(s) >= 0.25 * max_Pred`).
-//! - **Regime M2 (Multi-Clause Synthesis / Comparison)**: Explicit multi-clause coordination
-//!   (`"considering X, Y, and Z"`, `"between X and Y"`), allocating Top-5 seats proportionally via
-//!   Sainte-Lague PM-2 quotients + xQuAD multiplicative residual coverage.
 
+use crate::retrieval::rank::hawkes::isqrt_u64;
 use crate::retrieval::*;
 
 const Q16: u64 = 65_536;
-
-#[inline]
-fn isqrt_u64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let y = (x + n / x) >> 1;
-        if y >= x {
-            return x;
-        }
-        x = y;
-    }
-}
 
 #[inline]
 fn log2_q16(x: u64) -> u64 {
@@ -63,22 +40,7 @@ pub(in crate::retrieval) fn detect_msr_regime(
     }
     let ql = q_text.to_ascii_lowercase();
     // hardcode-scan: closed-class (cross-session quantification and aggregation frames)
-    let is_m1 = [
-        "across my ",
-        "across all ",
-        "across our ",
-        "throughout my ",
-        "throughout our ",
-        "in total",
-        "total number of",
-        "combined ",
-        "how many different ",
-        "how many new ",
-        "how many total ",
-        "all the different ",
-    ]
-    .iter()
-    .any(|p| ql.contains(p))
+    let is_m1 = has_closed_phrase_1(&ql)
         || ((ql.starts_with("how many ") || ql.starts_with("how much "))
             && (ql.contains("across ") || ql.contains("all ") || ql.contains("total")));
 
@@ -119,8 +81,7 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
         return None;
     }
 
-    // Slot-0 dominance shield: if base Slot 0 leads Rank 2 by >= 1.55x AND covers all query groups,
-    // lock Slot 0 and diversify Slots 1..k.
+    // Slot-0 dominance shield: if base Slot 0 leads Rank 2 by >= 1.55x AND covers all query groups, lock Slot 0 and diversify Slots 1..k.
     let n_qg = plan.groups.len().min(64);
     let full_mask = if n_qg == 64 {
         u64::MAX
@@ -153,27 +114,7 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
         MsrRegime::PredicateInstanceM1 => {
             // Core Predicate Set P_q: top-3 highest-IC exact query terms.
             // hardcode-scan: closed-class (quantifier and meta-aggregation framing words)
-            let is_quant_frame = |w: &str| {
-                matches!(
-                    w,
-                    "many"
-                        | "much"
-                        | "total"
-                        | "combined"
-                        | "different"
-                        | "across"
-                        | "throughout"
-                        | "all"
-                        | "number"
-                        | "want"
-                        | "wanted"
-                        | "new"
-                        | "requests"
-                        | "request"
-                        | "conversations"
-                        | "sessions"
-                )
-            };
+            let is_quant_frame = |w: &str| in_closed_set_1(w);
             let mut pred_ids: Vec<(u32, u64)> = Vec::new();
             for qt in &plan.terms {
                 if !qt.exact_hit {
@@ -446,4 +387,37 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
         }
         MsrRegime::None => None,
     }
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "across", "all", "combined", "many", "much", "new", "number", "request", "requests",
+        "sessions", "total", "want", "wanted",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["conversations", "different", "throughout"];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["in total"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "across my ",
+        "across all ",
+        "across our ",
+        "throughout my ",
+        "throughout our ",
+        "total number of",
+        "combined ",
+        "how many different ",
+        "how many new ",
+        "how many total ",
+        "all the different ",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

@@ -1,31 +1,24 @@
-//! Memory Resources
-//!
-//! memory:// URI scheme resources for the MCP server.
+//! `memory://` URI scheme resources for the MCP server.
 
 use std::sync::Arc;
 
+use serde_json::{Value, json};
 use vestige_core::Storage;
 
-/// Read a memory:// resource
 #[allow(
     clippy::unused_async,
     reason = "async resource handler signature expected by server dispatch"
 )]
 pub async fn read(storage: &Arc<Storage>, uri: &str) -> Result<String, String> {
-    let path = uri.strip_prefix("memory://").unwrap_or("");
-
-    // Parse query parameters if present
-    let (path, query) = match path.split_once('?') {
+    let raw = uri.strip_prefix("memory://").unwrap_or("");
+    let (path, query) = match raw.split_once('?') {
         Some((p, q)) => (p, Some(q)),
-        None => (path, None),
+        None => (raw, None),
     };
 
     match path {
         "stats" => read_stats(storage),
-        "recent" => {
-            let n = parse_query_param(query, "n", 10);
-            read_recent(storage, n)
-        }
+        "recent" => read_recent(storage, parse_query_param(query, "n", 10)),
         "decaying" => read_decaying(storage),
         "due" => read_due(storage),
         "intentions" => read_intentions(storage),
@@ -37,12 +30,34 @@ pub async fn read(storage: &Arc<Storage>, uri: &str) -> Result<String, String> {
     }
 }
 
+fn pretty(value: &Value) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|e| e.to_string())
+}
+
+fn summary_200(content: &str) -> String {
+    if content.len() > 200 {
+        let end = content.floor_char_boundary(200);
+        format!("{}...", content.get(..end).unwrap_or(content))
+    } else {
+        content.to_string()
+    }
+}
+
+fn priority_label(priority: i32) -> &'static str {
+    match priority {
+        1 => "low",
+        3 => "high",
+        4 => "critical",
+        _ => "normal",
+    }
+}
+
 fn parse_query_param(query: Option<&str>, key: &str, default: i32) -> i32 {
     query
         .and_then(|q| {
             q.split('&').find_map(|pair| {
                 let (k, v) = pair.split_once('=')?;
-                if k == key { v.parse().ok() } else { None }
+                (k == key).then(|| v.parse().ok()).flatten()
             })
         })
         .unwrap_or(default)
@@ -63,9 +78,7 @@ fn count_pct(part: i64, total: i64) -> f64 {
 
 fn read_stats(storage: &Arc<Storage>) -> Result<String, String> {
     let stats = storage.get_stats().map_err(|e| e.to_string())?;
-
     let embedding_coverage = count_pct(stats.nodes_with_embeddings, stats.total_nodes);
-
     let status = if stats.total_nodes == 0 {
         "empty"
     } else if stats.average_retention < 0.3 {
@@ -76,7 +89,7 @@ fn read_stats(storage: &Arc<Storage>) -> Result<String, String> {
         "healthy"
     };
 
-    let result = serde_json::json!({
+    pretty(&json!({
         "status": status,
         "totalNodes": stats.total_nodes,
         "nodesDueForReview": stats.nodes_due_for_review,
@@ -86,28 +99,20 @@ fn read_stats(storage: &Arc<Storage>) -> Result<String, String> {
         "oldestMemory": stats.oldest_memory.map(|d| d.to_rfc3339()),
         "newestMemory": stats.newest_memory.map(|d| d.to_rfc3339()),
         "nodesWithEmbeddings": stats.nodes_with_embeddings,
-        "embeddingCoverage": format!("{:.1}%", embedding_coverage),
+        "embeddingCoverage": format!("{embedding_coverage:.1}%"),
         "embeddingModel": stats.embedding_model,
-        // w1b: vector code removed; there is no embedding service to be ready.
         "embeddingServiceReady": false,
-    });
-
-    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+    }))
 }
 
 fn read_recent(storage: &Arc<Storage>, limit: i32) -> Result<String, String> {
     let nodes = storage.get_all_nodes(limit, 0).map_err(|e| e.to_string())?;
-
-    let items: Vec<serde_json::Value> = nodes
+    let items: Vec<Value> = nodes
         .iter()
         .map(|n| {
-            serde_json::json!({
+            json!({
                 "id": n.id,
-                "summary": if n.content.len() > 200 {
-                    format!("{}...", &n.content[..n.content.floor_char_boundary(200)])
-                } else {
-                    n.content.clone()
-                },
+                "summary": summary_200(&n.content),
                 "nodeType": n.node_type,
                 "tags": n.tags,
                 "createdAt": n.created_at.to_rfc3339(),
@@ -115,45 +120,32 @@ fn read_recent(storage: &Arc<Storage>, limit: i32) -> Result<String, String> {
             })
         })
         .collect();
-
-    let result = serde_json::json!({
-        "total": nodes.len(),
-        "items": items,
-    });
-
-    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+    pretty(&json!({ "total": nodes.len(), "items": items }))
 }
 
 fn read_decaying(storage: &Arc<Storage>) -> Result<String, String> {
-    // Get nodes with low retention (below 0.5)
-    let all_nodes = storage.get_all_nodes(100, 0).map_err(|e| e.to_string())?;
-
-    let mut decaying: Vec<_> = all_nodes
+    let mut decaying: Vec<_> = storage
+        .get_all_nodes(100, 0)
+        .map_err(|e| e.to_string())?
         .into_iter()
         .filter(|n| n.retention_strength < 0.5)
         .collect();
-
-    // Sort by retention strength (lowest first)
     decaying.sort_by(|a, b| {
         a.retention_strength
             .partial_cmp(&b.retention_strength)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let items: Vec<serde_json::Value> = decaying
+    let now = chrono::Utc::now();
+    let items: Vec<Value> = decaying
         .iter()
         .take(20)
         .map(|n| {
-            let days_since_access = (chrono::Utc::now() - n.last_accessed).num_days();
-            serde_json::json!({
+            json!({
                 "id": n.id,
-                "summary": if n.content.len() > 200 {
-                    format!("{}...", &n.content[..n.content.floor_char_boundary(200)])
-                } else {
-                    n.content.clone()
-                },
+                "summary": summary_200(&n.content),
                 "retentionStrength": n.retention_strength,
-                "daysSinceAccess": days_since_access,
+                "daysSinceAccess": (now - n.last_accessed).num_days(),
                 "lastAccessed": n.last_accessed.to_rfc3339(),
                 "hint": if n.retention_strength < 0.2 {
                     "Critical - review immediately!"
@@ -164,35 +156,30 @@ fn read_decaying(storage: &Arc<Storage>) -> Result<String, String> {
         })
         .collect();
 
-    let result = serde_json::json!({
+    let recommendation = if decaying.is_empty() {
+        "All memories are healthy!"
+    } else if decaying.len() > 10 {
+        "Many memories are decaying. Consider reviewing the most important ones."
+    } else {
+        "Some memories need attention. Review to strengthen retention."
+    };
+
+    pretty(&json!({
         "total": decaying.len(),
         "showing": items.len(),
         "items": items,
-        "recommendation": if decaying.is_empty() {
-            "All memories are healthy!"
-        } else if decaying.len() > 10 {
-            "Many memories are decaying. Consider reviewing the most important ones."
-        } else {
-            "Some memories need attention. Review to strengthen retention."
-        },
-    });
-
-    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+        "recommendation": recommendation,
+    }))
 }
 
 fn read_due(storage: &Arc<Storage>) -> Result<String, String> {
     let nodes = storage.get_review_queue(20).map_err(|e| e.to_string())?;
-
-    let items: Vec<serde_json::Value> = nodes
+    let items: Vec<Value> = nodes
         .iter()
         .map(|n| {
-            serde_json::json!({
+            json!({
                 "id": n.id,
-                "summary": if n.content.len() > 200 {
-                    format!("{}...", &n.content[..n.content.floor_char_boundary(200)])
-                } else {
-                    n.content.clone()
-                },
+                "summary": summary_200(&n.content),
                 "nodeType": n.node_type,
                 "retentionStrength": n.retention_strength,
                 "difficulty": n.difficulty,
@@ -201,34 +188,27 @@ fn read_due(storage: &Arc<Storage>) -> Result<String, String> {
             })
         })
         .collect();
-
-    let result = serde_json::json!({
+    pretty(&json!({
         "total": nodes.len(),
         "items": items,
         "instruction": "Use mark_reviewed with rating 1-4 to complete review",
-    });
-
-    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+    }))
 }
 
 fn read_intentions(storage: &Arc<Storage>) -> Result<String, String> {
     let intentions = storage.get_active_intentions().map_err(|e| e.to_string())?;
     let now = chrono::Utc::now();
-
-    let items: Vec<serde_json::Value> = intentions
+    let mut overdue_count = 0usize;
+    let items: Vec<Value> = intentions
         .iter()
         .map(|i| {
             let is_overdue = i.deadline.is_some_and(|d| d < now);
-            serde_json::json!({
+            overdue_count += usize::from(is_overdue);
+            json!({
                 "id": i.id,
                 "description": i.content,
                 "status": i.status,
-                "priority": match i.priority {
-                    1 => "low",
-                    3 => "high",
-                    4 => "critical",
-                    _ => "normal",
-                },
+                "priority": priority_label(i.priority),
                 "createdAt": i.created_at.to_rfc3339(),
                 "deadline": i.deadline.map(|d| d.to_rfc3339()),
                 "isOverdue": is_overdue,
@@ -237,19 +217,12 @@ fn read_intentions(storage: &Arc<Storage>) -> Result<String, String> {
         })
         .collect();
 
-    let overdue_count = items
-        .iter()
-        .filter(|i| i["isOverdue"].as_bool().unwrap_or(false))
-        .count();
-
-    let result = serde_json::json!({
+    pretty(&json!({
         "total": intentions.len(),
         "overdueCount": overdue_count,
         "items": items,
         "tip": "Use set_intention to add new intentions, complete_intention to mark done",
-    });
-
-    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+    }))
 }
 
 fn read_triggered_intentions(storage: &Arc<Storage>) -> Result<String, String> {
@@ -257,36 +230,30 @@ fn read_triggered_intentions(storage: &Arc<Storage>) -> Result<String, String> {
         .get_overdue_intentions()
         .map_err(|e| e.to_string())?;
     let now = chrono::Utc::now();
-
-    let items: Vec<serde_json::Value> = overdue
+    let items: Vec<Value> = overdue
         .iter()
         .map(|i| {
             let overdue_by = i.deadline.map(|d| {
-                let duration = now - d;
-                if duration.num_days() > 0 {
-                    format!("{} days", duration.num_days())
-                } else if duration.num_hours() > 0 {
-                    format!("{} hours", duration.num_hours())
+                let dur = now - d;
+                if dur.num_days() > 0 {
+                    format!("{} days", dur.num_days())
+                } else if dur.num_hours() > 0 {
+                    format!("{} hours", dur.num_hours())
                 } else {
-                    format!("{} minutes", duration.num_minutes())
+                    format!("{} minutes", dur.num_minutes())
                 }
             });
-            serde_json::json!({
+            json!({
                 "id": i.id,
                 "description": i.content,
-                "priority": match i.priority {
-                    1 => "low",
-                    3 => "high",
-                    4 => "critical",
-                    _ => "normal",
-                },
+                "priority": priority_label(i.priority),
                 "deadline": i.deadline.map(|d| d.to_rfc3339()),
                 "overdueBy": overdue_by,
             })
         })
         .collect();
 
-    let result = serde_json::json!({
+    pretty(&json!({
         "triggered": items.len(),
         "items": items,
         "message": if items.is_empty() {
@@ -294,24 +261,20 @@ fn read_triggered_intentions(storage: &Arc<Storage>) -> Result<String, String> {
         } else {
             "These intentions need attention"
         },
-    });
-
-    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+    }))
 }
 
 fn read_insights(storage: &Arc<Storage>) -> Result<String, String> {
     let insights = storage.get_insights(50).map_err(|e| e.to_string())?;
-
     let pending_review = insights.iter().filter(|i| i.feedback.is_none()).count();
     let accepted = insights
         .iter()
         .filter(|i| i.feedback.as_deref() == Some("accepted"))
         .count();
-
-    let items: Vec<serde_json::Value> = insights
+    let items: Vec<Value> = insights
         .iter()
         .map(|i| {
-            serde_json::json!({
+            json!({
                 "id": i.id,
                 "insight": i.insight,
                 "type": i.insight_type,
@@ -324,15 +287,13 @@ fn read_insights(storage: &Arc<Storage>) -> Result<String, String> {
         })
         .collect();
 
-    let result = serde_json::json!({
+    pretty(&json!({
         "total": insights.len(),
         "pendingReview": pending_review,
         "accepted": accepted,
         "items": items,
         "tip": "These insights were discovered during memory consolidation",
-    });
-
-    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+    }))
 }
 
 fn read_consolidation_log(storage: &Arc<Storage>) -> Result<String, String> {
@@ -342,11 +303,10 @@ fn read_consolidation_log(storage: &Arc<Storage>) -> Result<String, String> {
     let last_run = storage
         .get_last_consolidation()
         .map_err(|e| e.to_string())?;
-
-    let items: Vec<serde_json::Value> = history
+    let items: Vec<Value> = history
         .iter()
         .map(|h| {
-            serde_json::json!({
+            json!({
                 "id": h.id,
                 "completedAt": h.completed_at.to_rfc3339(),
                 "durationMs": h.duration_ms,
@@ -359,11 +319,9 @@ fn read_consolidation_log(storage: &Arc<Storage>) -> Result<String, String> {
         })
         .collect();
 
-    let result = serde_json::json!({
+    pretty(&json!({
         "lastRun": last_run.map(|d| d.to_rfc3339()),
         "totalRuns": history.len(),
         "history": items,
-    });
-
-    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+    }))
 }

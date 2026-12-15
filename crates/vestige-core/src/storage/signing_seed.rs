@@ -1,60 +1,51 @@
-//! Receipt signing-seed sidecar loader. Filesystem only; no SQLite.
-
-use std::path::Path;
+//! Receipt signing-seed sidecar loader.
 
 use super::{Result, StorageError};
+use std::path::Path;
 
 #[cfg(unix)]
-fn validate_sidecar_directory(directory: &Path) -> Result<()> {
+fn validate_secure_entry(path: &Path, expect_dir: bool, label: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-
-    let metadata = std::fs::symlink_metadata(directory).map_err(|error| {
-        StorageError::Init(format!("stat receipt signing-key directory: {error}"))
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(StorageError::Init(
-            "receipt signing-key directory must be a non-symlink directory".into(),
-        ));
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| StorageError::Init(format!("stat {label}: {e}")))?;
+    let kind_ok = !meta.file_type().is_symlink()
+        && if expect_dir {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        };
+    if !kind_ok {
+        let exp = if expect_dir {
+            "a non-symlink directory"
+        } else {
+            "a regular non-symlink file"
+        };
+        return Err(StorageError::Init(format!("receipt {label} must be {exp}")));
     }
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(StorageError::Init(
-            "receipt signing-key directory permissions must not grant group/other access".into(),
-        ));
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(StorageError::Init(format!(
+            "receipt {label} permissions must not grant group/other access"
+        )));
     }
     Ok(())
 }
 
-/// Load a provisioned 32-byte seed after revalidating type, size, symlink, and
-/// Unix permission boundaries. Callers should minimize its lifetime.
 #[cfg(unix)]
 pub fn load_receipt_signing_seed(path: &Path) -> Result<[u8; 32]> {
     use std::io::Read;
-    use std::os::unix::fs::PermissionsExt;
-
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| StorageError::Init(format!("stat signing-key sidecar: {error}")))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(StorageError::Init(
-            "receipt signing-key sidecar must be a regular non-symlink file".into(),
-        ));
-    }
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(StorageError::Init(
-            "receipt signing-key sidecar permissions must not grant group/other access".into(),
-        ));
-    }
-    if let Some(directory) = path.parent() {
-        validate_sidecar_directory(directory)?;
+    validate_secure_entry(path, false, "signing-key sidecar")?;
+    if let Some(dir) = path.parent() {
+        validate_secure_entry(dir, true, "signing-key directory")?;
     }
     let mut seed = [0_u8; 32];
     let mut file = std::fs::File::open(path)
-        .map_err(|error| StorageError::Init(format!("open signing-key sidecar: {error}")))?;
+        .map_err(|e| StorageError::Init(format!("open signing-key sidecar: {e}")))?;
     file.read_exact(&mut seed)
-        .map_err(|error| StorageError::Init(format!("read signing-key seed: {error}")))?;
+        .map_err(|e| StorageError::Init(format!("read signing-key seed: {e}")))?;
     let mut trailing = [0_u8; 1];
     if file
         .read(&mut trailing)
-        .map_err(|error| StorageError::Init(format!("read signing-key trailer: {error}")))?
+        .map_err(|e| StorageError::Init(format!("read signing-key trailer: {e}")))?
         != 0
     {
         return Err(StorageError::Init(

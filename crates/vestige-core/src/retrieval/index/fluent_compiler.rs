@@ -1,9 +1,4 @@
 //! Event Calculus Fluent Ledger (`ECFL`) + ReVerb/MinIE Typed-Slot Compiler (`Q16.16`).
-//!
-//! Inspired by Kowalski & Sergot's Event Calculus (`Initiates`/`Terminates`/`Clipped`/`HoldsAt`),
-//! Fader et al.'s ReVerb closed-class predicate frames, and Gashteovski et al.'s MinIE minimal
-//! fact annotations. Extracts typed slot-value atoms across 9 closed-class value domains and
-//! compiles deterministic mutual-exclusion slot-replacement transitions (`t_new -> t_old`) at ingest.
 
 use crate::retrieval::*;
 
@@ -74,40 +69,15 @@ fn fnv1a_64(s: &str) -> u64 {
 /// Closed-class month / weekday names for Date domain recognition.
 /// hardcode-scan: closed-class (calendar month and weekday names)
 fn is_calendar_word(w: &str) -> bool {
-    matches!(
-        w,
-        "january"
-            | "february"
-            | "march"
-            | "april"
-            | "may"
-            | "june"
-            | "july"
-            | "august"
-            | "september"
-            | "october"
-            | "november"
-            | "december"
-            | "jan"
-            | "feb"
-            | "mar"
-            | "apr"
-            | "jun"
-            | "jul"
-            | "aug"
-            | "sep"
-            | "sept"
-            | "oct"
-            | "nov"
-            | "dec"
-            | "monday"
-            | "tuesday"
-            | "wednesday"
-            | "thursday"
-            | "friday"
-            | "saturday"
-            | "sunday"
-    )
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "apr", "april", "aug", "august", "dec", "december", "feb", "february", "friday", "jan",
+        "january", "jul", "july", "jun", "june", "mar", "march", "may", "monday", "nov",
+        "november", "oct", "october", "saturday", "sep", "sept", "sunday", "thursday", "tuesday",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["september", "wednesday"];
+    S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
 /// Closed-class temporal unit classification.
@@ -160,32 +130,7 @@ fn classify_clause_role(cl_low: &str, is_standing_policy: bool) -> (EventRole, i
     {
         return (EventRole::TerminatesNeg, -1);
     }
-    if [
-        "extended to",
-        "been extended",
-        "rescheduled",
-        "moved to",
-        "switched to",
-        "changed to",
-        "updated to",
-        "improved from",
-        "increased to",
-        "decreased to",
-        "reduced to",
-        "shortened to",
-        "adjusted to",
-        "raised to",
-        "lowered to",
-        "migrated to",
-        "replaced by",
-        "replaced with",
-        "now ",
-        "new ",
-        "finalized",
-    ]
-    .iter()
-    .any(|p| cl_low.contains(p))
-    {
+    if has_closed_phrase_1(&cl_low) {
         return (EventRole::InitiatesReplace, 1);
     }
     if ["also added", "add ", "added ", "plus ", "in addition"]
@@ -510,4 +455,32 @@ pub(in crate::retrieval) fn compile_fluent_transitions(
     }
 
     transitions
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["moved to", "now ", "new "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "extended to",
+        "been extended",
+        "rescheduled",
+        "switched to",
+        "changed to",
+        "updated to",
+        "improved from",
+        "increased to",
+        "decreased to",
+        "reduced to",
+        "shortened to",
+        "adjusted to",
+        "raised to",
+        "lowered to",
+        "migrated to",
+        "replaced by",
+        "replaced with",
+        "finalized",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

@@ -1,30 +1,28 @@
-//! Unified Codebase Tool
-//!
-//! Merges remember_pattern, remember_decision, and get_codebase_context into a single
-//! `codebase` tool with action-based dispatch.
+//! Unified Codebase Tool (`remember_pattern`, `remember_decision`, `get_context`, `verify`, `reanchor`, `ingest_repo`).
 
-use serde::Deserialize;
-use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+use serde::Deserialize;
+use serde_json::{Value, json};
+
 use crate::cognitive::CognitiveEngine;
-use vestige_core::codebase::{AnchorDraft, CodeAnchor, capture_anchor};
-use vestige_core::{IngestInput, OutputConfig, Storage};
+use vestige_core::advanced::cross_project::ProjectContext;
+use vestige_core::codebase::staleness::{StalenessObservation, StalenessPredictor};
+use vestige_core::codebase::{AnchorDraft, CodeAnchor, DecisionWhy, capture_anchor};
+use vestige_core::{IngestInput, KnowledgeNode, OutputConfig, Storage};
 
 use super::code_context::{self, ScopeCounts, code_scopes, verification_json, verify_nodes};
 use super::search_unified::apply_output_masks;
 
-/// Memories `verify` checks per node type unless the caller says otherwise.
 const DEFAULT_VERIFY_LIMIT: i32 = 200;
-/// Most memories `verify` checks per node type in one call.
 const MAX_VERIFY_LIMIT: i32 = 1000;
 
-/// Input schema for the unified codebase tool
 pub fn schema() -> Value {
-    serde_json::json!({
+    json!({
         "type": "object",
         "properties": {
             "action": {
@@ -32,33 +30,14 @@ pub fn schema() -> Value {
                 "enum": ["remember_pattern", "remember_decision", "get_context", "verify", "reanchor", "ingest_repo"],
                 "description": "Save, list, and re-check code knowledge. 'remember_pattern' stores a code pattern, 'remember_decision' an architectural decision, 'get_context' returns both with a current-or-stale mark, 'verify' checks a bounded set of anchored memories (with a codebase, its change records too), 'reanchor' explicitly replaces reviewed source anchors for memoryId, 'ingest_repo' turns the commits of a local checkout (repoPath) into anchored change records in their own scope; it previews unless dryRun=false"
             },
-            // remember_pattern fields
-            "name": {
-                "type": "string",
-                "description": "Pattern name (remember_pattern)."
-            },
-            "description": {
-                "type": "string",
-                "description": "Pattern description (remember_pattern)."
-            },
-            // remember_decision fields
-            "decision": {
-                "type": "string",
-                "description": "The decision made (remember_decision)."
-            },
-            "rationale": {
-                "type": "string",
-                "description": "Why it was made (remember_decision)."
-            },
-            "alternatives": {
-                "type": "array",
-                "items": { "type": "string" },
-                "description": "Alternatives considered (optional)."
-            },
-            // Shared fields
+            "name": {"type": "string", "description": "Pattern name (remember_pattern)."},
+            "description": {"type": "string", "description": "Pattern description (remember_pattern)."},
+            "decision": {"type": "string", "description": "The decision made (remember_decision)."},
+            "rationale": {"type": "string", "description": "Why it was made (remember_decision)."},
+            "alternatives": {"type": "array", "items": {"type": "string"}, "description": "Alternatives considered (optional)."},
             "files": {
                 "type": "array",
-                "items": { "type": "string" },
+                "items": {"type": "string"},
                 "description": "Files touched: 'src/a.py', 'src/a.py#symbol', or 'src/a.py:10-20'. Anything beyond a bare path is content-hashed so staleness is detectable."
             },
             "anchors": {
@@ -67,17 +46,17 @@ pub fn schema() -> Value {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "Repository-relative file path." },
-                        "symbol": { "type": "string", "description": "Function, type or class this is about. Prefer over line numbers, which rot." },
-                        "symbolKind": { "type": "string", "description": "Optional display kind, e.g. 'fn', 'class'" },
-                        "startLine": { "type": "integer", "description": "1-based start line, when known." },
-                        "endLine": { "type": "integer", "description": "1-based inclusive end line" }
+                        "path": {"type": "string", "description": "Repository-relative file path."},
+                        "symbol": {"type": "string", "description": "Function, type or class this is about. Prefer over line numbers, which rot."},
+                        "symbolKind": {"type": "string", "description": "Optional display kind, e.g. 'fn', 'class'"},
+                        "startLine": {"type": "integer", "description": "1-based start line, when known."},
+                        "endLine": {"type": "integer", "description": "1-based inclusive end line"}
                     },
                     "required": ["path"]
                 }
             },
-            "memoryId": {"type":"string", "description":"Existing code memory to reanchor after reviewing its advice against source"},
-            "scope": {"type":"string", "description":"Memory namespace (default: user; for ingest_repo, the codebase name). get_context reads exactly this scope; its response lists every other scope that holds matching code memories."},
+            "memoryId": {"type": "string", "description": "Existing code memory to reanchor after reviewing its advice against source"},
+            "scope": {"type": "string", "description": "Memory namespace (default: user; for ingest_repo, the codebase name). get_context reads exactly this scope; its response lists every other scope that holds matching code memories."},
             "allScopes": {
                 "type": "boolean",
                 "default": false,
@@ -96,30 +75,19 @@ pub fn schema() -> Value {
                 "type": "string",
                 "description": "Codebase or project identifier (ingest_repo default: the checkout's directory name)."
             },
-            // get_context, verify and ingest_repo fields
             "limit": {
                 "type": "integer",
                 "description": "get_context: max items per category (default 10). verify: max memories checked per type (default 200, max 1000). ingest_repo: max commits read (default 100, max 500).",
                 "default": 10
             },
-            // ingest_repo fields
             "dryRun": {
                 "type": "boolean",
                 "default": true,
                 "description": "ingest_repo: preview only (default true). The log is append-only, so a bulk write cannot be undone; pass false to write."
             },
-            "rev": {
-                "type": "string",
-                "description": "ingest_repo: git revision or range to read (default HEAD), e.g. 'v1.2..v1.3' or '<sha>~1' to page further back."
-            },
-            "since": {
-                "type": "string",
-                "description": "ingest_repo: only commits after this date (git date syntax)."
-            },
-            "until": {
-                "type": "string",
-                "description": "ingest_repo: only commits before this date (git date syntax)."
-            }
+            "rev": {"type": "string", "description": "ingest_repo: git revision or range to read (default HEAD), e.g. 'v1.2..v1.3' or '<sha>~1' to page further back."},
+            "since": {"type": "string", "description": "ingest_repo: only commits after this date (git date syntax)."},
+            "until": {"type": "string", "description": "ingest_repo: only commits before this date (git date syntax)."}
         },
         "required": ["action"]
     })
@@ -130,27 +98,20 @@ pub fn schema() -> Value {
 struct CodebaseArgs {
     action: String,
     memory_id: Option<String>,
-    // Pattern fields
     name: Option<String>,
     description: Option<String>,
-    // Decision fields
     decision: Option<String>,
     rationale: Option<String>,
     alternatives: Option<Vec<String>>,
-    // Shared fields
     files: Option<Vec<String>>,
     anchors: Option<Vec<AnchorArg>>,
     repo_path: Option<String>,
     scope: Option<String>,
     codebase: Option<String>,
-    // Context fields
     limit: Option<i32>,
     verify: Option<bool>,
-    /// get_context: read every scope instead of one. Rejected together with
-    /// an explicit `scope`.
     #[serde(alias = "all_scopes")]
     all_scopes: Option<bool>,
-    // Decision-Why fields (mandatory on remember_decision / remember_pattern)
     #[serde(alias = "decision_why")]
     decision_why: Option<Value>,
     #[serde(alias = "root_cause")]
@@ -159,7 +120,6 @@ struct CodebaseArgs {
     #[serde(alias = "rejected_alternatives")]
     rejected_alternatives: Option<Value>,
     verification: Option<String>,
-    // ingest_repo fields
     #[serde(alias = "dry_run")]
     dry_run: Option<bool>,
     rev: Option<String>,
@@ -167,7 +127,6 @@ struct CodebaseArgs {
     until: Option<String>,
 }
 
-/// Structured anchor as it arrives over MCP.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AnchorArg {
@@ -178,7 +137,6 @@ struct AnchorArg {
     end_line: Option<u32>,
 }
 
-/// Execute the unified codebase tool
 pub async fn execute(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -191,10 +149,10 @@ pub async fn execute(
     };
 
     match args.action.as_str() {
-        "remember_pattern" => execute_remember_pattern(storage, cognitive, &args).await,
-        "remember_decision" => execute_remember_decision(storage, cognitive, &args).await,
-        "get_context" => execute_get_context(storage, cognitive, output_config, &args).await,
-        "verify" => execute_verify(storage, &args).await,
+        "remember_pattern" => execute_remember_pattern(storage, cognitive, &args),
+        "remember_decision" => execute_remember_decision(storage, cognitive, &args),
+        "get_context" => execute_get_context(storage, cognitive, output_config, &args),
+        "verify" => execute_verify(storage, &args),
         "reanchor" => execute_reanchor(storage, &args),
         "ingest_repo" => execute_ingest_repo(storage, &args).await,
         _ => Err(format!(
@@ -204,30 +162,27 @@ pub async fn execute(
     }
 }
 
-/// Remember a code pattern
-#[allow(clippy::unused_async, reason = "async tool sub-handler signature")]
 fn require_codebase_decision_why(
     args: &CodebaseArgs,
     content: &str,
-) -> Result<vestige_core::codebase::DecisionWhy, String> {
+) -> Result<DecisionWhy, String> {
     let mut raw = serde_json::Map::new();
     if let Some(ref dw) = args.decision_why {
         raw.insert("decision_why".to_string(), dw.clone());
     }
-    if let Some(ref rc) = args.root_cause {
-        raw.insert("root_cause".to_string(), Value::String(rc.clone()));
-    }
-    if let Some(ref inv) = args.invariant {
-        raw.insert("invariant".to_string(), Value::String(inv.clone()));
+    for (k, val) in [
+        ("root_cause", args.root_cause.as_ref()),
+        ("invariant", args.invariant.as_ref()),
+        ("verification", args.verification.as_ref()),
+    ] {
+        if let Some(v) = val {
+            raw.insert(k.to_string(), Value::String(v.clone()));
+        }
     }
     if let Some(ref alts) = args.rejected_alternatives {
         raw.insert("rejected_alternatives".to_string(), alts.clone());
     }
-    if let Some(ref ver) = args.verification {
-        raw.insert("verification".to_string(), Value::String(ver.clone()));
-    }
-    let raw_val = Value::Object(raw);
-    vestige_core::codebase::DecisionWhy::validate_required(&raw_val, content).map_err(|missing| {
+    DecisionWhy::validate_required(&Value::Object(raw), content).map_err(|missing| {
         format!(
             "CAUSAL_COMPLETENESS_REJECTED ({} missing Decision-Why fields — nothing was written to Strata; pass `decision_why` with `root_cause`, `invariant`, `rejected_alternatives`, and `verification` or embed a `[DECISION-WHY]` block): {}",
             missing.len(),
@@ -236,8 +191,73 @@ fn require_codebase_decision_why(
     })
 }
 
-#[allow(clippy::unused_async, reason = "async tool sub-handler signature")]
-async fn execute_remember_pattern(
+fn append_bullet_section(out: &mut String, heading: &str, items: Option<&[String]>) {
+    if let Some(list) = items
+        && !list.is_empty()
+    {
+        let _ = writeln!(out, "\n\n## {heading}:");
+        for item in list {
+            let _ = writeln!(out, "- {item}");
+        }
+    }
+}
+
+fn ingest_code_memory(
+    storage: &Arc<Storage>,
+    cognitive: &Arc<Mutex<CognitiveEngine>>,
+    args: &CodebaseArgs,
+    node_type: &str,
+    base_tags: &[&str],
+    raw_content: &str,
+) -> Result<(String, Value), String> {
+    let dw = require_codebase_decision_why(args, raw_content)?;
+    let content = dw.embed_into_content(raw_content);
+
+    let mut tags: Vec<String> = base_tags.iter().map(|s| (*s).to_string()).collect();
+    if let Some(ref codebase) = args.codebase {
+        tags.push(format!("codebase:{codebase}"));
+    }
+    for extra in dw.index_tags() {
+        if !tags.contains(&extra) {
+            tags.push(extra);
+        }
+    }
+
+    let scope = args.scope.as_deref().unwrap_or("user");
+    let node = storage
+        .ingest_in_scope(
+            IngestInput {
+                content,
+                node_type: node_type.to_string(),
+                source: args.codebase.clone(),
+                sentiment_score: 0.0,
+                sentiment_magnitude: 0.0,
+                tags,
+                valid_from: None,
+                valid_until: None,
+                validity_inferred: false,
+                source_envelope: None,
+            },
+            scope,
+        )
+        .map_err(|e| e.to_string())?;
+    let node_id = node.id;
+
+    if scope.trim() == "user"
+        && let Ok(cog) = cognitive.try_lock()
+    {
+        cog.cross_project.record_project_memory(
+            &node_id,
+            args.codebase.as_deref().unwrap_or("default"),
+            None,
+        );
+    }
+
+    let anchors = capture_and_record(storage, &node_id, args);
+    Ok((node_id, anchors))
+}
+
+fn execute_remember_pattern(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
     args: &CodebaseArgs,
@@ -250,84 +270,33 @@ async fn execute_remember_pattern(
         .description
         .as_ref()
         .ok_or("'description' is required for remember_pattern action")?;
-
     if name.trim().is_empty() {
         return Err("Pattern name cannot be empty".to_string());
     }
 
-    // Build content with structured format
     let mut content = format!("# Code Pattern: {name}\n\n{description}");
+    append_bullet_section(&mut content, "Files", args.files.as_deref());
 
-    if let Some(ref files) = args.files
-        && !files.is_empty()
-    {
-        content.push_str("\n\n## Files:\n");
-        for f in files {
-            let _ = writeln!(content, "- {f}");
-        }
-    }
+    let (node_id, anchors) = ingest_code_memory(
+        storage,
+        cognitive,
+        args,
+        "pattern",
+        &["pattern", "codebase"],
+        &content,
+    )?;
 
-    // Build tags
-
-    let dw = require_codebase_decision_why(args, &content)?;
-    let content = dw.embed_into_content(&content);
-
-    let mut tags = vec!["pattern".to_string(), "codebase".to_string()];
-    if let Some(ref codebase) = args.codebase {
-        tags.push(format!("codebase:{codebase}"));
-    }
-    for extra in dw.index_tags() {
-        if !tags.contains(&extra) {
-            tags.push(extra);
-        }
-    }
-
-    let input = IngestInput {
-        content,
-        node_type: "pattern".to_string(),
-        source: args.codebase.clone(),
-        sentiment_score: 0.0,
-        sentiment_magnitude: 0.0,
-        tags,
-        valid_from: None,
-        valid_until: None,
-        validity_inferred: false,
-        source_envelope: None,
-    };
-
-    let node = storage
-        .ingest_in_scope(input, args.scope.as_deref().unwrap_or("user"))
-        .map_err(|e| e.to_string())?;
-    let node_id = node.id;
-
-    // ====================================================================
-    // COGNITIVE: Cross-project pattern recording
-    // ====================================================================
-    if args.scope.as_deref().unwrap_or("user").trim() == "user"
-        && let Ok(cog) = cognitive.try_lock()
-    {
-        let codebase_name = args.codebase.as_deref().unwrap_or("default");
-        cog.cross_project
-            .record_project_memory(&node_id, codebase_name, None);
-    }
-
-    // Anchor the memory to the code it describes so it can later be checked
-    // instead of being served with unearned confidence.
-    let anchors = capture_and_record(storage, &node_id, args);
-
-    Ok(serde_json::json!({
+    Ok(json!({
         "action": "remember_pattern",
         "success": true,
         "nodeId": node_id,
         "patternName": name,
         "anchors": anchors,
-        "message": format!("Pattern '{}' remembered successfully", name),
+        "message": format!("Pattern '{name}' remembered successfully"),
     }))
 }
 
-/// Remember an architectural decision
-#[allow(clippy::unused_async, reason = "async tool sub-handler signature")]
-async fn execute_remember_decision(
+fn execute_remember_decision(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
     args: &CodebaseArgs,
@@ -340,7 +309,6 @@ async fn execute_remember_decision(
         .rationale
         .as_ref()
         .ok_or("'rationale' is required for remember_decision action")?;
-
     if decision.trim().is_empty() {
         return Err("Decision cannot be empty".to_string());
     }
@@ -348,82 +316,28 @@ async fn execute_remember_decision(
         return Err("Rationale cannot be empty".to_string());
     }
 
-    // Build content with structured format (ADR-like)
-    let mut content = format!(
-        "# Decision: {}\n\n## Context\n\n{}\n\n## Decision\n\n{}",
-        &decision[..decision.floor_char_boundary(50)],
-        rationale,
-        decision
+    let title = decision
+        .get(..decision.floor_char_boundary(50))
+        .unwrap_or(decision);
+    let mut content =
+        format!("# Decision: {title}\n\n## Context\n\n{rationale}\n\n## Decision\n\n{decision}");
+    append_bullet_section(
+        &mut content,
+        "Alternatives Considered",
+        args.alternatives.as_deref(),
     );
+    append_bullet_section(&mut content, "Affected Files", args.files.as_deref());
 
-    if let Some(ref alternatives) = args.alternatives
-        && !alternatives.is_empty()
-    {
-        content.push_str("\n\n## Alternatives Considered:\n");
-        for alt in alternatives {
-            let _ = writeln!(content, "- {alt}");
-        }
-    }
+    let (node_id, anchors) = ingest_code_memory(
+        storage,
+        cognitive,
+        args,
+        "decision",
+        &["decision", "architecture", "codebase"],
+        &content,
+    )?;
 
-    if let Some(ref files) = args.files
-        && !files.is_empty()
-    {
-        content.push_str("\n\n## Affected Files:\n");
-        for f in files {
-            let _ = writeln!(content, "- {f}");
-        }
-    }
-
-    // Build tags
-    let dw = require_codebase_decision_why(args, &content)?;
-    let content = dw.embed_into_content(&content);
-
-    let mut tags = vec![
-        "decision".to_string(),
-        "architecture".to_string(),
-        "codebase".to_string(),
-    ];
-    if let Some(ref codebase) = args.codebase {
-        tags.push(format!("codebase:{codebase}"));
-    }
-    for extra in dw.index_tags() {
-        if !tags.contains(&extra) {
-            tags.push(extra);
-        }
-    }
-
-    let input = IngestInput {
-        content,
-        node_type: "decision".to_string(),
-        source: args.codebase.clone(),
-        sentiment_score: 0.0,
-        sentiment_magnitude: 0.0,
-        tags,
-        valid_from: None,
-        valid_until: None,
-        validity_inferred: false,
-        source_envelope: None,
-    };
-
-    let node = storage
-        .ingest_in_scope(input, args.scope.as_deref().unwrap_or("user"))
-        .map_err(|e| e.to_string())?;
-    let node_id = node.id;
-
-    // ====================================================================
-    // COGNITIVE: Cross-project decision recording
-    // ====================================================================
-    if args.scope.as_deref().unwrap_or("user").trim() == "user"
-        && let Ok(cog) = cognitive.try_lock()
-    {
-        let codebase_name = args.codebase.as_deref().unwrap_or("default");
-        cog.cross_project
-            .record_project_memory(&node_id, codebase_name, None);
-    }
-
-    let anchors = capture_and_record(storage, &node_id, args);
-
-    Ok(serde_json::json!({
+    Ok(json!({
         "action": "remember_decision",
         "success": true,
         "nodeId": node_id,
@@ -432,22 +346,6 @@ async fn execute_remember_decision(
     }))
 }
 
-// ============================================================================
-// SOURCE ANCHORING
-// ============================================================================
-//
-// A code memory used to anchor to source by printing the caller's `files`
-// array into its markdown body. Nothing about that shape could answer the only
-// question that matters when the memory is served back months later: does the
-// code it describes still exist, and does it still say the same thing?
-//
-// Because nothing could answer it, a memory that had rotted came back with
-// exactly the same confidence as one that was still true. The fix is not to
-// delete rotted memories - the user values that memories are preserved - it is
-// to make rot *visible* at retrieval time.
-
-/// Turn the commits of a local checkout into anchored change records. Previews
-/// unless `dryRun=false`: the log is append-only, so a bulk write is opt-in.
 async fn execute_ingest_repo(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<Value, String> {
     let repo_path = explicit_repo_root(args).ok_or(
         "ingest_repo requires an explicit `repoPath` pointing at the checkout to read; it does not fall back to the server working directory.",
@@ -474,7 +372,6 @@ async fn execute_ingest_repo(storage: &Arc<Storage>, args: &CodebaseArgs) -> Res
     .await
 }
 
-/// Explicit opt-in only: changed source is not automatically accepted as evidence.
 fn execute_reanchor(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<Value, String> {
     let id = args
         .memory_id
@@ -513,21 +410,17 @@ fn execute_reanchor(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<Value
     let count = storage
         .replace_code_anchors(id, scope, &anchors)
         .map_err(|e| e.to_string())?;
-    Ok(
-        serde_json::json!({"action":"reanchor","nodeId":id,"scope":scope,"anchorsReplaced":count,
-        "hashVersion":"v2","claimVerified":false,"memoryContentChanged":false}),
-    )
+    Ok(json!({
+        "action": "reanchor",
+        "nodeId": id,
+        "scope": scope,
+        "anchorsReplaced": count,
+        "hashVersion": "v2",
+        "claimVerified": false,
+        "memoryContentChanged": false,
+    }))
 }
 
-/// Resolve the repository root used to interpret anchor paths.
-fn resolve_repo_root(args: &CodebaseArgs) -> Option<PathBuf> {
-    match args.repo_path.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(PathBuf::from(raw.trim())),
-        _ => std::env::current_dir().ok(),
-    }
-}
-
-/// The checkout named by the caller, if any. Blank values count as absent.
 fn explicit_repo_root(args: &CodebaseArgs) -> Option<PathBuf> {
     args.repo_path
         .as_deref()
@@ -536,59 +429,50 @@ fn explicit_repo_root(args: &CodebaseArgs) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Collect anchor drafts from both input shapes: the structured `anchors`
-/// array and the existing `files` array (which now also understands the
-/// compact `path#symbol` and `path:start-end` forms).
+fn resolve_repo_root(args: &CodebaseArgs) -> Option<PathBuf> {
+    explicit_repo_root(args).or_else(|| std::env::current_dir().ok())
+}
+
 fn collect_drafts(args: &CodebaseArgs) -> Vec<AnchorDraft> {
     let mut drafts: Vec<AnchorDraft> = Vec::new();
-
     if let Some(anchors) = args.anchors.as_ref() {
         for a in anchors {
-            if a.path.trim().is_empty() {
-                continue;
+            if !a.path.trim().is_empty() {
+                drafts.push(AnchorDraft {
+                    file_path: a.path.trim().to_string(),
+                    symbol: a.symbol.clone().filter(|s| !s.trim().is_empty()),
+                    symbol_kind: a.symbol_kind.clone(),
+                    start_line: a.start_line,
+                    end_line: a.end_line,
+                });
             }
-            drafts.push(AnchorDraft {
-                file_path: a.path.trim().to_string(),
-                symbol: a.symbol.clone().filter(|s| !s.trim().is_empty()),
-                symbol_kind: a.symbol_kind.clone(),
-                start_line: a.start_line,
-                end_line: a.end_line,
-            });
         }
     }
-
     if let Some(files) = args.files.as_ref() {
         for f in files {
-            if f.trim().is_empty() {
-                continue;
+            if !f.trim().is_empty() {
+                drafts.push(AnchorDraft::parse(f));
             }
-            drafts.push(AnchorDraft::parse(f));
         }
     }
-
     drafts.dedup_by(|a, b| {
         a.file_path == b.file_path && a.symbol == b.symbol && a.start_line == b.start_line
     });
     drafts
 }
 
-/// Capture and persist anchors for a freshly stored memory, and describe what
-/// was captured. Never fails the write: an anchor that could not be hashed is
-/// still recorded (and reported) as unverifiable, which is strictly more
-/// honest than recording nothing.
 fn capture_and_record(storage: &Arc<Storage>, node_id: &str, args: &CodebaseArgs) -> Value {
     let drafts = collect_drafts(args);
     if drafts.is_empty() {
-        return serde_json::json!({
+        return json!({
             "count": 0,
             "verifiable": 0,
             "items": [],
             "note": "No files were anchored, so this memory cannot self-check. Pass `files: [\"src/x.rs#my_symbol\"]` or `anchors` to make it verifiable.",
         });
     }
-
     let Some(repo_root) = resolve_repo_root(args) else {
-        return serde_json::json!({
+        return json!({
             "count": 0,
             "verifiable": 0,
             "items": [],
@@ -600,11 +484,10 @@ fn capture_and_record(storage: &Arc<Storage>, node_id: &str, args: &CodebaseArgs
         .iter()
         .map(|d| capture_anchor(node_id, &repo_root, d))
         .collect();
-
     let items: Vec<Value> = anchors
         .iter()
         .map(|a| {
-            serde_json::json!({
+            json!({
                 "path": a.file_path,
                 "symbol": a.symbol,
                 "startLine": a.start_line,
@@ -624,23 +507,19 @@ fn capture_and_record(storage: &Arc<Storage>, node_id: &str, args: &CodebaseArgs
     let verifiable = anchors.iter().filter(|a| a.is_verifiable()).count();
     let recorded = storage.record_code_anchors(&anchors);
 
-    let mut result = serde_json::json!({
+    let mut result = json!({
         "count": anchors.len(),
         "verifiable": verifiable,
         "items": items,
         "recorded": recorded.as_ref().map_or(0, |n| i64::try_from(*n).unwrap_or(i64::MAX)),
         "error": recorded.err().map(|e| e.to_string()),
     });
-    // Teach the convention at exactly the failure point: a bare `files` entry
-    // anchors the path but hashes nothing, so the memory can never be checked.
-    // The compact wire schema drops this tool's field prose, making this
-    // response the one place a first-time caller reliably learns `path#symbol`.
     if verifiable < anchors.len()
         && let Some(obj) = result.as_object_mut()
     {
         obj.insert(
             "note".to_string(),
-            serde_json::json!(format!(
+            json!(format!(
                 "{} of {} anchors are not content-verifiable (path-only, symbol not found, or unreadable file). Re-save with `files: [\"src/x.py#symbol\"]` or an explicit `path:start-end` span so this memory can be checked against the code later.",
                 anchors.len() - verifiable,
                 anchors.len()
@@ -650,15 +529,13 @@ fn capture_and_record(storage: &Arc<Storage>, node_id: &str, args: &CodebaseArgs
     result
 }
 
-/// Up to `limit` current items of `kind`, read scope by scope in the order
-/// given, each paired with the scope it came from.
 fn fetch_code_nodes(
     storage: &Arc<Storage>,
     kind: &str,
     codebase: Option<&str>,
     scopes: &[String],
     limit: i32,
-) -> Result<Vec<(String, vestige_core::KnowledgeNode)>, String> {
+) -> Result<Vec<(String, KnowledgeNode)>, String> {
     let cap = usize::try_from(limit).unwrap_or(0);
     let mut out = Vec::new();
     for scope in scopes {
@@ -672,12 +549,6 @@ fn fetch_code_nodes(
     Ok(out)
 }
 
-/// The note on an empty `get_context` answer, built from the scope listing.
-/// It says either that no scope holds any code memory for the codebase, or
-/// where its patterns and decisions are instead, and where its change records
-/// are: those are `event` memories, which `get_context` does not list, so
-/// without this an ingested repository reads as an empty one. `None` when
-/// there is nothing to point at.
 fn empty_answer_note(
     rows: &[ScopeCounts],
     scope: &str,
@@ -705,7 +576,6 @@ fn empty_answer_note(
             advice_elsewhere.join(", ")
         ));
     }
-    // Events are only counted for a named codebase, so `codebase` is set here.
     let with_events: Vec<&ScopeCounts> = rows.iter().filter(|row| row.events > 0).collect();
     if let Some(codebase) = codebase
         && !with_events.is_empty()
@@ -731,28 +601,19 @@ fn empty_answer_note(
     (!note.is_empty()).then(|| note.join(" "))
 }
 
-/// Get codebase context (patterns and decisions)
-///
-/// Reads one scope (`scope`, default `user`) or, with `allScopes`, every scope.
-/// It never goes quietly empty: the response always lists the scopes that hold
-/// matching code memories with their exact totals, and an empty answer for the
-/// requested scope says where the memories are instead.
-#[allow(clippy::unused_async, reason = "async tool sub-handler signature")]
-async fn execute_get_context(
+fn execute_get_context(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
     output_config: &OutputConfig,
     args: &CodebaseArgs,
 ) -> Result<Value, String> {
-    // Precedence: explicit MCP param > config limit > built-in default (10).
     let limit = output_config.resolve_limit(args.limit, 10).clamp(1, 50);
-
     let all_scopes = args.all_scopes.unwrap_or(false);
     let requested = args
         .scope
         .as_deref()
         .map(str::trim)
-        .filter(|scope| !scope.is_empty());
+        .filter(|s| !s.is_empty());
     if all_scopes && requested.is_some() {
         return Err("pass either scope or allScopes=true, not both".into());
     }
@@ -770,6 +631,24 @@ async fn execute_get_context(
         vec![scope.to_string()]
     };
 
+    let format_items = |rows: &[(String, KnowledgeNode)]| -> Vec<Value> {
+        let mut out: Vec<Value> = rows
+            .iter()
+            .map(|(item_scope, n)| {
+                json!({
+                    "id": n.id,
+                    "scope": item_scope,
+                    "content": n.content,
+                    "tags": n.tags,
+                    "retentionStrength": n.retention_strength,
+                    "createdAt": n.created_at.to_rfc3339(),
+                })
+            })
+            .collect();
+        apply_output_masks(&mut out, output_config);
+        out
+    };
+
     let patterns = fetch_code_nodes(
         storage,
         "pattern",
@@ -785,59 +664,29 @@ async fn execute_get_context(
         limit,
     )?;
 
-    let format_items = |rows: &[(String, vestige_core::KnowledgeNode)]| -> Vec<Value> {
-        rows.iter()
-            .map(|(item_scope, n)| {
-                serde_json::json!({
-                    "id": n.id,
-                    "scope": item_scope,
-                    "content": n.content,
-                    "tags": n.tags,
-                    "retentionStrength": n.retention_strength,
-                    "createdAt": n.created_at.to_rfc3339(),
-                })
-            })
-            .collect()
-    };
-    let mut formatted_patterns = format_items(&patterns);
-    apply_output_masks(&mut formatted_patterns, output_config);
-    let mut formatted_decisions = format_items(&decisions);
-    apply_output_masks(&mut formatted_decisions, output_config);
+    let mut items = format_items(&patterns);
+    let pattern_count = items.len();
+    items.extend(format_items(&decisions));
 
-    // ====================================================================
-    // COGNITIVE: Cross-project knowledge discovery
-    // ====================================================================
     let mut universal_patterns = Vec::new();
     if let Some(codebase_name) = &args.codebase
         && (all_scopes || scope == "user")
         && let Ok(cog) = cognitive.try_lock()
     {
-        let context = vestige_core::advanced::cross_project::ProjectContext {
+        let context = ProjectContext {
             path: None,
             name: Some(codebase_name.clone()),
             languages: Vec::new(),
             frameworks: Vec::new(),
-            file_types: std::collections::HashSet::new(),
+            file_types: HashSet::new(),
             dependencies: Vec::new(),
             structure: Vec::new(),
         };
-        let applicable = cog.cross_project.detect_applicable(&context);
-        for knowledge in applicable {
-            universal_patterns.push(serde_json::json!({
-                "pattern": format!("{:?}", knowledge),
-            }));
+        for knowledge in cog.cross_project.detect_applicable(&context) {
+            universal_patterns.push(json!({"pattern": format!("{knowledge:?}")}));
         }
     }
 
-    // ====================================================================
-    // STALENESS: a code memory that no longer matches its source must be
-    // VISIBLY wrong here, not silently wrong. Nothing is deleted or rewritten
-    // - the memory is returned exactly as the user saved it, with the verdict
-    // attached so it cannot be read without being seen.
-    // ====================================================================
-    let mut items = formatted_patterns;
-    let pattern_count = items.len();
-    items.extend(formatted_decisions);
     let verification = code_context::annotate(
         storage,
         &mut items,
@@ -846,37 +695,35 @@ async fn execute_get_context(
     )?;
     let stale_ids: Vec<String> = items
         .iter()
-        .filter(|v| v["stale"] == true)
-        .filter_map(|v| v["id"].as_str().map(str::to_owned))
+        .filter(|v| v.get("stale").and_then(Value::as_bool) == Some(true))
+        .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
     let formatted_decisions = items.split_off(pattern_count);
     let formatted_patterns = items;
 
-    // Where code memories live, and an honest account of an empty answer.
     let in_view = |row: &ScopeCounts| all_scopes || row.scope == scope;
+    let is_empty = formatted_patterns.is_empty() && formatted_decisions.is_empty();
     let (scopes_json, total_patterns, total_decisions, note) = match &known {
         Ok(rows) => {
             let listed: Vec<Value> = rows
                 .iter()
                 .map(|row| {
-                    let mut listed = row.json();
-                    if let Some(obj) = listed.as_object_mut() {
+                    let mut entry = row.json();
+                    if let Some(obj) = entry.as_object_mut() {
                         obj.insert(
                             "requested".to_string(),
-                            serde_json::json!(!all_scopes && row.scope == scope),
+                            json!(!all_scopes && row.scope == scope),
                         );
                     }
-                    listed
+                    entry
                 })
                 .collect();
             let total_patterns: usize = rows.iter().filter(|r| in_view(r)).map(|r| r.patterns).sum();
             let total_decisions: usize =
                 rows.iter().filter(|r| in_view(r)).map(|r| r.decisions).sum();
-            let note = if formatted_patterns.is_empty() && formatted_decisions.is_empty() {
-                empty_answer_note(rows, scope, all_scopes, args.codebase.as_deref())
-            } else {
-                None
-            };
+            let note = is_empty
+                .then(|| empty_answer_note(rows, scope, all_scopes, args.codebase.as_deref()))
+                .flatten();
             (
                 Value::Array(listed),
                 Some(total_patterns),
@@ -885,10 +732,10 @@ async fn execute_get_context(
             )
         }
         Err(reason) => (
-            serde_json::json!({"status": "unavailable", "reason": reason}),
+            json!({"status": "unavailable", "reason": reason}),
             None,
             None,
-            (formatted_patterns.is_empty() && formatted_decisions.is_empty()).then(|| {
+            is_empty.then(|| {
                 format!(
                     "No code memories found in scope '{scope}'; other scopes could not be listed on this backend."
                 )
@@ -896,9 +743,9 @@ async fn execute_get_context(
         ),
     };
 
-    Ok(serde_json::json!({
+    Ok(json!({
         "action": "get_context",
-        "scope": if all_scopes { Value::Null } else { serde_json::json!(scope) },
+        "scope": if all_scopes { Value::Null } else { json!(scope) },
         "allScopes": all_scopes,
         "codebase": args.codebase,
         "profile": output_config.profile.as_str(),
@@ -920,14 +767,7 @@ async fn execute_get_context(
     }))
 }
 
-/// Re-check every anchored code memory against the working tree.
-///
-/// The user found their one dangerous code memory "by looking". This action is
-/// that same audit, done mechanically: it reports which memories still match
-/// their source, which have drifted, and which cannot be checked at all -
-/// without changing or removing any of them.
-#[allow(clippy::unused_async, reason = "async tool sub-handler signature")]
-async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<Value, String> {
+fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<Value, String> {
     let repo_root = explicit_repo_root(args).ok_or(
         "verify requires an explicit `repoPath` pointing at the checkout to verify against; it does not fall back to the server working directory.",
     )?;
@@ -936,19 +776,14 @@ async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<V
         .limit
         .unwrap_or(DEFAULT_VERIFY_LIMIT)
         .clamp(1, MAX_VERIFY_LIMIT);
-    // Scopes are stored trimmed, so the reads and the totals below agree on
-    // every backend.
     let scope = args.scope.as_deref().unwrap_or("user").trim();
     let codebase = args.codebase.as_deref();
-    // Naming a codebase also checks its change records (ingest_repo) and any
-    // other event recorded for it. Without one, `event` would mean every event
-    // in the scope, so it is not read.
     let kinds: &[&str] = if codebase.is_some() {
         &["pattern", "decision", "event"]
     } else {
         &["pattern", "decision"]
     };
-    let mut nodes: Vec<vestige_core::KnowledgeNode> = Vec::new();
+    let mut nodes: Vec<KnowledgeNode> = Vec::new();
     for kind in kinds {
         nodes.extend(code_context::current_nodes(
             storage, kind, codebase, scope, limit,
@@ -958,20 +793,15 @@ async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<V
     let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
     let verified = verify_nodes(storage, &repo_root, &node_ids)?;
 
-    let mut checked_by_type: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
+    let mut checked_by_type: BTreeMap<String, usize> = BTreeMap::new();
     for node in &nodes {
         *checked_by_type.entry(node.node_type.clone()).or_default() += 1;
     }
 
-    // `limit` applies per type, so a sweep that stopped short must say how
-    // many it left out instead of reading as the whole scope.
     let held = code_scopes(storage, codebase)?;
     let in_scope = held.iter().find(|row| row.scope == scope);
-    let mut total_by_type: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
-    let mut unchecked_by_type: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
+    let mut total_by_type: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unchecked_by_type: BTreeMap<String, usize> = BTreeMap::new();
     for kind in kinds {
         let total = in_scope.map_or(0, |row| match *kind {
             "pattern" => row.patterns,
@@ -980,19 +810,15 @@ async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<V
         });
         let checked = checked_by_type.get(*kind).copied().unwrap_or(0);
         if total > checked {
-            unchecked_by_type.insert(kind.to_string(), total - checked);
+            unchecked_by_type.insert((*kind).to_string(), total - checked);
         }
-        total_by_type.insert(kind.to_string(), total);
+        total_by_type.insert((*kind).to_string(), total);
     }
     let unchecked: usize = unchecked_by_type.values().sum();
 
     let mut stale = Vec::new();
     let mut fresh = 0usize;
     let mut unanchored: Vec<(String, f64)> = Vec::new();
-    // Every anchored verdict in this sweep is one observation about the
-    // capture-to-rot lag distribution (Brookmeyer & Gail backcalculation:
-    // rot is only ever OBSERVED at verification time). Fresh verdicts are
-    // right-censored; stale verdicts are events.
     let mut staleness_observations = Vec::new();
     let now = chrono::Utc::now();
 
@@ -1001,16 +827,14 @@ async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<V
             clippy::cast_precision_loss,
             reason = "age in seconds fits within f64 52-bit mantissa"
         )]
-        let age_days = (now - node.created_at).num_seconds() as f64 / 86400.0;
+        let age_days = (now - node.created_at).num_seconds() as f64 / 86_400.0;
         match verified.get(&node.id) {
             Some((status, verdicts)) if status.is_stale() => {
-                staleness_observations.push(
-                    vestige_core::codebase::staleness::StalenessObservation {
-                        age_days,
-                        drifted: true,
-                    },
-                );
-                stale.push(serde_json::json!({
+                staleness_observations.push(StalenessObservation {
+                    age_days,
+                    drifted: true,
+                });
+                stale.push(json!({
                     "id": node.id,
                     "nodeType": node.node_type,
                     "status": status.as_str(),
@@ -1019,42 +843,36 @@ async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<V
                 }));
             }
             Some((status, _)) if status.is_fresh() => {
-                staleness_observations.push(
-                    vestige_core::codebase::staleness::StalenessObservation {
-                        age_days,
-                        drifted: false,
-                    },
-                );
+                staleness_observations.push(StalenessObservation {
+                    age_days,
+                    drifted: false,
+                });
                 fresh += 1;
             }
             _ => unanchored.push((node.id.clone(), age_days)),
         }
     }
 
-    // Predict for the memories verification cannot reach. The predictor
-    // refuses to fit without enough evidence, and a prediction is a
-    // probability shown next to the memory, never an action taken on it.
-    let predictor =
-        vestige_core::codebase::staleness::StalenessPredictor::fit(&staleness_observations);
+    let predictor = StalenessPredictor::fit(&staleness_observations);
     let unverifiable_memories: Vec<Value> = unanchored
         .iter()
         .map(|(id, age_days)| match &predictor {
-            Some(fitted) => serde_json::json!({
+            Some(fitted) => json!({
                 "id": id,
                 "predictedStaleProbability":
                     (fitted.predict_stale_probability(*age_days) * 1000.0).round() / 1000.0,
             }),
-            None => serde_json::json!({ "id": id }),
+            None => json!({"id": id}),
         })
         .collect();
     let staleness_prediction = match &predictor {
-        Some(fitted) => serde_json::json!({
+        Some(fitted) => json!({
             "fitted": true,
             "driftEventsObserved": fitted.events(),
             "verificationsObserved": fitted.observations(),
             "basis": "Kaplan-Meier over this sweep's anchored verdicts (stale = event, fresh = censored)",
         }),
-        None => serde_json::json!({
+        None => json!({
             "fitted": false,
             "reason": "insufficient verification history: predictions need at least 12 anchored verdicts including 4 observed drift events",
         }),
@@ -1079,7 +897,7 @@ async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<V
         );
     }
 
-    Ok(serde_json::json!({
+    Ok(json!({
         "action": "verify",
         "codebase": args.codebase,
         "repoPath": repo_root.display().to_string(),
@@ -1097,10 +915,3 @@ async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<V
         "message": message,
     }))
 }
-
-// The anchor contract on a Strata log, the backend the shipped binary boots.
-// Anchors are admitted through the gate and replayed from the log, so every
-// verdict here must also survive a reopen.
-
-// The schema states each action's defaults and caps. Checked against the
-// constants that enforce them, on every feature set.

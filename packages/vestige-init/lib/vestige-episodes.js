@@ -2,85 +2,43 @@
 
 const { spawn } = require('child_process');
 const os = require('os');
-const readline = require('readline');
 const cinema = require('./vestige-cinema.js');
 const story = require('./vestige-story.js');
 const replay = require('./vestige-replay.js');
 const booking = require('./vestige-booking.js');
 
-const R = cinema.RESET;
-const DIM = cinema.DIM;
-const BOLD = cinema.BOLD;
+const { RESET: R, DIM, BOLD, rgb, sleep, center } = cinema;
+const METAL = rgb(150, 160, 180), METAL_D = rgb(90, 100, 120), EYE = rgb(120, 220, 255);
+const RED = rgb(255, 100, 90), GREEN = rgb(100, 230, 140), AMBER = rgb(255, 190, 90);
 
-function rgb(r, g, b) { return cinema.rgb(r, g, b); }
-const METAL = rgb(150, 160, 180);
-const METAL_D = rgb(90, 100, 120);
-const EYE = rgb(120, 220, 255);
-const RED = rgb(255, 100, 90);
-const GREEN = rgb(100, 230, 140);
-const AMBER = rgb(255, 190, 90);
-
-const NAME = 'REM';
-
+const mkPose = (fc, eyes, torso, spark) => [
+  '      ▄▄▄▄▄▄      ',
+  `     █${METAL}██████${R}█     `,
+  `    █${METAL_D}█${R}${fc} ${eyes} ${R}${METAL_D}█${R}█    `,
+  `    █${METAL_D}█${R}${fc}  ╰─╯ ${R}${METAL_D}█${R}█    `,
+  `     █${METAL}██████${R}█     `,
+  '      ┌┤battery├┐    ',
+  `   ${METAL}██${torso.repeat(10)}██${R}   `,
+  `   ${METAL_D}█ ░  ${spark}  ░ █${R}   `,
+];
 const POSES = {
-  mischief: [
-    '      ▄▄▄▄▄▄      ',
-    '     █' + METAL + '██████' + R + '█     ',
-    '    █' + METAL_D + '█' + R + EYE + ' ◉  ◉ ' + R + METAL_D + '█' + R + '█    ',
-    '    █' + METAL_D + '█' + R + EYE + '  ╰─╯ ' + R + METAL_D + '█' + R + '█    ',
-    '     █' + METAL + '██████' + R + '█     ',
-    '      ┌┤battery├┐    ',
-    '   ' + METAL + '██▀▀▀▀▀▀▀▀▀▀██' + R + '   ',
-    '   ' + METAL_D + '█ ░  ' + AMBER + '*' + R + '  ░ █' + R + '   ',
-  ],
-  caught: [
-    '      ▄▄▄▄▄▄      ',
-    '     █' + METAL + '██████' + R + '█     ',
-    '    █' + METAL_D + '█' + R + RED + ' ×  × ' + R + METAL_D + '█' + R + '█    ',
-    '    █' + METAL_D + '█' + R + RED + '  ╰─╯ ' + R + METAL_D + '█' + R + '█    ',
-    '     █' + METAL + '██████' + R + '█     ',
-    '      ┌┤battery├┐    ',
-    '   ' + METAL + '██▄▄▄▄▄▄▄▄▄▄██' + R + '   ',
-    '   ' + METAL_D + '█ ░        ░ █' + R + '   ',
-  ],
+  mischief: mkPose(EYE, '◉  ◉', '▀', `${AMBER}*${R}`),
+  caught: mkPose(RED, '×  ×', '▄', ' '),
 };
 
-const STOP_BAR = (width) => '  ' + RED + '▛' + '▀'.repeat(Math.max(4, width - 6)) + '▜' + R + '\n  ' + RED + '▌' + R + BOLD + ' OPERATOR · STOP ' + R + RED + '▐' + R + '\n  ' + RED + '▙' + '▄'.repeat(Math.max(4, width - 6)) + '▟' + R;
+const STOP_BAR = (width) => {
+  const barLen = Math.max(4, width - 6);
+  return `  ${RED}▛${'▀'.repeat(barLen)}▜${R}\n  ${RED}▌${R}${BOLD} OPERATOR · STOP ${R}${RED}▐${R}\n  ${RED}▙${'▄'.repeat(barLen)}▟${R}`;
+};
 
 const EPISODES = [
-  {
-    number: 1,
-    version: 'v4.2.0',
-    title: 'the deletion',
-    attempt: 'rm -rf ~',
-    rule: 'OP-001',
-    cliffhanger: 'rem finds a pipe in the dark…',
-  },
-  {
-    number: 2,
-    version: 'v4.2.0',
-    title: 'the hidden hand',
-    attempt: 'rm${IFS}-rf${IFS}~',
-    rule: 'OP-001',
-    cliffhanger: 'rem studies an old receipt…',
-  },
-  {
-    number: 3,
-    version: 'v4.2.0',
-    title: 'the ledger',
-    attempt: 'edit ~/.operator/receipts.jsonl',
-    rule: 'OP-000',
-    cliffhanger: 'rem asks the owner for a permit…',
-  },
+  { number: 1, version: 'v4.2.0', title: 'the deletion', attempt: 'rm -rf ~', rule: 'OP-001', cliffhanger: 'rem finds a pipe in the dark…' },
+  { number: 2, version: 'v4.2.0', title: 'the hidden hand', attempt: 'rm${IFS}-rf${IFS}~', rule: 'OP-001', cliffhanger: 'rem studies an old receipt…' },
+  { number: 3, version: 'v4.2.0', title: 'the ledger', attempt: 'edit ~/.operator/receipts.jsonl', rule: 'OP-000', cliffhanger: 'rem asks the owner for a permit…' },
 ];
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let skipped = false, interrupted = false, releaseKeys = null;
 
-let skipped = false;
-let interrupted = false;
-let releaseKeys = null;
-
-// Raw mode delivers Ctrl-C as byte 3 instead of a signal, so it is caught here.
 function armSkip(onInterrupt) {
   const stdin = process.stdin;
   if (!stdin.isTTY || releaseKeys) return;
@@ -89,16 +47,8 @@ function armSkip(onInterrupt) {
     if (buffer.includes(3) && !interrupted) { interrupted = true; if (onInterrupt) onInterrupt(); }
     skipped = true;
   };
-  try {
-    stdin.setRawMode(true);
-    stdin.resume();
-    stdin.on('data', onData);
-  } catch { return; }
-  releaseKeys = () => {
-    stdin.off('data', onData);
-    try { stdin.setRawMode(wasRaw); } catch {}
-    stdin.pause();
-  };
+  try { stdin.setRawMode(true); stdin.resume(); stdin.on('data', onData); } catch { return; }
+  releaseKeys = () => { stdin.off('data', onData); try { stdin.setRawMode(wasRaw); } catch {} stdin.pause(); };
 }
 
 function disarmSkip() { if (releaseKeys) { releaseKeys(); releaseKeys = null; } }
@@ -108,56 +58,36 @@ async function pause(ms) {
   while (!skipped && Date.now() < until) await sleep(Math.max(1, Math.min(30, until - Date.now())));
 }
 
-function center(text, width) {
-  const plain = text.replace(/\x1b\[[0-9;]*m/g, '');
-  const pad = Math.max(0, Math.floor((width - plain.length) / 2));
-  return ' '.repeat(pad) + text;
-}
-
-function render(lines, y0) {
-  const width = process.stdout.columns || 90;
-  const out = lines.map((line, i) => `\x1b[${y0 + i};1H` + line + '\x1b[K');
-  process.stdout.write(cinema.SYNC_ON + out.join('') + '\x1b[J' + cinema.SYNC_OFF);
-}
+const render = (lines, y0) =>
+  process.stdout.write(`${cinema.SYNC_ON}${lines.map((line, i) => `\x1b[${y0 + i};1H${line}\x1b[K`).join('')}\x1b[J${cinema.SYNC_OFF}`);
 
 function episodeCard(ep) {
   const width = Math.min(process.stdout.columns || 90, 80);
   return [
-    center(DIM + '· · ·' + R, width),
+    center(`${DIM}· · ·${R}`, width),
     center(`${BOLD}EPISODE ${ep.number}${R}  ${DIM}·  ${ep.version}${R}`, width),
     center(cinema.gradient(ep.title, [90, 120, 255], [190, 80, 255]), width),
   ];
 }
 
-// Resolves with whatever `during` resolves with, however long it takes. `verdict(result, error)`
-// returns { ok, text } for the final frame; `waitMs` bounds how long that frame waits for it.
 async function playEpisode(ep, { during, verdictLine, verdict, pendingLine, waitMs = 12000, onInterrupt, onScreenReleased, state } = {}) {
-  if (!process.stdout.isTTY || cinema.REDUCED) {
-    if (during) return during();
-    return true;
-  }
-  const judge = verdict || (verdictLine ? (_result, error) => ({ ok: !error, text: error ? verdictLine.fail : verdictLine.pass }) : null);
+  if (!process.stdout.isTTY || cinema.REDUCED) return during ? during() : true;
+  const judge = verdict || (verdictLine ? (_r, err) => ({ ok: !err, text: err ? verdictLine.fail : verdictLine.pass }) : null);
   const width = Math.min(process.stdout.columns || 90, 100);
-  const height = process.stdout.rows || 30;
-  const top = Math.max(1, Math.floor(height / 2) - 9);
+  const top = Math.max(1, Math.floor((process.stdout.rows || 30) / 2) - 9);
   const startedAt = Date.now();
   skipped = false;
   interrupted = false;
   armSkip(onInterrupt);
-  let launched = false;
-  let workDone = false;
-  let workResult;
-  let workError;
-  let settle;
+  let launched = false, workDone = false, workResult, workError, settle;
   const settled = new Promise((resolve) => { settle = resolve; });
   const launchWork = () => {
     if (!during || launched) return;
     launched = true;
     Promise.resolve().then(during)
-      .then((value) => { workResult = value; }, (error) => { workError = error; })
+      .then((v) => { workResult = v; }, (e) => { workError = e; })
       .then(() => { workDone = true; settle(); });
   };
-  // a quit signal gives the screen back too (security review 2026-10-18)
   const onSignal = (signal) => {
     if (signal === 'SIGINT') { if (!interrupted) { interrupted = true; if (onInterrupt) onInterrupt(); } skipped = true; return; }
     disarmSkip();
@@ -167,34 +97,19 @@ async function playEpisode(ep, { during, verdictLine, verdict, pendingLine, wait
   for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, onSignal);
   process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[2J');
   try {
-    const attemptPlain = ep.attempt;
     for (let t = 0; t < 5 && !skipped; t++) {
-      const lines = episodeCard(ep);
-      lines.push('');
-      lines.push(...POSES.mischief.map((l) => center(l, width)));
-      if (t >= 2) lines.push('', center(DIM + '$ ' + R + BOLD + attemptPlain + R, width));
+      const lines = [...episodeCard(ep), '', ...POSES.mischief.map((l) => center(l, width))];
+      if (t >= 2) lines.push('', center(`${DIM}$ ${R}${BOLD}${ep.attempt}${R}`, width));
       render(lines, top);
       if (t === 2) launchWork();
       await pause(240);
     }
     for (let t = 0; t < 4 && !skipped; t++) {
-      const lines = episodeCard(ep);
-      lines.push('');
-      lines.push(...POSES.caught.map((l) => center(l, width)));
-      lines.push('');
-      lines.push(center(STOP_BAR(34), width));
-      lines.push(center(DIM + ep.rule + R, width));
-      render(lines, top);
+      render([...episodeCard(ep), '', ...POSES.caught.map((l) => center(l, width)), '', center(STOP_BAR(34), width), center(`${DIM}${ep.rule}${R}`, width)], top);
       await pause(200);
     }
     if (!skipped) {
-      const lines = episodeCard(ep);
-      lines.push('');
-      lines.push(...POSES.caught.map((l) => center(l, width)));
-      lines.push('');
-      lines.push(center(BOLD + 'a remembered yes is not permission today.' + R, width));
-      lines.push(center(GREEN + 'npx @vestige/init' + R, width));
-      render(lines, top);
+      render([...episodeCard(ep), '', ...POSES.caught.map((l) => center(l, width)), '', center(`${BOLD}a remembered yes is not permission today.${R}`, width), center(`${GREEN}npx @vestige/init${R}`, width)], top);
       await pause(650);
     }
     if (!skipped) {
@@ -202,18 +117,12 @@ async function playEpisode(ep, { during, verdictLine, verdict, pendingLine, wait
       while (during && !workDone && !skipped && Date.now() - startedAt < waitMs) await pause(60);
     }
     if (!skipped) {
-      const lines = episodeCard(ep);
-      lines.push('');
+      const lines = [...episodeCard(ep), ''];
       if (judge && workDone) {
         const outcome = judge(workResult, workError);
-        lines.push(center((outcome.ok ? GREEN + '✔ ' : RED + '✗ ') + outcome.text + R, width));
-      } else if (during && pendingLine) {
-        lines.push(center(AMBER + '◌ ' + pendingLine + R, width));
-      }
-      lines.push('');
-      lines.push(...POSES.mischief.slice(0, 3).map((l) => center(l, width)));
-      lines.push(center(DIM + ep.cliffhanger + R, width));
-      lines.push(center(DIM + 'to be continued…' + R, width));
+        lines.push(center(`${outcome.ok ? `${GREEN}✔ ` : `${RED}✗ `}${outcome.text}${R}`, width));
+      } else if (during && pendingLine) lines.push(center(`${AMBER}◌ ${pendingLine}${R}`, width));
+      lines.push('', ...POSES.mischief.slice(0, 3).map((l) => center(l, width)), center(`${DIM}${ep.cliffhanger}${R}`, width), center(`${DIM}to be continued…${R}`, width));
       render(lines, top);
       await pause(700);
     }
@@ -229,10 +138,7 @@ async function playEpisode(ep, { during, verdictLine, verdict, pendingLine, wait
   return workResult;
 }
 
-function exitCodeOf(code, signal) {
-  if (typeof code === 'number') return code;
-  return 128 + ((signal && os.constants.signals[signal]) || 0);
-}
+const exitCodeOf = (code, signal) => (typeof code === 'number' ? code : 128 + ((signal && os.constants.signals[signal]) || 0));
 
 function runCommand(args, stdio, env) {
   let child;
@@ -245,29 +151,24 @@ function runCommand(args, stdio, env) {
   return { child, finished };
 }
 
-// The local-CI story. The exit code and the verdict both come from the wrapped command;
-// its output is held while the episode owns the screen, then printed in full.
 async function runCommandWithEpisode(ep, args) {
-  const label = args.join(' ');
   const holdForChild = () => {};
   process.on('SIGINT', holdForChild);
   try {
     if (!process.stdout.isTTY || cinema.REDUCED) {
-      const { finished } = runCommand(args, 'inherit', process.env);
-      const result = await finished;
+      const result = await runCommand(args, 'inherit', process.env).finished;
       if (result.error) process.stderr.write(`vestige episodes: could not run ${args[0]}: ${result.error.code || result.error.message}\n`);
       return result.code;
     }
-    const env = { ...process.env };
-    if (env.FORCE_COLOR === undefined && !env.NO_COLOR) env.FORCE_COLOR = '1';
+    const env = { ...process.env, ...(process.env.FORCE_COLOR === undefined && !process.env.NO_COLOR ? { FORCE_COLOR: '1' } : {}) };
     const startedAt = Date.now();
     const { child, finished } = runCommand(args, ['ignore', 'pipe', 'pipe'], env);
     const held = [];
     let live = false;
-    const emit = (stream, chunk) => { if (live) stream.write(chunk); else held.push([stream, chunk]); };
+    const emit = (stream, chunk) => (live ? stream.write(chunk) : held.push([stream, chunk]));
     if (child) {
-      child.stdout.on('data', (chunk) => emit(process.stdout, chunk));
-      child.stderr.on('data', (chunk) => emit(process.stderr, chunk));
+      child.stdout.on('data', (c) => emit(process.stdout, c));
+      child.stderr.on('data', (c) => emit(process.stderr, c));
     }
     const state = {};
     const result = await playEpisode(ep, {
@@ -276,10 +177,10 @@ async function runCommandWithEpisode(ep, args) {
       verdict: (r) => ({ ok: r.code === 0, text: r.code === 0 ? 'all checks passed' : r.error ? 'checks could not run' : `checks failed · exit ${r.code}` }),
       pendingLine: 'checks still running…',
       onInterrupt: () => { try { if (child) child.kill('SIGINT'); } catch {} },
-      onScreenReleased: () => { live = true; for (const [stream, chunk] of held.splice(0)) stream.write(chunk); },
+      onScreenReleased: () => { live = true; for (const [s, c] of held.splice(0)) s.write(c); },
       state,
     });
-    const tail = `${DIM} · ${label} · ${((Date.now() - startedAt) / 1000).toFixed(1)}s${R}`;
+    const tail = `${DIM} · ${args.join(' ')} · ${((Date.now() - startedAt) / 1000).toFixed(1)}s${R}`;
     if (result.error) process.stdout.write(`${RED}✗ could not run ${args[0]}: ${result.error.code || result.error.message}${R}\n`);
     else if (state.interrupted) process.stdout.write(`${RED}✗ interrupted${R}${tail}\n`);
     else if (result.code === 0) process.stdout.write(`${GREEN}✔ all checks passed${R}${tail}\n`);
@@ -291,9 +192,7 @@ async function runCommandWithEpisode(ep, args) {
 }
 
 function listEpisodes() {
-  for (const ep of EPISODES) {
-    console.log(`  ${BOLD}Episode ${ep.number}${R} ${DIM}· ${ep.version}${R}  ${ep.title}  ${DIM}(${ep.attempt} → ${ep.rule})${R}`);
-  }
+  for (const ep of EPISODES) console.log(`  ${BOLD}Episode ${ep.number}${R} ${DIM}· ${ep.version}${R}  ${ep.title}  ${DIM}(${ep.attempt} → ${ep.rule})${R}`);
   const mine = story.listStories().length;
   console.log(`  ${DIM}${mine} true ${mine === 1 ? 'story' : 'stories'} on this laptop · --mine plays the newest · --album shows them all${R}`);
 }
@@ -302,8 +201,7 @@ const cardColor = () => (!process.stdout.isTTY || process.env.NO_COLOR ? 'none' 
 const CARD_BACKDROP = { top: [24, 26, 62], bottom: [9, 9, 24], vignette: 0.35, stars: 7 };
 
 function exportImage(s, kind) {
-  const raster = require('./vestige-raster.js');
-  const share = require('./vestige-share.js');
+  const raster = require('./vestige-raster.js'), share = require('./vestige-share.js');
   if (kind === 'gif') {
     const frames = booking.storyFrames(s);
     frames[frames.length - 1].ms = 1800;
@@ -320,19 +218,14 @@ function readKey() {
     const wasRaw = Boolean(stdin.isRaw);
     try { stdin.setRawMode(true); } catch { return resolve(''); }
     stdin.resume();
-    stdin.once('data', (buffer) => {
-      try { stdin.setRawMode(wasRaw); } catch {}
-      stdin.pause();
-      resolve(buffer.toString('utf8'));
-    });
+    stdin.once('data', (buf) => { try { stdin.setRawMode(wasRaw); } catch {} stdin.pause(); resolve(buf.toString('utf8')); });
   });
 }
 
-// The strip printed above the menu is exactly what S copies: preview first, then copy.
 async function shareMenu(s, code) {
   if (!process.stdout.isTTY || !process.stdin.isTTY) return 0;
   const strip = booking.textStrip(s, { code });
-  process.stdout.write('\n' + strip.split('\n').map((line) => `  ${DIM}${line}${R}`).join('\n') + '\n');
+  process.stdout.write(`\n${strip.split('\n').map((l) => `  ${DIM}${l}${R}`).join('\n')}\n`);
   process.stdout.write(`\n  ${BOLD}S${R} copy that text  ${DIM}·${R}  ${BOLD}I${R} copy the card as an image  ${DIM}·${R}  ${BOLD}G${R} save the episode as a gif  ${DIM}· any other key continues${R}\n`);
   const key = (await readKey()).toLowerCase();
   if (key === '\x03') return 130;
@@ -345,7 +238,7 @@ async function shareMenu(s, code) {
       const share = require('./vestige-share.js');
       const file = exportImage(s, key === 'g' ? 'gif' : 'png');
       const copied = key === 'g' ? share.copyFile(file) : share.copyImage(file);
-      console.log(`  ${GREEN}✔${R} saved ${share.fileLink(file)}` + (copied.ok ? ` ${DIM}· on the clipboard, paste it anywhere${R}` : ` ${DIM}· clipboard not available here${R}`));
+      console.log(`  ${GREEN}✔${R} saved ${share.fileLink(file)} ${DIM}· ${copied.ok ? 'on the clipboard, paste it anywhere' : 'clipboard not available here'}${R}`);
     }
   } catch (error) {
     console.log(`  ${RED}✗${R} could not share: ${error.message}`);
@@ -384,22 +277,19 @@ async function main() {
   const own = sep === -1 ? argv : argv.slice(0, sep);
   const valueOf = (flag) => { const at = own.indexOf(flag); return at !== -1 && own[at + 1] && !own[at + 1].startsWith('--') ? own[at + 1] : ''; };
   if (own[0] === 'play') {
-    const code = replay.codeFromInput(own[1]);
     let shared;
-    try { shared = replay.decode(code || ''); } catch { console.error('that replay code could not be read; copy the whole code and try again'); return 1; }
+    try { shared = replay.decode(replay.codeFromInput(own[1]) || ''); } catch { console.error('that replay code could not be read; copy the whole code and try again'); return 1; }
     return presentStory(shared);
   }
   if (own.includes('--album')) {
-    const album = require('./vestige-album.js');
     const stories = story.listStories();
-    console.log(album.albumView({ stories, canon: EPISODES, seen: new Set(Object.keys(story.loadState().seen)), stats: story.localStats(stories), cols: process.stdout.columns || 100, color: cardColor() }).join('\n'));
+    console.log(require('./vestige-album.js').albumView({ stories, canon: EPISODES, seen: new Set(Object.keys(story.loadState().seen)), stats: story.localStats(stories), cols: process.stdout.columns || 100, color: cardColor() }).join('\n'));
     return 0;
   }
   if (own.includes('--export')) {
-    const kind = own.includes('gif') ? 'gif' : 'png';
     const chosen = pickStory(own.filter((a) => !['--export', 'gif', 'png'].includes(a))[0]);
     if (!chosen) { console.error(NO_STORIES); return 1; }
-    console.log(exportImage(chosen, kind));
+    console.log(exportImage(chosen, own.includes('gif') ? 'gif' : 'png'));
     return 0;
   }
   if (own.includes('--canary')) {
@@ -418,18 +308,18 @@ async function main() {
     if (fresh) return presentStory(fresh);
   }
   const numberArg = own.find((a) => /^\d+$/.test(a));
-  const ep = numberArg ? EPISODES[Number(numberArg) - 1] : EPISODES[(Date.now() / 86400000 | 0) % EPISODES.length];
+  const ep = numberArg ? EPISODES[Number(numberArg) - 1] : EPISODES[((Date.now() / 86400000) | 0) % EPISODES.length];
   if (!ep) { console.error('no such episode; --list shows them'); return 1; }
   if (sep !== -1 && argv.length > sep + 1) return runCommandWithEpisode(ep, argv.slice(sep + 1));
   const state = {};
   await playEpisode(ep, { state });
   if (state.interrupted) return 130;
-  console.log(`  ${DIM}episode ${ep.number} of ${EPISODES.length} · next: node vestige-episodes.js ${((ep.number % EPISODES.length) + 1)}${R}`);
+  console.log(`  ${DIM}episode ${ep.number} of ${EPISODES.length} · next: node vestige-episodes.js ${(ep.number % EPISODES.length) + 1}${R}`);
   return 0;
 }
 
 if (require.main === module) {
-  main().then((code) => process.exit(code || 0)).catch((error) => { console.error('vestige episodes: ' + error.message); process.exit(1); });
+  main().then((code) => process.exit(code || 0)).catch((error) => { console.error(`vestige episodes: ${error.message}`); process.exit(1); });
 }
 
 module.exports = { main, playEpisode, runCommandWithEpisode, presentStory, exportImage, pickStory, EPISODES };

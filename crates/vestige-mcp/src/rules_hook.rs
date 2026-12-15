@@ -1,76 +1,30 @@
-//! `vestige hook session-start`: rules that survive the compact.
-//!
-//! A Claude Code `SessionStart` command hook runs on `startup`, `resume`,
-//! `clear` and `compact`. This module turns its stdin payload into the hook's
-//! stdout: the decision and correction memories recorded under a few exact
-//! tags, each line carrying its memory id, as `additionalContext`.
-//!
-//! The tags are fixed by rule, never guessed from text:
-//!
-//! - `pinned`;
-//! - each line of an optional `.vestige-rules` file in `cwd` (or the
-//!   repository root), one exact tag per line, `#` for comments;
-//! - only when asked for (`--repo-tag`): the git repository name of the
-//!   payload's `cwd` (the `origin` remote's name, else the main checkout's
-//!   folder name, else the folder name), plus its lowercase spelling when
-//!   that differs. It is off by default because a store that tags every
-//!   memory with its project holds far more than rules under that tag.
-//!
-//! Each tag is resolved as an exact handle (`recall` `handle`): a memory is
-//! listed only when it carries that tag byte for byte. Nothing is searched,
-//! ranked by similarity or matched by words. The caller (the CLI) does the
-//! store access, through the running owner or the log directly; this module
-//! is pure apart from reading the repository's `.git` and `.vestige-rules`
-//! files.
-//!
-//! Fail open: a payload this module cannot use gives `None`, and the hook
-//! prints nothing and exits 0, so a broken store never blocks a session.
+//! `vestige hook session-start`: exact-tag rule injection across SessionStart and compaction boundaries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-/// The fixed tag every session gets, whatever the repository.
 pub const PINNED_TAG: &str = "pinned";
-
-/// The per-repository rules file: one exact tag per line.
 pub const RULES_FILE: &str = ".vestige-rules";
-
-/// Node types a session gets reminded of.
 pub const RULE_TYPES: [&str; 3] = ["rule", "decision", "correction"];
-
-/// Most tags read from a rules file.
-const MAX_FILE_TAGS: usize = 32;
-
-/// Longest tag accepted from a rules file, in bytes.
-const MAX_TAG_BYTES: usize = 200;
-
-/// Largest rules file read, in bytes.
-const MAX_RULES_FILE_BYTES: u64 = 16 * 1024;
-
-/// Longest memory content shown on one line, in characters.
-const MAX_LINE_CHARS: usize = 600;
-
-/// Defaults for the rendered context, bounded by the host `additionalContext` cap (10,000 chars)
-/// and overridable via `VESTIGE_RULES_MAX_ITEMS` / `VESTIGE_RULES_MAX_BYTES`.
 pub const DEFAULT_MAX_ITEMS: usize = 64;
 pub const DEFAULT_MAX_BYTES: usize = 9_600;
+pub const RULES_FILENAMES: [&str; 4] = ["CLAUDE.md", "AGENTS.md", "GEMINI.md", ".cursorrules"];
 
-/// What a `SessionStart` hook receives on stdin. Unknown fields are ignored.
+const MAX_FILE_TAGS: usize = 32;
+const MAX_TAG_BYTES: usize = 200;
+const MAX_RULES_FILE_BYTES: u64 = 16 * 1024;
+const MAX_LINE_CHARS: usize = 600;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStartInput {
     pub session_id: Option<String>,
     pub cwd: Option<PathBuf>,
-    /// `startup`, `resume`, `clear`, `compact` (or `fork`). `startup` when
-    /// the payload names none.
     pub source: String,
     pub hook_event_name: Option<String>,
 }
 
-/// Parse the hook payload. `None` when it is not a JSON object, or when it
-/// names an event other than `SessionStart` (the hook's output would be
-/// wrong for that event).
 pub fn parse_input(raw: &str) -> Option<SessionStartInput> {
     let value: Value = serde_json::from_str(raw.trim()).ok()?;
     let object = value.as_object()?;
@@ -97,9 +51,6 @@ pub fn parse_input(raw: &str) -> Option<SessionStartInput> {
     })
 }
 
-/// The exact tags a session in `cwd` is given, in order, without duplicates:
-/// the repository name and its lowercase spelling (only when `repo_tag` is
-/// set), `pinned`, then the rules file's tags.
 pub fn rule_tags(cwd: &Path, repo_tag: bool) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     let mut push = |tag: String| {
@@ -128,8 +79,6 @@ pub fn rule_tags(cwd: &Path, repo_tag: bool) -> Vec<String> {
     tags
 }
 
-/// Tags listed in a rules file: one per line, trimmed, `#` starts a comment
-/// line, blank lines skipped. A missing or unreadable file lists none.
 pub fn read_rules_file(path: &Path) -> Vec<String> {
     let Ok(meta) = std::fs::metadata(path) else {
         return Vec::new();
@@ -137,30 +86,21 @@ pub fn read_rules_file(path: &Path) -> Vec<String> {
     if !meta.is_file() || meta.len() > MAX_RULES_FILE_BYTES {
         return Vec::new();
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    parse_rules_text(&text)
+    std::fs::read_to_string(path).map_or_else(|_| Vec::new(), |text| parse_rules_text(&text))
 }
 
-/// [`read_rules_file`] on text already read.
 pub fn parse_rules_text(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter(|line| line.len() <= MAX_TAG_BYTES)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && line.len() <= MAX_TAG_BYTES)
         .map(str::to_string)
         .take(MAX_FILE_TAGS)
         .collect()
 }
 
-/// A git checkout found above a directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Checkout {
-    /// The working tree's root (the directory holding `.git`).
     toplevel: PathBuf,
-    /// The repository's common git directory (for a linked worktree, the
-    /// main checkout's `.git`).
     common_dir: Option<PathBuf>,
 }
 
@@ -183,8 +123,6 @@ fn find_checkout(cwd: &Path) -> Option<Checkout> {
     None
 }
 
-/// The common git directory of a linked worktree or submodule, from its
-/// `.git` file (`gitdir: <path>`) and that directory's `commondir` file.
 fn linked_common_dir(toplevel: &Path, dot_git_file: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(dot_git_file).ok()?;
     let gitdir = text
@@ -192,15 +130,12 @@ fn linked_common_dir(toplevel: &Path, dot_git_file: &Path) -> Option<PathBuf> {
         .find_map(|line| line.trim().strip_prefix("gitdir:"))?
         .trim();
     let gitdir = toplevel.join(gitdir);
-    match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(common) => Some(gitdir.join(common.trim())),
-        Err(_) => Some(gitdir),
-    }
+    Some(match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(common) => gitdir.join(common.trim()),
+        Err(_) => gitdir,
+    })
 }
 
-/// The repository's name: the `origin` remote's last path segment (without
-/// `.git`), else the main checkout's folder name, else the working tree's
-/// folder name; outside git, the folder name of `cwd`.
 fn repo_name(cwd: &Path, checkout: Option<&Checkout>) -> Option<String> {
     let Some(checkout) = checkout else {
         return folder_name(cwd);
@@ -219,7 +154,6 @@ fn repo_name(cwd: &Path, checkout: Option<&Checkout>) -> Option<String> {
     folder_name(&checkout.toplevel)
 }
 
-/// `a/b/../c` as `a/c`, without touching the filesystem.
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -242,7 +176,6 @@ fn folder_name(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The name in `[remote "origin"] url = ...` of a git config file.
 fn origin_name(config: &Path) -> Option<String> {
     let text = std::fs::read_to_string(config).ok()?;
     let mut in_origin = false;
@@ -271,19 +204,14 @@ fn origin_name(config: &Path) -> Option<String> {
     None
 }
 
-/// One memory a tag resolved to, as the `recall` handle payload gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleNode {
     pub id: String,
     pub node_type: String,
     pub content: String,
-    /// RFC 3339, when the recall payload carries it.
     pub created_at: Option<String>,
 }
 
-/// The memories an exact-tag `recall` returned. Only a `kind: "tag"` answer
-/// counts: an id or id-prefix match, an ambiguity or a miss gives nothing,
-/// because the hook asked for a tag.
 pub fn nodes_from_recall(value: &Value) -> Vec<RuleNode> {
     if value.get("kind").and_then(Value::as_str) != Some("tag") {
         return Vec::new();
@@ -321,24 +249,23 @@ fn is_uncompiled_auto_reflex_noise(node: &Value) -> bool {
     if node_type.eq_ignore_ascii_case("rule") {
         return false;
     }
-    let tags: Vec<String> = node
-        .get("tags")
-        .and_then(Value::as_array)
-        .map_or_default(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        });
-    if !tags.iter().any(|t| t == "auto-reflex-directive") {
-        return false;
-    }
-    if tags.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "writing-style" | "standing-rule" | "hard-constraint"
-        )
-    }) {
+    let tags: Vec<String> =
+        node.get("tags")
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
+    if !tags.iter().any(|t| t == "auto-reflex-directive")
+        || tags.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "writing-style" | "standing-rule" | "hard-constraint"
+            )
+        })
+    {
         return false;
     }
     let id = node.get("id").and_then(Value::as_str).unwrap_or("noise");
@@ -346,12 +273,11 @@ fn is_uncompiled_auto_reflex_noise(node: &Value) -> bool {
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let compiled =
-        vestige_hook::rules::compile_memory_to_rules(id, content, node_type, &tags, "user", 0);
-    compiled.is_empty() && !vestige_hook::rules::is_imperative_directive_prompt(content)
+    vestige_hook::rules::compile_memory_to_rules(id, content, node_type, &tags, "user", 0)
+        .is_empty()
+        && !vestige_hook::rules::is_imperative_directive_prompt(content)
 }
 
-/// Limits on the rendered context.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub max_items: usize,
@@ -360,30 +286,20 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        let max_items = std::env::var("VESTIGE_RULES_MAX_ITEMS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(DEFAULT_MAX_ITEMS);
-        let max_bytes = std::env::var("VESTIGE_RULES_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n >= 512)
-            .unwrap_or(DEFAULT_MAX_BYTES);
+        let env_usize = |name: &str, min: usize, fallback: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n >= min)
+                .unwrap_or(fallback)
+        };
         Self {
-            max_items,
-            max_bytes,
+            max_items: env_usize("VESTIGE_RULES_MAX_ITEMS", 1, DEFAULT_MAX_ITEMS),
+            max_bytes: env_usize("VESTIGE_RULES_MAX_BYTES", 512, DEFAULT_MAX_BYTES),
         }
     }
 }
 
-/// The context text for the resolved tags, or `None` when no decision or
-/// correction memory carries any of them.
-///
-/// `resolved` pairs each tag with the memories it resolved to. A memory
-/// under several tags is listed once, with each tag. Newest first: by
-/// `createdAt` when the payload carries it, then by id (Strata ids are
-/// `mem-<log sequence>`, so a later id is a later write).
 pub fn render_context(
     resolved: &[(String, Vec<RuleNode>)],
     source: &str,
@@ -439,23 +355,21 @@ pub fn render_context(
 
     let tags: Vec<&str> = resolved.iter().map(|(tag, _)| tag.as_str()).collect();
     let total = rules.len();
-    let header = format!(
+    let compact_note = if source == "compact" {
+        " The conversation was just compacted: these rules are restated from the log, \
+         whatever the summary kept."
+    } else {
+        ""
+    };
+    let mut text = format!(
         "Vestige rules for this session (source: {source}). These are the decision and \
          correction memories recorded under the exact tags [{}], newest first. They were \
          resolved by exact tag through recall(handle=...), not by search or similarity. \
          Each line starts with its memory id; recall(handle='<id>') returns the full memory \
-         and receipt(action='get', receipt_id='<id>') its receipt on the hash-chained log.{}",
+         and receipt(action='get', receipt_id='<id>') its receipt on the hash-chained log.{compact_note}",
         tags.join(", "),
-        if source == "compact" {
-            " The conversation was just compacted: these rules are restated from the log, \
-             whatever the summary kept."
-        } else {
-            ""
-        }
     );
-    // Room kept for the closing line that names what was left out.
     let reserve = 240;
-    let mut text = header;
     let mut shown = 0usize;
     for (node, matched) in &rules {
         if shown >= limits.max_items {
@@ -464,7 +378,6 @@ pub fn render_context(
         let line = rule_line(node, matched);
         if text.len() + 1 + line.len() + reserve > limits.max_bytes {
             if shown == 0 {
-                // Always show the newest rule, cut to what fits.
                 let room = limits.max_bytes.saturating_sub(text.len() + 1 + reserve);
                 let cut = cut_to_bytes(&line, room);
                 if !cut.is_empty() {
@@ -498,7 +411,7 @@ pub fn render_context(
 }
 
 fn rule_line(node: &RuleNode, matched: &[String]) -> String {
-    let content: String = node
+    let content = node
         .content
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -514,18 +427,15 @@ fn rule_line(node: &RuleNode, matched: &[String]) -> String {
         .created_at
         .as_deref()
         .and_then(|at| at.get(..10))
-        .map_or_default(|day| format!(", {day}"));
+        .map_or_else(String::new, |day| format!(", {day}"));
     format!(
-        "- {} [{}, tag {}{}] {}",
+        "- {} [{}, tag {}{date}] {content}",
         node.id,
         node.node_type,
         matched.join(" + "),
-        date,
-        content
     )
 }
 
-/// The longest prefix of `text` within `max` bytes, on a char boundary.
 fn cut_to_bytes(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -534,10 +444,9 @@ fn cut_to_bytes(text: &str, max: usize) -> String {
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].to_string()
+    text.get(..end).unwrap_or("").to_string()
 }
 
-/// The hook's stdout for `context`.
 pub fn hook_output(context: &str) -> Value {
     json!({
         "hookSpecificOutput": {
@@ -547,21 +456,12 @@ pub fn hook_output(context: &str) -> Value {
     })
 }
 
-/// Rules files one repository may carry. The project tool writes the same
-/// fenced block into each of them.
-pub const RULES_FILENAMES: [&str; 4] = ["CLAUDE.md", "AGENTS.md", "GEMINI.md", ".cursorrules"];
-
-/// Flags for a missing path or a command whose recorded runs failed.
-/// `failed` pairs a command line with the memory id that recorded the failure.
-/// A path that exists, and a command with no failure record, stay quiet.
 pub fn rules_file_flags(cwd: &Path, failed: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for name in RULES_FILENAMES {
-        let path = cwd.join(name);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        out.extend(flags_in(name, cwd, &text, failed));
+        if let Ok(text) = std::fs::read_to_string(cwd.join(name)) {
+            out.extend(flags_in(name, cwd, &text, failed));
+        }
     }
     out.sort();
     out.dedup();
@@ -569,8 +469,7 @@ pub fn rules_file_flags(cwd: &Path, failed: &[(String, String)]) -> Vec<String> 
 }
 
 fn flags_in(name: &str, cwd: &Path, text: &str, failed: &[(String, String)]) -> Vec<String> {
-    let mut failed_map: std::collections::HashMap<&str, &str> =
-        std::collections::HashMap::with_capacity(failed.len());
+    let mut failed_map: HashMap<&str, &str> = HashMap::with_capacity(failed.len());
     for (command, receipt) in failed {
         failed_map
             .entry(command.as_str())
@@ -585,10 +484,10 @@ fn flags_in(name: &str, cwd: &Path, text: &str, failed: &[(String, String)]) -> 
             continue;
         }
         if fenced {
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some(receipt) = failed_map.get(trimmed) {
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && let Some(receipt) = failed_map.get(trimmed)
+            {
                 out.push(format!(
                     "{name}:{} command `{trimmed}` failed, receipt `{receipt}`",
                     number + 1
@@ -620,25 +519,26 @@ fn backtick_tokens(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = line;
     while let Some(start) = rest.find('`') {
-        let after = &rest[start + 1..];
+        let Some(after) = rest.get(start + 1..) else {
+            break;
+        };
         let Some(end) = after.find('`') else {
             break;
         };
-        out.push(after[..end].to_string());
-        rest = &after[end + 1..];
+        if let Some(tok) = after.get(..end) {
+            out.push(tok.to_string());
+        }
+        rest = after.get(end + 1..).unwrap_or("");
     }
     out
 }
 
 fn path_token(token: &str) -> bool {
-    if token.is_empty()
-        || token.len() > 240
-        || token.contains([' ', '\t', ':', '*', '?', '`'])
-        || token.starts_with("http")
-        || token.starts_with("vst")
-        || token.starts_with('$')
-    {
-        return false;
-    }
-    token.contains('/') || token.contains('.')
+    !token.is_empty()
+        && token.len() <= 240
+        && !token.contains([' ', '\t', ':', '*', '?', '`'])
+        && !token.starts_with("http")
+        && !token.starts_with("vst")
+        && !token.starts_with('$')
+        && (token.contains('/') || token.contains('.'))
 }

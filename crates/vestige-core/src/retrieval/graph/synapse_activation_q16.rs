@@ -1,16 +1,10 @@
 //! SYNAPSE (Feb 2026) Spreading Activation + Lateral Inhibition over Turn-Entity Neighborhoods.
-//!
-//! Operates strictly in integer Q16.16 fixed-point arithmetic over a small set of candidate
-//! declarative turns (`<= 24`), reinforcing multi-facet supported turns and suppressing
-//! isolated high-degree generic hub turns without touching embeddings or `t_own`.
 
 use crate::retrieval::{DetHashMap, DetHashSet, Index};
 
 const Q16_ONE: u64 = 65_536;
 
-/// Propagate activation over a candidate turn subgraph (`cand_turns` = `(turn_idx, base_score_q16)`)
-/// using 2 integer steps of spreading activation with lateral inhibition (`deg > 6` hub damping)
-/// and habitual-aspect amplification. Returns `(turn_idx, activated_score_q16)` sorted descending.
+/// Propagate activation over a candidate turn subgraph (`cand_turns` = `(turn_idx, base_score_q16)`) using 2 integer steps of spreading activation with lateral inhibition (`deg > 6` hub damping) and habitual-aspect amplification.
 pub(in crate::retrieval) fn synapse_activate_speaker_turns_q16(
     ix: &Index,
     cand_turns: &[(usize, u64)],

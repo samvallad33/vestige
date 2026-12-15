@@ -1,91 +1,4 @@
-//! # `vestige prove`: the walk proposes, the test decides
-//!
-//! A causal walk returns leads: commits the failure memory reaches over
-//! recorded edges. A lead is not a cause. `prove` takes those leads and runs
-//! the user's own test on them, so the answer it prints is a tested one:
-//!
-//! 1. the causal walk from the failure memory (`--logged-write`), in
-//!    process, the same walk `vestige causal-walk --logged-write` prints;
-//! 2. a time gate: a lead committed after the failure was reported, or
-//!    outside `good..bad`, is dropped;
-//! 3. the protocol is frozen before any test runs: the test's sha256, the
-//!    two ends, the leads in order and the limits are hashed and saved as a
-//!    memory, so none of them can be chosen after seeing a result. Then the
-//!    test must pass on `--good` and fail on `--bad`;
-//! 4. a bisect over the leads, closest links first: the leads one recorded
-//!    link from the failure, oldest to newest, then the parent of the
-//!    earliest failing one. "fails, parent passes" is a tested boundary.
-//!    Leads two links away are added only when the closer ones do not hold
-//!    it, and `--max-candidates` caps the new test runs of the whole step;
-//! 5. stock `git bisect run` over the whole range as confirmation, reusing
-//!    every verdict already recorded, and a replay that counts how many
-//!    runs plain bisect needs;
-//! 6. why: the smallest set of the commit's changes that still fails on its
-//!    parent (Zeller's ddmin), the rest of the commit without that set
-//!    (must pass), and an undo on the bad ref (must pass);
-//! 7. with `--flaky`, a fixed number of runs with and without the commit.
-//!
-//! The result ends in a verdict card (see [`card`]): LEAD, BOUNDARY,
-//! CONFIRMED, ISOLATED, REVERSED, and REPEATED under `--flaky`, each with
-//! whether it holds and the run numbers that back it.
-//!
-//! Every test run is written twice: appended to a probe log in which each
-//! entry carries the sha256 of the one before it, and saved in the store as
-//! an `event` memory through the calls `vestige ingest` makes. The report
-//! file holds the whole chain and `vestige prove --check` re-verifies it.
-//!
-//! Two kinds of line are printed and they are labelled:
-//! `[recorded link]` is a lead from the walk, `[tested]` is a test run.
-//!
-//! The test follows `git bisect run`: exit 0 is good, 125 is "cannot test
-//! this commit", any other code up to 127 is bad. A run that cannot be
-//! started, runs past `--timeout` (it is killed with its process group) or
-//! dies of a signal or with a code above 127 gives no verdict: it counts as
-//! "cannot test". The test never sees the variables `git bisect run`
-//! exports (`GIT_DIR` and the like), in any phase.
-//!
-//! After the bisect the recorded verdicts are held against each other: a
-//! commit that tested bad before the named one, or good though it contains
-//! it, is listed as a contradiction, and CONFIRMED then does not hold.
-//!
-//! ## A bug that only shows some of the time
-//!
-//! `--flaky` replaces "one run, one verdict". The two ends are measured in
-//! batches until a one-sided Fisher exact test puts their difference beyond
-//! chance (p < 0.001); every commit is then judged by Wald's sequential
-//! test between the two measured failure rates, and a commit the test
-//! cannot decide within `--max-runs` counts as "cannot test". See [`stats`].
-//!
-//! A bad commit is judged against the exact 97.5% lower bound of the bad
-//! end's failure rate, not against the rate as measured: the measuring
-//! stops as soon as the ends differ, which favours a rate measured too
-//! high, and a test against that estimate calls a truly bad commit good
-//! about three times more often than `--alpha` allows. REPEATED then tests
-//! the named commit directly, with a fixed number of runs, and is the rung
-//! to read before trusting a `--flaky` result.
-//!
-//! ## What it touches
-//!
-//! The user's checkout, index, branches and bisect state are never
-//! touched. Tests run in a detached worktree under a scratch directory in
-//! the system temp directory; both are removed on every way out, error and
-//! Ctrl-C included (see [`git`]). The report and the undo patch are only
-//! ever created, never overwritten.
-//!
-//! ## Byte compatibility
-//!
-//! This is a port of the `walk-verify.py` reference tool and its reports
-//! are interchangeable with that tool's: either `check` verifies the
-//! other's report. The chain and protocol hashes are taken over Python's
-//! canonical JSON form (see [`json`]).
-//!
-//! ## One writer
-//!
-//! A CLI command that opens a Strata log is its only writer until it exits,
-//! so the processes `git bisect run` starts cannot write to the store. They
-//! run the test, hand the result back through a file, and this process
-//! saves the memory and extends the chain as each result arrives (see
-//! [`child`]).
+//! `vestige prove`: causal walk lead generation + deterministic git bisect & ddmin verification.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -194,8 +107,6 @@ pub struct ProveArgs {
 }
 
 /// `vestige prove`: `--check` needs no store, everything else does.
-/// `open_store` is the CLI's own way of opening the store it chose.
-/// Returns the process exit code.
 pub fn run<F>(args: &ProveArgs, open_store: F) -> anyhow::Result<i32>
 where
     F: FnOnce() -> anyhow::Result<(Arc<Storage>, PathBuf)>,

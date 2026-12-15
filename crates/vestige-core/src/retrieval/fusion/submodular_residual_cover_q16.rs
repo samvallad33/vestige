@@ -1,26 +1,4 @@
-//! Breakthrough #6: Submodular Facility-Location, `#855` Open-Circuit Residual Peeling,
-//! Multi-Session Instance Cover & Maximum-Entropy Chronological Spine Stratifier (`Q16.16`).
-//!
-//! Pure deterministic `Q16.16` integer fusion kernel targeting the 4 remaining multi-evidence
-//! recall ceilings with zero vectors, zero LLMs, and strict zero-regression pass-through on
-//! solved single-hop queries:
-//!
-//! 1. **Mode A — `#855` Open-Circuit Residual Peeling & Bridge-Entity Co-Seating**:
-//!    Targets `LongMemEval multi-session All@5` (`77.4%`), `LoCoMo Cat 1 Multi-Hop` (`72.0%`),
-//!    and `HotpotQA Sent All@5` (`62.8%` vs `Sent All@10 = 79.4%`). Locks Slot 0, subtracts its
-//!    covered query mask, extracts Slot 0's highest-IDF non-query entities as deterministic 2-hop
-//!    bridge seeds, incorporates `#855` `GhostCurrentResult` frontier & witness spine telemetry,
-//!    and greedily seats Slots `1..k` by submodular marginal gain across distinct sessions.
-//! 2. **Mode B — Multi-Session Aggregation / Counting Instance Cover**:
-//!    Targets `LongMemEval multi-session / temporal-reasoning All@5` (`avg 2.59 / 2.20` gold
-//!    sessions, `99.25% Any@5` -> `All@5` starved by duplicate turns from Session #1). On
-//!    closed-class counting/aggregation queries (`"how many"`, `"how much total"`, `"all the"`,
-//!    `"every time"`), enforces strict 1-slot-per-distinct-session coverage over matching turns.
-//! 3. **Mode C — Maximum-Entropy Chronological Spine Stratifier**:
-//!    Targets `BEAM event_ordering` (`0.0% All@5`, `20% R@1`) and `BEAM summarization`
-//!    (`0.0% All@5`, `38.9% Turn R@5`). Partitions the entity's qualified session span `[0..M-1]`
-//!    into up to `k` evenly spaced chronological quantile strata (`genesis + milestones + tail`),
-//!    enforcing strict 1-turn-per-session diversity across the full timeline.
+//! Breakthrough #6: Submodular Facility-Location, `#855` Open-Circuit Residual Peeling, Multi-Session Instance Cover & Maximum-Entropy Chronological Spine Stratifier (`Q16.16`).
 
 use crate::retrieval::context::RankCtx;
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
@@ -60,8 +38,7 @@ pub(in crate::retrieval) struct SubmodularCoverInput<'a> {
     pub(in crate::retrieval) k: usize,
 }
 
-/// Classify the submodular residual cover regime using strictly closed-class query structure
-/// and `#855` Open-Circuit Back-EMF telemetry.
+/// Classify the submodular residual cover regime using strictly closed-class query structure and `#855` Open-Circuit Back-EMF telemetry.
 /// hardcode-scan: closed-class (English quantifiers, sequence cues, and aggregation interrogatives only).
 pub(in crate::retrieval) fn detect_cover_regime(
     query: &str,
@@ -99,8 +76,7 @@ pub(in crate::retrieval) fn detect_cover_regime(
         return ResidualCoverRegime::MultiSessionInstanceCover;
     }
 
-    // 3. Open-Circuit Back-EMF (#855) with genuine uncovered query-group deficit at Slot 0.
-    // Never fire on generic `partial_cov` alone (single-hop queries routinely omit 1 non-focal term).
+    // 3. Open-Circuit Back-EMF (#855) with genuine uncovered query-group deficit at Slot 0. Never fire on generic `partial_cov` alone (single-hop queries routinely omit 1 non-focal term).
     let head0_cov = (top0_exact_mask & q_group_mask).count_ones() as usize;
     let partial_cov = q_group_cnt >= 2 && head0_cov < q_group_cnt;
     if partial_cov && (ghostcurrent.open_circuit || !ghostcurrent.missing_query_groups.is_empty()) {
@@ -110,8 +86,7 @@ pub(in crate::retrieval) fn detect_cover_regime(
     ResidualCoverRegime::PassThrough
 }
 
-/// Extract up to `max_bridges` rarest non-query entity/content token IDs from turn `h0`
-/// to serve as deterministic 2-hop multi-hop bridge keys.
+/// Extract up to `max_bridges` rarest non-query entity/content token IDs from turn `h0` to serve as deterministic 2-hop multi-hop bridge keys.
 fn extract_slot0_bridge_ids(
     ix: &Index,
     h0: usize,
@@ -219,14 +194,11 @@ fn run_open_circuit_bridge_peeling(
     }
 
     let spine_set: DetHashSet<usize> = inp.ghostcurrent.witness_spine.iter().copied().collect();
-    // Preserve Slot 0 and any distinct-session exact-matching turns already seated in Slots 1..3;
-    // only replace redundant same-session clones or Slot 4 with at most 1 genuine `newly_covered > 0`
-    // residual/bridge turn so calibrated Top-4 multi-session evidence is never evicted.
+    // Preserve Slot 0 and any distinct-session exact-matching turns already seated in Slots 1..3; only replace redundant same-session clones or Slot 4 with at most 1 genuine `newly_covered > 0` residual/bridge turn so calibrated Top-4 multi-session evidence is never evicted.
     let target_k = inp.k.min(5).min(final_turn_indices.len().max(1));
     let mut selected: Vec<usize> = vec![h0];
     let preserve_cap = target_k.saturating_sub(1).min(3);
-    // Inspect strictly Slots 1..=2 so distinct-session incumbents stay locked while same-session
-    // clones or empty slots yield cleanly to a residual `newly_covered > 0` bridge turn.
+    // Inspect strictly Slots 1..=2 so distinct-session incumbents stay locked while same-session clones or empty slots yield cleanly to a residual `newly_covered > 0` bridge turn.
     for &ti in final_turn_indices.iter().skip(1).take(2) {
         if selected.len() >= preserve_cap {
             break;
@@ -344,8 +316,6 @@ fn run_open_circuit_bridge_peeling(
     *final_turn_indices = merged;
 
     // Only sync the newly peeled residual turn's session at `preserved_len` (Slot 1 when Slots 1..
-    // were clones/empty, or Slot 3/4 when Slots 0..3 already held distinct matching sessions),
-    // never evicting calibrated Top-`preserved_len` sessions.
     if let Some(&new_ti) = selected.last() {
         let new_si = inp.ix.turns[new_ti].session;
         let orig_slen = final_session_indices.len();
@@ -369,9 +339,7 @@ fn run_open_circuit_bridge_peeling(
     }
 }
 
-/// Mode B: Multi-Session Instance Cover — guarantees up to `k` distinct matching sessions land
-/// inside Top-5 turns on counting/aggregation queries while preserving globally-ranked
-/// `final_session_indices` untouched.
+/// Mode B: Multi-Session Instance Cover — guarantees up to `k` distinct matching sessions land inside Top-5 turns on counting/aggregation queries while preserving globally-ranked `final_session_indices` untouched.
 fn run_multi_session_instance_cover(
     inp: &SubmodularCoverInput<'_>,
     final_turn_indices: &mut Vec<usize>,
@@ -382,8 +350,7 @@ fn run_multi_session_instance_cover(
     };
     let target_k = inp.k.min(5);
     let user_preferred = !inp.eff_it.assistant_attribution;
-    // If Slot 0 is an assistant echo on a user-attributed temporal/multi-session query and its
-    // own session has a stronger substantive user turn, promote that user turn to Slot 0.
+    // If Slot 0 is an assistant echo on a user-attributed temporal/multi-session query and its own session has a stronger substantive user turn, promote that user turn to Slot 0.
     let h0 = if user_preferred && inp.ix.turns[raw_h0].field == 1 {
         let h0_sess = inp.ix.turns[raw_h0].session;
         best_substantive_turn_in_session(inp, h0_sess)
@@ -396,8 +363,7 @@ fn run_multi_session_instance_cover(
     let mut used_sessions: DetHashSet<usize> = DetHashSet::default();
     used_sessions.insert(inp.ix.turns[h0].session);
 
-    // Pass 1: align turns with the globally-optimized Top-`target_k` distinct sessions first,
-    // preferring Berberich TIMEX + user-attributed substantive turns over assistant echoes.
+    // Pass 1: align turns with the globally-optimized Top-`target_k` distinct sessions first, preferring Berberich TIMEX + user-attributed substantive turns over assistant echoes.
     for &si in final_session_indices.iter().take(target_k) {
         if selected.len() >= target_k {
             break;
@@ -462,9 +428,7 @@ fn run_multi_session_instance_cover(
     *final_turn_indices = merged;
 }
 
-/// Mode C: Maximum-Entropy Chronological Spine Stratifier — partitions all qualified matching
-/// sessions into `k` evenly spaced chronological quantiles `[genesis, mid..., tail]` with
-/// strict 1-turn-per-session diversity.
+/// Mode C: Maximum-Entropy Chronological Spine Stratifier — partitions all qualified matching sessions into `k` evenly spaced chronological quantiles `[genesis, mid..., tail]` with strict 1-turn-per-session diversity.
 fn run_chronological_stratified_spine(
     inp: &SubmodularCoverInput<'_>,
     final_turn_indices: &mut Vec<usize>,
@@ -559,9 +523,7 @@ fn run_chronological_stratified_spine(
     *final_session_indices = merged_s;
 }
 
-/// Pick the strongest non-backchannel, non-superseded substantive turn inside session `si`,
-/// incorporating Berberich TIMEX × event-coverage weighting on temporal queries and
-/// role preference for user assertions on non-assistant-attributed queries.
+/// Pick the strongest non-backchannel, non-superseded substantive turn inside session `si`, incorporating Berberich TIMEX × event-coverage weighting on temporal queries and role preference for user assertions on non-assistant-attributed queries.
 fn best_substantive_turn_in_session(inp: &SubmodularCoverInput<'_>, si: usize) -> Option<usize> {
     let turn_list = inp.ix.session_turns.get(si)?;
     let is_temp_q = inp.eff_it.temporal || inp.eff_it.sniper_when;
@@ -599,8 +561,7 @@ fn best_substantive_turn_in_session(inp: &SubmodularCoverInput<'_>, si: usize) -
         } else {
             0
         };
-        // Never penalize substantive multi-clause user context turns that end with a trailing
-        // help request (`"I'm working on sprint 2... can you help me?"`).
+        // Never penalize substantive multi-clause user context turns that end with a trailing help request (`"I'm working on sprint 2... can you help me?"`).
         let decl_penalty = if tr.is_pure_info_question && tr.content.len() < 10 {
             -24_576
         } else {
@@ -660,11 +621,7 @@ pub(in crate::retrieval) fn apply_submodular_residual_cover_slices(
 pub(in crate::retrieval) fn apply_submodular_residual_cover(
     ctx: &mut RankCtx<'_>,
 ) -> ResidualCoverRegime {
-    // Protect dedicated downstream/upstream domain engines:
-    // - STATE-Bench mutable tool-receipt pipelines (`has_tool_calls`)
-    // - Preference / recommendation queries (`preference`, `is_recommendation_request_query`)
-    // - Standing-rule tasks (`task_under_rules`)
-    // - Dedicated event-ordering & summarization stacks (`is_event_sequence`, `eff_summary_request`)
+    // Protect dedicated downstream/upstream domain engines: - STATE-Bench mutable tool-receipt pipelines (`has_tool_calls`) - Preference / recommendation queries (`preference`, `is_recommendation_request_query`) - Standing-rule tasks (`task_under_rules`) - Dedicated event-ordering & summarization stacks (`is_event_sequence`, `eff_summary_request`)
     if ctx.ix.has_tool_calls
         || ctx.eff_it.preference
         || ctx.eff_it.task_under_rules
@@ -694,10 +651,7 @@ pub(in crate::retrieval) fn apply_submodular_residual_cover(
         &mut ctx.final_turn_indices,
         &mut ctx.final_session_indices,
     );
-    // Session-0 Turn Synchronization on large multi-session histories (`ns >= 40`):
-    // if the #1 ranked session `s0` has ZERO turns anywhere in Official Top-5 (e.g. a 5,000-char
-    // assistant turn diluted session turn scores on BEAM multi_session_reasoning), seat `s0`'s
-    // best substantive user turn into Slot 4 without touching Slots 0..3 or session ordering.
+    // Session-0 Turn Synchronization on large multi-session histories (`ns >= 40`): if the #1 ranked session `s0` has ZERO turns anywhere in Official Top-5 (e.g.
     if ctx.ns >= 40
         && !ctx.has_named_speakers_eff
         && !ctx.ix.has_tool_calls

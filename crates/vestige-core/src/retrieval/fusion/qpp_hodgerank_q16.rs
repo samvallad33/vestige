@@ -1,31 +1,8 @@
 //! QPP-Calibrated HodgeRank-BTL with Exact Curl-Ratio Abstention (`Q16.16`).
-//!
-//! Combines:
-//! 1. **Dual Query Performance Prediction (`NQC` + `SMV` + Top-1/2 Gap)** to weight each orthogonal
-//!    channel per query (flattening noisy BM25 channels and amplifying sharp EAT/WSDM peaks).
-//! 2. **Weighted Combinatorial Hodge Decomposition (Jiang, Lim, Yao & Ye 2011)** solving the exact
-//!    `(M-1) x (M-1)` Graph Laplacian SPD linear system (`M <= 8`, `< 10 us`) for global scores `s*`.
-//! 3. **Exact Hodge Curl-Ratio Safety Brake (`gamma_curl <= 0.22`)**: automatically abstains
-//!    whenever channels exhibit cyclic/contradictory pairwise preferences — guaranteeing zero
-//!    regression on crisp incumbents while converting transitive `R2-R5` consensus into `R1`!
 
+use crate::retrieval::rank::hawkes::isqrt_u64;
 const Q16: i64 = 65_536;
 const Q16_U: u64 = 65_536;
-
-#[inline]
-fn isqrt_u64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let y = (x + n / x) >> 1;
-        if y >= x {
-            return x;
-        }
-        x = y;
-    }
-}
 
 /// Integer smooth squashing `phi(u) = u / (1 + |u| / 2)` approximating `tanh` in Q16.16.
 #[inline]
@@ -44,8 +21,6 @@ pub(in crate::retrieval) struct HodgeResult {
 }
 
 /// Solve exact QPP-weighted HodgeRank-BTL over `top_m` (`<= 8`) candidates and `C` channels.
-///
-/// Each channel entry is `(scores_over_cal_pool, prior_weight_q16)` where `scores.len() >= top_m`.
 pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
     top_m: usize,
     channels: &[(&[u64], u64)],

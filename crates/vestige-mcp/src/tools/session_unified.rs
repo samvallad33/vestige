@@ -1,28 +1,25 @@
 //! `session` MCP tool — Boot, Intentions, Status & Projection.
-//!
-//! Absorbs: `session_start`, `intention`, `memory_status(stats|health)`, `project`.
-//! Actions: "start" | "status" | "set_intention" | "check_intentions" | "complete_intention" | "project".
+
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
-use tokio::sync::Mutex;
-use vestige_core::Storage;
+use vestige_core::{OutputConfig, ReviewMode, Storage};
 
 use crate::cognitive::CognitiveEngine;
 use crate::tools;
 
-/// Native schemas are embedded below the six-tool envelope. JSON Pointer refs
-/// are document-root-relative, so retain their definitions and rebase the refs
-/// to the embedded location (including recursive refs) rather than inlining.
 pub(crate) fn embedded_schema(mut schema: Value, pointer: &str) -> Value {
     fn visit(value: &mut Value, pointer: &str) {
         match value {
             Value::Object(object) => {
                 if let Some(Value::String(reference)) = object.get_mut("$ref")
-                    && (reference == "#" || reference.starts_with("#/"))
+                    && let Some(rest) = reference.strip_prefix('#')
+                    && (rest.is_empty() || rest.starts_with('/'))
                 {
-                    *reference = format!("#{pointer}{}", &reference[1..]);
+                    *reference = format!("#{pointer}{rest}");
                 }
                 for child in object.values_mut() {
                     visit(child, pointer);
@@ -43,8 +40,8 @@ pub(crate) fn embedded_schema(mut schema: Value, pointer: &str) -> Value {
 pub(crate) fn action_param_rule(action: &str, params_schema: Value, index: usize) -> Value {
     let ptr = format!("/allOf/{index}/then/properties/params");
     json!({
-        "if": { "properties": { "action": { "const": action } }, "required": ["action"] },
-        "then": { "properties": { "params": embedded_schema(params_schema, &ptr) }, "required": ["params"] }
+        "if": {"properties": {"action": {"const": action}}, "required": ["action"]},
+        "then": {"properties": {"params": embedded_schema(params_schema, &ptr)}, "required": ["params"]}
     })
 }
 
@@ -58,24 +55,22 @@ pub fn schema() -> Value {
                 "default": "status",
                 "description": "'start': session boot context; 'status': memory graph health & stats; 'set_intention'/'check_intentions'/'complete_intention': manage session intentions; 'project': write CLAUDE.md / AGENTS.md fences directly."
             },
-            "params": {"type":"object", "description":"For reflex, intention, or codebase: the complete operation payload, including its own action. Full per-action schemas are available through session status view=tools tool=session."},
-            "cwd": { "type": "string", "description": "Current working directory for session start or projection." },
-            "root": { "type": "string", "description": "For 'project': repository root directory." },
-            "repo_tag": { "type": "boolean", "default": false, "description": "For 'start': also resolve repository name tag." },
-            "view": { "type": "string", "enum": ["system", "health", "tools", "provenance", "changelog"], "description": "For 'status': detail view to return (default: system)." },
-            "tool": { "type": "string", "description": "For status view tools: exact advertised tool whose full schema to inspect." },
-            "intention": { "type": "string", "description": "For 'set_intention': what you intend to do." },
-            "id": { "type": "string", "description": "For 'complete_intention': intention id." },
-            "format": { "type": "string", "enum": ["claude-md", "memory-md"], "default": "claude-md", "description": "For 'project': format of rule fence." },
-            "path": { "type": "string", "description": "For 'project': target rule file path (e.g. CLAUDE.md)." },
-            "write": { "type": "boolean", "default": false, "description": "For 'project': apply write directly if true, preview if false." },
-            "confirm": { "type": "boolean", "default": true, "description": "For 'project' write: confirm changes." },
-            "min_retention": { "type": "number", "default": 0.3, "description": "For 'project': min retention threshold." },
-            "max_items": { "type": "integer", "default": 60, "description": "Max items to project or return." }
+            "params": {"type": "object", "description": "For reflex, intention, or codebase: the complete operation payload, including its own action. Full per-action schemas are available through session status view=tools tool=session."},
+            "cwd": {"type": "string", "description": "Current working directory for session start or projection."},
+            "root": {"type": "string", "description": "For 'project': repository root directory."},
+            "repo_tag": {"type": "boolean", "default": false, "description": "For 'start': also resolve repository name tag."},
+            "view": {"type": "string", "enum": ["system", "health", "tools", "provenance", "changelog"], "description": "For 'status': detail view to return (default: system)."},
+            "tool": {"type": "string", "description": "For status view tools: exact advertised tool whose full schema to inspect."},
+            "intention": {"type": "string", "description": "For 'set_intention': what you intend to do."},
+            "id": {"type": "string", "description": "For 'complete_intention': intention id."},
+            "format": {"type": "string", "enum": ["claude-md", "memory-md"], "default": "claude-md", "description": "For 'project': format of rule fence."},
+            "path": {"type": "string", "description": "For 'project': target rule file path (e.g. CLAUDE.md)."},
+            "write": {"type": "boolean", "default": false, "description": "For 'project': apply write directly if true, preview if false."},
+            "confirm": {"type": "boolean", "default": true, "description": "For 'project' write: confirm changes."},
+            "min_retention": {"type": "number", "default": 0.3, "description": "For 'project': min retention threshold."},
+            "max_items": {"type": "integer", "default": 60, "description": "Max items to project or return."}
         }
     });
-    // Keep the boot and hook contract discoverable without changing the cwd
-    // rules/projection route. The compact catalog retains these root fields.
     let context_schema = tools::session_context::schema();
     let status_schema = tools::memory_status::schema();
     if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
@@ -116,11 +111,11 @@ pub fn schema() -> Value {
         }
         props.insert(
             "status".to_string(),
-            json!({"type":"string", "description":"For memory_prs: native review status filter."}),
+            json!({"type": "string", "description": "For memory_prs: native review status filter."}),
         );
         props.insert(
             "limit".to_string(),
-            json!({"type":"integer", "minimum":1, "maximum":500, "description":"For status views: memory_prs max rows (default 100, max 500), focusing titration cap (default 8, max 50), timeline/stats (default 50, max 200), changelog (default 20, max 100)."}),
+            json!({"type": "integer", "minimum": 1, "maximum": 500, "description": "For status views: memory_prs max rows (default 100, max 500), focusing titration cap (default 8, max 50), timeline/stats (default 50, max 200), changelog (default 20, max 100)."}),
         );
         if let Some(hook_props) = props
             .get_mut("memory_hook")
@@ -129,7 +124,7 @@ pub fn schema() -> Value {
             .and_then(Value::as_object_mut)
         {
             for field in ["session", "host", "event", "source"] {
-                hook_props.insert(field.to_string(), json!({"type":"string"}));
+                hook_props.insert(field.to_string(), json!({"type": "string"}));
             }
         }
     }
@@ -149,10 +144,8 @@ pub fn schema() -> Value {
     schema
 }
 
-/// The cwd/rule start remains compatible; explicit boot fields select the
-/// context packet, which is also the memory hook's native implementation.
 pub(crate) fn uses_context_packet(args: &Value) -> bool {
-    let explicit_boot_field = [
+    if [
         "memory_hook",
         "context",
         "include_status",
@@ -165,31 +158,35 @@ pub(crate) fn uses_context_packet(args: &Value) -> bool {
         "changedFiles",
     ]
     .iter()
-    .any(|field| args.get(*field).is_some());
-    if explicit_boot_field {
+    .any(|field| args.get(*field).is_some())
+    {
         return true;
     }
-    let is_start = args
-        .get("action")
-        .is_none_or(|v| v.is_null() || v.as_str() == Some("start"));
-    is_start
+    args.get("action")
+        .is_none_or(|v| v.is_null() || v.as_str() == Some("start"))
         && args
             .get("format")
             .and_then(Value::as_str)
             .is_some_and(|f| matches!(f, "capsule" | "full"))
 }
 
-/// Same queue contract as the local dashboard. Strata explicitly reports
-/// unavailability; it must never be mistaken for a successfully empty queue.
 pub(crate) fn memory_prs(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
     if crate::strata_memory::is_strata_backend(storage.as_ref()) {
         return Ok(json!({
-            "total":0, "pendingCount":0, "mode":vestige_core::ReviewMode::Fast.as_str(),
-            "prs":[], "available":false,
-            "reason":"Memory PR review is not available on a Strata log in Vestige 4.0. Every write passes the log's gate and leaves a receipt instead."
+            "total": 0,
+            "pendingCount": 0,
+            "mode": ReviewMode::Fast.as_str(),
+            "prs": [],
+            "available": false,
+            "reason": "Memory PR review is not available on a Strata log in Vestige 4.0. Every write passes the log's gate and leaves a receipt instead."
         }));
     }
-    let limit = args["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
+    let raw_limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 500);
+    let limit = usize::try_from(raw_limit).unwrap_or(100);
     let status = args
         .get("status")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -197,8 +194,10 @@ pub(crate) fn memory_prs(storage: &Arc<Storage>, args: &Value) -> Result<Value, 
         .list_memory_prs(status, limit)
         .map_err(|e| e.to_string())?;
     Ok(json!({
-        "total":prs.len(), "pendingCount":storage.count_pending_memory_prs().unwrap_or(0),
-        "mode":crate::trace_recorder::read_review_mode(storage).as_str(), "prs":prs
+        "total": prs.len(),
+        "pendingCount": storage.count_pending_memory_prs().unwrap_or(0),
+        "mode": crate::trace_recorder::read_review_mode(storage).as_str(),
+        "prs": prs
     }))
 }
 
@@ -231,17 +230,9 @@ fn default_confirm() -> bool {
     true
 }
 
-pub async fn execute(
-    storage: &Arc<Storage>,
-    cognitive: &Arc<Mutex<CognitiveEngine>>,
-    args: Option<Value>,
-) -> Result<Value, String> {
-    let raw_args = args.clone();
-    let args: SessionArgs = match args {
-        Some(v) => {
-            serde_json::from_value(v).map_err(|e| format!("Invalid session arguments: {e}"))?
-        }
-        None => SessionArgs {
+impl Default for SessionArgs {
+    fn default() -> Self {
+        Self {
             action: default_action(),
             cwd: None,
             root: None,
@@ -255,73 +246,90 @@ pub async fn execute(
             confirm: true,
             min_retention: None,
             max_items: None,
-        },
+        }
+    }
+}
+
+pub async fn execute(
+    storage: &Arc<Storage>,
+    cognitive: &Arc<Mutex<CognitiveEngine>>,
+    args: Option<Value>,
+) -> Result<Value, String> {
+    let raw_args = args.clone();
+    let args: SessionArgs = match args {
+        Some(v) => {
+            serde_json::from_value(v).map_err(|e| format!("Invalid session arguments: {e}"))?
+        }
+        None => SessionArgs::default(),
     };
 
     match args.action.as_str() {
         "start" => {
-            let cwd_path = args.cwd.as_deref().map(std::path::Path::new);
+            let cwd_path = args.cwd.as_deref().map(Path::new);
             let fallback = std::env::current_dir().ok();
             let effective_cwd = cwd_path
                 .or(fallback.as_deref())
-                .unwrap_or_else(|| std::path::Path::new("."));
+                .unwrap_or_else(|| Path::new("."));
             let tags = crate::rules_hook::rule_tags(effective_cwd, args.repo_tag);
-            let mut resolved = Vec::new();
+            let mut resolved = Vec::with_capacity(tags.len());
             for tag in &tags {
                 let val = tools::recall::execute(
                     storage,
                     cognitive,
-                    &vestige_core::OutputConfig::default(),
-                    Some(json!({ "handle": tag })),
+                    &OutputConfig::default(),
+                    Some(json!({"handle": tag})),
                 )
                 .await
                 .unwrap_or_default();
                 resolved.push((tag.clone(), crate::rules_hook::nodes_from_recall(&val)));
             }
-            let limits = crate::rules_hook::Limits {
-                max_items: args
-                    .max_items
-                    .unwrap_or(crate::rules_hook::DEFAULT_MAX_ITEMS),
-                max_bytes: crate::rules_hook::DEFAULT_MAX_BYTES,
-            };
-            let context = crate::rules_hook::render_context(&resolved, "startup", limits);
+            let context = crate::rules_hook::render_context(
+                &resolved,
+                "startup",
+                crate::rules_hook::Limits {
+                    max_items: args
+                        .max_items
+                        .unwrap_or(crate::rules_hook::DEFAULT_MAX_ITEMS),
+                    max_bytes: crate::rules_hook::DEFAULT_MAX_BYTES,
+                },
+            );
             let start_scope = raw_args
                 .as_ref()
                 .and_then(|v| v.get("scope"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let focusing_space =
-                crate::cognitive_kernel::build_focusing_inventory(storage.as_ref(), start_scope, 4)
-                    .ok()
-                    .map(|inv| {
-                        json!({
-                            "clear_space_ratio_bps": inv
-                                .pointer("/clearingSpace/clear_space_ratio_bps")
-                                .cloned()
-                                .unwrap_or_else(|| json!(10000)),
-                            "space_saturated": inv
-                                .pointer("/clearingSpace/space_saturated")
-                                .cloned()
-                                .unwrap_or(Value::Bool(false)),
-                            "total_unresolved": inv
-                                .pointer("/clearingSpace/total_unresolved")
-                                .cloned()
-                                .unwrap_or_else(|| json!(0)),
-                            "lead_crux": inv
-                                .pointer("/clearingSpace/lead_crux")
-                                .cloned()
-                                .unwrap_or(Value::Null),
-                        })
-                    });
             let mut out = json!({
                 "action": "start",
                 "cwd": effective_cwd.display().to_string(),
                 "resolved_tags": tags,
                 "context": context,
             });
-            if let (Some(obj), Some(fs)) = (out.as_object_mut(), focusing_space) {
-                obj.insert("focusing_space".to_string(), fs);
+            if let Ok(inv) =
+                crate::cognitive_kernel::build_focusing_inventory(storage.as_ref(), start_scope, 4)
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert(
+                    "focusing_space".to_string(),
+                    json!({
+                        "clear_space_ratio_bps": inv
+                            .pointer("/clearingSpace/clear_space_ratio_bps")
+                            .cloned()
+                            .unwrap_or_else(|| json!(10000)),
+                        "space_saturated": inv
+                            .pointer("/clearingSpace/space_saturated")
+                            .cloned()
+                            .unwrap_or(Value::Bool(false)),
+                        "total_unresolved": inv
+                            .pointer("/clearingSpace/total_unresolved")
+                            .cloned()
+                            .unwrap_or_else(|| json!(0)),
+                        "lead_crux": inv
+                            .pointer("/clearingSpace/lead_crux")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    }),
+                );
             }
             Ok(out)
         }
@@ -339,7 +347,7 @@ pub async fn execute(
             tools::memory_status::execute(
                 storage,
                 cognitive,
-                &vestige_core::OutputConfig::default(),
+                &OutputConfig::default(),
                 Some(Value::Object(forwarded)),
             )
             .await
@@ -349,24 +357,20 @@ pub async fn execute(
             tools::intention_unified::execute(
                 storage,
                 cognitive,
-                Some(json!({ "action": "set", "description": desc })),
+                Some(json!({"action": "set", "description": desc})),
             )
             .await
         }
         "check_intentions" => {
-            tools::intention_unified::execute(
-                storage,
-                cognitive,
-                Some(json!({ "action": "check" })),
-            )
-            .await
+            tools::intention_unified::execute(storage, cognitive, Some(json!({"action": "check"})))
+                .await
         }
         "complete_intention" => {
             let id = args.id.ok_or("complete_intention requires 'id'")?;
             tools::intention_unified::execute(
                 storage,
                 cognitive,
-                Some(json!({ "action": "update", "status": "complete", "id": id })),
+                Some(json!({"action": "update", "status": "complete", "id": id})),
             )
             .await
         }
@@ -384,22 +388,14 @@ pub async fn execute(
                 .and_then(|v| v.get("params"))
                 .cloned()
                 .or(raw_args);
-            tools::codebase_unified::execute(
-                storage,
-                cognitive,
-                &vestige_core::OutputConfig::default(),
-                params,
-            )
-            .await
+            tools::codebase_unified::execute(storage, cognitive, &OutputConfig::default(), params)
+                .await
         }
         "project" => {
-            let action = if args.write { "write" } else { "preview" };
-            let format = args.format.unwrap_or_else(|| "claude-md".to_string());
-            let target_path = args.path.unwrap_or_else(|| "CLAUDE.md".to_string());
             let mut payload = json!({
-                "action": action,
-                "format": format,
-                "path": target_path,
+                "action": if args.write { "write" } else { "preview" },
+                "format": args.format.unwrap_or_else(|| "claude-md".to_string()),
+                "path": args.path.unwrap_or_else(|| "CLAUDE.md".to_string()),
                 "confirm": args.confirm,
                 "min_retention": args.min_retention,
                 "max_items": args.max_items,

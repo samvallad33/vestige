@@ -1,51 +1,4 @@
-//! # Causal Walk
-//!
-//! The successor to [`super::retroactive_backfill`]. Backfill starts from ONE
-//! failure memory and reaches backward through shared entities; causal_walk
-//! starts from EXPLICIT evidence handles the caller already holds — a failing
-//! test, a stack frame, a CI run, a logged write, a version range — and walks
-//! exact, mechanism-specific edges to the change records behind the failure.
-//! The start point is never guessed: with no start point, or a start point
-//! that anchors to nothing in the store, the walk refuses with a
-//! [`NeedsReport`] instead of inventing a trail (the same no-fabrication rule
-//! that keeps backfill from linking on vocabulary alone).
-//!
-//! ## Mechanisms (all exact, all backward-only)
-//!
-//! 1. **failing_test** → the test-file record(s) naming the test → the commit
-//!    records touching that file → for each, its OTHER files are the suspects
-//!    (co-touch: the regression rides in on a commit that also touched the
-//!    test).
-//! 2. **stack_frame** (`file:line` or `file`) → commit records whose hunk
-//!    spans (files / path-qualified symbols) cover that file → the LAST commit
-//!    touching the file before the failure anchor is the prime suspect
-//!    (SZZ-lite; sha matching reuses the `commit <sha>` record-header pattern).
-//! 3. **ci_run** → the agent-trace run's failure channel (vetoed claims plus
-//!    the memories the run retrieved/wrote) → their entities → records.
-//! 4. **logged_write** → the node → its persisted connection edges →
-//!    neighbours, plus records sharing its entities.
-//! 5. **version_range** (`worked_in`/`broke_in`/`repo`) → the `git rev-list`
-//!    commit set between the two tags → a RESTRICTION on commit candidates
-//!    (out-of-range commits are rejected with a why-not) plus a second hop for
-//!    in-range commits overlapping the failure anchors.
-//!
-//! ## Ranking
-//!
-//! Ported from `run_trail`: IDF-weighted shared anchors (probabilistic IDF ×
-//! identifier-tier weight — a shared file path is worth ~3x a shared word, and
-//! a name every candidate carries is boilerplate, not a clue), a gentle
-//! recency term, the change-record bonus (the change, not the chatter about
-//! it), and older-first tie-breaks. Embedding similarity is not an input in
-//! either direction, for the same reason as backfill.
-//!
-//! ## MVP bounds
-//!
-//! Single repo per call; at most [`MAX_HOPS`] hops per cause; supersession is
-//! not followed (commit records are upserted idempotently, not superseded).
-//! Trail edges persist ONLY on promote, as `evidence_of` links via the
-//! existing `save_connection` surface.
-//!
-//! Candidates are hypotheses. Nothing here proves causation.
+//! Causal walk — backward graph traversal from explicit failure evidence handles to change records.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -57,17 +10,12 @@ use super::retroactive_backfill::{
     CHANGE_RECORD_BONUS, IdentifierTier, extract_entities, normalized_tier,
 };
 
-/// Link type persisted on promote: cause record → evidence record.
 pub const EVIDENCE_LINK_TYPE: &str = "evidence_of";
-/// Hard hop cap per cause (MVP bound).
 pub const MAX_HOPS: usize = 2;
 pub const DEFAULT_LOOKBACK_DAYS: i64 = 30;
-/// How many causes to surface.
 pub const MAX_CAUSES: usize = 3;
-/// How many why-not rejections to report.
 pub const MAX_REJECTIONS: usize = 3;
 
-/// The canonical start-point menu, echoed in every needs_report.
 pub const REQUIRED_START_POINTS: &[&str] = &[
     "failing_test {name}: a failing test whose file's co-touch commits become suspects",
     "stack_frame {frame: \"file:line\" or \"file\"}: blame the last pre-failure toucher",
@@ -76,46 +24,28 @@ pub const REQUIRED_START_POINTS: &[&str] = &[
     "version_range {worked_in, broke_in, repo}: restrict commit suspects to a tag range (pair with a failure start point)",
 ];
 
-// ============================================================================
-// INPUT TYPES
-// ============================================================================
-
-/// One explicit start point. At least one is required; the walk never guesses.
-///
-/// Every variant may carry `node_id`: the id of the memory that RECORDS this
-/// symptom (the id its write returned). A start point is a description
-/// of the failure; `node_id` is the handle the log can walk from. On a Strata
-/// log the walk begins at recorded nodes only, so `node_id` is what makes a
-/// `failing_test`, `stack_frame`, `ci_run` or `version_range` start walkable.
-/// `logged_write` is the variant whose only content is that handle.
+/// Explicit start point for a causal walk.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StartPoint {
-    /// A failing test name. Walked to the records naming it, then to the
-    /// commits touching its file (co-touch).
     FailingTest {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node_id: Option<String>,
     },
-    /// `file:line` or `file` from a failure stack. The last pre-failure
-    /// toucher of that file is the prime suspect (SZZ-lite).
     StackFrame {
         frame: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node_id: Option<String>,
     },
-    /// An agent-trace run id. Its failure channel seeds the anchor entities.
     CiRun {
         run_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node_id: Option<String>,
     },
-    /// A memory / tool-call record id. Its edges and shared entities are
-    /// walked.
-    LoggedWrite { node_id: String },
-    /// `worked_in..broke_in` tag range in `repo`. Restricts commit suspects
-    /// to the rev-list commit set.
+    LoggedWrite {
+        node_id: String,
+    },
     VersionRange {
         worked_in: String,
         broke_in: String,
@@ -126,38 +56,34 @@ pub enum StartPoint {
 }
 
 impl StartPoint {
-    /// The `kind` string this start point serializes with.
-    pub fn kind(&self) -> &'static str {
+    pub const fn kind(&self) -> &'static str {
         match self {
-            StartPoint::FailingTest { .. } => "failing_test",
-            StartPoint::StackFrame { .. } => "stack_frame",
-            StartPoint::CiRun { .. } => "ci_run",
-            StartPoint::LoggedWrite { .. } => "logged_write",
-            StartPoint::VersionRange { .. } => "version_range",
+            Self::FailingTest { .. } => "failing_test",
+            Self::StackFrame { .. } => "stack_frame",
+            Self::CiRun { .. } => "ci_run",
+            Self::LoggedWrite { .. } => "logged_write",
+            Self::VersionRange { .. } => "version_range",
         }
     }
 
-    /// The recorded node this start point names, whatever its kind: the
-    /// trimmed, non-empty `node_id`, or `None`.
     pub fn record_id(&self) -> Option<&str> {
         let raw = match self {
-            StartPoint::FailingTest { node_id, .. }
-            | StartPoint::StackFrame { node_id, .. }
-            | StartPoint::CiRun { node_id, .. }
-            | StartPoint::VersionRange { node_id, .. } => node_id.as_deref(),
-            StartPoint::LoggedWrite { node_id } => Some(node_id.as_str()),
+            Self::FailingTest { node_id, .. }
+            | Self::StackFrame { node_id, .. }
+            | Self::CiRun { node_id, .. }
+            | Self::VersionRange { node_id, .. } => node_id.as_deref(),
+            Self::LoggedWrite { node_id } => Some(node_id.as_str()),
         };
         raw.map(str::trim).filter(|id| !id.is_empty())
     }
 
-    /// Short human label for reports ("why not X" style output).
     pub fn label(&self) -> String {
         match self {
-            StartPoint::FailingTest { name, .. } => format!("failing_test {name}"),
-            StartPoint::StackFrame { frame, .. } => format!("stack_frame {frame}"),
-            StartPoint::CiRun { run_id, .. } => format!("ci_run {run_id}"),
-            StartPoint::LoggedWrite { node_id } => format!("logged_write {node_id}"),
-            StartPoint::VersionRange {
+            Self::FailingTest { name, .. } => format!("failing_test {name}"),
+            Self::StackFrame { frame, .. } => format!("stack_frame {frame}"),
+            Self::CiRun { run_id, .. } => format!("ci_run {run_id}"),
+            Self::LoggedWrite { node_id } => format!("logged_write {node_id}"),
+            Self::VersionRange {
                 worked_in,
                 broke_in,
                 repo,
@@ -169,25 +95,15 @@ impl StartPoint {
     }
 }
 
-/// Expand every `node_id` carried by a non-`logged_write` start point into an
-/// explicit `logged_write` start, so the walk engine only ever sees the five
-/// canonical shapes.
-///
-/// The original start points keep their positions (with `node_id` cleared), so
-/// index-keyed evidence such as resolved version ranges stays aligned. The
-/// synthesized `logged_write` starts are appended in first-seen order and a
-/// node already named by an explicit `logged_write` is not repeated. The
-/// function is idempotent: normalizing its own output changes nothing.
+/// Expand every `node_id` carried by a non-`logged_write` start point into an explicit `logged_write`.
 pub fn normalize_start_points(starts: &[StartPoint]) -> Vec<StartPoint> {
-    // A node an explicit logged_write already names is never repeated, even
-    // when the logged_write comes after the start point that carries it.
     let mut seen: HashSet<String> = starts
         .iter()
-        .filter(|start| matches!(start, StartPoint::LoggedWrite { .. }))
-        .filter_map(|start| start.record_id().map(str::to_string))
+        .filter(|s| matches!(s, StartPoint::LoggedWrite { .. }))
+        .filter_map(|s| s.record_id().map(str::to_string))
         .collect();
-    let mut out: Vec<StartPoint> = Vec::with_capacity(starts.len());
-    let mut appended: Vec<StartPoint> = Vec::new();
+    let mut out = Vec::with_capacity(starts.len());
+    let mut appended = Vec::new();
     for start in starts {
         let mut kept = start.clone();
         match &mut kept {
@@ -211,7 +127,7 @@ pub fn normalize_start_points(starts: &[StartPoint]) -> Vec<StartPoint> {
     out
 }
 
-/// One resolved `git rev-list worked_in..broke_in` commit set.
+/// Resolved `git rev-list worked_in..broke_in` commit set.
 #[derive(Debug, Clone)]
 pub struct ResolvedRange {
     pub worked_in: String,
@@ -222,29 +138,22 @@ pub struct ResolvedRange {
 /// Failure-channel evidence harvested from one agent-trace run.
 #[derive(Debug, Clone, Default)]
 pub struct RunEvidence {
-    /// Entities from vetoed-claim text (the run's failure vocabulary).
     pub entities: Vec<String>,
-    /// Memory ids the run touched (retrieved / written / cited as evidence).
     pub referenced_ids: Vec<String>,
-    /// Last trace event time, epoch millis.
     pub last_event_at: Option<i64>,
 }
 
-/// Everything the pure walk needs that is not in the record list itself.
+/// Out-of-band context supplied to the pure walk engine.
 #[derive(Debug, Default)]
 pub struct WalkContext {
     pub now: DateTime<Utc>,
-    /// run_id → harvested evidence (missing run = absent key).
     pub runs: HashMap<String, RunEvidence>,
-    /// node_id → neighbour node ids (either side of a persisted edge).
     pub edges: HashMap<String, Vec<String>>,
-    /// start-point index → resolved rev-list (or the error that blocked it).
     pub ranges: HashMap<usize, Result<ResolvedRange, String>>,
-    /// True when more than one distinct repo appeared in version_range starts.
     pub multiple_repos: bool,
 }
 
-/// Tuning knobs; mirrors the backfill's knobs where they overlap.
+/// Tuning parameters for causal walks.
 #[derive(Debug, Clone)]
 pub struct CausalWalkOptions {
     pub lookback_days: i64,
@@ -262,55 +171,38 @@ impl Default for CausalWalkOptions {
     }
 }
 
-// ============================================================================
-// OUTPUT TYPES
-// ============================================================================
-
 /// One hop on the trail from a start point to a suspect.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PathHop {
-    /// Mechanism that produced this hop, e.g. `failing_test/co_touch`.
     pub via: String,
-    /// What the hop passes through (a file, a frame, a run, a node id, a range).
     pub hop: String,
 }
 
-/// One suspect change record.
+/// Ranked suspect change record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CausalCause {
-    /// Record id of the suspect.
     pub id: String,
-    /// Commit sha when the suspect is a change record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
-    /// Ranking score (IDF-weighted anchors + recency + change bonus).
     pub score: f64,
-    /// The trail; at most [`MAX_HOPS`] hops.
     pub path: Vec<PathHop>,
-    /// Entities shared with the start-point anchors (the causal join).
     pub shared_anchors: Vec<String>,
-    /// Records this cause should be linked to on promote (start-point
-    /// evidence records). Not part of the wire output.
     #[serde(skip)]
     pub evidence_to: Vec<String>,
 }
 
-/// Returned when the walk refuses: no start point, or a start point that
-/// anchored to nothing. NEVER guessed around.
+/// Returned when a walk refuses due to missing or unanchored start points.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NeedsReport {
-    /// What each dead start point was missing.
     pub missing: Vec<String>,
-    /// What the caller must provide to make the walk runnable.
     pub required_start_points: Vec<String>,
 }
 
-/// One near-miss with the rule that excluded it (why-not top N).
+/// Excluded candidate record with its rejection rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WalkRejection {
     pub id: String,
     pub reason: String,
-    /// Shared-anchor count at rejection time.
     pub shared_anchors: usize,
 }
 
@@ -323,12 +215,7 @@ pub struct CausalWalkResult {
     pub rejected: Vec<WalkRejection>,
 }
 
-// ============================================================================
-// RECORD VIEW (storage-agnostic)
-// ============================================================================
-
-/// The minimal view of a record the walk needs. Built from `KnowledgeNode`s
-/// by [`walk_storage`]; pure so the engine is testable without a store.
+/// Storage-agnostic record projection used by the pure walk engine.
 #[derive(Debug, Clone)]
 pub struct WalkRecord {
     pub id: String,
@@ -336,18 +223,12 @@ pub struct WalkRecord {
     pub entities: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub stability: f64,
-    /// Tagged `git-commit` (a change, not a report about one).
     pub is_commit: bool,
-    /// Full/lowercased sha from the record's `commit <sha>` header.
     pub sha: Option<String>,
-    /// Files from the record's `files:` line (commit records).
     pub files: Vec<String>,
-    /// Path-qualified symbols from the record's `symbols:` line.
     pub symbols: Vec<String>,
 }
 
-/// The full sha a commit record carries (first line: `commit <sha> ...`).
-/// Same pattern as the MCP backfill tool so both sides of the wire agree.
 fn commit_sha_of(content: &str) -> Option<String> {
     let mut words = content.split_whitespace();
     if words.next() != Some("commit") {
@@ -357,21 +238,15 @@ fn commit_sha_of(content: &str) -> Option<String> {
     (sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit())).then(|| sha.to_ascii_lowercase())
 }
 
-/// Parse the `files:` / `symbols:` lines of a `git_records::record_content`
-/// body. `( +N more)` truncation markers are dropped, never parsed as paths.
 fn parse_prefixed_line(content: &str, prefix: &str) -> Vec<String> {
     content
         .lines()
-        .find(|l| l.starts_with(prefix))
-        .and_then(|l| l.get(prefix.len()..))
+        .find_map(|l| l.strip_prefix(prefix))
         .map_or_else(Vec::new, |rest| {
             rest.split(", ")
-                .map(|p| {
-                    // strip a trailing " (+N more)" marker from the last entry
-                    match p.find(" (+") {
-                        Some(i) => p.get(..i).unwrap_or(p).to_string(),
-                        None => p.to_string(),
-                    }
+                .map(|p| match p.find(" (+") {
+                    Some(i) => p.get(..i).unwrap_or(p).to_string(),
+                    None => p.to_string(),
                 })
                 .filter(|p| !p.is_empty() && !p.starts_with('('))
                 .collect()
@@ -393,54 +268,43 @@ fn walk_record_of(
         created_at,
         stability,
         is_commit,
-        sha: if is_commit {
-            commit_sha_of(content)
-        } else {
-            None
-        },
+        sha: is_commit.then(|| commit_sha_of(content)).flatten(),
         files: if is_commit {
             parse_prefixed_line(content, "files: ")
         } else {
-            vec![]
+            Vec::new()
         },
         symbols: if is_commit {
             parse_prefixed_line(content, "symbols: ")
         } else {
-            vec![]
+            Vec::new()
         },
     }
 }
 
-/// Normalize a caller-supplied handle (test name, frame file) into entity
-/// form using the SAME extractor the record side uses, so both ends of the
-/// join agree. Returns 0..1 anchors (a single token is 0 or 1 entity).
 fn normalized_anchors(raw: &str) -> Vec<String> {
     extract_entities(raw, &[])
 }
 
-/// Path-suffix match: `src/auth.rs` matches `src/auth.rs` and either side
-/// being a deeper path of the other (`a/./b` normalization not needed for
-/// repo-relative paths).
 fn path_matches(file: &str, anchor: &str) -> bool {
     let (f, a) = (file.to_lowercase(), anchor.to_lowercase());
     f == a || f.ends_with(&format!("/{a}")) || a.ends_with(&format!("/{f}"))
 }
 
-// ============================================================================
-// THE WALK (pure)
-// ============================================================================
+fn age_days_before(failure_time: DateTime<Utc>, created_at: DateTime<Utc>) -> f64 {
+    let secs = (failure_time - created_at)
+        .num_seconds()
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    f64::from(i32::try_from(secs).unwrap_or(0)) / 86_400.0
+}
 
 #[derive(Debug, Default, Clone)]
 struct Seed {
     anchors: BTreeSet<String>,
     hops: Vec<PathHop>,
-    /// Seeded by a persisted edge, not by vocabulary: survives with zero
-    /// shared anchors because the edge itself is the evidence.
     via_edge: bool,
 }
 
-/// Record one mechanism reaching one record. Multiple mechanisms reaching the
-/// same record merge anchors and hops (capped at [`MAX_HOPS`] at output).
 fn add_seed<'a>(
     seeds: &mut HashMap<&'a str, Seed>,
     record: &'a WalkRecord,
@@ -454,6 +318,7 @@ fn add_seed<'a>(
     entry.via_edge |= via_edge;
 }
 
+#[derive(Default)]
 struct StartAnchors {
     entities: BTreeSet<String>,
     record_ids: BTreeSet<String>,
@@ -461,18 +326,12 @@ struct StartAnchors {
 }
 
 impl CausalWalkOptions {
-    /// Run the walk. `records` is the whole in-scope pool; `starts` the
-    /// explicit evidence handles; `ctx` the out-of-band evidence (runs,
-    /// edges, rev-lists).
     pub fn walk(
         &self,
         starts: &[StartPoint],
         records: &[WalkRecord],
         ctx: &WalkContext,
     ) -> CausalWalkResult {
-        // Idempotent: `walk_storage` already normalized, so for its callers
-        // this is the same list. Direct callers may pass start points that
-        // carry a node_id.
         let normalized = normalize_start_points(starts);
         let starts = normalized.as_slice();
         let now = if ctx.now.timestamp() == 0 {
@@ -484,7 +343,7 @@ impl CausalWalkOptions {
 
         if starts.is_empty() {
             return CausalWalkResult {
-                causes: vec![],
+                causes: Vec::new(),
                 needs_report: Some(NeedsReport {
                     missing: vec![
                         "no start point given; causal_walk never guesses a failure origin"
@@ -493,10 +352,10 @@ impl CausalWalkOptions {
                     required_start_points: REQUIRED_START_POINTS
                         .iter()
                         .copied()
-                        .map(ToString::to_string)
+                        .map(str::to_string)
                         .collect(),
                 }),
-                rejected: vec![],
+                rejected: Vec::new(),
             };
         }
         if ctx.multiple_repos {
@@ -506,23 +365,13 @@ impl CausalWalkOptions {
             );
         }
 
-        // ------------------------------------------------------------------
-        // Pass A: anchor records / entities / failure time per start point.
-        // The failure anchor is the NEWEST thing the start points pin down:
-        // after that, the failure is live and nothing newer is a cause.
-        // ------------------------------------------------------------------
         let by_id: HashMap<&str, &WalkRecord> =
             records.iter().map(|r| (r.id.as_str(), r)).collect();
         let mut anchors: Vec<Option<StartAnchors>> = Vec::with_capacity(starts.len());
         for start in starts {
-            let mut a = StartAnchors {
-                entities: BTreeSet::new(),
-                record_ids: BTreeSet::new(),
-                time: None,
-            };
+            let mut a = StartAnchors::default();
             match start {
                 StartPoint::FailingTest { name, .. } => {
-                    // test-file records: records naming the test
                     let name_anchors = normalized_anchors(name);
                     if name_anchors.is_empty() {
                         missing.push(format!(
@@ -532,10 +381,8 @@ impl CausalWalkOptions {
                         a.entities.extend(name_anchors.iter().cloned());
                     }
                     for r in records {
-                        if name_anchors
-                            .iter()
-                            .any(|n| r.content.to_lowercase().contains(n))
-                        {
+                        let lower = r.content.to_lowercase();
+                        if name_anchors.iter().any(|n| lower.contains(n)) {
                             a.entities.extend(r.entities.iter().cloned());
                             a.record_ids.insert(r.id.clone());
                             a.time = a.time.max(Some(r.created_at));
@@ -557,8 +404,6 @@ impl CausalWalkOptions {
                     } else {
                         a.entities.extend(file_anchors.iter().cloned());
                     }
-                    // no anchor records of its own: a note naming the file
-                    // (if any) helps date the failure
                     for r in records {
                         if file_anchors.iter().any(|f| r.entities.contains(f)) {
                             a.time = a.time.max(Some(r.created_at));
@@ -578,8 +423,7 @@ impl CausalWalkOptions {
                                 a.time = a.time.max(Some(r.created_at));
                             }
                         }
-                        if let Some(ms) = ev.last_event_at
-                            && let Some(t) = DateTime::from_timestamp_millis(ms)
+                        if let Some(t) = ev.last_event_at.and_then(DateTime::from_timestamp_millis)
                         {
                             a.time = a.time.max(Some(t));
                         }
@@ -595,16 +439,9 @@ impl CausalWalkOptions {
                         a.time = Some(r.created_at);
                     }
                 },
-                StartPoint::VersionRange { .. } => {
-                    // restriction only; anchor pool contribution is the
-                    // in-range overlap handled in pass B
-                }
+                StartPoint::VersionRange { .. } => {}
             }
-            anchors.push(if a.entities.is_empty() && a.record_ids.is_empty() {
-                None
-            } else {
-                Some(a)
-            });
+            anchors.push((!a.entities.is_empty() || !a.record_ids.is_empty()).then_some(a));
         }
 
         let failure_time = anchors
@@ -613,10 +450,6 @@ impl CausalWalkOptions {
             .filter_map(|a| a.time)
             .max()
             .unwrap_or(now);
-
-        // ------------------------------------------------------------------
-        // Pass B: seeds + rejections per mechanism.
-        // ------------------------------------------------------------------
         let anchor_pool: HashSet<&str> = anchors
             .iter()
             .flatten()
@@ -638,10 +471,9 @@ impl CausalWalkOptions {
                         continue;
                     };
                     if a.record_ids.is_empty() {
-                        continue; // pass A already reported the dead handle
+                        continue;
                     }
                     let name_anchors = normalized_anchors(name);
-                    // test files = path-tier anchors of the records naming the test
                     let test_files: Vec<&String> = a
                         .entities
                         .iter()
@@ -655,7 +487,7 @@ impl CausalWalkOptions {
                     }
                     for r in records {
                         if anchor_record_ids.contains(r.id.as_str()) {
-                            continue; // the evidence, not a suspect
+                            continue;
                         }
                         let touched: Vec<&String> = test_files
                             .iter()
@@ -664,13 +496,12 @@ impl CausalWalkOptions {
                             .collect();
                         if r.is_commit {
                             if let Some(&first_touched) = touched.first() {
-                                let others: Vec<String> = r
+                                let others: Vec<&str> = r
                                     .files
                                     .iter()
                                     .filter(|f| !test_files.iter().any(|t| path_matches(f, t)))
-                                    .cloned()
+                                    .map(String::as_str)
                                     .collect();
-                                let hop_file = first_touched.clone();
                                 let others_s = if others.is_empty() {
                                     "no other file".to_string()
                                 } else {
@@ -679,10 +510,10 @@ impl CausalWalkOptions {
                                 add_seed(
                                     &mut seeds,
                                     r,
-                                    touched.iter().map(|f| (*f).clone()).collect(),
+                                    touched.into_iter().cloned().collect(),
                                     PathHop {
                                         via: "failing_test/co_touch".into(),
-                                        hop: format!("{hop_file} -> {others_s}"),
+                                        hop: format!("{first_touched} -> {others_s}"),
                                     },
                                     false,
                                 );
@@ -690,11 +521,15 @@ impl CausalWalkOptions {
                         } else if test_files.iter().any(|f| r.entities.contains(f))
                             || name_anchors.iter().any(|n| r.entities.contains(n))
                         {
+                            let joined_files = test_files
+                                .iter()
+                                .map(|f| f.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
                             rejections.push(WalkRejection {
                                 id: r.id.clone(),
                                 reason: format!(
-                                    "report about the change, not a commit co-touching the test file(s) {}",
-                                    test_files.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ")
+                                    "report about the change, not a commit co-touching the test file(s) {joined_files}"
                                 ),
                                 shared_anchors: r
                                     .entities
@@ -710,17 +545,17 @@ impl CausalWalkOptions {
                         continue;
                     };
                     let file = frame.split(':').next().unwrap_or(frame).trim();
-                    let file_anchor = &a.entities.iter().next().cloned().unwrap_or_default();
-                    let touches = |r: &WalkRecord| {
-                        r.files.iter().any(|f| path_matches(f, file))
-                            || r.symbols.iter().any(|s| {
-                                s.rsplit_once('/')
-                                    .is_some_and(|(p, _)| path_matches(p, file))
-                            })
-                    };
+                    let file_anchor = a.entities.iter().next().cloned().unwrap_or_default();
                     let mut touchers: Vec<&WalkRecord> = records
                         .iter()
-                        .filter(|r| r.is_commit && touches(r))
+                        .filter(|r| {
+                            r.is_commit
+                                && (r.files.iter().any(|f| path_matches(f, file))
+                                    || r.symbols.iter().any(|s| {
+                                        s.rsplit_once('/')
+                                            .is_some_and(|(p, _)| path_matches(p, file))
+                                    }))
+                        })
                         .collect();
                     touchers.sort_by_key(|r| r.created_at);
                     if touchers.is_empty() {
@@ -729,11 +564,7 @@ impl CausalWalkOptions {
                         ));
                         continue;
                     }
-                    let Some(prime) = touchers
-                        .iter()
-                        .rev()
-                        .find(|r| r.created_at <= failure_time)
-                        .copied()
+                    let Some(&prime) = touchers.iter().rev().find(|r| r.created_at <= failure_time)
                     else {
                         missing.push(format!(
                             "every commit touching '{file}' postdates the failure anchor; nothing pre-failure to blame"
@@ -743,27 +574,28 @@ impl CausalWalkOptions {
                     add_seed(
                         &mut seeds,
                         prime,
-                        vec![file_anchor.clone()],
+                        vec![file_anchor],
                         PathHop {
                             via: "stack_frame/last_toucher".into(),
                             hop: frame.clone(),
                         },
                         false,
                     );
-                    for earlier in &touchers {
-                        if earlier.created_at < prime.created_at {
-                            rejections.push(WalkRejection {
-                                id: earlier.id.clone(),
-                                reason: format!(
-                                    "earlier toucher of {file}; the last pre-failure toucher is the prime suspect (SZZ-lite)"
-                                ),
-                                shared_anchors: earlier
-                                    .entities
-                                    .iter()
-                                    .filter(|e| anchor_pool.contains(e.as_str()))
-                                    .count(),
-                            });
-                        }
+                    for earlier in touchers
+                        .into_iter()
+                        .filter(|e| e.created_at < prime.created_at)
+                    {
+                        rejections.push(WalkRejection {
+                            id: earlier.id.clone(),
+                            reason: format!(
+                                "earlier toucher of {file}; the last pre-failure toucher is the prime suspect (SZZ-lite)"
+                            ),
+                            shared_anchors: earlier
+                                .entities
+                                .iter()
+                                .filter(|e| anchor_pool.contains(e.as_str()))
+                                .count(),
+                        });
                     }
                 }
                 StartPoint::CiRun { run_id, .. } => {
@@ -780,39 +612,36 @@ impl CausalWalkOptions {
                             .filter(|e| a.entities.contains(*e))
                             .cloned()
                             .collect();
-                        let Some(hop_anchor) = shared.first().cloned() else {
-                            continue;
-                        };
-                        add_seed(
-                            &mut seeds,
-                            r,
-                            shared,
-                            PathHop {
-                                via: "ci_run/failed_calls".into(),
-                                hop: format!("run {run_id} via {hop_anchor}"),
-                            },
-                            false,
-                        );
+                        if let Some(hop_anchor) = shared.first().cloned() {
+                            add_seed(
+                                &mut seeds,
+                                r,
+                                shared,
+                                PathHop {
+                                    via: "ci_run/failed_calls".into(),
+                                    hop: format!("run {run_id} via {hop_anchor}"),
+                                },
+                                false,
+                            );
+                        }
                     }
                 }
                 StartPoint::LoggedWrite { node_id } => {
                     let Some(Some(a)) = anchors.get(idx) else {
                         continue;
                     };
-                    let neighbours: Option<&Vec<String>> = ctx.edges.get(node_id);
+                    let neighbours = ctx.edges.get(node_id);
                     for r in records {
                         if r.id == *node_id || anchor_record_ids.contains(r.id.as_str()) {
                             continue;
                         }
-                        let is_neighbour =
-                            neighbours.is_some_and(|ns| ns.iter().any(|n| n == &r.id));
                         let shared: Vec<String> = r
                             .entities
                             .iter()
                             .filter(|e| a.entities.contains(*e))
                             .cloned()
                             .collect();
-                        if is_neighbour {
+                        if neighbours.is_some_and(|ns| ns.iter().any(|n| n == &r.id)) {
                             add_seed(
                                 &mut seeds,
                                 r,
@@ -842,30 +671,19 @@ impl CausalWalkOptions {
                     worked_in,
                     broke_in,
                     ..
-                } => {
-                    match ctx.ranges.get(&idx) {
-                        Some(Err(msg)) => missing.push(msg.clone()),
-                        Some(Ok(range)) => {
-                            // in-range commits overlapping the anchor pool get a
-                            // rev-list hop (second hop at most: MAX_HOPS caps)
-                            for r in records {
-                                if !r.is_commit {
-                                    continue;
-                                }
-                                let in_range =
-                                    r.sha.as_ref().is_some_and(|s| range.shas.contains(s));
-                                if !in_range {
-                                    continue;
-                                }
-                                let overlapping: Vec<String> = r
-                                    .entities
-                                    .iter()
-                                    .filter(|e| anchor_pool.contains(e.as_str()))
-                                    .cloned()
-                                    .collect();
-                                let Some(hop_anchor) = overlapping.first().cloned() else {
-                                    continue; // in range, but no failure overlap to join on
-                                };
+                } => match ctx.ranges.get(&idx) {
+                    Some(Err(msg)) => missing.push(msg.clone()),
+                    Some(Ok(range)) => {
+                        for r in records.iter().filter(|r| {
+                            r.is_commit && r.sha.as_ref().is_some_and(|s| range.shas.contains(s))
+                        }) {
+                            let overlapping: Vec<String> = r
+                                .entities
+                                .iter()
+                                .filter(|e| anchor_pool.contains(e.as_str()))
+                                .cloned()
+                                .collect();
+                            if let Some(hop_anchor) = overlapping.first().cloned() {
                                 add_seed(
                                     &mut seeds,
                                     r,
@@ -881,34 +699,25 @@ impl CausalWalkOptions {
                                 );
                             }
                         }
-                        None => {}
                     }
-                }
+                    None => {}
+                },
             }
         }
 
-        // version-range restriction over ALL commit seeds: applied in the
-        // candidate loop below (out-of-range commits are rejected with a
-        // why-not, never silently dropped)
         let active_ranges: Vec<&ResolvedRange> = ctx
             .ranges
             .values()
             .filter_map(|r| r.as_ref().ok())
             .collect();
-
-        // ------------------------------------------------------------------
-        // Window + restriction + ranking (ported from run_trail).
-        // ------------------------------------------------------------------
         let lookback_days_f64 = f64::from(
             i32::try_from(self.lookback_days.clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX),
         );
+
         let mut candidates: Vec<(&WalkRecord, Seed)> = Vec::new();
         for (id, s) in &seeds {
-            let Some(r) = by_id.get(id) else { continue };
-            let age_secs = (failure_time - r.created_at)
-                .num_seconds()
-                .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
-            let age_days = f64::from(i32::try_from(age_secs).unwrap_or(0)) / 86_400.0;
+            let Some(&r) = by_id.get(id) else { continue };
+            let age_days = age_days_before(failure_time, r.created_at);
             let shared_n = s.anchors.len();
             if age_days <= 0.0 {
                 rejections.push(WalkRejection {
@@ -956,9 +765,7 @@ impl CausalWalkOptions {
             candidates.push((r, s.clone()));
         }
 
-        // IDF over the in-window candidate pool (probabilistic IDF × tier
-        // weight — ported verbatim in spirit from run_trail).
-        let n = candidates.len();
+        let n_f = f64::from(u32::try_from(candidates.len()).unwrap_or(u32::MAX));
         let mut df: HashMap<&str, usize> = HashMap::new();
         for (_, s) in &candidates {
             for a in &s.anchors {
@@ -967,61 +774,48 @@ impl CausalWalkOptions {
         }
         let idf = |e: &str| -> f64 {
             let d = f64::from(u32::try_from(df.get(e).copied().unwrap_or(0)).unwrap_or(u32::MAX));
-            let n_f = f64::from(u32::try_from(n).unwrap_or(u32::MAX));
             ((1.0 + n_f) / (1.0 + d)).ln().max(0.0) * normalized_tier(e).weight()
         };
+
+        let evidence_targets: Vec<String> = anchor_record_ids
+            .iter()
+            .copied()
+            .map(str::to_string)
+            .collect();
 
         let mut causes: Vec<CausalCause> = candidates
             .iter()
             .map(|(r, s)| {
-                let age_secs = (failure_time - r.created_at)
-                    .num_seconds()
-                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
-                let age_days = f64::from(i32::try_from(age_secs).unwrap_or(0)) / 86_400.0;
+                let age_days = age_days_before(failure_time, r.created_at);
                 let entity_term: f64 = s.anchors.iter().map(|a| idf(a)).sum();
-                let lookback_days_f64 = f64::from(
-                    i32::try_from(self.lookback_days.clamp(0, i64::from(i32::MAX)))
-                        .unwrap_or(i32::MAX),
-                );
                 let recency_term = 0.3 * (1.0 / (1.0 + age_days / lookback_days_f64));
                 let change_term = if r.is_commit {
                     CHANGE_RECORD_BONUS
                 } else {
                     0.0
                 };
-                let mut anchors_sorted = s.anchors.iter().cloned().collect::<Vec<_>>();
-                anchors_sorted.sort_by(|a, b| {
-                    idf(b)
-                        .partial_cmp(&idf(a))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
+                let mut anchors_sorted: Vec<String> = s.anchors.iter().cloned().collect();
+                anchors_sorted.sort_by(|a, b| idf(b).total_cmp(&idf(a)));
                 CausalCause {
                     id: r.id.clone(),
                     sha: r.sha.clone(),
                     score: entity_term + recency_term + change_term,
                     path: s.hops.iter().take(MAX_HOPS).cloned().collect(),
                     shared_anchors: anchors_sorted,
-                    evidence_to: anchor_record_ids
-                        .iter()
-                        .copied()
-                        .map(ToString::to_string)
-                        .collect(),
+                    evidence_to: evidence_targets.clone(),
                 }
             })
             .collect();
 
         causes.sort_by(|a, b| {
             b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                // near-ties: the change, not the newest report about it
+                .total_cmp(&a.score)
                 .then(
                     by_id
                         .get(b.id.as_str())
                         .is_some_and(|r| r.is_commit)
                         .cmp(&by_id.get(a.id.as_str()).is_some_and(|r| r.is_commit)),
                 )
-                // older-first ties (the older change had more time to be the origin)
                 .then(
                     by_id
                         .get(a.id.as_str())
@@ -1043,14 +837,19 @@ impl CausalWalkOptions {
         rejections.truncate(self.max_rejections);
 
         let needs_report = if causes.is_empty() {
-            let required: Vec<String> = if starts.is_empty() {
+            let mut required: Vec<String> = if starts
+                .iter()
+                .all(|s| matches!(s, StartPoint::VersionRange { .. }))
+            {
                 REQUIRED_START_POINTS
+                    .get(..4)
+                    .unwrap_or(REQUIRED_START_POINTS)
                     .iter()
                     .copied()
-                    .map(ToString::to_string)
+                    .map(str::to_string)
                     .collect()
             } else {
-                let mut req: Vec<String> = starts
+                starts
                     .iter()
                     .map(|s| {
                         format!(
@@ -1058,23 +857,10 @@ impl CausalWalkOptions {
                             s.label()
                         )
                     })
-                    .collect();
-                if starts
-                    .iter()
-                    .all(|s| matches!(s, StartPoint::VersionRange { .. }))
-                {
-                    req = REQUIRED_START_POINTS
-                        .get(..4)
-                        .unwrap_or(REQUIRED_START_POINTS)
-                        .iter()
-                        .copied()
-                        .map(ToString::to_string)
-                        .collect();
-                }
-                req.sort();
-                req.dedup();
-                req
+                    .collect()
             };
+            required.sort();
+            required.dedup();
             if missing.is_empty() {
                 missing.push(
                     "the start points anchored no candidate records in the lookback window".into(),
@@ -1096,17 +882,12 @@ impl CausalWalkOptions {
     }
 }
 
-// ============================================================================
-// STORAGE ASSEMBLY + PROMOTE
-// ============================================================================
-
-/// A fully-specified causal walk against a store.
+/// Request envelope for [`walk_storage`].
 #[derive(Debug, Clone)]
 pub struct CausalWalkRequest {
     pub scope: String,
     pub start_points: Vec<StartPoint>,
     pub lookback_days: i64,
-    /// Max records scanned (clamped to 10..=5000 like the backfill tool).
     pub scan_limit: i32,
 }
 
@@ -1114,14 +895,14 @@ impl Default for CausalWalkRequest {
     fn default() -> Self {
         Self {
             scope: "user".to_string(),
-            start_points: vec![],
+            start_points: Vec::new(),
             lookback_days: DEFAULT_LOOKBACK_DAYS,
             scan_limit: 500,
         }
     }
 }
 
-/// The stdout lines of `git -C <repo> <args>`, or `None` when git fails.
+/// Non-empty trimmed stdout lines of `git -C <repo> <args>`, or `None` on failure.
 pub fn git_lines(repo: &str, git_args: &[&str]) -> Option<Vec<String>> {
     let out = std::process::Command::new("git")
         .arg("-C")
@@ -1129,21 +910,17 @@ pub fn git_lines(repo: &str, git_args: &[&str]) -> Option<Vec<String>> {
         .args(git_args)
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(
+    out.status.success().then(|| {
         String::from_utf8_lossy(&out.stdout)
             .lines()
-            .map(|l| l.trim().to_string())
+            .map(str::trim)
             .filter(|l| !l.is_empty())
-            .collect(),
-    )
+            .map(str::to_string)
+            .collect()
+    })
 }
 
-/// Assemble the record pool + out-of-band evidence from `storage`, then run
-/// the pure walk. `Err` only for storage/IO failures; refusals are
-/// `needs_report`, not errors.
+/// Assemble the scoped record pool and out-of-band evidence from `storage`, then run the walk.
 pub fn walk_storage(
     storage: &crate::storage::Storage,
     req: &CausalWalkRequest,
@@ -1163,18 +940,12 @@ pub fn walk_storage(
         .map(|n| walk_record_of(&n.id, &n.content, &n.tags, n.created_at, n.stability))
         .collect();
 
-    // Wall clock feeds the non-hashed display path only (H6 applies to the
-    // hashed walk state, which is caller-timestamped).
     let mut ctx = WalkContext {
         now: Utc::now(),
         ..WalkContext::default()
     };
-
-    // A node_id carried by any start point becomes an explicit logged_write
-    // start; every index-keyed step below uses this list.
     let starts = normalize_start_points(&req.start_points);
 
-    // ci_run evidence: the run's failure channel
     for start in &starts {
         if let StartPoint::CiRun { run_id, .. } = start {
             let events = storage.get_trace(run_id).map_err(|e| e.to_string())?;
@@ -1204,7 +975,6 @@ pub fn walk_storage(
         }
     }
 
-    // logged_write edges: neighbours across persisted connections
     for start in &starts {
         if let StartPoint::LoggedWrite { node_id } = start {
             let conns = storage
@@ -1225,7 +995,6 @@ pub fn walk_storage(
         }
     }
 
-    // version ranges: rev-list resolution per start point (index-keyed)
     let repos: HashSet<&str> = starts
         .iter()
         .filter_map(|s| match s {
@@ -1234,6 +1003,7 @@ pub fn walk_storage(
         })
         .collect();
     ctx.multiple_repos = repos.len() > 1;
+
     for (idx, start) in starts.iter().enumerate() {
         if let StartPoint::VersionRange {
             worked_in,
@@ -1267,8 +1037,7 @@ pub fn walk_storage(
     .walk(&starts, &records, &ctx))
 }
 
-/// Persist the trail as `evidence_of` edges (cause → evidence records).
-/// Called ONLY on promote; preview writes nothing. Returns the edges written.
+/// Persist promoted trail causes as `evidence_of` edges (cause -> evidence records).
 pub fn persist_evidence_edges(
     storage: &crate::storage::Storage,
     result: &CausalWalkResult,
@@ -1279,25 +1048,24 @@ pub fn persist_evidence_edges(
             .get_connections_for_memory(&cause.id)
             .map_err(|e| e.to_string())?;
         for target in &cause.evidence_to {
-            if target == &cause.id {
+            if target == &cause.id
+                || existing.iter().any(|c| {
+                    c.source_id == cause.id
+                        && c.target_id == *target
+                        && c.link_type == EVIDENCE_LINK_TYPE
+                })
+            {
                 continue;
             }
-            let already = existing.iter().any(|c| {
-                c.source_id == cause.id
-                    && c.target_id == *target
-                    && c.link_type == EVIDENCE_LINK_TYPE
-            });
-            if already {
-                continue;
-            }
+            let now = Utc::now();
             storage
                 .save_connection(&crate::ConnectionRecord {
                     source_id: cause.id.clone(),
                     target_id: target.clone(),
                     strength: cause.score.clamp(0.0, 1.0),
                     link_type: EVIDENCE_LINK_TYPE.to_string(),
-                    created_at: Utc::now(),
-                    last_activated: Utc::now(),
+                    created_at: now,
+                    last_activated: now,
                     activation_count: 0,
                 })
                 .map_err(|e| e.to_string())?;
@@ -1306,7 +1074,3 @@ pub fn persist_evidence_edges(
     }
     Ok(written)
 }
-
-// ============================================================================
-// START POINT node_id — pure tests, no store, run on every feature set
-// ============================================================================

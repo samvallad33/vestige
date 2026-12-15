@@ -19,28 +19,23 @@ use vestige_telemetry::{EventsDroppedPayload, TelemetryFrame};
 use super::events::VestigeEvent;
 use super::state::AppState;
 
-/// WebSocket upgrade handler — GET /ws
-/// Validates Origin header to prevent cross-site WebSocket hijacking.
 pub async fn ws_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    match headers.get("origin").and_then(|v| v.to_str().ok()) {
-        Some(origin) => {
-            let allowed =
-                origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:");
-            #[cfg(debug_assertions)]
-            let allowed =
-                allowed || origin == "http://localhost:5173" || origin == "http://127.0.0.1:5173";
-            if !allowed {
-                warn!("Rejected WebSocket connection from origin: {}", origin);
-                return StatusCode::FORBIDDEN.into_response();
-            }
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        let allowed =
+            origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:");
+        #[cfg(debug_assertions)]
+        let allowed =
+            allowed || origin == "http://localhost:5173" || origin == "http://127.0.0.1:5173";
+        if !allowed {
+            warn!("Rejected WebSocket connection from origin: {origin}");
+            return StatusCode::FORBIDDEN.into_response();
         }
-        None => {
-            debug!("WebSocket connection without Origin header (non-browser client)");
-        }
+    } else {
+        debug!("WebSocket connection without Origin header (non-browser client)");
     }
     ws.max_frame_size(64 * 1024)
         .max_message_size(256 * 1024)
@@ -58,10 +53,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     // 1. Send initial JSON connection event
     let welcome = serde_json::json!({
         "type": "Connected",
-        "data": {
-            "version": env!("CARGO_PKG_VERSION"),
-            "timestamp": Utc::now().to_rfc3339(),
-        }
+        "data": { "version": env!("CARGO_PKG_VERSION"), "timestamp": Utc::now().to_rfc3339() }
     });
     if sender
         .send(Message::Text(welcome.to_string().into()))
@@ -89,13 +81,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     // Heartbeat interval
     let heartbeat_state = state.clone();
     let (heartbeat_tx, mut heartbeat_rx) = tokio::sync::mpsc::channel::<String>(16);
-
     let heartbeat_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             interval.tick().await;
-            let uptime = heartbeat_state.start_time.elapsed().as_secs();
-
             let (memory_count, avg_retention) =
                 heartbeat_state.storage.get_stats().map_or((0, 0.0), |s| {
                     (
@@ -103,17 +92,13 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         s.average_retention,
                     )
                 });
-
-            let suppressed_count = heartbeat_state.storage.count_suppressed().unwrap_or(0);
-
             let event = VestigeEvent::Heartbeat {
-                uptime_secs: uptime,
+                uptime_secs: heartbeat_state.start_time.elapsed().as_secs(),
                 memory_count,
                 avg_retention,
-                suppressed_count,
+                suppressed_count: heartbeat_state.storage.count_suppressed().unwrap_or(0),
                 timestamp: Utc::now(),
             };
-
             if heartbeat_tx.send(event.to_json()).await.is_err() {
                 break;
             }
@@ -175,60 +160,49 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 }
             }
             // Legacy JSON cognitive events
-            received = event_rx.recv() => {
-                match received {
-                    Ok(event) => {
-                        let json = event.to_json();
-                        if sender.send(Message::Text(json.into())).await.is_err() {
-                            break;
-                        }
+            received = event_rx.recv() => match received {
+                Ok(event) => {
+                    let json = event.to_json();
+                    if sender.send(Message::Text(json.into())).await.is_err() {
+                        break;
                     }
-                    Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        warn!(missed, "WebSocket subscriber lagged; events dropped");
-                        let gap = serde_json::json!({
-                            "type": "EventsDropped",
-                            "data": {
-                                "missed": missed,
-                                "timestamp": Utc::now().to_rfc3339(),
-                            }
-                        });
-                        if sender.send(Message::Text(gap.to_string().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-            }
-            // Heartbeat
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    warn!(missed, "WebSocket subscriber lagged; events dropped");
+                    let gap = serde_json::json!({
+                        "type": "EventsDropped",
+                        "data": { "missed": missed, "timestamp": Utc::now().to_rfc3339() }
+                    });
+                    if sender.send(Message::Text(gap.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
             Some(hb) = heartbeat_rx.recv() => {
                 if sender.send(Message::Text(hb.into())).await.is_err() {
                     break;
                 }
             }
-            // Client message
-            msg = receiver.next() => {
-                match msg {
-                    Some(Ok(Message::Close(_))) | None => break,
-                    #[allow(
-                        clippy::collapsible_match,
-                        clippy::collapsible_if,
-                        reason = "match guards cannot move bound Bytes data into async send"
-                    )]
-                    Some(Ok(Message::Ping(data))) => {
-                        if sender.send(Message::Pong(data)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Text(text))) => {
-                        debug!("WebSocket received: {}", text);
-                    }
-                    Some(Err(e)) => {
-                        warn!("WebSocket error: {}", e);
+            msg = receiver.next() => match msg {
+                Some(Ok(Message::Close(_))) | None => break,
+                #[allow(
+                    clippy::collapsible_match,
+                    clippy::collapsible_if,
+                    reason = "match guards cannot move bound Bytes data into async send"
+                )]
+                Some(Ok(Message::Ping(data))) => {
+                    if sender.send(Message::Pong(data)).await.is_err() {
                         break;
                     }
-                    _ => {}
                 }
-            }
+                Some(Ok(Message::Text(text))) => debug!("WebSocket received: {text}"),
+                Some(Err(e)) => {
+                    warn!("WebSocket error: {e}");
+                    break;
+                }
+                _ => {}
+            },
         }
     }
 

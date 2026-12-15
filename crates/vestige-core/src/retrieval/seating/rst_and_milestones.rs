@@ -3,9 +3,6 @@
 use crate::retrieval::*;
 
 /// Issue #810: Stede RST Nucleus/Satellite preference at Rank 1 (`0..5` membership unchanged).
-/// If slot 0 is a structural Satellite (backchannel, short reply, or zero-rare-payload turn)
-/// and a Nucleus within slots `1..5` covers at least the same exact query groups with
-/// `t_scene >= 0.72 * t_scene[0]`, promote that Nucleus to slot 0.
 pub(in crate::retrieval) fn apply_rst_nucleus_preference(
     ix: &Index,
     list: &mut [usize],
@@ -38,10 +35,7 @@ pub(in crate::retrieval) fn apply_rst_nucleus_preference(
     }
 }
 
-/// [W2-033] Milestone Admission: for chronological / multi-date event-sequence queries
-/// (`it.is_event_sequence`), deduplicate repeated timestamps in Slots `1..5` using
-/// unseen milestone timestamps from `5..` and enforce monotonic ascending timestamp order
-/// across distinct non-zero timestamps in `1..5` (preserving slot 0 when dominant).
+/// `[W2-033]` Milestone Admission: for chronological / multi-date event-sequence queries (`it.is_event_sequence`), deduplicate repeated timestamps in Slots `1..5` using unseen milestone timestamps from `5..` and enforce monotonic ascending timestamp order across distinct non-zero timestamps in `1..5` (preserving slot 0 when dominant).
 pub(in crate::retrieval) fn apply_w2_milestone_admission(
     ix: &Index,
     it: &QueryIntent,

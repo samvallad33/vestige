@@ -1,14 +1,16 @@
-//! Read-only segment scan. Never creates, truncates, or locks anything in
-//! the directory it reads: no `StrataLog::open`, no `strata.key`, no segment.
+//! Read-only segment scan without mutating or locking the log directory.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ed25519_dalek::{Signature, SigningKey};
 use strata::{
-    FRAME_FIXED_WIRE_SIZE, GENESIS_PREV_SEGMENT_HASH, HEADER_WIRE_SIZE, SEGMENT_MAGIC,
-    SEGMENT_VERSION, SegmentHeader, SegmentTrailer, TRAILER_WIRE_SIZE, frame_hash, header_hash,
-    merkle_root, parse_frame, payload_blake3, read_active_head_sig, signature_message,
+    GENESIS_PREV_SEGMENT_HASH, SegmentHeader, SegmentTrailer, StrataError, header_hash,
+    merkle_root, read_active_head_sig, signature_message,
+};
+
+use crate::log::{
+    ScanState, TailStop, list_segments as list_log_segments, parse_header, scan_frames_with,
 };
 
 /// One durable frame, in log order.
@@ -26,24 +28,19 @@ pub(crate) struct Scan {
 
 /// True when `dir` itself (not a child) contains a `*.seg` file.
 pub(crate) fn dir_has_segments(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    entries
-        .filter_map(Result::ok)
-        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "seg"))
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "seg"))
+    })
 }
 
-/// Walk every segment in `dir`, checking the hash chain, payload hashes,
-/// sealed-trailer signatures, and the `head.state` acked watermark. A torn
-/// tail is an error: this scanner does not truncate it.
+/// Walk every segment in `dir`, verifying hash chains, payload hashes, trailers, and watermarks.
 pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
     if !dir.is_dir() {
         return Err(format!("not a directory: {}", dir.display()));
     }
     let verifying = read_verifying_key(dir)?;
-    // Optional external key pin (BLAKE3 hex fingerprint of the 32-byte verifying key)
-    // stored outside the data directory so swapping `strata.key` inside the folder fails closed.
     if let Ok(pin_hex) = std::env::var("VESTIGE_STRATA_PIN_KEY") {
         let expected = pin_hex.trim().to_ascii_lowercase();
         if !expected.is_empty() {
@@ -55,7 +52,11 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
             }
         }
     }
-    let segs = list_segments(dir)?;
+    let segs = list_log_segments(dir).map_err(|err| match err {
+        StrataError::Io(e) => format!("read {}: {e}", dir.display()),
+        StrataError::Corrupt(msg) => msg,
+        other => other.to_string(),
+    })?;
     if segs.is_empty() {
         return Err(format!("no segment files in {}", dir.display()));
     }
@@ -63,7 +64,7 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
     let mut prev_hash = GENESIS_PREV_SEGMENT_HASH;
     let mut frames = Vec::new();
     let last = segs.len() - 1;
-    let mut active_tail: Option<(u32, SegmentHeader, ScannedTail)> = None;
+    let mut active_tail: Option<(u32, SegmentHeader, ScanState)> = None;
     let mut prev_sealed_summary: Option<(u32, [u8; 16], u64, [u8; 32])> = None;
 
     for (idx, (no, path)) in segs.iter().enumerate() {
@@ -75,10 +76,15 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
                 "segment {no}: prev_segment_hash does not match the previous segment"
             ));
         }
-        let (stop, scanned) = scan_frames(&bytes, header_hash(&header), &mut frames, *no)?;
+        let (stop, scanned) = scan_frames_with(&bytes, header_hash(&header), |frame, _| {
+            frames.push(ScannedFrame {
+                kind: frame.kind,
+                payload: frame.payload,
+            });
+        });
         let is_last = idx == last;
         match stop {
-            Tail::Trailer { trailer } => {
+            TailStop::Trailer { trailer, .. } => {
                 validate_trailer(&trailer, &scanned, &header, &verifying)
                     .map_err(|reason| format!("segment {no}: {reason}"))?;
                 prev_sealed_summary = Some((
@@ -89,15 +95,18 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
                 ));
                 prev_hash = *blake3::hash(&bytes).as_bytes();
             }
-            Tail::Clean if is_last => {
+            TailStop::Clean if is_last => {
                 active_tail = Some((*no, header, scanned));
             }
-            Tail::Clean => {
+            TailStop::Clean => {
                 return Err(format!(
                     "segment {no}: sealed segment is missing its trailer"
                 ));
             }
-            Tail::Torn { offset, reason } => {
+            TailStop::Torn { reason, .. } if reason == "trailer-sized tail failed to parse" => {
+                return Err(format!("segment {no}: {reason}"));
+            }
+            TailStop::Torn { offset, reason } => {
                 return Err(format!(
                     "segment {no}: damaged at offset {offset}: {reason}"
                 ));
@@ -105,8 +114,6 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
         }
     }
 
-    // The log refuses to open when frames the watermark records as acked are
-    // gone, or when head.state cannot be read. Report the same.
     match strata::read_head_state(dir) {
         Ok(Some(acked)) if (frames.len() as u64) < acked => {
             return Err(format!(
@@ -119,7 +126,6 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
         Err(err) => return Err(format!("head.state: {err}")),
     }
 
-    // Verify the active unsealed segment's Ed25519 head signature whenever `head.sig` is present.
     if let Some((active_no, active_header, active_scanned)) = active_tail {
         match read_active_head_sig(dir) {
             Ok(Some(sig)) => {
@@ -153,196 +159,12 @@ fn read_verifying_key(dir: &Path) -> Result<ed25519_dalek::VerifyingKey, String>
     let seed: [u8; 32] = bytes
         .try_into()
         .map_err(|_| "strata.key is not 32 bytes".to_string())?;
-    let signing = SigningKey::from_bytes(&seed);
-    Ok(signing.verifying_key())
-}
-
-fn list_segments(dir: &Path) -> Result<Vec<(u32, PathBuf)>, String> {
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with('.') {
-            // a file-manager or archive sidecar (`._…seg`, `.DS_Store`), never a segment
-            continue;
-        }
-        let Some(stem) = name.strip_suffix(".seg") else {
-            continue;
-        };
-        let (num, hex) = stem
-            .split_once('-')
-            .ok_or_else(|| format!("bad segment name: {name}"))?;
-        if num.len() != 8
-            || !num.bytes().all(|b| b.is_ascii_digit())
-            || hex.len() != 32
-            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(format!("bad segment name: {name}"));
-        }
-        let no: u32 = num
-            .parse()
-            .map_err(|_| format!("segment number out of range: {name}"))?;
-        out.push((no, entry.path()));
-    }
-    out.sort_by_key(|(no, _)| *no);
-    for (i, (no, _)) in out.iter().enumerate() {
-        if u32::try_from(i) != Ok(*no) {
-            return Err(format!(
-                "segment numbering not dense: expected {i:08}, found {no:08}"
-            ));
-        }
-    }
-    Ok(out)
-}
-
-fn parse_header(bytes: &[u8]) -> Option<SegmentHeader> {
-    let slice = bytes.get(..HEADER_WIRE_SIZE)?;
-    let header: SegmentHeader = borsh::from_slice(slice).ok()?;
-    if header.magic != SEGMENT_MAGIC || header.version != SEGMENT_VERSION {
-        return None;
-    }
-    Some(header)
-}
-
-struct ScannedTail {
-    frame_count: u64,
-    leaves: Vec<[u8; 32]>,
-    frame_hashes: Vec<[u8; 32]>,
-}
-
-enum Tail {
-    Clean,
-    Trailer { trailer: SegmentTrailer },
-    Torn { offset: usize, reason: String },
-}
-
-fn scan_frames(
-    bytes: &[u8],
-    header_hash: [u8; 32],
-    frames: &mut Vec<ScannedFrame>,
-    segment_no: u32,
-) -> Result<(Tail, ScannedTail), String> {
-    let mut last_frame_hash = header_hash;
-    let mut leaves = Vec::new();
-    let mut frame_hashes = Vec::new();
-    let mut frame_count = 0u64;
-    let mut off = HEADER_WIRE_SIZE;
-    loop {
-        let rem = bytes.len().saturating_sub(off);
-        if rem == 0 {
-            return Ok((
-                Tail::Clean,
-                ScannedTail {
-                    frame_count,
-                    leaves,
-                    frame_hashes,
-                },
-            ));
-        }
-        let tail = bytes.get(off..).unwrap_or(&[]);
-        if rem == TRAILER_WIRE_SIZE {
-            // A 35-byte-payload frame is also 104 bytes; a frame that parses,
-            // hashes and chains is a frame, as in strata's own recovery.
-            if let Ok((frame, used)) = parse_frame(tail)
-                && used <= rem
-                && frame.payload_blake3 == payload_blake3(frame.kind, &frame.payload)
-                && frame.prev_frame_hash == last_frame_hash
-            {
-                let fh = frame_hash(&frame);
-                last_frame_hash = fh;
-                leaves.push(frame.payload_blake3);
-                frame_hashes.push(fh);
-                frames.push(ScannedFrame {
-                    kind: frame.kind,
-                    payload: frame.payload,
-                });
-                frame_count += 1;
-                off += used;
-                continue;
-            }
-            let trailer = borsh::from_slice::<SegmentTrailer>(tail)
-                .map_err(|_| format!("segment {segment_no}: trailer-sized tail failed to parse"))?;
-            return Ok((
-                Tail::Trailer { trailer },
-                ScannedTail {
-                    frame_count,
-                    leaves,
-                    frame_hashes,
-                },
-            ));
-        }
-        if rem < FRAME_FIXED_WIRE_SIZE {
-            return Ok((
-                Tail::Torn {
-                    offset: off,
-                    reason: "short frame header".into(),
-                },
-                ScannedTail {
-                    frame_count,
-                    leaves,
-                    frame_hashes,
-                },
-            ));
-        }
-        let (frame, used) = match parse_frame(tail) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                return Ok((
-                    Tail::Torn {
-                        offset: off,
-                        reason: format!("frame parse: {e}"),
-                    },
-                    ScannedTail {
-                        frame_count,
-                        leaves,
-                        frame_hashes,
-                    },
-                ));
-            }
-        };
-        if frame.payload_blake3 != payload_blake3(frame.kind, &frame.payload) {
-            return Ok((
-                Tail::Torn {
-                    offset: off,
-                    reason: "payload blake3 mismatch".into(),
-                },
-                ScannedTail {
-                    frame_count,
-                    leaves,
-                    frame_hashes,
-                },
-            ));
-        }
-        if frame.prev_frame_hash != last_frame_hash {
-            return Ok((
-                Tail::Torn {
-                    offset: off,
-                    reason: "frame chain link mismatch".into(),
-                },
-                ScannedTail {
-                    frame_count,
-                    leaves,
-                    frame_hashes,
-                },
-            ));
-        }
-        let fh = frame_hash(&frame);
-        last_frame_hash = fh;
-        leaves.push(frame.payload_blake3);
-        frame_hashes.push(fh);
-        frames.push(ScannedFrame {
-            kind: frame.kind,
-            payload: frame.payload,
-        });
-        frame_count += 1;
-        off += used;
-    }
+    Ok(SigningKey::from_bytes(&seed).verifying_key())
 }
 
 fn validate_trailer(
     trailer: &SegmentTrailer,
-    scanned: &ScannedTail,
+    scanned: &ScanState,
     header: &SegmentHeader,
     verifying: &ed25519_dalek::VerifyingKey,
 ) -> Result<(), String> {
@@ -352,8 +174,7 @@ fn validate_trailer(
             trailer.frame_count, scanned.frame_count
         ));
     }
-    let root = merkle_root(&scanned.leaves);
-    if trailer.merkle_root != root {
+    if trailer.merkle_root != merkle_root(&scanned.leaves) {
         return Err("trailer merkle root mismatch".into());
     }
     let msg = signature_message(

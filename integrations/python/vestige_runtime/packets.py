@@ -1,21 +1,22 @@
-"""Client-side reuse for Vestige lookup packets, with explicit context retention.
-
-This is an opt-in integration helper, not a patch to Codex or a provider cache.
-The host must accurately report which packet IDs remain in model context.
-"""
+"""Client-side reuse for Vestige lookup packets, with explicit context retention."""
 
 import copy
 import json
 
+_PASSTHROUGH_FIELDS = (
+    "nodes", "neighbors", "totalNodes", "next", "error", "candidates",
+    "discovered_handles", "handle", "kind", "contradictionProtected",
+)
+
 
 def canonical(value):
-    return json.dumps(
-        value,
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _clean_packet_args(arguments):
+    args = {k: v for k, v in arguments.items() if k not in ("known_packet_id", "knownPacketId", "contextPacket")}
+    args["context_packet"] = True
+    return args
 
 
 class PacketCache:
@@ -24,22 +25,13 @@ class PacketCache:
 
     @staticmethod
     def key(arguments):
-        args = dict(arguments)
-        args.pop("known_packet_id", None)
-        args.pop("knownPacketId", None)
-        args.pop("contextPacket", None)
-        args["context_packet"] = True
-        return canonical(args)
+        return canonical(_clean_packet_args(arguments))
 
     def prepare(self, arguments, *, retained_packet_ids=()):
         if arguments.get("mode", "lookup") != "lookup":
             raise ValueError("packets require lookup mode")
-        args = dict(arguments)
-        args.pop("known_packet_id", None)
-        args.pop("knownPacketId", None)
-        args.pop("contextPacket", None)
-        args["context_packet"] = True
-        entry = self._packets.get(self.key(args))
+        args = _clean_packet_args(arguments)
+        entry = self._packets.get(canonical(args))
         if entry is not None and entry["packetId"] in retained_packet_ids:
             args["known_packet_id"] = entry["packetId"]
         return args
@@ -49,20 +41,14 @@ class PacketCache:
         key = self.key(request)
         if response.get("notModified") is True:
             entry = self._packets.get(key)
-            if (
-                entry is None
-                or request.get("known_packet_id") != response.get("packetId")
-                or entry["packetId"] != response.get("packetId")
-            ):
-                raise ValueError(
-                    "unacknowledged unchanged packet; retry without known_packet_id"
-                )
+            if entry is None or request.get("known_packet_id") != response.get("packetId") or entry["packetId"] != response.get("packetId"):
+                raise ValueError("unacknowledged unchanged packet; retry without known_packet_id")
             return {"packetId": entry["packetId"], "notModified": True}
         packet_id = response.get("packetId")
         complete = (
             isinstance(packet_id, str)
             and len(packet_id) == 64
-            and all(char in "0123456789abcdef" for char in packet_id)
+            and all(c in "0123456789abcdef" for c in packet_id)
             and response.get("evidenceIncomplete") is False
         )
         cards = response.get("results", [])
@@ -73,26 +59,8 @@ class PacketCache:
             "notModified": False,
             "evidenceIncomplete": not complete,
             "results": copy.deepcopy(cards),
+            **{f: copy.deepcopy(response[f]) for f in _PASSTHROUGH_FIELDS if f in response},
         }
-        # Preserve live handle-mode recall fields alongside packetized results.
-        for passthrough in (
-            "nodes",
-            "neighbors",
-            "totalNodes",
-            "next",
-            "error",
-            "candidates",
-            "discovered_handles",
-            "handle",
-            "kind",
-        ):
-            if passthrough in response:
-                update[passthrough] = copy.deepcopy(response[passthrough])
-        # Dissent metadata belongs with the evidence, not in an optional log.
-        if "contradictionProtected" in response:
-            update["contradictionProtected"] = copy.deepcopy(
-                response["contradictionProtected"]
-            )
         if complete:
             self._packets[key] = copy.deepcopy(update)
         else:
@@ -100,21 +68,14 @@ class PacketCache:
         return update
 
     def clear(self):
-        """Call after compaction, a new conversation, or uncertain retention."""
         self._packets.clear()
 
 
 def select_tool_definitions(catalog, names):
-    """Choose exact native schemas for a client that supports dynamic catalogs.
-
-    Tool selection is caller policy. This does not prove the model can discover
-    omitted tools; retain memory_status and implement discovery in the host.
-    """
     indexed = {tool["name"]: tool for tool in catalog}
     if len(indexed) != len(catalog):
         raise ValueError("duplicate tool definitions")
     requested = set(names)
-    missing = requested - indexed.keys()
-    if missing:
+    if missing := (requested - indexed.keys()):
         raise ValueError("unknown tools: " + ", ".join(sorted(missing)))
     return [copy.deepcopy(indexed[name]) for name in sorted(requested)]

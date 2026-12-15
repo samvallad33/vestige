@@ -1,6 +1,4 @@
 //! Corpus-Induced Query-Frame Entropy (#1) & Structural Slot-Witness Signatures (#10).
-//!
-//! Pure closed-class grammar + corpus document-frequency statistics (no open-class word lists).
 
 use crate::retrieval::{Index, QueryPlan, raw_tokens};
 
@@ -16,9 +14,6 @@ pub(in crate::retrieval) enum SlotWitnessKind {
 }
 
 /// Pure corpus-IDF contrast weights per query group (`plan.groups`).
-/// When a query mixes rare high-surprisal anchors (`max_idf`) with broad low-IDF meta-discourse
-/// scaffolds (`idf < 0.48 * max_idf`), down-weight the broad terms to `[0.60, 0.80]` and gently
-/// sharpen the rarest anchors up to `1.18`.
 pub(in crate::retrieval) fn compute_query_surprisal_weights(
     ix: &Index,
     plan: &QueryPlan,
@@ -104,8 +99,7 @@ pub(in crate::retrieval) fn query_slot_witness_kind(q_text: &str) -> SlotWitness
     SlotWitnessKind::None
 }
 
-/// Compute a gentle Q16 structural witness multiplier (`>= Q16_ONE`) when a candidate turn
-/// matches the query's requested syntactic answer slot.
+/// Compute a gentle Q16 structural witness multiplier (`>= Q16_ONE`) when a candidate turn matches the query's requested syntactic answer slot.
 pub(in crate::retrieval) fn slot_witness_bonus_q16(
     ix: &Index,
     ti: usize,

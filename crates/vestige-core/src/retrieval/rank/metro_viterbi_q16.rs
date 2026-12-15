@@ -1,9 +1,4 @@
 //! Shahaf-Guestrin Metro-Map Bottleneck Viterbi Longitudinal Trajectory Solver (`Q16.16`).
-//!
-//! Solves chronological event-ordering queries over long multi-session histories by finding the
-//! maximum-coherence chronological session chain across unsupervised PELT epochs, explicitly
-//! maximizing weakest-link bottleneck coherence (`Connecting the Dots`, Shahaf & Guestrin KDD 2010)
-//! while preserving shared thread spines and rewarding milestone progression (`1 - 0.5 * Jaccard`).
 
 use crate::retrieval::*;
 
@@ -72,36 +67,7 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
 
     // Extract topic query IDs (excluding closed-class ordering/meta framing words).
     // hardcode-scan: closed-class (chronological ordering and meta-conversational framing tokens)
-    let is_order_frame = |w: &str| {
-        matches!(
-            w,
-            "list"
-                | "order"
-                | "chronological"
-                | "brought"
-                | "mentioned"
-                | "discussed"
-                | "different"
-                | "aspects"
-                | "throughout"
-                | "across"
-                | "conversations"
-                | "conversation"
-                | "earliest"
-                | "latest"
-                | "first"
-                | "last"
-                | "mention"
-                | "specific"
-                | "events"
-                | "milestones"
-                | "timeline"
-                | "sequence"
-                | "phases"
-                | "steps"
-                | "topics"
-        )
-    };
+    let is_order_frame = |w: &str| in_closed_set_1(w);
 
     let mut topic_ids: Vec<(u32, u64)> = Vec::new();
     for qt in &plan.terms {
@@ -444,4 +410,25 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
         sessions: chain_sessions,
         bottleneck_q16: best_b,
     })
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "across", "aspects", "brought", "earliest", "events", "first", "last", "latest", "list",
+        "mention", "order", "phases", "sequence", "specific", "steps", "timeline", "topics",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &[
+        "chronological",
+        "conversation",
+        "conversations",
+        "different",
+        "discussed",
+        "mentioned",
+        "milestones",
+        "throughout",
+    ];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }

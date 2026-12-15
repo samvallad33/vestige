@@ -15,22 +15,7 @@ pub(in crate::retrieval) fn c2_next_user(ix: &Index, ti: usize) -> Option<usize>
         .find(|&m| ix.turns[m].speaker == "user")
 }
 
-/// Subsequent-answer seat. A mid-session user question at slot 1 often holds
-/// the scene-setting inquiry ("by the way, …?"); the next user turn already
-/// in the top 5 is the already-retrieved answer. When that follow-up is
-/// declarative, keeps >= 50% of slot 1's scene score, and the head is not
-/// the session opener, it takes slot 1. Top-5 membership never changes.
-/// Session openers stay put (their follow-up is often more planning).
-/// Skipped on temporal questions (those keep the existing timeline path),
-/// event sequences and assistant-attribution (caller), and named-speaker
-/// sessions. Distinct from primacy testimony (which promotes an earlier
-/// first-half account) and from ReplySource (assistant at slot 1, previous
-/// user). Runs after unique-group realloc, before RSB. A later
-/// post-gatekeeper pass may run the same function again after RSB and
-/// the tail reorder, so a next-user turn that only entered the top 5
-/// via RSB can still take slot 1. Slot 1 is then frozen by
-/// rank1_gatekeeper_keep_rsb_head, so a pre-RSB reseat also sticks; it
-/// is not a Kemeny ballot (a tail vote cannot move T@1).
+/// Subsequent-answer seat.
 pub(in crate::retrieval) fn apply_c2_subsequent_answer_seat(
     ix: &Index,
     plan: &QueryPlan,
@@ -74,29 +59,13 @@ pub(in crate::retrieval) fn apply_c2_subsequent_answer_seat(
     true
 }
 
-/// True when the query cites a prior assistant utterance (collective chat,
-/// "remind me", "you recommended", …) rather than only asking for a new
-/// recommendation. The present-tense cue "you recommend" is excluded because
-/// it also matches preference requests ("can you recommend...").
+/// True when the query cites a prior assistant utterance (collective chat, "remind me", "you recommended", …) rather than only asking for a new recommendation.
 pub(in crate::retrieval) fn c2_retrospective_attribution(_text: &str) -> bool {
-    // Assistant-citation phrase triggers are gone. Recorded speaker role
-    // still distinguishes a turn; the query text no longer routes on a list.
+    // Assistant-citation phrase triggers are gone.
     false
 }
 
-/// Preference source seat. ReplySource already yields an assistant at slot 1
-/// to its previous user turn when that source is already in the top 5, but it
-/// is skipped on assistant-attribution queries. Preference requests of the
-/// form "can you recommend..." are tagged assistant_attribution by the
-/// present-tense "you recommend" cue, so the user's preference-stating
-/// source never takes slot 1. When the query is a preference intent and is
-/// not a retrospective citation of a prior assistant utterance, apply the
-/// same membership-preserving source move (position and role only). Skipped
-/// on temporal questions, event sequences (caller), and named-speaker
-/// sessions. Distinct from ReplySource (unchanged; still skipped on
-/// assistant_attribution) and from subsequent-answer (#10; a user question
-/// at slot 1). Runs after the other C2 seats, before RSB. Slot 1 is then
-/// frozen by rank1_gatekeeper_keep_rsb_head.
+/// Preference source seat.
 pub(in crate::retrieval) fn apply_c2_preference_source_seat(
     ix: &Index,
     plan: &QueryPlan,
@@ -136,18 +105,7 @@ pub(in crate::retrieval) fn apply_c2_preference_source_seat(
     true
 }
 
-/// Next-user elaboration seat. A mid-session declarative user turn at
-/// slot 1 is often a list or scene overview; the next same-session user
-/// turn already in the top 5, also declarative, with a scene score at
-/// least that of the head, is the elaboration and takes slot 1. Top-5
-/// membership never changes. Session openers stay put. Skipped on
-/// temporal questions, preference questions, event sequences and
-/// assistant-attribution (caller), and named-speaker sessions. Sibling
-/// of subsequent-answer (#10), which fires when the mid-session head is
-/// a question and the follow-up holds >= 50% of its scene score. This
-/// seat requires a declarative head and a follow-up that is at least as
-/// on-scene as that head. Runs after subsequent-answer, before RSB.
-/// Slot 1 is then frozen by rank1_gatekeeper_keep_rsb_head.
+/// Next-user elaboration seat.
 pub(in crate::retrieval) fn apply_c2_elaboration_seat(
     ix: &Index,
     plan: &QueryPlan,

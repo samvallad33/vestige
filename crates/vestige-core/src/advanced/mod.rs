@@ -1,14 +1,4 @@
-//! # Advanced Memory Features
-//!
-//! Cognitive memory capabilities for the Strata Causal Proof Engine:
-//! - **Causal Walk**: Backward/forward graph traversal over recorded edges
-//! - **Retroactive Backfill**: Failure-to-precursor causal link discovery
-//! - **Reconsolidation**: Labile state and controlled memory updates on retrieval
-//! - **Merge / Supersede**: Deterministic merge plans with provenance preservation
-//! - **Contradiction Detection**: Structural polarity and numeric conflict checks
-//! - **Importance & Intent**: Multi-factor usage tracking and intent classification
-//! - **Cross-Project Learning**: Pattern transfer across project scopes
-//! - **Memory Dreams**: Consolidation scheduling and activity tracking
+//! Cognitive memory capabilities for the Strata Causal Proof Engine.
 
 pub mod causal_walk;
 pub mod contradiction;

@@ -1,14 +1,4 @@
 //! GeoNames Geographical Gazetteer (CC BY 4.0, whole unedited official dump files).
-//!
-//! Bundled verbatim under `crates/vestige-core/data/geonames/`:
-//! - `countryInfo.txt` (all sovereign countries, capitals, continents, ISO codes)
-//! - `admin1CodesASCII.txt` (all first-order administrative states/provinces/regions)
-//! - `cities15000.txt` (all world cities with population >= 15,000)
-//!
-//! Every file's LF-normalized sha256 is pinned in constants below and verified by both
-//! unit tests and `scripts/hardcode_scan.sh`. Provides deterministic class->instance
-//! (`"state"` -> states, `"country"` -> countries, `"city"` -> major cities) and
-//! bidirectional containment (`city <-> state <-> country <-> continent`) lookups.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
@@ -17,24 +7,17 @@ const COUNTRY_INFO: &str = include_str!("../data/geonames/countryInfo.txt");
 const ADMIN1_CODES: &str = include_str!("../data/geonames/admin1CodesASCII.txt");
 const CITIES_15000: &str = include_str!("../data/geonames/cities15000.txt");
 
-/// Pinned LF-normalized sha256 of `countryInfo.txt`.
 pub const COUNTRY_INFO_SHA256: &str =
     "f0693bb94cbc5492d0b68fceb54b04b2addd0a710fb2f34e6e19268d61479512";
-/// Pinned LF-normalized sha256 of `admin1CodesASCII.txt`.
 pub const ADMIN1_CODES_SHA256: &str =
     "2e4867f5397acb056ea26377601b57af37cb4c81399770225018e9e439e91ad3";
-/// Pinned LF-normalized sha256 of `cities15000.txt`.
 pub const CITIES_15000_SHA256: &str =
     "1a0282bec53214296770884ecde9f134a932bf3fad2bb7ee277918e7535d1fb3";
 
 struct GeoTable {
-    /// Lowercased single-token place name -> related place tokens `(neighbor, weight_u16)`.
     neighbors: HashMap<String, Vec<(String, u16)>>,
-    /// Distinct single-word tokens of sovereign countries.
     country_tokens: Vec<String>,
-    /// Distinct single-word tokens of first-order states/provinces.
     state_tokens: Vec<String>,
-    /// Distinct single-word tokens of major world cities (`pop >= 100_000` or capital).
     city_tokens: Vec<String>,
 }
 
@@ -44,13 +27,11 @@ fn place_tokens(name: &str) -> Vec<String> {
         if raw.len() >= 3 {
             let w = raw.to_ascii_lowercase();
             // hardcode-scan: closed-class (geographical prepositions/articles inside multiword place names)
-            if matches!(
+            if !matches!(
                 w.as_str(),
                 "the" | "and" | "for" | "del" | "las" | "los" | "san" | "new" | "old"
-            ) {
-                continue;
-            }
-            if !out.contains(&w) {
+            ) && !out.contains(&w)
+            {
                 out.push(w);
             }
         }
@@ -76,9 +57,7 @@ fn add_edge(map: &mut HashMap<String, Vec<(String, u16)>>, a: &str, b: &str, w: 
     }
     let list = map.entry(a.to_string()).or_default();
     if let Some(existing) = list.iter_mut().find(|(k, _)| k == b) {
-        if w > existing.1 {
-            existing.1 = w;
-        }
+        existing.1 = existing.1.max(w);
     } else if list.len() < 48 {
         list.push((b.to_string(), w));
     }
@@ -92,11 +71,10 @@ fn parse_geonames() -> GeoTable {
     let mut state_tokens: Vec<String> = Vec::new();
     let mut city_tokens: Vec<String> = Vec::new();
 
-    // 1. Parse `countryInfo.txt` (ISO=0, Country=4, Capital=5, Continent=8).
-    for line in COUNTRY_INFO.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    for line in COUNTRY_INFO
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
         let f: Vec<&str> = line.split('\t').collect();
         let (Some(&iso_raw), Some(&country_raw), Some(&capital_raw), Some(&cont_raw)) =
             (f.first(), f.get(4), f.get(5), f.get(8))
@@ -104,47 +82,37 @@ fn parse_geonames() -> GeoTable {
             continue;
         };
         let iso = iso_raw.trim();
-        let country = country_raw.trim();
-        let capital = capital_raw.trim();
-        let cont = cont_raw.trim();
-        let c_toks = place_tokens(country);
+        let c_toks = place_tokens(country_raw.trim());
         if c_toks.is_empty() {
             continue;
         }
-        for t in &c_toks {
-            if !country_tokens.contains(t) {
-                country_tokens.push(t.clone());
-            }
-        }
+        country_tokens.extend(c_toks.iter().cloned());
         country_by_iso.insert(iso.to_string(), c_toks.clone());
-        if let Some(cn) = continent_name(cont) {
+        let cont_opt = continent_name(cont_raw.trim());
+        if let Some(cn) = cont_opt {
             continent_by_iso.insert(iso.to_string(), cn);
             for ct in &c_toks {
                 add_edge(&mut neighbors, ct, cn, 75);
                 add_edge(&mut neighbors, cn, ct, 60);
             }
         }
-        let cap_toks = place_tokens(capital);
-        for cap in &cap_toks {
-            if !city_tokens.contains(cap) {
-                city_tokens.push(cap.clone());
-            }
+        for cap in &place_tokens(capital_raw.trim()) {
+            city_tokens.push(cap.clone());
             for ct in &c_toks {
                 add_edge(&mut neighbors, cap, ct, 92);
                 add_edge(&mut neighbors, ct, cap, 84);
             }
-            if let Some(cn) = continent_name(cont) {
+            if let Some(cn) = cont_opt {
                 add_edge(&mut neighbors, cap, cn, 65);
             }
         }
     }
 
-    // 2. Parse `admin1CodesASCII.txt` (`ISO.ADMIN1`=0, ascii_name=2).
     let mut admin1_by_key: HashMap<String, Vec<String>> = HashMap::new();
-    for line in ADMIN1_CODES.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    for line in ADMIN1_CODES
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
         let f: Vec<&str> = line.split('\t').collect();
         let (Some(&key_raw), Some(&name_raw)) = (f.first(), f.get(2)) else {
             continue;
@@ -157,12 +125,7 @@ fn parse_geonames() -> GeoTable {
         if a_toks.is_empty() {
             continue;
         }
-        // Keep all US/CA/AU/GB/DE/FR/IN/BR/MX/CN/JP/IT/ES admin1 names and distinctive global admin1 names.
-        for at in &a_toks {
-            if !state_tokens.contains(at) {
-                state_tokens.push(at.clone());
-            }
-        }
+        state_tokens.extend(a_toks.iter().cloned());
         if let Some(c_toks) = country_by_iso.get(iso) {
             for at in &a_toks {
                 for ct in c_toks {
@@ -177,11 +140,10 @@ fn parse_geonames() -> GeoTable {
         admin1_by_key.insert(key.to_string(), a_toks);
     }
 
-    // 3. Parse `cities15000.txt` (asciiname=2, country_code=8, admin1_code=10, population=14).
-    for line in CITIES_15000.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    for line in CITIES_15000
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
         let f: Vec<&str> = line.split('\t').collect();
         let (Some(&name_raw), Some(&iso_raw), Some(&adm1_raw), Some(&pop_raw)) =
             (f.get(2), f.get(8), f.get(10), f.get(14))
@@ -192,12 +154,10 @@ fn parse_geonames() -> GeoTable {
         if pop < 50_000 {
             continue;
         }
-        let city_toks = place_tokens(name_raw.trim());
         let iso = iso_raw.trim();
-        let adm1 = adm1_raw.trim();
-        let akey = format!("{iso}.{adm1}");
-        for ct in &city_toks {
-            if pop >= 150_000 && !city_tokens.contains(ct) {
+        let akey = format!("{iso}.{}", adm1_raw.trim());
+        for ct in &place_tokens(name_raw.trim()) {
+            if pop >= 150_000 {
                 city_tokens.push(ct.clone());
             }
             if let Some(a_toks) = admin1_by_key.get(&akey) {
@@ -214,12 +174,10 @@ fn parse_geonames() -> GeoTable {
         }
     }
 
-    country_tokens.sort_unstable();
-    country_tokens.dedup();
-    state_tokens.sort_unstable();
-    state_tokens.dedup();
-    city_tokens.sort_unstable();
-    city_tokens.dedup();
+    for vec in [&mut country_tokens, &mut state_tokens, &mut city_tokens] {
+        vec.sort_unstable();
+        vec.dedup();
+    }
     for list in neighbors.values_mut() {
         list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     }
@@ -239,8 +197,7 @@ fn table() -> &'static GeoTable {
 
 type GeoCache = Mutex<HashMap<String, Vec<(&'static str, u16)>>>;
 
-/// Return deterministic geographical containment/association neighbors `(place_token, weight_u16)`
-/// for a place name token (`city <-> state <-> country <-> continent`) from GeoNames.
+/// Geographical containment/association neighbors `(place_token, weight_u16)` from GeoNames.
 pub fn geo_neighbors(word: &str) -> Vec<(&'static str, u16)> {
     static CACHE: OnceLock<GeoCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -266,9 +223,7 @@ pub fn geo_neighbors(word: &str) -> Vec<(&'static str, u16)> {
     out
 }
 
-/// Return gazetteer instance tokens for a geographical class noun (`state`/`province`/`region`,
-/// `country`/`nation`, `city`/`town`/`capital`). Caller intersects strictly with the local
-/// conversation vocabulary and weights by corpus IC.
+/// Gazetteer instance tokens for a geographical class noun.
 pub fn geo_class_instances(class_word: &str) -> &'static [String] {
     let tbl = table();
     match class_word.to_ascii_lowercase().as_str() {

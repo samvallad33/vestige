@@ -19,8 +19,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let t_bridge_hits = &ctx.t_bridge_hits;
     let mut final_turn_indices = std::mem::take(&mut ctx.final_turn_indices);
 
-    // #823/#825 Unleash BM25L+DFR + QLD on long multi-paragraph monologue documents (> 3 * avgdl)
-    // penalized by BM25 length normalization.
+    // #823/#825 Unleash BM25L+DFR + QLD on long multi-paragraph monologue documents (> 3 * avgdl) penalized by BM25 length normalization.
     if k >= 6
         && is_monologue_corpus
         && !eff_it.is_event_sequence
@@ -128,10 +127,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // Post-Gatekeeper Sealed-Head Bridge Tail Admission:
-    // Slots `0..5` (`@1..@5`) stay 100% SEALED whenever exact matches fill them.
-    // Slot `k - 1` admits the top zero-exact-overlap `t_bridge` turn only when slot `k - 1`
-    // is a duplicate-session assistant echo or unfilled tail.
+    // Post-Gatekeeper Sealed-Head Bridge Tail Admission: Slots `0..5` (`@1..@5`) stay 100% SEALED whenever exact matches fill them.
     admit_protected_tail(
         ix,
         p,

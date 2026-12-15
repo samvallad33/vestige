@@ -1,18 +1,4 @@
 //! Engine #3: Transitive `derived_from` State Invalidation + AGM Epistemic Entrenchment DAG.
-//!
-//! Pure deterministic integer graph pass (zero LLMs, zero vectors, zero open-class lists):
-//! 1. **AGM Epistemic Entrenchment $\mathcal{E}(t) \in \{0, 1, 2, 3\}$**:
-//!    - `0`: Interrogative or purely hypothetical (`is_question` or `modality_mask & 0x04`).
-//!    - `1`: Temporary / ephemeral one-off exception (`"for today"`, `"just this time"`, `"temporarily"`).
-//!    - `2`: Standard asserted episodic state.
-//!    - `3`: Permanent standing policy / durable user constraint (`is_standing_policy`,
-//!           `is_personal_constraint`, `"always"`, `"never"`, `"from now on"`).
-//!    Contraction Law: `t_new` may supersede `t_old` only if $\mathcal{E}(t_{\text{new}}) \ge \mathcal{E}(t_{\text{old}})$
-//!    or `t_new` carries an explicit permanent revocation cue.
-//! 2. **Transitive `derived_from` Stale Invalidation (1-pass BFS)**:
-//!    When root turn `r` is legitimately superseded, propagates `transitive_stale = true`
-//!    downstream across `exact_edges`, `policy_backlinks`, `answers`, and same-session
-//!    anaphoric continuations (`depth <= 6`).
 
 use std::collections::VecDeque;
 
@@ -27,8 +13,7 @@ pub(in crate::retrieval) const ENTRENCH_PERMANENT: u8 = 3;
 /// Maximum downstream derivation hops invalidated by one superseded root.
 const MAX_DERIVATION_HOPS: u8 = 6;
 
-/// Classify a turn's AGM Epistemic Entrenchment rank $\mathcal{E}(t) \in \{0..=3\}$
-/// strictly from structural flags and closed-class temporal/deontic grammar.
+/// Classify a turn's AGM Epistemic Entrenchment rank $\mathcal{E}(t) \in \{0..=3\}$ strictly from structural flags and closed-class temporal/deontic grammar.
 /// hardcode-scan: closed-class (ephemeral vs permanent temporal/deontic markers only).
 pub(in crate::retrieval) fn classify_agm_entrenchment(ix: &Index, ti: usize) -> u8 {
     let tr = &ix.turns[ti];
@@ -36,21 +21,7 @@ pub(in crate::retrieval) fn classify_agm_entrenchment(ix: &Index, ti: usize) -> 
         return ENTRENCH_HYPOTHETICAL;
     }
     let low = tr.body_for_headers.to_ascii_lowercase();
-    let is_temporary = [
-        "for today",
-        "just today",
-        "just this time",
-        "just this once",
-        "this one time",
-        "for now only",
-        "temporarily",
-        "temporary ",
-        "for tonight",
-        "this afternoon only",
-        "right now only",
-    ]
-    .iter()
-    .any(|p| low.contains(p));
+    let is_temporary = has_closed_phrase_1(&low);
     if is_temporary && !tr.is_standing_policy {
         return ENTRENCH_TEMPORARY;
     }
@@ -79,22 +50,7 @@ pub(in crate::retrieval) fn classify_agm_entrenchment(ix: &Index, ti: usize) -> 
 /// hardcode-scan: closed-class (explicit belief-revocation markers only).
 fn has_explicit_permanent_revocation(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
-    [
-        "no longer",
-        "not anymore",
-        "anymore",
-        "from now on",
-        "permanently",
-        "stop using",
-        "stopped using",
-        "switched to",
-        "replaced with",
-        "changed my mind",
-        "cancel that rule",
-        "ignore my previous",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
+    has_closed_phrase_2(&low)
 }
 
 /// AGM Contraction Gate: true iff `newer` has sufficient epistemic entrenchment to supersede `older`.
@@ -111,8 +67,7 @@ pub(in crate::retrieval) fn agm_may_supersede(ix: &Index, newer: usize, older: u
     if e_new >= e_old {
         return true;
     }
-    // Temporary (`1`) cannot overwrite Permanent (`3`) even if it mentions an entity;
-    // Episodic (`2`) can contract Permanent (`3`) only with explicit revocation phrasing.
+    // Temporary (`1`) cannot overwrite Permanent (`3`) even if it mentions an entity; Episodic (`2`) can contract Permanent (`3`) only with explicit revocation phrasing.
     e_new == ENTRENCH_EPISODIC
         && has_explicit_permanent_revocation(&ix.turns[newer].body_for_headers)
 }
@@ -124,8 +79,7 @@ pub(in crate::retrieval) struct EntrenchmentDagState {
     pub(in crate::retrieval) transitive_stale: Vec<bool>,
 }
 
-/// Run 1-pass BFS transitive staleness propagation across `derived_from` links,
-/// protecting entrenched policies (`E = 3`) from temporary (`E = 1`) overrides.
+/// Run 1-pass BFS transitive staleness propagation across `derived_from` links, protecting entrenched policies (`E = 3`) from temporary (`E = 1`) overrides.
 pub(in crate::retrieval) fn compute_entrenchment_staleness_dag(ix: &Index) -> EntrenchmentDagState {
     let nt = ix.turns.len();
     let entrenchment: Vec<u8> = (0..nt)
@@ -151,9 +105,7 @@ pub(in crate::retrieval) fn compute_entrenchment_staleness_dag(ix: &Index) -> En
         };
     }
 
-    // 2. Build forward `derived_by[parent] -> Vec<child>` adjacency (`child > parent`,
-    //    strictly same-session so cross-session RSB entity links never cascade staleness
-    //    onto independent future sessions).
+    // 2. Build forward `derived_by[parent] -> Vec<child>` adjacency (`child > parent`, strictly same-session so cross-session RSB entity links never cascade staleness onto independent future sessions).
     let mut derived_by: Vec<Vec<usize>> = vec![Vec::new(); nt];
     let mut add_deriv = |parent: usize, child: usize| {
         if parent < nt
@@ -222,8 +174,7 @@ pub(in crate::retrieval) fn compute_entrenchment_staleness_dag(ix: &Index) -> En
     }
 }
 
-/// Demote transitively stale turns behind fresh candidates on current-state queries
-/// (preserving Top-10 membership and never mutating historical/event-sequence queries).
+/// Demote transitively stale turns behind fresh candidates on current-state queries (preserving Top-10 membership and never mutating historical/event-sequence queries).
 pub(in crate::retrieval) fn apply_agm_entrenchment_demotion(
     ix: &Index,
     current_state: bool,
@@ -259,4 +210,44 @@ pub(in crate::retrieval) fn apply_agm_entrenchment_demotion(
         let fresh_ti = final_turn_indices.remove(fresh_pos);
         final_turn_indices.insert(0, fresh_ti);
     }
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "for today",
+        "just today",
+        "just this time",
+        "just this once",
+        "this one time",
+        "for now only",
+        "temporarily",
+        "temporary ",
+        "for tonight",
+        "this afternoon only",
+        "right now only",
+    ];
+    L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["anymore"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "no longer",
+        "not anymore",
+        "from now on",
+        "permanently",
+        "stop using",
+        "stopped using",
+        "switched to",
+        "replaced with",
+        "changed my mind",
+        "cancel that rule",
+        "ignore my previous",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

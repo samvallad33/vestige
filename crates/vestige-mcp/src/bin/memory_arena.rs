@@ -1,9 +1,9 @@
 //! #835 Reproducible MemoryArena & Public Benchmark Suite CLI.
-//!
-//! Usage:
-//!   cargo run --release --bin memory_arena -- --suite all
-//!   cargo run --release --bin memory_arena -- --suite scorecard --json
-//!   cargo run --release --bin memory_arena -- --suite stage1 --live
+
+#![allow(
+    clippy::print_stdout,
+    reason = "MemoryArena CLI emits benchmark tables or JSON payloads directly to stdout"
+)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,15 +51,15 @@ fn find_results_dir(requested: &Path) -> PathBuf {
         .join("../..")
         .join(requested);
     if fallback.is_dir() {
-        return fallback;
+        fallback
+    } else {
+        requested.to_path_buf()
     }
-    requested.to_path_buf()
 }
 
 fn collect_receipts(dir: &Path) -> Vec<(String, Value)> {
-    let mut rows = Vec::new();
     let Ok(rd) = fs::read_dir(dir) else {
-        return rows;
+        return Vec::new();
     };
     let mut files: Vec<PathBuf> = rd
         .flatten()
@@ -67,81 +67,82 @@ fn collect_receipts(dir: &Path) -> Vec<(String, Value)> {
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
         .collect();
     files.sort();
-    for path in files {
-        if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        {
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let val: Value = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
             let name = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("unknown")
                 .to_string();
-            rows.push((name, val));
-        }
-    }
-    rows
+            Some((name, val))
+        })
+        .collect()
 }
 
 fn run_live_suite(only: Option<&str>) -> anyhow::Result<()> {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let script = repo_root.join("benchmarks/run_stage1_retrieval.mjs");
     let mut cmd = Command::new("node");
-    cmd.current_dir(&repo_root).arg(&script);
+    cmd.current_dir(&repo_root)
+        .arg(repo_root.join("benchmarks/run_stage1_retrieval.mjs"));
     if let Some(filter) = only.filter(|s| !s.is_empty()) {
         cmd.arg(format!("--only={filter}"));
     }
     let status = cmd.status()?;
-    if !status.success() {
-        anyhow::bail!("live benchmark runner exited with {status}");
-    }
+    anyhow::ensure!(
+        status.success(),
+        "live benchmark runner exited with {status}"
+    );
     Ok(())
 }
 
 fn build_architecture_profiles() -> Vec<Value> {
-    let mut list = Vec::new();
-    list.push(json!({
+    let mut list = vec![json!({
         "system": format!("Vestige v{} (Local Rust)", env!("CARGO_PKG_VERSION")),
         "embeddings": "None (0)",
         "llm_calls": 0,
         "cost_per_1k_usd": 0.0,
         "rss_mb": 350,
         "proof": "BLAKE3 + Ed25519 + Strata"
-    }));
-    list.push(json!({
-        "system": "Mem0 / Mem0-Graph",
-        "embeddings": "External vector DB + embedding API",
-        "llm_calls": "1-3 per write/query",
-        "cost_per_1k_usd": "variable API",
-        "proof": "None"
-    }));
-    list.push(json!({
-        "system": "Letta / MemGPT",
-        "embeddings": "Archival vector index",
-        "llm_calls": "multi-turn tool loop",
-        "cost_per_1k_usd": "variable API",
-        "proof": "None"
-    }));
-    list.push(json!({
-        "system": "Zep / Graphiti",
-        "embeddings": "Embeddings + LLM extraction",
-        "llm_calls": "per episode",
-        "cost_per_1k_usd": "cloud/API",
-        "proof": "None"
-    }));
-    list.push(json!({
-        "system": "Microsoft GraphRAG",
-        "embeddings": "Embeddings + LLM summaries",
-        "llm_calls": "O(chunks)",
-        "cost_per_1k_usd": "high ingest cost",
-        "proof": "None"
-    }));
+    })];
+    for (sys, emb, calls, cost) in [
+        (
+            "Mem0 / Mem0-Graph",
+            "External vector DB + embedding API",
+            "1-3 per write/query",
+            "variable API",
+        ),
+        (
+            "Letta / MemGPT",
+            "Archival vector index",
+            "multi-turn tool loop",
+            "variable API",
+        ),
+        (
+            "Zep / Graphiti",
+            "Embeddings + LLM extraction",
+            "per episode",
+            "cloud/API",
+        ),
+        (
+            "Microsoft GraphRAG",
+            "Embeddings + LLM summaries",
+            "O(chunks)",
+            "high ingest cost",
+        ),
+    ] {
+        list.push(json!({
+            "system": sys,
+            "embeddings": emb,
+            "llm_calls": calls,
+            "cost_per_1k_usd": cost,
+            "proof": "None"
+        }));
+    }
     list
 }
 
-#[allow(
-    clippy::print_stdout,
-    reason = "MemoryArena CLI emits benchmark tables or JSON payloads directly to stdout"
-)]
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.live || args.suite == Suite::Stage1 {
@@ -149,18 +150,19 @@ fn main() -> anyhow::Result<()> {
     }
     let dir = find_results_dir(&args.results_dir);
     let receipts = collect_receipts(&dir);
-    let profiles = build_architecture_profiles();
 
     if args.json {
         let receipt_map: serde_json::Map<String, Value> = receipts.into_iter().collect();
-        let payload = json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "results_dir": dir,
-            "receipt_count": receipt_map.len(),
-            "receipts": receipt_map,
-            "architecture_comparison": profiles,
-        });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "results_dir": dir,
+                "receipt_count": receipt_map.len(),
+                "receipts": receipt_map,
+                "architecture_comparison": build_architecture_profiles(),
+            }))?
+        );
         return Ok(());
     }
 
@@ -174,12 +176,13 @@ fn main() -> anyhow::Result<()> {
         receipts.len()
     );
     println!(
-        "Engine: Pure Deterministic Integer Q16.16 Rust | 0 Embeddings | 0 LLM Calls | $0.00/1k queries"
+        "Engine: Pure Deterministic Integer Q16.16 Rust | 0 Embeddings | 0 LLM Calls | $0.00/1k queries\n"
     );
-    println!();
     for (name, val) in &receipts {
-        let keys = val.as_object().map_or(0, serde_json::Map::len);
-        println!("  [OK] receipt={name}.json ({keys} top-level fields)");
+        println!(
+            "  [OK] receipt={name}.json ({} top-level fields)",
+            val.as_object().map_or(0, serde_json::Map::len)
+        );
     }
     if receipts.is_empty() {
         println!(
@@ -187,9 +190,8 @@ fn main() -> anyhow::Result<()> {
             dir.display()
         );
     }
-    println!();
     println!(
-        "Use `--json` for full structured metrics or `--live` to run `node benchmarks/run_stage1_retrieval.mjs`."
+        "\nUse `--json` for full structured metrics or `--live` to run `node benchmarks/run_stage1_retrieval.mjs`."
     );
     Ok(())
 }

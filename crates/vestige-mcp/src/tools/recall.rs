@@ -1,188 +1,137 @@
-//! Unified `recall` Tool (v2.2 — Tool Consolidation, HOT PATH)
-//!
-//! Folds the four retrieval/reasoning tools into one mode-dispatched surface:
-//!
-//!   mode = lookup (DEFAULT) | reason | contradictions
-//!
-//! - `lookup` (default) → hybrid search (the former `search`). This is the hot
-//!   path: with no `mode` set, `recall` is a ZERO-overhead pass-through to
-//!   `search_unified::execute` — it must never pay the cost of the reasoning
-//!   path. (`deep_reference`/`reason` runs spreading activation + FSRS trust
-//!   scoring + contradiction analysis and is 5–10× slower.)
-//! - `reason` → deep cognitive reasoning across memories (former
-//!   `deep_reference` / `cross_reference`).
-//! - `contradictions` → trust-weighted disagreement pairs (former
-//!   `contradictions`).
-//!
-//! ## Handle mode (handle-based recall — EXACT/PREFIX only, no fuzzy)
-//!
-//! When the args contain a `handle` key (even empty), the tool switches to the
-//! handle flow BEFORE any mode dispatch: the handle (memory id, commit sha,
-//! file path, symbol, test name, run id, tool-call id, or tag) is resolved
-//! exactly (or by unique sha/symbol prefix) and the response is the resolved
-//! node payloads plus one-hop `memory_connections` neighbors. Free text with
-//! no handle inside handle mode returns the `handle_required` error payload
-//! with top exact/prefix candidates. Args without a `handle` key keep the
-//! legacy mode dispatch untouched — this is the flip point for making recall
-//! handle-only by default later.
-//!
-//! The schema is derived from `search_unified::schema()` (so every lookup
-//! parameter stays available and documented) plus the `mode` discriminator and
-//! the reason/contradictions fields. `query` is NOT globally required because
-//! the contradictions mode is scoped by `topic`; per-mode requirements are
-//! validated at runtime.
+//! Unified `recall` Tool — handle-based exact/prefix resolution and legacy lookup/reason/contradictions dispatch.
 
-use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use vestige_core::storage::{HandleKind, HandleResolution, MAX_CANDIDATES};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use vestige_core::neuroscience::ActiveForgettingSystem;
+use vestige_core::retrieval::{Params, Query, RankRequest, Session, Turn, TurnLink, rank};
+use vestige_core::storage::{HANDLE_REQUIRED_DETAIL, HandleKind, HandleResolution, MAX_CANDIDATES};
 use vestige_core::{KnowledgeNode, OutputConfig, Storage};
 
 use crate::cognitive::CognitiveEngine;
 
-/// Discriminated-union schema for the unified `recall` tool.
-///
-/// Built on top of `search_unified::schema()` so all lookup parameters carry
-/// through verbatim; the `required: ["query"]` constraint is dropped (validated
-/// per-mode at runtime) and the mode/reason/contradictions fields are added.
+const MAX_NEIGHBOR_EDGES: usize = 20;
+const DEFAULT_TAG_LIMIT: usize = 20;
+
+fn prefix_descriptions(props: &mut serde_json::Map<String, Value>, fields: &[&str], prefix: &str) {
+    for &field in fields {
+        if let Some(property) = props.get_mut(field).and_then(Value::as_object_mut) {
+            let prior = property
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            property.insert(
+                "description".to_string(),
+                json!(format!("{prefix} {prior}")),
+            );
+        }
+    }
+}
+
 pub fn schema() -> Value {
     let mut schema = super::search_unified::schema();
-
     if let Some(obj) = schema.as_object_mut() {
         obj.insert(
             "description".to_string(),
-            serde_json::json!(
-                "Pass handle: a full memory id or an exact tag. Every other field belongs to the legacy engine's lookup, reason and contradictions modes; Strata returns similarity_disabled for them. reason takes query, depth, limit, scope/includeCrossScope, the retention/score/type/tag/validAt/source filters and token_budget, and rejects lookup-only controls. contradictions takes topic, since, min_trust, limit and scope/includeCrossScope, and rejects token_budget and the lookup/reason filters instead of silently ignoring them."
-            ),
+            json!("Pass handle: a full memory id or an exact tag. Every other field belongs to the legacy engine's lookup, reason and contradictions modes; Strata returns similarity_disabled for them. reason takes query, depth, limit, scope/includeCrossScope, the retention/score/type/tag/validAt/source filters and token_budget, and rejects lookup-only controls. contradictions takes topic, since, min_trust, limit and scope/includeCrossScope, and rejects token_budget and the lookup/reason filters instead of silently ignoring them."),
         );
-        // Drop the global `query` requirement — contradictions uses `topic`.
         obj.remove("required");
-
-        if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
-            props.insert("id".into(), serde_json::json!({"type":"string", "description":"Exact memory id; alias for handle."}));
-            props.insert("file".into(), serde_json::json!({"type":"string", "description":"File path alias; resolves file:<path> handle."}));
-            // Handle mode (handle-based recall). Presence of the key — even
-            // empty — activates the handle flow at entry, before mode dispatch.
+        if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
             props.insert(
-                "handle".to_string(),
-                serde_json::json!({
+                "id".into(),
+                json!({"type": "string", "description": "Exact memory id; alias for handle."}),
+            );
+            props.insert("file".into(), json!({"type": "string", "description": "File path alias; resolves file:<path> handle."}));
+            props.insert(
+                "handle".into(),
+                json!({
                     "type": "string",
-                            "description": "[handle mode] Exact memory id or case-sensitive tag, including explicit person:Maya entities; a unique id prefix of 8+ characters also resolves. No fuzzy or lexical matching. Multi-memory results rank by updated salience, then recency, before limit, with recorded-edge neighbors."
+                    "description": "[handle mode] Exact memory id or case-sensitive tag, including explicit person:Maya entities; a unique id prefix of 8+ characters also resolves. No fuzzy or lexical matching. Multi-memory results rank by updated salience, then recency, before limit, with recorded-edge neighbors."
                 }),
             );
             props.insert(
-                "mode".to_string(),
-                serde_json::json!({
+                "mode".into(),
+                json!({
                     "type": "string",
                     "enum": ["lookup", "reason", "contradictions"],
                     "default": "lookup",
                     "description": "'lookup' (default): by handle; a free-text 'query' is legacy engine only. 'reason': legacy engine only; scoped supersession and contradiction analysis of 'query'; verify material claims against current sources. 'contradictions': legacy engine only; disagreement pairs for a 'topic', or recent memories."
                 }),
             );
-            // reason (deep_reference) extra field.
             props.insert(
-                "depth".to_string(),
-                serde_json::json!({
+                "depth".into(),
+                json!({
                     "type": "integer",
                     "description": "[reason mode] How many memories to analyze (default 20, max 50).",
-                    "minimum": 5, "maximum": 50
+                    "minimum": 5,
+                    "maximum": 50
                 }),
             );
-            // contradictions extra fields.
             props.insert(
-                "topic".to_string(),
-                serde_json::json!({
+                "topic".into(),
+                json!({
                     "type": "string",
                     "description": "[contradictions mode] Topic to scope contradiction detection. If omitted, scans recent memories."
                 }),
             );
             props.insert(
-                "since".to_string(),
-                serde_json::json!({
+                "since".into(),
+                json!({
                     "type": "string",
                     "description": "[contradictions mode] RFC3339 timestamp; only memories updated after this are considered."
                 }),
             );
             props.insert(
-                "min_trust".to_string(),
-                serde_json::json!({
+                "min_trust".into(),
+                json!({
                     "type": "number",
-                    "minimum": 0.0, "maximum": 1.0,
+                    "minimum": 0.0,
+                    "maximum": 1.0,
                     "description": "[contradictions mode] Minimum trust for both sides of a contradiction (default 0.3)."
                 }),
             );
 
-            // These lookup-pipeline controls have no honest equivalent in the
-            // reason pipeline. Mark them mode-specific in the model-facing
-            // schema; runtime validation returns a precise error if supplied.
-            for field in [
-                "detail_level",
-                "context_topics",
-                "retrieval_mode",
-                "concrete",
-                "rank_native_fusion",
-            ] {
-                if let Some(property) = props.get_mut(field).and_then(Value::as_object_mut) {
-                    let prior = property
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    property.insert(
-                        "description".to_string(),
-                        serde_json::json!(format!(
-                            "[lookup mode only; reason returns an unsupported-field error] {prior}"
-                        )),
-                    );
-                }
-            }
-
-            for field in [
-                "query",
-                "min_retention",
-                "min_similarity",
-                "exclude_types",
-                "include_types",
-                "token_budget",
-                "tag_prefix",
-                "validAt",
-                "source_system",
-                "source_project",
-                "source_id",
-                "source_type",
-                "source_author",
-                "source_updated_after",
-                "source_updated_before",
-                "source_status",
-            ] {
-                if let Some(property) = props.get_mut(field).and_then(Value::as_object_mut) {
-                    let prior = property
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    property.insert(
-                        "description".to_string(),
-                        serde_json::json!(format!(
-                            "[lookup and reason modes; contradictions returns an unsupported-field error] {prior}"
-                        )),
-                    );
-                }
-            }
+            prefix_descriptions(
+                props,
+                &[
+                    "detail_level",
+                    "context_topics",
+                    "retrieval_mode",
+                    "concrete",
+                    "rank_native_fusion",
+                ],
+                "[lookup mode only; reason returns an unsupported-field error]",
+            );
+            prefix_descriptions(
+                props,
+                &[
+                    "query",
+                    "min_retention",
+                    "min_similarity",
+                    "exclude_types",
+                    "include_types",
+                    "token_budget",
+                    "tag_prefix",
+                    "validAt",
+                    "source_system",
+                    "source_project",
+                    "source_id",
+                    "source_type",
+                    "source_author",
+                    "source_updated_after",
+                    "source_updated_before",
+                    "source_status",
+                ],
+                "[lookup and reason modes; contradictions returns an unsupported-field error]",
+            );
         }
     }
-
     schema
 }
 
-/// Unified dispatcher for `recall`. Routes on `mode` (default `lookup`).
-///
-/// HOT-PATH INVARIANT: `mode` absent ⇒ `lookup` ⇒ direct pass-through to
-/// `search_unified::execute`, no extra work.
-///
-/// HANDLE INVARIANT: a `handle` key in the args short-circuits every mode at
-/// entry (see the module docs). This gate is the single flip point for making
-/// recall handle-only by default: route the no-handle branch through
-/// [`handle_required_payload`] instead of the mode match.
 pub async fn execute(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -196,30 +145,26 @@ pub async fn execute(
     let mode = args
         .as_ref()
         .and_then(|a| a.get("mode"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("lookup");
 
     match mode {
-        // Zero-overhead default: straight to hybrid search.
         "lookup" => {
             if let Some(object) = args.as_ref().and_then(Value::as_object) {
-                let wrong_mode_fields: Vec<&str> =
-                    ["depth", "topic", "since", "min_trust", "minTrust"]
-                        .into_iter()
-                        .filter(|field| object.contains_key(*field))
-                        .collect();
-                if !wrong_mode_fields.is_empty() {
+                let wrong: Vec<&str> = ["depth", "topic", "since", "min_trust", "minTrust"]
+                    .into_iter()
+                    .filter(|field| object.contains_key(*field))
+                    .collect();
+                if !wrong.is_empty() {
                     return Err(format!(
                         "Unsupported recall lookup-mode field(s): {}.",
-                        wrong_mode_fields.join(", ")
+                        wrong.join(", ")
                     ));
                 }
             }
             super::search_unified::execute(storage, cognitive, output_config, args).await
         }
-        // Deep reasoning (deep_reference / cross_reference share this handler).
         "reason" => super::cross_reference::execute(storage, cognitive, args).await,
-        // Trust-weighted contradiction pairs (storage-only).
         "contradictions" => super::contradictions::execute(storage, args).await,
         other => Err(format!(
             "Unknown recall mode '{other}'. Use lookup|reason|contradictions."
@@ -227,34 +172,15 @@ pub async fn execute(
     }
 }
 
-// ============================================================================
-// HANDLE MODE — exact/prefix handle resolution, no fuzzy, no ranking.
-// ============================================================================
-
-/// Max one-hop neighbor edges reported per handle resolution.
-const MAX_NEIGHBOR_EDGES: usize = 20;
-/// Memories a tag returns when the caller sets no limit. An exact id returns
-/// its one memory whole; a tag returns this many at summary detail, with
-/// `totalNodes` and a `next` call for the rest.
-const DEFAULT_TAG_LIMIT: usize = 20;
-
-/// Entry gate for handle mode. Returns `None` when the args carry no `handle`
-/// key (legacy mode dispatch proceeds unchanged); otherwise the complete
-/// handle-mode response.
-/// Rank nodes in storage using the Total-Recall deterministic lexical retrieval engine.
 pub fn rank_nodes_lexical(storage: &Storage, query: &str, top_k: usize) -> Vec<(String, f32)> {
     rank_nodes_lexical_scoped(storage, None, false, None, query, top_k)
 }
 
-/// Scoped, lifecycle-filtered Total-Recall ranking over `Storage`.
-/// Enforces scope isolation (when `scope` is `Some`), excludes retired/superseded nodes
-/// unless `include_superseded` is true, filters `valid_from` / `valid_until` against `valid_at`,
-/// and applies Anderson (2025) `ActiveForgettingSystem` suppression decay.
 pub fn rank_nodes_lexical_scoped(
     storage: &Storage,
     scope: Option<&str>,
     include_superseded: bool,
-    valid_at: Option<chrono::DateTime<chrono::Utc>>,
+    valid_at: Option<DateTime<Utc>>,
     query: &str,
     top_k: usize,
 ) -> Vec<(String, f32)> {
@@ -274,10 +200,11 @@ pub fn rank_nodes_lexical_scoped(
         nodes.retain(|n| {
             n.valid_from.is_none_or(|t| t <= check_ts) && n.valid_until.is_none_or(|t| t > check_ts)
         });
-        if nodes.is_empty() {
-            return Vec::new();
-        }
-        return rank_loaded_nodes_total_recall(storage, &nodes, query, top_k);
+        return if nodes.is_empty() {
+            Vec::new()
+        } else {
+            rank_loaded_nodes_total_recall(storage, &nodes, query, top_k)
+        };
     }
     let (active_nodes, inactive_nodes): (Vec<KnowledgeNode>, Vec<KnowledgeNode>) = nodes
         .into_iter()
@@ -305,17 +232,12 @@ pub fn rank_nodes_lexical_scoped(
             if out.len() >= top_k {
                 break;
             }
-            let demoted = ((sc / max_exp) * cap * 0.5).max(1e-7);
-            out.push((id, demoted));
+            out.push((id, ((sc / max_exp) * cap * 0.5).max(1e-7)));
         }
     }
     out
 }
 
-/// Core Total-Recall bridge shared by `recall` (`rank_nodes_lexical`) and the live
-/// Reflex hook (`memory_packet::packet`). Wires recorded graph connections, active
-/// (non-undone) Retroactive Salience Backfill receipts, typed identity tags, and
-/// `ActiveForgettingSystem` suppression penalties into `vestige_core::retrieval::rank`.
 pub(crate) fn rank_loaded_nodes_total_recall(
     storage: &Storage,
     raw_nodes: &[KnowledgeNode],
@@ -326,13 +248,38 @@ pub(crate) fn rank_loaded_nodes_total_recall(
     rank_loaded_nodes_preloaded(raw_nodes, None, &receipts, Some(storage), query, top_k)
 }
 
-/// Shared Total-Recall ranker accepting pre-cached graph links and salience receipts to avoid
-/// per-query disk scans across hot `CircuitIndex` / `memory_packet` hook paths.
+fn active_receipt_pairs(receipts: &[Value]) -> Vec<(&Value, &str, &str)> {
+    let undone: HashSet<&str> = receipts
+        .iter()
+        .filter_map(|row| {
+            row.get("undo_of")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        })
+        .collect();
+    receipts
+        .iter()
+        .filter_map(|row| {
+            if row.get("undo_of").is_some_and(|v| !v.is_null()) {
+                return None;
+            }
+            if row
+                .get("receipt_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| undone.contains(id))
+            {
+                return None;
+            }
+            let mem = row.get("memory_id").and_then(Value::as_str).unwrap_or("");
+            let trig = row.get("trigger_id").and_then(Value::as_str).unwrap_or("");
+            (!mem.is_empty() && !trig.is_empty() && mem != trig).then_some((row, trig, mem))
+        })
+        .collect()
+}
+
 pub(crate) fn rank_loaded_nodes_preloaded(
     raw_nodes: &[KnowledgeNode],
-    preloaded_links: Option<
-        &std::collections::HashMap<String, Vec<vestige_core::retrieval::TurnLink>>,
-    >,
+    preloaded_links: Option<&HashMap<String, Vec<TurnLink>>>,
     receipts: &[Value],
     storage_fallback: Option<&Storage>,
     query: &str,
@@ -343,8 +290,8 @@ pub(crate) fn rank_loaded_nodes_preloaded(
     }
     let mut nodes: Vec<&KnowledgeNode> = raw_nodes.iter().collect();
     nodes.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-    let forgetting = vestige_core::neuroscience::ActiveForgettingSystem::default();
-    let penalty_by_id: std::collections::HashMap<&str, f32> = nodes
+    let forgetting = ActiveForgettingSystem::default();
+    let penalty_by_id: HashMap<&str, f32> = nodes
         .iter()
         .filter(|n| n.suppression_count > 0)
         .map(|n| {
@@ -357,12 +304,8 @@ pub(crate) fn rank_loaded_nodes_preloaded(
         })
         .collect();
 
-    // Exact edges the ranker can follow: recorded graph links, backfill receipts,
-    // and typed tags (`person:`, `place:`). Built from ids, not from words.
-    let mut links_of: std::collections::HashMap<String, Vec<vestige_core::retrieval::TurnLink>> =
-        std::collections::HashMap::new();
-    let mut tag_members: std::collections::BTreeMap<&str, Vec<&str>> =
-        std::collections::BTreeMap::new();
+    let mut links_of: HashMap<String, Vec<TurnLink>> = HashMap::new();
+    let mut tag_members: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for node in &nodes {
         if let Some(pre) = preloaded_links {
             if let Some(conns) = pre.get(&node.id)
@@ -381,16 +324,13 @@ pub(crate) fn rank_loaded_nodes_preloaded(
                 } else {
                     continue;
                 };
-                if other.is_empty() || other == node.id {
-                    continue;
-                }
-                links_of.entry(node.id.clone()).or_default().push(
-                    vestige_core::retrieval::TurnLink {
+                if !other.is_empty() && other != node.id {
+                    links_of.entry(node.id.clone()).or_default().push(TurnLink {
                         kind: edge.link_type,
                         to: other,
                         degree: 2,
-                    },
-                );
+                    });
+                }
             }
         }
         for tag in &node.tags {
@@ -402,69 +342,34 @@ pub(crate) fn rank_loaded_nodes_preloaded(
             }
         }
     }
-    if !receipts.is_empty() {
-        let undone: std::collections::HashSet<&str> = receipts
-            .iter()
-            .filter_map(|row| {
-                row.get("undo_of")
-                    .and_then(|v| v.as_str())
-                    .filter(|id| !id.is_empty())
-            })
-            .collect();
-        for row in receipts {
-            if row.get("undo_of").is_some_and(|v| !v.is_null()) {
-                continue;
-            }
-            if row
-                .get("receipt_id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|id| undone.contains(id))
-            {
-                continue;
-            }
-            let memory = row.get("memory_id").and_then(|v| v.as_str()).unwrap_or("");
-            let trigger = row.get("trigger_id").and_then(|v| v.as_str()).unwrap_or("");
-            if memory.is_empty() || trigger.is_empty() || memory == trigger {
-                continue;
-            }
-            links_of.entry(trigger.to_string()).or_default().push(
-                vestige_core::retrieval::TurnLink {
-                    kind: "backfill".into(),
-                    to: memory.to_string(),
-                    degree: 2,
-                },
-            );
-        }
+    for (_, trigger, memory) in active_receipt_pairs(receipts) {
+        links_of
+            .entry(trigger.to_string())
+            .or_default()
+            .push(TurnLink {
+                kind: "backfill".into(),
+                to: memory.to_string(),
+                degree: 2,
+            });
     }
     for ids in tag_members.values_mut() {
         ids.sort_unstable();
         ids.dedup();
-        if ids.len() < 2 {
-            continue;
-        }
-        let degree = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-        let Some(&canonical) = ids.first() else {
-            continue;
-        };
-        for &id in ids.iter().skip(1) {
-            links_of
-                .entry(id.to_string())
-                .or_default()
-                .push(vestige_core::retrieval::TurnLink {
+        if let [canonical, rest @ ..] = ids.as_slice()
+            && !rest.is_empty()
+        {
+            let degree = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+            for &id in rest {
+                links_of.entry(id.to_string()).or_default().push(TurnLink {
                     kind: "tag".into(),
-                    to: canonical.to_string(),
+                    to: (*canonical).to_string(),
                     degree,
                 });
+            }
         }
     }
 
-    // One session per UTC day. Same-day turns stay a micro-scene; distinct
-    // days are the sessions the chrono-lasso and event-sequence diversity
-    // penalties actually separate.
-    let mut by_day: std::collections::BTreeMap<
-        String,
-        (i64, String, Vec<vestige_core::retrieval::Turn>),
-    > = std::collections::BTreeMap::new();
+    let mut by_day: BTreeMap<String, (i64, String, Vec<Turn>)> = BTreeMap::new();
     for node in nodes {
         let day = node.created_at.format("%Y-%m-%d").to_string();
         let role = if node.tags.iter().any(|t| t == "assistant" || t == "system") {
@@ -485,12 +390,11 @@ pub(crate) fn rank_loaded_nodes_preloaded(
                 Vec::new(),
             )
         });
-        let links = links_of.remove(&node.id).unwrap_or_default();
-        entry.2.push(vestige_core::retrieval::Turn {
+        entry.2.push(Turn {
             id: node.id.clone(),
             role,
             content: format!("{} {}", node.content, node.tags.join(" ")),
-            links,
+            links: links_of.remove(&node.id).unwrap_or_default(),
             #[allow(
                 clippy::cast_possible_truncation,
                 reason = "FSRS stability fits in f32"
@@ -500,54 +404,49 @@ pub(crate) fn rank_loaded_nodes_preloaded(
     }
     let sessions = by_day
         .into_iter()
-        .map(
-            |(day, (timestamp, date, turns))| vestige_core::retrieval::Session {
-                id: day,
-                date,
-                timestamp,
-                turns,
-            },
-        )
+        .map(|(id, (timestamp, date, turns))| Session {
+            id,
+            date,
+            timestamp,
+            turns,
+        })
         .collect();
 
-    let now = chrono::Utc::now();
-    let req = vestige_core::retrieval::RankRequest {
+    let resp = rank(&RankRequest {
         sessions,
-        queries: vec![vestige_core::retrieval::Query {
+        queries: vec![Query {
             text: query.to_string(),
-            date: now.to_rfc3339(),
+            date: Utc::now().to_rfc3339(),
         }],
         top_k: top_k.max(1),
-        params: vestige_core::retrieval::Params::default(),
-    };
-
-    let resp = vestige_core::retrieval::rank(&req);
-    let has_penalties = !penalty_by_id.is_empty();
-    let mut scored: Vec<(String, f32)> = resp.results.into_iter().next().map_or_default(|q_res| {
-        let top_raw = q_res
-            .turns
-            .iter()
-            .map(|h| h.score)
-            .fold(0.0f32, f32::max)
-            .max(1e-4);
-        q_res
-            .turns
-            .into_iter()
-            .enumerate()
-            .filter_map(|(rk, hit)| {
-                if hit.score <= 0.0 {
-                    return None;
-                }
-                #[allow(clippy::cast_precision_loss, reason = "rank index fits in f32")]
-                let rank_preserving = top_raw / (1.0 + 0.05 * (rk as f32));
-                let mult = 1.0 - penalty_by_id.get(hit.id.as_str()).copied().unwrap_or(0.0);
-                let adj = rank_preserving * mult;
-                (adj > 0.0).then_some((hit.id, adj))
-            })
-            .collect()
+        params: Params::default(),
     });
-    if has_penalties {
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let Some(q_res) = resp.results.into_iter().next() else {
+        return Vec::new();
+    };
+    let top_raw = q_res
+        .turns
+        .iter()
+        .map(|h| h.score)
+        .fold(0.0_f32, f32::max)
+        .max(1e-4);
+    let mut scored: Vec<(String, f32)> = q_res
+        .turns
+        .into_iter()
+        .enumerate()
+        .filter_map(|(rk, hit)| {
+            if hit.score <= 0.0 {
+                return None;
+            }
+            #[allow(clippy::cast_precision_loss, reason = "rank index fits in f32")]
+            let rank_preserving = top_raw / (1.0 + 0.05 * (rk as f32));
+            let mult = 1.0 - penalty_by_id.get(hit.id.as_str()).copied().unwrap_or(0.0);
+            let adj = rank_preserving * mult;
+            (adj > 0.0).then_some((hit.id, adj))
+        })
+        .collect();
+    if !penalty_by_id.is_empty() {
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
     }
     scored.truncate(top_k);
     scored
@@ -573,13 +472,24 @@ fn filter_resolution_scope(
     res
 }
 
+fn normalize_file_handle(raw: &str) -> String {
+    let stripped = raw.strip_prefix("file:").unwrap_or(raw);
+    stripped
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .split('#')
+        .next()
+        .unwrap_or(stripped)
+        .to_string()
+}
+
 #[derive(Clone, Copy)]
 struct ResolutionOptions<'a> {
     limit: Option<usize>,
     detail_level: Option<&'a str>,
     offset: usize,
     scope: Option<&'a str>,
-    valid_at: Option<chrono::DateTime<chrono::Utc>>,
+    valid_at: Option<DateTime<Utc>>,
 }
 
 #[allow(
@@ -590,15 +500,15 @@ fn handle_flow(storage: &Arc<Storage>, args: &Option<Value>) -> Option<Result<Va
     let object = args.as_ref()?.as_object()?;
     let limit = object
         .get("limit")
-        .and_then(serde_json::Value::as_u64)
+        .and_then(Value::as_u64)
         .map(|n| usize::try_from(n).unwrap_or(usize::MAX).max(1));
     let detail_level = object
         .get("detail_level")
         .or_else(|| object.get("detailLevel"))
-        .and_then(|v| v.as_str());
+        .and_then(Value::as_str);
     let offset = object
         .get("offset")
-        .and_then(serde_json::Value::as_u64)
+        .and_then(Value::as_u64)
         .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let include_cross_scope = object
         .get("includeCrossScope")
@@ -637,107 +547,33 @@ fn handle_flow(storage: &Arc<Storage>, args: &Option<Value>) -> Option<Result<Va
         scope: explicit_scope,
         valid_at,
     };
-    if !object.contains_key("handle") {
-        // Check if an id was passed directly (absorbing memory(action="get", id=...))
-        if let Some(id) = object.get("id").and_then(|v| v.as_str()).map(str::trim)
-            && !id.is_empty()
-        {
-            let resolution = filter_resolution_scope(
-                storage.as_ref(),
-                storage.resolve_handle(id),
-                explicit_scope,
-            );
-            return Some(Ok(handle_resolution_payload(storage, id, resolution, opts)));
-        }
-        if let Some(raw_file) = object.get("file").and_then(|v| v.as_str()).map(str::trim)
-            && !raw_file.is_empty()
-        {
-            let norm = raw_file
-                .strip_prefix("file:")
-                .unwrap_or(raw_file)
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .split('#')
-                .next()
-                .unwrap_or(raw_file)
-                .to_string();
-            let file_handle = format!("file:{norm}");
-            let mut resolved_handle = file_handle.clone();
-            let mut resolution = filter_resolution_scope(
-                storage.as_ref(),
-                storage.resolve_handle(&file_handle),
-                explicit_scope,
-            );
-            if resolution.ids.is_empty() && resolution.candidates.is_empty() {
-                let raw_res = filter_resolution_scope(
-                    storage.as_ref(),
-                    storage.resolve_handle(&norm),
-                    explicit_scope,
-                );
-                if !raw_res.ids.is_empty() || !raw_res.candidates.is_empty() {
-                    resolved_handle = norm;
-                    resolution = raw_res;
-                }
-            }
-            return Some(Ok(handle_resolution_payload(
+    let resolve_scoped = |q: &str| {
+        filter_resolution_scope(storage.as_ref(), storage.resolve_handle(q), explicit_scope)
+    };
+
+    if let Some(handle_val) = object.get("handle") {
+        let handle = handle_val.as_str().map_or("", str::trim);
+        if handle.is_empty() {
+            let free_text = object
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return Some(Ok(handle_required_payload(
                 storage,
-                &resolved_handle,
-                resolution,
-                opts,
+                free_text,
+                explicit_scope,
             )));
         }
-        // A Strata log has no free-text search, so a `query` there can only be
-        // an exact handle. Resolve it as one instead of refusing an id or a tag
-        // because it arrived under the other parameter name.
-        let query = object
-            .get("query")
-            .and_then(|v| v.as_str())
-            .map_or("", str::trim);
-        if query.is_empty() || !crate::strata_memory::is_strata_backend(storage.as_ref()) {
-            return None;
-        }
-        let resolution = filter_resolution_scope(
-            storage.as_ref(),
-            storage.resolve_handle(query),
-            explicit_scope,
-        );
-        if resolution.ids.is_empty() && resolution.candidates.is_empty() {
-            return Some(Ok(handle_required_payload(storage, query, explicit_scope)));
-        }
-        return Some(Ok(handle_resolution_payload(
-            storage, query, resolution, opts,
-        )));
-    }
-    let handle = object
-        .get("handle")
-        .and_then(|v| v.as_str())
-        .map_or("", str::trim);
-    if !handle.is_empty() {
         let mut resolved_handle = handle.to_string();
-        let mut resolution = filter_resolution_scope(
-            storage.as_ref(),
-            storage.resolve_handle(&resolved_handle),
-            explicit_scope,
-        );
+        let mut resolution = resolve_scoped(&resolved_handle);
         if resolution.ids.is_empty()
             && resolution.candidates.is_empty()
             && !handle.contains(':')
             && !handle.chars().any(char::is_whitespace)
             && (handle.contains('/') || handle.contains('\\') || handle.contains('.'))
         {
-            let norm = handle
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .split('#')
-                .next()
-                .unwrap_or(handle)
-                .to_string();
-            let file_tag = format!("file:{norm}");
-            let fallback = filter_resolution_scope(
-                storage.as_ref(),
-                storage.resolve_handle(&file_tag),
-                explicit_scope,
-            );
+            let file_tag = format!("file:{}", normalize_file_handle(handle));
+            let fallback = resolve_scoped(&file_tag);
             if !fallback.ids.is_empty() || !fallback.candidates.is_empty() {
                 resolved_handle = file_tag;
                 resolution = fallback;
@@ -750,28 +586,61 @@ fn handle_flow(storage: &Arc<Storage>, args: &Option<Value>) -> Option<Result<Va
             opts,
         )));
     }
-    // `handle` present but empty/non-string: free text with no handle — the
-    // handle_required payload, with candidates mined from the free text.
-    let free_text = object
+
+    if let Some(id) = object.get("id").and_then(Value::as_str).map(str::trim)
+        && !id.is_empty()
+    {
+        return Some(Ok(handle_resolution_payload(
+            storage,
+            id,
+            resolve_scoped(id),
+            opts,
+        )));
+    }
+    if let Some(raw_file) = object.get("file").and_then(Value::as_str).map(str::trim)
+        && !raw_file.is_empty()
+    {
+        let norm = normalize_file_handle(raw_file);
+        let file_handle = format!("file:{norm}");
+        let mut resolved_handle = file_handle;
+        let mut resolution = resolve_scoped(&resolved_handle);
+        if resolution.ids.is_empty() && resolution.candidates.is_empty() {
+            let raw_res = resolve_scoped(&norm);
+            if !raw_res.ids.is_empty() || !raw_res.candidates.is_empty() {
+                resolved_handle = norm;
+                resolution = raw_res;
+            }
+        }
+        return Some(Ok(handle_resolution_payload(
+            storage,
+            &resolved_handle,
+            resolution,
+            opts,
+        )));
+    }
+    let query = object
         .get("query")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    Some(Ok(handle_required_payload(
-        storage,
-        free_text,
-        explicit_scope,
-    )))
+        .and_then(Value::as_str)
+        .map_or("", str::trim);
+    if query.is_empty() || !crate::strata_memory::is_strata_backend(storage.as_ref()) {
+        return None;
+    }
+    let resolution = resolve_scoped(query);
+    if resolution.ids.is_empty() && resolution.candidates.is_empty() {
+        Some(Ok(handle_required_payload(storage, query, explicit_scope)))
+    } else {
+        Some(Ok(handle_resolution_payload(
+            storage, query, resolution, opts,
+        )))
+    }
 }
 
-/// Response payload for a resolved (or ambiguous, or unresolved) handle.
 fn handle_resolution_payload(
     storage: &Arc<Storage>,
     handle: &str,
     resolution: HandleResolution,
     opts: ResolutionOptions<'_>,
 ) -> Value {
-    // One memory asked for by id comes back whole; a tag comes back as a
-    // page of summaries unless the caller asks for more.
     let single = resolution.ids.len() == 1;
     let detail_level = opts
         .detail_level
@@ -779,45 +648,41 @@ fn handle_resolution_payload(
     let limit = opts
         .limit
         .or_else(|| (!single).then_some(DEFAULT_TAG_LIMIT));
-    let offset = opts.offset;
-    let scope = opts.scope;
-    let valid_at = opts.valid_at;
     if !resolution.ids.is_empty() {
-        let mut indexed_nodes: Vec<(usize, String, KnowledgeNode)> = resolution
+        let mut indexed_nodes: Vec<(String, KnowledgeNode)> = resolution
             .ids
             .iter()
-            .enumerate()
-            .filter_map(|(idx, id)| {
+            .filter_map(|id| {
                 storage
                     .get_node(id)
                     .ok()
                     .flatten()
                     .filter(|n| {
-                        valid_at.is_none_or(|ts| {
+                        opts.valid_at.is_none_or(|ts| {
                             n.valid_from.is_none_or(|t| t <= ts)
                                 && n.valid_until.is_none_or(|t| t > ts)
                         })
                     })
-                    .map(|node| (idx, id.clone(), node))
+                    .map(|node| (id.clone(), node))
             })
             .collect();
         let total_nodes = indexed_nodes.len();
         if indexed_nodes.len() > 1 {
             let salience = super::memory_packet::scores(storage.as_ref());
-            indexed_nodes.sort_by(|(_, _, a), (_, _, b)| {
+            indexed_nodes.sort_by(|(_, a), (_, b)| {
                 b.is_currently_valid()
                     .cmp(&a.is_currently_valid())
                     .then_with(|| super::memory_packet::compare(a, b, &salience))
             });
         }
-        if offset > 0 {
-            indexed_nodes.drain(..offset.min(indexed_nodes.len()));
+        if opts.offset > 0 {
+            indexed_nodes.drain(..opts.offset.min(indexed_nodes.len()));
         }
         if let Some(l) = limit {
             indexed_nodes.truncate(l);
         }
-        let active_ids: Vec<String> = indexed_nodes.iter().map(|(_, id, _)| id.clone()).collect();
-        let raw_nodes: Vec<KnowledgeNode> = indexed_nodes.into_iter().map(|(_, _, n)| n).collect();
+        let active_ids: Vec<String> = indexed_nodes.iter().map(|(id, _)| id.clone()).collect();
+        let raw_nodes: Vec<KnowledgeNode> = indexed_nodes.into_iter().map(|(_, n)| n).collect();
         let tier = super::wire_codec::DetailTier::parse(opts.detail_level);
         let compact = super::wire_codec::build_compact_recall_packet(
             &raw_nodes,
@@ -829,8 +694,8 @@ fn handle_resolution_payload(
             .into_iter()
             .map(|n| node_payload_with_detail(&n, detail_level))
             .collect();
-        let neighbors = one_hop_neighbors(storage, &active_ids, detail_level, scope);
-        let mut out = serde_json::json!({
+        let neighbors = one_hop_neighbors(storage, &active_ids, detail_level, opts.scope);
+        let mut out = json!({
             "handle": handle,
             "kind": resolution.kind.as_str(),
             "exact": resolution.exact,
@@ -841,12 +706,12 @@ fn handle_resolution_payload(
         });
         if let Some(obj) = out.as_object_mut() {
             if nodes.len() < total_nodes {
-                obj.insert("totalNodes".to_string(), serde_json::json!(total_nodes));
-                let shown_through = offset + nodes.len();
+                obj.insert("totalNodes".to_string(), json!(total_nodes));
+                let shown_through = opts.offset + nodes.len();
                 if shown_through < total_nodes {
                     obj.insert(
                         "next".to_string(),
-                        serde_json::json!({
+                        json!({
                             "handle": handle,
                             "offset": shown_through,
                             "limit": limit,
@@ -856,15 +721,18 @@ fn handle_resolution_payload(
                 }
             }
             if !single && detail_level == "summary" {
-                obj.insert("detailLevel".to_string(), serde_json::json!("summary"));
+                obj.insert("detailLevel".to_string(), json!("summary"));
             }
         }
         return out;
     }
     if !resolution.candidates.is_empty() {
-        let cands = candidate_json(&resolution);
-        let discovered = cands.clone();
-        return serde_json::json!({
+        let cands: Vec<Value> = resolution
+            .candidates
+            .iter()
+            .map(|(id, kind)| json!({"id": id, "kind": kind.as_str()}))
+            .collect();
+        return json!({
             "error": "ambiguous",
             "detail": format!(
                 "handle prefix matched {} record(s); pass a longer prefix or the full id",
@@ -873,15 +741,13 @@ fn handle_resolution_payload(
             "handle": handle,
             "kind": resolution.kind.as_str(),
             "candidates": cands,
-            "discovered_handles": discovered,
+            "discovered_handles": cands,
         });
     }
-    // Nothing matched. The resolver's own message is more specific than the
-    // generic detail when it was a too-short sha, so prefer it when present.
     let detail = resolution
         .handle_required
-        .unwrap_or_else(|| vestige_core::storage::HANDLE_REQUIRED_DETAIL.to_string());
-    serde_json::json!({
+        .unwrap_or_else(|| HANDLE_REQUIRED_DETAIL.to_string());
+    json!({
         "error": "handle_required",
         "detail": detail,
         "candidates": [],
@@ -889,20 +755,12 @@ fn handle_resolution_payload(
     })
 }
 
-/// The `handle_required` payload for free text.
-///
-/// On a Strata log the candidates are what the whole string resolves to as a
-/// handle, and nothing else: the text is never split into words to look for a
-/// tag or an id inside it, because a word that happens to equal a tag is a
-/// keyword match, not a handle the caller declared. The legacy engine also
-/// tries each identifier-shaped token through its resolver.
 fn handle_required_payload(storage: &Arc<Storage>, free_text: &str, scope: Option<&str>) -> Value {
     let mut candidates: Vec<(String, HandleKind)> = Vec::new();
     let text = free_text.trim();
     if !text.is_empty() {
         let mut queries: Vec<&str> = vec![text];
         if !crate::strata_memory::is_strata_backend(storage.as_ref()) {
-            // Legacy engine: each identifier-shaped token too (bounded).
             queries.extend(
                 text.split(|c: char| {
                     !(c.is_alphanumeric() || c == '_' || c == '.' || c == '/' || c == '-')
@@ -913,11 +771,10 @@ fn handle_required_payload(storage: &Arc<Storage>, free_text: &str, scope: Optio
         }
         for q in queries {
             let r = filter_resolution_scope(storage.as_ref(), storage.resolve_handle(q), scope);
-            for id in &r.ids {
-                push_candidate(&mut candidates, id.clone(), r.kind);
-            }
-            for (id, kind) in &r.candidates {
-                push_candidate(&mut candidates, id.clone(), *kind);
+            for (id, kind) in r.ids.into_iter().map(|id| (id, r.kind)).chain(r.candidates) {
+                if !candidates.iter().any(|(existing, _)| *existing == id) {
+                    candidates.push((id, kind));
+                }
             }
             if candidates.len() >= MAX_CANDIDATES {
                 break;
@@ -925,39 +782,18 @@ fn handle_required_payload(storage: &Arc<Storage>, free_text: &str, scope: Optio
         }
         candidates.truncate(MAX_CANDIDATES);
     }
-    let discovered: Vec<serde_json::Value> = candidates
-        .iter()
-        .map(|(id, kind)| {
-            serde_json::json!({
-                "id": id,
-                "kind": kind.as_str(),
-                "handle": id,
-            })
-        })
-        .collect();
-    serde_json::json!({
+    json!({
         "error": "handle_required",
-        "detail": vestige_core::storage::HANDLE_REQUIRED_DETAIL,
+        "detail": HANDLE_REQUIRED_DETAIL,
         "candidates": candidates
             .iter()
-            .map(|(id, kind)| serde_json::json!({"id": id, "kind": kind.as_str()}))
+            .map(|(id, kind)| json!({"id": id, "kind": kind.as_str()}))
             .collect::<Vec<_>>(),
-        "discovered_handles": discovered,
+        "discovered_handles": candidates
+            .iter()
+            .map(|(id, kind)| json!({"id": id, "kind": kind.as_str(), "handle": id}))
+            .collect::<Vec<_>>(),
     })
-}
-
-fn push_candidate(candidates: &mut Vec<(String, HandleKind)>, id: String, kind: HandleKind) {
-    if !candidates.iter().any(|(existing, _)| *existing == id) {
-        candidates.push((id, kind));
-    }
-}
-
-fn candidate_json(resolution: &HandleResolution) -> Vec<Value> {
-    resolution
-        .candidates
-        .iter()
-        .map(|(id, kind)| serde_json::json!({"id": id, "kind": kind.as_str()}))
-        .collect()
 }
 
 fn truncate_content(text: &str, max_chars: usize) -> String {
@@ -970,12 +806,10 @@ fn truncate_content(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Lean node payload for handle responses. `createdAt` lets a caller order
-/// what one tag returns (the SessionStart rules hook lists newest first).
 fn node_payload_with_detail(node: &KnowledgeNode, detail_level: &str) -> Value {
     let currently_valid = node.is_currently_valid();
     let mut v = match detail_level {
-        "brief" => serde_json::json!({
+        "brief" => json!({
             "id": node.id,
             "stability": node.stability,
             "type": node.node_type,
@@ -985,7 +819,7 @@ fn node_payload_with_detail(node: &KnowledgeNode, detail_level: &str) -> Value {
         "summary" => {
             let parsed_why = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content);
             let content_cap = if parsed_why.is_some() { 2_400 } else { 240 };
-            let mut summary_obj = serde_json::json!({
+            let mut summary_obj = json!({
                 "id": node.id,
                 "stability": node.stability,
                 "type": node.node_type,
@@ -994,11 +828,11 @@ fn node_payload_with_detail(node: &KnowledgeNode, detail_level: &str) -> Value {
                 "createdAt": node.created_at.to_rfc3339(),
             });
             if let (Some(dw), Some(map)) = (parsed_why, summary_obj.as_object_mut()) {
-                map.insert("decisionWhy".to_string(), serde_json::json!(dw));
+                map.insert("decisionWhy".to_string(), json!(dw));
             }
             summary_obj
         }
-        _ => serde_json::json!({
+        _ => json!({
             "id": node.id,
             "stability": node.stability,
             "type": node.node_type,
@@ -1013,13 +847,27 @@ fn node_payload_with_detail(node: &KnowledgeNode, detail_level: &str) -> Value {
     v
 }
 
-fn neighbor_node_payload(node: KnowledgeNode, max_chars: Option<usize>) -> Value {
+fn neighbor_node_payload(
+    storage: &Storage,
+    other: &str,
+    full_neighbors: bool,
+    seen_nodes: &mut HashSet<String>,
+) -> Option<Value> {
+    let first_seen = seen_nodes.insert(other.to_string());
+    let max_chars = if full_neighbors {
+        None
+    } else if first_seen {
+        Some(200)
+    } else {
+        Some(80)
+    };
+    let node = storage.get_node(other).ok().flatten()?;
     let currently_valid = node.is_currently_valid();
     let content = match max_chars {
-        Some(limit) => truncate_content(&node.content, limit),
+        Some(lim) => truncate_content(&node.content, lim),
         None => node.content,
     };
-    let mut v = serde_json::json!({
+    let mut v = json!({
         "id": node.id,
         "type": node.node_type,
         "content": content,
@@ -1029,14 +877,9 @@ fn neighbor_node_payload(node: KnowledgeNode, max_chars: Option<usize>) -> Value
     if !currently_valid && let Value::Object(map) = &mut v {
         map.insert("currentlyValid".to_string(), Value::Bool(false));
     }
-    v
+    Some(v)
 }
 
-/// One hop over `memory_connections` typed edges, strongest first, deduped,
-/// capped. Each neighbor entry carries the edge (link_type + strength +
-/// direction) and a bounded neighbor node preview (unless `detail_level` is
-/// `"full_neighbors"`) so multi-KB bodies are not duplicated across up to 20
-/// edges.
 fn one_hop_neighbors(
     storage: &Arc<Storage>,
     ids: &[String],
@@ -1044,8 +887,8 @@ fn one_hop_neighbors(
     scope: Option<&str>,
 ) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
-    let mut seen_edges: Vec<(String, String)> = Vec::new();
-    let mut seen_nodes: std::collections::HashSet<String> = ids.iter().cloned().collect();
+    let mut seen_edges: HashSet<(String, String)> = HashSet::new();
+    let mut seen_nodes: HashSet<String> = ids.iter().cloned().collect();
     let full_neighbors = detail_level == "full_neighbors";
     for id in ids {
         let Ok(connections) = storage.get_connections_for_memory(id) else {
@@ -1056,34 +899,19 @@ fn one_hop_neighbors(
                 return out;
             }
             let other = if edge.source_id == *id {
-                edge.target_id.clone()
+                edge.target_id.as_str()
             } else {
-                edge.source_id.clone()
+                edge.source_id.as_str()
             };
-            if let Some(sc) = scope
-                && !storage.node_is_in_scope(&other, sc).unwrap_or(false)
-            {
+            if scope.is_some_and(|sc| !storage.node_is_in_scope(other, sc).unwrap_or(false)) {
                 continue;
             }
-            let key = (edge.source_id.clone(), edge.target_id.clone());
-            if seen_edges.contains(&key) {
+            if !seen_edges.insert((edge.source_id.clone(), edge.target_id.clone())) {
                 continue;
             }
-            seen_edges.push(key);
-            let first_seen = seen_nodes.insert(other.clone());
-            let max_chars = if full_neighbors {
-                None
-            } else if first_seen {
-                Some(200)
-            } else {
-                Some(80)
-            };
-            let node = storage
-                .get_node(&other)
-                .ok()
-                .flatten()
-                .map(|n| neighbor_node_payload(n, max_chars));
-            out.push(serde_json::json!({
+            let node =
+                neighbor_node_payload(storage.as_ref(), other, full_neighbors, &mut seen_nodes);
+            out.push(json!({
                 "from": edge.source_id,
                 "to": edge.target_id,
                 "link_type": edge.link_type,
@@ -1093,72 +921,30 @@ fn one_hop_neighbors(
             }));
         }
     }
-    // Also surface active (non-undone) Retroactive Salience Backfill edges on handle lookup
-    // so inspecting either the later trigger or the earlier memory reveals the causal RSB bond.
     if out.len() < MAX_NEIGHBOR_EDGES
         && let Ok(receipts) = storage.salience_receipts()
     {
-        let undone: std::collections::HashSet<String> = receipts
-            .iter()
-            .filter_map(|r| {
-                r.get("undo_of")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .collect();
-        let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
-        for row in receipts {
+        let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        for (row, trig, mem) in active_receipt_pairs(&receipts) {
             if out.len() >= MAX_NEIGHBOR_EDGES {
                 break;
             }
-            if row.get("undo_of").is_some_and(|v| !v.is_null()) {
-                continue;
-            }
-            if row
-                .get("receipt_id")
-                .and_then(Value::as_str)
-                .is_some_and(|rid| undone.contains(rid))
-            {
-                continue;
-            }
-            let mem = row.get("memory_id").and_then(Value::as_str).unwrap_or("");
-            let trig = row.get("trigger_id").and_then(Value::as_str).unwrap_or("");
-            if mem.is_empty() || trig.is_empty() || mem == trig {
-                continue;
-            }
-            let (matched_self, other, direction) = if id_set.contains(trig) {
-                (trig, mem, "outgoing")
+            let (other, direction) = if id_set.contains(trig) {
+                (mem, "outgoing")
             } else if id_set.contains(mem) {
-                (mem, trig, "incoming")
+                (trig, "incoming")
             } else {
                 continue;
             };
-            if let Some(sc) = scope
-                && !storage.node_is_in_scope(other, sc).unwrap_or(false)
-            {
+            if scope.is_some_and(|sc| !storage.node_is_in_scope(other, sc).unwrap_or(false)) {
                 continue;
             }
-            let key = (trig.to_string(), mem.to_string());
-            if seen_edges.contains(&key) {
+            if !seen_edges.insert((trig.to_string(), mem.to_string())) {
                 continue;
             }
-            seen_edges.push(key);
-            let first_seen = seen_nodes.insert(other.to_string());
-            let max_chars = if full_neighbors {
-                None
-            } else if first_seen {
-                Some(200)
-            } else {
-                Some(80)
-            };
-            let node = storage
-                .get_node(other)
-                .ok()
-                .flatten()
-                .map(|n| neighbor_node_payload(n, max_chars));
-            let _ = matched_self;
-            out.push(serde_json::json!({
+            let node =
+                neighbor_node_payload(storage.as_ref(), other, full_neighbors, &mut seen_nodes);
+            out.push(json!({
                 "from": trig,
                 "to": mem,
                 "link_type": "backfill",
@@ -1172,6 +958,3 @@ fn one_hop_neighbors(
     }
     out
 }
-
-// `query` on a Strata log: there is no free-text search there, so an exact
-// id or tag passed as `query` resolves as a handle.

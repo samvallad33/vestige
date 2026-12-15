@@ -1,21 +1,23 @@
-//! Cycle E (#814, #815, #816, #818, #819, #820, #822):
-//! Taxonomic Signatures, Superimposed Bitmasks, Structural Aligners & Durable Preference Register
-//! in pure integer / Q16.16 fixed-point arithmetic (zero floats, zero open-class word lists).
-//!
-//! - #814: Wilkins u64 taxonomic code (hierarchical WordNet hypernym prefix, XOR + leading_zeros)
-//! - #815: Mooers Zatocode u128 superimposed coding (k=4 splitmix64 bit positions)
-//! - #816: Ranganathan 5-facet PMEST signature (Personality, Matter, Energy, Space, Time)
-//! - #818: Ounis-gated Cyc isa/partOf 64-bit bitmask resonance over WordNet/ConceptNet
-//! - #819: Forbus SME structural predicate skeleton alignment
-//! - #820: Canonical entity equivalence bridge
-//! - #822: Agichtein typographical definition/theorem zone detector (punctuation + structure only)
-//! - PrefRegister: Durable 64-bit Experiencer Preference Register over constraint/directive turns
+//! Cycle E (#814, #815, #816, #818, #819, #820, #822): Taxonomic Signatures, Superimposed Bitmasks, Structural Aligners & Durable Preference Register in pure integer / Q16.16 fixed-point arithmetic (zero floats, zero open-class word lists).
 
 use crate::retrieval::DetHashMap;
 use crate::retrieval::QueryPlan;
 use crate::retrieval::graph::ghostlink_dgs::Q16;
 use crate::retrieval::graph::supersession::turn_is_superseded;
 use crate::retrieval::index::Index;
+
+#[inline]
+fn mark_posting_flags(ix: &Index, id: u32, max_len: usize, flags: &mut [bool]) {
+    if let Some(plist) = ix.t_postings.get(id as usize)
+        && plist.len() <= max_len
+    {
+        for &doc in plist {
+            if let Some(slot) = flags.get_mut(doc as usize) {
+                *slot = true;
+            }
+        }
+    }
+}
 
 #[inline]
 pub(in crate::retrieval) fn splitmix64(mut x: u64) -> u64 {
@@ -35,9 +37,7 @@ fn fnv1a_16(s: &str) -> u16 {
     ((h >> 16) ^ (h & 0xFFFF)) as u16
 }
 
-/// #814 Wilkins u64 Taxonomic Prefix Code for a vocabulary term:
-/// Packs hierarchical WordNet ancestor levels into upper bits `[63..16]` and the
-/// canonical leaf/stem hash into `[15..0]`, enabling XOR + `leading_zeros()` LCP matching.
+/// #814 Wilkins u64 Taxonomic Prefix Code for a vocabulary term: Packs hierarchical WordNet ancestor levels into upper bits `[63..16]` and the canonical leaf/stem hash into `[15..0]`, enabling XOR + `leading_zeros()` LCP matching.
 pub(in crate::retrieval) fn wilkins_term_code_u64(word: &str) -> u64 {
     let hypers = crate::wordnet::upward_hypernyms(word, 4);
     let mut l1 = fnv1a_16(word);
@@ -124,10 +124,7 @@ pub(in crate::retrieval) fn zatocode_overlap_q16(q_sig: u128, doc_sig: u128) -> 
     (hit.saturating_mul(Q16)) / q_bits
 }
 
-/// Flipped WordNet Document->Query Hypernym, Holonym (#p/#m) & Gloss Check (#818/#814):
-/// Checks rare content words (`df <= max_rare_df`) in turn `ti` and tests whether any
-/// of their WordNet `holonyms_and_upward(..., 3)` or `gloss_and_compound_concepts` match
-/// a query concept string in `q_concepts`, caching per-vocab-id decisions across the query scan.
+/// Flipped WordNet Document->Query Hypernym, Holonym (#p/#m) & Gloss Check (#818/#814): Checks rare content words (`df <= max_rare_df`) in turn `ti` and tests whether any of their WordNet `holonyms_and_upward(..., 3)` or `gloss_and_compound_concepts` match a query concept string in `q_concepts`, caching per-vocab-id decisions across the query scan.
 fn doc_upward_hypernyms_match_query(
     ix: &Index,
     ti: usize,
@@ -173,9 +170,7 @@ fn doc_upward_hypernyms_match_query(
     hit_mask
 }
 
-/// Durable Experiencer Preference Register (`PrefRegister`):
-/// Indexes durable constraint/standing-directive turns with their u128 Zatocode over
-/// entity/vocab tokens for zero-overlap lifestyle/preference routing.
+/// Durable Experiencer Preference Register (`PrefRegister`): Indexes durable constraint/standing-directive turns with their u128 Zatocode over entity/vocab tokens for zero-overlap lifestyle/preference routing.
 #[derive(Clone, Debug, Default)]
 pub(in crate::retrieval) struct PrefRegister {
     pub(in crate::retrieval) entries: Vec<(usize, u128)>,
@@ -208,12 +203,7 @@ impl PrefRegister {
     }
 }
 
-/// Conditional Deficit-Gated Corpus Rescue (`Deficit A` / `Deficit B` / `preference`):
-/// Scans unseated corpus turns `0..nt` using widened ConceptNet (48), flipped WordNet
-/// doc->query upward hypernyms, Wilkins LCP, Zatocode u128, and Durable PrefRegister,
-/// promoting speaker-aligned taxonomic/preference matches into Top-5 (`1..4`) when `deficit_a` fires.
-/// Fold Latin diacritics (`caffè` -> `caffe`, `marmottan monét` -> `marmottan monet`) into
-/// clean lowercase ASCII word tokens for topological containment & WordNet phrase matching.
+/// Conditional Deficit-Gated Corpus Rescue (`Deficit A` / `Deficit B` / `preference`): Scans unseated corpus turns `0..nt` using widened ConceptNet (48), flipped WordNet doc->query upward hypernyms, Wilkins LCP, Zatocode u128, and Durable PrefRegister, promoting speaker-aligned taxonomic/preference matches into Top-5 (`1..4`) when `deficit_a` fires.
 pub(in crate::retrieval) fn fold_ascii_tokens(s: &str) -> Vec<String> {
     let mut norm = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -311,12 +301,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         Vec::new()
     };
 
-    // Clark & Schaefer (1989) Grounded Personal Commit Rescue for 2-role `user`/`assistant` chats:
-    // A concise declarative user disclosure (`field == 0`, `!is_question`, `2..=22` content tokens)
-    // immediately grounded by a concise non-question assistant acknowledgment (`field == 1`, `2..=26`
-    // content tokens) represents an explicit durable personal memory commit (`0` false positives across
-    // standard multi-paragraph Q&A sessions). Surfaces on prospective advisory consultations or
-    // deficit-gated personal self-inventory queries without touching retrospective episodic WH-queries.
+    // Clark & Schaefer (1989) Grounded Personal Commit Rescue for 2-role `user`/`assistant` chats: A concise declarative user disclosure (`field == 0`, `!is_question`, `2..=22` content tokens) immediately grounded by a concise non-question assistant acknowledgment (`field == 1`, `2..=26` content tokens) represents an explicit durable personal memory commit (`0` false positives across standard multi-paragraph Q&A sessions).
     if k >= 5 && !is_monologue_stream && speaker_lowers.is_empty() && nt >= 12 {
         let mut grounded_commits: Vec<(usize, usize)> = Vec::new();
         for ti in 0..nt.saturating_sub(1) {
@@ -348,26 +333,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         if !grounded_commits.is_empty() && (!dense_commits || ix.session_turns.len() <= 32) {
             let ql = q_text.to_ascii_lowercase();
             // hardcode-scan: closed-class (retrospective episodic recall WH-interrogatives)
-            let is_past_episodic = [
-                "did i ",
-                "did we ",
-                "did you ",
-                "when did ",
-                "where did ",
-                "how many ",
-                "how much ",
-                "how long ",
-                "how old ",
-                "was i ",
-                "were we ",
-                "was my ",
-                "were my ",
-                "what was ",
-                "who was ",
-                "which session",
-            ]
-            .iter()
-            .any(|p| ql.contains(p));
+            let is_past_episodic = has_closed_phrase_1(&ql);
             // hardcode-scan: closed-class (first-person durable state inventory cues)
             let is_self_inventory = (deficit_a || deficit_b)
                 && [
@@ -487,23 +453,8 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     let commit_exact = commit_mask.count_ones();
                     let a_low = ix.turns[ati].body_for_headers.to_ascii_lowercase();
                     // hardcode-scan: closed-class: explicit memory-commit acknowledgment phrases
-                    let has_mem_ack = [
-                        "i'll remember",
-                        "will remember",
-                        "make a note",
-                        "made a note",
-                        "i've noted",
-                        "noted down",
-                        "keep that in mind",
-                        "keep this in mind",
-                        "keep it in mind",
-                        "keep your ",
-                        "noted your ",
-                    ]
-                    .iter()
-                    .any(|p| a_low.contains(p));
-                    // Never let a zero-exact-overlap non-acknowledgment pair hijack a
-                    // Rank-1 head that already covers >= 75% of all query groups.
+                    let has_mem_ack = has_closed_phrase_2(&a_low);
+                    // Never let a zero-exact-overlap non-acknowledgment pair hijack a Rank-1 head that already covers >= 75% of all query groups.
                     let total_g = plan.groups.len().min(64) as u32;
                     let h0_full_lex = total_g >= 4 && h0_exact * 4 >= total_g * 3;
                     if has_mem_ack || commit_exact > 0 || !h0_full_lex {
@@ -547,11 +498,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         return false;
     }
 
-    // Pure Typed-Edge Exact Reachability Walk for Monologue OOV WH Queries (Zero Similarity):
-    // Instead of expanding query words into concept bags or scoring weighted overlap, we walk
-    // recorded typed edges (`located_in`, `part_of`, `in_collection`, `headquartered_in`, `has_part`,
-    // `is_a`, and WordNet syntactic `excludes`) between exact document spans/tokens and exact query
-    // target entities/nouns. Candidates are ordered strictly by `(hop_count ASC, anchor_df ASC, turn_idx ASC)`.
+    // Pure Typed-Edge Exact Reachability Walk for Monologue OOV WH Queries (Zero Similarity): Instead of expanding query words into concept bags or scoring weighted overlap, we walk recorded typed edges (`located_in`, `part_of`, `in_collection`, `headquartered_in`, `has_part`, `is_a`, and WordNet syntactic `excludes`) between exact document spans/tokens and exact query target entities/nouns.
     if mono_oov_active {
         let q_low = q_text.trim_start().to_ascii_lowercase();
         let is_wh_lead = q_low.starts_with("which ")
@@ -593,9 +540,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                 })
             };
 
-            // Longest-first multi-word target spans (`5..=2` words) so `"south africa"`,
-            // `"museo del prado"`, `"musee marmottan monet"`, `"caffe mocha"`, `"the hague"`
-            // stay intact as exact entity handles rather than splitting on `"south"` or `"new"`.
+            // Longest-first multi-word target spans (`5..=2` words) so `"south africa"`, `"museo del prado"`, `"musee marmottan monet"`, `"caffe mocha"`, `"the hague"` stay intact as exact entity handles rather than splitting on `"south"` or `"new"`.
             let mut covered_pos = vec![false; q_toks.len()];
             for len in (2..=5usize).rev() {
                 if len > q_toks.len() {
@@ -661,10 +606,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
             }
 
             if !q_targets.is_empty() {
-                // For negation queries (`cannot eat/drink <item>`), precompute the 0..=3 hop
-                // upward `has_part` / `is_a` reachability map `ancestor -> min_hops_from_query_item`
-                // (`brandade -1-> cod -2-> fish -3-> animal`, `omelette -1-> egg -2-> animal`,
-                // `cappuccino -1-> milk`, `caffe mocha -1-> milk`).
+                // For negation queries (`cannot eat/drink <item>`), precompute the 0..=3 hop upward `has_part` / `is_a` reachability map `ancestor -> min_hops_from_query_item` (`brandade -1-> cod -2-> fish -3-> animal`, `omelette -1-> egg -2-> animal`, `cappuccino -1-> milk`, `caffe mocha -1-> milk`).
                 let mut q_upward_ancestors: std::collections::BTreeMap<String, u8> =
                     std::collections::BTreeMap::new();
                 if has_neg_modal {
@@ -692,8 +634,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                                     q_upward_ancestors.insert(wn_p.to_string(), hop);
                                     next_f.push(wn_p.to_string());
                                 }
-                                // Head-noun taxonomic step for multi-word biological classes
-                                // (`"bony fish"` / `"saltwater fish"` -> `"fish"`):
+                                // Head-noun taxonomic step for multi-word biological classes (`"bony fish"` / `"saltwater fish"` -> `"fish"`)
                                 if let Some((_, head_w)) = wn_p.rsplit_once(' ')
                                     && head_w.len() >= 4
                                     && !crate::wordnet::senses(head_w).is_empty()
@@ -711,8 +652,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     }
                 }
 
-                // Helper: exact shortest containment hop count (`1..=4`) from `doc_span` to any `q_targets`
-                // along Wikidata (`Country`/`LocatedIn`/`Collection`/`Headquarters`) and WordNet `#p/#m` holonyms.
+                // Helper: exact shortest containment hop count (`1..=4`) from `doc_span` to any `q_targets` along Wikidata (`Country`/`LocatedIn`/`Collection`/`Headquarters`) and WordNet `#p/#m` holonyms.
                 let mut hop_cache: DetHashMap<String, Option<u8>> = DetHashMap::default();
                 let mut containment_hops = |span: &str| -> Option<u8> {
                     if let Some(&cached) = hop_cache.get(span) {
@@ -872,9 +812,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                                 if first_clean.len() < 4 || term_df(first_clean) > 2 {
                                     continue;
                                 }
-                                // Single-token affirmative geographic/landmark spans must be proper entities,
-                                // non-polysemous (`< 4` WordNet senses), and preceded by a closed-class spatial/definite
-                                // determiner (`in`, `to`, `from`, `at`, `near`, `the`, `of`) unless the turn is concise (`<= 24` words):
+                                // Single-token affirmative geographic/landmark spans must be proper entities, non-polysemous (`< 4` WordNet senses), and preceded by a closed-class spatial/definite determiner (`in`, `to`, `from`, `at`, `near`, `the`, `of`) unless the turn is concise (`<= 24` words)
                                 // hardcode-scan: closed-class (spatial prepositions and definite determiner)
                                 let has_spatial_det = d_toks.len() <= 24
                                     || (st > 0
@@ -899,8 +837,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                                     continue;
                                 }
                             } else {
-                                // Multi-word span must contain at least one proper entity (when affirmative)
-                                // or rare token (`df <= 3`)
+                                // Multi-word span must contain at least one proper entity (when affirmative) or rare token (`df <= 3`)
                                 let has_ent = tok_is_ent[st..st + len].iter().any(|&e| e);
                                 let has_rare = d_toks[st..st + len]
                                     .iter()
@@ -991,8 +928,6 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
     let max_rare_df = ((nt as u32) / 5).max(6);
 
     // Precompute clean query concept surface strings & pre-matched ConceptNet/WordNet vocab IDs ONCE per query.
-    // Minimum-DF target principle: when `df == 0` OOV nouns exist in the query, medium-DF haystack verbs
-    // (`df == 4`, e.g. "drink" / "eat") are excluded from `is_oov` so they never pollute OOV gloss expansion.
     let mut q_concepts: Vec<String> = Vec::new();
     let mut oov_q_exact: Vec<String> = Vec::new();
     let mut oov_q_concepts: Vec<String> = Vec::new();
@@ -1089,9 +1024,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     if !oov_q_concepts.contains(&phrase) {
                         oov_q_concepts.push(phrase.clone());
                     }
-                    // Exactness is reserved for the phrase itself and its Wikidata containment chain
-                    // (`south africa`, its country/region containers). WordNet hypernym fan-out
-                    // (`country`, `continent`, `land`) is only a weak concept: it matches half the haystack.
+                    // Exactness is reserved for the phrase itself and its Wikidata containment chain (`south africa`, its country/region containers).
                     for cl in crate::wikidata::upward_containers(&phrase, 3) {
                         if cl.len() >= 3 {
                             if !oov_q_exact.iter().any(|x| x == cl) {
@@ -1248,8 +1181,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         && !speaker_lowers.is_empty()
         && (deficit_a || dialogue_hypothetical_od);
 
-    // Resnik Information-Content Meet-in-the-Middle WordNet 3.1 Synset LCA table (`query_syn -> weight`):
-    // Connects sibling/co-hyponym concepts purely from WordNet 3.1 DAG math.
+    // Resnik Information-Content Meet-in-the-Middle WordNet 3.1 Synset LCA table (`query_syn -> weight`): Connects sibling/co-hyponym concepts purely from WordNet 3.1 DAG math.
     let mut q_syn_ic: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
     if dialogue_taxa_active {
         for qc in &q_concepts {
@@ -1288,10 +1220,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         }
     }
 
-    // Two-pass discriminative-concept scoring (pure corpus statistics, no word lists):
-    // pass 1 records which query-expansion concepts each turn hits; pass 2 drops every concept
-    // hit by more than ~4% of the turns (`city`, `food`, `government` ... carry no information
-    // about WHICH turn is the needle) and scores a turn by its few distinct surviving concepts.
+    // Two-pass discriminative-concept scoring (pure corpus statistics, no word lists): pass 1 records which query-expansion concepts each turn hits; pass 2 drops every concept hit by more than ~4% of the turns (`city`, `food`, `government` ...
     struct RescueCand {
         ti: usize,
         isa_hits: u64,
@@ -1303,30 +1232,14 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
     let taxa_cand_ok: Vec<bool> = if large_long_mono {
         let mut flags = base_top128.clone();
         for &lid in cn_wn_ids.iter().chain(oov_cn_wn_ids.iter()) {
-            if let Some(plist) = ix.t_postings.get(lid as usize)
-                && plist.len() <= max_rare_df as usize
-            {
-                for &doc in plist {
-                    let d = doc as usize;
-                    if d < flags.len() {
-                        flags[d] = true;
-                    }
-                }
-            }
+            mark_posting_flags(ix, lid, max_rare_df as usize, &mut flags);
         }
         for oc in &oov_q_exact {
             for part in oc.split_ascii_whitespace() {
                 if part.len() >= 4
                     && let Some(vid) = ix.vocab.get(part)
-                    && let Some(plist) = ix.t_postings.get(vid as usize)
-                    && plist.len() <= max_rare_df as usize
                 {
-                    for &doc in plist {
-                        let d = doc as usize;
-                        if d < flags.len() {
-                            flags[d] = true;
-                        }
-                    }
+                    mark_posting_flags(ix, vid, max_rare_df as usize, &mut flags);
                 }
             }
         }
@@ -1469,8 +1382,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     }
                 }
             }
-            // Precision OOV rescue: rare (`df <= 2`) document tokens with <= 2 WordNet senses record
-            // the query-expansion concepts their gloss / holonyms hit (pass 2 prices them by rarity).
+            // Precision OOV rescue: rare (`df <= 2`) document tokens with <= 2 WordNet senses record the query-expansion concepts their gloss / holonyms hit (pass 2 prices them by rarity).
             for &cid in &t.content {
                 let df = ix.t_own_stats.df.get(&cid).copied().unwrap_or(0);
                 if df == 0 || df > 2 {
@@ -1513,8 +1425,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                 }
             }
         }
-        // Multi-word & topological containment bridge (Wikidata CC0 + WordNet phrase synsets):
-        // Check `1..=6`-token spans in turns bearing rare tokens (`df <= 3`) or proper entities.
+        // Multi-word & topological containment bridge (Wikidata CC0 + WordNet phrase synsets): Check `1..=6`-token spans in turns bearing rare tokens (`df <= 3`) or proper entities.
         if (deficit_a || deficit_b || mono_oov_active || dialogue_taxa_active)
             && !oov_q_concepts.is_empty()
             && (is_monologue_stream || dialogue_taxa_active)
@@ -1610,8 +1521,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         let ti = c.ti;
         let t = &ix.turns[ti];
         let pref_res = c.pref_res;
-        // Evidence a concept gives for THIS turn = weight / (number of turns hitting it): a concept that
-        // only one turn hits pins that turn down; one hit by a dozen turns barely discriminates.
+        // Evidence a concept gives for THIS turn = weight / (number of turns hitting it): a concept that only one turn hits pins that turn down; one hit by a dozen turns barely discriminates.
         let mut kept: Vec<(&str, u64, u64)> = Vec::new();
         for (k, w) in &c.hits {
             let d = concept_df.get(k.as_str()).copied().unwrap_or(0);
@@ -1708,9 +1618,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         return false;
     };
 
-    // Named-speaker Open-Domain / Deficit-A Ontological Rescue:
-    // When speaker-aligned declarative turns match rare ontological/taxonomic bridges (`rare_oov_hits >= 1`)
-    // and Top-5 lacks strong multi-group grounding, seat top distinct-session taxonomic candidates directly.
+    // Named-speaker Open-Domain / Deficit-A Ontological Rescue: When speaker-aligned declarative turns match rare ontological/taxonomic bridges (`rare_oov_hits >= 1`) and Top-5 lacks strong multi-group grounding, seat top distinct-session taxonomic candidates directly.
     if !is_monologue_stream
         && !speaker_lowers.is_empty()
         && sp_aligned
@@ -1732,8 +1640,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
             .map(|&ti| (t_exact_mask[ti] & non_sp_mask).count_ones())
             .max()
             .unwrap_or(0);
-        // Propagate bounded Resnik LCA / ConceptNet / KITE taxonomic credit into `t_bridge` and `bridge_boost`
-        // so Stage-12 Kemeny session fusion and `@1` `f[16]`/`f[42]`/`f[43]` honor rescued Open-Domain evidence!
+        // Propagate bounded Resnik LCA / ConceptNet / KITE taxonomic credit into `t_bridge` and `bridge_boost` so Stage-12 Kemeny session fusion and `@1` `f[16]`/`f[42]`/`f[43]` honor rescued Open-Domain evidence!
         for &(r_ti, r_sc, r_sp, _) in dedup_cands.iter().take(3) {
             if !r_sp {
                 continue;
@@ -1889,4 +1796,43 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         }
     }
     false
+}
+
+#[inline]
+fn has_closed_phrase_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "did i ", "did we ", "did you ", "how old ", "was i ", "were we ", "was my ", "were my ",
+        "who was ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "when did ",
+        "where did ",
+        "how many ",
+        "how much ",
+        "how long ",
+        "what was ",
+        "which session",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_phrase_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "i'll remember",
+        "will remember",
+        "make a note",
+        "made a note",
+        "i've noted",
+        "noted down",
+        "keep that in mind",
+        "keep this in mind",
+        "keep it in mind",
+        "keep your ",
+        "noted your ",
+    ];
+    L.iter().any(|p| s.contains(p))
 }

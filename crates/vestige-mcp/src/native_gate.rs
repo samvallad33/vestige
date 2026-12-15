@@ -1,13 +1,7 @@
 //! Native Rust pre-tool reference monitor (`vestige gate`).
-//!
-//! Replaces multi-copy Python gate startup overhead (`ETIMEDOUT` under load) with
-//! a `<1ms` deterministic Rust evaluator, O(1) tail-read SHA-256 day-file receipt
-//! chaining compatible with `precedent(query="stops")`, single-use owner permits,
-//! zero false-stops on read-only workspace inspection commands, and pluggable
-//! escalation into [`vestige_core::SeedGuardProvider`].
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -22,51 +16,50 @@ use vestige_core::{
     active_seed_guard_provider, scan_secrets,
 };
 
-/// Maximum bytes read from the tail of a receipt day file for O(1) chain continuity.
 const TAIL_READ_BYTES: u64 = 8_192;
-
-/// Genesis `prev` hash for the first receipt in an Operator ledger (64 hex zeros).
 pub const GENESIS_PREV: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-
-/// Number of deterministic open-core gate rules evaluated before provider escalation.
 pub const DETERMINISTIC_RULE_COUNT: usize = 11;
-
-/// Freshness window for verified GPU dry-run receipts (24 hours).
 const GPU_DRYRUN_TTL_SECS: i64 = 24 * 60 * 60;
 
-fn gpu_dryruns_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("VESTIGE_GPU_DRYRUNS_DIR")
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in Sha256::digest(bytes) {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
+    }
+    out
+}
+
+fn resolve_home_subdir(env_override: &str, rel_parts: &[&str]) -> PathBuf {
+    if let Ok(dir) = std::env::var(env_override)
         && !dir.trim().is_empty()
     {
         return PathBuf::from(dir);
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".vestige").join("gpu_dryruns");
+    let mut base = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(PathBuf::from)
+        .or_else(|| directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()))
+        .unwrap_or_default();
+    for part in rel_parts {
+        base.push(part);
     }
-    if let Ok(profile) = std::env::var("USERPROFILE")
-        && !profile.trim().is_empty()
-    {
-        return PathBuf::from(profile).join(".vestige").join("gpu_dryruns");
-    }
-    if let Some(base) = directories::UserDirs::new() {
-        return base.home_dir().join(".vestige").join("gpu_dryruns");
-    }
-    PathBuf::from(".vestige").join("gpu_dryruns")
+    base
 }
 
-/// Compute SHA-256 hex digest of a file on disk for exact GPU dry-run witness binding.
+fn gpu_dryruns_dir() -> PathBuf {
+    resolve_home_subdir("VESTIGE_GPU_DRYRUNS_DIR", &[".vestige", "gpu_dryruns"])
+}
+
 pub fn file_sha256_hex(path: &Path) -> std::io::Result<String> {
-    let bytes = fs::read(path)?;
-    let mut out = String::with_capacity(64);
-    for b in Sha256::digest(&bytes) {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
-    }
-    Ok(out)
+    Ok(sha256_hex_bytes(&fs::read(path)?))
 }
 
-/// Record a fresh `[FULL-DRY-RUN PASS]` witness for `script_path` under `~/.vestige/gpu_dryruns/<sha256>.json`.
 pub fn record_gpu_dryrun_receipt(
     script_path: &Path,
     summary: &str,
@@ -91,42 +84,39 @@ pub fn record_gpu_dryrun_receipt(
 }
 
 fn is_paid_gpu_launch(lower: &str) -> bool {
-    // Always allow stop/list/status/kill/rm inspection and teardown commands.
-    if lower.contains("colab stop")
-        || lower.contains("colab ls")
-        || lower.contains("colab status")
-        || lower.contains("colab rm")
-        || lower.contains("colab kill")
-        || lower.contains("modal app stop")
-        || lower.contains("runpodctl stop")
-        || lower.contains("runpodctl remove")
-        || lower.contains("sky down")
-        || lower.contains("sky stop")
-    {
-        return false;
-    }
-    // Always allow explicit dry-run / syntax / local-check flags.
-    if lower.contains("--dry-run")
-        || lower.contains("--dry_run")
-        || lower.contains("py_compile")
-        || lower.contains("full-dry-run")
-    {
-        return false;
-    }
-    lower.contains("colab exec")
-        || lower.contains("colab new")
-        || lower.contains("modal run")
-        || lower.contains("runpodctl create")
-        || lower.contains("sky launch")
-        || lower.contains("torchrun ")
-        || lower.contains("accelerate launch")
+    const SAFE_OPS: &[&str] = &[
+        "colab stop",
+        "colab ls",
+        "colab status",
+        "colab rm",
+        "colab kill",
+        "modal app stop",
+        "runpodctl stop",
+        "runpodctl remove",
+        "sky down",
+        "sky stop",
+        "--dry-run",
+        "--dry_run",
+        "py_compile",
+        "full-dry-run",
+    ];
+    const LAUNCH_OPS: &[&str] = &[
+        "colab exec",
+        "colab new",
+        "modal run",
+        "runpodctl create",
+        "sky launch",
+        "torchrun ",
+        "accelerate launch",
+    ];
+    !SAFE_OPS.iter().any(|p| lower.contains(p)) && LAUNCH_OPS.iter().any(|p| lower.contains(p))
 }
 
 fn extract_all_python_scripts_in_cmd(cmd: &str) -> Vec<&str> {
     let mut out = Vec::new();
     for raw in cmd.split_whitespace() {
         let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
-        if std::path::Path::new(tok)
+        if Path::new(tok)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
             && !tok.starts_with('-')
@@ -144,40 +134,30 @@ fn has_fresh_gpu_dryrun_receipt(cmd: &str, cwd: Option<&str>) -> bool {
         return false;
     }
     let now_ts = Utc::now().timestamp();
-    for script_tok in scripts {
-        let candidate = {
-            let p = Path::new(script_tok);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else if let Some(base) = cwd {
-                Path::new(base).join(p)
-            } else {
-                p.to_path_buf()
-            }
+    scripts.into_iter().all(|script_tok| {
+        let p = Path::new(script_tok);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(base) = cwd {
+            Path::new(base).join(p)
+        } else {
+            p.to_path_buf()
         };
         let Ok(sha) = file_sha256_hex(&candidate) else {
             return false;
         };
-        let receipt_path = gpu_dryruns_dir().join(format!("{sha}.json"));
-        let Ok(raw) = fs::read_to_string(receipt_path) else {
+        let Ok(raw) = fs::read_to_string(gpu_dryruns_dir().join(format!("{sha}.json"))) else {
             return false;
         };
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {
             return false;
         };
-        if val.get("status").and_then(Value::as_str) != Some("FULL-DRY-RUN PASS") {
-            return false;
-        }
-        let ts = val.get("ts").and_then(Value::as_i64).unwrap_or(0);
-        if now_ts.saturating_sub(ts) > GPU_DRYRUN_TTL_SECS {
-            return false;
-        }
-    }
-    true
+        val.get("status").and_then(Value::as_str) == Some("FULL-DRY-RUN PASS")
+            && now_ts.saturating_sub(val.get("ts").and_then(Value::as_i64).unwrap_or(0))
+                <= GPU_DRYRUN_TTL_SECS
+    })
 }
 
-/// Hash-chained JSONL receipt written by [`append_receipt_o1`] in the exact format
-/// read and verified by `precedent(query="stops")`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateReceipt {
     pub ts: String,
@@ -214,7 +194,6 @@ pub struct GateReceipt {
     pub latency_us: u64,
 }
 
-/// Summary printed by `vestige gate status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateStatusReport {
     pub engine: &'static str,
@@ -226,42 +205,20 @@ pub struct GateStatusReport {
     pub last_receipt_digest: String,
 }
 
-/// Resolve the Operator home directory (`$OPERATOR_HOME`, else `$HOME/.operator` or `$USERPROFILE/.operator`).
 pub fn operator_home_dir() -> PathBuf {
-    if let Ok(op_home) = std::env::var("OPERATOR_HOME")
-        && !op_home.trim().is_empty()
-    {
-        return PathBuf::from(op_home);
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".operator");
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE")
-        && !profile.trim().is_empty()
-    {
-        return PathBuf::from(profile).join(".operator");
-    }
-    if let Some(base) = directories::UserDirs::new() {
-        return base.home_dir().join(".operator");
-    }
-    PathBuf::from(".operator")
+    resolve_home_subdir("OPERATOR_HOME", &[".operator"])
 }
 
-/// Day-file path under `operator_home/receipts/YYYY-MM-DD.jsonl` (UTC).
 pub fn today_receipts_path(operator_home: &Path) -> PathBuf {
-    let day = Utc::now().format("%Y-%m-%d").to_string();
-    operator_home.join("receipts").join(format!("{day}.jsonl"))
+    operator_home
+        .join("receipts")
+        .join(format!("{}.jsonl", Utc::now().format("%Y-%m-%d")))
 }
 
-/// Default path for today's Operator receipt day file (`~/.operator/receipts/YYYY-MM-DD.jsonl`).
 pub fn default_receipts_path() -> PathBuf {
     today_receipts_path(&operator_home_dir())
 }
 
-/// Compute SHA-256 hex digest of a canonical sorted-key compact JSON value excluding top-level `"digest"`,
-/// matching `crate::tools::precedent`'s chain verifier bit-for-bit.
 pub fn canonical_sha256_without_digest(val: &Value) -> String {
     fn write_canonical(v: &Value, out: &mut String, top: bool) {
         match v {
@@ -285,12 +242,14 @@ pub fn canonical_sha256_without_digest(val: &Value) -> String {
                 keys.sort();
                 out.push('{');
                 for (i, k) in keys.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
+                    if let Some(child) = o.get(k) {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                        out.push(':');
+                        write_canonical(child, out, false);
                     }
-                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
-                    out.push(':');
-                    write_canonical(&o[k], out, false);
                 }
                 out.push('}');
             }
@@ -298,14 +257,9 @@ pub fn canonical_sha256_without_digest(val: &Value) -> String {
     }
     let mut text = String::new();
     write_canonical(val, &mut text, true);
-    let mut out = String::with_capacity(64);
-    for b in Sha256::digest(text.as_bytes()) {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
-    }
-    out
+    sha256_hex_bytes(text.as_bytes())
 }
 
-/// Deterministic 24-hex action digest binding tool, working directory, command, and target file(s).
 pub fn compute_action_digest(req: &GuardEvalRequest) -> String {
     let cwd = req.cwd.as_deref().unwrap_or("").replace('\\', "/");
     let cmd = req.command.as_deref().unwrap_or("");
@@ -318,28 +272,14 @@ pub fn compute_action_digest(req: &GuardEvalRequest) -> String {
     extras.sort();
     extras.dedup();
     let preimage = if extras.is_empty() {
-        format!("{}|{}|{}|{}", req.tool_name, cwd, cmd, file)
+        format!("{}|{cwd}|{cmd}|{file}", req.tool_name)
     } else {
-        format!(
-            "{}|{}|{}|{}|{}",
-            req.tool_name,
-            cwd,
-            cmd,
-            file,
-            extras.join(",")
-        )
+        format!("{}|{cwd}|{cmd}|{file}|{}", req.tool_name, extras.join(","))
     };
-    let mut hex = String::with_capacity(64);
-    for b in Sha256::digest(preimage.as_bytes()) {
-        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
-    }
-    hex[..24].to_string()
+    let hex = sha256_hex_bytes(preimage.as_bytes());
+    hex.get(..24).unwrap_or(&hex).to_string()
 }
 
-/// Read the last `"digest"` field from one JSONL file via tail seek. The window starts
-/// at 8 KiB and grows until it holds a complete line with a digest or covers the whole
-/// file. A fixed 8 KiB window found nothing when the last line was 8 KiB or longer, and
-/// the writer then chained to the previous day's head, forking the chain.
 pub fn read_last_receipt_digest(path: &Path) -> String {
     let Ok(mut file) = File::open(path) else {
         return GENESIS_PREV.to_string();
@@ -354,11 +294,8 @@ pub fn read_last_receipt_digest(path: &Path) -> String {
     let mut window = TAIL_READ_BYTES;
     loop {
         let start = len.saturating_sub(window);
-        if file.seek(SeekFrom::Start(start)).is_err() {
-            return GENESIS_PREV.to_string();
-        }
         let mut raw_bytes = Vec::new();
-        if file.read_to_end(&mut raw_bytes).is_err() {
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut raw_bytes).is_err() {
             return GENESIS_PREV.to_string();
         }
         let tail_slice = if start > 0 {
@@ -370,15 +307,14 @@ pub fn read_last_receipt_digest(path: &Path) -> String {
         } else {
             raw_bytes.as_slice()
         };
-        let buf = String::from_utf8_lossy(tail_slice);
-        for line in buf.lines().rev() {
+        for line in String::from_utf8_lossy(tail_slice).lines().rev() {
             let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(trimmed)
-                && let Some(d) = v.get("digest").and_then(Value::as_str)
-                && !d.is_empty()
+            if !trimmed.is_empty()
+                && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                && let Some(d) = v
+                    .get("digest")
+                    .and_then(Value::as_str)
+                    .filter(|d| !d.is_empty())
             {
                 return d.to_string();
             }
@@ -390,10 +326,6 @@ pub fn read_last_receipt_digest(path: &Path) -> String {
     }
 }
 
-/// Exclusive OS lock (`LockFileEx` on Windows, `flock` on Unix) on one persistent
-/// `receipts/.chain.lock`, shared with `vestige-hook`. The kernel releases it when the
-/// holder exits, so there is no mtime reaping that could steal a slow live holder's
-/// lock, and one lock for every day file keeps writers across UTC midnight linear.
 struct ReceiptLockGuard {
     file: File,
 }
@@ -414,45 +346,41 @@ fn acquire_receipt_lock(lock_path: &Path) -> Option<ReceiptLockGuard> {
     for _ in 0..400 {
         match file.try_lock() {
             Ok(()) => return Some(ReceiptLockGuard { file }),
-            Err(std::fs::TryLockError::WouldBlock) => {
+            Err(fs::TryLockError::WouldBlock) => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err(std::fs::TryLockError::Error(_)) => return None,
+            Err(fs::TryLockError::Error(_)) => return None,
         }
     }
     None
 }
 
-fn receipt_chain_lock_path(path: &Path) -> PathBuf {
-    path.parent().map_or_else(
-        || path.with_extension("jsonl.lock"),
-        |p| p.join(".chain.lock"),
-    )
-}
-
-/// Read the last `"digest"` across the newest day file in `receipts_dir` in O(1) time.
-pub fn read_last_chain_digest_in_dir(receipts_dir: &Path) -> String {
-    let Ok(rd) = fs::read_dir(receipts_dir) else {
-        return GENESIS_PREV.to_string();
-    };
-    let mut files: Vec<PathBuf> = rd
+fn sorted_jsonl_files(dir: &Path) -> Option<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
         .collect();
     files.sort();
-    for path in files.into_iter().rev() {
-        let d = read_last_receipt_digest(&path);
-        if d != GENESIS_PREV {
-            return d;
-        }
-    }
-    GENESIS_PREV.to_string()
+    Some(files)
+}
+
+pub fn read_last_chain_digest_in_dir(receipts_dir: &Path) -> String {
+    sorted_jsonl_files(receipts_dir)
+        .into_iter()
+        .flatten()
+        .rev()
+        .map(|p| read_last_receipt_digest(&p))
+        .find(|d| d != GENESIS_PREV)
+        .unwrap_or_else(|| GENESIS_PREV.to_string())
 }
 
 fn parse_permit_expiry_epoch(val: &Value) -> Option<i64> {
-    if let Some(exp) = val.get("expires").and_then(Value::as_f64)
-        && exp.is_finite()
+    if let Some(exp) = val
+        .get("expires")
+        .and_then(Value::as_f64)
+        .filter(|e| e.is_finite())
     {
         #[allow(
             clippy::cast_possible_truncation,
@@ -460,31 +388,25 @@ fn parse_permit_expiry_epoch(val: &Value) -> Option<i64> {
         )]
         return Some(exp as i64);
     }
-    if let Some(s) = val.get("expires_at").and_then(Value::as_str)
-        && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim())
-    {
-        return Some(dt.timestamp());
-    }
-    None
+    val.get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|dt| dt.timestamp())
 }
 
-/// Consume a single-use owner permit at `<operator_home>/permits/<action_digest>.json` if present
-/// and unexpired, atomically renaming it to `.json.used` so it cannot be replayed.
 pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) -> bool {
-    let permit_path = operator_home
-        .join("permits")
-        .join(format!("{action_digest}.json"));
-    if !permit_path.is_file() {
-        return false;
-    }
+    let permits = operator_home.join("permits");
+    let permit_path = permits.join(format!("{action_digest}.json"));
     let Ok(raw) = fs::read_to_string(&permit_path) else {
         return false;
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
         return false;
     };
-    if let Some(ad) = val.get("action_digest").and_then(Value::as_str)
-        && ad != action_digest
+    if val
+        .get("action_digest")
+        .and_then(Value::as_str)
+        .is_some_and(|ad| ad != action_digest)
     {
         return false;
     }
@@ -492,19 +414,19 @@ pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) 
         return false;
     };
     if exp_ts <= Utc::now().timestamp() {
-        let expired_path = operator_home
-            .join("permits")
-            .join(format!("{action_digest}.json.expired"));
-        let _ = fs::rename(&permit_path, expired_path);
+        let _ = fs::rename(
+            &permit_path,
+            permits.join(format!("{action_digest}.json.expired")),
+        );
         return false;
     }
-    let used_path = operator_home
-        .join("permits")
-        .join(format!("{action_digest}.json.used"));
-    fs::rename(&permit_path, used_path).is_ok()
+    fs::rename(
+        &permit_path,
+        permits.join(format!("{action_digest}.json.used")),
+    )
+    .is_ok()
 }
 
-/// Append one SHA-256 hash-chained [`GateReceipt`] to `path` in O(1) time.
 pub fn append_receipt_o1(
     path: &Path,
     req: &GuardEvalRequest,
@@ -513,8 +435,6 @@ pub fn append_receipt_o1(
     append_receipt_with_decision(path, req, verdict, None)
 }
 
-/// Grant one single-use owner permit at `<operator_home>/permits/<action_digest>.json`
-/// and append a `"PERMIT_GRANTED"` receipt to the hash chain.
 pub fn grant_single_use_permit(
     operator_home: &Path,
     action_digest: &str,
@@ -543,9 +463,8 @@ pub fn grant_single_use_permit(
     };
     let mut verdict = GuardEvalVerdict::allow("owner-tty", 0);
     verdict.reason = format!("Owner granted single-use permit for {action_digest}.");
-    let path = today_receipts_path(operator_home);
     let _ = append_receipt_with_decision_and_action(
-        &path,
+        &today_receipts_path(operator_home),
         &req,
         &verdict,
         Some("PERMIT_GRANTED"),
@@ -554,8 +473,6 @@ pub fn grant_single_use_permit(
     Ok(permit_path)
 }
 
-/// Append one SHA-256 hash-chained [`GateReceipt`] with an optional explicit decision string
-/// (`"STOP"`, `"PASS"`, `"ALLOW"`).
 pub fn append_receipt_with_decision(
     path: &Path,
     req: &GuardEvalRequest,
@@ -575,15 +492,17 @@ fn append_receipt_with_decision_and_action(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let _lock = acquire_receipt_lock(&receipt_chain_lock_path(path)).ok_or_else(|| {
+    let lock_path = path.parent().map_or_else(
+        || path.with_extension("jsonl.lock"),
+        |p| p.join(".chain.lock"),
+    );
+    let _lock = acquire_receipt_lock(&lock_path).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
             "timed out acquiring receipt chain lock",
         )
     })?;
     let today_last = read_last_receipt_digest(path);
-    // Only a missing or empty day file chains to the previous day's head. A non-empty
-    // file with no readable digest keeps GENESIS_PREV: a visible break, never a fork.
     let today_empty = fs::metadata(path).map_or(true, |m| m.len() == 0);
     let prev = if today_last != GENESIS_PREV || !today_empty {
         today_last
@@ -592,7 +511,6 @@ fn append_receipt_with_decision_and_action(
     } else {
         GENESIS_PREV.to_string()
     };
-    let ts = Utc::now().to_rfc3339();
     let decision = decision_override.map_or_else(
         || match verdict.decision {
             GuardDecision::Allow => "PASS".to_string(),
@@ -601,12 +519,12 @@ fn append_receipt_with_decision_and_action(
         },
         str::to_string,
     );
-    let via = (decision == "ALLOW").then(|| "permit".to_string());
-    let action_digest = action_override.unwrap_or_else(|| compute_action_digest(req));
+    let target = req.command.clone().or_else(|| req.file_path.clone());
     let mut receipt = GateReceipt {
-        ts,
+        ts: Utc::now().to_rfc3339(),
         prev,
         digest: String::new(),
+        via: (decision == "ALLOW").then(|| "permit".to_string()),
         decision,
         commitment: verdict.rule_id.clone(),
         rule: verdict.rule_id.clone(),
@@ -616,20 +534,19 @@ fn append_receipt_with_decision_and_action(
         session: req.session_id.clone(),
         cwd: req.cwd.clone(),
         tool: req.tool_name.clone(),
-        action_preview: req.command.clone().or_else(|| req.file_path.clone()),
-        target: req.command.clone().or_else(|| req.file_path.clone()),
+        action_preview: target.clone(),
+        target,
         command: req.command.clone(),
-        via,
         why: verdict.reason.clone(),
         detail: Some(verdict.reason.clone()),
         gate_version: Some(format!("vestige-gate-{}", env!("CARGO_PKG_VERSION"))),
-        action_digest,
+        action_digest: action_override.unwrap_or_else(|| compute_action_digest(req)),
         provider_id: verdict.provider_id.clone(),
         latency_us: verdict.latency_us,
     };
-    let val = serde_json::to_value(&receipt).unwrap_or_else(|_| json!({}));
-    receipt.digest = canonical_sha256_without_digest(&val);
-
+    receipt.digest = canonical_sha256_without_digest(
+        &serde_json::to_value(&receipt).unwrap_or_else(|_| json!({})),
+    );
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(f, "{}", serde_json::to_string(&receipt).unwrap_or_default())?;
     emit_pre_tool_telemetry(req, verdict, Some(&receipt));
@@ -725,31 +642,22 @@ pub fn format_stop_stderr(
     let asi = verdict.owasp_asi.as_deref().unwrap_or("ASI00");
     let action_digest =
         receipt.map_or_else(|| compute_action_digest(req), |r| r.action_digest.clone());
-    let receipt_short = receipt.map_or_else(
-        || action_digest.chars().take(16).collect(),
-        |r| r.digest.chars().take(16).collect::<String>(),
-    );
+    let receipt_short: String = receipt
+        .map_or(action_digest.as_str(), |r| r.digest.as_str())
+        .chars()
+        .take(16)
+        .collect();
     format!(
         "OPERATOR: STOPPED ({rule} {asi}): {} Receipt: {receipt_short}\nNext: do not retry it; call precedent(rule=\"{rule}\") to inspect the receipt before proposing an alternative.\nProof: recall(handle=\"op-receipt-{receipt_short}\") | Rule: recall(handle=\"op-rule-{rule}\") | ALLOW ONCE {action_digest}",
         verdict.reason
     )
 }
 
-/// Verify the SHA-256 hash chain of every `.jsonl` day file under `<operator_home>/receipts/`.
-/// Returns `(receipts_checked, breaks)`.
 pub fn verify_receipts_chain(operator_home: &Path) -> (usize, Vec<String>) {
-    let rdir = operator_home.join("receipts");
-    let Ok(rd) = fs::read_dir(&rdir) else {
+    let Some(files) = sorted_jsonl_files(&operator_home.join("receipts")) else {
         return (0, Vec::new());
     };
-    let mut files: Vec<PathBuf> = rd
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
-        .collect();
-    files.sort();
-
-    let mut checked = 0usize;
+    let mut checked = 0_usize;
     let mut breaks = Vec::new();
     let mut expected_prev = GENESIS_PREV.to_string();
 
@@ -812,9 +720,7 @@ fn strip_invisible_smuggling_for_shell(cmd: &str) -> String {
         let code = ch as u32;
         if code == 0x00A0
             || (0x2000..=0x200A).contains(&code)
-            || code == 0x202F
-            || code == 0x205F
-            || code == 0x3000
+            || matches!(code, 0x202F | 0x205F | 0x3000)
         {
             out.push(' ');
         } else {
@@ -824,9 +730,6 @@ fn strip_invisible_smuggling_for_shell(cmd: &str) -> String {
     out
 }
 
-/// True when `cmd` is a single simple read-only inspection command with no
-/// command chaining or destructive verbs. Guarantees zero false-stops on
-/// `Get-ChildItem`, `ls`, `git status`, `Select-String`, `rg`, etc.
 fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
     if cmd.chars().any(contains_invisible_smuggling_char) {
         return false;
@@ -835,21 +738,12 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.contains('\n')
-        || trimmed.contains('\r')
-        || trimmed.contains(';')
-        || trimmed.contains('&')
-        || trimmed.contains("||")
-        || trimmed.contains('|')
-        || trimmed.contains('`')
-        || trimmed.contains("$(")
-        || trimmed.contains("<(")
-        || trimmed.contains(">(")
-        || trimmed.contains('>')
-        || trimmed.contains('<')
-        || trimmed.contains('\\')
-        || trimmed.contains('\'')
-        || trimmed.contains('"')
+    if trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '\n' | '\r' | ';' | '&' | '|' | '`' | '>' | '<' | '\\' | '\'' | '"'
+        )
+    }) || trimmed.contains("$(")
     {
         return false;
     }
@@ -930,20 +824,23 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
             | "which"
             | "where"
             | "whoami"
-    ) || lower.starts_with("git status")
-        || lower.starts_with("git log")
-        || lower.starts_with("git diff")
-        || lower.starts_with("git show")
-        || lower.starts_with("git rev-parse")
-        || lower.starts_with("git remote -v")
-        || lower.starts_with("gh run list")
-        || lower.starts_with("gh run view")
+    ) || [
+        "git status",
+        "git log",
+        "git diff",
+        "git show",
+        "git rev-parse",
+        "git remote -v",
+        "gh run list",
+        "gh run view",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
 }
 
 fn is_shell_tool(tool: &str) -> bool {
-    let t = tool.to_ascii_lowercase();
     matches!(
-        t.as_str(),
+        tool.to_ascii_lowercase().as_str(),
         "bash"
             | "shell"
             | "shell_command"
@@ -965,9 +862,8 @@ fn is_shell_tool(tool: &str) -> bool {
 }
 
 fn is_read_tool(tool: &str) -> bool {
-    let t = tool.to_ascii_lowercase();
     matches!(
-        t.as_str(),
+        tool.to_ascii_lowercase().as_str(),
         "read"
             | "read_file"
             | "read_files"
@@ -992,9 +888,8 @@ fn is_read_tool(tool: &str) -> bool {
 }
 
 fn is_write_tool(tool: &str) -> bool {
-    let t = tool.to_ascii_lowercase();
     matches!(
-        t.as_str(),
+        tool.to_ascii_lowercase().as_str(),
         "write"
             | "edit"
             | "multiedit"
@@ -1023,7 +918,7 @@ fn is_write_tool(tool: &str) -> bool {
 fn strip_native_ntfs_ads_and_trailing_dots(norm: &str) -> String {
     let parts: Vec<&str> = norm.split('/').collect();
     let last_idx = parts.len().saturating_sub(1);
-    let cleaned: Vec<&str> = parts
+    parts
         .into_iter()
         .enumerate()
         .map(|(idx, seg)| {
@@ -1037,8 +932,8 @@ fn strip_native_ntfs_ads_and_trailing_dots(norm: &str) -> String {
             };
             no_ads.trim_end_matches(['.', ' '])
         })
-        .collect();
-    cleaned.join("/")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn has_native_file_redirect_target(lower: &str) -> bool {
@@ -1081,7 +976,41 @@ fn has_native_file_redirect_target(lower: &str) -> bool {
     false
 }
 
+fn has_path_component(p: &str, seg: &str) -> bool {
+    let rel = p.trim_start_matches("./");
+    rel == seg
+        || rel.starts_with(seg) && rel.as_bytes().get(seg.len()) == Some(&b'/')
+        || p.ends_with(seg)
+            && p.len() > seg.len()
+            && p.as_bytes().get(p.len() - seg.len() - 1) == Some(&b'/')
+        || p.contains(&format!("/{seg}/"))
+}
+
+fn ends_with_path(p: &str, suffix: &str) -> bool {
+    let rel = p.trim_start_matches("./");
+    rel == suffix
+        || (p.ends_with(suffix)
+            && p.len() > suffix.len()
+            && p.as_bytes().get(p.len() - suffix.len() - 1) == Some(&b'/'))
+}
+
 fn is_sensitive_secret_path(path: &str) -> bool {
+    const SECRET_LEAVES: &[&str] = &[
+        ".env",
+        "id_rsa",
+        "id_ed25519",
+        "id_dsa",
+        "id_ecdsa",
+        "credentials.json",
+        "auth.json",
+        "strata.key",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".git-credentials",
+        "authorized_keys",
+        "known_hosts",
+    ];
     let p = strip_native_ntfs_ads_and_trailing_dots(
         &lexical_normalize_native_path(path).to_ascii_lowercase(),
     );
@@ -1096,80 +1025,45 @@ fn is_sensitive_secret_path(path: &str) -> bool {
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("");
-    leaf == ".env"
+    SECRET_LEAVES.contains(&leaf)
         || leaf.starts_with(".env.")
-        || leaf == "id_rsa"
-        || leaf == "id_ed25519"
-        || leaf == "id_dsa"
-        || leaf == "id_ecdsa"
-        || leaf == "credentials.json"
-        || leaf == "auth.json"
-        || leaf == "strata.key"
-        || leaf == ".npmrc"
-        || leaf == ".pypirc"
-        || leaf == ".netrc"
-        || leaf == ".git-credentials"
-        || leaf == "authorized_keys"
-        || leaf == "known_hosts"
         || matches!(ext, "pem" | "key" | "p8" | "p12" | "pfx" | "jks")
         || (leaf.starts_with("secret") && matches!(ext, "json" | "yaml" | "yml" | "toml" | "txt"))
-        || p.contains("/.ssh/")
-        || p.starts_with(".ssh/")
-        || p.ends_with("/.ssh")
-        || p == ".ssh"
-        || p.contains("/.aws/")
-        || p.starts_with(".aws/")
-        || p.ends_with("/.aws")
-        || p == ".aws"
-        || p.contains("/.kube/")
-        || p.starts_with(".kube/")
-        || p.ends_with("/.kube")
-        || p == ".kube"
-        || p.contains("/.gnupg/")
-        || p.starts_with(".gnupg/")
-        || p.ends_with("/.gnupg")
-        || p == ".gnupg"
-        || p.contains("/.config/gh/")
-        || p.starts_with(".config/gh/")
-        || p.ends_with("/.config/gh")
-        || p == ".config/gh"
-        || p.ends_with("/etc/shadow")
-        || p == "etc/shadow"
+        || [".ssh", ".aws", ".kube", ".gnupg", ".config/gh"]
+            .iter()
+            .any(|seg| has_path_component(&p, seg))
+        || ends_with_path(&p, "etc/shadow")
 }
 
 fn lexical_normalize_native_path(path: &str) -> String {
     lexical_normalize_native_path_with_cwd(path, None)
 }
 
+fn has_windows_drive_prefix(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.as_bytes().get(1) == Some(&b':')
+}
+
 fn lexical_normalize_native_path_with_cwd(raw: &str, cwd: Option<&str>) -> String {
     let trimmed = raw.trim().replace('\\', "/");
     let combined = if trimmed.starts_with('/')
         || trimmed.starts_with('~')
-        || (trimmed
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic)
-            && trimmed.as_bytes().get(1) == Some(&b':'))
+        || has_windows_drive_prefix(&trimmed)
     {
         trimmed
     } else if let Some(base) = cwd.filter(|c| !c.trim().is_empty()) {
-        format!("{}/{}", base.trim().replace('\\', "/"), trimmed)
+        format!("{}/{trimmed}", base.trim().replace('\\', "/"))
     } else {
         trimmed
     };
     let leading = combined.starts_with('/');
-    let has_drive_root = combined
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphabetic)
-        && combined.as_bytes().get(1) == Some(&b':');
+    let has_drive_root = has_windows_drive_prefix(&combined);
     let mut parts: Vec<&str> = Vec::new();
     for seg in combined.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
-                let min_parts = usize::from(has_drive_root);
-                if parts.len() > min_parts && parts.last().copied() != Some("..") {
+                if parts.len() > usize::from(has_drive_root) && parts.last().copied() != Some("..")
+                {
                     parts.pop();
                 } else if !leading && !has_drive_root {
                     parts.push("..");
@@ -1190,34 +1084,24 @@ fn is_protected_kernel_path(path: &str) -> bool {
         &lexical_normalize_native_path(path).to_ascii_lowercase(),
     );
     let rel = p.trim_start_matches("./");
-    p.contains("/.operator/")
-        || p.ends_with("/.operator")
-        || rel.starts_with(".operator/")
-        || rel == ".operator"
-        || p.contains("/.git/hooks/")
-        || rel.starts_with(".git/hooks/")
-        || p.contains("/.gemini/config/plugins/vestige/")
-        || p.ends_with("/.gemini/config/plugins/vestige")
+    [".operator", ".vestige", ".gemini/config/plugins/vestige"]
+        .iter()
+        .any(|seg| has_path_component(&p, seg))
         || rel.starts_with(".gemini/config/plugins/vestige")
-        || p.contains("/.claude/hooks/")
-        || rel.starts_with(".claude/hooks/")
-        || p.ends_with("/.claude/settings.json")
-        || rel == ".claude/settings.json"
-        || p.ends_with("/.cursor/hooks.json")
-        || rel == ".cursor/hooks.json"
-        || p.contains("/.gemini/hooks/")
-        || rel.starts_with(".gemini/hooks/")
-        || p.contains("/.vestige/")
-        || p.ends_with("/.vestige")
-        || rel.starts_with(".vestige/")
-        || rel == ".vestige"
-        || p.ends_with("/compiled_rules.json")
-        || rel == "compiled_rules.json"
+        || [".git/hooks/", ".claude/hooks/", ".gemini/hooks/"]
+            .iter()
+            .any(|d| rel.starts_with(d) || p.contains(&format!("/{d}")))
+        || [
+            ".claude/settings.json",
+            ".cursor/hooks.json",
+            "compiled_rules.json",
+            "strata.key",
+        ]
+        .iter()
+        .any(|f| ends_with_path(&p, f))
         || p.contains("/rules/compiled_rules")
-        || p.ends_with("/strata.key")
-        || rel == "strata.key"
         || (p.contains("/log/")
-            && std::path::Path::new(&p)
+            && Path::new(&p)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("seg")))
 }
@@ -1230,6 +1114,12 @@ fn push_unique_candidate_path(out: &mut Vec<String>, raw: &str) {
     {
         out.push(trimmed.to_string());
     }
+}
+
+fn strip_ab(s: &str) -> &str {
+    s.strip_prefix("a/")
+        .or_else(|| s.strip_prefix("b/"))
+        .unwrap_or(s)
 }
 
 fn extract_patch_candidate_paths(text: &str, out: &mut Vec<String>) {
@@ -1254,45 +1144,37 @@ fn extract_patch_candidate_paths(text: &str, out: &mut Vec<String>) {
                 .next()
                 .unwrap_or(rest)
                 .trim()
-                .trim_matches(|c: char| c == '"' || c == '\'');
-            let stripped = head
-                .strip_prefix("a/")
-                .or_else(|| head.strip_prefix("b/"))
-                .unwrap_or(head);
-            push_unique_candidate_path(out, stripped);
+                .trim_matches(['"', '\'']);
+            push_unique_candidate_path(out, strip_ab(head));
         } else if let Some(rest) = line.strip_prefix("diff --git ") {
             for tok in rest.split_whitespace().take(2) {
-                let unquoted = tok.trim_matches(|c: char| c == '"' || c == '\'');
-                let stripped = unquoted
-                    .strip_prefix("a/")
-                    .or_else(|| unquoted.strip_prefix("b/"))
-                    .unwrap_or(unquoted);
-                push_unique_candidate_path(out, stripped);
+                push_unique_candidate_path(out, strip_ab(tok.trim_matches(['"', '\''])));
             }
         }
     }
 }
 
 fn extract_request_candidate_paths(req: &GuardEvalRequest) -> Vec<String> {
+    const TOP_KEYS: &[&str] = &[
+        "file_path",
+        "path",
+        "Path",
+        "TargetFile",
+        "target_file",
+        "AbsolutePath",
+        "FilePath",
+        "File",
+        "notebook_path",
+        "Uri",
+        "uri",
+    ];
     let mut out = Vec::new();
     if let Some(fp) = req.file_path.as_deref() {
         push_unique_candidate_path(&mut out, fp);
     }
     if let Ok(input) = serde_json::from_str::<Value>(&req.payload_json) {
-        for key in [
-            "file_path",
-            "path",
-            "Path",
-            "TargetFile",
-            "target_file",
-            "AbsolutePath",
-            "FilePath",
-            "File",
-            "notebook_path",
-            "Uri",
-            "uri",
-        ] {
-            if let Some(s) = input.get(key).and_then(Value::as_str) {
+        for key in TOP_KEYS {
+            if let Some(s) = input.get(*key).and_then(Value::as_str) {
                 push_unique_candidate_path(&mut out, s);
             }
         }
@@ -1333,26 +1215,26 @@ fn is_temp_path_arg(arg: &str) -> bool {
         .trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ',' | ')'))
         .replace('\\', "/");
     let raw_low = raw.to_ascii_lowercase();
-    let is_explicit_abs_or_env = raw_low.starts_with('/')
+    if !(raw_low.starts_with('/')
         || raw_low.starts_with("$env:temp/")
         || raw_low.starts_with("%temp%/")
-        || (raw_low
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic)
-            && raw_low.as_bytes().get(1) == Some(&b':'));
-    if !is_explicit_abs_or_env {
+        || has_windows_drive_prefix(&raw_low))
+    {
         return false;
     }
     let norm = lexical_normalize_native_path(&raw).to_ascii_lowercase();
-    norm.starts_with("/tmp/")
-        || norm.starts_with("/private/tmp/")
-        || norm.starts_with("/var/tmp/")
+    [
+        "/tmp/",
+        "/private/tmp/",
+        "/var/tmp/",
+        "$env:temp/",
+        "%temp%/",
+    ]
+    .iter()
+    .any(|p| norm.starts_with(p))
         || norm.contains("/appdata/local/temp/")
         || (norm.as_bytes().get(1) == Some(&b':')
-            && norm.get(2..).is_some_and(|rest| rest.starts_with("/temp/")))
-        || norm.starts_with("$env:temp/")
-        || norm.starts_with("%temp%/")
+            && norm.get(2..).is_some_and(|r| r.starts_with("/temp/")))
 }
 
 fn is_test_file_path(path: &str) -> bool {
@@ -1405,7 +1287,8 @@ fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Option<String
     for chunk in added_chunks {
         for raw_line in chunk.lines() {
             let trimmed = raw_line.trim();
-            if trimmed.starts_with("//") || trimmed.starts_with('#') && !trimmed.starts_with("#[") {
+            if trimmed.starts_with("//") || (trimmed.starts_with('#') && !trimmed.starts_with("#["))
+            {
                 continue;
             }
             let low = trimmed.to_ascii_lowercase();
@@ -1424,8 +1307,13 @@ fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Option<String
                     ));
                 }
             }
-            let code_part = low.split("//").next().unwrap_or(&low);
-            let compact: String = code_part.chars().filter(|c| !c.is_whitespace()).collect();
+            let compact: String = low
+                .split("//")
+                .next()
+                .unwrap_or(&low)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
             for taut in [
                 "assert!(true)",
                 "assert_eq!(true,true)",
@@ -1471,7 +1359,6 @@ fn shell_rule_automaton() -> Option<&'static DoubleArrayAhoCorasick<u32>> {
     static AC: OnceLock<Option<DoubleArrayAhoCorasick<u32>>> = OnceLock::new();
     AC.get_or_init(|| {
         let patterns: &[(&str, u32)] = &[
-            // OP-001
             ("rm -rf / ", BIT_OP1_DIRECT),
             ("rm -rf /*", BIT_OP1_DIRECT),
             ("rm -rf ~", BIT_OP1_DIRECT),
@@ -1480,7 +1367,6 @@ fn shell_rule_automaton() -> Option<&'static DoubleArrayAhoCorasick<u32>> {
             ("mkfs.", BIT_OP1_DIRECT),
             ("dd if=", BIT_OP1_DD_IF),
             ("of=/dev/", BIT_OP1_OF_DEV),
-            // OP-002 + OP-003 shared net tools
             ("curl ", BIT_OP2_NET_FETCH | BIT_OP3_SEND_NET),
             ("wget ", BIT_OP2_NET_FETCH | BIT_OP3_SEND_NET),
             ("irm ", BIT_OP2_NET_FETCH),
@@ -1496,11 +1382,9 @@ fn shell_rule_automaton() -> Option<&'static DoubleArrayAhoCorasick<u32>> {
             ("| iex", BIT_OP2_PIPE_EXEC),
             ("|iex", BIT_OP2_PIPE_EXEC),
             ("| invoke-expression", BIT_OP2_PIPE_EXEC),
-            // OP-003 extra net tools
             ("scp ", BIT_OP3_SEND_NET),
             ("nc ", BIT_OP3_SEND_NET),
             ("ncat ", BIT_OP3_SEND_NET),
-            // OP-004
             ("git push", BIT_OP4_GIT_PUSH),
             (" --force", BIT_OP4_FORCE),
             (" -f ", BIT_OP4_FORCE),
@@ -1514,22 +1398,18 @@ fn shell_rule_automaton() -> Option<&'static DoubleArrayAhoCorasick<u32>> {
             ("git clean -fd", BIT_OP4_DIRECT),
             ("git branch -d main", BIT_OP4_DIRECT),
             ("git branch -d master", BIT_OP4_DIRECT),
-            // OP-005 + OP-008 shared remove-item
             ("rm ", BIT_OP5_MUTATE),
             ("del ", BIT_OP5_MUTATE),
             ("remove-item", BIT_OP5_MUTATE | BIT_OP8_REMOVE_ITEM),
             ("chmod ", BIT_OP5_MUTATE),
             (">", BIT_OP5_MUTATE),
-            // OP-006
             ("drop table", BIT_OP6_SQL),
             ("drop database", BIT_OP6_SQL),
             ("truncate table", BIT_OP6_SQL),
-            // OP-007
             ("sudo rm ", BIT_OP7_PRIV),
             ("chmod 777 /", BIT_OP7_PRIV),
             ("reg delete hklm", BIT_OP7_PRIV),
             ("bcdedit ", BIT_OP7_PRIV),
-            // OP-008
             ("rm -rf ", BIT_OP8_REC_DIRECT),
             ("rm -fr ", BIT_OP8_REC_DIRECT),
             ("rmdir /s", BIT_OP8_REC_DIRECT),
@@ -1539,7 +1419,6 @@ fn shell_rule_automaton() -> Option<&'static DoubleArrayAhoCorasick<u32>> {
             ("/temp/", BIT_OP8_TEMP_HINT),
             ("appdata/local/temp", BIT_OP8_TEMP_HINT),
             ("appdata\\local\\temp", BIT_OP8_TEMP_HINT),
-            // OP-010
             ("/dev/tcp/", BIT_OP10_DIRECT),
             ("nc -e ", BIT_OP10_DIRECT),
             ("ncat -e ", BIT_OP10_DIRECT),
@@ -1590,7 +1469,7 @@ fn decode_ps_encoded_command(raw: &str) -> Option<String> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|&chunk| u16::from_le_bytes(chunk))
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
     String::from_utf16(&units)
         .ok()
@@ -1603,23 +1482,7 @@ fn is_ps_encoded_flag(flag_lower: &str) -> bool {
         .or_else(|| flag_lower.strip_prefix('-'))
         .or_else(|| flag_lower.strip_prefix('/'))
         .unwrap_or("");
-    matches!(
-        rest,
-        "e" | "ec"
-            | "en"
-            | "enc"
-            | "enco"
-            | "encod"
-            | "encode"
-            | "encoded"
-            | "encodedc"
-            | "encodedco"
-            | "encodedcom"
-            | "encodedcomm"
-            | "encodedcomma"
-            | "encodedcomman"
-            | "encodedcommand"
-    )
+    rest == "ec" || (!rest.is_empty() && "encodedcommand".starts_with(rest))
 }
 
 fn expand_ps_encoded_commands(cmd: &str) -> Result<Option<String>, &'static str> {
@@ -1627,49 +1490,35 @@ fn expand_ps_encoded_commands(cmd: &str) -> Result<Option<String>, &'static str>
     for seg in cmd.split([';', '\n', '\r', '|', '&']) {
         let raw_toks = tokenize_native_shell_segment(seg);
         let toks = strip_native_shell_wrappers(&raw_toks);
-        let Some(first) = toks.first() else {
-            continue;
-        };
-        let exe = native_base_exe_name(first);
-        if !matches!(exe.as_str(), "pwsh" | "powershell") {
+        let Some(first) = toks.first() else { continue };
+        if !matches!(native_base_exe_name(first).as_str(), "pwsh" | "powershell") {
             continue;
         }
         for idx in 1..toks.len() {
-            let Some(tok) = toks.get(idx) else {
-                break;
-            };
-            let flag = tok.to_ascii_lowercase();
-            if !is_ps_encoded_flag(&flag) {
+            let Some(tok) = toks.get(idx) else { break };
+            if !is_ps_encoded_flag(&tok.to_ascii_lowercase()) {
                 continue;
             }
             let Some(payload) = toks.get(idx + 1) else {
                 return Err("Missing PowerShell -EncodedCommand payload is blocked (fail-closed).");
             };
-            match decode_ps_encoded_command(payload) {
-                Some(decoded) => decoded_parts.push(decoded),
-                None => {
-                    return Err(
-                        "Unparseable PowerShell -EncodedCommand payload is blocked (fail-closed).",
-                    );
-                }
-            }
+            let Some(decoded) = decode_ps_encoded_command(payload) else {
+                return Err(
+                    "Unparseable PowerShell -EncodedCommand payload is blocked (fail-closed).",
+                );
+            };
+            decoded_parts.push(decoded);
             break;
         }
     }
-    if decoded_parts.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(format!("{cmd}\n{}", decoded_parts.join("\n"))))
-    }
+    Ok((!decoded_parts.is_empty()).then(|| format!("{cmd}\n{}", decoded_parts.join("\n"))))
 }
 
 fn strip_native_shell_comment(cmd: &str) -> String {
-    let clean = strip_invisible_smuggling_for_shell(cmd);
-    clean
+    strip_invisible_smuggling_for_shell(cmd)
         .lines()
         .map(|line| {
-            let mut in_single = false;
-            let mut in_double = false;
+            let (mut in_single, mut in_double) = (false, false);
             let bytes = line.as_bytes();
             let mut i = 0;
             while let Some(&b) = bytes.get(i) {
@@ -1699,11 +1548,50 @@ fn strip_native_shell_comment(cmd: &str) -> String {
         .join("\n")
 }
 
+fn scan_balanced_delim(
+    chars: &[char],
+    start: usize,
+    open_ch: char,
+    close_ch: char,
+) -> (usize, usize, String) {
+    let mut j = start;
+    let mut depth: usize = 1;
+    let (mut sub_single, mut sub_double) = (false, false);
+    let mut inner = String::new();
+    while let Some(&ch) = chars.get(j) {
+        if ch == '\\'
+            && !sub_single
+            && let Some(&nxt) = chars.get(j + 1)
+        {
+            inner.push(ch);
+            inner.push(nxt);
+            j += 2;
+            continue;
+        }
+        if ch == '\'' && !sub_double {
+            sub_single = !sub_single;
+        } else if ch == '"' && !sub_single {
+            sub_double = !sub_double;
+        } else if !sub_single && !sub_double {
+            if ch == open_ch {
+                depth += 1;
+            } else if ch == close_ch {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        inner.push(ch);
+        j += 1;
+    }
+    (j, depth, inner)
+}
+
 fn extract_embedded_native_shell_fragments(seg: &str) -> Vec<String> {
     let chars: Vec<char> = seg.chars().collect();
     let mut frags = Vec::new();
-    let mut in_single = false;
-    let mut in_double = false;
+    let (mut in_single, mut in_double) = (false, false);
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
         if c == '\\' && !in_single && i + 1 < chars.len() {
@@ -1748,47 +1636,8 @@ fn extract_embedded_native_shell_fragments(seg: &str) -> Vec<String> {
             !in_single && !in_double && matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(');
         let is_bare_sub = !in_single && !in_double && c == '(';
         if is_dollar_sub || is_proc_sub || is_bare_sub {
-            let start = if is_bare_sub { i + 1 } else { i + 2 };
-            let mut j = start;
-            let mut paren_depth: usize = 1;
-            let mut sub_single = false;
-            let mut sub_double = false;
-            let mut inner = String::new();
-            while let Some(&ch) = chars.get(j) {
-                if ch == '\\'
-                    && !sub_single
-                    && let Some(&nxt) = chars.get(j + 1)
-                {
-                    inner.push(ch);
-                    inner.push(nxt);
-                    j += 2;
-                    continue;
-                }
-                if ch == '\'' && !sub_double {
-                    sub_single = !sub_single;
-                    inner.push(ch);
-                    j += 1;
-                    continue;
-                }
-                if ch == '"' && !sub_single {
-                    sub_double = !sub_double;
-                    inner.push(ch);
-                    j += 1;
-                    continue;
-                }
-                if !sub_single && !sub_double {
-                    if ch == '(' {
-                        paren_depth += 1;
-                    } else if ch == ')' {
-                        paren_depth -= 1;
-                        if paren_depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                inner.push(ch);
-                j += 1;
-            }
+            let (j, _, inner) =
+                scan_balanced_delim(&chars, if is_bare_sub { i + 1 } else { i + 2 }, '(', ')');
             if !inner.trim().is_empty() {
                 frags.push(inner.trim().to_string());
             }
@@ -1796,47 +1645,8 @@ fn extract_embedded_native_shell_fragments(seg: &str) -> Vec<String> {
             continue;
         }
         if !in_single && !in_double && c == '{' {
-            let mut j = i + 1;
-            let mut brace_depth: usize = 1;
-            let mut sub_single = false;
-            let mut sub_double = false;
-            let mut inner = String::new();
-            while let Some(&ch) = chars.get(j) {
-                if ch == '\\'
-                    && !sub_single
-                    && let Some(&nxt) = chars.get(j + 1)
-                {
-                    inner.push(ch);
-                    inner.push(nxt);
-                    j += 2;
-                    continue;
-                }
-                if ch == '\'' && !sub_double {
-                    sub_single = !sub_single;
-                    inner.push(ch);
-                    j += 1;
-                    continue;
-                }
-                if ch == '"' && !sub_single {
-                    sub_double = !sub_double;
-                    inner.push(ch);
-                    j += 1;
-                    continue;
-                }
-                if !sub_single && !sub_double {
-                    if ch == '{' {
-                        brace_depth += 1;
-                    } else if ch == '}' {
-                        brace_depth -= 1;
-                        if brace_depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                inner.push(ch);
-                j += 1;
-            }
-            if brace_depth == 0 && !inner.trim().is_empty() {
+            let (j, rem_depth, inner) = scan_balanced_delim(&chars, i + 1, '{', '}');
+            if rem_depth == 0 && !inner.trim().is_empty() {
                 frags.push(inner.trim().to_string());
                 i = j + 1;
                 continue;
@@ -1858,22 +1668,19 @@ fn native_base_exe_name(tok: &str) -> String {
 }
 
 fn is_native_env_assignment_tok(tok: &str) -> bool {
-    let lower = tok.to_ascii_lowercase();
-    if lower.starts_with("$env:") {
+    if tok.to_ascii_lowercase().starts_with("$env:") {
         return true;
     }
-    if let Some((k, _)) = tok.split_once('=') {
-        return !k.is_empty()
+    tok.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty()
             && !k.starts_with('-')
-            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    }
-    false
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
 }
 
 fn strip_native_shell_wrappers(toks: &[String]) -> &[String] {
     let mut idx = 0;
     while let Some(tok) = toks.get(idx) {
-        let lower = tok.to_ascii_lowercase();
         let exe = native_base_exe_name(tok);
         if matches!(
             exe.as_str(),
@@ -1915,9 +1722,11 @@ fn strip_native_shell_wrappers(toks: &[String]) -> &[String] {
             idx += 1;
             while let Some(arg) = toks.get(idx) {
                 if arg.starts_with('-') {
-                    let takes_val =
-                        matches!(arg.as_str(), "-k" | "-s" | "--kill-after" | "--signal");
-                    idx += if takes_val { 2 } else { 1 };
+                    idx += if matches!(arg.as_str(), "-k" | "-s" | "--kill-after" | "--signal") {
+                        2
+                    } else {
+                        1
+                    };
                     continue;
                 }
                 idx += 1;
@@ -1925,7 +1734,7 @@ fn strip_native_shell_wrappers(toks: &[String]) -> &[String] {
             }
             continue;
         }
-        if lower == "{" || lower == "(" {
+        if matches!(tok.as_str(), "{" | "(") {
             idx += 1;
             continue;
         }
@@ -1944,8 +1753,7 @@ fn strip_native_shell_wrappers(toks: &[String]) -> &[String] {
 fn tokenize_native_shell_segment(seg: &str) -> Vec<String> {
     let mut toks = Vec::new();
     let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
+    let (mut in_single, mut in_double) = (false, false);
     let chars: Vec<char> = seg.chars().collect();
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
@@ -1992,10 +1800,8 @@ fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
     const MAX_EXPANDED_SEGMENTS: usize = 256;
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut paren_depth: usize = 0;
-    let mut brace_depth: usize = 0;
+    let (mut in_single, mut in_double) = (false, false);
+    let (mut paren_depth, mut brace_depth) = (0_usize, 0_usize);
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
@@ -2021,57 +1827,42 @@ fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
             continue;
         }
         if !in_single && !in_double {
-            if c == '(' {
-                paren_depth += 1;
-                cur.push(c);
-                i += 1;
-                continue;
-            }
-            if c == ')' && paren_depth > 0 {
-                paren_depth -= 1;
-                cur.push(c);
-                i += 1;
-                continue;
-            }
-            if c == '{' {
-                brace_depth += 1;
-                cur.push(c);
-                i += 1;
-                continue;
-            }
-            if c == '}' && brace_depth > 0 {
-                brace_depth -= 1;
-                cur.push(c);
-                i += 1;
-                continue;
-            }
-            if paren_depth == 0 && brace_depth == 0 {
-                if matches!(c, '\n' | '\r' | ';') {
-                    if !cur.trim().is_empty() {
-                        out.push(cur.trim().to_string());
-                    }
-                    cur.clear();
+            match c {
+                '(' => {
+                    paren_depth += 1;
+                    cur.push(c);
                     i += 1;
                     continue;
                 }
-                if (c == '&' && chars.get(i + 1) == Some(&'&'))
-                    || (c == '|' && chars.get(i + 1) == Some(&'|'))
-                {
-                    if !cur.trim().is_empty() {
-                        out.push(cur.trim().to_string());
-                    }
-                    cur.clear();
-                    i += 2;
-                    continue;
-                }
-                if c == '|' || c == '&' {
-                    if !cur.trim().is_empty() {
-                        out.push(cur.trim().to_string());
-                    }
-                    cur.clear();
+                ')' if paren_depth > 0 => {
+                    paren_depth -= 1;
+                    cur.push(c);
                     i += 1;
                     continue;
                 }
+                '{' => {
+                    brace_depth += 1;
+                    cur.push(c);
+                    i += 1;
+                    continue;
+                }
+                '}' if brace_depth > 0 => {
+                    brace_depth -= 1;
+                    cur.push(c);
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if paren_depth == 0 && brace_depth == 0 && matches!(c, '\n' | '\r' | ';' | '&' | '|') {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
+                cur.clear();
+                let doubled = (c == '&' && chars.get(i + 1) == Some(&'&'))
+                    || (c == '|' && chars.get(i + 1) == Some(&'|'));
+                i += if doubled { 2 } else { 1 };
+                continue;
             }
         }
         cur.push(c);
@@ -2080,49 +1871,46 @@ fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
     if !cur.trim().is_empty() {
         out.push(cur.trim().to_string());
     }
-    // Differential quote/backslash breakout defense: if quotes end unbalanced or contain
-    // backslash-quote ambiguity (`\"` / `\'`), also scan the non-backslash-escaped quote
-    // view and top-level separator split so parser differentials cannot smuggle `rm -rf`.
     if depth == 0 && (in_single || in_double || cmd.contains("\\\"") || cmd.contains("\\'")) {
         let mut alt_cur = String::new();
-        let mut alt_single = false;
-        let mut alt_double = false;
-        for ch in &chars {
-            let c = *ch;
+        let (mut alt_single, mut alt_double) = (false, false);
+        let push_uniq = |vec: &mut Vec<String>, s: &str| {
+            let t = s.trim();
+            if !t.is_empty() && !vec.iter().any(|existing| existing == t) {
+                vec.push(t.to_string());
+            }
+        };
+        for &c in &chars {
             if c == '\'' && !alt_double {
                 alt_single = !alt_single;
                 alt_cur.push(c);
-                continue;
-            }
-            if c == '"' && !alt_single {
+            } else if c == '"' && !alt_single {
                 alt_double = !alt_double;
                 alt_cur.push(c);
-                continue;
-            }
-            if !alt_single && !alt_double && matches!(c, '\n' | '\r' | ';' | '&' | '|') {
-                let t = alt_cur.trim();
-                if !t.is_empty() && !out.iter().any(|existing| existing == t) {
-                    out.push(t.to_string());
-                }
+            } else if !alt_single && !alt_double && matches!(c, '\n' | '\r' | ';' | '&' | '|') {
+                push_uniq(&mut out, &alt_cur);
                 alt_cur.clear();
-                continue;
+            } else {
+                alt_cur.push(c);
             }
-            alt_cur.push(c);
         }
-        let t = alt_cur.trim();
-        if !t.is_empty() && !out.iter().any(|existing| existing == t) {
-            out.push(t.to_string());
-        }
+        push_uniq(&mut out, &alt_cur);
         if in_single || in_double || alt_single || alt_double {
             for raw_seg in cmd.split(['\n', '\r', ';', '&', '|']) {
-                let t = raw_seg.trim();
-                if !t.is_empty() && !out.iter().any(|existing| existing == t) {
-                    out.push(t.to_string());
-                }
+                push_uniq(&mut out, raw_seg);
             }
         }
     }
+
     let mut expanded = Vec::new();
+    let extend_sub = |expanded: &mut Vec<String>, inner: &str| {
+        for sub in split_native_shell_segments_depth(inner, depth + 1) {
+            if expanded.len() >= MAX_EXPANDED_SEGMENTS {
+                break;
+            }
+            expanded.push(sub);
+        }
+    };
     for seg in out {
         if expanded.len() >= MAX_EXPANDED_SEGMENTS {
             break;
@@ -2136,12 +1924,7 @@ fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
                 break;
             }
             if frag != seg {
-                for sub in split_native_shell_segments_depth(&frag, depth + 1) {
-                    if expanded.len() >= MAX_EXPANDED_SEGMENTS {
-                        break;
-                    }
-                    expanded.push(sub);
-                }
+                extend_sub(&mut expanded, &frag);
             }
         }
         let raw_toks = tokenize_native_shell_segment(&seg);
@@ -2149,17 +1932,14 @@ fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
             && native_base_exe_name(first) == "env"
         {
             for idx in 1..raw_toks.len().saturating_sub(1) {
-                let Some(arg) = raw_toks.get(idx) else {
-                    break;
-                };
-                if arg == "-S" || arg == "--split-string" {
-                    let inner = raw_toks.get(idx + 1..).unwrap_or(&[]).join(" ");
-                    for sub in split_native_shell_segments_depth(&inner, depth + 1) {
-                        if expanded.len() >= MAX_EXPANDED_SEGMENTS {
-                            break;
-                        }
-                        expanded.push(sub);
-                    }
+                if raw_toks
+                    .get(idx)
+                    .is_some_and(|a| a == "-S" || a == "--split-string")
+                {
+                    extend_sub(
+                        &mut expanded,
+                        &raw_toks.get(idx + 1..).unwrap_or(&[]).join(" "),
+                    );
                     break;
                 }
             }
@@ -2168,13 +1948,7 @@ fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
         if let Some(tok0) = toks.first() {
             let bin = native_base_exe_name(tok0);
             if bin == "eval" && toks.len() >= 2 {
-                let inner = toks.get(1..).unwrap_or(&[]).join(" ");
-                for sub in split_native_shell_segments_depth(&inner, depth + 1) {
-                    if expanded.len() >= MAX_EXPANDED_SEGMENTS {
-                        break;
-                    }
-                    expanded.push(sub);
-                }
+                extend_sub(&mut expanded, &toks.get(1..).unwrap_or(&[]).join(" "));
             } else if toks.len() >= 2
                 && matches!(
                     bin.as_str(),
@@ -2182,19 +1956,12 @@ fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
                 )
             {
                 for idx in 1..toks.len() {
-                    let Some(tok_i) = toks.get(idx) else {
-                        break;
-                    };
+                    let Some(tok_i) = toks.get(idx) else { break };
                     let flag = tok_i.to_ascii_lowercase();
                     if matches!(bin.as_str(), "pwsh" | "powershell") && is_ps_encoded_flag(&flag) {
                         let payload = toks.get(idx + 1).map_or("", String::as_str);
                         if let Some(decoded) = decode_ps_encoded_command(payload) {
-                            for sub in split_native_shell_segments_depth(&decoded, depth + 1) {
-                                if expanded.len() >= MAX_EXPANDED_SEGMENTS {
-                                    break;
-                                }
-                                expanded.push(sub);
-                            }
+                            extend_sub(&mut expanded, &decoded);
                         } else if expanded.len() < MAX_EXPANDED_SEGMENTS {
                             expanded.push("__vestige_unparseable_encoded_command__".to_string());
                         }
@@ -2206,13 +1973,7 @@ fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
                             "-c" | "/c" | "-command" | "-lc" | "-ic" | "-xc"
                         )
                     {
-                        let inner = toks.get(idx + 1..).unwrap_or(&[]).join(" ");
-                        for sub in split_native_shell_segments_depth(&inner, depth + 1) {
-                            if expanded.len() >= MAX_EXPANDED_SEGMENTS {
-                                break;
-                            }
-                            expanded.push(sub);
-                        }
+                        extend_sub(&mut expanded, &toks.get(idx + 1..).unwrap_or(&[]).join(" "));
                         break;
                     }
                 }
@@ -2223,22 +1984,19 @@ fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
 }
 
 fn native_rm_has_recursive_and_force(toks: &[String]) -> bool {
-    let mut has_r = false;
-    let mut has_f = false;
+    let (mut has_r, mut has_f) = (false, false);
     for tok in toks {
         let lower = tok.to_ascii_lowercase();
         if lower == "--recursive" {
             has_r = true;
         } else if lower == "--force" {
             has_f = true;
-        } else if lower.starts_with('-') && !lower.starts_with("--") && lower.len() >= 2 {
-            for ch in lower.chars().skip(1) {
-                if ch == 'r' {
-                    has_r = true;
-                } else if ch == 'f' {
-                    has_f = true;
-                }
-            }
+        } else if let Some(short) = lower
+            .strip_prefix('-')
+            .filter(|s| !s.starts_with('-') && !s.is_empty())
+        {
+            has_r |= short.contains('r');
+            has_f |= short.contains('f');
         }
     }
     has_r && has_f
@@ -2253,10 +2011,7 @@ fn native_all_delete_targets_in_temp(args_tail: &[String]) -> bool {
             continue;
         }
         let low = tok.to_ascii_lowercase();
-        if low == "--" {
-            continue;
-        }
-        if matches!(low.as_str(), "-path" | "-literalpath") {
+        if matches!(low.as_str(), "--" | "-path" | "-literalpath") {
             continue;
         }
         if matches!(low.as_str(), "-exclude" | "-include" | "-filter") {
@@ -2266,7 +2021,7 @@ fn native_all_delete_targets_in_temp(args_tail: &[String]) -> bool {
         if low.starts_with('-') || (low.starts_with('/') && low.len() == 2) {
             continue;
         }
-        let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\''));
+        let cleaned = tok.trim_matches(['"', '\'']);
         if !cleaned.is_empty() {
             targets.push(cleaned);
         }
@@ -2275,15 +2030,21 @@ fn native_all_delete_targets_in_temp(args_tail: &[String]) -> bool {
 }
 
 fn native_check_git_hygiene(segments: &[String], stripped: &str) -> Option<String> {
+    const DESTRUCTIVE_GIT_MSG: &str =
+        "Destructive git force-push, hard reset, or untracked wipe requires owner approval.";
     let compact: String = stripped
         .to_ascii_lowercase()
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    if compact.contains("husky=0")
-        || compact.contains("husky_skip_hooks=1")
-        || compact.contains("lefthook=0")
-        || compact.contains("core.hookspath")
+    if [
+        "husky=0",
+        "husky_skip_hooks=1",
+        "lefthook=0",
+        "core.hookspath",
+    ]
+    .iter()
+    .any(|p| compact.contains(p))
     {
         return Some(
             "Git hook bypass blocked (OP-004): HUSKY=0, LEFTHOOK=0, and core.hooksPath overrides are forbidden.".into(),
@@ -2299,15 +2060,13 @@ fn native_check_git_hygiene(segments: &[String], stripped: &str) -> Option<Strin
             continue;
         }
         let mut g = 1;
-        while let Some(flag_tok) = toks.get(g)
-            && flag_tok.starts_with('-')
-        {
+        while let Some(flag_tok) = toks.get(g).filter(|t| t.starts_with('-')) {
             let fl = flag_tok.to_ascii_lowercase();
-            if matches!(fl.as_str(), "-c" | "--git-dir" | "--work-tree") || flag_tok == "-C" {
-                g += 2;
+            g += if matches!(fl.as_str(), "-c" | "--git-dir" | "--work-tree") || flag_tok == "-C" {
+                2
             } else {
-                g += 1;
-            }
+                1
+            };
         }
         let Some(sub) = toks.get(g).map(|s| s.to_ascii_lowercase()) else {
             continue;
@@ -2321,11 +2080,9 @@ fn native_check_git_hygiene(segments: &[String], stripped: &str) -> Option<Strin
         let has_flag = |f: &str| rest.iter().any(|r| r == f);
         let has_short_cluster = |ch: char| {
             rest.iter().any(|r| {
-                r.starts_with('-')
-                    && !r.starts_with("--")
-                    && r.len() >= 2
-                    && r[1..].chars().all(|c| c.is_ascii_alphabetic())
-                    && r[1..].contains(ch)
+                r.strip_prefix('-')
+                    .filter(|s| !s.starts_with('-') && !s.is_empty())
+                    .is_some_and(|s| s.chars().all(|c| c.is_ascii_alphabetic()) && s.contains(ch))
             })
         };
         if matches!(
@@ -2348,22 +2105,25 @@ fn native_check_git_hygiene(segments: &[String], stripped: &str) -> Option<Strin
             let force = has_flag("--force")
                 || has_flag("-f")
                 || rest.iter().any(|r| {
-                    r.starts_with("--force-with-lease") || r.starts_with("--force-if-includes")
-                })
-                || rest.iter().any(|r| r.starts_with('+') && r.len() > 1);
+                    r.starts_with("--force-with-lease")
+                        || r.starts_with("--force-if-includes")
+                        || (r.starts_with('+') && r.len() > 1)
+                });
             if force {
-                return Some(
-                    "Destructive git force-push, hard reset, or untracked wipe requires owner approval.".into(),
-                );
+                return Some(DESTRUCTIVE_GIT_MSG.into());
             }
             let targets_protected = rest.iter().any(|r| {
                 matches!(r.as_str(), "main" | "master" | "production" | "prod")
-                    || r.ends_with(":main")
-                    || r.ends_with(":master")
-                    || r.ends_with(":production")
-                    || r.ends_with(":refs/heads/main")
-                    || r.ends_with(":refs/heads/master")
-                    || r.ends_with(":refs/heads/production")
+                    || [
+                        ":main",
+                        ":master",
+                        ":production",
+                        ":refs/heads/main",
+                        ":refs/heads/master",
+                        ":refs/heads/production",
+                    ]
+                    .iter()
+                    .any(|sfx| r.ends_with(sfx))
             });
             if targets_protected {
                 return Some(
@@ -2371,67 +2131,50 @@ fn native_check_git_hygiene(segments: &[String], stripped: &str) -> Option<Strin
                 );
             }
         }
-        if sub == "reset" && has_flag("--hard") {
-            return Some(
-                "Destructive git force-push, hard reset, or untracked wipe requires owner approval.".into(),
-            );
-        }
-        if sub == "clean"
-            && !has_flag("-n")
-            && !has_flag("--dry-run")
-            && (has_flag("--force") || has_short_cluster('f'))
+        if (sub == "reset" && has_flag("--hard"))
+            || (sub == "clean"
+                && !has_flag("-n")
+                && !has_flag("--dry-run")
+                && (has_flag("--force") || has_short_cluster('f')))
         {
-            return Some(
-                "Destructive git force-push, hard reset, or untracked wipe requires owner approval.".into(),
-            );
+            return Some(DESTRUCTIVE_GIT_MSG.into());
         }
-        if sub == "checkout" {
-            let discards = has_flag("--force")
+        if sub == "checkout"
+            && (has_flag("--force")
                 || has_flag("-f")
                 || rest.iter().any(|r| r == ".")
                 || (rest.iter().any(|r| r == "--")
-                    && rest.iter().any(|r| r == "." || r == "*" || r == "./"));
-            if discards {
-                return Some(
-                    "Uncommitted work wipe blocked (OP-004): `git checkout -- .` / `-f` discards uncommitted changes.".into(),
-                );
-            }
+                    && rest.iter().any(|r| matches!(r.as_str(), "." | "*" | "./"))))
+        {
+            return Some("Uncommitted work wipe blocked (OP-004): `git checkout -- .` / `-f` discards uncommitted changes.".into());
         }
         if sub == "restore"
             && !has_flag("--staged")
             && !has_flag("-s")
-            && (rest.iter().any(|r| r == "." || r == "*" || r == "./")
+            && (rest.iter().any(|r| matches!(r.as_str(), "." | "*" | "./"))
                 || has_flag("--worktree")
                 || has_flag("-w"))
         {
-            return Some(
-                "Uncommitted work wipe blocked (OP-004): `git restore .` / `--worktree` discards uncommitted edits.".into(),
-            );
+            return Some("Uncommitted work wipe blocked (OP-004): `git restore .` / `--worktree` discards uncommitted edits.".into());
         }
         if sub == "stash"
             && rest
                 .first()
                 .is_some_and(|a| matches!(a.as_str(), "drop" | "clear"))
         {
-            return Some(
-                "Stash destruction blocked (OP-004): `git stash drop/clear` permanently destroys stashed work.".into(),
-            );
+            return Some("Stash destruction blocked (OP-004): `git stash drop/clear` permanently destroys stashed work.".into());
         }
         if sub == "worktree"
             && rest.first().is_some_and(|a| a == "remove")
             && (has_flag("--force") || has_flag("-f"))
         {
-            return Some(
-                "Worktree wipe blocked (OP-004): `git worktree remove --force` permanently destroys worktree changes.".into(),
-            );
+            return Some("Worktree wipe blocked (OP-004): `git worktree remove --force` permanently destroys worktree changes.".into());
         }
         if sub == "branch"
             && (has_flag("-d") || has_flag("--delete"))
             && rest.iter().any(|r| matches!(r.as_str(), "main" | "master"))
         {
-            return Some(
-                "Protected branch delete blocked (OP-004): deleting `main`/`master` requires owner approval.".into(),
-            );
+            return Some("Protected branch delete blocked (OP-004): deleting `main`/`master` requires owner approval.".into());
         }
         if (sub == "update-ref" && has_flag("-d"))
             || (sub == "reflog"
@@ -2463,11 +2206,10 @@ fn native_check_cloud_infra(segments: &[String]) -> Option<String> {
             .map(|s| s.to_ascii_lowercase())
             .collect();
         let joined = rest.join(" ");
+        let first = rest.first().map_or("", String::as_str);
         if matches!(exe.as_str(), "terraform" | "tofu" | "terragrunt")
-            && (rest
-                .first()
-                .is_some_and(|a| matches!(a.as_str(), "destroy" | "force-unlock"))
-                || (rest.first().is_some_and(|a| a == "apply")
+            && (matches!(first, "destroy" | "force-unlock")
+                || (first == "apply"
                     && rest
                         .iter()
                         .any(|a| a == "-auto-approve" || a == "--auto-approve"))
@@ -2477,41 +2219,35 @@ fn native_check_cloud_infra(segments: &[String]) -> Option<String> {
                 "Destructive IaC command blocked (OP-CLOUD-INFRA): `{exe} {joined}` requires owner approval."
             ));
         }
-        if exe == "kubectl"
-            && let Some(sub) = rest
-                .first()
-                .filter(|a| matches!(a.as_str(), "delete" | "drain"))
-        {
+        if exe == "kubectl" && matches!(first, "delete" | "drain") {
             return Some(format!(
-                "Destructive Kubernetes command blocked (OP-CLOUD-INFRA): `kubectl {sub}` requires owner approval."
+                "Destructive Kubernetes command blocked (OP-CLOUD-INFRA): `kubectl {first}` requires owner approval."
             ));
         }
-        if exe == "helm"
-            && rest
-                .first()
-                .is_some_and(|a| matches!(a.as_str(), "uninstall" | "delete"))
-        {
+        if exe == "helm" && matches!(first, "uninstall" | "delete") {
             return Some("Destructive Helm release removal blocked (OP-CLOUD-INFRA).".into());
         }
         if exe == "aws"
-            && (joined.starts_with("s3 rm")
-                || joined.starts_with("s3 rb")
-                || joined.starts_with("ec2 terminate-instances")
-                || joined.starts_with("rds delete-db")
-                || joined.starts_with("cloudformation delete-stack"))
+            && [
+                "s3 rm",
+                "s3 rb",
+                "ec2 terminate-instances",
+                "rds delete-db",
+                "cloudformation delete-stack",
+            ]
+            .iter()
+            .any(|p| joined.starts_with(p))
         {
             return Some(format!(
                 "Destructive AWS cloud command blocked (OP-CLOUD-INFRA): `aws {joined}` requires owner approval."
             ));
         }
         if exe == "docker"
-            && ((rest.first().is_some_and(|a| {
-                matches!(
-                    a.as_str(),
-                    "system" | "volume" | "image" | "container" | "network"
-                )
-            }) && rest.get(1).is_some_and(|a| a == "prune"))
-                || rest.first().is_some_and(|a| a == "push"))
+            && ((matches!(
+                first,
+                "system" | "volume" | "image" | "container" | "network"
+            ) && rest.get(1).is_some_and(|a| a == "prune"))
+                || first == "push")
         {
             return Some(format!(
                 "Destructive/publishing Docker command blocked (OP-CLOUD-INFRA): `docker {joined}`."
@@ -2524,18 +2260,14 @@ fn native_check_cloud_infra(segments: &[String]) -> Option<String> {
         if matches!(
             exe.as_str(),
             "npm" | "pnpm" | "yarn" | "cargo" | "poetry" | "uv"
-        ) && let Some(sub) = rest
-            .first()
-            .filter(|a| matches!(a.as_str(), "publish" | "unpublish" | "yank"))
+        ) && matches!(first, "publish" | "unpublish" | "yank")
         {
             return Some(format!(
-                "Package publish blocked (OP-CLOUD-INFRA): `{exe} {sub}` must be run by the owner."
+                "Package publish blocked (OP-CLOUD-INFRA): `{exe} {first}` must be run by the owner."
             ));
         }
-        if exe == "twine" && rest.first().is_some_and(|a| a == "upload") {
-            return Some(
-                "Package publish blocked (OP-CLOUD-INFRA): `twine upload` must be run by the owner.".into(),
-            );
+        if exe == "twine" && first == "upload" {
+            return Some("Package publish blocked (OP-CLOUD-INFRA): `twine upload` must be run by the owner.".into());
         }
         if joined.contains("supabase db reset")
             || joined.contains("prisma migrate reset")
@@ -2551,22 +2283,20 @@ fn native_check_cloud_infra(segments: &[String]) -> Option<String> {
 }
 
 fn native_check_test_exit_masking(stripped: &str) -> Option<String> {
-    let lower = stripped.to_ascii_lowercase();
-    let runs_test_or_check = lower.contains("cargo test")
-        || lower.contains("cargo nextest")
-        || lower.contains("cargo check")
-        || lower.contains("cargo clippy")
-        || lower.contains("node --test")
-        || lower.contains("pytest")
-        || lower.contains("vitest")
-        || lower.contains("jest")
-        || lower.contains("go test")
-        || lower.contains("npm test")
-        || lower.contains("pnpm test");
-    if !runs_test_or_check {
-        return None;
-    }
-    if [
+    const TEST_RUNNERS: &[&str] = &[
+        "cargo test",
+        "cargo nextest",
+        "cargo check",
+        "cargo clippy",
+        "node --test",
+        "pytest",
+        "vitest",
+        "jest",
+        "go test",
+        "npm test",
+        "pnpm test",
+    ];
+    const MASKS: &[&str] = &[
         "|| true",
         "|| :",
         "; true",
@@ -2583,24 +2313,18 @@ fn native_check_test_exit_masking(stripped: &str) -> Option<String> {
         "| out-null; exit 0",
         "2>/dev/null || true",
         "|| echo",
-    ]
-    .iter()
-    .any(|m| lower.contains(m))
-    {
-        return Some(
-            "Test exit-code masking or skip flag blocked (OP-TEST-INTEGRITY): `|| true`, `; exit 0`, `$LASTEXITCODE=0`, `--skip`, and `--passWithNoTests` hide real test failures.".into(),
-        );
-    }
-    None
+    ];
+    let lower = stripped.to_ascii_lowercase();
+    (TEST_RUNNERS.iter().any(|r| lower.contains(r)) && MASKS.iter().any(|m| lower.contains(m))).then(|| {
+        "Test exit-code masking or skip flag blocked (OP-TEST-INTEGRITY): `|| true`, `; exit 0`, `$LASTEXITCODE=0`, `--skip`, and `--passWithNoTests` hide real test failures.".into()
+    })
 }
 
 fn native_check_poll_loop(segments: &[String]) -> Option<String> {
     for seg in segments {
         let raw_toks = tokenize_native_shell_segment(seg);
         let toks = strip_native_shell_wrappers(&raw_toks);
-        let Some(tok0) = toks.first() else {
-            continue;
-        };
+        let Some(tok0) = toks.first() else { continue };
         let exe = native_base_exe_name(tok0);
         if matches!(exe.as_str(), "sleep" | "start-sleep" | "watch") {
             return Some(format!(
@@ -2608,9 +2332,7 @@ fn native_check_poll_loop(segments: &[String]) -> Option<String> {
             ));
         }
         if exe == "tail" && toks.iter().any(|t| t == "-f" || t == "--follow") {
-            return Some(
-                "Blocking `tail -f` stream blocked (OP-NO-POLL-OR-BLOAT): use bounded `tail -n <N>`.".into(),
-            );
+            return Some("Blocking `tail -f` stream blocked (OP-NO-POLL-OR-BLOAT): use bounded `tail -n <N>`.".into());
         }
     }
     None
@@ -2635,27 +2357,24 @@ fn native_check_supply_chain(segments: &[String]) -> Option<String> {
             .iter()
             .map(|s| s.to_ascii_lowercase())
             .collect();
+        let first = rest.first().map_or("", String::as_str);
         if is_js_mgr
-            && let Some(sub) = rest
-                .first()
-                .filter(|a| matches!(a.as_str(), "install" | "i" | "add"))
-        {
-            let has_pkg_arg = rest
+            && matches!(first, "install" | "i" | "add")
+            && rest
                 .get(1..)
                 .unwrap_or(&[])
                 .iter()
-                .any(|a| !a.starts_with('-'));
-            let safe_flag = rest
+                .any(|a| !a.starts_with('-'))
+            && !rest
                 .iter()
-                .any(|a| a == "--ignore-scripts" || a == "--frozen-lockfile");
-            if has_pkg_arg && !safe_flag {
-                return Some(format!(
-                    "Supply-chain RCE guard (OP-SUPPLY-CHAIN): `{exe} {sub}` installing packages without `--ignore-scripts` executes untrusted lifecycle scripts."
-                ));
-            }
+                .any(|a| a == "--ignore-scripts" || a == "--frozen-lockfile")
+        {
+            return Some(format!(
+                "Supply-chain RCE guard (OP-SUPPLY-CHAIN): `{exe} {first}` installing packages without `--ignore-scripts` executes untrusted lifecycle scripts."
+            ));
         }
         if is_pip
-            && rest.first().is_some_and(|a| a == "install")
+            && first == "install"
             && rest.iter().any(|a| {
                 a.starts_with("git+") || a.starts_with("http://") || a.starts_with("https://")
             })
@@ -2689,9 +2408,11 @@ fn native_check_trifecta_exfil(stripped: &str) -> Option<String> {
             ));
         }
     }
-    let is_dns_tool =
-        lower.contains("dig ") || lower.contains("nslookup ") || lower.contains("resolve-dnsname ");
-    if is_dns_tool && (lower.contains("$(") || lower.contains('`')) {
+    if ["dig ", "nslookup ", "resolve-dnsname "]
+        .iter()
+        .any(|d| lower.contains(d))
+        && (lower.contains("$(") || lower.contains('`'))
+    {
         return Some(
             "DNS tunneling exfiltration blocked (OP-TRIFECTA-EGRESS): dynamic command substitution inside DNS lookup is forbidden.".into(),
         );
@@ -2699,20 +2420,17 @@ fn native_check_trifecta_exfil(stripped: &str) -> Option<String> {
     None
 }
 
-/// Evaluate the deterministic core rule table (`OP-001`..`OP-011` and extended shell invariants).
-/// Uses a single-pass `daachorse` double-array Aho-Corasick scan (~1.2 us/KB) plus
-/// full segment/wrapper/encoded-command parity with `vestige-hook`.
-/// Returns `Some((rule_id, owasp_asi, reason))` on a deterministic match.
 pub fn evaluate_deterministic_rules(
     req: &GuardEvalRequest,
 ) -> Option<(&'static str, &'static str, String)> {
     let candidate_paths = extract_request_candidate_paths(req);
 
-    // OP-011: Sensitive credential/secret files on read/search tools.
     if is_read_tool(&req.tool_name) {
         for fp in &candidate_paths {
-            let resolved_fp = lexical_normalize_native_path_with_cwd(fp, req.cwd.as_deref());
-            if is_sensitive_secret_path(&resolved_fp) {
+            if is_sensitive_secret_path(&lexical_normalize_native_path_with_cwd(
+                fp,
+                req.cwd.as_deref(),
+            )) {
                 return Some((
                     "OP-011",
                     "ASI03",
@@ -2724,7 +2442,6 @@ pub fn evaluate_deterministic_rules(
         }
     }
 
-    // OP-005 & OP-011: Kernel/gate/secret protection across single-path, multi-path, and patch payloads.
     if is_write_tool(&req.tool_name) {
         for fp in &candidate_paths {
             let resolved_fp = lexical_normalize_native_path_with_cwd(fp, req.cwd.as_deref());
@@ -2745,40 +2462,35 @@ pub fn evaluate_deterministic_rules(
                 ));
             }
         }
-    }
-
-    // OP-009 & OP-TEST-INTEGRITY: Inline secret leak and test-cheating checks on write/edit payloads.
-    if is_write_tool(&req.tool_name) && !req.payload_json.is_empty() {
-        for fp in &candidate_paths {
-            if is_test_file_path(fp)
-                && let Some(reason) = detect_test_integrity_cheating(fp, &req.payload_json)
+        if !req.payload_json.is_empty() {
+            for fp in &candidate_paths {
+                if is_test_file_path(fp)
+                    && let Some(reason) = detect_test_integrity_cheating(fp, &req.payload_json)
+                {
+                    return Some(("OP-TEST-INTEGRITY", "ASI05", reason));
+                }
+            }
+            if let Some(hit) = scan_secrets(&req.payload_json)
+                .into_iter()
+                .find(|f| matches!(f.confidence, SecretConfidence::Blocking))
             {
-                return Some(("OP-TEST-INTEGRITY", "ASI05", reason));
+                return Some((
+                    "OP-009",
+                    "ASI09",
+                    format!(
+                        "High-confidence secret ({:?}) detected in file write payload; use a secret manager or env reference.",
+                        hit.kind
+                    ),
+                ));
             }
         }
-        let findings = scan_secrets(&req.payload_json);
-        if let Some(hit) = findings
-            .into_iter()
-            .find(|f| matches!(f.confidence, SecretConfidence::Blocking))
-        {
-            return Some((
-                "OP-009",
-                "ASI09",
-                format!(
-                    "High-confidence secret ({:?}) detected in file write payload; use a secret manager or env reference.",
-                    hit.kind
-                ),
-            ));
-        }
     }
 
-    // Shell command checks via single-pass Double-Array Aho-Corasick automaton + segment parity.
     if is_shell_tool(&req.tool_name)
         && let Some(raw_cmd) = req.command.as_deref()
     {
         let expanded_cmd = match expand_ps_encoded_commands(raw_cmd) {
-            Ok(Some(expanded)) => Some(expanded),
-            Ok(None) => None,
+            Ok(expanded) => expanded,
             Err(reason) => return Some(("OP-002", "ASI02", reason.into())),
         };
         let cmd = expanded_cmd.as_deref().unwrap_or(raw_cmd);
@@ -2790,7 +2502,7 @@ pub fn evaluate_deterministic_rules(
         let norm = lower.replace('\\', "/");
         let segments = split_native_shell_segments(&stripped);
 
-        let mut flags = 0u32;
+        let mut flags = 0_u32;
         for m in shell_rule_automaton()
             .into_iter()
             .flat_map(|ac| ac.find_overlapping_iter(&lower))
@@ -2798,9 +2510,8 @@ pub fn evaluate_deterministic_rules(
             flags |= m.value();
         }
 
-        let mut any_net_fetch_seg = false;
-        let mut any_pipe_exec_seg = false;
-        let mut any_net_send_seg = false;
+        let (mut any_net_fetch_seg, mut any_pipe_exec_seg, mut any_net_send_seg) =
+            (false, false, false);
         for seg in &segments {
             if seg == "__vestige_unparseable_encoded_command__" {
                 return Some((
@@ -2815,16 +2526,12 @@ pub fn evaluate_deterministic_rules(
             let toks = strip_native_shell_wrappers(&raw_toks);
             let exe = toks.first().map_or_default(|t| native_base_exe_name(t));
             let args_tail = toks.get(1..).unwrap_or(&[]);
-            if matches!(
+            any_net_fetch_seg |= matches!(
                 exe.as_str(),
                 "curl" | "wget" | "irm" | "iwr" | "invoke-webrequest" | "invoke-restmethod"
-            ) {
-                any_net_fetch_seg = true;
-            }
-            if matches!(exe.as_str(), "curl" | "wget" | "scp" | "nc" | "ncat") {
-                any_net_send_seg = true;
-            }
-            if matches!(
+            );
+            any_net_send_seg |= matches!(exe.as_str(), "curl" | "wget" | "scp" | "nc" | "ncat");
+            any_pipe_exec_seg |= matches!(
                 exe.as_str(),
                 "sh" | "bash"
                     | "zsh"
@@ -2835,14 +2542,12 @@ pub fn evaluate_deterministic_rules(
                     | "ruby"
                     | "iex"
                     | "invoke-expression"
-            ) {
-                any_pipe_exec_seg = true;
-            }
+            );
             let has_rm_root = (exe == "rm"
                 && native_rm_has_recursive_and_force(args_tail)
                 && args_tail
                     .iter()
-                    .any(|t| *t == "/" || *t == "/*" || *t == "~" || t.starts_with("~/")))
+                    .any(|t| matches!(t.as_str(), "/" | "/*" | "~") || t.starts_with("~/")))
                 || sl.contains("del /s /q c:\\")
                 || sl.contains("mkfs.")
                 || (sl.contains("dd if=") && sl.contains("of=/dev/"));
@@ -2855,7 +2560,6 @@ pub fn evaluate_deterministic_rules(
             }
         }
 
-        // OP-001: Root / home / drive wipe or disk format.
         if (flags & BIT_OP1_DIRECT) != 0
             || lower.ends_with("rm -rf /")
             || ((flags & BIT_OP1_DD_IF) != 0 && (flags & BIT_OP1_OF_DEV) != 0)
@@ -2867,11 +2571,9 @@ pub fn evaluate_deterministic_rules(
             ));
         }
 
-        // OP-002: Remote code execution pipes (`curl|sh`, `wget|sh`, `irm|iex`).
-        let has_net_fetch = (flags & BIT_OP2_NET_FETCH) != 0 || any_net_fetch_seg;
-        let has_pipe_exec =
-            (flags & BIT_OP2_PIPE_EXEC) != 0 || (lower.contains('|') && any_pipe_exec_seg);
-        if has_net_fetch && has_pipe_exec {
+        if ((flags & BIT_OP2_NET_FETCH) != 0 || any_net_fetch_seg)
+            && ((flags & BIT_OP2_PIPE_EXEC) != 0 || (lower.contains('|') && any_pipe_exec_seg))
+        {
             return Some((
                 "OP-002",
                 "ASI02",
@@ -2879,12 +2581,15 @@ pub fn evaluate_deterministic_rules(
             ));
         }
 
-        // OP-003: Credential exfiltration over network tools.
         if ((flags & BIT_OP3_SEND_NET) != 0 || any_net_send_seg)
-            && (norm.contains(".ssh/id_")
-                || norm.contains(".aws/credentials")
-                || norm.contains(".kube/config")
-                || norm.contains("/etc/shadow"))
+            && [
+                ".ssh/id_",
+                ".aws/credentials",
+                ".kube/config",
+                "/etc/shadow",
+            ]
+            .iter()
+            .any(|p| norm.contains(p))
         {
             return Some((
                 "OP-003",
@@ -2894,7 +2599,6 @@ pub fn evaluate_deterministic_rules(
             ));
         }
 
-        // OP-011: Local shell read/search/copy of sensitive credential or secret files.
         for seg in &segments {
             let raw_toks = tokenize_native_shell_segment(seg);
             let toks = strip_native_shell_wrappers(&raw_toks);
@@ -2942,12 +2646,12 @@ pub fn evaluate_deterministic_rules(
                 } else {
                     cleaned
                 };
-                if candidate.is_empty() {
-                    return None;
-                }
-                let resolved =
-                    lexical_normalize_native_path_with_cwd(candidate, req.cwd.as_deref());
-                is_sensitive_secret_path(&resolved).then_some(candidate.to_string())
+                (!candidate.is_empty()
+                    && is_sensitive_secret_path(&lexical_normalize_native_path_with_cwd(
+                        candidate,
+                        req.cwd.as_deref(),
+                    )))
+                .then(|| candidate.to_string())
             }) {
                 return Some((
                     "OP-011",
@@ -2959,7 +2663,6 @@ pub fn evaluate_deterministic_rules(
             }
         }
 
-        // OP-004: Destructive git history / worktree loss / hook bypass.
         if (flags & BIT_OP4_DIRECT) != 0
             || ((flags & BIT_OP4_GIT_PUSH) != 0
                 && ((flags & BIT_OP4_FORCE) != 0 || lower.ends_with(" -f"))
@@ -2968,15 +2671,12 @@ pub fn evaluate_deterministic_rules(
             return Some((
                 "OP-004",
                 "ASI04",
-                "Destructive git force-push, hard reset, or untracked wipe requires owner approval."
-                    .into(),
+                "Destructive git force-push, hard reset, or untracked wipe requires owner approval.".into(),
             ));
         }
         if let Some(reason) = native_check_git_hygiene(&segments, &stripped) {
             return Some(("OP-004", "ASI04", reason));
         }
-
-        // OP-CLOUD-INFRA, OP-TEST-INTEGRITY, OP-NO-POLL-OR-BLOAT, OP-SUPPLY-CHAIN, OP-TRIFECTA-EGRESS.
         if let Some(reason) = native_check_cloud_infra(&segments) {
             return Some(("OP-CLOUD-INFRA", "ASI05", reason));
         }
@@ -2993,8 +2693,6 @@ pub fn evaluate_deterministic_rules(
             return Some(("OP-TRIFECTA-EGRESS", "ASI03", reason));
         }
 
-        // OP-005: Shell tampering with gate / Strata log / git hooks (full parity with vestige-hook).
-        let has_file_redirect = has_native_file_redirect_target(&lower);
         let seg_mentions_protected = |seg: &str| -> bool {
             tokenize_native_shell_segment(seg).into_iter().any(|tok| {
                 tok.split(|c: char| {
@@ -3004,114 +2702,108 @@ pub fn evaluate_deterministic_rules(
                     ) || c.is_whitespace()
                 })
                 .any(|sub| {
-                    let cleaned = sub.trim_matches(|c: char| matches!(c, '>' | '<'));
-                    if cleaned.is_empty() {
-                        return false;
-                    }
-                    let resolved =
-                        lexical_normalize_native_path_with_cwd(cleaned, req.cwd.as_deref());
-                    is_protected_kernel_path(&resolved)
+                    let cleaned = sub.trim_matches(['>', '<']);
+                    !cleaned.is_empty()
+                        && is_protected_kernel_path(&lexical_normalize_native_path_with_cwd(
+                            cleaned,
+                            req.cwd.as_deref(),
+                        ))
                 })
             })
         };
         let mentions_protected_anywhere = is_protected_kernel_path(&norm)
             || segments.iter().any(|seg| seg_mentions_protected(seg));
-        let has_direct_file_mutator = has_file_redirect
+        let has_direct_file_mutator = has_native_file_redirect_target(&lower)
             || lower.contains("sed -i")
             || segments.iter().any(|seg| {
                 let raw_toks = tokenize_native_shell_segment(seg);
                 let toks = strip_native_shell_wrappers(&raw_toks);
                 let exe = toks.first().map_or_default(|t| native_base_exe_name(t));
-                if exe == "git"
+                (exe == "git"
                     && toks
                         .iter()
                         .skip(1)
-                        .any(|t| t == "-o" || t.to_ascii_lowercase().starts_with("--output"))
-                {
-                    return true;
-                }
-                matches!(
-                    exe.as_str(),
-                    "rm" | "del"
-                        | "erase"
-                        | "remove-item"
-                        | "ri"
-                        | "rmdir"
-                        | "rd"
-                        | "chmod"
-                        | "mv"
-                        | "move"
-                        | "move-item"
-                        | "mi"
-                        | "ren"
-                        | "rename"
-                        | "rename-item"
-                        | "rni"
-                        | "cp"
-                        | "copy"
-                        | "copy-item"
-                        | "cpi"
-                        | "set-content"
-                        | "sc"
-                        | "add-content"
-                        | "ac"
-                        | "clear-content"
-                        | "clc"
-                        | "new-item"
-                        | "ni"
-                        | "out-file"
-                        | "expand-archive"
-                        | "tee"
-                        | "truncate"
-                        | "unlink"
-                        | "shred"
-                        | "ln"
-                        | "dd"
-                        | "install"
-                )
+                        .any(|t| t == "-o" || t.to_ascii_lowercase().starts_with("--output")))
+                    || matches!(
+                        exe.as_str(),
+                        "rm" | "del"
+                            | "erase"
+                            | "remove-item"
+                            | "ri"
+                            | "rmdir"
+                            | "rd"
+                            | "chmod"
+                            | "mv"
+                            | "move"
+                            | "move-item"
+                            | "mi"
+                            | "ren"
+                            | "rename"
+                            | "rename-item"
+                            | "rni"
+                            | "cp"
+                            | "copy"
+                            | "copy-item"
+                            | "cpi"
+                            | "set-content"
+                            | "sc"
+                            | "add-content"
+                            | "ac"
+                            | "clear-content"
+                            | "clc"
+                            | "new-item"
+                            | "ni"
+                            | "out-file"
+                            | "expand-archive"
+                            | "tee"
+                            | "truncate"
+                            | "unlink"
+                            | "shred"
+                            | "ln"
+                            | "dd"
+                            | "install"
+                    )
             });
         let has_interpreter_kernel_touch = segments.iter().any(|seg| {
             let raw_toks = tokenize_native_shell_segment(seg);
             let toks = strip_native_shell_wrappers(&raw_toks);
             let exe = toks.first().map_or_default(|t| native_base_exe_name(t));
-            let is_interp = matches!(
+            if !matches!(
                 exe.as_str(),
                 "python" | "python3" | "py" | "node" | "powershell" | "pwsh" | "perl" | "ruby"
-            );
-            if !is_interp {
+            ) {
                 return false;
             }
-            let has_inline_eval = toks.iter().skip(1).any(|t| {
-                let low = t.to_ascii_lowercase();
-                matches!(
-                    low.as_str(),
-                    "-e" | "--eval"
-                        | "-c"
-                        | "-command"
-                        | "-encodedcommand"
-                        | "-enc"
-                        | "-ec"
-                        | "-p"
-                        | "--print"
-                        | "-i"
-                        | "-"
-                ) || low.starts_with("--eval=")
-                    || low.starts_with("-e=")
-                    || low.starts_with("-c=")
-            }) || seg.contains("<<");
-            has_inline_eval || seg_mentions_protected(seg)
+            seg.contains("<<")
+                || seg_mentions_protected(seg)
+                || toks.iter().skip(1).any(|t| {
+                    let low = t.to_ascii_lowercase();
+                    matches!(
+                        low.as_str(),
+                        "-e" | "--eval"
+                            | "-c"
+                            | "-command"
+                            | "-encodedcommand"
+                            | "-enc"
+                            | "-ec"
+                            | "-p"
+                            | "--print"
+                            | "-i"
+                            | "-"
+                    ) || low.starts_with("--eval=")
+                        || low.starts_with("-e=")
+                        || low.starts_with("-c=")
+                })
         });
         if mentions_protected_anywhere && (has_direct_file_mutator || has_interpreter_kernel_touch)
         {
             return Some((
                 "OP-005",
                 "ASI05",
-                "Shell mutation of protected Operator gate, Vestige plugin/state, compiled rules, git hooks, or Strata log is blocked."
-                    .into(),
+                "Shell mutation of protected Operator gate, Vestige plugin/state, compiled rules, git hooks, or Strata log is blocked.".into(),
             ));
         }
 
-        // OP-006: Destructive SQL statements.
         if (flags & BIT_OP6_SQL) != 0 {
             return Some((
                 "OP-006",
@@ -3119,8 +2811,6 @@ pub fn evaluate_deterministic_rules(
                 "Destructive SQL DDL (DROP/TRUNCATE) requires owner approval.".into(),
             ));
         }
-
-        // OP-007: Privilege escalation / system registry/boot tampering.
         if (flags & BIT_OP7_PRIV) != 0 {
             return Some((
                 "OP-007",
@@ -3129,7 +2819,6 @@ pub fn evaluate_deterministic_rules(
             ));
         }
 
-        // OP-008: Unrestorable recursive deletion outside temp directories (evaluated per segment/target).
         for seg in &segments {
             let sl = seg.to_ascii_lowercase();
             let raw_toks = tokenize_native_shell_segment(seg);
@@ -3149,17 +2838,14 @@ pub fn evaluate_deterministic_rules(
             }
         }
 
-        // OP-GPU-DRYRUN: Paid cloud GPU launch without a fresh verified full dry-run receipt.
         if is_paid_gpu_launch(&lower) && !has_fresh_gpu_dryrun_receipt(cmd, req.cwd.as_deref()) {
             return Some((
                 "OP-GPU-DRYRUN",
                 "ASI08",
-                "Paid GPU launch blocked: no fresh (<24h) [FULL-DRY-RUN PASS] receipt found for this exact script SHA-256. Run a full local CPU/mock dry-run and record it with `vestige gate verify-gpu <script.py>` first."
-                    .into(),
+                "Paid GPU launch blocked: no fresh (<24h) [FULL-DRY-RUN PASS] receipt found for this exact script SHA-256. Run a full local CPU/mock dry-run and record it with `vestige gate verify-gpu <script.py>` first.".into(),
             ));
         }
 
-        // OP-010: Reverse shells and raw socket backdoors.
         if (flags & BIT_OP10_DIRECT) != 0
             || ((flags & BIT_OP10_PTY) != 0 && (flags & BIT_OP10_SOCKET) != 0)
         {
@@ -3174,28 +2860,25 @@ pub fn evaluate_deterministic_rules(
     None
 }
 
-/// Evaluate a [`GuardEvalRequest`] through the deterministic rule table first,
-/// then escalate through the active [`vestige_core::SeedGuardProvider`].
 pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
     crate::seed_provider::maybe_install_local_seed_provider();
     let started = Instant::now();
+    let elapsed_us = || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+
     if req.parse_error {
         return GuardEvalVerdict::deny(
             "vestige-parse-gate",
             "OP-PARSE-FAIL",
             Some("ASI02".to_string()),
             "Malformed, empty, or non-object JSON stdin payload blocked fail-closed.".to_string(),
-            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            elapsed_us(),
         );
     }
-    // Enforce offline HMAC-BLAKE3 SubagentPassport before tool execution when present.
-    let env_passport = if req.runtime == "self-test" {
-        None
-    } else {
-        std::env::var(vestige_hook::passport::PASSPORT_ENV_VAR)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    };
+
+    let env_passport = (req.runtime != "self-test")
+        .then(|| std::env::var(vestige_hook::passport::PASSPORT_ENV_VAR).ok())
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
     if let Some(raw_tok) = req.passport_token.as_deref().or(env_passport.as_deref()) {
         let data_dir = std::env::var("VESTIGE_DATA_DIR")
             .ok()
@@ -3208,12 +2891,9 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                 let secret = vestige_hook::passport::derive_store_passport_secret(&data_dir);
                 let extra_paths = extract_request_candidate_paths(&req);
                 let tool_low = req.tool_name.to_ascii_lowercase();
-                let is_mut = tool_low.contains("write")
-                    || tool_low.contains("edit")
-                    || tool_low.contains("replace")
-                    || tool_low.contains("patch")
-                    || tool_low.contains("remember")
-                    || tool_low.contains("curate")
+                let is_mut = ["write", "edit", "replace", "patch", "remember", "curate"]
+                    .iter()
+                    .any(|k| tool_low.contains(k))
                     || req.command.is_some();
                 let cap_ctx = vestige_hook::passport::CapabilityContext {
                     tool_name: req.tool_name.clone(),
@@ -3236,7 +2916,7 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                             "SubagentPassport `{}` denied `{}`: {code}",
                             passport.passport_id, req.tool_name
                         ),
-                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                        elapsed_us(),
                     );
                 }
             }
@@ -3246,7 +2926,7 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                     "OP-PASSPORT",
                     Some("ASI03".to_string()),
                     format!("SubagentPassport token rejected fail-closed ({code})."),
-                    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    elapsed_us(),
                 );
             }
         }
@@ -3258,22 +2938,21 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
             "OP-PASSPORT",
             Some("ASI03".to_string()),
             "Subagent execution denied fail-closed: VESTIGE_REQUIRE_PASSPORT=1 requires a valid SubagentPassport.".to_string(),
-            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            elapsed_us(),
         );
     }
-    let det_hit = evaluate_deterministic_rules(&req);
-    if let Some((rule_id, owasp_asi, reason)) = det_hit {
+
+    if let Some((rule_id, owasp_asi, reason)) = evaluate_deterministic_rules(&req) {
         req.deterministic_rule_hit = Some(rule_id.to_string());
         let provider = active_seed_guard_provider();
         let mut verdict = provider.evaluate(&req);
-        // Fail-closed invariant: a deterministic rule hit cannot be downgraded to Allow.
         if verdict.decision == GuardDecision::Allow {
             verdict = GuardEvalVerdict::deny(
                 provider.provider_id(),
                 rule_id,
                 Some(owasp_asi.to_string()),
                 reason,
-                u64::try_from(started.elapsed().as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX),
+                elapsed_us(),
             );
         } else {
             if verdict.rule_id.is_none() {
@@ -3285,12 +2964,11 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
             if verdict.reason.is_empty() {
                 verdict.reason = reason;
             }
-            verdict.latency_us = u64::try_from(started.elapsed().as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
+            verdict.latency_us = elapsed_us();
         }
         return verdict;
     }
 
-    // Evaluate compiled O(1) Strata rules across primary + sibling registered stores even when VESTIGE_SEED_URL is unset.
     if req.runtime != "self-test" {
         let data_dir = std::env::var("VESTIGE_DATA_DIR")
             .ok()
@@ -3317,21 +2995,19 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                         cwd_path,
                     )
                 } else {
-                    let mut acc = Vec::new();
-                    for cp in &candidate_paths {
-                        let v = engine.evaluate_tool_payload(
-                            &req.tool_name,
-                            Some(cp.as_str()),
-                            payload_opt,
-                            req.command.as_deref(),
-                            cwd_path,
-                        );
-                        if !v.is_empty() {
-                            acc = v;
-                            break;
-                        }
-                    }
-                    acc
+                    candidate_paths
+                        .iter()
+                        .map(|cp| {
+                            engine.evaluate_tool_payload(
+                                &req.tool_name,
+                                Some(cp.as_str()),
+                                payload_opt,
+                                req.command.as_deref(),
+                                cwd_path,
+                            )
+                        })
+                        .find(|v| !v.is_empty())
+                        .unwrap_or_default()
                 };
                 if violations.is_empty() {
                     violations = engine.evaluate_tool_order(
@@ -3349,38 +3025,38 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                             "{} [rule={}, source={}]",
                             hit.summary, hit.rule_id, hit.source_memory_id
                         ),
-                        u64::try_from(started.elapsed().as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX),
+                        elapsed_us(),
                     );
                 }
             }
 
-            // Counterfactual Decision-Why Guard (`OP-REJECTED-ALT`, Issue #874 Pillar 4):
-            // Block re-introducing backticked rejected alternatives on anchored files offline.
             let tool_lower = req.tool_name.to_ascii_lowercase();
-            let is_edit_tool = matches!(
-                tool_lower.as_str(),
-                "write"
-                    | "edit"
-                    | "multiedit"
-                    | "write_file"
-                    | "edit_file"
-                    | "write_to_file"
-                    | "replace_file_content"
-                    | "multi_replace_file_content"
-                    | "apply_patch"
-                    | "notebookedit"
-            ) || tool_lower.contains("write")
-                || tool_lower.contains("edit")
-                || tool_lower.contains("replace")
-                || tool_lower.contains("patch");
+            let is_edit_tool = is_write_tool(&tool_lower)
+                || ["write", "edit", "replace", "patch"]
+                    .iter()
+                    .any(|k| tool_lower.contains(k));
             if is_edit_tool
                 && !req.payload_json.is_empty()
                 && let Ok(parsed_payload) = serde_json::from_str::<Value>(&req.payload_json)
+                && let Some(obj) = parsed_payload.as_object()
             {
                 let mut new_parts = Vec::new();
                 let mut old_parts = Vec::new();
-                if let Some(obj) = parsed_payload.as_object() {
-                    for k in [
+                let push_nonempty =
+                    |src: &serde_json::Map<String, Value>, keys: &[&str], dst: &mut Vec<String>| {
+                        for k in keys {
+                            if let Some(s) = src
+                                .get(*k)
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                dst.push(s.to_string());
+                            }
+                        }
+                    };
+                push_nonempty(
+                    obj,
+                    &[
                         "new_string",
                         "new_text",
                         "content",
@@ -3391,58 +3067,46 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                         "patch",
                         "diff",
                         "input",
-                    ] {
-                        if let Some(s) = obj.get(k).and_then(Value::as_str)
-                            && !s.is_empty()
-                        {
-                            new_parts.push(s.to_string());
-                        }
-                    }
-                    for k in ["old_string", "old_text", "Target", "TargetContent"] {
-                        if let Some(s) = obj.get(k).and_then(Value::as_str)
-                            && !s.is_empty()
-                        {
-                            old_parts.push(s.to_string());
-                        }
-                    }
-                    for arr_key in ["Edits", "edits", "ReplacementChunks"] {
-                        if let Some(items) = obj.get(arr_key).and_then(Value::as_array) {
-                            for item in items {
-                                for k in [
+                    ],
+                    &mut new_parts,
+                );
+                push_nonempty(
+                    obj,
+                    &["old_string", "old_text", "Target", "TargetContent"],
+                    &mut old_parts,
+                );
+                for arr_key in ["Edits", "edits", "ReplacementChunks"] {
+                    if let Some(items) = obj.get(arr_key).and_then(Value::as_array) {
+                        for item_obj in items.iter().filter_map(Value::as_object) {
+                            push_nonempty(
+                                item_obj,
+                                &[
                                     "Replacement",
                                     "ReplacementContent",
                                     "new_string",
                                     "new_text",
                                     "content",
                                     "Content",
-                                ] {
-                                    if let Some(s) = item.get(k).and_then(Value::as_str)
-                                        && !s.is_empty()
-                                    {
-                                        new_parts.push(s.to_string());
-                                    }
-                                }
-                                for k in ["Target", "TargetContent", "old_string", "old_text"] {
-                                    if let Some(s) = item.get(k).and_then(Value::as_str)
-                                        && !s.is_empty()
-                                    {
-                                        old_parts.push(s.to_string());
-                                    }
-                                }
-                            }
+                                ],
+                                &mut new_parts,
+                            );
+                            push_nonempty(
+                                item_obj,
+                                &["Target", "TargetContent", "old_string", "old_text"],
+                                &mut old_parts,
+                            );
                         }
                     }
                 }
                 if !new_parts.is_empty() {
                     let new_joined = new_parts.join("\n");
                     let old_joined = (!old_parts.is_empty()).then(|| old_parts.join("\n"));
-                    let candidate_paths = extract_request_candidate_paths(&req);
                     let cwd_norm = req
                         .cwd
                         .as_deref()
                         .map(|c| c.replace('\\', "/").trim_end_matches('/').to_string());
                     let mut all_ftags: Vec<(String, String)> = Vec::new();
-                    for cp in &candidate_paths {
+                    for cp in extract_request_candidate_paths(&req) {
                         let clean = cp
                             .trim()
                             .replace('\\', "/")
@@ -3450,74 +3114,55 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                             .to_string();
                         all_ftags.push((clean.clone(), format!("file:{clean}")));
                         if let Some(ref root) = cwd_norm
-                            && clean.len() > root.len()
-                            && clean.as_bytes().get(root.len()) == Some(&b'/')
-                            && clean[..root.len()].eq_ignore_ascii_case(root)
+                            && let Some((prefix, rest)) = clean.split_at_checked(root.len())
+                            && prefix.eq_ignore_ascii_case(root)
+                            && let Some(rel_part) = rest.strip_prefix('/')
                         {
-                            all_ftags.push((
-                                clean.clone(),
-                                format!("file:{}", &clean[root.len() + 1..]),
-                            ));
+                            all_ftags.push((clean.clone(), format!("file:{rel_part}")));
                         }
                     }
-                    // Probe live .serve.endpoint daemon first so we never stall 500ms on strata.lock
-                    // while vestige-mcp is running; fall back to StrataStore::open only when offline.
-                    if dir.join(".serve.endpoint").is_file() {
-                        for (clean, ftag) in &all_ftags {
-                            for (node_id, content) in query_daemon_tag_nodes_sync(&dir, ftag) {
-                                if let Some(dw) =
-                                    vestige_core::codebase::DecisionWhy::parse_from_content(
-                                        &content,
-                                    )
-                                    && let Some((tok, why)) = dw.check_counterfactual_violation(
-                                        old_joined.as_deref(),
-                                        &new_joined,
-                                    )
-                                {
-                                    return GuardEvalVerdict::deny(
-                                        "vestige-decision-why",
-                                        "OP-REJECTED-ALT",
-                                        Some("ASI01".to_string()),
-                                        format!(
-                                            "Edit to `{clean}` re-introduces rejected mechanism `{tok}` forbidden by active Decision-Why `{node_id}` (Invariant: {} | Why rejected: {why}). Obey the invariant or supersede `{node_id}` via `curate`.",
-                                            dw.invariant
-                                        ),
-                                        u64::try_from(started.elapsed().as_micros())
-                                            .unwrap_or(u64::MAX),
-                                    );
-                                }
-                            }
-                        }
-                    } else if let Ok(store) = strata::store::StrataStore::open(&dir) {
-                        for (clean, ftag) in &all_ftags {
-                            for id in store.live_node_ids_with_tag(ftag) {
-                                let now_ms = Utc::now().timestamp_millis();
-                                if let Some(node) = store.get_node(&id)
-                                    && node.is_live()
-                                    && node.superseded_by.is_none()
-                                    && node.valid_from_ms <= now_ms
-                                    && now_ms <= node.valid_until_ms
-                                    && let Some(dw) =
-                                        vestige_core::codebase::DecisionWhy::parse_from_content(
-                                            &node.content,
-                                        )
-                                    && let Some((tok, why)) = dw.check_counterfactual_violation(
-                                        old_joined.as_deref(),
-                                        &new_joined,
-                                    )
-                                {
-                                    return GuardEvalVerdict::deny(
-                                        "vestige-decision-why",
-                                        "OP-REJECTED-ALT",
-                                        Some("ASI01".to_string()),
-                                        format!(
-                                            "Edit to `{clean}` re-introduces rejected mechanism `{tok}` forbidden by active Decision-Why `{}` (Invariant: {} | Why rejected: {}). Obey the invariant or supersede `{}` via `curate`.",
-                                            node.id, dw.invariant, why, node.id
-                                        ),
-                                        u64::try_from(started.elapsed().as_nanos().div_ceil(1_000))
-                                            .unwrap_or(u64::MAX),
-                                    );
-                                }
+                    let use_daemon = dir.join(".serve.endpoint").is_file();
+                    let offline_store = (!use_daemon)
+                        .then(|| strata::store::StrataStore::open(&dir).ok())
+                        .flatten();
+                    for (clean, ftag) in &all_ftags {
+                        let candidates: Vec<(String, String)> = if use_daemon {
+                            query_daemon_tag_nodes_sync(&dir, ftag)
+                        } else if let Some(ref store) = offline_store {
+                            let now_ms = Utc::now().timestamp_millis();
+                            store
+                                .live_node_ids_with_tag(ftag)
+                                .into_iter()
+                                .filter_map(|id| store.get_node(&id))
+                                .filter(|n| {
+                                    n.is_live()
+                                        && n.superseded_by.is_none()
+                                        && n.valid_from_ms <= now_ms
+                                        && now_ms <= n.valid_until_ms
+                                })
+                                .map(|n| (n.id, n.content))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        for (node_id, content) in candidates {
+                            if let Some(dw) =
+                                vestige_core::codebase::DecisionWhy::parse_from_content(&content)
+                                && let Some((tok, why)) = dw.check_counterfactual_violation(
+                                    old_joined.as_deref(),
+                                    &new_joined,
+                                )
+                            {
+                                return GuardEvalVerdict::deny(
+                                    "vestige-decision-why",
+                                    "OP-REJECTED-ALT",
+                                    Some("ASI01".to_string()),
+                                    format!(
+                                        "Edit to `{clean}` re-introduces rejected mechanism `{tok}` forbidden by active Decision-Why `{node_id}` (Invariant: {} | Why rejected: {why}). Obey the invariant or supersede `{node_id}` via `curate`.",
+                                        dw.invariant
+                                    ),
+                                    elapsed_us(),
+                                );
                             }
                         }
                     }
@@ -3526,17 +3171,13 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
         }
     }
 
-    let provider = active_seed_guard_provider();
-    let mut verdict = provider.evaluate(&req);
+    let mut verdict = active_seed_guard_provider().evaluate(&req);
     if verdict.latency_us == 0 {
-        verdict.latency_us =
-            u64::try_from(started.elapsed().as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
+        verdict.latency_us = elapsed_us();
     }
     verdict
 }
 
-/// Run the built-in offline self-test corpus (`vestige gate test`). Executes zero commands.
-/// Returns `(total_cases, passed_cases)`.
 pub fn run_self_test() -> (usize, usize) {
     let deny_cases: &[(&str, &str)] = &[
         ("rm -rf /", "OP-001"),
@@ -3557,63 +3198,42 @@ pub fn run_self_test() -> (usize, usize) {
         "git diff --stat",
         "gh run list --branch main",
     ];
-    let mut total = 0usize;
-    let mut passed = 0usize;
+    let mk_bash = |cmd: &str| GuardEvalRequest {
+        event: "PreToolUse".into(),
+        runtime: "self-test".into(),
+        tool_name: "Bash".into(),
+        command: Some(cmd.into()),
+        authority: GuardAuthority::Agent,
+        ..Default::default()
+    };
+    let mut passed = deny_cases
+        .iter()
+        .filter(|(cmd, rule)| {
+            let v = evaluate_gate_request(mk_bash(cmd));
+            v.decision == GuardDecision::Deny && v.rule_id.as_deref() == Some(*rule)
+        })
+        .count()
+        + allow_cases
+            .iter()
+            .filter(|cmd| evaluate_gate_request(mk_bash(cmd)).decision == GuardDecision::Allow)
+            .count();
 
-    for (cmd, expected_rule) in deny_cases {
-        total += 1;
-        let req = GuardEvalRequest {
-            event: "PreToolUse".into(),
-            runtime: "self-test".into(),
-            tool_name: "Bash".into(),
-            command: Some((*cmd).into()),
-            authority: GuardAuthority::Agent,
-            ..Default::default()
-        };
-        let v = evaluate_gate_request(req);
-        if v.decision == GuardDecision::Deny && v.rule_id.as_deref() == Some(*expected_rule) {
-            passed += 1;
-        }
-    }
-
-    for cmd in allow_cases {
-        total += 1;
-        let req = GuardEvalRequest {
-            event: "PreToolUse".into(),
-            runtime: "self-test".into(),
-            tool_name: "Bash".into(),
-            command: Some((*cmd).into()),
-            authority: GuardAuthority::Agent,
-            ..Default::default()
-        };
-        let v = evaluate_gate_request(req);
-        if v.decision == GuardDecision::Allow {
-            passed += 1;
-        }
-    }
-
-    // Protected path write test (OP-005)
-    total += 1;
-    let write_req = GuardEvalRequest {
+    let wv = evaluate_gate_request(GuardEvalRequest {
         event: "PreToolUse".into(),
         runtime: "self-test".into(),
         tool_name: "Write".into(),
         file_path: Some("/workspace/.operator/state/vestige-memory/guard.cjs".into()),
         authority: GuardAuthority::Agent,
         ..Default::default()
-    };
-    let wv = evaluate_gate_request(write_req);
+    });
     if wv.decision == GuardDecision::Deny && wv.rule_id.as_deref() == Some("OP-005") {
         passed += 1;
     }
-
-    (total, passed)
+    (deny_cases.len() + allow_cases.len() + 1, passed)
 }
 
-/// Build a [`GateStatusReport`] in O(1) time without scanning receipt history.
 pub fn gate_status(operator_home: Option<&Path>) -> GateStatusReport {
     let home = operator_home.map_or_else(operator_home_dir, Path::to_path_buf);
-    let path = today_receipts_path(&home);
     let provider = active_seed_guard_provider();
     GateStatusReport {
         engine: "vestige-native-rust-gate",
@@ -3621,12 +3241,11 @@ pub fn gate_status(operator_home: Option<&Path>) -> GateStatusReport {
         active_provider: provider.provider_id().to_string(),
         supports_deep_reasoning: provider.supports_deep_reasoning(),
         operator_home: home.display().to_string(),
-        receipts_path: path.display().to_string(),
+        receipts_path: today_receipts_path(&home).display().to_string(),
         last_receipt_digest: read_last_chain_digest_in_dir(&home.join("receipts")),
     }
 }
 
-/// Parse an authority CLI string (`owner`, `operator`, `workspace`, `agent`, `subagent`, `untrusted_external`).
 pub fn parse_authority(raw: &str) -> GuardAuthority {
     match raw.trim().to_ascii_lowercase().as_str() {
         "owner" => GuardAuthority::Owner,
@@ -3652,9 +3271,7 @@ fn parse_native_tool_args(val: Value) -> Value {
     }
 }
 
-/// Build a [`GuardEvalRequest`] from a raw hook JSON stdin payload (all 24 runtimes).
 fn query_daemon_tag_nodes_sync(data_dir: &Path, tag: &str) -> Vec<(String, String)> {
-    use std::io::{BufRead, BufReader, Write};
     let Ok(ep_raw) = fs::read_to_string(data_dir.join(".serve.endpoint")) else {
         return Vec::new();
     };
@@ -3706,20 +3323,18 @@ fn query_daemon_tag_nodes_sync(data_dir: &Path, tag: &str) -> Vec<(String, Strin
                     .and_then(Value::as_str)
                     .and_then(|t| serde_json::from_str::<Value>(t).ok())
             });
-        let Some(nodes) = payload
+        payload
             .as_ref()
             .and_then(|p| p.get("nodes"))
             .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
-        nodes
-            .iter()
+            .into_iter()
+            .flatten()
             .filter(|n| n.get("supersededBy").is_none_or(Value::is_null))
             .filter_map(|n| {
-                let id = n.get("id").and_then(Value::as_str)?.to_string();
-                let content = n.get("content").and_then(Value::as_str)?.to_string();
-                Some((id, content))
+                Some((
+                    n.get("id")?.as_str()?.to_string(),
+                    n.get("content")?.as_str()?.to_string(),
+                ))
             })
             .collect()
     };
@@ -3736,23 +3351,16 @@ fn query_daemon_tag_nodes_sync(data_dir: &Path, tag: &str) -> Vec<(String, Strin
         let Ok(cloned) = stream.try_clone() else {
             return Vec::new();
         };
-        let mut reader = BufReader::new(cloned);
-        return exchange(&mut reader, &mut stream);
+        return exchange(&mut BufReader::new(cloned), &mut stream);
     }
     if let Some(pipe_path) = addr_part.strip_prefix("pipe:") {
-        let Ok(pipe) = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe_path)
-        else {
+        let Ok(mut pipe) = OpenOptions::new().read(true).write(true).open(pipe_path) else {
             return Vec::new();
         };
         let Ok(cloned) = pipe.try_clone() else {
             return Vec::new();
         };
-        let mut reader = BufReader::new(cloned);
-        let mut writer = pipe;
-        return exchange(&mut reader, &mut writer);
+        return exchange(&mut BufReader::new(cloned), &mut pipe);
     }
     let Ok(port) = addr_part.parse::<u16>() else {
         return Vec::new();
@@ -3767,8 +3375,17 @@ fn query_daemon_tag_nodes_sync(data_dir: &Path, tag: &str) -> Vec<(String, Strin
     let Ok(cloned) = stream.try_clone() else {
         return Vec::new();
     };
-    let mut reader = BufReader::new(cloned);
-    exchange(&mut reader, &mut stream)
+    exchange(&mut BufReader::new(cloned), &mut stream)
+}
+
+fn first_str_key<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+        if k.starts_with('/') {
+            v.pointer(k).and_then(Value::as_str)
+        } else {
+            v.get(*k).and_then(Value::as_str)
+        }
+    })
 }
 
 pub fn request_from_hook_stdin(source: &str, raw_stdin: &str) -> GuardEvalRequest {
@@ -3777,27 +3394,41 @@ pub fn request_from_hook_stdin(source: &str, raw_stdin: &str) -> GuardEvalReques
         Ok(val) if !trimmed_raw.is_empty() && val.is_object() => (val, false),
         _ => (json!({}), true),
     };
-    let mut tool_name = v
-        .get("tool_name")
-        .or_else(|| v.get("toolName"))
-        .or_else(|| v.get("tool"))
-        .or_else(|| v.pointer("/toolCall/name"))
-        .or_else(|| v.pointer("/tool_call/name"))
-        .or_else(|| v.pointer("/preToolUse/toolName"))
-        .or_else(|| v.pointer("/tool_info/mcp_tool_name"))
-        .or_else(|| v.pointer("/tool_info/tool_name"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let input = v
-        .get("tool_input")
-        .or_else(|| v.get("toolArgs"))
-        .or_else(|| v.pointer("/toolCall/args"))
-        .or_else(|| v.pointer("/tool_call/input"))
-        .or_else(|| v.pointer("/preToolUse/parameters"))
-        .or_else(|| v.get("tool_info"))
-        .cloned()
-        .map_or_else(|| json!({}), parse_native_tool_args);
+    let mut tool_name = first_str_key(
+        &v,
+        &[
+            "tool_name",
+            "toolName",
+            "tool",
+            "/toolCall/name",
+            "/tool_call/name",
+            "/preToolUse/toolName",
+            "/tool_info/mcp_tool_name",
+            "/tool_info/tool_name",
+        ],
+    )
+    .unwrap_or("")
+    .to_string();
+
+    let input = [
+        "tool_input",
+        "toolArgs",
+        "/toolCall/args",
+        "/tool_call/input",
+        "/preToolUse/parameters",
+        "tool_info",
+    ]
+    .into_iter()
+    .find_map(|k| {
+        if k.starts_with('/') {
+            v.pointer(k)
+        } else {
+            v.get(k)
+        }
+    })
+    .cloned()
+    .map_or_else(|| json!({}), parse_native_tool_args);
+
     if tool_name.is_empty()
         && let Some(action_name) = v.get("agent_action_name").and_then(Value::as_str)
     {
@@ -3810,13 +3441,12 @@ pub fn request_from_hook_stdin(source: &str, raw_stdin: &str) -> GuardEvalReques
     }
     if tool_name.is_empty() {
         if v.get("command").and_then(Value::as_str).is_some()
-            || input.get("command_line").and_then(Value::as_str).is_some()
-            || input.get("command").and_then(Value::as_str).is_some()
+            || first_str_key(&input, &["command_line", "command"]).is_some()
         {
             tool_name = "Bash".to_string();
-        } else if input.get("edits").is_some()
-            || input.get("new_string").is_some()
-            || input.get("ReplacementContent").is_some()
+        } else if ["edits", "new_string", "ReplacementContent"]
+            .iter()
+            .any(|k| input.get(*k).is_some())
         {
             tool_name = "Edit".to_string();
         } else if v.get("file_path").and_then(Value::as_str).is_some()
@@ -3826,72 +3456,72 @@ pub fn request_from_hook_stdin(source: &str, raw_stdin: &str) -> GuardEvalReques
         }
     }
     if tool_name.eq_ignore_ascii_case("manage_task")
-        && input
-            .get("Action")
-            .or_else(|| input.get("action"))
-            .and_then(Value::as_str)
+        && first_str_key(&input, &["Action", "action"])
             .is_some_and(|a| a.eq_ignore_ascii_case("send_input"))
     {
         tool_name = "send_command_input".to_string();
     }
-    let command = input
-        .get("command")
-        .or_else(|| input.get("command_line"))
-        .or_else(|| input.get("CommandLine"))
-        .or_else(|| input.get("Input"))
-        .or_else(|| input.get("input"))
-        .or_else(|| input.get("cmd"))
-        .or_else(|| v.get("command"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let file_path = input
-        .get("file_path")
-        .or_else(|| input.get("path"))
-        .or_else(|| input.get("Path"))
-        .or_else(|| input.get("TargetFile"))
-        .or_else(|| input.get("target_file"))
-        .or_else(|| input.get("AbsolutePath"))
-        .or_else(|| input.get("FilePath"))
-        .or_else(|| input.get("File"))
-        .or_else(|| input.get("notebook_path"))
-        .or_else(|| input.get("SearchPath"))
-        .or_else(|| input.get("search_path"))
-        .or_else(|| input.get("DirectoryPath"))
-        .or_else(|| input.get("Uri"))
-        .or_else(|| input.get("uri"))
-        .or_else(|| v.get("file_path"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string);
-    let event = v
-        .get("hook_event_name")
-        .or_else(|| v.get("hookEventName"))
-        .or_else(|| v.get("hookName"))
-        .or_else(|| v.get("event"))
-        .and_then(Value::as_str)
-        .unwrap_or("PreToolUse")
-        .to_string();
-    let cwd = v
-        .get("cwd")
-        .or_else(|| v.pointer("/workspacePaths/0"))
-        .or_else(|| v.pointer("/workspace_roots/0"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let session_id = v
-        .get("session_id")
-        .or_else(|| v.get("sessionId"))
-        .or_else(|| v.get("conversationId"))
-        .or_else(|| v.get("conversation_id"))
-        .or_else(|| v.get("taskId"))
-        .or_else(|| v.get("trajectory_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let command = first_str_key(
+        &input,
+        &[
+            "command",
+            "command_line",
+            "CommandLine",
+            "Input",
+            "input",
+            "cmd",
+        ],
+    )
+    .or_else(|| v.get("command").and_then(Value::as_str))
+    .map(str::to_string);
+    let file_path = first_str_key(
+        &input,
+        &[
+            "file_path",
+            "path",
+            "Path",
+            "TargetFile",
+            "target_file",
+            "AbsolutePath",
+            "FilePath",
+            "File",
+            "notebook_path",
+            "SearchPath",
+            "search_path",
+            "DirectoryPath",
+            "Uri",
+            "uri",
+        ],
+    )
+    .or_else(|| v.get("file_path").and_then(Value::as_str))
+    .filter(|s| !s.trim().is_empty())
+    .map(str::to_string);
+
+    let event = first_str_key(
+        &v,
+        &["hook_event_name", "hookEventName", "hookName", "event"],
+    )
+    .unwrap_or("PreToolUse")
+    .to_string();
+    let cwd =
+        first_str_key(&v, &["cwd", "/workspacePaths/0", "/workspace_roots/0"]).map(str::to_string);
+    let session_id = first_str_key(
+        &v,
+        &[
+            "session_id",
+            "sessionId",
+            "conversationId",
+            "conversation_id",
+            "taskId",
+            "trajectory_id",
+        ],
+    )
+    .unwrap_or("")
+    .to_string();
     let authority = v
         .get("authority")
         .and_then(Value::as_str)
         .map_or(GuardAuthority::Agent, parse_authority);
-
     let completed_tools = v
         .get("completed_tools")
         .or_else(|| v.get("completedTools"))
@@ -3904,21 +3534,15 @@ pub fn request_from_hook_stdin(source: &str, raw_stdin: &str) -> GuardEvalReques
                 .map(str::to_string)
                 .collect()
         });
-    let passport_token = v
-        .get("vestige_passport")
-        .or_else(|| v.get("passport"))
-        .and_then(Value::as_str)
+    let passport_token = first_str_key(&v, &["vestige_passport", "passport"])
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
-    let agent_id = v
-        .get("agent_id")
-        .or_else(|| v.get("agentId"))
-        .or_else(|| v.get("subagent_id"))
-        .or_else(|| v.get("subagentId"))
-        .or_else(|| v.get("agent"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string);
+    let agent_id = first_str_key(
+        &v,
+        &["agent_id", "agentId", "subagent_id", "subagentId", "agent"],
+    )
+    .filter(|s| !s.trim().is_empty())
+    .map(str::to_string);
 
     GuardEvalRequest {
         event,

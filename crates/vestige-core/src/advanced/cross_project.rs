@@ -1,197 +1,131 @@
-//! # Cross-Project Learning
-//!
-//! Learn patterns that apply across ALL projects. Vestige doesn't just remember
-//! project-specific knowledge - it identifies universal patterns that make you
-//! more effective everywhere.
-//!
-//! ## Pattern Types
-//!
-//! - **Code Patterns**: Error handling, async patterns, testing strategies
-//! - **Architecture Patterns**: Project structures, module organization
-//! - **Process Patterns**: Debug workflows, refactoring approaches
-//! - **Domain Patterns**: Industry-specific knowledge that transfers
-//!
-//! ## How It Works
-//!
-//! 1. **Pattern Extraction**: Analyzes memories across projects for commonalities
-//! 2. **Success Tracking**: Monitors which patterns led to successful outcomes
-//! 3. **Applicability Detection**: Recognizes when current context matches a pattern
-//! 4. **Suggestion Generation**: Provides actionable suggestions based on patterns
-//!
-//! ## Example
-//!
-//! ```rust,ignore
-//! let learner = CrossProjectLearner::new();
-//!
-//! // Find patterns that worked across multiple projects
-//! let patterns = learner.find_universal_patterns();
-//!
-//! // Apply to a new project
-//! let suggestions = learner.apply_to_project(Path::new("/new/project"));
-//! ```
+//! Cross-project pattern extraction and applicability matching.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-/// Minimum projects a pattern must appear in to be considered universal
 const MIN_PROJECTS_FOR_UNIVERSAL: usize = 2;
-
-/// Minimum success rate for pattern recommendations
 const MIN_SUCCESS_RATE: f64 = 0.6;
 
-/// A universal pattern found across multiple projects
+/// A universal pattern found across multiple projects.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UniversalPattern {
-    /// Unique pattern ID
     pub id: String,
-    /// The pattern itself
     pub pattern: CodePattern,
-    /// Projects where this pattern was observed
     pub projects_seen_in: Vec<String>,
-    /// Success rate (how often it helped)
     pub success_rate: f64,
-    /// Description of when this pattern is applicable
     pub applicability: String,
-    /// Confidence in this pattern (based on evidence)
     pub confidence: f64,
-    /// When this pattern was first observed
     pub first_seen: DateTime<Utc>,
-    /// When this pattern was last observed
     pub last_seen: DateTime<Utc>,
-    /// How many times this pattern was applied
     pub application_count: u32,
 }
 
-/// A code pattern that can be learned and applied
+/// A code pattern that can be learned and applied.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodePattern {
-    /// Pattern name/identifier
     pub name: String,
-    /// Pattern category
     pub category: PatternCategory,
-    /// Description of the pattern
     pub description: String,
-    /// Example code or usage
     pub example: Option<String>,
-    /// Conditions that suggest this pattern applies
     pub triggers: Vec<PatternTrigger>,
-    /// What the pattern helps with
     pub benefits: Vec<String>,
-    /// Potential drawbacks or considerations
     pub considerations: Vec<String>,
 }
 
-/// Categories of patterns
+/// Categories of patterns.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum PatternCategory {
-    /// Error handling patterns
     ErrorHandling,
-    /// Async/concurrent code patterns
     AsyncConcurrency,
-    /// Testing strategies
     Testing,
-    /// Code organization/architecture
     Architecture,
-    /// Performance optimization
     Performance,
-    /// Security practices
     Security,
-    /// Debugging approaches
     Debugging,
-    /// Refactoring techniques
     Refactoring,
-    /// Documentation practices
     Documentation,
-    /// Build/tooling patterns
     Tooling,
-    /// Custom category
     Custom(String),
 }
 
-/// Conditions that trigger pattern applicability
+impl PatternCategory {
+    /// Category whose canonical tag equals `tag` case-insensitively.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        let t = tag.trim().to_ascii_lowercase();
+        [
+            Self::ErrorHandling,
+            Self::AsyncConcurrency,
+            Self::Testing,
+            Self::Architecture,
+            Self::Performance,
+            Self::Security,
+            Self::Debugging,
+            Self::Refactoring,
+            Self::Documentation,
+            Self::Tooling,
+        ]
+        .into_iter()
+        .find(|c| category_to_string(c) == t)
+    }
+}
+
+/// Condition that triggers pattern applicability.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PatternTrigger {
-    /// Type of trigger
     pub trigger_type: TriggerType,
-    /// Value/pattern to match
     pub value: String,
-    /// Confidence that this trigger indicates pattern applies
     pub confidence: f64,
 }
 
-/// Types of triggers
+/// Types of triggers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TriggerType {
-    /// File name or extension
     FileName,
-    /// Code construct or keyword
     CodeConstruct,
-    /// Error message pattern
     ErrorMessage,
-    /// Directory structure
     DirectoryStructure,
-    /// Dependency/import
     Dependency,
-    /// Intent detected
     Intent,
-    /// Topic being discussed
     Topic,
 }
 
-/// Knowledge that might apply to current context
+/// Knowledge applicable to current project context.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplicableKnowledge {
-    /// The pattern that might apply
     pub pattern: UniversalPattern,
-    /// Why we think it applies
     pub match_reason: String,
-    /// Confidence that it applies here
     pub applicability_confidence: f64,
-    /// Specific suggestions for applying it
     pub suggestions: Vec<String>,
-    /// Memories that support this application
     pub supporting_memories: Vec<String>,
 }
 
-/// A suggestion for applying patterns to a project
+/// A suggestion for applying patterns to a project.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Suggestion {
-    /// What we suggest
     pub suggestion: String,
-    /// Pattern this is based on
     pub based_on: String,
-    /// Confidence level
     pub confidence: f64,
-    /// Supporting evidence (memory IDs)
     pub evidence: Vec<String>,
-    /// Priority (higher = more important)
     pub priority: u32,
 }
 
-/// Context about the current project
+/// Context about the current project.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectContext {
-    /// Project root path
     pub path: Option<PathBuf>,
-    /// Project name
     pub name: Option<String>,
-    /// Languages used
     pub languages: Vec<String>,
-    /// Frameworks detected
     pub frameworks: Vec<String>,
-    /// File types present
     pub file_types: HashSet<String>,
-    /// Dependencies
     pub dependencies: Vec<String>,
-    /// Project structure (key directories)
     pub structure: Vec<String>,
 }
 
 impl ProjectContext {
-    /// Create context from a project path (would scan project in production)
     pub fn from_path(path: &Path) -> Self {
         Self {
             path: Some(path.to_path_buf()),
@@ -200,20 +134,26 @@ impl ProjectContext {
         }
     }
 
-    /// Add detected language
     pub fn with_language(mut self, lang: &str) -> Self {
         self.languages.push(lang.to_string());
         self
     }
 
-    /// Add detected framework
     pub fn with_framework(mut self, framework: &str) -> Self {
         self.frameworks.push(framework.to_string());
         self
     }
 }
 
-/// Project memory entry
+/// Memory input for cross-project learning.
+#[derive(Debug, Clone)]
+pub struct MemoryForLearning {
+    pub id: String,
+    pub content: String,
+    pub project_name: String,
+    pub category: Option<PatternCategory>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProjectMemory {
     memory_id: String,
@@ -223,17 +163,6 @@ struct ProjectMemory {
     timestamp: DateTime<Utc>,
 }
 
-/// Cross-project learning engine
-pub struct CrossProjectLearner {
-    /// Patterns discovered
-    patterns: Arc<RwLock<HashMap<String, UniversalPattern>>>,
-    /// Project-memory associations
-    project_memories: Arc<RwLock<Vec<ProjectMemory>>>,
-    /// Pattern application outcomes
-    outcomes: Arc<RwLock<Vec<PatternOutcome>>>,
-}
-
-/// Outcome of applying a pattern
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PatternOutcome {
     pattern_id: String,
@@ -242,8 +171,20 @@ struct PatternOutcome {
     timestamp: DateTime<Utc>,
 }
 
+/// Cross-project learning engine.
+pub struct CrossProjectLearner {
+    patterns: Arc<RwLock<HashMap<String, UniversalPattern>>>,
+    project_memories: Arc<RwLock<Vec<ProjectMemory>>>,
+    outcomes: Arc<RwLock<Vec<PatternOutcome>>>,
+}
+
+impl Default for CrossProjectLearner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CrossProjectLearner {
-    /// Create a new cross-project learner
     pub fn new() -> Self {
         Self {
             patterns: Arc::new(RwLock::new(HashMap::new())),
@@ -252,14 +193,8 @@ impl CrossProjectLearner {
         }
     }
 
-    /// Find patterns that appear in multiple projects
     pub fn find_universal_patterns(&self) -> Vec<UniversalPattern> {
-        let patterns = self
-            .patterns
-            .read()
-            .map_or_else(|_| Vec::new(), |p| p.values().cloned().collect());
-
-        patterns
+        self.get_all_patterns()
             .into_iter()
             .filter(|p| {
                 p.projects_seen_in.len() >= MIN_PROJECTS_FOR_UNIVERSAL
@@ -268,43 +203,27 @@ impl CrossProjectLearner {
             .collect()
     }
 
-    /// Apply learned patterns to a new project
     pub fn apply_to_project(&self, project: &Path) -> Vec<Suggestion> {
-        let context = ProjectContext::from_path(project);
-        self.generate_suggestions(&context)
+        self.generate_suggestions(&ProjectContext::from_path(project))
     }
 
-    /// Apply with full context
     pub fn apply_to_context(&self, context: &ProjectContext) -> Vec<Suggestion> {
         self.generate_suggestions(context)
     }
 
-    /// Detect when current situation matches cross-project knowledge
     pub fn detect_applicable(&self, context: &ProjectContext) -> Vec<ApplicableKnowledge> {
-        let mut applicable = Vec::new();
-
-        let patterns = self
-            .patterns
-            .read()
-            .map_or_else(|_| Vec::new(), |p| p.values().cloned().collect());
-
-        for pattern in patterns {
-            if let Some(knowledge) = Self::check_pattern_applicability(&pattern, context) {
-                applicable.push(knowledge);
-            }
-        }
-
-        // Sort by applicability confidence (handle NaN safely)
+        let mut applicable: Vec<ApplicableKnowledge> = self
+            .get_all_patterns()
+            .into_iter()
+            .filter_map(|p| Self::check_pattern_applicability(&p, context))
+            .collect();
         applicable.sort_by(|a, b| {
             b.applicability_confidence
-                .partial_cmp(&a.applicability_confidence)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&a.applicability_confidence)
         });
-
         applicable
     }
 
-    /// Record that a memory was associated with a project
     pub fn record_project_memory(
         &self,
         memory_id: &str,
@@ -322,14 +241,12 @@ impl CrossProjectLearner {
         }
     }
 
-    /// Record outcome of applying a pattern
     pub fn record_pattern_outcome(
         &self,
         pattern_id: &str,
         project_name: &str,
         was_successful: bool,
     ) {
-        // Record outcome
         if let Ok(mut outcomes) = self.outcomes.write() {
             outcomes.push(PatternOutcome {
                 pattern_id: pattern_id.to_string(),
@@ -338,43 +255,33 @@ impl CrossProjectLearner {
                 timestamp: Utc::now(),
             });
         }
-
-        // Update pattern success rate
         self.update_pattern_success_rate(pattern_id);
     }
 
-    /// Add or update a pattern
     pub fn add_pattern(&self, pattern: UniversalPattern) {
         if let Ok(mut patterns) = self.patterns.write() {
             patterns.insert(pattern.id.clone(), pattern);
         }
     }
 
-    /// Learn patterns from existing memories
     pub fn learn_from_memories(&self, memories: &[MemoryForLearning]) {
-        // Group memories by category
         let mut by_category: HashMap<PatternCategory, Vec<&MemoryForLearning>> = HashMap::new();
-
         for memory in memories {
             if let Some(cat) = &memory.category {
                 by_category.entry(cat.clone()).or_default().push(memory);
             }
         }
-
-        // Find patterns within each category
         for (category, cat_memories) in by_category {
             self.extract_patterns_from_category(&category, &cat_memories);
         }
     }
 
-    /// Get all discovered patterns
     pub fn get_all_patterns(&self) -> Vec<UniversalPattern> {
         self.patterns
             .read()
             .map_or_else(|_| Vec::new(), |p| p.values().cloned().collect())
     }
 
-    /// Get patterns by category
     pub fn get_patterns_by_category(&self, category: &PatternCategory) -> Vec<UniversalPattern> {
         self.patterns.read().map_or_else(
             |_| Vec::new(),
@@ -387,45 +294,30 @@ impl CrossProjectLearner {
         )
     }
 
-    // ========================================================================
-    // Private implementation
-    // ========================================================================
-
     fn generate_suggestions(&self, context: &ProjectContext) -> Vec<Suggestion> {
         let mut suggestions = Vec::new();
-
-        let patterns = self
-            .patterns
-            .read()
-            .map_or_else(|_| Vec::new(), |p| p.values().cloned().collect());
-
-        for pattern in patterns {
+        for pattern in self.get_all_patterns() {
             if let Some(applicable) = Self::check_pattern_applicability(&pattern, context) {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to 0.0..=10.0 so conversion to u32 is exact"
+                )]
+                let base_priority =
+                    (10.0 * applicable.applicability_confidence).clamp(0.0, 10.0) as u32;
                 for (i, suggestion_text) in applicable.suggestions.iter().enumerate() {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "confidence is in 0.0..=1.0 so scaled priority is in 0..=10"
-                    )]
-                    let base_priority =
-                        (10.0 * applicable.applicability_confidence).clamp(0.0, 10.0) as u32;
                     suggestions.push(Suggestion {
                         suggestion: suggestion_text.clone(),
                         based_on: pattern.pattern.name.clone(),
                         confidence: applicable.applicability_confidence,
                         evidence: applicable.supporting_memories.clone(),
-                        // saturating_sub: when confidence is low (small base) and
-                        // the suggestion index i exceeds it, a plain `-` underflows
-                        // — panicking in debug, wrapping to a huge value in release
-                        // (which corrupts the Reverse-priority sort). Saturate to 0.
                         priority: base_priority
                             .saturating_sub(u32::try_from(i).unwrap_or(u32::MAX)),
                     });
                 }
             }
         }
-
-        suggestions.sort_by_key(|b| std::cmp::Reverse(b.priority));
+        suggestions.sort_by_key(|b| Reverse(b.priority));
         suggestions
     }
 
@@ -433,10 +325,9 @@ impl CrossProjectLearner {
         pattern: &UniversalPattern,
         context: &ProjectContext,
     ) -> Option<ApplicableKnowledge> {
-        let mut match_scores: Vec<f64> = Vec::new();
-        let mut match_reasons: Vec<String> = Vec::new();
+        let mut match_scores = Vec::new();
+        let mut match_reasons = Vec::new();
 
-        // Check each trigger
         for trigger in &pattern.pattern.triggers {
             let (matches, reason) = Self::check_trigger(trigger, context);
             if matches {
@@ -444,112 +335,87 @@ impl CrossProjectLearner {
                 match_reasons.push(reason);
             }
         }
-
         if match_scores.is_empty() {
             return None;
         }
 
-        // Calculate overall confidence
         let count_f64 = f64::from(u32::try_from(match_scores.len()).unwrap_or(u32::MAX));
         let avg_confidence = match_scores.iter().sum::<f64>() / count_f64;
-
-        // Boost confidence based on pattern's track record
         let adjusted_confidence = avg_confidence * pattern.success_rate * pattern.confidence;
-
         if adjusted_confidence < 0.3 {
             return None;
         }
 
-        // Generate suggestions based on pattern
-        let suggestions = Self::generate_pattern_suggestions(pattern, context);
+        let mut suggestions = vec![format!(
+            "Consider using: {} - {}",
+            pattern.pattern.name, pattern.pattern.description
+        )];
+        for benefit in &pattern.pattern.benefits {
+            suggestions.push(format!("This can help with: {benefit}"));
+        }
+        if let Some(example) = &pattern.pattern.example {
+            suggestions.push(format!("Example: {example}"));
+        }
 
         Some(ApplicableKnowledge {
             pattern: pattern.clone(),
             match_reason: match_reasons.join("; "),
             applicability_confidence: adjusted_confidence,
             suggestions,
-            supporting_memories: Vec::new(), // Would be filled from storage
+            supporting_memories: Vec::new(),
         })
     }
 
     fn check_trigger(trigger: &PatternTrigger, context: &ProjectContext) -> (bool, String) {
-        match &trigger.trigger_type {
-            TriggerType::FileName => {
-                let matches = context
+        match trigger.trigger_type {
+            TriggerType::FileName => (
+                context
                     .file_types
                     .iter()
-                    .any(|ft| ft.contains(&trigger.value));
-                (matches, format!("Found {} files", trigger.value))
-            }
+                    .any(|ft| ft.contains(&trigger.value)),
+                format!("Found {} files", trigger.value),
+            ),
             TriggerType::Dependency => {
-                let matches = context
-                    .dependencies
-                    .iter()
-                    .any(|d| d.to_lowercase().contains(&trigger.value.to_lowercase()));
-                (matches, format!("Uses {}", trigger.value))
+                let needle = trigger.value.to_lowercase();
+                (
+                    context
+                        .dependencies
+                        .iter()
+                        .any(|d| d.to_lowercase().contains(&needle)),
+                    format!("Uses {}", trigger.value),
+                )
             }
-            TriggerType::CodeConstruct => {
-                // Would need actual code analysis
-                (false, String::new())
-            }
-            TriggerType::DirectoryStructure => {
-                let matches = context.structure.iter().any(|d| d.contains(&trigger.value));
-                (matches, format!("Has {} directory", trigger.value))
-            }
-            TriggerType::Topic | TriggerType::Intent | TriggerType::ErrorMessage => {
-                // These would be checked against current conversation/context
-                (false, String::new())
-            }
+            TriggerType::DirectoryStructure => (
+                context.structure.iter().any(|d| d.contains(&trigger.value)),
+                format!("Has {} directory", trigger.value),
+            ),
+            TriggerType::CodeConstruct
+            | TriggerType::Topic
+            | TriggerType::Intent
+            | TriggerType::ErrorMessage => (false, String::new()),
         }
-    }
-
-    fn generate_pattern_suggestions(
-        pattern: &UniversalPattern,
-        _context: &ProjectContext,
-    ) -> Vec<String> {
-        let mut suggestions = Vec::new();
-
-        // Base suggestion from pattern description
-        suggestions.push(format!(
-            "Consider using: {} - {}",
-            pattern.pattern.name, pattern.pattern.description
-        ));
-
-        // Add benefit-based suggestions
-        for benefit in &pattern.pattern.benefits {
-            suggestions.push(format!("This can help with: {benefit}"));
-        }
-
-        // Add example if available
-        if let Some(example) = &pattern.pattern.example {
-            suggestions.push(format!("Example: {example}"));
-        }
-
-        suggestions
     }
 
     fn update_pattern_success_rate(&self, pattern_id: &str) {
         let (success_count, total_count) = {
-            let Some(outcomes) = self.outcomes.read().ok() else {
+            let Ok(outcomes) = self.outcomes.read() else {
                 return;
             };
-
-            let relevant: Vec<_> = outcomes
-                .iter()
-                .filter(|o| o.pattern_id == pattern_id)
-                .collect();
-
-            let success = relevant.iter().filter(|o| o.was_successful).count();
-            (success, relevant.len())
+            let mut total = 0usize;
+            let mut success = 0usize;
+            for o in outcomes.iter().filter(|o| o.pattern_id == pattern_id) {
+                total += 1;
+                if o.was_successful {
+                    success += 1;
+                }
+            }
+            (success, total)
         };
-
         if total_count == 0 {
             return;
         }
-
         let success_rate = f64::from(u32::try_from(success_count).unwrap_or(u32::MAX))
             / f64::from(u32::try_from(total_count).unwrap_or(u32::MAX));
-
         if let Ok(mut patterns) = self.patterns.write()
             && let Some(pattern) = patterns.get_mut(pattern_id)
         {
@@ -563,7 +429,6 @@ impl CrossProjectLearner {
         category: &PatternCategory,
         memories: &[&MemoryForLearning],
     ) {
-        // Group by project
         let mut by_project: HashMap<&str, Vec<&MemoryForLearning>> = HashMap::new();
         for memory in memories {
             by_project
@@ -571,15 +436,11 @@ impl CrossProjectLearner {
                 .or_default()
                 .push(memory);
         }
-
-        // Find common themes across projects
         if by_project.len() < MIN_PROJECTS_FOR_UNIVERSAL {
             return;
         }
 
-        // Simple pattern: look for common keywords in content
         let mut keyword_projects: HashMap<String, HashSet<&str>> = HashMap::new();
-
         for (project, project_memories) in &by_project {
             for memory in project_memories {
                 for word in memory.content.split_whitespace() {
@@ -593,15 +454,13 @@ impl CrossProjectLearner {
             }
         }
 
-        // Keywords appearing in multiple projects might indicate patterns
         for (keyword, projects) in keyword_projects {
             if projects.len() >= MIN_PROJECTS_FOR_UNIVERSAL {
-                // Create a potential pattern (simplified)
-                let pattern_id = format!("auto-{}-{}", category_to_string(category), keyword);
-
+                let pattern_id = format!("auto-{}-{keyword}", category_to_string(category));
                 if let Ok(mut patterns) = self.patterns.write()
                     && !patterns.contains_key(&pattern_id)
                 {
+                    let now = Utc::now();
                     patterns.insert(
                         pattern_id.clone(),
                         UniversalPattern {
@@ -624,58 +483,17 @@ impl CrossProjectLearner {
                                 considerations: vec![],
                             },
                             projects_seen_in: projects.iter().map(|s| (*s).to_string()).collect(),
-                            success_rate: 0.5, // Default until validated
+                            success_rate: 0.5,
                             applicability: format!("When working with {keyword}"),
                             confidence: 0.5,
-                            first_seen: Utc::now(),
-                            last_seen: Utc::now(),
+                            first_seen: now,
+                            last_seen: now,
                             application_count: 0,
                         },
                     );
                 }
             }
         }
-    }
-}
-
-impl Default for CrossProjectLearner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Memory input for learning
-#[derive(Debug, Clone)]
-pub struct MemoryForLearning {
-    /// Memory ID
-    pub id: String,
-    /// Memory content
-    pub content: String,
-    /// Project name
-    pub project_name: String,
-    /// Category
-    pub category: Option<PatternCategory>,
-}
-
-impl PatternCategory {
-    /// The category whose canonical name (see `category_to_string`) equals
-    /// `tag`, case-insensitively. A tag is an explicit label, not a keyword.
-    pub fn from_tag(tag: &str) -> Option<Self> {
-        let t = tag.trim().to_ascii_lowercase();
-        [
-            Self::ErrorHandling,
-            Self::AsyncConcurrency,
-            Self::Testing,
-            Self::Architecture,
-            Self::Performance,
-            Self::Security,
-            Self::Debugging,
-            Self::Refactoring,
-            Self::Documentation,
-            Self::Tooling,
-        ]
-        .into_iter()
-        .find(|c| category_to_string(c) == t)
     }
 }
 

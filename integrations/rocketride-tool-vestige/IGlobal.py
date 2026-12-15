@@ -1,23 +1,12 @@
-# =============================================================================
-# RocketRide Engine - tool_vestige (classType: ["tool", "ledger"])
-# =============================================================================
-"""Global transport lifecycle for Vestige MCP over local stdio or hosted HTTP.
-
-Maintains a strict process/network boundary (no Vestige Python imports).
-Supports:
-- transport="stdio": spawns `vestige-mcp --data-dir <dataDir>` locally
-- transport="streamable-http" / "http": connects to hosted `vestige-gateway`
-  or `vestige-mcp --http` for RocketRide Cloud (`--hosted`) pipelines (#2846).
-"""
+"""Global transport lifecycle for RocketRide tool_vestige over local stdio or hosted HTTP."""
 
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from ai.common.config import Config
 from rocketlib import IGlobalBase, OPEN_MODE
-
 from nodes.tool_mcp_client.mcp_stdio_client import McpStdioClient
 from nodes.tool_mcp_client.mcp_streamable_http_client import McpStreamableHttpClient
 
@@ -36,7 +25,6 @@ class IGlobal(IGlobalBase):
     def beginGlobal(self) -> None:
         if self.IEndpoint.endpoint.openMode == OPEN_MODE.CONFIG:
             return
-
         cfg = Config.getNodeConfig(self.glb.logicalType, self.glb.connConfig)
         self.transport = str(cfg.get('transport') or 'stdio').strip().lower()
         self.data_dir = str(cfg.get('dataDir') or './vestige-store').strip()
@@ -47,17 +35,10 @@ class IGlobal(IGlobalBase):
             url = str(cfg.get('url') or '').strip()
             if not url:
                 raise ValueError('tool_vestige http transport requires a `url` endpoint')
-            headers: Dict[str, str] = {}
             token = str(cfg.get('bearerToken') or os.environ.get('VESTIGE_GATEWAY_TOKEN', '')).strip()
-            if token:
-                headers['Authorization'] = f'Bearer {token}'
-            self._client = McpStreamableHttpClient(url=url, headers=headers)
-            self._client.start()
-            return
-
-        binary = str(cfg.get('binary') or 'vestige-mcp').strip()
-        args: List[str] = ['--data-dir', self.data_dir]
-        self._client = McpStdioClient(command=binary, args=args)
+            self._client = McpStreamableHttpClient(url=url, headers={'Authorization': f'Bearer {token}'} if token else {})
+        else:
+            self._client = McpStdioClient(command=str(cfg.get('binary') or 'vestige-mcp').strip(), args=['--data-dir', self.data_dir])
         self._client.start()
 
     def call_vestige(self, tool_name: str, arguments: Dict[str, Any]) -> Any:

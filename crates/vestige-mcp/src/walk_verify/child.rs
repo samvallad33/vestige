@@ -1,22 +1,4 @@
-//! The processes `git bisect run` starts.
-//!
-//! `git bisect run` needs a command that tests the commit it has checked
-//! out. That command is this binary again, through a hidden subcommand with
-//! two modes:
-//!
-//! * `probe` tests the commit (or reuses its recorded verdict), hands the
-//!   result back to the parent through a file and exits 0 for good, 1 for
-//!   bad, 125 for cannot test;
-//! * `sim` answers from the first bad commit already found and counts the
-//!   call, which is how many runs plain bisect needs.
-//!
-//! Neither opens the store: the parent holds it and is its only writer.
-//!
-//! Any failure of the subcommand itself (a configuration it cannot read, an
-//! I/O error, a panic) exits with 255. git reads 1 to 127 as "this commit
-//! is bad", so an internal failure reported that way would silently corrupt
-//! the bisection; on 128 and above `git bisect run` aborts instead, and the
-//! parent reports why.
+//! Hidden `_prove` subcommand processes invoked by `git bisect run`.
 
 use std::fs;
 use std::io::Write;
@@ -33,34 +15,22 @@ use super::probe::{Mode, Session, Test, append_line, measure, new_entry, text_of
 use super::stats::Stats;
 use super::text::write_stderr;
 
-/// What the subcommand exits with when it fails itself. `git bisect run`
-/// aborts on any code from 128 up.
 pub(super) const CHILD_FAILED: i32 = 255;
-
-// git reads 1..=127 as a verdict on the commit and aborts from 128.
 const _: () = assert!(CHILD_FAILED >= 128);
 
-/// What the parent tells the processes `git bisect run` starts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct ChildConfig {
     pub repo: PathBuf,
     pub worktree: PathBuf,
     pub oracle: PathBuf,
     pub oracle_sha256: String,
-    /// Seconds one test run may take; `None` for no limit.
     pub timeout_seconds: Option<u64>,
-    /// The probe log: verdicts already recorded are reused, not re-run.
     pub session: PathBuf,
-    /// Where a child hands a new result back to the parent.
     pub pending: PathBuf,
-    /// `--flaky`: the rates measured on the two ends.
     pub stats: Option<StatsBits>,
-    /// Set for the replay of plain bisect.
     pub replay: Option<Replay>,
 }
 
-/// [`Stats`] with each float as its bit pattern, so the child tests with
-/// exactly the numbers the parent measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct StatsBits {
     p0: u64,
@@ -97,7 +67,6 @@ impl From<StatsBits> for Stats {
     }
 }
 
-/// The answer a replay gives, and where it counts its calls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Replay {
     pub first_bad: String,
@@ -127,24 +96,15 @@ impl ChildConfig {
     }
 }
 
-/// Entry point of the hidden subcommand: the process exit code.
 pub fn child(mode: &str, cfg: &Path) -> i32 {
-    // The test runs in its own process group; on Ctrl-C this process has to
-    // be the one that stops it.
     watch_signals();
-    run_child(mode, cfg)
-}
-
-fn run_child(mode: &str, cfg: &Path) -> i32 {
-    // A panic must not leave with the code of a bad commit either.
-    let outcome = std::panic::catch_unwind(|| {
+    match std::panic::catch_unwind(|| {
         ChildConfig::read(cfg).and_then(|cfg| match mode {
             "probe" => child_probe(&cfg),
             "sim" => child_sim(&cfg),
             other => anyhow::bail!("unknown mode {other}"),
         })
-    });
-    match outcome {
+    }) {
         Ok(Ok(code)) => code,
         Ok(Err(err)) => {
             write_stderr(&format!("vestige {CHILD_COMMAND} {mode} failed: {err:#}"));
@@ -159,9 +119,6 @@ fn run_child(mode: &str, cfg: &Path) -> i32 {
     }
 }
 
-/// The exit code that tells git a verdict. Only these three leave a probe:
-/// a test that exits with 128 or more, or dies of a signal, is bad by the
-/// frozen rule, and handing git its raw code would abort the bisection.
 fn code_of(verdict: &str) -> anyhow::Result<i32> {
     match verdict {
         "good" => Ok(0),
@@ -173,9 +130,7 @@ fn code_of(verdict: &str) -> anyhow::Result<i32> {
 
 fn child_probe(cfg: &ChildConfig) -> anyhow::Result<i32> {
     let sha = git_out(&cfg.worktree, &["rev-parse", "HEAD"])?;
-
-    let recorded = Session::read(&cfg.session);
-    if let Some(hit) = recorded
+    if let Some(hit) = Session::read(&cfg.session)
         .iter()
         .find(|entry| text_of(entry, "commit") == sha)
     {
@@ -187,9 +142,7 @@ fn child_probe(cfg: &ChildConfig) -> anyhow::Result<i32> {
         .context("cannot hand the reused verdict back")?;
         return Ok(code);
     }
-    // A run handed back earlier in this bisect and not chained yet.
-    let handed_back = fs::read_to_string(&cfg.pending).unwrap_or_default();
-    for line in handed_back.lines() {
+    for line in fs::read_to_string(&cfg.pending).unwrap_or_default().lines() {
         if let Ok(record) = serde_json::from_str::<Value>(line)
             && let Some(entry) = record.get("entry").and_then(Value::as_object)
             && text_of(entry, "commit") == sha
@@ -199,17 +152,17 @@ fn child_probe(cfg: &ChildConfig) -> anyhow::Result<i32> {
     }
 
     let stats: Option<Stats> = cfg.stats.map(Stats::from);
-    let mode = match &stats {
-        Some(stats) => Mode::Sequential(stats),
-        None => Mode::Once,
-    };
+    let mode = stats.as_ref().map_or(Mode::Once, Mode::Sequential);
     let outcome = measure(&cfg.test(), mode)?;
-    // git checks the next commit out itself and stops if the test left a
-    // tracked file changed. The worktree is the run's own: put it back.
     git_ok(&cfg.worktree, &["reset", "-q", "--hard"]);
     let code = code_of(outcome.verdict)?;
-    let subject = subject_of(&cfg.repo, &sha);
-    let entry = new_entry(&sha, &subject, &outcome, &cfg.oracle_sha256, "bisect");
+    let entry = new_entry(
+        &sha,
+        &subject_of(&cfg.repo, &sha),
+        &outcome,
+        &cfg.oracle_sha256,
+        "bisect",
+    );
     append_line(&cfg.pending, &json!({"entry": entry})).context("cannot hand the result back")?;
     Ok(code)
 }
@@ -225,7 +178,6 @@ fn child_sim(cfg: &ChildConfig) -> anyhow::Result<i32> {
         .open(&replay.counter)
         .and_then(|mut counter| counter.write_all(b"x"))
         .with_context(|| format!("cannot count in {}", replay.counter.display()))?;
-    // Bad exactly when the checked-out commit contains the first bad one.
     let bad = git_test(
         &cfg.worktree,
         &["merge-base", "--is-ancestor", &replay.first_bad, "HEAD"],

@@ -1,8 +1,4 @@
 //! Pre-Cut Session `BM25TP` IDF-Weighted Term Proximity (`Q16.16`, Rasolofo & Savoy ECIR 2003).
-//!
-//! Scores tight turn-internal co-occurrence of distinct query groups (`min(IC_a, IC_b) / dist^2`
-//! for `1 <= dist <= 12`) with integer BM25 saturation prior to the Stage 05 top-10 cut.
-//! Zero floats, zero open-class wordlists.
 
 use crate::retrieval::QueryPlan;
 use crate::retrieval::fusion::kemeny_mrf::log2_u64_q16;

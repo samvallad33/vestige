@@ -1,15 +1,4 @@
-//! Commit 12: Reichenbach `(S, R, E)` Deictic-Anaphoric Automaton, Allen 13-Relation `ORD-Horn`
-//! Harris Stratigraphic DAG, Roman-Canon `Lex Specialis` / Diplomatic `Vidimus` & `Non-Obstante`
-//! Critique, Shanahan `Clipped` Inertia, and Belnap `FOUR_2` Paraconsistent Bilattice (`Q16.16`).
-//!
-//! Grounded in:
-//! - Reichenbach (1947), Elements of Symbolic Logic §51 (`S, R, E` Reference-Time Permanence),
-//! - Allen (1983) & Nebel-Burckert (JACM 1995), Maximal Tractable `ORD-Horn` Interval Algebra,
-//! - Harris (1979), Principles of Archaeological Stratigraphy (Superposition & Cut Interfaces),
-//! - Shanahan (1999), Circumscriptive Event Calculus (`HoldsAt`, `Clipped`),
-//! - Justinian Digest 50.17.80 & Liber Sextus 5.12.34 (`Lex posterior generalis non derogat legi priori speciali`),
-//! - Medieval Chancellery Diplomatics (`Charta` vs `Vidimus` recap & `Non-Obstante` derogation),
-//! - Belnap (1977), Four-Valued Paraconsistent Bilattice `{Neither, False, True, Both}`.
+//! Commit 12: Reichenbach `(S, R, E)` Deictic-Anaphoric Automaton, Allen 13-Relation `ORD-Horn` Harris Stratigraphic DAG, Roman-Canon `Lex Specialis` / Diplomatic `Vidimus` & `Non-Obstante` Critique, Shanahan `Clipped` Inertia, and Belnap `FOUR_2` Paraconsistent Bilattice (`Q16.16`).
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -26,16 +15,14 @@ pub(in crate::retrieval) const ALLEN_FULL: u16 = 0x1FFF;
 pub(in crate::retrieval) const STRICT_PRECEDES: u16 = REL_BEFORE | REL_MEETS;
 pub(in crate::retrieval) const STRICT_FOLLOWS: u16 = REL_AFTER | REL_MET_BY;
 
-/// Diplomatic act classification separating original authoritative `Charta` turns from
-/// secondary `Vidimus` echoes/recaps/summaries (which must NEVER reset `Lex Posterior` recency).
+/// Diplomatic act classification separating original authoritative `Charta` turns from secondary `Vidimus` echoes/recaps/summaries (which must NEVER reset `Lex Posterior` recency).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::retrieval) enum DiplomaticAct {
     Charta,
     Vidimus,
 }
 
-/// Classifies a turn as an authoritative `Charta` vs a secondary `Vidimus` recap/echo
-/// using pure closed-class role and discourse-recap markers.
+/// Classifies a turn as an authoritative `Charta` vs a secondary `Vidimus` recap/echo using pure closed-class role and discourse-recap markers.
 /// hardcode-scan: closed-class (discourse recap, summary, and acknowledgment markers only).
 pub(in crate::retrieval) fn classify_diplomatic_act(tr: &TurnIx) -> DiplomaticAct {
     if tr.field == 1 || tr.is_backchannel || tr.is_pure_info_question {
@@ -55,9 +42,7 @@ pub(in crate::retrieval) fn classify_diplomatic_act(tr: &TurnIx) -> DiplomaticAc
     }
 }
 
-/// Closed-class `Non-Obstante` explicit derogation detector (`"regardless of"`, `"override"`,
-/// `"even when"`, `"no matter what"`, `"ignore previous"`), required by Liber Sextus 5.12.34 for a
-/// later general statement to repeal an earlier scoped `Lex Specialis` rule.
+/// Closed-class `Non-Obstante` explicit derogation detector (`"regardless of"`, `"override"`, `"even when"`, `"no matter what"`, `"ignore previous"`), required by Liber Sextus 5.12.34 for a later general statement to repeal an earlier scoped `Lex Specialis` rule.
 /// hardcode-scan: closed-class (explicit legal/deontic override and derogation markers only).
 pub(in crate::retrieval) fn has_non_obstante_derogation(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
@@ -76,9 +61,7 @@ pub(in crate::retrieval) fn has_non_obstante_derogation(text: &str) -> bool {
     .any(|p| low.contains(p))
 }
 
-/// Shanahan Event Calculus `Clipped` temporary-override detector:
-/// Returns `true` when `t_later` is a bounded temporary exception (`"just for today"`, `"this week only"`)
-/// that clips a standing fluent locally without terminating its long-term inertia!
+/// Shanahan Event Calculus `Clipped` temporary-override detector: Returns `true` when `t_later` is a bounded temporary exception (`"just for today"`, `"this week only"`) that clips a standing fluent locally without terminating its long-term inertia!.
 /// hardcode-scan: closed-class (bounded temporary duration adverbs only).
 pub(in crate::retrieval) fn is_shanahan_temporary_clip(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
@@ -96,13 +79,7 @@ pub(in crate::retrieval) fn is_shanahan_temporary_clip(text: &str) -> bool {
     .any(|p| low.contains(p))
 }
 
-/// Roman-Canon Antinomy Arbitrator (`Digest 50.17.80`: *In toto iure generi per speciem derogatur*):
-/// Determines whether `cand_later` (`t_later > t_earlier`) legitimately supersedes `t_earlier`.
-/// Blocks supersession when:
-/// 1. `cand_later` is a secondary `Vidimus` recap rather than an authoritative `Charta`,
-/// 2. `cand_later` is a temporary Shanahan `Clipped` exception (`"just for today"`), or
-/// 3. `t_earlier` has strictly higher scope specificity (`Lex Specialis`) and `cand_later` lacks a
-///    `Non-Obstante` universal derogation clause.
+/// Roman-Canon Antinomy Arbitrator (`Digest 50.17.80`: *In toto iure generi per speciem derogatur*): Determines whether `cand_later` (`t_later > t_earlier`) legitimately supersedes `t_earlier`.
 pub(in crate::retrieval) fn roman_canon_allows_supersession(
     ix: &Index,
     t_earlier: usize,
@@ -133,10 +110,7 @@ pub(in crate::retrieval) fn roman_canon_allows_supersession(
     true
 }
 
-/// Reichenbach `(S, R, E)` Pluperfect / Anaphoric Flashback Offset Estimator:
-/// Detects when a session narrates an event anchored strictly BEFORE its Speech Time `S`
-/// (`had + V-en`, `"years earlier"`, `"before moving"`, `"back when"`), returning a negative
-/// chronological offset so Allen + Harris stratigraphy places flashbacks before later events!
+/// Reichenbach `(S, R, E)` Pluperfect / Anaphoric Flashback Offset Estimator: Detects when a session narrates an event anchored strictly BEFORE its Speech Time `S` (`had + V-en`, `"years earlier"`, `"before moving"`, `"back when"`), returning a negative chronological offset so Allen + Harris stratigraphy places flashbacks before later events!.
 /// hardcode-scan: closed-class (Reichenbach pluperfect auxiliaries and anaphoric flashback shifters).
 pub(in crate::retrieval) fn estimate_reichenbach_flashback_shift_q16(ix: &Index, si: usize) -> i64 {
     let Some(members) = ix.session_turns.get(si) else {
@@ -186,8 +160,6 @@ pub(in crate::retrieval) fn estimate_reichenbach_flashback_shift_q16(ix: &Index,
 }
 
 /// Allen `ORD-Horn` Precedence Closure + Harris Stratigraphic Matrix Topological Order (`O(M^3)`, `M <= 24`).
-/// Combines explicit RSB backward causal edges, Reichenbach `(S, R, E)` flashback shifts, and
-/// closed-class sequence markers into a cycle-free chronological ordering.
 pub(in crate::retrieval) fn harris_allen_stratigraphic_order(
     ix: &Index,
     cands: &[usize],
@@ -294,10 +266,7 @@ pub(in crate::retrieval) fn harris_allen_stratigraphic_order(
     ordered
 }
 
-/// Belnap `FOUR_2` Paraconsistent Bilattice Contradiction Witness Co-Seater:
-/// When a query exhibits `Both = (pos_q16 > 0, neg_q16 > 0)` across two `Charta` sessions linked
-/// by `session_supersedes_back` (surviving `Vidimus` filtering), guarantees both the positive thesis
-/// and the conflicting/updating antithesis sit inside Top-5 (`BEAM contradiction_resolution`).
+/// Belnap `FOUR_2` Paraconsistent Bilattice Contradiction Witness Co-Seater: When a query exhibits `Both = (pos_q16 > 0, neg_q16 > 0)` across two `Charta` sessions linked by `session_supersedes_back` (surviving `Vidimus` filtering), guarantees both the positive thesis and the conflicting/updating antithesis sit inside Top-5 (`BEAM contradiction_resolution`).
 pub(in crate::retrieval) fn coseat_belnap_bilattice_pair(
     ix: &Index,
     final_session_indices: &mut Vec<usize>,

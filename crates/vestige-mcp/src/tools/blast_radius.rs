@@ -1,24 +1,5 @@
-//! # Blast Radius — MCP tool
-//!
-//! Exact downstream reach of a cause/source memory: BFS over recorded
-//! lineage edges (`derived_from`, `backfill_candidate`, `evidence_of`),
-//! SOURCE -> TARGET only, plus depth-0 siblings sharing the root's
-//! `commit <sha>` line. Exact traversal, zero scoring — the edges are
-//! hypotheses recorded by `backfill`/lifecycle, and this tool only measures
-//! how far they reach.
-//!
-//! Two actions:
-//! - `report` (default, read-only): root_id or commit_sha prefix in, blast
-//!   report out.
-//! - `retire` (explicit, destructive-adjacent): suppress each affected id
-//!   through the EXISTING review-gated path. Every id is routed through
-//!   `gate_pending_memory_mutation` exactly like a direct `suppress` call
-//!   (#296's purge discipline): under Risk-Gated/Paranoid review a pending
-//!   Memory PR is opened per id and NOTHING is suppressed until approved;
-//!   Fast mode keeps the historical direct-suppression behavior. Retire is
-//!   never a delete — it flips the existing suppression mechanism
-//!   (`retire_affected` -> `suppress_memory`), so rows survive, the
-//!   operation is journaled, and the 24h labile reversal window applies.
+//! Blast Radius MCP tool — exact downstream reach over recorded lineage edges
+//! (`derived_from`, `backfill_candidate`, `evidence_of`), plus review-gated retirement.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,7 +65,7 @@ enum Action {
     Retire,
 }
 
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 
@@ -95,30 +76,23 @@ const RETIRE_NOTICE: &str = "Retire suppresses through the review-gated path (Me
     reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
 )]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    let args: Args = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
-        None => return Err("Missing arguments".to_string()),
-    };
-
+    let v = args.ok_or_else(|| "Missing arguments".to_string())?;
+    let args: Args = serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?;
     match args.action {
         Action::Report => report(storage, &args),
         Action::Retire => retire(storage, &args),
     }
 }
 
-fn report(storage: &Arc<Storage>, args: &Args) -> Result<Value, String> {
-    let trimmed_root = args
-        .root_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let trimmed_sha = args
-        .commit_sha
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+fn non_empty_str(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
 
-    let (root_id, resolved_via) = match (trimmed_root, trimmed_sha) {
+fn report(storage: &Arc<Storage>, args: &Args) -> Result<Value, String> {
+    let (root_id, resolved_via) = match (
+        non_empty_str(args.root_id.as_deref()),
+        non_empty_str(args.commit_sha.as_deref()),
+    ) {
         (Some(id), _) => (id.to_string(), "root_id".to_string()),
         (None, Some(sha)) => {
             let id = storage
@@ -129,15 +103,12 @@ fn report(storage: &Arc<Storage>, args: &Args) -> Result<Value, String> {
                 })?;
             (id, format!("commit_sha:{sha}"))
         }
-        (None, None) => {
-            return Err("provide root_id or commit_sha".to_string());
-        }
+        (None, None) => return Err("provide root_id or commit_sha".to_string()),
     };
 
     let blast = storage
         .blast_radius(&root_id, args.open_only)
         .map_err(|e| format!("blast radius failed: {e}"))?;
-
     let commit_sha = storage
         .get_node(&root_id)
         .ok()
@@ -165,36 +136,22 @@ fn report(storage: &Arc<Storage>, args: &Args) -> Result<Value, String> {
 }
 
 fn retire(storage: &Arc<Storage>, args: &Args) -> Result<Value, String> {
-    let ids = args.ids.clone().ok_or_else(|| {
+    let ids = args.ids.as_ref().ok_or_else(|| {
         "action='retire' requires 'ids' (memory ids, e.g. from a prior blast report)".to_string()
     })?;
     if ids.is_empty() {
         return Err("'ids' must not be empty".to_string());
     }
-    let reason = args
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .ok_or_else(|| "action='retire' requires 'reason'".to_string())?
-        .to_string();
+    let reason = non_empty_str(args.reason.as_deref())
+        .ok_or_else(|| "action='retire' requires 'reason'".to_string())?;
 
-    for id in &ids {
+    for id in ids {
         if uuid::Uuid::parse_str(id.trim()).is_err() {
             return Err(format!("Invalid memory ID format: {id}"));
         }
     }
 
-    // Gate discipline (#296 purge pattern): route EVERY id through the same
-    // pre-call review gate a direct `suppress` call hits, by name. The gate
-    // is tool-layer (`gate_pending_memory_mutation` in trace_recorder) and
-    // wraps this storage-level suppress path, so calling it per id here is
-    // the mirror of how standalone `purge` was wired. Ok(None) => proceed
-    // (Fast mode or not review-class); Ok(Some) => held behind a Memory PR,
-    // do NOT suppress; Err => fail closed.
     let mode = crate::trace_recorder::read_review_mode(storage);
-    let run_id = "blast_radius_retire";
-
     let mut results = Vec::with_capacity(ids.len());
     let mut to_execute = Vec::new();
     let mut held_ids = Vec::new();
@@ -202,7 +159,12 @@ fn retire(storage: &Arc<Storage>, args: &Args) -> Result<Value, String> {
     for id in ids.iter().map(|id| id.trim().to_string()) {
         let gate_args = Some(json!({"id": id, "reason": reason}));
         match crate::trace_recorder::gate_pending_memory_mutation(
-            storage, None, run_id, "suppress", &gate_args, mode,
+            storage,
+            None,
+            "blast_radius_retire",
+            "suppress",
+            &gate_args,
+            mode,
         ) {
             Ok(None) => to_execute.push(id),
             Ok(Some(held)) => {
@@ -222,8 +184,6 @@ fn retire(storage: &Arc<Storage>, args: &Args) -> Result<Value, String> {
                 }));
             }
             Err(error) => {
-                // Fail closed: a broken gate must never degrade into an
-                // ungated suppression.
                 held_ids.push(id.clone());
                 results.push(json!({
                     "id": id,
@@ -235,36 +195,29 @@ fn retire(storage: &Arc<Storage>, args: &Args) -> Result<Value, String> {
         }
     }
 
-    let executed = if to_execute.is_empty() {
-        Vec::new()
-    } else {
+    let mut executed_count = 0_usize;
+    if !to_execute.is_empty() {
         let refs: Vec<&str> = to_execute.iter().map(String::as_str).collect();
-        storage.retire_affected(&refs, &reason)
-    };
-
-    for outcome in executed {
-        if outcome.suppressed {
-            results.push(json!({
-                "id": outcome.id,
-                "outcome": "suppressed",
-                "requiresReview": false,
-                "suppressionCount": outcome.suppression_count,
-            }));
-        } else {
-            results.push(json!({
-                "id": outcome.id,
-                "outcome": "failed",
-                "requiresReview": false,
-                "suppressionCount": outcome.suppression_count,
-                "error": outcome.error,
-            }));
+        for outcome in storage.retire_affected(&refs, reason) {
+            if outcome.suppressed {
+                executed_count += 1;
+                results.push(json!({
+                    "id": outcome.id,
+                    "outcome": "suppressed",
+                    "requiresReview": false,
+                    "suppressionCount": outcome.suppression_count,
+                }));
+            } else {
+                results.push(json!({
+                    "id": outcome.id,
+                    "outcome": "failed",
+                    "requiresReview": false,
+                    "suppressionCount": outcome.suppression_count,
+                    "error": outcome.error,
+                }));
+            }
         }
     }
-
-    let executed_count = results
-        .iter()
-        .filter(|r| r["outcome"] == json!("suppressed"))
-        .count();
 
     Ok(json!({
         "tool": "blast_radius",

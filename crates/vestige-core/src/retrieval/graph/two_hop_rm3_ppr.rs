@@ -1,15 +1,4 @@
-//! Deterministic Two-Hop RM3 Bridge Extractor & Lexical-Anchored Weighted RRF /
-//! Local Kemenization for Multi-Session Reasoning and multi-turn conversational Multi-Hop.
-//!
-//! Grounded in:
-//! - Lavrenko & Croft (SIGIR 2001) RM1 & Abdul-Jaleel et al. (TREC 2004) RM3,
-//! - Swanson (1986) / Smalheiser & Swanson (1998) ABC bridge discovery,
-//! - Gutiérrez et al. (NeurIPS 2024) HippoRAG PPR adapted to zero-LLM PPMI/WordNet graphs,
-//! - Cormack et al. (SIGIR 2009) RRF + Dwork et al. (WWW 2001) Local Kemenization.
-//!
-//! Zero-regression shield: when `full_lexical_coverage` is true (`top0_mask == q_full_mask`),
-//! lexical weight strictly exceeds the sum of all auxiliary weights, making lexical rank-1
-//! a mathematically guaranteed Condorcet winner.
+//! Deterministic Two-Hop RM3 Bridge Extractor & Lexical-Anchored Weighted RRF / Local Kemenization for Multi-Session Reasoning and multi-turn conversational Multi-Hop.
 
 use std::collections::BTreeMap;
 
@@ -18,12 +7,7 @@ use crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE;
 /// Canonical RRF smoothing constant `k = 60` (Cormack et al. 2009).
 const RRF_K: u64 = 60;
 
-/// Lexical-Anchored Weighted RRF followed by a single pass of Weighted Local Kemenization
-/// over candidate pool `pool` (`|pool| <= 24`).
-///
-/// Zero-regression theorem: when `full_lexical_coverage` is true, `w_lex` is set to
-/// `sum(aux_weights) + 1`, guaranteeing that `lex_rank[0]` is a strict weighted Condorcet
-/// winner and can never be displaced by auxiliary rankers.
+/// Lexical-Anchored Weighted RRF followed by a single pass of Weighted Local Kemenization over candidate pool `pool` (`|pool| <= 24`).
 pub(in crate::retrieval) fn lexical_anchored_rrf_kemeny_q16(
     pool: &[usize],
     lex_rank: &[usize],

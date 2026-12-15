@@ -5,12 +5,7 @@ use crate::retrieval::*;
 /// Share of slot 1's scene score a primacy-testimony challenger must keep.
 pub(in crate::retrieval) const C2_TESTIMONY_RATIO: f32 = 0.5;
 
-/// Primacy testimony seat (first testimony: the account a witness gives first, before the
-/// conversation drifts, is the one entered in the record). A same-role top-5 turn, from any
-/// user/assistant session, that sits in the first half of slot 1's own session depth (its
-/// session position x2 < slot 1's position), states in declarative position at least the query
-/// IC slot 1 states, and keeps >= 50% of slot 1's scene score, takes slot 1 (first in list
-/// order wins). Top-5 membership never changes. Runs before RSB. Skipped in named sessions.
+/// Primacy testimony seat (first testimony: the account a witness gives first, before the conversation drifts, is the one entered in the record).
 pub(in crate::retrieval) fn apply_c2_testimony_seat(
     ix: &Index,
     plan: &QueryPlan,
@@ -63,12 +58,7 @@ pub(in crate::retrieval) fn apply_c2_testimony_seat(
 /// Share of slot 1's scene score a cross-session earlier witness must keep.
 pub(in crate::retrieval) const C2_XWITNESS_RATIO: f32 = 0.7;
 
-/// Earlier-witness seat across sessions (the deposition taken closest to the start of a
-/// proceeding outranks a later restatement elsewhere). Not for temporal questions. When slot 1
-/// is a user turn, a user turn from a different user/assistant session in the top 5 that sits
-/// strictly earlier in its own session than slot 1 sits in slot 1's, keeps slot 1's digit form,
-/// attests at least one query group, and holds >= 70% of slot 1's scene score takes slot 1.
-/// Top-5 membership never changes. Runs before RSB, after the primacy testimony seat.
+/// Earlier-witness seat across sessions (the deposition taken closest to the start of a proceeding outranks a later restatement elsewhere).
 pub(in crate::retrieval) fn apply_c2_cross_witness_seat(
     ix: &Index,
     plan: &QueryPlan,
@@ -115,16 +105,7 @@ pub(in crate::retrieval) const C2_REALLOC_RATIO: f32 = 0.5;
 /// Challenger must hold at least this share of the victim assistant's scene score.
 pub(in crate::retrieval) const C2_UNIQUE_GROUP_RATIO: f32 = 0.5;
 
-/// Same-session pool-fill reallocation: a user source that attests a strict superset
-/// of an assistant restatement's query groups takes that assistant's top-5 seat.
-/// Mined from the 51 LME Turn@5 misses at 877804cf, where gold often sat in the
-/// already-chosen session but lost its seat to a same-session assistant (session
-/// cap / greedy scene order). Distinct from ReplySource (slot-1 only, previous
-/// user already in the top 5) and from C2 coverage-margin (slot-1, top-5 membership
-/// unchanged, same speaker). Top-5 membership may change; the evicted assistant
-/// is pushed behind the top 5. One swap. Skips named-speaker sessions. Runs
-/// before RSB. Not used on assistant-attribution or event-sequence queries
-/// (caller).
+/// Same-session pool-fill reallocation: a user source that attests a strict superset of an assistant restatement's query groups takes that assistant's top-5 seat.
 pub(in crate::retrieval) fn apply_c2_source_superset_realloc(
     ix: &Index,
     plan: &QueryPlan,
@@ -241,17 +222,7 @@ pub(in crate::retrieval) fn apply_c2_source_superset_realloc(
     true
 }
 
-/// Same-session unique-group realloc. A user turn already in the retrieved
-/// window that attests a query group none of the already-seated same-session
-/// top-5 turns attest takes a same-session assistant's top-5 seat, provided it
-/// holds >= 50% of that assistant's scene score and the swap does not drop a
-/// query group the remaining top 5 (plus the challenger) would otherwise lose.
-/// The evicted assistant stays in the window (pushed behind top 5). Challengers
-/// outside the current k-list are ignored, so top-k membership does not change.
-/// Complementary to source-superset realloc: the challenger need not be a
-/// superset of the assistant, only uniquely attest something the session's
-/// current representatives missed. Named-speaker sessions are skipped. One swap.
-/// Runs after source-superset realloc, before RSB.
+/// Same-session unique-group realloc.
 pub(in crate::retrieval) fn apply_c2_unique_group_realloc(
     ix: &Index,
     plan: &QueryPlan,
@@ -310,8 +281,7 @@ pub(in crate::retrieval) fn apply_c2_unique_group_realloc(
             if top5.contains(&ti) {
                 continue;
             }
-            // Already in the retrieved window (slots 6..k). Outside-list turns
-            // would grow the window or drop the evicted assistant from top-k.
+            // Already in the retrieved window (slots 6..k).
             if !list.contains(&ti) {
                 continue;
             }
@@ -342,8 +312,7 @@ pub(in crate::retrieval) fn apply_c2_unique_group_realloc(
                     continue;
                 }
                 let w_hit = c2_turn_groups(ix, plan, ng, wi);
-                // Do not evict an assistant that uniquely attests a group the
-                // remaining top 5 plus the challenger would lose.
+                // Do not evict an assistant that uniquely attests a group the remaining top 5 plus the challenger would lose.
                 let mut remain = hit.clone();
                 for &oi in top5 {
                     if oi == wi {

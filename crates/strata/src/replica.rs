@@ -1,14 +1,4 @@
-//! Replica of one remote writer's segment chain.
-//!
-//! A replica pins the writer's verifying key and never mints or reads a
-//! signing seed. `strata.key` in the replica directory is a hard error: the
-//! file is not opened. Frames are admitted only when `payload_blake3`
-//! recomputes and `prev_frame_hash` extends the replica tail. A trailer is
-//! admitted only when the pinned key verifies `signature_message`.
-//!
-//! The commit of an accepted frame follows the log's protocol: write, sync,
-//! read back, then advance `head.state`. A frame that fails its checks is
-//! refused before any byte of it is written.
+//! Replica of a remote writer's segment chain verified under a pinned public key.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -23,15 +13,14 @@ use crate::format::{
 };
 use crate::lockfile::DirLock;
 use crate::log::{
-    self, SeqAck, TailStop, list_segments, parse_header, scan_frames, write_head_state,
+    self, ScanState, SeqAck, TailStop, list_segments, parse_header, scan_frames, scan_frames_with,
+    segment_filename, write_head_state,
 };
 use crate::sync::{self, SyncPurpose};
 
 const WRITER_PUB: &str = "writer.pub";
 const KEY_FILE: &str = "strata.key";
 
-/// One bounded extension pass: frames added, the last acknowledged
-/// `(seq, hash)` if any frame landed, and whether the replica caught up.
 type ExtendStep = (u64, Option<(u64, [u8; 32])>, bool);
 
 /// One writer's chain, verified under a pinned public key.
@@ -42,11 +31,7 @@ pub struct ReplicaLog {
 }
 
 impl ReplicaLog {
-    /// Open a replica directory, creating it if needed.
-    ///
-    /// `writer_verifying_key` is the key the grant pinned. It is recorded in
-    /// `writer.pub`. This function does not call the log's key minting path
-    /// and does not read `strata.key`.
+    /// Open a replica directory, creating it if needed and pinning `writer_verifying_key`.
     pub fn open(
         dir: impl AsRef<Path>,
         writer_verifying_key: VerifyingKey,
@@ -65,7 +50,7 @@ impl ReplicaLog {
         Ok(replica)
     }
 
-    /// The pinned verifying key. This is not a signing key.
+    /// The pinned verifying key.
     pub fn verifying_key(&self) -> VerifyingKey {
         self.verifying
     }
@@ -75,7 +60,7 @@ impl ReplicaLog {
         &self.dir
     }
 
-    /// Highest acked frame seq, from `head.state`. Missing means 0.
+    /// Highest acked frame seq from `head.state` (0 if missing).
     pub fn last_acked_seq(&self) -> Result<u64, StrataError> {
         Ok(log::read_head_state(&self.dir)?.unwrap_or(0))
     }
@@ -85,8 +70,7 @@ impl ReplicaLog {
         read_frames_in(&self.dir, &self.verifying)
     }
 
-    /// Start a segment with the peer's header. The header is synced before
-    /// any frame is accepted into it.
+    /// Start a segment with the peer's header.
     pub fn begin_segment(&mut self, header: &SegmentHeader) -> Result<(), StrataError> {
         if header.magic != SEGMENT_MAGIC || header.version != SEGMENT_VERSION {
             return Err(StrataError::Corrupt(
@@ -113,7 +97,6 @@ impl ReplicaLog {
         }
         let no = u32::try_from(segs.len())
             .map_err(|_| StrataError::Corrupt("replica segment index exceeds u32".into()))?;
-        let path = self.dir.join(segment_filename(no, &header.segment_id));
         let wire = borsh::to_vec(header).map_err(|err| {
             StrataError::Corrupt(format!("replica header does not serialize: {err}"))
         })?;
@@ -122,14 +105,14 @@ impl ReplicaLog {
                 "replica header is not the fixed wire size".into(),
             ));
         }
-        durable_create(&path, &self.dir, &wire)?;
-        Ok(())
+        durable_create(
+            &self.dir.join(segment_filename(no, &header.segment_id)),
+            &self.dir,
+            &wire,
+        )
     }
 
-    /// Append one frame that already carries its chain link and payload hash.
-    ///
-    /// A bad link or a bad payload hash returns an error and leaves the
-    /// segment file the length it had before the call.
+    /// Append one verified frame extending the active unsealed segment tail.
     pub fn append_frame(&mut self, frame: &Frame) -> Result<SeqAck, StrataError> {
         if frame.payload_blake3 != payload_blake3(frame.kind, &frame.payload) {
             return Err(StrataError::Corrupt(
@@ -137,7 +120,10 @@ impl ReplicaLog {
             ));
         }
         let (path, bytes) = self.active_unsealed()?;
-        let (_stop, state) = scan_frames(&bytes, header_hash_of(&bytes)?);
+        let header = parse_header(&bytes).ok_or_else(|| {
+            StrataError::Corrupt("replica active segment header does not decode".into())
+        })?;
+        let (_, state) = scan_frames(&bytes, format::header_hash(&header));
         if frame.prev_frame_hash != state.last_frame_hash {
             return Err(StrataError::Corrupt(
                 "replica refused a frame whose prev_frame_hash does not extend the tail".into(),
@@ -146,9 +132,8 @@ impl ReplicaLog {
         let wire = borsh::to_vec(frame).map_err(|err| {
             StrataError::Corrupt(format!("replica frame does not serialize: {err}"))
         })?;
-        let offset = bytes.len() as u64;
         let before = bytes.len() as u64;
-        if let Err(err) = extend_file(&path, offset, &wire) {
+        if let Err(err) = extend_file(&path, before, &wire) {
             let _ = truncate_to(&path, before);
             return Err(err);
         }
@@ -160,38 +145,16 @@ impl ReplicaLog {
         })
     }
 
-    /// Append a trailer. A bad signature or a bad merkle root is refused
-    /// before the trailer bytes are written.
+    /// Append a verified signed trailer to the active segment.
     pub fn append_trailer(&mut self, trailer: &SegmentTrailer) -> Result<(), StrataError> {
         let (path, bytes) = self.active_unsealed()?;
         let header = parse_header(&bytes).ok_or_else(|| {
             StrataError::Corrupt("replica active segment header does not decode".into())
         })?;
-        let (_stop, state) = scan_frames(&bytes, format::header_hash(&header));
-        if trailer.frame_count != state.frame_count {
-            return Err(StrataError::Corrupt(
-                "replica refused a trailer whose frame_count does not match".into(),
-            ));
-        }
-        let root = format::merkle_root(&state.leaves);
-        if trailer.merkle_root != root {
-            return Err(StrataError::Corrupt(
-                "replica refused a trailer whose merkle root does not match".into(),
-            ));
-        }
-        let msg = format::signature_message(
-            &header.segment_id,
-            &header.prev_segment_hash,
-            &trailer.merkle_root,
-        );
-        let signature = Signature::from_slice(&trailer.signature).map_err(|_| {
-            StrataError::Corrupt("replica refused a trailer with a malformed signature".into())
+        let (_, state) = scan_frames(&bytes, format::header_hash(&header));
+        check_trailer(trailer, &state, &header, &self.verifying).map_err(|reason| {
+            StrataError::Corrupt(format!("replica refused a trailer: {reason}"))
         })?;
-        if self.verifying.verify(&msg, &signature).is_err() {
-            return Err(StrataError::Corrupt(
-                "replica refused a trailer whose signature does not verify".into(),
-            ));
-        }
         let wire = borsh::to_vec(trailer).map_err(|err| {
             StrataError::Corrupt(format!("replica trailer does not serialize: {err}"))
         })?;
@@ -208,88 +171,74 @@ impl ReplicaLog {
         Ok(())
     }
 
-    /// Verify `bytes` as one segment, then write those exact bytes.
-    ///
-    /// A bad link, payload hash, or trailer signature returns before the
-    /// segment file is created.
+    /// Verify `bytes` as a complete segment and persist it byte-for-byte.
     pub fn ingest_segment(&mut self, bytes: &[u8]) -> Result<u64, StrataError> {
         let header = parse_header(bytes).ok_or_else(|| {
             StrataError::Corrupt("replica refused a segment whose header does not decode".into())
         })?;
         let (stop, state) = scan_frames(bytes, format::header_hash(&header));
-        let frame_count = match &stop {
-            TailStop::Clean => state.frame_count,
+        match &stop {
+            TailStop::Clean => {}
             TailStop::Trailer { trailer, .. } => {
-                if let Err(reason) = check_trailer(trailer, &state, &header, &self.verifying) {
-                    return Err(StrataError::Corrupt(format!(
-                        "replica refused a segment trailer: {reason}"
-                    )));
-                }
-                state.frame_count
+                check_trailer(trailer, &state, &header, &self.verifying).map_err(|reason| {
+                    StrataError::Corrupt(format!("replica refused a segment trailer: {reason}"))
+                })?;
             }
             TailStop::Torn { reason, .. } => {
                 return Err(StrataError::Corrupt(format!(
                     "replica refused a damaged segment: {reason}"
                 )));
             }
-        };
+        }
         let segs = list_segments(&self.dir).unwrap_or_default();
         let expected_prev = match segs.last() {
             None => GENESIS_PREV_SEGMENT_HASH,
-            Some((_, path)) => format::hash_slice(&fs::read(path)?),
+            Some((_, path)) => {
+                let existing = fs::read(path)?;
+                if !matches!(stop_of(&existing), TailStop::Trailer { .. }) {
+                    return Err(StrataError::Corrupt(
+                        "replica refused a segment while the active tail is unsealed".into(),
+                    ));
+                }
+                format::hash_slice(&existing)
+            }
         };
         if header.prev_segment_hash != expected_prev {
             return Err(StrataError::Corrupt(
                 "replica refused a segment that does not extend the chain".into(),
             ));
         }
-        if segs.last().is_some_and(|(_, path)| {
-            fs::read(path)
-                .is_ok_and(|existing| !matches!(stop_of(&existing), TailStop::Trailer { .. }))
-        }) {
-            return Err(StrataError::Corrupt(
-                "replica refused a segment while the active tail is unsealed".into(),
-            ));
-        }
         let no = u32::try_from(segs.len())
             .map_err(|_| StrataError::Corrupt("replica segment index exceeds u32".into()))?;
         let path = self.dir.join(segment_filename(no, &header.segment_id));
         durable_create(&path, &self.dir, bytes)?;
-        let acked = self.last_acked_seq()? + frame_count;
+        let acked = self.last_acked_seq()? + state.frame_count;
         if let Err(err) = write_head_state(&self.dir, acked) {
             let _ = fs::remove_file(&path);
             return Err(err.into());
         }
-        Ok(frame_count)
+        Ok(state.frame_count)
     }
 
     fn active_unsealed(&self) -> Result<(PathBuf, Vec<u8>), StrataError> {
-        let segs = list_segments(&self.dir)?;
-        let Some((_, path)) = segs.into_iter().next_back() else {
+        let Some((_, path)) = list_segments(&self.dir)?.into_iter().next_back() else {
             return Err(StrataError::Corrupt(
                 "replica has no segment to append to".into(),
             ));
         };
         let bytes = fs::read(&path)?;
-        if matches!(stop_of(&bytes), TailStop::Trailer { .. }) {
-            return Err(StrataError::Corrupt(
+        match stop_of(&bytes) {
+            TailStop::Trailer { .. } => Err(StrataError::Corrupt(
                 "replica active segment is sealed; begin a new segment first".into(),
-            ));
-        }
-        if matches!(stop_of(&bytes), TailStop::Torn { .. }) {
-            return Err(StrataError::Corrupt(
+            )),
+            TailStop::Torn { .. } => Err(StrataError::Corrupt(
                 "replica active segment is damaged".into(),
-            ));
+            )),
+            TailStop::Clean => Ok((path, bytes)),
         }
-        Ok((path, bytes))
     }
 
     /// Bring this replica up to the segment files in `src`.
-    ///
-    /// New segments are stored byte-for-byte. An unsealed tail that grew is
-    /// extended one frame at a time, then sealed when the source file has a
-    /// trailer. A source that is not an extension of the replica is reported
-    /// as equivocation and no further segment is written.
     pub fn sync_from_dir(&mut self, src: &Path) -> Result<(), StrataError> {
         let sources = seg_files(src)?;
         let locals = list_segments(&self.dir).unwrap_or_default();
@@ -312,7 +261,7 @@ impl ReplicaLog {
             let last = index + 1 == locals.len();
             let unsealed = !matches!(stop_of(&local), TailStop::Trailer { .. });
             if last && unsealed && incoming.starts_with(&local) {
-                self.extend_unsealed(&incoming)?;
+                let _ = self.extend_budget(&incoming, u64::MAX)?;
                 continue;
             }
             return Err(StrataError::Corrupt(
@@ -320,59 +269,12 @@ impl ReplicaLog {
             ));
         }
         for source in sources.iter().skip(locals.len()) {
-            let bytes = fs::read(source)?;
-            self.ingest_segment(&bytes)?;
-        }
-        Ok(())
-    }
-
-    fn extend_unsealed(&mut self, incoming: &[u8]) -> Result<(), StrataError> {
-        let header = parse_header(incoming).ok_or_else(|| {
-            StrataError::Corrupt("replica extension header does not decode".into())
-        })?;
-        let (stop, state) = scan_frames(incoming, format::header_hash(&header));
-        if matches!(stop, TailStop::Torn { .. }) {
-            return Err(StrataError::Corrupt(
-                "replica refused a damaged extension".into(),
-            ));
-        }
-        let locals = list_segments(&self.dir).unwrap_or_default();
-        let have = match locals.last() {
-            Some((_, path)) => {
-                let old = fs::read(path)?;
-                let old_header = parse_header(&old).ok_or_else(|| {
-                    StrataError::Corrupt("replica tail header does not decode".into())
-                })?;
-                scan_frames(&old, format::header_hash(&old_header))
-                    .1
-                    .frame_count
-            }
-            None => 0,
-        };
-        let mut off = HEADER_WIRE_SIZE;
-        let mut index = 0u64;
-        while off < state.end_offset {
-            let (frame, used) =
-                format::parse_frame(incoming.get(off..).unwrap_or(&[])).map_err(|err| {
-                    StrataError::Corrupt(format!("replica extension frame does not decode: {err}"))
-                })?;
-            if index >= have {
-                self.append_frame(&frame)?;
-            }
-            index += 1;
-            off += used;
-        }
-        if let TailStop::Trailer { trailer, .. } = stop {
-            self.append_trailer(&trailer)?;
+            self.ingest_segment(&fs::read(source)?)?;
         }
         Ok(())
     }
 
     /// Copy at most `max_new_frames` frames from `src`.
-    ///
-    /// Each appended frame is durable before this returns its seq. A kill
-    /// after the returned ack leaves that frame on disk and leaves every
-    /// later frame unwritten. A trailer is written only after its frames.
     pub fn sync_frames(
         &mut self,
         src: &Path,
@@ -451,7 +353,10 @@ impl ReplicaLog {
         let header = parse_header(incoming).ok_or_else(|| {
             StrataError::Corrupt("replica extension header does not decode".into())
         })?;
-        let (stop, state) = scan_frames(incoming, format::header_hash(&header));
+        let mut incoming_frames = Vec::new();
+        let (stop, _) = scan_frames_with(incoming, format::header_hash(&header), |frame, _| {
+            incoming_frames.push(frame);
+        });
         if matches!(stop, TailStop::Torn { .. }) {
             return Err(StrataError::Corrupt(
                 "replica refused a damaged extension".into(),
@@ -470,32 +375,25 @@ impl ReplicaLog {
             }
             None => 0,
         };
-        let mut off = HEADER_WIRE_SIZE;
-        let mut index = 0u64;
+        let skip = usize::try_from(have).unwrap_or(usize::MAX);
         let mut added = 0u64;
         let mut last = None;
-        while off < state.end_offset {
-            let (frame, used) =
-                format::parse_frame(incoming.get(off..).unwrap_or(&[])).map_err(|err| {
-                    StrataError::Corrupt(format!("replica extension frame does not decode: {err}"))
-                })?;
-            if index >= have {
-                if added >= budget {
-                    return Ok((added, last, false));
-                }
-                let ack = self.append_frame(&frame)?;
-                last = Some((ack.seq, ack.frame_hash));
-                added += 1;
+        for frame in incoming_frames.into_iter().skip(skip) {
+            if added >= budget {
+                return Ok((added, last, false));
             }
-            index += 1;
-            off += used;
+            let ack = self.append_frame(&frame)?;
+            last = Some((ack.seq, ack.frame_hash));
+            added += 1;
         }
         if let TailStop::Trailer { trailer, .. } = stop {
-            let locals = list_segments(&self.dir).unwrap_or_default();
-            let sealed = locals.last().is_some_and(|(_, path)| {
-                fs::read(path)
-                    .is_ok_and(|bytes| matches!(stop_of(&bytes), TailStop::Trailer { .. }))
-            });
+            let sealed = list_segments(&self.dir)
+                .unwrap_or_default()
+                .last()
+                .is_some_and(|(_, path)| {
+                    fs::read(path)
+                        .is_ok_and(|bytes| matches!(stop_of(&bytes), TailStop::Trailer { .. }))
+                });
             if !sealed {
                 self.append_trailer(&trailer)?;
             }
@@ -508,8 +406,8 @@ impl ReplicaLog {
         if locals.len() != sources.len() {
             return Ok(false);
         }
-        for (local, source) in locals.iter().zip(sources.iter()) {
-            if fs::read(&local.1)? != fs::read(source)? {
+        for ((_, local_path), source) in locals.iter().zip(sources) {
+            if fs::read(local_path)? != fs::read(source)? {
                 return Ok(false);
             }
         }
@@ -520,11 +418,8 @@ impl ReplicaLog {
 /// One paced replica step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaStep {
-    /// Frames made durable by this call.
     pub frames_added: u64,
-    /// Last frame this call acked, when it appended at least one.
     pub last_ack: Option<(u64, [u8; 32])>,
-    /// The replica's segment bytes match `src`.
     pub caught_up: bool,
 }
 
@@ -555,16 +450,9 @@ fn stop_of(bytes: &[u8]) -> TailStop {
     }
 }
 
-fn header_hash_of(bytes: &[u8]) -> Result<[u8; 32], StrataError> {
-    let header = parse_header(bytes).ok_or_else(|| {
-        StrataError::Corrupt("replica active segment header does not decode".into())
-    })?;
-    Ok(format::header_hash(&header))
-}
-
 fn check_trailer(
     trailer: &SegmentTrailer,
-    state: &log::ScanState,
+    state: &ScanState,
     header: &SegmentHeader,
     key: &VerifyingKey,
 ) -> Result<(), String> {
@@ -574,8 +462,7 @@ fn check_trailer(
             trailer.frame_count, state.frame_count
         ));
     }
-    let root = format::merkle_root(&state.leaves);
-    if trailer.merkle_root != root {
+    if trailer.merkle_root != format::merkle_root(&state.leaves) {
         return Err("merkle root mismatch".into());
     }
     let msg = format::signature_message(
@@ -590,9 +477,8 @@ fn check_trailer(
 }
 
 fn frames_on_disk(dir: &Path, key: &VerifyingKey) -> Result<u64, StrataError> {
-    let segs = list_segments(dir).unwrap_or_default();
     let mut total = 0u64;
-    for (_, path) in segs {
+    for (_, path) in list_segments(dir).unwrap_or_default() {
         let bytes = fs::read(path)?;
         let header = parse_header(&bytes)
             .ok_or_else(|| StrataError::Corrupt("replica segment header does not decode".into()))?;
@@ -619,6 +505,7 @@ fn read_frames_in(dir: &Path, key: &VerifyingKey) -> Result<Vec<FrameRecord>, St
     let acked = log::read_head_state(dir)?.unwrap_or(0);
     let mut out = Vec::new();
     let mut prev_file_hash = GENESIS_PREV_SEGMENT_HASH;
+    let mut seg_frames = Vec::new();
     for (idx, (_, path)) in segs.iter().enumerate() {
         let bytes = fs::read(path)?;
         let header = parse_header(&bytes)
@@ -628,13 +515,16 @@ fn read_frames_in(dir: &Path, key: &VerifyingKey) -> Result<Vec<FrameRecord>, St
                 "replica segment prev_segment_hash does not match the previous file".into(),
             ));
         }
-        let (stop, state) = scan_frames(&bytes, format::header_hash(&header));
+        seg_frames.clear();
+        let (stop, state) =
+            scan_frames_with(&bytes, format::header_hash(&header), |frame, hashed| {
+                seg_frames.push((frame, hashed));
+            });
         let last = idx + 1 == segs.len();
         match &stop {
             TailStop::Trailer { trailer, .. } => {
-                if let Err(reason) = check_trailer(trailer, &state, &header, key) {
-                    return Err(StrataError::Corrupt(format!("replica trailer: {reason}")));
-                }
+                check_trailer(trailer, &state, &header, key)
+                    .map_err(|reason| StrataError::Corrupt(format!("replica trailer: {reason}")))?;
             }
             TailStop::Clean if last => {}
             TailStop::Clean => {
@@ -648,15 +538,8 @@ fn read_frames_in(dir: &Path, key: &VerifyingKey) -> Result<Vec<FrameRecord>, St
                 )));
             }
         }
-        // Re-walk frames for the records. scan_frames already proved them.
-        let mut off = HEADER_WIRE_SIZE;
-        for _ in 0..state.frame_count {
-            let (frame, used) =
-                format::parse_frame(bytes.get(off..).unwrap_or(&[])).map_err(|err| {
-                    StrataError::Corrupt(format!("replica frame reread failed: {err}"))
-                })?;
+        for (frame, frame_hash) in seg_frames.drain(..) {
             let seq = out.len() as u64 + 1;
-            let hashed = frame_hash(&frame);
             if acked == 0 || seq <= acked {
                 out.push(FrameRecord {
                     seq,
@@ -664,10 +547,9 @@ fn read_frames_in(dir: &Path, key: &VerifyingKey) -> Result<Vec<FrameRecord>, St
                     payload: frame.payload,
                     payload_blake3: frame.payload_blake3,
                     prev_frame_hash: frame.prev_frame_hash,
-                    frame_hash: hashed,
+                    frame_hash,
                 });
             }
-            off += used;
         }
         prev_file_hash = format::hash_slice(&bytes);
     }
@@ -710,8 +592,7 @@ fn pin_writer_key(dir: &Path, key: &VerifyingKey) -> Result<(), StrataError> {
     let path = dir.join(WRITER_PUB);
     let bytes = key.to_bytes();
     if path.exists() {
-        let existing = fs::read(&path)?;
-        if existing.as_slice() != bytes {
+        if fs::read(&path)?.as_slice() != bytes {
             return Err(StrataError::Corrupt(
                 "replica writer.pub does not match the pinned verifying key".into(),
             ));
@@ -721,22 +602,12 @@ fn pin_writer_key(dir: &Path, key: &VerifyingKey) -> Result<(), StrataError> {
     durable_create(&path, dir, &bytes)
 }
 
-fn segment_filename(no: u32, id: &[u8; 16]) -> String {
-    use std::fmt::Write;
-    let mut hex = String::with_capacity(id.len() * 2);
-    for byte in id {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    format!("{no:08}-{hex}.seg")
-}
-
 fn durable_create(path: &Path, dir: &Path, bytes: &[u8]) -> Result<(), StrataError> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     sync::sync_file(&file, SyncPurpose::Segment)?;
     sync::sync_dir(dir)?;
-    let read_back = fs::read(path)?;
-    if read_back.as_slice() != bytes {
+    if fs::read(path)?.as_slice() != bytes {
         let _ = fs::remove_file(path);
         return Err(StrataError::Corrupt(
             "replica write did not read back".into(),
@@ -747,8 +618,7 @@ fn durable_create(path: &Path, dir: &Path, bytes: &[u8]) -> Result<(), StrataErr
 
 fn extend_file(path: &Path, offset: u64, bytes: &[u8]) -> Result<(), StrataError> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let end = file.seek(SeekFrom::End(0))?;
-    if end != offset {
+    if file.seek(SeekFrom::End(0))? != offset {
         return Err(StrataError::Corrupt(
             "replica append offset is not the end of the segment".into(),
         ));

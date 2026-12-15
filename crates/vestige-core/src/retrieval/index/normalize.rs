@@ -6,11 +6,7 @@ pub(in crate::retrieval) fn stem_term(s: &str) -> String {
     format!("\u{1}stem:{s}")
 }
 
-/// Object tokens of a personal constraint. The marker is not enough; the thing
-/// constrained has to be in the index or a later question cannot hit it.
-/// Parse both compact `key:value` tokens and structured `Key: Value` clauses
-/// (excluding URL schemes `http:`/`https:` and `[BLIP caption]`), emitting exact
-/// `(slot_key, slot_value)` pairs so typed attributes affect ranking and supersession.
+/// Object tokens of a personal constraint.
 pub(in crate::retrieval) fn typed_slot_tokens(text: &str) -> Vec<(String, String)> {
     // URI schemes are protocol structure, not a topical vocabulary.
     const SKIP_KEYS: &[&str] = &["http", "https", "mailto", "file"];
@@ -71,9 +67,7 @@ pub(in crate::retrieval) fn typed_slot_tokens(text: &str) -> Vec<(String, String
     out
 }
 
-/// Pure byte-exact technical handle extractor for Retroactive Salience Backfill (RSB):
-/// URLs, emails, commit SHAs (7..=40 hex with >=1 alpha + >=1 digit), issue refs (`PROJ-123`),
-/// version tags (`v1.2.3`), and file paths (`dir/file.ext`). Zero word similarity.
+/// Pure byte-exact technical handle extractor for Retroactive Salience Backfill (RSB): URLs, emails, commit SHAs (7..=40 hex with >=1 alpha + >=1 digit), issue refs (`PROJ-123`), version tags (`v1.2.3`), and file paths (`dir/file.ext`).
 pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = DetHashSet::default();
@@ -189,7 +183,6 @@ pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<S
 }
 
 /// Technical-handle term ids (`\u{1}h:…`) are linked only by backward RSB edges.
-/// Undirected PPR must not reactivate them, or a later zero-overlap session is pulled forward.
 pub(in crate::retrieval) fn is_technical_handle(vocab: &Vocab, id: u32) -> bool {
     vocab
         .names
@@ -197,8 +190,7 @@ pub(in crate::retrieval) fn is_technical_handle(vocab: &Vocab, id: u32) -> bool 
         .is_some_and(|name| name.starts_with("\u{1}h:"))
 }
 
-/// Episode prefix before `_s{digits}` when sub-sessions belong to one contiguous batch,
-/// else empty string (never inspects benchmark labels).
+/// Episode prefix before `_s{digits}` when sub-sessions belong to one contiguous batch, else empty string (never inspects benchmark labels).
 pub(in crate::retrieval) fn session_episode_key<'a>(session_id: &'a str, date: &'a str) -> String {
     if let Some((prefix, suffix)) = session_id.rsplit_once("_s") {
         if !prefix.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
@@ -536,9 +528,7 @@ pub(in crate::retrieval) fn closed_locative(w: &str) -> bool {
     )
 }
 
-/// Split an ASCII lowercase compound word (`len >= 7`) into two WordNet-attested
-/// content words (`left`, `right`) of length >= 3 (e.g. `roadtrip -> ("road", "trip")`,
-/// `bookshelf -> ("book", "shelf")`), skipping regular derivational/inflectional endings.
+/// Split an ASCII lowercase compound word (`len >= 7`) into two WordNet-attested content words (`left`, `right`) of length >= 3 (e.g.
 /// hardcode-scan: closed-class (English derivational/inflectional suffixes only).
 pub(in crate::retrieval) fn split_wordnet_compound(w: &str) -> Option<(&str, &str)> {
     let bytes = w.as_bytes();
@@ -575,9 +565,7 @@ pub(in crate::retrieval) fn split_wordnet_compound(w: &str) -> Option<(&str, &st
     best.map(|(l, r, _)| (l, r))
 }
 
-/// Deterministic English derivational stem normalization (`-tion/-sion/-ment/-ical/-al/-ity/-ness/-ive/-ous`)
-/// verified strictly against Princeton WordNet 3.1 (`wordnet::senses`), returning
-/// attested base lemmas (e.g. `educational -> ["education", "educate"]`).
+/// Deterministic English derivational stem normalization (`-tion/-sion/-ment/-ical/-al/-ity/-ness/-ive/-ous`) verified strictly against Princeton WordNet 3.1 (`wordnet::senses`), returning attested base lemmas (e.g.
 /// hardcode-scan: closed-class (English derivational morphology suffixes only).
 pub(in crate::retrieval) fn derivational_base_stems(w: &str) -> Vec<String> {
     let bytes = w.as_bytes();
@@ -629,9 +617,7 @@ pub(in crate::retrieval) fn derivational_base_stems(w: &str) -> Vec<String> {
     out
 }
 
-/// True when two lowercase ASCII words differ by at most 1 single-character edit
-/// (insertion, deletion, substitution, or adjacent transposition), used strictly
-/// to rescue OOV query typos (`df == 0`, `len >= 6`, e.g. `educaton <-> education`).
+/// True when two lowercase ASCII words differ by at most 1 single-character edit (insertion, deletion, substitution, or adjacent transposition), used strictly to rescue OOV query typos (`df == 0`, `len >= 6`, e.g. `educaton <-> education`).
 pub(in crate::retrieval) fn ascii_edit_dist_le_1(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();

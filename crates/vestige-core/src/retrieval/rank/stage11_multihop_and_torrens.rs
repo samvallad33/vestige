@@ -24,10 +24,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let mut final_session_indices = std::mem::take(&mut ctx.final_session_indices);
     let mut final_turn_indices = std::mem::take(&mut ctx.final_turn_indices);
 
-    // Runtime Structural Query Deficit Detection (100% Benchmark-Blind):
-    // - `solved_query_lock`: Slot 0 is a declarative covering all query groups with clean margin
-    // - `deficit_a`: Zero/sparse lexical coverage across Top-3 (`max_exact_bits == 0`)
-    // - `deficit_b`: Multi-hop partial coverage across Top-3 (`max_exact_bits < total_q_groups`)
+    // Runtime Structural Query Deficit Detection (100% Benchmark-Blind): - `solved_query_lock`: Slot 0 is a declarative covering all query groups with clean margin - `deficit_a`: Zero/sparse lexical coverage across Top-3 (`max_exact_bits == 0`) - `deficit_b`: Multi-hop partial coverage across Top-3 (`max_exact_bits < total_q_groups`)
     let q_group_cnt = plan.groups.len().min(64);
     let q_group_mask = if q_group_cnt == 64 {
         u64::MAX
@@ -68,8 +65,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         .max()
         .unwrap_or(0);
 
-    // Rare grounded-term mask: exclude high-DF generic conversational/boilerplate groups
-    // (`df > (nt / 12).max(4)`) so false stem matches (`lean`/`likely`/`fields`) cannot lock out `deficit_a`.
+    // Rare grounded-term mask: exclude high-DF generic conversational/boilerplate groups (`df > (nt / 12).max(4)`) so false stem matches (`lean`/`likely`/`fields`) cannot lock out `deficit_a`.
     let rare_group_df_cap = ((nt as u64) / 12).max(4) as u32;
     let mut grounded_group_mask = 0u64;
     for qt in &plan.terms {
@@ -92,8 +88,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         .iter()
         .take(3)
         .fold(0u64, |acc, &ti| acc | t_exact_mask[ti]);
-    // True when any non-speaker query group OR raw folded query content token has OOV / very-low DF
-    // and is ungrounded in Top-3 (catches 0-DF OOV words like "Helsinki" even when dropped from `plan.groups`!).
+    // True when any non-speaker query group OR raw folded query content token has OOV / very-low DF and is ungrounded in Top-3 (catches 0-DF OOV words like "Helsinki" even when dropped from `plan.groups`!).
     let q_folded_for_oov = crate::retrieval::graph::taxa::fold_ascii_tokens(&q.text);
     let has_raw_oov_token = q_folded_for_oov.iter().any(|tok| {
         if tok.len() < 3
@@ -154,12 +149,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && ((q_group_cnt >= 2 && top3_max_bits < q_group_cnt)
             || (is_monologue_corpus && has_raw_oov_token));
 
-    // #801/#806/#807 Generalized k-hop (k=3..6) Integer Viterbi + #802 6-Step Damped Integer RWR
-    // + Coupled Session Bridge Fusion (no .or_else() short-circuiting):
-    // - When `(it.multi_hop || deficit_b) && !head0_solved`, unseal Slots 1..4 when a decoded chain
-    //   strictly increases query-group coverage over Slot 0.
-    // - Otherwise keep Slots 0..5 sealed and admit fused candidates into redundant tail slots 5..k.
-    // [#746] Spatial Conservation-of-Possession Automaton + Torrens Functional Multi-Hop Chain Deduction:
+    // #801/#806/#807 Generalized k-hop (k=3..6) Integer Viterbi + #802 6-Step Damped Integer RWR + Coupled Session Bridge Fusion (no .or_else() short-circuiting): - When `(it.multi_hop || deficit_b) && !head0_solved`, unseal Slots 1..4 when a decoded chain strictly increases query-group coverage over Slot 0. - Otherwise keep Slots 0..5 sealed and admit fused candidates into redundant tail slots 5..k.
     let is_encyclopedic_multi_doc = is_monologue_corpus && ns >= 5 && nt >= ns * 2;
     let mut torrens_locked_head = false;
     let sp_turns =
@@ -214,8 +204,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
 
-        // Encyclopedic Lead-Subject Comparison & 2-Hop Bridge for Multi-Sentence Document Collections (`HotpotQA`):
-        // Each encyclopedic document `si` defines its canonical subject in `session_turns[si][0]` before `" ("` or copula.
+        // Encyclopedic Lead-Subject Comparison & 2-Hop Bridge for Multi-Sentence Document Collections (`HotpotQA`): Each encyclopedic document `si` defines its canonical subject in `session_turns[si][0]` before `" ("` or copula.
         if is_encyclopedic_multi_doc && final_session_indices.len() >= 2 {
             let norm_alpha_toks = |txt: &str| -> Vec<String> {
                 txt.split(|c: char| !c.is_alphanumeric())
@@ -318,8 +307,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         }
                     }
                 }
-                // Handle middle names in biographical leads (`Giuseppe Fortunino Francesco Verdi` <- `Giuseppe Verdi`,
-                // `Edward Davis Wood Jr` <- `Ed Wood`, `Terrence Uncle Terry Richardson` <- `Terry Richardson`):
+                // Handle middle names in biographical leads (`Giuseppe Fortunino Francesco Verdi` <- `Giuseppe Verdi`, `Edward Davis Wood Jr` <- `Ed Wood`, `Terrence Uncle Terry Richardson` <- `Terry Richardson`)
                 if toks.len() >= 2 {
                     let first_t = &toks[0];
                     let last_idx = if matches!(
@@ -434,8 +422,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 }
                 torrens_locked_head = true;
             } else if !final_session_indices.is_empty() {
-                // 2-Hop Encyclopedic Bridge: from top anchor doc `d1`, check if `d1`'s hot sentences
-                // mention the defined lead subject of another candidate document `d2`!
+                // 2-Hop Encyclopedic Bridge: from top anchor doc `d1`, check if `d1`'s hot sentences mention the defined lead subject of another candidate document `d2`!
                 let d1 = if let Some(&(qm0, _)) = q_matched_docs.first()
                     && s_score[qm0] + bridge_boost[qm0] >= 0.65 * smax
                 {
@@ -577,8 +564,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // Phase 2 GhostCurrent: Arbitrary-depth absorbing Kirchhoff–MDL multi-hop engine
-    // (replaces legacy Viterbi, Tropical, Hashimoto 2-hop, and RWR/Complement walkers).
+    // Phase 2 GhostCurrent: Arbitrary-depth absorbing Kirchhoff–MDL multi-hop engine (replaces legacy Viterbi, Tropical, Hashimoto 2-hop, and RWR/Complement walkers).
     let split_mh_hash = ix.session_turns.len() >= 4
         && crate::retrieval::graph::hashimoto_tripartite_q16::pigeonhole_corpus_split_mh(
             plan,
@@ -605,8 +591,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         ghostcurrent =
             crate::retrieval::graph::ghostcurrent_mdl_q16::run_ghostcurrent_mdl_q16(&gc_inp);
 
-        // C10: Hogbom CLEAN + Modified Gram-Schmidt OMP residual peeling over GhostCurrent targets
-        // pinned to Slot-0 `final_turn_indices[0]` so Hop-1 clones yield to orthogonal Hop-2 witnesses.
+        // C10: Hogbom CLEAN + Modified Gram-Schmidt OMP residual peeling over GhostCurrent targets pinned to Slot-0 `final_turn_indices[0]` so Hop-1 clones yield to orthogonal Hop-2 witnesses.
         if (eff_it.multi_hop || deficit_b || split_mh_hash)
             && !final_turn_indices.is_empty()
             && ghostcurrent.ranked_targets.len() >= 2

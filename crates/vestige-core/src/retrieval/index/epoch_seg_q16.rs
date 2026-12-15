@@ -1,10 +1,6 @@
 //! Unsupervised LCseg-PELT Epoch Segmentation & TDT First-Story Novelty Flux (`Q16.16`).
-//!
-//! Partitions multi-session streams into contiguous topical/chronological epochs purely from
-//! lexical-chain hiatus drops (Galley et al. LCseg), discrete Jensen-Shannon divergence, and
-//! streaming novelty flux (UMass TDT) using exact linear-time PELT change-point DP — without
-//! requiring session timestamps or any external models.
 
+use crate::retrieval::rank::hawkes::isqrt_u64;
 use crate::retrieval::*;
 
 const Q16: u64 = 65_536;
@@ -24,21 +20,6 @@ fn log2_q16(x: u64) -> u64 {
     let f = frac;
     let lin = f.saturating_add((f.saturating_mul(Q16.saturating_sub(f))) >> 17);
     ((msb as u64) << 16).saturating_add(lin.min(Q16))
-}
-
-#[inline]
-fn isqrt_u64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let y = (x + n / x) >> 1;
-        if y >= x {
-            return x;
-        }
-        x = y;
-    }
 }
 
 pub(in crate::retrieval) struct EpochSegmentation {

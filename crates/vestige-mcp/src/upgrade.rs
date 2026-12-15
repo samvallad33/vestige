@@ -1,20 +1,8 @@
-//! First-launch v3 → strata upgrade.
+//! First-launch v3 → Strata upgrade (`vestige-upgrade`).
 //!
-//! The `vestige-upgrade` binary calls [`upgrade_if_needed`]. The v3 file is
-//! only ever read. The import is `strata::migrate::migrate_with_options` into
-//! `log/`: that function stages the log, holds `File::try_lock` until the
-//! receipt is sealed, verifies with the v3 cross-check in `strata-verify`,
-//! and renames. A dead owner's staging directory is wiped there, so SIGKILL
-//! recovery is the same code. This crate decides that a v3 file needs that
-//! import, copies the sqlite family, and records progress on stderr.
-//! [`upgrade_with`] is the only path that calls `vestige_core::detect_v3_strict`.
-//!
-//! v3 intentions have no migration frame. After the staged log verifies,
-//! `carry_intentions` admits them into it through the store's normal
-//! `UpsertIntentions` path (PROPOSE, GATE, EFFECT, so each row has a
-//! receipt), reopens it to check every row replays, and only then does the
-//! rename publish `log/`. A failure there discards staging like any other
-//! import failure, so an installed `log/` always carries them.
+//! Reads the v3 SQLite store without mutating it, backs up the SQLite family, stages and
+//! verifies the migrated Strata log, carries intentions and live code anchors with receipts,
+//! and atomically publishes `log/`.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -25,32 +13,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use strata::migrate::{AnchorRow, Carryover, IntentionRow, MigrateOptions};
 use strata::store::{AnchorRecord, EffectAction, IntentionRecord, StrataStore};
 
-/// Installed strata log. Same relative path `StrataStore` opens.
-/// Staging for this destination is `log` plus [`strata::migrate::STAGING_SUFFIX`]:
-/// `<data-dir>/log.strata-staging`.
 pub const LOG_DIR_NAME: &str = "log";
-/// Append-only upgrade record. The failure message names this path.
 pub const UPGRADE_LOG_NAME: &str = "upgrade.log";
-/// Last v3 release operators can keep running when 4.0 cannot upgrade.
 pub const V311_RELEASE: &str = "https://github.com/samvallad33/vestige/releases/tag/v3.1.1";
 
-/// Backup plus staging log, relative to the sqlite family size.
 const SPACE_FACTOR: u64 = 3;
-
-/// Intention rows per admitted `UpsertIntentions` write. Bounds one data
-/// frame; every row still gets its own receipt.
 const INTENTION_BATCH: usize = 256;
 
-/// What the boot path should do after the upgrade attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpgradeStatus {
-    /// No v3 SQLite file at the guarded path.
     NoV3,
-    /// A strata log is installed (this launch, or a previous one).
     StrataReady { log_dir: PathBuf },
 }
 
-/// Upgrade failed. Display text is the process's stderr message.
 #[derive(Debug)]
 pub struct UpgradeError {
     log_path: PathBuf,
@@ -61,30 +36,26 @@ impl std::fmt::Display for UpgradeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "upgrade failed: {detail}\nThe v3 data is untouched.\nYou can keep using v3.1.1: {V311_RELEASE}\nLog: {log}",
-            detail = self.detail,
-            log = self.log_path.display(),
+            "upgrade failed: {}\nThe v3 data is untouched.\nYou can keep using v3.1.1: {V311_RELEASE}\nLog: {}",
+            self.detail,
+            self.log_path.display(),
         )
     }
 }
 
 impl std::error::Error for UpgradeError {}
 
-/// Test seam: runs after a real import and before verify.
 pub type AfterImport = Box<dyn FnOnce(&Path) -> io::Result<()>>;
 
-/// Production passes [`UpgradeOptions::default`].
 #[derive(Default)]
 pub struct UpgradeOptions {
     pub after_import: Option<AfterImport>,
 }
 
-/// Upgrade `db_path` when it is a v3 store and no strata log is installed yet.
 pub fn upgrade_if_needed(db_path: &Path) -> Result<UpgradeStatus, UpgradeError> {
     upgrade_with(db_path, UpgradeOptions::default())
 }
 
-/// Same as [`upgrade_if_needed`], with a post-import seam for tests.
 pub fn upgrade_with(
     db_path: &Path,
     mut options: UpgradeOptions,
@@ -100,36 +71,27 @@ pub fn upgrade_with(
         return Ok(status);
     }
 
-    let detected = match vestige_core::detect_v3_strict(db_path) {
-        Ok(v) => v,
-        Err(e) => return Err(fail(&log_path, format!("v3 detection failed: {e}"))),
-    };
+    let detected = vestige_core::detect_v3_strict(db_path)
+        .map_err(|e| fail(&log_path, format!("v3 detection failed: {e}")))?;
     let Some(v3) = detected else {
         return Ok(UpgradeStatus::NoV3);
     };
 
+    let schema_suffix = if v3.schema_version == 0 {
+        String::new()
+    } else {
+        format!(" (schema {})", v3.schema_version)
+    };
     note(
         &log_path,
         &format!(
-            "vestige: v3 store detected at {}{}; upgrading to strata",
-            v3.path.display(),
-            // Without rusqlite the detector only sees the header, where
-            // Vestige leaves user_version at 0; the import reads the real
-            // schema_version table.
-            if v3.schema_version == 0 {
-                String::new()
-            } else {
-                format!(" (schema {})", v3.schema_version)
-            }
+            "vestige: v3 store detected at {}{schema_suffix}; upgrading to strata",
+            v3.path.display()
         ),
     );
 
-    // A symlinked vestige.db keeps its -wal/-shm and gets its backup beside
-    // the real file, so the size check and the backup follow the link.
     let real_db = fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
-    if let Err(detail) = ensure_space(&data_dir, &real_db) {
-        return Err(fail(&log_path, detail));
-    }
+    ensure_space(&data_dir, &real_db).map_err(|detail| fail(&log_path, detail))?;
 
     let log_path_hook = log_path.clone();
     let backup_db = real_db;
@@ -138,7 +100,7 @@ pub fn upgrade_with(
     let carry_dir = data_dir;
     let carry_log = log_path.clone();
     let after_import = options.after_import.take();
-    let report = match strata::migrate::migrate_with_options(
+    let report = strata::migrate::migrate_with_options(
         db_path,
         &log_dir,
         MigrateOptions {
@@ -203,10 +165,9 @@ pub fn upgrade_with(
             })),
             ..MigrateOptions::default()
         },
-    ) {
-        Ok(report) => report,
-        Err(err) => return Err(fail(&log_path, format!("import failed: {err}"))),
-    };
+    )
+    .map_err(|err| fail(&log_path, format!("import failed: {err}")))?;
+
     if !report.verify_passed {
         return Err(fail(
             &log_path,
@@ -236,29 +197,18 @@ pub fn upgrade_with(
     Ok(UpgradeStatus::StrataReady { log_dir })
 }
 
-/// Admit v3 intentions into the staged log at `staging` and prove they
-/// replay. Returns how many rows the staged log holds.
-///
-/// Writes go through [`StrataStore::upsert_intentions`], the path the
-/// intention tool uses, under the default policy the server pins. The store
-/// is then reopened from the log alone: every row must come back
-/// field-for-field with an admitted effect behind it, and no other intention
-/// may be present. `data_dir` is where the published store keeps
-/// `store.meta`, so this open fails wherever the server's would.
-///
-/// Staging is fresh on every attempt and a published `log/` is never
-/// carried into again, so a relaunch cannot admit a row twice.
+fn open_staged_store(data_dir: &Path, staging: &Path) -> Result<StrataStore, String> {
+    StrataStore::open_log_with_policy(data_dir, staging, strata::store::default_policy())
+        .map_err(|err| format!("open staged store: {err}"))
+}
+
 fn carry_intentions(data_dir: &Path, staging: &Path, rows: &[IntentionRow]) -> Result<u64, String> {
     if rows.is_empty() {
         return Ok(0);
     }
     let records: Vec<IntentionRecord> = rows.iter().map(intention_record).collect();
-    let open = || {
-        StrataStore::open_log_with_policy(data_dir, staging, strata::store::default_policy())
-            .map_err(|err| format!("open staged store: {err}"))
-    };
     {
-        let mut store = open()?;
+        let mut store = open_staged_store(data_dir, staging)?;
         for batch in records.chunks(INTENTION_BATCH) {
             store
                 .upsert_intentions(batch.to_vec())
@@ -266,7 +216,7 @@ fn carry_intentions(data_dir: &Path, staging: &Path, rows: &[IntentionRow]) -> R
         }
     }
 
-    let store = open()?;
+    let store = open_staged_store(data_dir, staging)?;
     let proved: BTreeSet<String> = store
         .prove_effects()
         .map_err(|err| format!("prove intentions: {err}"))?
@@ -292,11 +242,6 @@ fn carry_intentions(data_dir: &Path, staging: &Path, rows: &[IntentionRow]) -> R
     Ok(held as u64)
 }
 
-/// Admit v3 code anchors into the staged log through the store's anchor
-/// write, the path the codebase tool uses, and prove they replay intact.
-/// Anchors of a memory that is not live on the staged log (v3-suppressed or
-/// superseded) are skipped: the store holds anchors only for live memories.
-/// Returns `(carried, skipped)`.
 fn carry_anchors(
     data_dir: &Path,
     staging: &Path,
@@ -305,11 +250,7 @@ fn carry_anchors(
     if rows.is_empty() {
         return Ok((0, 0));
     }
-    let open = || {
-        StrataStore::open_log_with_policy(data_dir, staging, strata::store::default_policy())
-            .map_err(|err| format!("open staged store: {err}"))
-    };
-    let mut store = open()?;
+    let mut store = open_staged_store(data_dir, staging)?;
     let (live, skipped): (Vec<&AnchorRow>, Vec<&AnchorRow>) = rows.iter().partition(|row| {
         store
             .get_node(&row.node_id)
@@ -322,7 +263,7 @@ fn carry_anchors(
             .map_err(|err| format!("admit anchors: {err}"))?;
     }
     drop(store);
-    let store = open()?;
+    let store = open_staged_store(data_dir, staging)?;
     for record in &records {
         if store.anchor(&record.id).as_ref() != Some(record) {
             return Err(format!("anchor {} did not replay intact", record.id));
@@ -391,8 +332,6 @@ fn upgrade_relevant(data_dir: &Path, db_path: &Path) -> bool {
     db_path.exists() || data_dir.join(LOG_DIR_NAME).exists() || staging_directory(data_dir).exists()
 }
 
-/// `<data-dir>/log.strata-staging`. Same path [`strata::migrate`] publishes into
-/// before renaming onto `log/`.
 pub fn staging_directory(data_dir: &Path) -> PathBuf {
     let mut name = std::ffi::OsString::from(LOG_DIR_NAME);
     name.push(strata::migrate::STAGING_SUFFIX);
@@ -406,11 +345,8 @@ fn data_dir_of(db_path: &Path) -> PathBuf {
     }
 }
 
-/// True only when `log_dir` contains at least one segment file with actual frames
-/// beyond the 58-byte segment header. A bare `strata.key` or header-only empty segment
-/// (for example from an accidental early open) must NOT suppress a real v3 SQLite import.
 pub fn strata_log_ready(log_dir: &Path) -> bool {
-    const MIN_POPULATED_SEG_BYTES: u64 = 59; // HEADER_WIRE_SIZE (58) + at least 1 frame byte
+    const MIN_POPULATED_SEG_BYTES: u64 = 59;
     let Ok(entries) = fs::read_dir(log_dir) else {
         return false;
     };
@@ -464,9 +400,6 @@ fn sidecar_paths(db_path: &Path) -> Vec<PathBuf> {
 }
 
 fn backup_sqlite_family(db_path: &Path) -> io::Result<PathBuf> {
-    // A retried upgrade (a client killed the first launch mid-import) must
-    // not stack another full copy per attempt: reuse a finished backup whose
-    // files are byte-identical to the store as it is now.
     if let Some(existing) = matching_backup(db_path)? {
         return Ok(existing);
     }
@@ -482,22 +415,20 @@ fn backup_sqlite_family(db_path: &Path) -> io::Result<PathBuf> {
         if !src.exists() {
             continue;
         }
-        let file_name = src.file_name().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "sqlite path has no file name")
-        })?;
-        let file_name = file_name.to_string_lossy();
+        let file_name = src
+            .file_name()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "sqlite path has no file name")
+            })?
+            .to_string_lossy();
         let parent = src.parent().unwrap_or_else(|| Path::new("."));
         let dest = parent.join(format!("{file_name}.v3-backup-{stamp}"));
         let partial = parent.join(format!("{file_name}.v3-backup-{stamp}.partial"));
-        if let Err(e) = copy_file_fsync(&src, &partial) {
+        if let Err(e) = copy_file_fsync(&src, &partial).and_then(|()| fs::rename(&partial, &dest)) {
             let _ = fs::remove_file(&partial);
             return Err(e);
         }
-        if let Err(e) = fs::rename(&partial, &dest) {
-            let _ = fs::remove_file(&partial);
-            return Err(e);
-        }
-        let _ = fsync_dir(parent);
+        let _ = File::open(parent).and_then(|d| d.sync_all());
         if src == db_path {
             primary = Some(dest);
         }
@@ -510,16 +441,13 @@ fn backup_sqlite_family(db_path: &Path) -> io::Result<PathBuf> {
     })
 }
 
-/// A finished backup (`<db>.v3-backup-<stamp>`, not `.partial`) whose primary
-/// file and every present sidecar match the live family byte for byte.
 fn matching_backup(db_path: &Path) -> io::Result<Option<PathBuf>> {
-    let Some(parent) = db_path.parent() else {
-        return Ok(None);
-    };
-    let Some(file_name) = db_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-    else {
+    let (Some(parent), Some(file_name)) = (
+        db_path.parent(),
+        db_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()),
+    ) else {
         return Ok(None);
     };
     let prefix = format!("{file_name}.v3-backup-");
@@ -540,7 +468,8 @@ fn matching_backup(db_path: &Path) -> io::Result<Option<PathBuf>> {
             };
             let copy = parent.join(format!("{name}.v3-backup-{stamp}"));
             match (src.exists(), copy.exists()) {
-                (false, false) | (true, true) if !src.exists() || same_bytes(&src, &copy)? => {}
+                (false, false) => {}
+                (true, true) if same_bytes(&src, &copy)? => {}
                 _ => continue 'candidate,
             }
         }
@@ -578,17 +507,11 @@ fn copy_file_fsync(src: &Path, dst: &Path) -> io::Result<()> {
     let mut input = File::open(src)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    // The backup holds every memory: owner-only, like the v3 store itself.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut output = options.open(dst)?;
     io::copy(&mut input, &mut output)?;
-    output.sync_all()?;
-    Ok(())
-}
-
-fn fsync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    output.sync_all()
 }
 
 #[cfg(unix)]
@@ -600,16 +523,13 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // Safety: `stat` is a valid out-pointer and `c_path` is a NUL-terminated path.
+    // SAFETY: c_path is a valid NUL-terminated CString and stat is writable MaybeUninit storage.
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
     if rc != 0 {
         return None;
     }
-    // Safety: `statvfs` returned 0, so it wrote a complete `statvfs`.
+    // SAFETY: statvfs returned 0 above, initializing stat.
     let stat = unsafe { stat.assume_init() };
-    // The field widths differ by platform: macOS has a u32 `f_bavail` and a
-    // u64 `f_frsize`, Linux has both as u64. Widen both so one expression
-    // compiles everywhere; on Linux the conversions are no-ops.
     #[allow(
         clippy::useless_conversion,
         reason = "statvfs::f_frsize width varies across Unix targets"
@@ -620,10 +540,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
         reason = "statvfs::f_bavail is u32 on macOS and u64 on Linux"
     )]
     let avail = u64::from(stat.f_bavail);
-    if frsize == 0 {
-        return None;
-    }
-    Some(avail.saturating_mul(frsize))
+    (frsize != 0).then(|| avail.saturating_mul(frsize))
 }
 
 #[cfg(windows)]
@@ -649,10 +566,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
         return None;
     }
     wide.push(0);
-    let mut avail: u64 = 0;
-    let mut total: u64 = 0;
-    let mut total_free: u64 = 0;
-    // Safety: `wide` is NUL-terminated UTF-16 and all three out pointers are valid stack locals.
+    let (mut avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
@@ -669,9 +583,6 @@ fn free_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 
-/// Write one line to stderr. A closed or broken stderr is ignored: the
-/// upgrade record in `upgrade.log` is the durable copy, and a reader that
-/// went away must not stop the import.
 pub fn write_stderr(line: &str) {
     let mut stderr = io::stderr().lock();
     let _ = writeln!(stderr, "{line}");
@@ -684,15 +595,10 @@ fn note(log_path: &Path, line: &str) {
 }
 
 fn append_log(log_path: &Path, line: &str) {
-    let _ = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)?;
-        writeln!(file, "{line}")?;
-        file.sync_all()?;
-        Ok(())
-    })();
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(file, "{line}");
+        let _ = file.sync_all();
+    }
 }
 
 fn fail(log_path: &Path, detail: impl Into<String>) -> UpgradeError {

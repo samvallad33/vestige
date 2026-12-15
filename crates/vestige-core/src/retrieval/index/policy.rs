@@ -254,8 +254,7 @@ pub(in crate::retrieval) fn has_comparative_choice_frame(text: &str) -> bool {
         && raw_tokens(prose).iter().filter(|w| is_content(w)).count() >= 3
 }
 
-/// [W2-028/031] Closed-class durable user-directive detector (superset of `utterance_is_standing_policy`
-/// catching first-person modal/negation constraints mid-utterance such as "I never...", "From now on...").
+/// `[W2-028/031]` Closed-class durable user-directive detector (superset of `utterance_is_standing_policy` catching first-person modal/negation constraints mid-utterance such as "I never...", "From now on...").
 // hardcode-scan: closed-class (durable user directive grammar)
 pub(in crate::retrieval) fn is_durable_user_directive(text: &str) -> bool {
     if utterance_is_standing_policy(text) {
@@ -306,8 +305,7 @@ pub(in crate::retrieval) const DETERMINERS: &[&str] =
         "his", "her", "every", "each", "all", "any", "no", "some",
     ];
 
-/// Scope words are the turn's own content tokens (including `<alpha><digit>` base splits
-/// such as `HTML5` -> `html`). No directive-verb list.
+/// Scope words are the turn's own content tokens (including `<alpha><digit>` base splits such as `HTML5` -> `html`).
 pub(in crate::retrieval) fn extract_rule_scope(text: &str) -> (bool, Vec<String>) {
     let (prose, _) = split_blip_caption(text);
     let mut out: Vec<String> = raw_tokens(prose)
@@ -329,10 +327,6 @@ pub(in crate::retrieval) fn extract_rule_scope(text: &str) -> (bool, Vec<String>
 }
 
 /// Condition clause of a standing rule ("Always X when I ask about Y" -> Y).
-/// Splits the imperative into action + condition at the first closed-class
-/// subordinator, then (if present) after the first closed-class preposition, so
-/// only the topic the rule is conditioned on can gate rule promotion.
-/// Rules with no subordinate condition return an empty list (unconditional).
 pub(in crate::retrieval) fn extract_rule_condition(text: &str) -> Vec<String> {
     let (prose, _) = split_blip_caption(text);
     let clean = prose.split("->").next().unwrap_or(prose);

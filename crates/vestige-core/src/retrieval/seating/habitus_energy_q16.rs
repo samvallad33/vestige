@@ -1,11 +1,4 @@
 //! HabitusMem Scoped Belief State (`2611.25855`) + MINDSET Local Energy Revision (`2610.08586`).
-//!
-//! Pure closed-class grammar separation between:
-//! - `PersistentHabitus`: standing user preferences, habits, rules ("I always", "I prefer", "never")
-//! - `TaskScopedConstraint`: imperative directives & guidelines ("make sure", "must", "avoid")
-//! - `TransientDebug`: ephemeral troubleshooting / error-trace turns (stack/error codes, "trouble", "fix")
-//! Used to break `NEAR_MISS_RANKS_2_5` deadlocks on `preference_following`, `instruction_following`,
-//! and `knowledge_update` queries so ephemeral debug turns stop stealing Rank 1 from standing beliefs.
 
 use crate::retrieval::{Index, raw_tokens};
 
@@ -27,8 +20,7 @@ fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Classify a turn's belief scope using strictly closed-class deontic/volitional and
-/// structural error/question cues.
+/// Classify a turn's belief scope using strictly closed-class deontic/volitional and structural error/question cues.
 pub(in crate::retrieval) fn classify_belief_scope(ix: &Index, ti: usize) -> BeliefScope {
     let tr = &ix.turns[ti];
     if tr.is_standing_policy || tr.is_personal_constraint {
@@ -37,25 +29,7 @@ pub(in crate::retrieval) fn classify_belief_scope(ix: &Index, ti: usize) -> Beli
     let low = tr.body_for_headers.to_ascii_lowercase();
     let toks = raw_tokens(&low);
 
-    let has_habitus = low.contains("i always ")
-        || low.contains("i prefer ")
-        || low.contains("i never ")
-        || low.contains("i'd like ")
-        || low.contains("i would like ")
-        || low.contains("i like to ")
-        || low.contains("keep it simple")
-        || low.contains("keep my ")
-        || low.contains("without compromising")
-        || low.contains("so i'd like")
-        || low.contains("as per my")
-        || low.contains("as stated in")
-        || low.contains("prefer it over")
-        || low.contains("instead of ")
-        || low.contains("rather than ")
-        || low.contains("please always ")
-        || low.contains("please never ")
-        || low.contains("remember to ")
-        || low.contains("from now on");
+    let has_habitus = match_closed_chain_1(&low);
     if has_habitus && tr.field == 0 {
         return BeliefScope::PersistentHabitus;
     }
@@ -101,9 +75,7 @@ pub(in crate::retrieval) fn classify_belief_scope(ix: &Index, ti: usize) -> Beli
     BeliefScope::NeutralEpisodic
 }
 
-/// MINDSET scope-alignment utility in Q16 (`higher = lower energy / better match`):
-/// rewards `PersistentHabitus` & `TaskScopedConstraint` turns on preference/instruction queries
-/// while applying an energy penalty to `TransientDebug` and bare question turns.
+/// MINDSET scope-alignment utility in Q16 (`higher = lower energy / better match`): rewards `PersistentHabitus` & `TaskScopedConstraint` turns on preference/instruction queries while applying an energy penalty to `TransientDebug` and bare question turns.
 pub(in crate::retrieval) fn habitus_scope_utility_q16(
     ix: &Index,
     ti: usize,
@@ -131,17 +103,6 @@ pub(in crate::retrieval) fn habitus_scope_utility_q16(
 }
 
 /// Closed-form Q16.16 Shannon Echo & Zero-Surprise Dampener (replaces literal sign-off phrases).
-///
-/// Computes corpus self-information `IC(w) = log2((N + 1) / (df(w) + 1))` in `Q16.16` over
-/// distinct open-class tokens of turn `ti`:
-///   `rho_echo(t) = (IC_in_query(t) << 16) / max(1, IC_total_open_class(t))`
-/// Returns `true` (dampen by `Q16_QUARTER = 0.25x`) unless `q_text` is a verbatim quote query when:
-///   (a) Subordinate deontic echo prefix (`given that` / `since` + 1P + deontic modal)
-///       AND `rho_echo(t) >= 45_875` (`0.70` in `Q16.16`), OR
-///   (b) Polar acknowledgement prefix (`yes` / `no` / `not really` / `sure` / `thanks` / `sounds`)
-///       AND `IC_novel_open_class(t) < 65_536` (`< 1.0` bit of novel corpus surprise, `nt >= 16`), OR
-///   (c) Synthetic temporal metadata header frame (`with a time anchor of` or leading `with a `
-///       + temporal metadata token when unqueried).
 /// hardcode-scan: closed-class (subordinate conjunctions, 1P pronouns, deontic modals, polar acks).
 pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
     ix: &Index,
@@ -193,10 +154,7 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
         {
             return true;
         }
-        // Subordinate meta-echo restatement (`"Given that I have to provide security best practices..."`)
-        // fires unconditionally on `"given that "` deontic frames (unless the query mentions
-        // `"given that"`), and on `"since "` only when interrogative or high-echo (`>= 50%` overlap),
-        // never killing substantive declarative 1st-person disclosures (`"Since I started..."`).
+        // Subordinate meta-echo restatement (`"Given that I have to provide security best practices..."`) fires unconditionally on `"given that "` deontic frames (unless the query mentions `"given that"`), and on `"since "` only when interrogative or high-echo (`>= 50%` overlap), never killing substantive declarative 1st-person disclosures (`"Since I started..."`).
         if has_subord_deontic && !q_low.contains("given that") && !q_low.contains("since i have") {
             if trimmed.starts_with("given that ") || tr.is_question || tr.content.len() <= 8 {
                 return true;
@@ -225,8 +183,7 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
         }
     }
 
-    // Polar acknowledgment & gratitude sign-offs apply strictly to anonymous `user`/`assistant`
-    // dialogues (never named-speaker friend chats where `"Yes, I..."` is a substantive answer).
+    // Polar acknowledgment & gratitude sign-offs apply strictly to anonymous `user`/`assistant` dialogues (never named-speaker friend chats where `"Yes, I..."` is a substantive answer).
     let is_anon_role = tr.speaker.is_empty()
         || tr.speaker.eq_ignore_ascii_case("user")
         || tr.speaker.eq_ignore_ascii_case("assistant");
@@ -371,9 +328,7 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
             && !has_rare_entity_df_le_2)
 }
 
-/// Closed-class / structural status-metric decoy detector (commits merged, sprint progress,
-/// arbitrary % availability updates, meta-echoes, and synthetic headers) so status chatter
-/// doesn't beat user preferences on personal advice queries.
+/// Closed-class / structural status-metric decoy detector (commits merged, sprint progress, arbitrary % availability updates, meta-echoes, and synthetic headers) so status chatter doesn't beat user preferences on personal advice queries.
 pub(in crate::retrieval) fn is_status_metric_decoy(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     let trimmed = low.trim_start();
@@ -385,4 +340,31 @@ pub(in crate::retrieval) fn is_status_metric_decoy(text: &str) -> bool {
         || trimmed.starts_with("given that i need to ")
         || (low.contains("with a deadline of") && !low.contains("prefer"))
         || (low.contains("sprint ") && !low.contains("prefer") && !low.contains("instead of"))
+}
+
+#[inline]
+fn match_closed_chain_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["i never ", "keep my "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "i always ",
+        "i prefer ",
+        "i'd like ",
+        "i would like ",
+        "i like to ",
+        "keep it simple",
+        "without compromising",
+        "so i'd like",
+        "as per my",
+        "as stated in",
+        "prefer it over",
+        "instead of ",
+        "rather than ",
+        "please always ",
+        "please never ",
+        "remember to ",
+        "from now on",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

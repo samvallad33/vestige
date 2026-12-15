@@ -1,49 +1,4 @@
-//! GhostLink over the recorded graph: the bridge and divergent lenses.
-//!
-//! GhostLink proposes memory pairs that were never composed. Every pair it
-//! admits, ranks, pairs or explains carries its proof in recorded structure
-//! only: node ids, exact scope / node_type / tag identity, typed edges, woven
-//! composition records, FSRS state, and log sequence numbers. Content text,
-//! embeddings, keyword or shared-term overlap and tag-name overlap never feed
-//! admission, ranking, pairing or explanation.
-//!
-//! * **Bridge lens.** A pair is admitted only when one member reaches the
-//!   other within [`BRIDGE_MAX_HOPS`] undirected hops over recorded
-//!   `touched` / `derived_from` / `closed_by` edges. The shortest witness path
-//!   (ties broken by id) is the proof.
-//! * **Divergent lens.** A pair is eligible only when NO recorded edge of any
-//!   kind joins its members. `Path_min` is the shortest undirected path over
-//!   every recorded edge within [`DIVERGENT_RADIUS`]; divergence is measured
-//!   on typed neighbor-id sets only,
-//!   `1 - |Nt(a) & Nt(b)| / sqrt(|Nt(a)| * |Nt(b)|)`, and the synthesis score
-//!   is `min(Path_min, 7) * divergence`. When either typed set is empty
-//!   nothing is measured: the pair is a forced juxtaposition picked by a
-//!   deterministic spread sampler, never by an argmax.
-//!
-//! Legacy `legacy_inferred` edges (carried over from v3) can only shorten a
-//! path. They can only dampen a divergent score or remove the one pair they
-//! join from eligibility; they never admit a bridge pair, never add a
-//! candidate and never raise a score.
-//!
-//! **Ranking** ([`GhostSnapshot::bridge_ranked`], and the divergent lane
-//! with a per-memory cap or a rotating window):
-//!
-//! * A bridge pair's *proof strength* is read off its proof path alone:
-//!   the product of its step weights ([`W_CLOSED_BY`], [`W_DERIVED_FROM`],
-//!   [`W_TOUCHED_ARTIFACT`], [`W_TOUCHED_ASSOCIATION`]), damped at every
-//!   node by `1 / log2(2 + extra degree)` (intermediates fully, the two
-//!   endpoints as a geometric mean), divided by the hop count. The proof is
-//!   the shortest path with the greatest strength (ties by id), so the
-//!   score is explained by the path it ships with.
-//! * A per-memory cap keeps one memory from filling a page: best first,
-//!   each memory at most `cap` times; pairs over the cap only fill what the
-//!   capped picks leave short (bridge), or wait for the next greedy round
-//!   (divergent, so paging never repeats or drops a pair).
-//! * A rotating measured window splits the typed profiles into blocks
-//!   seeded by the log head and walks every block pair across pages, so
-//!   every typed member is measured, deterministically per head seq.
-//!
-//! Every read here is a read: nothing is appended to the log.
+//! GhostLink over the recorded graph: bridge and divergent composition lenses.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -55,7 +10,7 @@ use crate::store::types::{EdgeKind, NodeRecord};
 
 /// `node_type` of a woven composition record.
 pub const COMPOSITION_NODE_TYPE: &str = "composition";
-/// `node_type` of a hypothesis sealed before any test. Not an observation.
+/// `node_type` of a hypothesis sealed before any test.
 pub const HYPOTHESIS_NODE_TYPE: &str = "hypothesis";
 /// Tag every sealed hypothesis carries.
 pub const HYPOTHESIS_TAG: &str = "ghostlink-hypothesis";
@@ -63,7 +18,7 @@ pub const HYPOTHESIS_TAG: &str = "ghostlink-hypothesis";
 pub const HYPOTHESIS_SOURCE_PREFIX: &str = "ghostlink-hypothesis:";
 /// Tag every GhostLink write carries.
 pub const GHOSTLINK_TAG: &str = "ghostlink";
-/// Tag a composition record carries (exact identity, never a prefix match).
+/// Tag a composition record carries.
 pub const WEAVE_TAG: &str = "ghostlink-weave";
 /// Source-system prefix of a composition record: `ghostlink-weave:<a>:<b>`.
 pub const WEAVE_SOURCE_PREFIX: &str = "ghostlink-weave:";
@@ -71,45 +26,41 @@ pub const WEAVE_SOURCE_PREFIX: &str = "ghostlink-weave:";
 pub const OUTCOME_TAG_PREFIX: &str = "outcome:";
 /// Tag prefix naming the lens a record was woven from (`lens:<lens>`).
 pub const LENS_TAG_PREFIX: &str = "lens:";
-/// `link_type` the v3 migration stored for every inferred v3 edge.
+/// `link_type` stored for inferred v3 edges.
 pub const LEGACY_INFERRED: &str = "legacy_inferred";
-/// The edge kinds that admit a bridge pair and build a typed profile.
+/// Edge kinds that admit a bridge pair and build a typed profile.
 pub const ADMITTING_KINDS: [EdgeKind; 3] =
     [EdgeKind::Touched, EdgeKind::DerivedFrom, EdgeKind::ClosedBy];
 /// Bridge admission radius (undirected hops over admitting edges).
 pub const BRIDGE_MAX_HOPS: u32 = 3;
 /// Divergent `Path_min` radius (undirected hops over every recorded edge).
 pub const DIVERGENT_RADIUS: u32 = 6;
-/// The distance a pair beyond [`DIVERGENT_RADIUS`] is scored at.
+/// Distance score assigned to pairs beyond [`DIVERGENT_RADIUS`].
 pub const BEYOND_RADIUS: u32 = DIVERGENT_RADIUS + 1;
-/// Typed-profile members the measured lane evaluates exactly per page.
+/// Typed-profile members evaluated exactly per page by the measured lane.
 pub const MEASURED_MEMBER_CAP: usize = 2_000;
 /// Bridge proof-strength weight of a `closed_by` step.
 pub const W_CLOSED_BY: f64 = 1.0;
 /// Bridge proof-strength weight of a `derived_from` step.
 pub const W_DERIVED_FROM: f64 = 1.0;
-/// Bridge proof-strength weight of a `touched` step with an artifact
-/// endpoint (a file or symbol a memory recorded touching).
+/// Bridge proof-strength weight of a `touched` step with an artifact endpoint.
 pub const W_TOUCHED_ARTIFACT: f64 = 0.8;
-/// Bridge proof-strength weight of a `touched` step between two memories:
-/// the association ingest-time auto-connect records for a shared exact
-/// identity. The weakest evidence a path can carry.
+/// Bridge proof-strength weight of a `touched` step between two memories.
 pub const W_TOUCHED_ASSOCIATION: f64 = 0.25;
 /// Default per-memory cap on a propose page.
 pub const DEFAULT_PER_MEMORY_CAP: usize = 1;
-/// Fixed-point unit `1.0` in `Q16.16` for Self-Plasticizing Strata Conductance (`#854`).
+/// Fixed-point unit `1.0` in `Q16.16` for outcome conductance.
 pub const CONDUCTANCE_Q16_ONE: u64 = 65_536;
-/// Lower clamp (`0.20 * Q16`) for outcome conductance multipliers so damped
-/// false pathways stay finite and auditable without deleting Strata log bytes.
+/// Lower clamp (`0.20 * Q16`) for outcome conductance multipliers.
 pub const OUTCOME_MULTIPLIER_MIN_Q16: u64 = 13_107;
-/// Upper clamp (`2.00 * Q16`) for outcome conductance multipliers on verified
-/// causal pathways.
+/// Upper clamp (`2.00 * Q16`) for outcome conductance multipliers.
 pub const OUTCOME_MULTIPLIER_MAX_Q16: u64 = 131_072;
 
+const CURSOR_PREFIX: &str = "gl1";
+const CURSOR_PREFIX_RANKED: &str = "gl2";
+const NO_PARENT: u32 = u32::MAX;
+
 /// Pure-integer `Q16.16` conductance delta for one exact recorded outcome type.
-///
-/// Mirrors `vestige_core::composition::outcome_conductance_delta_q16` bit-for-bit
-/// with zero floats, zero embeddings, and zero content heuristics.
 pub fn outcome_conductance_delta_q16(outcome: &str) -> i64 {
     match outcome {
         "causal_walk_proved" | "proved" | "bisect_proved" => 26_214,
@@ -132,48 +83,38 @@ pub fn outcome_conductance_delta_q16(outcome: &str) -> i64 {
     }
 }
 
-/// Deterministic `Q16.16` Hebbian conductance multiplier `M_outcome` derived
-/// strictly from exact recorded outcome types, clamped to
-/// `[OUTCOME_MULTIPLIER_MIN_Q16, OUTCOME_MULTIPLIER_MAX_Q16]`.
+/// Deterministic `Q16.16` Hebbian conductance multiplier clamped to `[MIN, MAX]`.
 pub fn outcome_conductance_multiplier_q16<S: AsRef<str>>(outcomes: &[S]) -> u64 {
-    let mut acc: i64 = CONDUCTANCE_Q16_ONE.cast_signed();
-    for outcome in outcomes {
-        acc = acc.saturating_add(outcome_conductance_delta_q16(outcome.as_ref()));
-    }
-    acc.clamp(
-        OUTCOME_MULTIPLIER_MIN_Q16.cast_signed(),
-        OUTCOME_MULTIPLIER_MAX_Q16.cast_signed(),
-    )
-    .cast_unsigned()
+    outcomes
+        .iter()
+        .fold(CONDUCTANCE_Q16_ONE.cast_signed(), |acc, o| {
+            acc.saturating_add(outcome_conductance_delta_q16(o.as_ref()))
+        })
+        .clamp(
+            OUTCOME_MULTIPLIER_MIN_Q16.cast_signed(),
+            OUTCOME_MULTIPLIER_MAX_Q16.cast_signed(),
+        )
+        .cast_unsigned()
 }
 
-/// Apply `M_outcome` in `Q16.16` to a base conductance:
-/// `kappa_eff = (kappa_base * M_outcome) >> 16`, floored at `1` for any positive
-/// base conductance so damped wires remain finite.
+/// Apply `M_outcome` in `Q16.16` to a base conductance (`(base * mult) >> 16`, floored at 1).
 pub fn apply_outcome_conductance_q16(base_conductance_q16: u64, multiplier_q16: u64) -> u64 {
     if base_conductance_q16 == 0 {
         return 0;
     }
-    let scaled = u64::try_from(
+    u64::try_from(
         (u128::from(base_conductance_q16).saturating_mul(u128::from(multiplier_q16))) >> 16,
     )
-    .unwrap_or(u64::MAX);
-    scaled.max(1)
+    .unwrap_or(u64::MAX)
+    .max(1)
 }
 
 /// Exact integer series resistance `r = Q16^2 / kappa_eff` in `Q16.16`.
-///
-/// Reinforcing outcomes raise `kappa_eff` and lower series resistance;
-/// inhibitory (`dead_end`, `closed_by_false_assumption`) outcomes lower
-/// `kappa_eff` and raise resistance without erasing any log bytes.
 pub fn series_resistance_from_conductance_q16(effective_conductance_q16: u64) -> u64 {
-    let denom = u128::from(effective_conductance_q16.max(1));
-    let raw = (1u128 << 32) / denom;
-    u64::try_from(raw).unwrap_or(u64::MAX)
+    u64::try_from((1u128 << 32) / u128::from(effective_conductance_q16.max(1))).unwrap_or(u64::MAX)
 }
 
-/// One unordered memory pair with its deterministic `Q16.16` outcome-plasticized
-/// conductance multiplier, series resistance, and proof-carrying Strata receipt ids.
+/// Unordered memory pair with outcome-plasticized `Q16.16` conductance and receipt proof ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutcomeConductanceEdge {
     /// Lower member memory id.
@@ -184,20 +125,15 @@ pub struct OutcomeConductanceEdge {
     pub multiplier_q16: u64,
     /// Relative series resistance `Q16^2 / multiplier_q16` for unit base conductance.
     pub relative_resistance_q16: u64,
-    /// Exact recorded outcome types folded into `multiplier_q16`, sorted and deduplicated.
+    /// Sorted, deduplicated recorded outcome types folded into `multiplier_q16`.
     pub outcomes: Vec<String>,
-    /// Exact Strata composition record ids providing cryptographic proof for this edge.
+    /// Composition record ids providing proof for this edge.
     pub receipt_ids: Vec<String>,
-    /// Log head (`last_acked_seq`) this reading is pinned to for bit-exact replay.
+    /// Log head (`last_acked_seq`) this reading is pinned to.
     pub head_seq: u64,
 }
 
-const CURSOR_PREFIX: &str = "gl1";
-/// Cursor prefix of a capped or rotating divergent ranking.
-const CURSOR_PREFIX_RANKED: &str = "gl2";
-const NO_PARENT: u32 = u32::MAX;
-
-/// `ghostlink-weave:<a>:<b>` with the ids in order.
+/// Format `ghostlink-weave:<a>:<b>` with `a <= b`.
 pub fn weave_source(first: &str, second: &str) -> String {
     let (a, b) = if first <= second {
         (first, second)
@@ -207,38 +143,31 @@ pub fn weave_source(first: &str, second: &str) -> String {
     format!("{WEAVE_SOURCE_PREFIX}{a}:{b}")
 }
 
-/// The ordered pair a weave source names, or `None` for any other text.
+/// Parse the ordered pair `(a, b)` from a weave source string.
 pub fn parse_weave_source(system: &str) -> Option<(String, String)> {
-    let rest = system.strip_prefix(WEAVE_SOURCE_PREFIX)?;
-    let (a, b) = rest.split_once(':')?;
-    if a.is_empty() || b.is_empty() || b.contains(':') || a >= b {
-        return None;
-    }
-    Some((a.to_string(), b.to_string()))
+    let (a, b) = system.strip_prefix(WEAVE_SOURCE_PREFIX)?.split_once(':')?;
+    (!a.is_empty() && !b.is_empty() && !b.contains(':') && a < b)
+        .then(|| (a.to_string(), b.to_string()))
 }
 
-/// A sealed hypothesis: a conjecture, not a woven outcome and not a pool member.
+/// True when `record` is a sealed GhostLink hypothesis.
 pub fn hypothesis_record(record: &NodeRecord) -> bool {
     record.node_type == HYPOTHESIS_NODE_TYPE && record.tags.iter().any(|tag| tag == HYPOTHESIS_TAG)
 }
 
-/// The pair a composition record weaves, when `record` has the exact shape:
-/// node_type [`COMPOSITION_NODE_TYPE`], tag [`WEAVE_TAG`], and a weave source.
+/// Extract the ordered woven pair `(a, b)` when `record` is a valid composition record.
 pub fn composition_pair(record: &NodeRecord) -> Option<(String, String)> {
     if record.node_type != COMPOSITION_NODE_TYPE || !record.tags.iter().any(|tag| tag == WEAVE_TAG)
     {
         return None;
     }
-    record
-        .source
-        .as_ref()
-        .and_then(|source| parse_weave_source(&source.system))
+    parse_weave_source(&record.source.as_ref()?.system)
 }
 
 /// One live woven composition record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompositionRecord {
-    /// The record's node id.
+    /// Record node id.
     pub id: String,
     /// Lower member id.
     pub first_id: String,
@@ -248,24 +177,24 @@ pub struct CompositionRecord {
     pub outcome_type: Option<String>,
     /// `lens:<lens>` tag value.
     pub lens: Option<String>,
-    /// Exact scope the record was written in.
+    /// Scope the record was written in.
     pub scope: String,
     /// Caller clock at weave time (unix ms).
     pub created_at_ms: i64,
-    /// Gate-space seq of the admitting effect of the record's latest upsert.
+    /// Gate-space seq of the admitting effect.
     pub origin_seq: Option<u64>,
-    /// Visible `derived_from` edges from the record to its members (0..=2).
+    /// Visible `derived_from` edges from the record to its members (`0..=2`).
     pub member_edges: usize,
-    /// Both member edges are recorded and both members are live.
+    /// True when both member edges are recorded and both members are live.
     pub complete: bool,
 }
 
-/// Which memories a lens considers.
+/// Pool selection filter for a GhostLink query.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PoolFilter {
-    /// Exact scope; `None` considers every scope.
+    /// Exact scope (`None` considers every scope).
     pub scope: Option<String>,
-    /// Exact tags; a member must carry at least one. Empty is no filter.
+    /// Exact tags (a member must carry at least one when non-empty).
     pub tags: Vec<String>,
 }
 
@@ -278,7 +207,7 @@ pub struct PathStep {
     pub kind: String,
     /// Node the walk reaches.
     pub to: String,
-    /// The recorded edge points `to -> from` (walked against its direction).
+    /// True when the recorded edge points `to -> from`.
     pub reversed: bool,
 }
 
@@ -289,32 +218,29 @@ pub struct BridgeCandidate {
     pub first_id: String,
     /// Higher member id.
     pub second_id: String,
-    /// Undirected admitting-edge hops between them (1..=3).
+    /// Undirected admitting-edge hops between them (`1..=3`).
     pub hops: u32,
     /// Shortest witness path from `first_id` to `second_id`.
     pub path: Vec<PathStep>,
 }
 
-/// Every bridge candidate in a pool, plus what admitted them.
+/// Bridge candidates in a pool, plus admission counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeReport {
     /// Log head (`last_acked_seq`) at query time.
     pub head_seq: u64,
-    /// Pool members.
+    /// Pool member count.
     pub pool_size: usize,
     /// Pool members with at least one admitting edge.
     pub pool_nodes_with_admitting_edges: usize,
     /// Visible admitting edges touching a pool member.
     pub admitting_edges_touching_pool: usize,
-    /// Pairs within reach that a live composition record already wove.
+    /// Pairs within reach excluded because already woven.
     pub woven_pairs_excluded: usize,
-    /// Candidates in `(first_id, second_id)` order.
+    /// Ranked or ordered bridge candidates.
     pub candidates: Vec<BridgeCandidate>,
 }
 
-/// One scored bridge pair in [`GhostSnapshot::bridge_top`]'s bounded heap.
-/// Ordered so that a *worse* pair compares greater: the max-heap's top is
-/// the pair to drop, and `into_sorted_vec` yields best first.
 #[derive(Debug, Clone, Copy)]
 struct Kept {
     score: f64,
@@ -328,19 +254,14 @@ impl PartialEq for Kept {
         self.cmp(other) == Ordering::Equal
     }
 }
-
 impl Eq for Kept {}
-
 impl PartialOrd for Kept {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-
 impl Ord for Kept {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Lower score is worse; on a tie the larger id pair is worse (ids
-        // are indexed in id order).
         other
             .score
             .total_cmp(&self.score)
@@ -348,17 +269,17 @@ impl Ord for Kept {
     }
 }
 
-/// Divergent lane.
+/// Divergent lane classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     /// Both typed profiles exist: divergence is measured.
     Measured,
-    /// A typed profile is empty: the pair is forced, not found.
+    /// At least one typed profile is empty: forced juxtaposition.
     Juxtaposition,
 }
 
 impl Lane {
-    /// Wire name.
+    /// Canonical wire name.
     pub fn as_str(self) -> &'static str {
         match self {
             Lane::Measured => "measured",
@@ -367,20 +288,19 @@ impl Lane {
     }
 }
 
-/// How the shortest recorded path between a divergent pair runs.
+/// Edge provenance of the shortest recorded path between a divergent pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathVia {
-    /// A shortest path exists over typed vocabulary edges alone.
+    /// Shortest path exists over typed vocabulary edges alone.
     Typed,
-    /// Only a path through a `legacy_inferred` (or other non-vocabulary)
-    /// edge is that short.
+    /// Shortest path requires a `legacy_inferred` or non-vocabulary edge.
     LegacyInferred,
     /// No recorded path within [`DIVERGENT_RADIUS`].
     None,
 }
 
 impl PathVia {
-    /// Wire name.
+    /// Canonical wire name.
     pub fn as_str(self) -> &'static str {
         match self {
             PathVia::Typed => "typed",
@@ -390,7 +310,7 @@ impl PathVia {
     }
 }
 
-/// One eligible divergent pair with its proof.
+/// One eligible divergent pair with its structural proof.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DivergentEval {
     /// Lower member id.
@@ -399,23 +319,23 @@ pub struct DivergentEval {
     pub second_id: String,
     /// Lane the pair belongs to.
     pub lane: Lane,
-    /// Shortest recorded path over every edge kind; `None` beyond the radius.
+    /// Shortest recorded path over every edge kind (`None` beyond radius).
     pub path_min: Option<u32>,
-    /// Witness path when within the radius.
+    /// Witness path when within radius.
     pub path: Vec<PathStep>,
-    /// Which edges the witness needs.
+    /// Which edges the witness requires.
     pub path_via: PathVia,
     /// `[|Nt(a)|, |Nt(b)|]`.
     pub typed_neighbor_counts: [usize; 2],
     /// `|Nt(a) & Nt(b)|`.
     pub shared_typed_neighbors: usize,
-    /// `1 - overlap`, measured lane only.
+    /// `1 - overlap` (measured lane only).
     pub divergence: Option<f64>,
-    /// `min(Path_min, 7) * divergence`, measured lane only.
+    /// `min(Path_min, 7) * divergence` (measured lane only).
     pub score: Option<f64>,
 }
 
-/// Counts that explain a divergent page.
+/// Diagnostic counts explaining a divergent page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DivergentSummary {
     /// Pool members.
@@ -426,8 +346,7 @@ pub struct DivergentSummary {
     pub isolated_nodes: usize,
     /// Distinct `legacy_inferred` links between two pool members.
     pub legacy_edges_in_pool: usize,
-    /// Pool pairs whose only recorded link is `legacy_inferred`: exactly
-    /// the pairs legacy edges remove from eligibility.
+    /// Pool pairs whose only recorded link is `legacy_inferred`.
     pub legacy_only_pairs_in_pool: usize,
     /// Distinct typed vocabulary links between two pool members.
     pub typed_edges_in_pool: usize,
@@ -437,32 +356,30 @@ pub struct DivergentSummary {
     pub measured_eligible_pairs: u64,
     /// Eligible pairs with at least one empty typed profile.
     pub juxtaposition_eligible_pairs: u64,
-    /// Typed-profile members the measured lane evaluated this page.
+    /// Typed-profile members evaluated this page.
     pub measured_members_evaluated: usize,
-    /// Typed-profile members past [`MEASURED_MEMBER_CAP`] (id order). Their
-    /// pairs belong to the sampler, so every eligible pair stays reachable.
+    /// Typed-profile members past [`MEASURED_MEMBER_CAP`].
     pub measured_members_beyond_cap: usize,
     /// Sampler schedule positions scanned this page.
     pub positions_scanned: u64,
-    /// Measured windows the lane walks across pages (block pairs when the
-    /// window rotates; 1 otherwise).
+    /// Measured windows walked across pages.
     pub measured_windows: usize,
-    /// The window this page's measured lane started in.
+    /// Window index this page's measured lane started in.
     pub measured_window_index: usize,
 }
 
-/// One divergent page.
+/// One page of divergent candidates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DivergentPage {
     /// Log head (`last_acked_seq`) at query time.
     pub head_seq: u64,
-    /// Clock the sampler evaluated retention at ([`StrataStore::head_clock_ms`]).
+    /// Clock retention was evaluated at ([`StrataStore::head_clock_ms`]).
     pub retention_as_of_ms: i64,
     /// Measured-lane pairs, best score first.
     pub measured: Vec<DivergentEval>,
     /// Forced juxtapositions, in sampler order.
     pub juxtaposition: Vec<DivergentEval>,
-    /// Cursor for the next page; `None` when both lanes are exhausted.
+    /// Cursor for the next page (`None` when exhausted).
     pub next_cursor: Option<String>,
     /// Counts behind the page.
     pub summary: DivergentSummary,
@@ -480,8 +397,6 @@ struct Scratch {
     current: u32,
     dist: Vec<u32>,
     parent: Vec<(u32, u16, bool)>,
-    /// Best proof strength of a shortest path reaching each node (the
-    /// evidence walk only; read for nodes seen in the current walk).
     best: Vec<f64>,
 }
 
@@ -499,7 +414,7 @@ impl Scratch {
     fn reset(&mut self) {
         self.current = self.current.wrapping_add(1);
         if self.current == 0 {
-            self.stamp.iter_mut().for_each(|stamp| *stamp = 0);
+            self.stamp.fill(0);
             self.current = 1;
         }
     }
@@ -530,12 +445,6 @@ impl Scratch {
     }
 }
 
-/// A position in the sampler's fixed pairing schedule.
-///
-/// Round `(s, p)` pairs spread-order slot `i` with slot `i + s` for every `i`
-/// whose block `i / s` has parity `p`. Each round is a matching (a member
-/// appears at most once), and every unordered pair of slots appears in
-/// exactly one round, so walking the schedule never repeats a pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Slot {
     s: usize,
@@ -546,7 +455,6 @@ struct Slot {
 impl Slot {
     const START: Slot = Slot { s: 1, p: 0, i: 0 };
 
-    /// The first valid slot at or after `self`, or `None` at the end.
     fn normalize(mut self, n: usize) -> Option<Slot> {
         loop {
             if self.s == 0 || self.s >= n {
@@ -583,7 +491,6 @@ impl Slot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cursor {
-    /// Measured window (always 0 on a `gl1` cursor).
     window: usize,
     measured_offset: usize,
     slot: Option<Slot>,
@@ -592,24 +499,18 @@ struct Cursor {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Ranked {
     score: f64,
-    /// `min(|Nt(a)|, |Nt(b)|)`: how many recorded relations the weaker
-    /// side's divergence was measured on. Breaks score ties.
     support: u32,
     a: u32,
     b: u32,
 }
 
 impl Eq for Ranked {}
-
 impl PartialOrd for Ranked {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-
 impl Ord for Ranked {
-    /// Greater ranks later: lower score, then less support, then higher
-    /// ids.
     fn cmp(&self, other: &Self) -> Ordering {
         other
             .score
@@ -620,8 +521,6 @@ impl Ord for Ranked {
     }
 }
 
-/// A ranked pair a page can hold: ordered so that a *worse* pair compares
-/// greater, with its two member indexes.
 trait PagePair: Copy + Ord {
     fn ends(&self) -> (u32, u32);
 }
@@ -638,16 +537,6 @@ impl PagePair for Ranked {
     }
 }
 
-/// Bounded collector for a per-memory-capped page.
-///
-/// Uncapped (`cap == usize::MAX`) it is a plain top-`keep` heap. Capped it
-/// keeps each member's best `keep` pairs. A pair the cap-greedy selection
-/// takes among its first `L` picks sits within the top `(cap + 2) * L` of
-/// both its members' lists (every pair of a member ranked above it was
-/// either picked, at most `cap` per round over at most `L` rounds, or
-/// skipped for a saturated partner, at most `2L` of them), so a per-member
-/// bound of `(cap + 2) * L + 1` makes the selection over the kept
-/// candidates exactly the selection over every pair.
 struct CappedTop<T: PagePair> {
     keep: usize,
     cap: usize,
@@ -656,7 +545,6 @@ struct CappedTop<T: PagePair> {
 }
 
 impl<T: PagePair> CappedTop<T> {
-    /// A collector exact for the first `picks` cap-greedy picks.
     fn new(picks: usize, cap: usize) -> Self {
         let keep = if cap == usize::MAX {
             picks
@@ -694,7 +582,6 @@ impl<T: PagePair> CappedTop<T> {
         }
     }
 
-    /// Every kept candidate, best first, each once.
     fn candidates(self) -> Vec<T> {
         if self.cap == usize::MAX {
             return self.plain.into_sorted_vec();
@@ -706,8 +593,6 @@ impl<T: PagePair> CappedTop<T> {
     }
 }
 
-/// Best first with each member at most `cap` times; pairs over the cap
-/// fill only the room the capped picks leave, in rank order.
 fn select_with_fill<T: PagePair>(candidates: Vec<T>, k: usize, cap: usize) -> Vec<T> {
     let mut used: HashMap<u32, usize> = HashMap::new();
     let mut picks = Vec::with_capacity(k);
@@ -717,10 +602,9 @@ fn select_with_fill<T: PagePair>(candidates: Vec<T>, k: usize, cap: usize) -> Ve
             break;
         }
         let (a, b) = item.ends();
-        let room = |member: u32| used.get(&member).copied().unwrap_or(0) < cap;
-        if room(a) && room(b) {
-            *used.entry(a).or_insert(0) += 1;
-            *used.entry(b).or_insert(0) += 1;
+        if used.get(&a).copied().unwrap_or(0) < cap && used.get(&b).copied().unwrap_or(0) < cap {
+            *used.entry(a).or_default() += 1;
+            *used.entry(b).or_default() += 1;
             picks.push(item);
         } else {
             over.push(item);
@@ -731,11 +615,6 @@ fn select_with_fill<T: PagePair>(candidates: Vec<T>, k: usize, cap: usize) -> Ve
     picks
 }
 
-/// The cap-greedy round sequence: round 1 takes, in rank order, every
-/// pair whose members are both under `cap` picks in that round; round 2
-/// does the same over what is left, and so on. Every pair lands in exactly
-/// one round. Returns the sequence (at least `need` long unless every
-/// candidate is placed) and the end position of each round.
 fn greedy_rounds<T: PagePair>(candidates: Vec<T>, cap: usize, need: usize) -> (Vec<T>, Vec<usize>) {
     let mut sequence = Vec::new();
     let mut round_ends = Vec::new();
@@ -745,10 +624,10 @@ fn greedy_rounds<T: PagePair>(candidates: Vec<T>, cap: usize, need: usize) -> (V
         let mut rest = Vec::with_capacity(left.len());
         for item in left {
             let (a, b) = item.ends();
-            let room = |member: u32| used.get(&member).copied().unwrap_or(0) < cap;
-            if room(a) && room(b) {
-                *used.entry(a).or_insert(0) += 1;
-                *used.entry(b).or_insert(0) += 1;
+            if used.get(&a).copied().unwrap_or(0) < cap && used.get(&b).copied().unwrap_or(0) < cap
+            {
+                *used.entry(a).or_default() += 1;
+                *used.entry(b).or_default() += 1;
                 sequence.push(item);
             } else {
                 rest.push(item);
@@ -760,19 +639,13 @@ fn greedy_rounds<T: PagePair>(candidates: Vec<T>, cap: usize, need: usize) -> (V
     (sequence, round_ends)
 }
 
-/// One measured lane slice of a window.
 struct LaneSlice {
     pairs: Vec<Ranked>,
     eligible: u64,
     members: usize,
 }
 
-/// A read-only view of the recorded graph for one GhostLink query.
-///
-/// Built from the store's derived maps without cloning content. Only
-/// visible edges count: an edge with a retired (suppressed, undone or
-/// superseded) endpoint is invisible, so a retired record can neither link
-/// nor bridge two live memories.
+/// Read-only view of the recorded graph for a GhostLink query.
 pub struct GhostSnapshot<'s> {
     store: &'s StrataStore,
     filter: PoolFilter,
@@ -784,14 +657,10 @@ pub struct GhostSnapshot<'s> {
     kind_admitting: Vec<bool>,
     kind_typed: Vec<bool>,
     kind_legacy: Vec<bool>,
-    /// Proof-strength class per kind: 1 closed_by, 2 derived_from,
-    /// 3 touched, 0 anything else.
     kind_class: Vec<u8>,
     adj: Vec<Vec<Adj>>,
     typed_profile: Vec<bool>,
-    /// The id is a memory record (not an artifact such as a file anchor).
     is_memory: Vec<bool>,
-    /// Distinct neighbors over admitting edges (`|Nt|`).
     admit_degree: Vec<u32>,
     records: Vec<CompositionRecord>,
     record_nodes: HashSet<u32>,
@@ -799,17 +668,10 @@ pub struct GhostSnapshot<'s> {
     weave_degree: HashMap<u32, usize>,
     outcomes: HashMap<u32, BTreeSet<String>>,
     pool: Vec<u32>,
-    /// The measured lane's window: the first `measured_cap` typed pool
-    /// members in id order, or every typed pool member when the window
-    /// rotates. The lane owns exactly the pairs inside it.
     measured_window: Vec<bool>,
     measured_cap: usize,
-    /// Walk every typed member across pages in head-seeded blocks.
     rotating: bool,
-    /// Window members in blocks (id order inside each block).
     blocks: Vec<Vec<u32>>,
-    /// Measured windows in walk order: `(i, i)` owns the pairs inside
-    /// block `i`, `(i, j)` the pairs across blocks `i` and `j`.
     windows: Vec<(usize, usize)>,
     in_pool: Vec<bool>,
     scratch: RefCell<Scratch>,
@@ -832,11 +694,10 @@ fn find(parent: &mut [u32], mut node: u32) -> u32 {
 
 fn union(parent: &mut [u32], a: u32, b: u32) {
     let (ra, rb) = (find(parent, a), find(parent, b));
-    if ra != rb {
-        let (low, high) = if ra < rb { (ra, rb) } else { (rb, ra) };
-        if let Some(slot) = parent.get_mut(high as usize) {
-            *slot = low;
-        }
+    if ra != rb
+        && let Some(slot) = parent.get_mut(ra.max(rb) as usize)
+    {
+        *slot = ra.min(rb);
     }
 }
 
@@ -860,10 +721,8 @@ fn pairs(n: u64) -> u64 {
     n * n.saturating_sub(1) / 2
 }
 
-/// `(year, month)` of a unix-ms instant (proleptic Gregorian, UTC).
 fn year_month(ms: i64) -> (i64, u32) {
-    let days = ms.div_euclid(86_400_000);
-    let z = days + 719_468;
+    let z = ms.div_euclid(86_400_000) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
@@ -875,13 +734,51 @@ fn year_month(ms: i64) -> (i64, u32) {
 }
 
 impl<'s> GhostSnapshot<'s> {
-    /// Snapshot the recorded graph and select the pool `filter` names.
+    #[inline]
+    fn is_admitting(&self, kind: u16) -> bool {
+        self.kind_admitting
+            .get(kind as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn is_typed(&self, kind: u16) -> bool {
+        self.kind_typed.get(kind as usize).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn is_legacy(&self, kind: u16) -> bool {
+        self.kind_legacy
+            .get(kind as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn node_in_pool(&self, at: u32) -> bool {
+        self.in_pool.get(at as usize).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn has_typed_profile(&self, at: u32) -> bool {
+        self.typed_profile
+            .get(at as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn edges_of(&self, at: u32) -> &[Adj] {
+        self.adj
+            .get(at as usize)
+            .map_or([].as_slice(), Vec::as_slice)
+    }
+
+    /// Snapshot the recorded graph and select the pool matching `filter`.
     pub fn new(store: &'s StrataStore, filter: PoolFilter) -> Self {
         let nodes = store.node_map();
         let edges = store.edge_list();
-        // A scoped snapshot walks only its own scope: a memory recorded in
-        // another scope neither admits a pair nor appears in a proof path.
-        // Artifact ids (edge endpoints with no memory record) stay walkable.
         let hidden = |id: &str| {
             nodes.get(id).is_some_and(|record| {
                 !record.is_live()
@@ -966,15 +863,16 @@ impl<'s> GhostSnapshot<'s> {
             list.dedup_by_key(|edge| (edge.to, edge.kind, edge.forward));
         }
 
+        let n = ids.len();
         let mut snapshot = Self {
             store,
             filter,
             head_seq: store.log().head().last_acked_seq,
             head_clock_ms: store.head_clock_ms(),
-            typed_profile: vec![false; ids.len()],
-            admit_degree: vec![0; ids.len()],
-            in_pool: vec![false; ids.len()],
-            scratch: RefCell::new(Scratch::new(ids.len())),
+            typed_profile: vec![false; n],
+            admit_degree: vec![0; n],
+            in_pool: vec![false; n],
+            scratch: RefCell::new(Scratch::new(n)),
             ids,
             index,
             kinds,
@@ -997,26 +895,20 @@ impl<'s> GhostSnapshot<'s> {
             windows: Vec::new(),
             components: RefCell::new(None),
         };
-        for at in 0..snapshot.ids.len() {
-            let has_admit = snapshot.adj.get(at).is_some_and(|edges| {
-                edges.iter().any(|edge| {
-                    snapshot
-                        .kind_admitting
-                        .get(edge.kind as usize)
-                        .copied()
-                        .unwrap_or(false)
-                })
-            });
+        for at in 0..n {
+            let Ok(at_u32) = u32::try_from(at) else {
+                continue;
+            };
+            let has_admit = snapshot
+                .edges_of(at_u32)
+                .iter()
+                .any(|edge| snapshot.is_admitting(edge.kind));
             if let Some(slot) = snapshot.typed_profile.get_mut(at) {
                 *slot = has_admit;
             }
-            let admit_len = u32::try_from(at)
-                .ok()
-                .map(|at_u32| snapshot.typed_set(at_u32).len());
-            if let Some(slot) = snapshot.admit_degree.get_mut(at)
-                && let Some(len) = admit_len
-            {
-                *slot = u32::try_from(len).unwrap_or(u32::MAX);
+            let admit_len = snapshot.typed_set(at_u32).len();
+            if let Some(slot) = snapshot.admit_degree.get_mut(at) {
+                *slot = u32::try_from(admit_len).unwrap_or(u32::MAX);
             }
         }
         snapshot.load_records(nodes);
@@ -1031,12 +923,7 @@ impl<'s> GhostSnapshot<'s> {
             .pool
             .iter()
             .copied()
-            .filter(|&at| {
-                self.typed_profile
-                    .get(at as usize)
-                    .copied()
-                    .unwrap_or(false)
-            })
+            .filter(|&at| self.has_typed_profile(at))
             .collect();
         let cap = self.measured_cap.max(1);
         if !self.rotating || typed.len() <= cap {
@@ -1050,10 +937,6 @@ impl<'s> GhostSnapshot<'s> {
             self.windows = vec![(0, 0)];
             return;
         }
-        // Every typed member is measured: the lane owns every typed pair,
-        // walked one block pair (at most `cap` members) per window. Block
-        // membership is seeded by the log head, so the first page differs
-        // as the log grows and stays fixed for one head seq.
         for &at in &typed {
             if let Some(slot) = self.measured_window.get_mut(at as usize) {
                 *slot = true;
@@ -1087,13 +970,7 @@ impl<'s> GhostSnapshot<'s> {
             .collect();
     }
 
-    // The same snapshot with a smaller measured window (tests exercise the
-    // cap without thousands of members).
-
-    /// The same snapshot with a rotating measured window: every typed pool
-    /// member is measured, `MEASURED_MEMBER_CAP` members per window, in
-    /// blocks seeded by the log head and walked across pages. Cursors are
-    /// `gl2` cursors.
+    /// Enable rotating measured windows across head-seeded blocks (`gl2` cursors).
     pub fn with_rotating_window(mut self) -> Self {
         self.rotating = true;
         self.fill_measured_window();
@@ -1120,11 +997,9 @@ impl<'s> GhostSnapshot<'s> {
                 let (Some(kind), Some(&target)) = (derived, self.index.get(member)) else {
                     return false;
                 };
-                self.adj.get(at as usize).is_some_and(|edges| {
-                    edges
-                        .iter()
-                        .any(|edge| edge.to == target && edge.forward && edge.kind as usize == kind)
-                })
+                self.edges_of(at)
+                    .iter()
+                    .any(|edge| edge.to == target && edge.forward && edge.kind as usize == kind)
             };
             let member_edges = usize::from(member_edge(&first)) + usize::from(member_edge(&second));
             let live = |member: &str| nodes.get(member).is_some_and(NodeRecord::is_live);
@@ -1145,7 +1020,7 @@ impl<'s> GhostSnapshot<'s> {
             {
                 self.woven.insert((a.min(b), a.max(b)));
                 for member in [a, b] {
-                    *self.weave_degree.entry(member).or_insert(0) += 1;
+                    *self.weave_degree.entry(member).or_default() += 1;
                     if let Some(outcome) = &outcome_type {
                         self.outcomes
                             .entry(member)
@@ -1171,29 +1046,18 @@ impl<'s> GhostSnapshot<'s> {
 
     fn select_pool(&mut self, nodes: &BTreeMap<String, NodeRecord>) {
         for (id, record) in nodes {
-            if !record.is_live() || composition_pair(record).is_some() || hypothesis_record(record)
-            {
-                continue;
-            }
-            // Expired and future memories are not composition candidates
-            // (docs/TOOL-CONTRACTS.md). Validity is read at the log's own
-            // head clock, the clock retention is read at, so a page stays a
-            // function of the log head.
-            if record.valid_from_ms > self.head_clock_ms
+            if !record.is_live()
+                || composition_pair(record).is_some()
+                || hypothesis_record(record)
+                || record.valid_from_ms > self.head_clock_ms
                 || record.valid_until_ms <= self.head_clock_ms
-            {
-                continue;
-            }
-            if self
-                .filter
-                .scope
-                .as_deref()
-                .is_some_and(|scope| record.scope != scope)
-            {
-                continue;
-            }
-            if !self.filter.tags.is_empty()
-                && !record.tags.iter().any(|tag| self.filter.tags.contains(tag))
+                || self
+                    .filter
+                    .scope
+                    .as_deref()
+                    .is_some_and(|scope| record.scope != scope)
+                || (!self.filter.tags.is_empty()
+                    && !record.tags.iter().any(|tag| self.filter.tags.contains(tag)))
             {
                 continue;
             }
@@ -1206,16 +1070,12 @@ impl<'s> GhostSnapshot<'s> {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Accessors
-    // ------------------------------------------------------------------
-
     /// Log head (`last_acked_seq`) this snapshot was taken at.
     pub fn head_seq(&self) -> u64 {
         self.head_seq
     }
 
-    /// The pool the filter selected, in id order.
+    /// Selected pool member ids in id order.
     pub fn pool_ids(&self) -> Vec<&'s str> {
         self.pool
             .iter()
@@ -1223,21 +1083,17 @@ impl<'s> GhostSnapshot<'s> {
             .collect()
     }
 
-    /// Is `id` a pool member?
+    /// True when `id` is a pool member.
     pub fn in_pool(&self, id: &str) -> bool {
-        self.index
-            .get(id)
-            .and_then(|&at| self.in_pool.get(at as usize))
-            .copied()
-            .unwrap_or(false)
+        self.index.get(id).is_some_and(|&at| self.node_in_pool(at))
     }
 
-    /// Live composition records, in record-id order.
+    /// Live composition records in record-id order.
     pub fn records(&self) -> &[CompositionRecord] {
         &self.records
     }
 
-    /// Is `id` a live composition record?
+    /// True when `id` is a live composition record.
     pub fn is_record(&self, id: &str) -> bool {
         self.index
             .get(id)
@@ -1253,16 +1109,15 @@ impl<'s> GhostSnapshot<'s> {
             .unwrap_or(0)
     }
 
-    /// Did a complete live composition record weave this pair?
+    /// True when a complete live composition record wove `(first, second)`.
     pub fn is_woven(&self, first: &str, second: &str) -> bool {
         match (self.index.get(first), self.index.get(second)) {
-            (Some(&a), Some(&b)) => self.woven.contains(&(a.min(b), a.max(b))),
+            (Some(&a), Some(&b)) => self.woven_idx(a, b),
             _ => false,
         }
     }
 
-    /// Outcome types of every complete live record either member belongs
-    /// to, sorted and deduplicated (the SQLite prior-outcome rule).
+    /// Sorted, deduplicated outcome types of every complete live record either member belongs to.
     pub fn prior_outcomes(&self, first: &str, second: &str) -> Vec<String> {
         let mut out = BTreeSet::new();
         for id in [first, second] {
@@ -1273,18 +1128,12 @@ impl<'s> GhostSnapshot<'s> {
         out.into_iter().collect()
     }
 
-    /// Deterministic `Q16.16` outcome conductance multiplier `M_outcome(first, second)`
-    /// computed strictly from exact recorded composition outcomes on `first` and `second`.
+    /// Deterministic `Q16.16` outcome conductance multiplier `M_outcome(first, second)`.
     pub fn outcome_conductance_q16(&self, first: &str, second: &str) -> u64 {
-        let outcomes = self.prior_outcomes(first, second);
-        outcome_conductance_multiplier_q16(&outcomes)
+        outcome_conductance_multiplier_q16(&self.prior_outcomes(first, second))
     }
 
-    /// Full proof-carrying outcome conductance reading for unordered pair `(first, second)`,
-    /// pinned to [`Self::head_seq`] for bit-exact replay reproducibility.
-    ///
-    /// Attaches the exact live complete Strata composition record ids that contributed
-    /// outcomes to either endpoint (or directly wove the pair), in canonical id order.
+    /// Full proof-carrying outcome conductance reading for unordered pair `(first, second)`.
     pub fn outcome_conductance_for_pair(
         &self,
         first: &str,
@@ -1298,65 +1147,58 @@ impl<'s> GhostSnapshot<'s> {
         let outcomes = self.prior_outcomes(a, b);
         let multiplier_q16 = outcome_conductance_multiplier_q16(&outcomes);
         let relative_resistance_q16 = series_resistance_from_conductance_q16(multiplier_q16);
-        let mut receipts = BTreeSet::new();
-        for rec in &self.records {
-            if !rec.complete || rec.outcome_type.is_none() {
-                continue;
-            }
-            let touches_pair =
-                rec.first_id == a || rec.second_id == a || rec.first_id == b || rec.second_id == b;
-            if touches_pair {
-                receipts.insert(rec.id.clone());
-            }
-        }
+        let receipt_ids = self
+            .records
+            .iter()
+            .filter(|rec| {
+                rec.complete
+                    && rec.outcome_type.is_some()
+                    && (rec.first_id == a
+                        || rec.second_id == a
+                        || rec.first_id == b
+                        || rec.second_id == b)
+            })
+            .map(|rec| rec.id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         OutcomeConductanceEdge {
             first_id: a.to_string(),
             second_id: b.to_string(),
             multiplier_q16,
             relative_resistance_q16,
             outcomes,
-            receipt_ids: receipts.into_iter().collect(),
+            receipt_ids,
             head_seq: self.head_seq,
         }
     }
 
-    /// Every plasticized unordered pair in this snapshot — spanning both complete live
-    /// woven composition pairs and visible non-legacy recorded edges whose endpoints carry
-    /// recorded outcomes — sorted deterministically by `(first_id, second_id)`.
+    /// Every plasticized unordered pair in this snapshot sorted by `(first_id, second_id)`.
     pub fn outcome_conductance_edges(&self) -> Vec<OutcomeConductanceEdge> {
-        let mut pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for rec in &self.records {
-            if rec.complete && rec.outcome_type.is_some() {
-                pairs.insert((rec.first_id.as_str(), rec.second_id.as_str()));
-            }
-        }
+        let mut pairs: BTreeSet<(&str, &str)> = self
+            .records
+            .iter()
+            .filter(|rec| rec.complete && rec.outcome_type.is_some())
+            .map(|rec| (rec.first_id.as_str(), rec.second_id.as_str()))
+            .collect();
         for (a_idx, edges) in self.adj.iter().enumerate() {
             let Ok(a_u32) = u32::try_from(a_idx) else {
                 continue;
             };
             let a_has = self.outcomes.contains_key(&a_u32);
             for edge in edges {
-                if self
-                    .kind_legacy
-                    .get(edge.kind as usize)
-                    .copied()
-                    .unwrap_or(false)
-                {
+                if self.is_legacy(edge.kind) || a_u32 >= edge.to {
                     continue;
                 }
-                let b_u32 = edge.to;
-                if a_u32 >= b_u32 {
-                    continue;
-                }
-                if (a_has || self.outcomes.contains_key(&b_u32))
+                if (a_has || self.outcomes.contains_key(&edge.to))
                     && let (Some(&a_id), Some(&b_id)) =
-                        (self.ids.get(a_idx), self.ids.get(b_u32 as usize))
+                        (self.ids.get(a_idx), self.ids.get(edge.to as usize))
                 {
-                    if a_id <= b_id {
-                        pairs.insert((a_id, b_id));
+                    pairs.insert(if a_id <= b_id {
+                        (a_id, b_id)
                     } else {
-                        pairs.insert((b_id, a_id));
-                    }
+                        (b_id, a_id)
+                    });
                 }
             }
         }
@@ -1367,7 +1209,7 @@ impl<'s> GhostSnapshot<'s> {
             .collect()
     }
 
-    /// Is there a visible recorded edge of any kind between the two ids?
+    /// True when a visible recorded edge of any kind joins `first` and `second`.
     pub fn linked(&self, first: &str, second: &str) -> bool {
         match (self.index.get(first), self.index.get(second)) {
             (Some(&a), Some(&b)) => self.linked_idx(a, b),
@@ -1376,9 +1218,9 @@ impl<'s> GhostSnapshot<'s> {
     }
 
     fn linked_idx(&self, a: u32, b: u32) -> bool {
-        self.adj
-            .get(a as usize)
-            .is_some_and(|edges| edges.binary_search_by_key(&b, |edge| edge.to).is_ok())
+        self.edges_of(a)
+            .binary_search_by_key(&b, |edge| edge.to)
+            .is_ok()
     }
 
     fn woven_idx(&self, a: u32, b: u32) -> bool {
@@ -1387,25 +1229,16 @@ impl<'s> GhostSnapshot<'s> {
 
     fn typed_set(&self, at: u32) -> Vec<u32> {
         let mut out: Vec<u32> = self
-            .adj
-            .get(at as usize)
-            .map_or(&[][..], Vec::as_slice)
+            .edges_of(at)
             .iter()
-            .filter(|edge| {
-                self.kind_admitting
-                    .get(edge.kind as usize)
-                    .copied()
-                    .unwrap_or(false)
-            })
+            .filter(|edge| self.is_admitting(edge.kind))
             .map(|edge| edge.to)
             .collect();
         out.dedup();
         out
     }
 
-    /// Visible recorded neighbors of `id`: `(neighbor, link_type, forward)`,
-    /// in neighbor-id order. `legacy_inferred` links are included only when
-    /// asked for.
+    /// Visible recorded neighbors `(neighbor, link_type, forward)` of `id`.
     pub fn recorded_neighbors(
         &self,
         id: &str,
@@ -1414,18 +1247,9 @@ impl<'s> GhostSnapshot<'s> {
         let Some(&at) = self.index.get(id) else {
             return Vec::new();
         };
-        self.adj
-            .get(at as usize)
-            .map_or(&[][..], Vec::as_slice)
+        self.edges_of(at)
             .iter()
-            .filter(|edge| {
-                include_legacy
-                    || !self
-                        .kind_legacy
-                        .get(edge.kind as usize)
-                        .copied()
-                        .unwrap_or(false)
-            })
+            .filter(|edge| include_legacy || !self.is_legacy(edge.kind))
             .filter_map(|edge| {
                 Some((
                     (*self.ids.get(edge.to as usize)?).to_string(),
@@ -1436,9 +1260,7 @@ impl<'s> GhostSnapshot<'s> {
             .collect()
     }
 
-    /// The recorded strength (milli) of every edge touching `id`, keyed by
-    /// `(other endpoint, kind)`; parallel edges keep the strongest. One pass
-    /// over the log's edges, read as written: no score is derived.
+    /// Strongest recorded milli-strength per `(other_endpoint, link_type)` touching `id`.
     pub fn recorded_strengths(&self, id: &str) -> HashMap<(String, String), i64> {
         let mut out: HashMap<(String, String), i64> = HashMap::new();
         for edge in self.store.edge_list() {
@@ -1457,14 +1279,6 @@ impl<'s> GhostSnapshot<'s> {
         out
     }
 
-    // ------------------------------------------------------------------
-    // Walks
-    // ------------------------------------------------------------------
-
-    /// Level-synchronous BFS from `from` over edges whose kind passes
-    /// `edge_ok`, up to `radius`. Frontiers are walked in id order and a
-    /// node's parent is its first discoverer, so witnesses are deterministic
-    /// with ties broken by id. Stops early when `target` is reached.
     fn bfs(
         &self,
         scratch: &mut Scratch,
@@ -1479,7 +1293,7 @@ impl<'s> GhostSnapshot<'s> {
         for depth in 1..=radius {
             let mut next = Vec::new();
             for &node in &frontier {
-                for edge in self.adj.get(node as usize).map_or(&[][..], Vec::as_slice) {
+                for edge in self.edges_of(node) {
                     if !edge_ok(edge.kind) || scratch.seen(edge.to) {
                         continue;
                     }
@@ -1548,25 +1362,20 @@ impl<'s> GhostSnapshot<'s> {
                 for edge in list {
                     if edge.to as usize > at {
                         union(&mut all, at_u32, edge.to);
-                        if self
-                            .kind_typed
-                            .get(edge.kind as usize)
-                            .copied()
-                            .unwrap_or(false)
-                        {
+                        if self.is_typed(edge.kind) {
                             union(&mut typed, at_u32, edge.to);
                         }
                     }
                 }
             }
             for node in 0..n {
-                let root = find(&mut all, node);
+                let ra = find(&mut all, node);
                 if let Some(slot) = all.get_mut(node as usize) {
-                    *slot = root;
+                    *slot = ra;
                 }
-                let root = find(&mut typed, node);
+                let rt = find(&mut typed, node);
                 if let Some(slot) = typed.get_mut(node as usize) {
-                    *slot = root;
+                    *slot = rt;
                 }
             }
             *self.components.borrow_mut() = Some((all, typed));
@@ -1574,8 +1383,6 @@ impl<'s> GhostSnapshot<'s> {
         self.components.borrow()
     }
 
-    /// Shortest distance (and witness) within `radius`; `typed_only`
-    /// restricts the walk to vocabulary edges.
     fn distance(
         &self,
         a: u32,
@@ -1592,31 +1399,29 @@ impl<'s> GhostSnapshot<'s> {
             }
         }
         let mut scratch = self.scratch.borrow_mut();
-        let kind_typed = &self.kind_typed;
-        let edge_ok =
-            |kind: u16| !typed_only || kind_typed.get(kind as usize).copied().unwrap_or(false);
+        let edge_ok = |kind: u16| !typed_only || self.is_typed(kind);
         let depth = self.bfs(&mut scratch, a, radius, &edge_ok, Some(b))?;
-        let path = self.path_from(&scratch, a, b);
-        Some((depth, path))
+        Some((depth, self.path_from(&scratch, a, b)))
     }
 
-    /// Shortest path over admitting edges (`touched`, `derived_from`,
-    /// `closed_by`) within [`BRIDGE_MAX_HOPS`]. `None` when no such path
-    /// exists. This is the witness `open` freezes; it does not write.
+    /// Shortest path over admitting edges within [`BRIDGE_MAX_HOPS`].
     pub fn admitting_path(&self, from: &str, to: &str) -> Option<Vec<PathStep>> {
         let (&a, &b) = (self.index.get(from)?, self.index.get(to)?);
         if a == b {
             return None;
         }
-        let admitting = &self.kind_admitting;
-        let edge_ok = |kind: u16| admitting.get(kind as usize).copied().unwrap_or(false);
         let mut scratch = self.scratch.borrow_mut();
-        self.bfs(&mut scratch, a, BRIDGE_MAX_HOPS, &edge_ok, Some(b))?;
+        self.bfs(
+            &mut scratch,
+            a,
+            BRIDGE_MAX_HOPS,
+            &|k| self.is_admitting(k),
+            Some(b),
+        )?;
         Some(self.path_from(&scratch, a, b))
     }
 
-    /// Shortest recorded path over vocabulary edges (no `legacy_inferred`),
-    /// within `max_hops`, ties broken by id.
+    /// Shortest recorded path over vocabulary edges within `max_hops`.
     pub fn recorded_path(&self, from: &str, to: &str, max_hops: u32) -> Option<Vec<PathStep>> {
         let (&a, &b) = (self.index.get(from)?, self.index.get(to)?);
         if a == b {
@@ -1625,8 +1430,7 @@ impl<'s> GhostSnapshot<'s> {
         self.distance(a, b, max_hops, true).map(|(_, path)| path)
     }
 
-    /// Nodes on some shortest vocabulary path between `from` and `to`
-    /// (endpoints excluded) as `(id, hops from `from`)`, nearest first.
+    /// Intermediate nodes on shortest vocabulary paths between `from` and `to`.
     pub fn recorded_bridges(&self, from: &str, to: &str, max_hops: u32) -> Vec<(String, u32)> {
         let (Some(&a), Some(&b)) = (self.index.get(from), self.index.get(to)) else {
             return Vec::new();
@@ -1634,8 +1438,7 @@ impl<'s> GhostSnapshot<'s> {
         if a == b {
             return Vec::new();
         }
-        let kind_typed = &self.kind_typed;
-        let edge_ok = |kind: u16| kind_typed.get(kind as usize).copied().unwrap_or(false);
+        let edge_ok = |k: u16| self.is_typed(k);
         let mut scratch = self.scratch.borrow_mut();
         self.bfs(&mut scratch, a, max_hops, &edge_ok, None);
         let Some(total) = scratch.distance(b) else {
@@ -1647,9 +1450,9 @@ impl<'s> GhostSnapshot<'s> {
             .collect();
         self.bfs(&mut scratch, b, max_hops, &edge_ok, None);
         let mut out: Vec<(String, u32)> = from_a
-            .iter()
-            .filter(|(node, _)| **node != a && **node != b)
-            .filter_map(|(&node, &da)| {
+            .into_iter()
+            .filter(|&(node, _)| node != a && node != b)
+            .filter_map(|(node, da)| {
                 let db = scratch.distance(node)?;
                 (da + db == total)
                     .then(|| {
@@ -1664,107 +1467,26 @@ impl<'s> GhostSnapshot<'s> {
         out
     }
 
-    // ------------------------------------------------------------------
-    // Bridge lens
-    // ------------------------------------------------------------------
-
-    /// Every pool pair within [`BRIDGE_MAX_HOPS`] admitting-edge hops that
-    /// no live record wove, in `(first_id, second_id)` order. Unbounded:
-    /// propose ranks through [`Self::bridge_top`], which never holds more
-    /// than the page it returns.
-    pub fn bridge(&self) -> BridgeReport {
-        let (report, _) = self.bridge_top(usize::MAX, |_, _, _| 0.0);
-        report
-    }
-
-    /// The `k` best bridge pairs by `score(first_id, second_id, hops)`,
-    /// best first, ties by `(first_id, second_id)`, plus how many pairs the
-    /// walk admitted. BFS runs only from pool members that have an
-    /// admitting edge, over admitting edges only. Each admitted pair is
-    /// scored as the walk finds it and only the best `k` are kept, so a hub
-    /// that admits millions of pairs costs `k` candidates of memory; proof
-    /// paths are built for the kept pairs alone.
-    pub fn bridge_top(
-        &self,
-        k: usize,
-        mut score: impl FnMut(&str, &str, u32) -> f64,
-    ) -> (BridgeReport, usize) {
-        let admitting = &self.kind_admitting;
-        let edge_ok = |kind: u16| admitting.get(kind as usize).copied().unwrap_or(false);
-        let mut kept: BinaryHeap<Kept> = BinaryHeap::new();
-        let mut admitted = 0usize;
-        let mut woven_pairs_excluded = 0;
-        let mut with_edges = 0;
-        let mut touching: HashSet<(u32, u32, u16, bool)> = HashSet::new();
-        {
-            let mut scratch = self.scratch.borrow_mut();
-            for &a in &self.pool {
-                if !self.typed_profile.get(a as usize).copied().unwrap_or(false) {
-                    continue;
-                }
-                with_edges += 1;
-                for edge in self.adj.get(a as usize).map_or(&[][..], Vec::as_slice) {
-                    if admitting.get(edge.kind as usize).copied().unwrap_or(false) {
-                        let key = if edge.forward {
-                            (a, edge.to, edge.kind, true)
-                        } else {
-                            (edge.to, a, edge.kind, true)
-                        };
-                        touching.insert(key);
-                    }
-                }
-                scratch.reset();
-                scratch.visit(a, 0, (NO_PARENT, 0, true));
-                let mut frontier = vec![a];
-                for depth in 1..=BRIDGE_MAX_HOPS {
-                    let mut next = Vec::new();
-                    for &node in &frontier {
-                        for edge in self.adj.get(node as usize).map_or(&[][..], Vec::as_slice) {
-                            if !edge_ok(edge.kind) || scratch.seen(edge.to) {
-                                continue;
-                            }
-                            scratch.visit(edge.to, depth, (node, edge.kind, edge.forward));
-                            next.push(edge.to);
-                        }
-                    }
-                    if next.is_empty() {
-                        break;
-                    }
-                    next.sort_unstable();
-                    for &b in &next {
-                        if b <= a || !self.in_pool.get(b as usize).copied().unwrap_or(false) {
-                            continue;
-                        }
-                        if self.woven_idx(a, b) {
-                            woven_pairs_excluded += 1;
-                            continue;
-                        }
-                        admitted += 1;
-                        if k == 0 {
-                            continue;
-                        }
-                        if let (Some(&a_id), Some(&b_id)) =
-                            (self.ids.get(a as usize), self.ids.get(b as usize))
-                        {
-                            kept.push(Kept {
-                                score: score(a_id, b_id, depth),
-                                a,
-                                b,
-                                hops: depth,
-                            });
-                            if kept.len() > k {
-                                kept.pop();
-                            }
-                        }
-                    }
-                    frontier = next;
-                }
+    fn record_admitting_touching(&self, a: u32, touching: &mut HashSet<(u32, u32, u16, bool)>) {
+        for edge in self.edges_of(a) {
+            if self.is_admitting(edge.kind) {
+                touching.insert(if edge.forward {
+                    (a, edge.to, edge.kind, true)
+                } else {
+                    (edge.to, a, edge.kind, true)
+                });
             }
         }
-        let kept = kept.into_sorted_vec();
-        // Proof paths for the kept pairs only: one BFS per distinct source,
-        // the same walk (level-synchronous, first discoverer, id order) that
-        // admitted them.
+    }
+
+    fn build_bridge_report(
+        &self,
+        kept: Vec<Kept>,
+        with_edges: usize,
+        touching_len: usize,
+        woven_pairs_excluded: usize,
+        use_evidence_walk: bool,
+    ) -> BridgeReport {
         let mut targets: HashMap<u32, Vec<u32>> = HashMap::new();
         for pair in &kept {
             targets.entry(pair.a).or_default().push(pair.b);
@@ -1772,8 +1494,13 @@ impl<'s> GhostSnapshot<'s> {
         let mut paths: HashMap<(u32, u32), Vec<PathStep>> = HashMap::new();
         {
             let mut scratch = self.scratch.borrow_mut();
+            let edge_ok = |k: u16| self.is_admitting(k);
             for (a, bs) in targets {
-                self.bfs(&mut scratch, a, BRIDGE_MAX_HOPS, &edge_ok, None);
+                if use_evidence_walk {
+                    self.evidence_walk(&mut scratch, a);
+                } else {
+                    self.bfs(&mut scratch, a, BRIDGE_MAX_HOPS, &edge_ok, None);
+                }
                 for b in bs {
                     paths.insert((a, b), self.path_from(&scratch, a, b));
                 }
@@ -1790,24 +1517,96 @@ impl<'s> GhostSnapshot<'s> {
                 })
             })
             .collect();
+        BridgeReport {
+            head_seq: self.head_seq,
+            pool_size: self.pool.len(),
+            pool_nodes_with_admitting_edges: with_edges,
+            admitting_edges_touching_pool: touching_len,
+            woven_pairs_excluded,
+            candidates,
+        }
+    }
+
+    /// Every unwoven pool pair within [`BRIDGE_MAX_HOPS`] admitting-edge hops.
+    pub fn bridge(&self) -> BridgeReport {
+        self.bridge_top(usize::MAX, |_, _, _| 0.0).0
+    }
+
+    /// Top `k` bridge pairs scored by `score(first_id, second_id, hops)`, plus total admitted count.
+    pub fn bridge_top(
+        &self,
+        k: usize,
+        mut score: impl FnMut(&str, &str, u32) -> f64,
+    ) -> (BridgeReport, usize) {
+        let mut kept: BinaryHeap<Kept> = BinaryHeap::new();
+        let (mut admitted, mut woven_pairs_excluded, mut with_edges) = (0usize, 0usize, 0usize);
+        let mut touching: HashSet<(u32, u32, u16, bool)> = HashSet::new();
+        {
+            let mut scratch = self.scratch.borrow_mut();
+            for &a in &self.pool {
+                if !self.has_typed_profile(a) {
+                    continue;
+                }
+                with_edges += 1;
+                self.record_admitting_touching(a, &mut touching);
+                scratch.reset();
+                scratch.visit(a, 0, (NO_PARENT, 0, true));
+                let mut frontier = vec![a];
+                for depth in 1..=BRIDGE_MAX_HOPS {
+                    let mut next = Vec::new();
+                    for &node in &frontier {
+                        for edge in self.edges_of(node) {
+                            if !self.is_admitting(edge.kind) || scratch.seen(edge.to) {
+                                continue;
+                            }
+                            scratch.visit(edge.to, depth, (node, edge.kind, edge.forward));
+                            next.push(edge.to);
+                        }
+                    }
+                    if next.is_empty() {
+                        break;
+                    }
+                    next.sort_unstable();
+                    for &b in &next {
+                        if b <= a || !self.node_in_pool(b) {
+                            continue;
+                        }
+                        if self.woven_idx(a, b) {
+                            woven_pairs_excluded += 1;
+                            continue;
+                        }
+                        admitted += 1;
+                        if k > 0
+                            && let (Some(&a_id), Some(&b_id)) =
+                                (self.ids.get(a as usize), self.ids.get(b as usize))
+                        {
+                            kept.push(Kept {
+                                score: score(a_id, b_id, depth),
+                                a,
+                                b,
+                                hops: depth,
+                            });
+                            if kept.len() > k {
+                                kept.pop();
+                            }
+                        }
+                    }
+                    frontier = next;
+                }
+            }
+        }
         (
-            BridgeReport {
-                head_seq: self.head_seq,
-                pool_size: self.pool.len(),
-                pool_nodes_with_admitting_edges: with_edges,
-                admitting_edges_touching_pool: touching.len(),
+            self.build_bridge_report(
+                kept.into_sorted_vec(),
+                with_edges,
+                touching.len(),
                 woven_pairs_excluded,
-                candidates,
-            },
+                false,
+            ),
             admitted,
         )
     }
 
-    // ------------------------------------------------------------------
-    // Bridge proof strength
-    // ------------------------------------------------------------------
-
-    /// Weight of one admitting step between `from` and `to`.
     fn step_weight(&self, from: u32, to: u32, kind: u16) -> f64 {
         match self.kind_class.get(kind as usize).copied().unwrap_or(0) {
             1 => W_CLOSED_BY,
@@ -1822,9 +1621,6 @@ impl<'s> GhostSnapshot<'s> {
         }
     }
 
-    /// `1 / log2(2 + d)` for `d` admitting neighbors beyond the `own`
-    /// edges the path itself uses at `node`: a node the path merely passes
-    /// through costs nothing, a hub costs its fan-out.
     fn hub_damp(&self, node: u32, own: u32) -> f64 {
         let extra = self
             .admit_degree
@@ -1839,11 +1635,7 @@ impl<'s> GhostSnapshot<'s> {
         (self.hub_damp(a, 1) * self.hub_damp(b, 1)).sqrt()
     }
 
-    /// Proof strength of a bridge path: the product of its step weights
-    /// (an intermediate node's hub damping applied before the step that
-    /// leaves it), times the endpoints' geometric-mean hub damping, over
-    /// the hop count. `0.0` for an empty path or one this snapshot cannot
-    /// walk. Recomputes exactly what [`Self::bridge_ranked`] ranked by.
+    /// Proof strength of a bridge witness path.
     pub fn path_evidence(&self, path: &[PathStep]) -> f64 {
         let (Some(first), Some(last)) = (path.first(), path.last()) else {
             return 0.0;
@@ -1857,28 +1649,25 @@ impl<'s> GhostSnapshot<'s> {
             let (Some(from), Some(to)) = (at(&step.from), at(&step.to)) else {
                 return 0.0;
             };
-            let Some(kind) = self.kinds.iter().position(|kind| *kind == step.kind) else {
+            let Some(kind) = self
+                .kinds
+                .iter()
+                .position(|k| *k == step.kind)
+                .and_then(|k| u16::try_from(k).ok())
+            else {
                 return 0.0;
             };
-            if !self.kind_admitting.get(kind).copied().unwrap_or(false) {
+            if !self.is_admitting(kind) {
                 return 0.0;
             }
             if step_at > 0 {
                 strength *= self.hub_damp(from, 2);
             }
-            let Ok(kind_u16) = u16::try_from(kind) else {
-                return 0.0;
-            };
-            strength *= self.step_weight(from, to, kind_u16);
+            strength *= self.step_weight(from, to, kind);
         }
-        let path_len = f64::from(u32::try_from(path.len()).unwrap_or(u32::MAX));
-        strength * self.end_damp(a, b) / path_len
+        strength * self.end_damp(a, b) / f64::from(u32::try_from(path.len()).unwrap_or(u32::MAX))
     }
 
-    /// Level-synchronous walk from `from` over admitting edges up to
-    /// [`BRIDGE_MAX_HOPS`], keeping for every node the strongest shortest
-    /// path (strictly stronger replaces; ties keep the first discoverer in
-    /// id order). Returns `(node, hops)` in walk order, `from` excluded.
     fn evidence_walk(&self, scratch: &mut Scratch, from: u32) -> Vec<(u32, u32)> {
         scratch.reset();
         scratch.visit(from, 0, (NO_PARENT, 0, true));
@@ -1895,13 +1684,8 @@ impl<'s> GhostSnapshot<'s> {
                 } else {
                     scratch.best.get(node as usize).copied().unwrap_or(0.0) * self.hub_damp(node, 2)
                 };
-                for edge in self.adj.get(node as usize).map_or(&[][..], Vec::as_slice) {
-                    if !self
-                        .kind_admitting
-                        .get(edge.kind as usize)
-                        .copied()
-                        .unwrap_or(false)
-                    {
+                for edge in self.edges_of(node) {
+                    if !self.is_admitting(edge.kind) {
                         continue;
                     }
                     let gain = carry * self.step_weight(node, edge.to, edge.kind);
@@ -1934,44 +1718,26 @@ impl<'s> GhostSnapshot<'s> {
         reached
     }
 
-    /// The `k` best bridge pairs by `score(first_id, second_id, hops,
-    /// strength)`, each memory at most `per_member` times on the page (pairs
-    /// over the cap fill only room the capped picks leave), best first,
-    /// ties by `(first_id, second_id)`, plus how many pairs the walk
-    /// admitted. Admission is exactly [`Self::bridge_top`]'s; the proof of
-    /// each pair is its strongest shortest path and `strength` is
-    /// [`Self::path_evidence`] of that proof. `per_member == usize::MAX`
-    /// is uncapped. Memory stays bounded by the page (and the cap).
+    /// Top `k` bridge pairs scored by `(first_id, second_id, hops, strength)` with per-memory cap.
     pub fn bridge_ranked(
         &self,
         k: usize,
         per_member: usize,
         mut score: impl FnMut(&str, &str, u32, f64) -> f64,
     ) -> (BridgeReport, usize) {
-        let admitting = &self.kind_admitting;
         let mut top: CappedTop<Kept> = CappedTop::new(k, per_member);
-        let mut admitted = 0usize;
-        let mut woven_pairs_excluded = 0;
-        let mut with_edges = 0;
+        let (mut admitted, mut woven_pairs_excluded, mut with_edges) = (0usize, 0usize, 0usize);
         let mut touching: HashSet<(u32, u32, u16, bool)> = HashSet::new();
         {
             let mut scratch = self.scratch.borrow_mut();
             for &a in &self.pool {
-                if !self.typed_profile.get(a as usize).copied().unwrap_or(false) {
+                if !self.has_typed_profile(a) {
                     continue;
                 }
                 with_edges += 1;
-                for edge in self.adj.get(a as usize).map_or(&[][..], Vec::as_slice) {
-                    if admitting.get(edge.kind as usize).copied().unwrap_or(false) {
-                        touching.insert(if edge.forward {
-                            (a, edge.to, edge.kind, true)
-                        } else {
-                            (edge.to, a, edge.kind, true)
-                        });
-                    }
-                }
+                self.record_admitting_touching(a, &mut touching);
                 for (b, hops) in self.evidence_walk(&mut scratch, a) {
-                    if b <= a || !self.in_pool.get(b as usize).copied().unwrap_or(false) {
+                    if b <= a || !self.node_in_pool(b) {
                         continue;
                     }
                     if self.woven_idx(a, b) {
@@ -1979,15 +1745,13 @@ impl<'s> GhostSnapshot<'s> {
                         continue;
                     }
                     admitted += 1;
-                    if k == 0 {
-                        continue;
-                    }
-                    let strength = scratch.best.get(b as usize).copied().unwrap_or(0.0)
-                        * self.end_damp(a, b)
-                        / f64::from(hops);
-                    if let (Some(&a_id), Some(&b_id)) =
-                        (self.ids.get(a as usize), self.ids.get(b as usize))
+                    if k > 0
+                        && let (Some(&a_id), Some(&b_id)) =
+                            (self.ids.get(a as usize), self.ids.get(b as usize))
                     {
+                        let strength = scratch.best.get(b as usize).copied().unwrap_or(0.0)
+                            * self.end_damp(a, b)
+                            / f64::from(hops);
                         top.offer(Kept {
                             score: score(a_id, b_id, hops, strength),
                             a,
@@ -2003,51 +1767,13 @@ impl<'s> GhostSnapshot<'s> {
         } else {
             select_with_fill(top.candidates(), k, per_member)
         };
-        let mut targets: HashMap<u32, Vec<u32>> = HashMap::new();
-        for pair in &kept {
-            targets.entry(pair.a).or_default().push(pair.b);
-        }
-        let mut paths: HashMap<(u32, u32), Vec<PathStep>> = HashMap::new();
-        {
-            let mut scratch = self.scratch.borrow_mut();
-            for (a, bs) in targets {
-                self.evidence_walk(&mut scratch, a);
-                for b in bs {
-                    paths.insert((a, b), self.path_from(&scratch, a, b));
-                }
-            }
-        }
-        let candidates = kept
-            .into_iter()
-            .filter_map(|pair| {
-                Some(BridgeCandidate {
-                    first_id: (*self.ids.get(pair.a as usize)?).to_string(),
-                    second_id: (*self.ids.get(pair.b as usize)?).to_string(),
-                    hops: pair.hops,
-                    path: paths.remove(&(pair.a, pair.b)).unwrap_or_default(),
-                })
-            })
-            .collect();
         (
-            BridgeReport {
-                head_seq: self.head_seq,
-                pool_size: self.pool.len(),
-                pool_nodes_with_admitting_edges: with_edges,
-                admitting_edges_touching_pool: touching.len(),
-                woven_pairs_excluded,
-                candidates,
-            },
+            self.build_bridge_report(kept, with_edges, touching.len(), woven_pairs_excluded, true),
             admitted,
         )
     }
 
-    // ------------------------------------------------------------------
-    // Divergent lens
-    // ------------------------------------------------------------------
-
-    /// Evaluate one pair under the divergent lens, or `None` when it is not
-    /// eligible (not both in the pool, the same id, joined by any recorded
-    /// edge, or woven).
+    /// Evaluate one pair under the divergent lens, or `None` when ineligible.
     pub fn divergent_eval(&self, first: &str, second: &str) -> Option<DivergentEval> {
         let (&a, &b) = (self.index.get(first)?, self.index.get(second)?);
         self.divergent_eval_idx(a, b)
@@ -2055,8 +1781,8 @@ impl<'s> GhostSnapshot<'s> {
 
     fn eligible_idx(&self, a: u32, b: u32) -> bool {
         a != b
-            && self.in_pool.get(a as usize).copied().unwrap_or(false)
-            && self.in_pool.get(b as usize).copied().unwrap_or(false)
+            && self.node_in_pool(a)
+            && self.node_in_pool(b)
             && !self.linked_idx(a, b)
             && !self.woven_idx(a, b)
     }
@@ -2105,23 +1831,23 @@ impl<'s> GhostSnapshot<'s> {
     }
 
     fn filter_fingerprint(&self) -> String {
-        let mut body = Vec::new();
-        body.extend_from_slice(self.filter.scope.as_deref().unwrap_or("\u{0}*").as_bytes());
+        let mut body = Vec::from(self.filter.scope.as_deref().unwrap_or("\u{0}*").as_bytes());
         for tag in &self.filter.tags {
             body.push(0x1f);
             body.extend_from_slice(tag.as_bytes());
         }
-        blake3::hash(&body).to_hex()[..8].to_string()
+        blake3::hash(&body)
+            .to_hex()
+            .as_str()
+            .get(..8)
+            .unwrap_or_default()
+            .to_string()
     }
 
-    /// `gl1.<head>.<filter>.<offset>.<s>.<p>.<i>` for the plain ranking;
-    /// `gl2.<head>.<filter>.<window>.<offset>.<s>.<p>.<i>` for a capped or
-    /// rotating one.
     fn encode_cursor(&self, cursor: Cursor, ranked: bool) -> String {
-        let (s, p, i) = match cursor.slot {
-            Some(slot) => (slot.s, slot.p, slot.i),
-            None => (0, 0, 0),
-        };
+        let (s, p, i) = cursor
+            .slot
+            .map_or((0, 0, 0), |slot| (slot.s, slot.p, slot.i));
         let (head, filter) = (self.head_seq, self.filter_fingerprint());
         if ranked {
             format!(
@@ -2188,11 +1914,6 @@ impl<'s> GhostSnapshot<'s> {
         };
         let measured_offset = number(3)?;
         let (s, p, i) = (number(4)?, number(5)?, number(6)?);
-        // Every cursor this snapshot issues stays inside its own pool: the
-        // measured offset never passes the pool's pair count, and a slot
-        // pairs positions `i` and `i + s` of an `n`-member order. Anything
-        // else was not issued here, and paging on it would index past the
-        // order.
         let n = self.pool.len();
         if measured_offset as u64 > pairs(n as u64) {
             return Err(bad());
@@ -2212,23 +1933,14 @@ impl<'s> GhostSnapshot<'s> {
         })
     }
 
-    /// Retention the sampler orders by: FSRS retrievability at the log's
-    /// own head clock, so a page is a function of the log head alone.
     fn retention(&self, at: u32) -> f64 {
-        let Some(&id) = self.ids.get(at as usize) else {
-            return 0.0;
-        };
-        self.store
-            .retrievability_at(id, self.head_clock_ms)
-            .ok()
+        self.ids
+            .get(at as usize)
+            .and_then(|&id| self.store.retrievability_at(id, self.head_clock_ms).ok())
             .flatten()
             .unwrap_or(0.0)
     }
 
-    /// The sampler's member order: never-woven first, then retention
-    /// descending, then id; bucketed by exact (scope, node_type, creation
-    /// month) and interleaved round-robin so consecutive members come from
-    /// different buckets.
     fn spread_order(&self) -> Vec<u32> {
         let nodes = self.store.node_map();
         let mut members: Vec<(bool, f64, u32)> = self
@@ -2250,10 +1962,7 @@ impl<'s> GhostSnapshot<'s> {
         let mut bucket_of: HashMap<(&str, &str, (i64, u32)), usize> = HashMap::new();
         let mut buckets: Vec<Vec<u32>> = Vec::new();
         for (_, _, at) in members {
-            let Some(&id) = self.ids.get(at as usize) else {
-                continue;
-            };
-            let Some(record) = nodes.get(id) else {
+            let Some(record) = self.ids.get(at as usize).and_then(|&id| nodes.get(id)) else {
                 continue;
             };
             let key = (
@@ -2270,19 +1979,16 @@ impl<'s> GhostSnapshot<'s> {
             }
         }
         let mut order = Vec::with_capacity(self.pool.len());
-        let mut round = 0;
-        loop {
-            let mut any = false;
+        for round in 0.. {
+            let before = order.len();
             for bucket in &buckets {
                 if let Some(&at) = bucket.get(round) {
                     order.push(at);
-                    any = true;
                 }
             }
-            if !any {
+            if order.len() == before {
                 break;
             }
-            round += 1;
         }
         order
     }
@@ -2292,64 +1998,44 @@ impl<'s> GhostSnapshot<'s> {
             pool_size: self.pool.len(),
             ..DivergentSummary::default()
         };
-        // (has legacy link, has any other link) per pool pair.
         let mut links: HashMap<(u32, u32), (bool, bool)> = HashMap::new();
-        // A reciprocal pair of edges of one kind is one link.
         let mut distinct: HashSet<(u32, u32, u16)> = HashSet::new();
         let mut typed_member = 0u64;
         for &a in &self.pool {
-            if self.adj.get(a as usize).is_none_or(Vec::is_empty) {
+            if self.edges_of(a).is_empty() {
                 summary.isolated_nodes += 1;
             }
-            if self.typed_profile.get(a as usize).copied().unwrap_or(false) {
+            if self.has_typed_profile(a) {
                 typed_member += 1;
             }
-            for edge in self.adj.get(a as usize).map_or(&[][..], Vec::as_slice) {
-                if edge.to <= a || !self.in_pool.get(edge.to as usize).copied().unwrap_or(false) {
+            for edge in self.edges_of(a) {
+                if edge.to <= a || !self.node_in_pool(edge.to) {
                     continue;
                 }
                 let entry = links.entry((a, edge.to)).or_insert((false, false));
-                if self
-                    .kind_legacy
-                    .get(edge.kind as usize)
-                    .copied()
-                    .unwrap_or(false)
-                {
+                if self.is_legacy(edge.kind) {
                     entry.0 = true;
                 } else {
                     entry.1 = true;
                 }
-                if !distinct.insert((a, edge.to, edge.kind)) {
-                    continue;
-                }
-                if self
-                    .kind_legacy
-                    .get(edge.kind as usize)
-                    .copied()
-                    .unwrap_or(false)
-                {
-                    summary.legacy_edges_in_pool += 1;
-                }
-                if self
-                    .kind_typed
-                    .get(edge.kind as usize)
-                    .copied()
-                    .unwrap_or(false)
-                {
-                    summary.typed_edges_in_pool += 1;
+                if distinct.insert((a, edge.to, edge.kind)) {
+                    if self.is_legacy(edge.kind) {
+                        summary.legacy_edges_in_pool += 1;
+                    }
+                    if self.is_typed(edge.kind) {
+                        summary.typed_edges_in_pool += 1;
+                    }
                 }
             }
         }
         summary.nodes_with_typed_profile = usize::try_from(typed_member).unwrap_or(usize::MAX);
         summary.legacy_only_pairs_in_pool = links
             .values()
-            .filter(|(legacy, other)| *legacy && !*other)
+            .filter(|&&(legacy, other)| legacy && !other)
             .count();
-        let mut excluded: HashSet<(u32, u32)> = links.keys().copied().collect();
+        let mut excluded: HashSet<(u32, u32)> = links.into_keys().collect();
         for &(a, b) in &self.woven {
-            if self.in_pool.get(a as usize).copied().unwrap_or(false)
-                && self.in_pool.get(b as usize).copied().unwrap_or(false)
-            {
+            if self.node_in_pool(a) && self.node_in_pool(b) {
                 excluded.insert((a, b));
             }
         }
@@ -2362,7 +2048,7 @@ impl<'s> GhostSnapshot<'s> {
         let window = self.pool.iter().filter(|&&at| in_window(at)).count() as u64;
         let excluded_measured = excluded
             .iter()
-            .filter(|(a, b)| in_window(*a) && in_window(*b))
+            .filter(|&&(a, b)| in_window(a) && in_window(b))
             .count() as u64;
         summary.measured_members_beyond_cap =
             usize::try_from(typed_member.saturating_sub(window)).unwrap_or(usize::MAX);
@@ -2373,10 +2059,6 @@ impl<'s> GhostSnapshot<'s> {
         summary
     }
 
-    /// Score every eligible pair of measured window `window` into `sink`;
-    /// returns how many eligible pairs and how many members it walked.
-    /// Window `(i, i)` pairs the members of block `i`; `(i, j)` pairs each
-    /// member of block `i` with each member of block `j`.
     fn scan_window(&self, window: usize, sink: &mut dyn FnMut(Ranked)) -> (u64, usize) {
         let Some(&(i, j)) = self.windows.get(window) else {
             return (0, 0);
@@ -2391,7 +2073,6 @@ impl<'s> GhostSnapshot<'s> {
             .collect();
         let mut eligible = 0u64;
         let mut scratch = self.scratch.borrow_mut();
-        let edge_ok = |_: u16| true;
         for (at, &a) in left.iter().enumerate() {
             let partners = if i == j {
                 left.get(at + 1..).unwrap_or(&[])
@@ -2401,24 +2082,15 @@ impl<'s> GhostSnapshot<'s> {
             if partners.is_empty() {
                 continue;
             }
-            self.bfs(&mut scratch, a, DIVERGENT_RADIUS, &edge_ok, None);
-            // |Nt(a) & Nt(b)| for every b two typed hops away.
-            let mut shared: HashMap<u32, usize> = HashMap::new();
-            for &x in sets.get(&a).map_or(&[][..], Vec::as_slice) {
-                for edge in self.adj.get(x as usize).map_or(&[][..], Vec::as_slice) {
-                    if self
-                        .kind_admitting
-                        .get(edge.kind as usize)
-                        .copied()
-                        .unwrap_or(false)
-                        && edge.to != a
-                    {
-                        *shared.entry(edge.to).or_insert(0) += 1;
+            self.bfs(&mut scratch, a, DIVERGENT_RADIUS, &|_| true, None);
+            let mut shared: HashSet<u32> = HashSet::new();
+            for &x in sets.get(&a).map_or([].as_slice(), Vec::as_slice) {
+                for edge in self.edges_of(x) {
+                    if self.is_admitting(edge.kind) && edge.to != a {
+                        shared.insert(edge.to);
                     }
                 }
             }
-            // A neighbor reached over two admitting edges of different kinds
-            // counts once: recount against the deduplicated sets.
             for &b in partners {
                 if self.linked_idx(a, b) || self.woven_idx(a, b) {
                     continue;
@@ -2427,7 +2099,7 @@ impl<'s> GhostSnapshot<'s> {
                 let (Some(sa), Some(sb)) = (sets.get(&a), sets.get(&b)) else {
                     continue;
                 };
-                let common = if shared.contains_key(&b) {
+                let common = if shared.contains(&b) {
                     intersect_count(sa, sb)
                 } else {
                     0
@@ -2452,19 +2124,12 @@ impl<'s> GhostSnapshot<'s> {
         (eligible, left.len() + if i == j { 0 } else { right.len() })
     }
 
-    /// The best `take` measured pairs of the (single) window (score desc,
-    /// then support, then ids), how many eligible measured pairs were
-    /// evaluated, and how many members.
     fn measured_top(&self, take: usize) -> (Vec<Ranked>, u64, usize) {
         let mut top: CappedTop<Ranked> = CappedTop::new(take, usize::MAX);
         let (eligible, members) = self.scan_window(0, &mut |item| top.offer(item));
         (top.candidates(), eligible, members)
     }
 
-    /// Pairs `offset .. offset + room` of window `window`'s ranking. With a
-    /// per-member cap the ranking is the cap-greedy round sequence and the
-    /// slice stops at the end of a round, so no member passes the cap on a
-    /// page and every pair is reached exactly once across pages.
     fn window_slice(&self, window: usize, offset: usize, room: usize, cap: usize) -> LaneSlice {
         let need = offset.saturating_add(room);
         let mut top: CappedTop<Ranked> = CappedTop::new(need, cap);
@@ -2478,8 +2143,7 @@ impl<'s> GhostSnapshot<'s> {
         } else {
             let (sequence, round_ends) = greedy_rounds(top.candidates(), cap, need);
             let stop = round_ends
-                .iter()
-                .copied()
+                .into_iter()
                 .find(|&end| end > offset)
                 .unwrap_or(sequence.len())
                 .min(need);
@@ -2494,10 +2158,6 @@ impl<'s> GhostSnapshot<'s> {
         }
     }
 
-    /// Walk the schedule from `start`, keeping each member at most once on
-    /// the page. Beyond-radius pairs are taken first; pairs within the
-    /// radius are deferred and fill the page by larger `Path_min`. Pairs the
-    /// walk passes over are not revisited, so no pair repeats across pages.
     fn sample(
         &self,
         order: &[u32],
@@ -2537,7 +2197,6 @@ impl<'s> GhostSnapshot<'s> {
                     .copied()
                     .unwrap_or(false)
             {
-                // Both inside the measured window: the measured lane owns it.
                 continue;
             }
             if self.linked_idx(a, b) || self.woven_idx(a, b) {
@@ -2559,19 +2218,16 @@ impl<'s> GhostSnapshot<'s> {
             if chosen.len() >= need {
                 break;
             }
-            if used.contains(&a) || used.contains(&b) {
-                continue;
+            if !used.contains(&a) && !used.contains(&b) {
+                used.insert(a);
+                used.insert(b);
+                chosen.push((a, b));
             }
-            used.insert(a);
-            used.insert(b);
-            chosen.push((a, b));
         }
         (chosen, slot, scanned)
     }
 
-    /// One divergent page: the measured lane first (score desc, then ids),
-    /// then forced juxtapositions from the spread sampler. `cursor` resumes
-    /// a previous page of the same log head and filter.
+    /// Fetch one divergent page (`measured` lane first, then spread-sampled `juxtaposition` lane).
     pub fn divergent_page(
         &self,
         cursor: Option<&str>,
@@ -2580,11 +2236,7 @@ impl<'s> GhostSnapshot<'s> {
         self.divergent_page_with(cursor, limit, usize::MAX)
     }
 
-    /// [`Self::divergent_page`] with each memory at most `per_member` times
-    /// in the measured lane of a page (`usize::MAX` is uncapped). A capped
-    /// or rotating snapshot ranks each window as a cap-greedy round
-    /// sequence and pages with `gl2` cursors; every eligible pair is still
-    /// reached exactly once.
+    /// Fetch one divergent page with each memory appearing at most `per_member` times in `measured`.
     pub fn divergent_page_with(
         &self,
         cursor: Option<&str>,
@@ -2621,19 +2273,14 @@ impl<'s> GhostSnapshot<'s> {
                 if offset as u64 >= slice.eligible {
                     window += 1;
                     offset = 0;
-                    // A capped page never spans two windows: each window's
-                    // rounds know nothing of the other's picks.
                     if per_member == usize::MAX || measured.is_empty() {
                         continue;
                     }
                 }
-                // The page is full, or the slice stopped at a round or
-                // window end.
                 break;
             }
             summary.measured_members_evaluated = members;
-            let done = window >= self.windows.len();
-            (measured, window, offset, done)
+            (measured, window, offset, window >= self.windows.len())
         } else {
             let (ranked, measured_total, members) =
                 self.measured_top(cursor.measured_offset.saturating_add(limit));
@@ -2650,15 +2297,11 @@ impl<'s> GhostSnapshot<'s> {
         let room = limit - measured.len();
         let mut slot = cursor.slot;
         if measured_done && summary.juxtaposition_eligible_pairs == 0 {
-            // No pair belongs to the sampler: the measured lane was the whole
-            // schedule, so the cursor ends here instead of paging empty.
             slot = None;
         }
         let mut juxtaposition = Vec::new();
         if measured_done && room > 0 && slot.is_some() {
             let order = self.spread_order();
-            // Under a cap, a member the measured lane placed on this page
-            // is not placed again by the sampler.
             let used: HashSet<u32> = if per_member == usize::MAX {
                 HashSet::new()
             } else {
@@ -2704,7 +2347,7 @@ impl<'s> GhostSnapshot<'s> {
 }
 
 impl StrataStore {
-    /// A GhostLink snapshot of the recorded graph with the given pool.
+    /// Build a GhostLink snapshot of the recorded graph filtered by `filter`.
     pub fn ghost_snapshot(&self, filter: PoolFilter) -> GhostSnapshot<'_> {
         GhostSnapshot::new(self, filter)
     }

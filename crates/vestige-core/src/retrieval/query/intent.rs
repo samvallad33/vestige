@@ -2,9 +2,7 @@
 
 use crate::retrieval::*;
 
-// =========================================================================
 // QUERY ANALYSIS
-// =========================================================================
 
 #[derive(Clone)]
 pub(in crate::retrieval) struct QTerm {
@@ -27,10 +25,7 @@ pub(in crate::retrieval) struct QueryPlan {
     pub(in crate::retrieval) rare_entity_ids: Vec<u32>,
 }
 
-/// Normalize punctuation (preserving internal apostrophes in contractions like `i'm` / `don't`)
-/// into single-space-padded lowercase tokens so word-boundary cue matching never misfires on
-/// substrings ("Army" != "my", "server" != "serve", "Miami's" != "i'", "claim" != "aim")
-/// and never strips literal "$0".
+/// Normalize punctuation (preserving internal apostrophes in contractions like `i'm` / `don't`) into single-space-padded lowercase tokens so word-boundary cue matching never misfires on substrings ("Army" != "my", "server" != "serve", "Miami's" != "i'", "claim" != "aim") and never strips literal "$0".
 pub(in crate::retrieval) fn word_padded(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 4);
     out.push(' ');
@@ -43,8 +38,7 @@ pub(in crate::retrieval) fn word_padded(text: &str) -> String {
             && idx + 1 < chars.len()
             && chars[idx - 1].is_alphanumeric()
             && chars[idx + 1].is_alphanumeric();
-        // Glue a currency marker to the amount so "$0" stays the literal token "$0",
-        // and preserve internal colons between digits so "1:1" stays intact.
+        // Glue a currency marker to the amount so "$0" stays the literal token "$0", and preserve internal colons between digits so "1:1" stays intact.
         let is_currency = ch == '$' && idx + 1 < chars.len() && chars[idx + 1].is_ascii_digit();
         let is_ratio_colon = ch == ':'
             && idx > 0
@@ -116,9 +110,7 @@ pub fn classify(text: &str) -> QueryIntent {
         .collect::<DetHashSet<_>>()
         .len();
     QueryIntent {
-        // Public Skeptic-Audit contract: `classify` leaves `preference` false and sets
-        // `is_event_sequence` strictly from >=2 distinct explicit calendar markers; internal effective
-        // sequence/preference modes are derived in `rank_one` (`eff_it`) without mutating `RankResult.intent`.
+        // Public Skeptic-Audit contract: `classify` leaves `preference` false and sets `is_event_sequence` strictly from >=2 distinct explicit calendar markers; internal effective sequence/preference modes are derived in `rank_one` (`eff_it`) without mutating `RankResult.intent`.
         preference: false,
         current_state: false,
         assistant_attribution: false,

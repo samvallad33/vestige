@@ -1,8 +1,4 @@
 //! Tier C Engine #4 — Dechter Simple Temporal Network (STN) Metric Floyd-Warshall.
-//!
-//! Compiles integer day constraints `L_ij <= T_j - T_i <= U_ij` over `M <= 24` turns
-//! plus virtual origin `0`, executes exact `25^3` Floyd-Warshall (`< 4 us`), prunes
-//! negative-cycle contradictions, and co-seats metric endpoint pairs on interval queries.
 
 use crate::retrieval::QueryIntent;
 use crate::retrieval::index::Index;
@@ -171,8 +167,7 @@ pub(in crate::retrieval) fn solve_stn_floyd_warshall(
         }
         let ti = cand_turns[i];
         let tr_i = &ix.turns[ti];
-        // Anchor only to the single closest preceding same-session dated turn so
-        // unrelated cross-session entity hubs never create spurious negative cycles.
+        // Anchor only to the single closest preceding same-session dated turn so unrelated cross-session entity hubs never create spurious negative cycles.
         if let Some((j, _)) = cand_turns
             .iter()
             .take(m)

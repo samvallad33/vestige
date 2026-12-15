@@ -1,9 +1,4 @@
 //! Global registry of Strata store directories (`~/.vestige/stores.json`).
-//!
-//! Whenever `vestige-mcp` opens a `--data-dir <dir>` (or default store), it
-//! registers that path atomically in `~/.vestige/stores.json` so hook bridges
-//! (such as `agy-bridge.cjs`) can discover every isolated store automatically
-//! without manual config edits.
 
 use chrono::Utc;
 use directories::BaseDirs;
@@ -12,7 +7,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Environment variable overriding the global stores registry file path (useful for tests).
 pub const STORES_REGISTRY_ENV: &str = "VESTIGE_STORES_REGISTRY";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -34,11 +28,10 @@ pub struct StoreRegistryFile {
     pub stores: Vec<StoreEntry>,
 }
 
-fn default_version() -> u32 {
+const fn default_version() -> u32 {
     1
 }
 
-/// Default path to `~/.vestige/stores.json` (or `VESTIGE_STORES_REGISTRY` if set).
 pub fn default_registry_path() -> Option<PathBuf> {
     if let Ok(override_path) = std::env::var(STORES_REGISTRY_ENV) {
         let trimmed = override_path.trim();
@@ -49,20 +42,13 @@ pub fn default_registry_path() -> Option<PathBuf> {
     BaseDirs::new().map(|dirs| dirs.home_dir().join(".vestige").join("stores.json"))
 }
 
-fn strip_windows_verbatim(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let s = path.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
-}
-
 fn normalize_store_path(path: &Path) -> PathBuf {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    strip_windows_verbatim(&resolved)
+    #[cfg(windows)]
+    if let Some(rest) = resolved.to_string_lossy().strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    resolved
 }
 
 fn comparison_key(raw: &str) -> String {
@@ -78,10 +64,8 @@ fn comparison_key(raw: &str) -> String {
 }
 
 fn is_ephemeral_temp_path(path: &Path) -> bool {
-    let temp = normalize_store_path(&std::env::temp_dir());
-    let norm = normalize_store_path(path);
-    let temp_key = comparison_key(&temp.to_string_lossy());
-    let norm_key = comparison_key(&norm.to_string_lossy());
+    let temp_key = comparison_key(&normalize_store_path(&std::env::temp_dir()).to_string_lossy());
+    let norm_key = comparison_key(&normalize_store_path(path).to_string_lossy());
     if !temp_key.is_empty()
         && (norm_key == temp_key
             || norm_key.starts_with(&format!("{temp_key}{}", std::path::MAIN_SEPARATOR)))
@@ -91,31 +75,33 @@ fn is_ephemeral_temp_path(path: &Path) -> bool {
     norm_key.contains("tmp") && (norm_key.contains("vestige-test") || norm_key.contains("bountry-"))
 }
 
-/// Derive a readable short tag name for a Strata store directory.
 pub fn derive_store_name(store_dir: &Path) -> String {
     let base = store_dir
         .file_name()
         .map_or_else(|| "store".to_string(), |s| s.to_string_lossy().into_owned());
-    let lower = base.to_ascii_lowercase();
     let Some(parent) = store_dir.parent() else {
         return base;
     };
-    if lower == "store" || lower == "strata" || lower == ".vestige" {
+    if matches!(
+        base.to_ascii_lowercase().as_str(),
+        "store" | "strata" | ".vestige"
+    ) {
         let parent_name = parent
             .file_name()
-            .map_or_default(|s| s.to_string_lossy().into_owned());
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         if parent_name.eq_ignore_ascii_case(".vestige") {
-            if let Some(grand) = parent.parent().and_then(|p| p.file_name()) {
-                let g = grand.to_string_lossy().to_string();
-                // Home directory `~/.vestige/store` -> "default"
-                if let Some(home) = BaseDirs::new()
-                    && comparison_key(&parent.parent().unwrap_or(parent).to_string_lossy())
+            if let Some(grand_dir) = parent.parent()
+                && let Some(grand) = grand_dir.file_name()
+            {
+                if BaseDirs::new().is_some_and(|home| {
+                    comparison_key(&grand_dir.to_string_lossy())
                         == comparison_key(&home.home_dir().to_string_lossy())
-                {
+                }) {
                     return "default".to_string();
                 }
+                let g = grand.to_string_lossy();
                 if !g.is_empty() {
-                    return g;
+                    return g.into_owned();
                 }
             }
             return "default".to_string();
@@ -131,28 +117,25 @@ fn parse_registry_bytes(raw: &str) -> StoreRegistryFile {
     if let Ok(parsed) = serde_json::from_str::<StoreRegistryFile>(raw) {
         return parsed;
     }
-    // Tolerate a plain JSON array of path strings or mixed entries.
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-        let arr = val
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
+        && let Some(items) = val
             .as_array()
-            .or_else(|| val.get("stores").and_then(|v| v.as_array()));
-        if let Some(items) = arr {
-            let mut stores = Vec::new();
-            for item in items {
-                if let Some(p) = item.as_str() {
-                    let pb = PathBuf::from(p);
-                    stores.push(StoreEntry {
-                        path: p.to_string(),
-                        name: derive_store_name(&pb),
-                        repo_path: None,
-                        last_seen: None,
-                    });
-                } else if let Ok(entry) = serde_json::from_value::<StoreEntry>(item.clone()) {
-                    stores.push(entry);
-                }
+            .or_else(|| val.get("stores").and_then(serde_json::Value::as_array))
+    {
+        let mut stores = Vec::new();
+        for item in items {
+            if let Some(p) = item.as_str() {
+                stores.push(StoreEntry {
+                    path: p.to_string(),
+                    name: derive_store_name(Path::new(p)),
+                    repo_path: None,
+                    last_seen: None,
+                });
+            } else if let Ok(entry) = serde_json::from_value::<StoreEntry>(item.clone()) {
+                stores.push(entry);
             }
-            return StoreRegistryFile { version: 1, stores };
         }
+        return StoreRegistryFile { version: 1, stores };
     }
     StoreRegistryFile {
         version: 1,
@@ -160,8 +143,6 @@ fn parse_registry_bytes(raw: &str) -> StoreRegistryFile {
     }
 }
 
-/// Register `store_dir` in the specified registry file (or `~/.vestige/stores.json`).
-/// Returns `Ok(true)` if the registry was written, `Ok(false)` if skipped (e.g., ephemeral temp dir).
 pub fn register_store_at(
     store_dir: &Path,
     registry_path: &Path,
@@ -221,7 +202,6 @@ pub fn register_store_at(
     );
     let tmp_path = registry_path.with_file_name(tmp_name);
     fs::write(&tmp_path, format!("{body}\n"))?;
-    // On Windows fs::rename fails if target exists; remove/replace cleanly.
     if let Err(rename_err) = fs::rename(&tmp_path, registry_path) {
         let _ = fs::remove_file(registry_path);
         if fs::rename(&tmp_path, registry_path).is_err() {
@@ -232,7 +212,6 @@ pub fn register_store_at(
     Ok(true)
 }
 
-/// Best-effort registration into the global `~/.vestige/stores.json` (or `VESTIGE_STORES_REGISTRY`).
 pub fn register_store(store_dir: &Path) -> io::Result<bool> {
     let explicit_env = std::env::var(STORES_REGISTRY_ENV).is_ok_and(|v| !v.trim().is_empty());
     let Some(reg_path) = default_registry_path() else {

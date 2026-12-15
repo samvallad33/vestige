@@ -1,33 +1,20 @@
-//! `source_sync` MCP tool (#57) — index an external system into Vestige.
-//!
-//! Turns Vestige into a durable, offline, provenance-linked retrieval layer
-//! over a long-lived external system. GitHub Issues and Redmine are the first
-//! reference connectors: Vestige indexes issues, comments/journals, and source
-//! metadata as source-aware memories you can search semantically and cite back
-//! to the canonical issue URL — re-runnable idempotently (no duplicates) and
-//! able to tombstone issues that vanish upstream.
-//!
-//! Unlike the official GitHub MCP server (a stateless live API proxy), this
-//! keeps a local index: searchable offline, embedded for semantic recall,
-//! joinable with the rest of your memory, and temporally versioned.
-//!
-//! ## Auth (security)
-//!
-//! Tokens are read from environment variables (`GITHUB_TOKEN` /
-//! `VESTIGE_GITHUB_TOKEN`, `REDMINE_API_KEY` / `VESTIGE_REDMINE_API_KEY`) and
-//! never from tool arguments, so credentials are not logged in the conversation.
-//! Public GitHub repositories and anonymous Redmine instances can work without a
-//! token/key at lower capability.
+//! `source_sync` MCP tool (#57) — index an external system (GitHub Issues, Redmine) into Vestige.
 
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-
 use vestige_core::ConnectionRecord;
 use vestige_core::storage::Storage;
 
-/// JSON schema for the `source_sync` tool.
+// hardcode-scan: protocol (GitHub documented issue-closing keywords)
+const CLOSING_KEYWORDS: &[&str] = &[
+    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+];
+
+#[cfg(not(feature = "connectors"))]
+const NO_CONNECTORS_MSG: &str = "This Vestige build was compiled without the 'connectors' feature. Rebuild with --features connectors to enable source_sync.";
+
 pub fn schema() -> Value {
     json!({
         "type": "object",
@@ -38,14 +25,8 @@ pub fn schema() -> Value {
                 "description": "'github' (issues) or 'redmine' (a project).",
                 "default": "github"
             },
-            "repo": {
-                "type": "string",
-                "description": "GitHub: repository as 'owner/name'."
-            },
-            "project": {
-                "type": "string",
-                "description": "Redmine: project slug or id. Host from REDMINE_URL."
-            },
+            "repo": {"type": "string", "description": "GitHub: repository as 'owner/name'."},
+            "project": {"type": "string", "description": "Redmine: project slug or id. Host from REDMINE_URL."},
             "reconcile": {
                 "type": "boolean",
                 "description": "Also tombstone local memories for issues gone upstream (full enumeration). Default false.",
@@ -82,26 +63,9 @@ fn default_source() -> String {
     "github".to_string()
 }
 
-/// Read the GitHub token from the environment (never from tool args).
-fn github_token() -> Option<String> {
-    std::env::var("GITHUB_TOKEN")
-        .or_else(|_| std::env::var("VESTIGE_GITHUB_TOKEN"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-}
-
-/// Read the Redmine API key from the environment (never from tool args).
-fn redmine_api_key() -> Option<String> {
-    std::env::var("REDMINE_API_KEY")
-        .or_else(|_| std::env::var("VESTIGE_REDMINE_API_KEY"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-}
-
-/// Read the Redmine base URL from the environment.
-fn redmine_url() -> Option<String> {
-    std::env::var("REDMINE_URL")
-        .or_else(|_| std::env::var("VESTIGE_REDMINE_URL"))
+fn env_nonempty(primary: &str, fallback: &str) -> Option<String> {
+    std::env::var(primary)
+        .or_else(|_| std::env::var(fallback))
         .ok()
         .filter(|s| !s.trim().is_empty())
 }
@@ -111,10 +75,6 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
-
-    // Clamp to the schema's advertised maximum (1000). The JSON-schema `maximum`
-    // is advisory only — a client can still send a larger value — so enforce it
-    // here to bound the paginated fetch loop.
     let max_pages = args.max_pages.unwrap_or(10).clamp(1, 1000);
 
     match args.source.as_str() {
@@ -137,7 +97,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 .as_deref()
                 .filter(|p| !p.trim().is_empty())
                 .ok_or_else(|| "redmine requires a 'project' identifier".to_string())?;
-            let base_url = redmine_url().ok_or_else(|| {
+            let base_url = env_nonempty("REDMINE_URL", "VESTIGE_REDMINE_URL").ok_or_else(|| {
                 "set the REDMINE_URL env var to the Redmine host (e.g. https://redmine.example.com)"
                     .to_string()
             })?;
@@ -149,9 +109,11 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
     }
 }
 
-/// Connectors are feature-gated; surface a clear message when the build omits
-/// them rather than failing obscurely.
 #[cfg(not(feature = "connectors"))]
+#[allow(
+    clippy::unused_async,
+    reason = "matches feature-enabled async signature"
+)]
 async fn execute_github(
     _storage: &Arc<Storage>,
     _owner: &str,
@@ -163,6 +125,10 @@ async fn execute_github(
 }
 
 #[cfg(not(feature = "connectors"))]
+#[allow(
+    clippy::unused_async,
+    reason = "matches feature-enabled async signature"
+)]
 async fn execute_redmine(
     _storage: &Arc<Storage>,
     _base_url: &str,
@@ -172,10 +138,6 @@ async fn execute_redmine(
 ) -> Result<Value, String> {
     Err(NO_CONNECTORS_MSG.to_string())
 }
-
-#[cfg(not(feature = "connectors"))]
-const NO_CONNECTORS_MSG: &str = "This Vestige build was compiled without the 'connectors' feature. \
-     Rebuild with --features connectors to enable source_sync.";
 
 #[cfg(feature = "connectors")]
 async fn execute_github(
@@ -188,9 +150,10 @@ async fn execute_github(
     use vestige_core::connectors::github::{GithubConfig, GithubConnector};
     use vestige_core::connectors::run_sync;
 
-    let config = GithubConfig::new(owner, repo).with_token(github_token());
-    let connector =
-        GithubConnector::new(config).map_err(|e| format!("connector init failed: {e}"))?;
+    let token = env_nonempty("GITHUB_TOKEN", "VESTIGE_GITHUB_TOKEN");
+    let authed = token.is_some();
+    let connector = GithubConnector::new(GithubConfig::new(owner, repo).with_token(token))
+        .map_err(|e| format!("connector init failed: {e}"))?;
 
     let report = run_sync(storage.as_ref(), &connector, reconcile, max_pages)
         .await
@@ -198,12 +161,6 @@ async fn execute_github(
 
     let scope = format!("{owner}/{repo}");
     let total = report.created + report.updated + report.unchanged;
-    let authed = github_token().is_some();
-
-    // closed_by chain linking: local-only, deterministic, best-effort. The
-    // connector payload carries no closing-PR reference (issues + comments
-    // only; no timeline events), so the link is built purely from what is
-    // already ingested. Failures degrade to zero links, never a sync error.
     let closed_by_links = link_closed_by_from_local_commits(storage, &scope);
 
     let summary = format!(
@@ -248,30 +205,21 @@ async fn execute_github(
     }))
 }
 
-// ============================================================================
-// closed_by CHAIN LINKING (github issues → closing commits)
-// ============================================================================
-
-/// GitHub's issue-closing keywords ("Linking a pull request to an issue"),
-/// matched case-insensitively as whole words.
-// hardcode-scan: protocol (GitHub documented issue-closing keywords)
-const CLOSING_KEYWORDS: &[&str] = &[
-    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
-];
-
-/// Does `line` contain any closing keyword as a whole word? ("discloses"
-/// contains "closes" but is not one.)
 fn line_has_closing_keyword(line_lower: &str) -> bool {
     for keyword in CLOSING_KEYWORDS {
         let mut from = 0usize;
-        while let Some(pos) = line_lower[from..].find(keyword) {
+        while let Some(pos) = line_lower.get(from..).and_then(|s| s.find(keyword)) {
             let start = from + pos;
             let end = start + keyword.len();
-            let before_ok = line_lower[..start]
+            let before_ok = line_lower
+                .get(..start)
+                .unwrap_or("")
                 .chars()
                 .next_back()
                 .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-            let after_ok = line_lower[end..]
+            let after_ok = line_lower
+                .get(end..)
+                .unwrap_or("")
                 .chars()
                 .next()
                 .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
@@ -284,19 +232,21 @@ fn line_has_closing_keyword(line_lower: &str) -> bool {
     false
 }
 
-/// Does `line` reference `#<issue_number>` EXACTLY? `#420` must not satisfy
-/// issue 42, and the `#` must start the reference (not `##42` or `abc#42`).
 fn line_references_issue(line: &str, issue_number: &str) -> bool {
     let target = format!("#{issue_number}");
     let mut from = 0usize;
-    while let Some(pos) = line[from..].find(&target) {
+    while let Some(pos) = line.get(from..).and_then(|s| s.find(&target)) {
         let start = from + pos;
         let end = start + target.len();
-        let leading_ok = line[..start]
+        let leading_ok = line
+            .get(..start)
+            .unwrap_or("")
             .chars()
             .next_back()
             .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '#'));
-        let trailing_ok = line[end..]
+        let trailing_ok = line
+            .get(end..)
+            .unwrap_or("")
             .chars()
             .next()
             .is_none_or(|c| !c.is_ascii_digit());
@@ -308,29 +258,15 @@ fn line_references_issue(line: &str, issue_number: &str) -> bool {
     false
 }
 
-/// Does this commit-record content close `#<issue_number>`?
-///
-/// Exact and line-scoped: a closing keyword and the bare `#<number>` must
-/// appear on the SAME line, so a keyword in the subject never pairs with a
-/// reference three lines down in the diff body, and near-miss numbers
-/// (`#420` for #42) never match.
 fn commit_closes_issue(content: &str, issue_number: &str) -> bool {
-    if issue_number.is_empty() || !issue_number.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    content.lines().any(|line| {
-        line_has_closing_keyword(&line.to_lowercase()) && line_references_issue(line, issue_number)
-    })
+    !issue_number.is_empty()
+        && issue_number.bytes().all(|b| b.is_ascii_digit())
+        && content.lines().any(|line| {
+            line_has_closing_keyword(&line.to_lowercase())
+                && line_references_issue(line, issue_number)
+        })
 }
 
-/// Ensure a `closed_by` edge (issue node → closing commit node) for every
-/// closed github issue in `scope` that a locally ingested git-commit record
-/// claims to close. Local-only and deterministic: no remote fetch, no new
-/// API calls — the connector payload carries no closing-PR reference, so the
-/// link is built from `memory_connections` neighbors that already exist in
-/// the store. Edges are written through the existing `save_connection`
-/// (`INSERT OR REPLACE`), so re-running a sync re-ensures the same edge
-/// instead of duplicating it. Returns the number of edges ensured.
 pub(crate) fn link_closed_by_from_local_commits(storage: &Arc<Storage>, scope: &str) -> usize {
     let Ok(issues) = storage.closed_issue_nodes("github", scope) else {
         return 0;
@@ -345,19 +281,19 @@ pub(crate) fn link_closed_by_from_local_commits(storage: &Arc<Storage>, scope: &
     let mut linked = 0usize;
     for issue in &issues {
         for commit in &commits {
-            if !commit_closes_issue(&commit.content, &issue.issue_number) {
-                continue;
-            }
-            let edge = ConnectionRecord {
-                source_id: issue.node_id.clone(),
-                target_id: commit.node_id.clone(),
-                strength: 1.0,
-                link_type: "closed_by".to_string(),
-                created_at: now,
-                last_activated: now,
-                activation_count: 0,
-            };
-            if storage.save_connection(&edge).is_ok() {
+            if commit_closes_issue(&commit.content, &issue.issue_number)
+                && storage
+                    .save_connection(&ConnectionRecord {
+                        source_id: issue.node_id.clone(),
+                        target_id: commit.node_id.clone(),
+                        strength: 1.0,
+                        link_type: "closed_by".to_string(),
+                        created_at: now,
+                        last_activated: now,
+                        activation_count: 0,
+                    })
+                    .is_ok()
+            {
                 linked += 1;
             }
         }
@@ -376,17 +312,17 @@ async fn execute_redmine(
     use vestige_core::connectors::redmine::{RedmineConfig, RedmineConnector};
     use vestige_core::connectors::run_sync;
 
-    let config = RedmineConfig::new(base_url, project).with_api_key(redmine_api_key());
+    let api_key = env_nonempty("REDMINE_API_KEY", "VESTIGE_REDMINE_API_KEY");
+    let authed = api_key.is_some();
     let connector =
-        RedmineConnector::new(config).map_err(|e| format!("connector init failed: {e}"))?;
+        RedmineConnector::new(RedmineConfig::new(base_url, project).with_api_key(api_key))
+            .map_err(|e| format!("connector init failed: {e}"))?;
 
     let report = run_sync(storage.as_ref(), &connector, reconcile, max_pages)
         .await
         .map_err(|e| format!("sync failed: {e}"))?;
 
     let total = report.created + report.updated + report.unchanged;
-    let authed = redmine_api_key().is_some();
-
     let summary = format!(
         "Synced redmine project '{project}': {} created, {} updated, {} unchanged{} ({total} records seen{}).",
         report.created,

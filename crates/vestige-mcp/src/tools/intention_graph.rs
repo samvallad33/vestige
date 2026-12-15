@@ -8,12 +8,8 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use vestige_core::{Storage, intention_graph::Command};
 
-/// How far ahead of the wall clock a caller-supplied evaluation clock may be.
-/// Committed graph state never accepts an earlier clock afterwards, so an
-/// unbounded value would freeze the scope against every later command.
 const MAX_CLOCK_AHEAD_HOURS: i64 = 24;
 
-/// Extend the compatible intention interface without adding another MCP tool.
 pub fn schema() -> Value {
     let mut schema = super::intention_unified::schema();
     if let Some(arr) = schema
@@ -28,13 +24,11 @@ pub fn schema() -> Value {
     {
         props.insert(
             "scope".to_string(),
-            json!({"type":"string","default":"user","maxLength":128,
-                "description":"[set] Project namespace for the intention; recall resurfacing never crosses scopes. [list/check] Restrict to one namespace; omit for all namespaces. [graph] Local intention namespace, not an authorization boundary."}),
+            json!({"type":"string","default":"user","maxLength":128,"description":"[set] Project namespace for the intention; recall resurfacing never crosses scopes. [list/check] Restrict to one namespace; omit for all namespaces. [graph] Local intention namespace, not an authorization boundary."}),
         );
         props.insert(
             "at".to_string(),
-            json!({"type":"string","format":"date-time",
-                "description":"[graph] Explicit evaluation clock for reproducible fixtures; defaults to now. Must not be more than 24 hours ahead of the current time."}),
+            json!({"type":"string","format":"date-time","description":"[graph] Explicit evaluation clock for reproducible fixtures; defaults to now. Must not be more than 24 hours ahead of the current time."}),
         );
         let mut command = vestige_core::intention_graph::schema();
         if let Some(cmd_obj) = command.as_object_mut() {
@@ -42,8 +36,6 @@ pub fn schema() -> Value {
                 "description".to_string(),
                 json!("[graph] Evidence-aware plan/revise/observe/evaluate/explain/portfolio/complete/cancel/acknowledge. replay checks committed history. memory_snapshot reads a scoped content digest; refresh_memory observes it using memory_id,event_id,source_revision. No external actions or fact verification."),
             );
-            // Adapter commands have disjoint action tags and never accept caller values
-            // for the reserved local-memory source namespace.
             if let Some(variants) = cmd_obj.get_mut("oneOf").and_then(Value::as_array_mut) {
                 // hardcode-scan: protocol (JSON-RPC / JSON-schema keys)
                 variants.extend([
@@ -58,7 +50,6 @@ pub fn schema() -> Value {
     schema
 }
 
-/// Route new graph commands while retaining all existing intention actions.
 pub async fn execute(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -68,11 +59,12 @@ pub async fn execute(
         .as_ref()
         .and_then(|a| a.get("action"))
         .and_then(Value::as_str)
-        != Some("graph")
+        == Some("graph")
     {
-        return super::intention_unified::execute(storage, cognitive, args).await;
+        execute_graph(storage, args.as_ref().ok_or("Missing arguments")?)
+    } else {
+        super::intention_unified::execute(storage, cognitive, args).await
     }
-    execute_graph(storage, args.as_ref().ok_or("Missing arguments")?)
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -116,7 +108,7 @@ fn execute_graph(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> 
     if let Some(allowed) = adapter_fields
         && raw
             .as_object()
-            .is_some_and(|object| object.keys().any(|key| !allowed.contains(&key.as_str())))
+            .is_some_and(|obj| obj.keys().any(|k| !allowed.contains(&k.as_str())))
     {
         return Err("Unexpected field in intention graph adapter command".into());
     }
@@ -133,12 +125,15 @@ fn execute_graph(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> 
                 .and_then(Value::as_u64)
                 .filter(|r| *r > 0)
                 .ok_or("source_revision must be a positive integer")?;
-            let command: Command = serde_json::from_value(json!({"action":"observe",
-                "event_id":field(raw,"event_id")?,
-                "source_key":snapshot.get("source_key").cloned().unwrap_or(Value::Null),
-                "source_revision":revision,
-                "value":snapshot.get("value").cloned().unwrap_or(Value::Null),
-                "observed_events":[],"covered_events":[]}))
+            let command: Command = serde_json::from_value(json!({
+                "action": "observe",
+                "event_id": field(raw, "event_id")?,
+                "source_key": snapshot.get("source_key").cloned().unwrap_or(Value::Null),
+                "source_revision": revision,
+                "value": snapshot.get("value").cloned().unwrap_or(Value::Null),
+                "observed_events": [],
+                "covered_events": []
+            }))
             .map_err(|e| format!("Invalid memory observation: {e}"))?;
             storage.apply_intention_graph(scope, command, now)
         }

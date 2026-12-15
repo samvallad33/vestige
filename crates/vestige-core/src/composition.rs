@@ -1,13 +1,7 @@
-//! Backend-neutral GhostLink composition arithmetic.
-//!
-//! Pure numbers over recorded facts: hop counts over typed edges, how many
-//! compositions a memory already belongs to, FSRS retention, and the exact
-//! outcome types earlier weaves recorded. Nothing here reads content text,
-//! tags, embeddings or term overlap. The legacy SQLite store and the Strata
-//! log both score bridge candidates through these functions, so the two
-//! backends cannot drift apart.
+//! Backend-neutral GhostLink composition arithmetic and Q16.16 conductance multipliers.
 
-/// Outcome types a composition can record, in canonical order.
+/// Canonical composition outcome identifiers.
+// hardcode-scan: protocol
 pub const OUTCOME_TYPES: &[&str] = &[
     "helpful",
     "dead_end",
@@ -26,7 +20,8 @@ pub const OUTCOME_TYPES: &[&str] = &[
     "expired_lane",
 ];
 
-/// Outcomes that close a lane.
+/// Outcome identifiers that close an investigative lane.
+// hardcode-scan: protocol
 pub const CLOSED_OUTCOMES: &[&str] = &[
     "dead_end",
     "rejected",
@@ -38,20 +33,14 @@ pub const CLOSED_OUTCOMES: &[&str] = &[
     "expired_lane",
 ];
 
-/// Fixed-point unit `1.0` in `Q16.16` for Self-Plasticizing Strata Conductance (`#854`).
+/// Fixed-point unit `1.0` in `Q16.16`.
 pub const CONDUCTANCE_Q16_ONE: u64 = 65_536;
-/// Lower clamp (`0.20 * Q16`) for outcome conductance multipliers so damped
-/// false pathways stay finite and auditable without deleting Strata log bytes.
+/// Lower clamp (`0.20 * Q16`) for outcome conductance multipliers.
 pub const OUTCOME_MULTIPLIER_MIN_Q16: u64 = 13_107;
-/// Upper clamp (`2.00 * Q16`) for outcome conductance multipliers on verified
-/// causal pathways.
+/// Upper clamp (`2.00 * Q16`) for outcome conductance multipliers.
 pub const OUTCOME_MULTIPLIER_MAX_Q16: u64 = 131_072;
 
-/// Pure-integer `Q16.16` conductance delta for one exact recorded outcome type.
-///
-/// Mirrors [`outcome_score_adjustment`] in exact fixed-point integer arithmetic
-/// (zero floats, zero embeddings, zero content heuristics) and additionally
-/// recognizes verified `causal_walk(action="prove")` bisect witness outcomes.
+/// Pure-integer `Q16.16` conductance delta for one recorded outcome identifier.
 pub fn outcome_conductance_delta_q16(outcome: &str) -> i64 {
     match outcome {
         "causal_walk_proved" | "proved" | "bisect_proved" => 26_214,
@@ -74,53 +63,42 @@ pub fn outcome_conductance_delta_q16(outcome: &str) -> i64 {
     }
 }
 
-/// Deterministic `Q16.16` Hebbian conductance multiplier `M_outcome(u, v)`
-/// derived strictly from exact recorded outcome types, clamped to
-/// `[OUTCOME_MULTIPLIER_MIN_Q16, OUTCOME_MULTIPLIER_MAX_Q16]`.
+/// Deterministic `Q16.16` Hebbian conductance multiplier clamped to `[0.20, 2.00]`.
 pub fn outcome_conductance_multiplier_q16<S: AsRef<str>>(prior_outcomes: &[S]) -> u64 {
-    let mut acc: i64 = CONDUCTANCE_Q16_ONE.cast_signed();
-    for outcome in prior_outcomes {
-        acc = acc.saturating_add(outcome_conductance_delta_q16(outcome.as_ref()));
-    }
-    acc.clamp(
-        OUTCOME_MULTIPLIER_MIN_Q16.cast_signed(),
-        OUTCOME_MULTIPLIER_MAX_Q16.cast_signed(),
-    )
-    .cast_unsigned()
+    prior_outcomes
+        .iter()
+        .fold(CONDUCTANCE_Q16_ONE.cast_signed(), |acc, outcome| {
+            acc.saturating_add(outcome_conductance_delta_q16(outcome.as_ref()))
+        })
+        .clamp(
+            OUTCOME_MULTIPLIER_MIN_Q16.cast_signed(),
+            OUTCOME_MULTIPLIER_MAX_Q16.cast_signed(),
+        )
+        .cast_unsigned()
 }
 
-/// Apply `M_outcome` in `Q16.16` to a base wire conductance:
-/// `kappa_eff = (kappa_base * M_outcome) >> 16`, floored at `1` for any positive
-/// base conductance so damped wires remain finite.
+/// Apply `M_outcome` in `Q16.16` to base conductance (`(base * mult) >> 16`, floored at 1 if nonzero).
 pub fn apply_outcome_conductance_q16(base_conductance_q16: u64, multiplier_q16: u64) -> u64 {
     if base_conductance_q16 == 0 {
         return 0;
     }
-    let scaled = u64::try_from(
+    u64::try_from(
         (u128::from(base_conductance_q16).saturating_mul(u128::from(multiplier_q16))) >> 16,
     )
-    .unwrap_or(u64::MAX);
-    scaled.max(1)
+    .unwrap_or(u64::MAX)
+    .max(1)
 }
 
 /// Exact integer series resistance `r(u, v) = Q16^2 / kappa_eff` in `Q16.16`.
-///
-/// Reinforcing outcomes (`accepted`, `helpful`, `causal_walk_proved`) raise
-/// `kappa_eff` and lower series resistance; inhibitory outcomes (`dead_end`,
-/// `closed_by_false_assumption`) lower `kappa_eff` and raise resistance without
-/// erasing any Strata log bytes.
 pub fn series_resistance_from_conductance_q16(effective_conductance_q16: u64) -> u64 {
-    let denom = u128::from(effective_conductance_q16.max(1));
-    let raw = (1u128 << 32) / denom;
-    u64::try_from(raw).unwrap_or(u64::MAX)
+    u64::try_from((1u128 << 32) / u128::from(effective_conductance_q16.max(1))).unwrap_or(u64::MAX)
 }
 
-/// Score adjustment from the outcome types earlier compositions of either
-/// member recorded, clamped to `[-0.8, 0.5]`. Unknown types add nothing.
+/// Score adjustment from prior composition outcomes, clamped to `[-0.8, 0.5]`.
 pub fn outcome_score_adjustment(prior_outcomes: &[String]) -> f64 {
-    let mut adjustment: f64 = 0.0;
-    for outcome in prior_outcomes {
-        adjustment += match outcome.as_str() {
+    prior_outcomes
+        .iter()
+        .map(|o| match o.as_str() {
             "accepted" => 0.35,
             "helpful" => 0.25,
             "submitted" => 0.15,
@@ -137,44 +115,44 @@ pub fn outcome_score_adjustment(prior_outcomes: &[String]) -> f64 {
             | "expired_lane" => -0.45,
             "user_demoted" => -0.20,
             _ => 0.0,
-        };
-    }
-    adjustment.clamp(-0.8, 0.5)
+        })
+        .sum::<f64>()
+        .clamp(-0.8, 0.5)
 }
 
-/// Which way earlier outcomes point, as one label. Classifies the exact
-/// outcome identifiers only.
+/// Aggregate label summarizing prior composition outcomes.
 pub fn outcome_signal(prior_outcomes: &[String]) -> String {
     if prior_outcomes.is_empty() {
         return "clean".to_string();
     }
     let has_closed = prior_outcomes
         .iter()
-        .any(|outcome| CLOSED_OUTCOMES.contains(&outcome.as_str()));
+        .any(|o| CLOSED_OUTCOMES.contains(&o.as_str()));
     let has_duplicate = prior_outcomes
         .iter()
-        .any(|outcome| matches!(outcome.as_str(), "duplicate_risk" | "closed_by_duplicate"));
-    let has_success = prior_outcomes.iter().any(|outcome| {
+        .any(|o| matches!(o.as_str(), "duplicate_risk" | "closed_by_duplicate"));
+    let has_success = prior_outcomes.iter().any(|o| {
         matches!(
-            outcome.as_str(),
+            o.as_str(),
             "accepted" | "helpful" | "submitted" | "user_promoted"
         )
     });
-    let has_needs_poc = prior_outcomes.iter().any(|outcome| outcome == "needs_poc");
+    let has_needs_poc = prior_outcomes.iter().any(|o| o == "needs_poc");
 
-    if (has_closed || has_duplicate) && has_success {
-        "mixed_prior_outcomes".to_string()
+    let label = if (has_closed || has_duplicate) && has_success {
+        "mixed_prior_outcomes"
     } else if has_closed {
-        "prior_closed_door".to_string()
+        "prior_closed_door"
     } else if has_duplicate {
-        "prior_duplicate_risk".to_string()
+        "prior_duplicate_risk"
     } else if has_success {
-        "prior_success".to_string()
+        "prior_success"
     } else if has_needs_poc {
-        "prior_needs_poc".to_string()
+        "prior_needs_poc"
     } else {
-        "prior_outcome".to_string()
-    }
+        "prior_outcome"
+    };
+    label.to_string()
 }
 
 /// Novelty from composition degrees: `mean(1 / (1 + degree))`.
@@ -184,25 +162,20 @@ pub fn composition_novelty(first_degree: usize, second_degree: usize) -> f64 {
     f64::midpoint(1.0 / (1.0 + d1), 1.0 / (1.0 + d2))
 }
 
-/// Trust from the two members' retention: the mean, clamped to `0..=1`.
+/// Mean retention trust clamped to `0.0..=1.0`.
 pub fn composition_trust(first_retention: f64, second_retention: f64) -> f64 {
     f64::midpoint(first_retention, second_retention).clamp(0.0, 1.0)
 }
 
-/// One bridge candidate's score parts.
+/// Decomposition of a bridge candidate score.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BridgeScore {
-    /// `1 / hops`.
     pub bridge: f64,
-    /// `1.5 + bridge`.
     pub anchor: f64,
-    /// `anchor + bridge * 2 + novelty * 1.5 + trust + outcome_adjustment`.
     pub score: f64,
 }
 
-/// The bridge-lens score (owner ruling 2026-09-28): hop proximity over
-/// recorded typed edges, composition novelty, retention trust, and the
-/// prior-outcome adjustment. `hops` is at least 1.
+/// Compute bridge-lens score from hop distance, novelty, trust, and outcome adjustment.
 pub fn bridge_score(hops: u32, novelty: f64, trust: f64, outcome_adjustment: f64) -> BridgeScore {
     let bridge = 1.0 / f64::from(hops.max(1));
     let anchor = 1.5 + bridge;

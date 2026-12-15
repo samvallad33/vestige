@@ -1,110 +1,40 @@
-//! # Merge / Supersede Controls (Phase 3)
-//!
-//! Diff-previewed, confidence-gated, reversible, self-explaining combine /
-//! dedupe / supersede operations on a never-delete (bitemporal) store.
-//!
-//! This module holds the **pure** logic: candidate scoring, two-threshold
-//! classification, and the plan / operation data model. The actual persistence
-//! (writing plans, applying them, recording the reversible operation log, and
-//! bitemporally invalidating superseded nodes) lives in
-//! [`crate::storage`]. Keeping the math here makes it unit-testable without a
-//! database.
-//!
-//! ## Design north star
-//!
-//! Every combine/dedupe/supersede operation is:
-//!
-//! - **diff-previewed** — `plan_merge` / `plan_supersede` produce a [`MergePlan`]
-//!   you can inspect before anything mutates,
-//! - **confidence-gated** — a Fellegi-Sunter two-threshold score classifies each
-//!   candidate as match / possible-match / non-match,
-//! - **reversible** — every applied plan records a [`MergeOperation`] with an
-//!   undo payload (the "git reflog for your agent's memory"),
-//! - **self-explaining** — each candidate carries the [`MatchSignals`] that
-//!   explain *why* the memories combined,
-//! - **opt-in, never silent** — the default is preview/review, never auto-mutate,
-//! - **audit-preserving** — superseding stamps `valid_until` and keeps the old
-//!   node queryable (Graphiti-style "invalidate, don't delete").
-//!
-//! ## Why Fellegi-Sunter
-//!
-//! Pure hashing under-merges (misses paraphrases); aggressive LLM merging
-//! over-merges and destroys the audit trail. Fellegi-Sunter record linkage uses
-//! **two** thresholds to carve the score space into three zones, so the
-//! borderline "possible match" cases are surfaced for review instead of being
-//! force-decided.
-//!
-//! ## Nomination is exact equality; scores are tie-breakers only
-//!
-//! The embedding cosine component was removed (owner decision, 2026-09-28: no
-//! similarity anywhere in dedup/merge nomination). A pair is NOMINATED as a
-//! merge candidate only by exact equality — identical content hash, the same
-//! declared source key, or an exactly equal extracted-entity set (see
-//! `SqliteMemoryStore::merge_candidates`). The tag/token weighted score below
-//! never nominates anything: it only orders nominated clusters and labels them
-//! for review (`Match` / `Possible` / `NonMatch`), so a human decides in every
-//! case where the equality evidence is weak (e.g. a shared source key over
-//! diverged contents).
+//! Pure Fellegi-Sunter scoring, classification, and reversible merge/supersede plan models.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 
-// ============================================================================
-// CONSTANTS — the two Fellegi-Sunter thresholds
-// ============================================================================
-
-/// Above this combined score → automatic-eligible "match".
+/// Above this combined score -> automatic-eligible `Match`.
 pub const DEFAULT_MATCH_THRESHOLD: f32 = 0.86;
-
-/// Between the two thresholds → "possible match", surfaced for review.
-/// Below this → "non-match" (never offered).
+/// Between thresholds -> `Possible` (surfaced for review); below -> `NonMatch`.
 pub const DEFAULT_POSSIBLE_THRESHOLD: f32 = 0.72;
 
-// Post-embedding weights: the two remaining lexical signals renormalized over
-// the full weight mass. These scores are TIE-BREAKERS and review labels for
-// clusters already nominated by exact equality — they never nominate a pair.
-/// Weight of tag overlap (Jaccard) in the combined score.
 const W_TAGS: f32 = 0.40;
-/// Weight of content token overlap (Jaccard) in the combined score.
 const W_TOKENS: f32 = 0.60;
-
-// ============================================================================
-// CLASSIFICATION
-// ============================================================================
 
 /// Fellegi-Sunter three-way classification of a candidate pair/cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MatchClass {
-    /// Score ≥ match threshold — strong duplicate, auto-merge eligible.
     Match,
-    /// Between thresholds — surfaced for human/agent review, never auto-applied.
     Possible,
-    /// Below the possible threshold — not offered as a candidate.
     NonMatch,
 }
 
 impl MatchClass {
-    /// String label used in tool output and the `classification` column.
     pub fn as_str(&self) -> &'static str {
         match self {
-            MatchClass::Match => "match",
-            MatchClass::Possible => "possible",
-            MatchClass::NonMatch => "non_match",
+            Self::Match => "match",
+            Self::Possible => "possible",
+            Self::NonMatch => "non_match",
         }
     }
 }
 
-/// Per-merge-policy thresholds. Wired to `vestige.toml` when present, else the
-/// defaults above. `auto_apply` gates whether `Match`-class candidates may be
-/// applied without an explicit preview step (default: false — never silent).
+/// Per-merge-policy thresholds.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct MergePolicy {
-    /// Score ≥ this → `Match`.
     pub match_threshold: f32,
-    /// Score in `[possible_threshold, match_threshold)` → `Possible`.
     pub possible_threshold: f32,
-    /// If true, `Match`-class candidates may be auto-applied. Default false:
-    /// the product promise is review/preview, not silent mutation.
     pub auto_apply: bool,
 }
 
@@ -119,8 +49,6 @@ impl Default for MergePolicy {
 }
 
 impl MergePolicy {
-    /// Build a policy, clamping thresholds into `[0,1]` and ensuring
-    /// `possible_threshold <= match_threshold`.
     pub fn new(match_threshold: f32, possible_threshold: f32, auto_apply: bool) -> Self {
         let match_threshold = match_threshold.clamp(0.0, 1.0);
         let possible_threshold = possible_threshold.clamp(0.0, match_threshold);
@@ -131,7 +59,6 @@ impl MergePolicy {
         }
     }
 
-    /// Classify a combined match score.
     pub fn classify(&self, score: f32) -> MatchClass {
         if score >= self.match_threshold {
             MatchClass::Match
@@ -143,27 +70,15 @@ impl MergePolicy {
     }
 }
 
-// ============================================================================
-// SIGNALS — the self-explaining "why did these combine?"
-// ============================================================================
-
-/// The individual signals behind a candidate's score. Surfaced verbatim so a
-/// user can see *why* two memories were judged duplicates.
+/// Signal breakdown behind a candidate's tie-breaker score.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatchSignals {
-    /// Jaccard overlap of the two tag sets (0–1).
     pub tag_overlap: f32,
-    /// Jaccard overlap of content tokens (0–1).
     pub token_overlap: f32,
-    /// Combined weighted score that was classified.
     pub combined_score: f32,
 }
 
-/// Compute the combined match score and its signal breakdown for a pair.
-///
-/// The score is built from tag and token overlap ONLY (the embedding component
-/// is gone). It is a tie-breaker/review label for pairs nominated by exact
-/// equality upstream — it must not be used to nominate candidates.
+/// Compute tag and token Jaccard overlap score for an upstream-nominated pair.
 pub fn score_pair(
     a_tags: &[String],
     b_tags: &[String],
@@ -180,11 +95,11 @@ pub fn score_pair(
     }
 }
 
-fn tag_set(tags: &[String]) -> std::collections::HashSet<String> {
+fn tag_set(tags: &[String]) -> HashSet<String> {
     tags.iter().map(|t| t.to_lowercase()).collect()
 }
 
-fn token_set(content: &str) -> std::collections::HashSet<String> {
+fn token_set(content: &str) -> HashSet<String> {
     content
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() > 2)
@@ -192,188 +107,107 @@ fn token_set(content: &str) -> std::collections::HashSet<String> {
         .collect()
 }
 
-fn jaccard(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<String>) -> f32 {
-    if a.is_empty() && b.is_empty() {
+fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
+    let union_cnt = a.union(b).count();
+    if union_cnt == 0 {
         return 0.0;
     }
     let inter = f32::from(u16::try_from(a.intersection(b).count()).unwrap_or(u16::MAX));
-    let union = f32::from(u16::try_from(a.union(b).count()).unwrap_or(u16::MAX));
-    if union == 0.0 { 0.0 } else { inter / union }
+    let union = f32::from(u16::try_from(union_cnt).unwrap_or(u16::MAX));
+    inter / union
 }
 
-// ============================================================================
-// CANDIDATE
-// ============================================================================
-
-/// A surfaced merge candidate: a cluster of likely-duplicate memories with the
-/// signals and classification that justify offering it.
+/// A surfaced merge candidate cluster with signals and classification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MergeCandidate {
-    /// Node ids in the cluster. The first is the suggested survivor (highest
-    /// retention).
     pub member_ids: Vec<String>,
-    /// Short content previews, parallel to `member_ids`.
     pub previews: Vec<String>,
-    /// Suggested survivor id (kept after a merge).
     pub survivor_id: String,
-    /// Combined match score for the cluster (min pairwise within the cluster —
-    /// the weakest link, so a cluster is only as confident as its loosest pair).
     pub confidence: f32,
-    /// Three-way classification under the active policy.
     pub classification: MatchClass,
-    /// Signals for the survivor↔closest-member pair (the explanation).
     pub signals: MatchSignals,
-    /// True if any member is protected (pinned) — blocks auto-merge.
     pub has_protected_member: bool,
 }
 
-// ============================================================================
-// PLAN — the previewable diff
-// ============================================================================
-
-/// What kind of plan this is.
+/// Kind of previewable merge/supersede/reconsolidation plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanKind {
-    /// Combine N memories into one survivor.
     Merge,
-    /// Invalidate A in favour of B (bitemporal, audit-preserving).
     Supersede,
-    /// Reconsolidation verdict plan: a conflict or supersede arrived while the
-    /// target memory was inside its labile window (see
-    /// [`super::reconsolidation`]). The plan defers the rewrite until an
-    /// explicit verdict — approve (apply), reject (keep the memory), or
-    /// quarantine (suppress the memory) — mirroring Nader/Schafe/LeDoux
-    /// reconsolidation: material arriving during the window does not silently
-    /// overwrite the memory, it becomes a reviewable proposal.
     Reconsolidation,
 }
 
 impl PlanKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            PlanKind::Merge => "merge",
-            PlanKind::Supersede => "supersede",
-            PlanKind::Reconsolidation => "reconsolidation",
+            Self::Merge => "merge",
+            Self::Supersede => "supersede",
+            Self::Reconsolidation => "reconsolidation",
         }
     }
 }
 
-/// Reconsolidation-specific metadata carried by a [`PlanKind::Reconsolidation`]
-/// plan. `None` on merge/supersede plans.
+/// Reconsolidation-specific metadata carried by a [`PlanKind::Reconsolidation`] plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconsolidationMeta {
-    /// The memory whose labile window was live when the conflict arrived.
     pub target_memory_id: String,
-    /// Snapshot captured at `mark_labile` time — the pre-conflict state a
-    /// reviewer can compare against (and what `merge_undo` restores).
     pub snapshot: super::reconsolidation::MemorySnapshot,
-    /// When the labile window closes. Verdicts after this instant are
-    /// refused and the plan auto-closes as `expired` — no zombie plans.
     pub window_expires_at: chrono::DateTime<chrono::Utc>,
-    /// Which conflict path produced the plan: "supersede_deferred" (the write
-    /// path wanted to supersede the labile memory and was deferred) or
-    /// "contradiction" (the incoming content contradicts the labile memory).
     pub trigger: String,
 }
 
-/// A previewable plan: exactly what *would* change, without changing anything.
-/// Persisted to `merge_plans`; consumed by `apply_plan` via its `id`.
+/// Previewable diff plan before mutation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MergePlan {
-    /// Snapshot fingerprints captured before planning. Legacy plans must be
-    /// regenerated; confirmation cannot authorize applying stale source state.
     #[serde(default)]
-    pub expected_state: std::collections::BTreeMap<String, String>,
-    /// Plan id (UUID).
+    pub expected_state: BTreeMap<String, String>,
     pub id: String,
-    /// merge | supersede.
     pub kind: PlanKind,
-    /// Node kept after the operation.
     pub survivor_id: String,
-    /// All node ids involved.
     pub member_ids: Vec<String>,
-    /// Resulting content of the survivor after applying.
     pub result_content: String,
-    /// Resulting tag set of the survivor after applying.
     pub result_tags: Vec<String>,
-    /// Resulting provenance / source string after applying.
     pub result_source: Option<String>,
-    /// For supersede: ids that get bitemporally invalidated (their
-    /// `valid_until` stamped, kept queryable). For merge: the absorbed ids.
     pub invalidated_ids: Vec<String>,
-    /// Match confidence (0–1) for the plan.
     pub confidence: f32,
-    /// Three-way classification.
     pub classification: MatchClass,
-    /// Signals explaining the plan.
     pub signals: MatchSignals,
-    /// Human-readable explanation of what this plan does.
     pub explanation: String,
-    /// Present only on `PlanKind::Reconsolidation` plans: the labile-window
-    /// target, its snapshot, and the verdict deadline.
     #[serde(default)]
     pub reconsolidation: Option<ReconsolidationMeta>,
 }
 
-// ============================================================================
-// OPERATION LOG — the reversible "memory reflog"
-// ============================================================================
-
-/// A recorded, reversible operation. One row in `merge_operations`.
+/// A recorded, reversible merge/supersede/undo operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MergeOperation {
-    /// Operation id (UUID).
     pub id: String,
-    /// Plan id this came from (if any).
     pub plan_id: Option<String>,
-    /// merge | supersede | undo.
     pub op_type: String,
-    /// applied | reverted.
     pub status: String,
-    /// When recorded (RFC3339).
     pub created_at: String,
-    /// When reverted (RFC3339), if reverted.
     pub reverted_at: Option<String>,
-    /// For undo ops: the op id being reversed.
     pub reverts_op_id: Option<String>,
-    /// Survivor node id.
     pub survivor_id: Option<String>,
-    /// Node ids touched by the op.
     pub affected_ids: Vec<String>,
-    /// Match confidence.
     pub confidence: Option<f32>,
-    /// Structured operation evidence (for tag maintenance: source/target/scope).
     pub signals: Option<serde_json::Value>,
-    /// Human-readable reason.
     pub reason: Option<String>,
 }
 
-// ============================================================================
-// MERGE COMPOSITION — pure helpers used by the storage apply path
-// ============================================================================
-
-/// Compose merged content from an ordered list of (id, content) members.
-/// Survivor content leads; each absorbed member is appended with provenance so
-/// nothing is silently dropped (anti-pattern: Mem0 #4896 double-store /
-/// contradiction loss).
+/// Compose merged content from ordered `(id, content)` members with provenance headers.
 pub fn compose_merged_content(members: &[(String, String)]) -> String {
     let Some(((_, first_raw), rest)) = members.split_first() else {
         return String::new();
     };
-    // Dedup on EXACT normalized content, not substring containment. The old
-    // `out.contains(c)` test silently dropped a distinct member whose text merely
-    // appeared as a substring of the accumulated output (e.g. "cat" inside
-    // "cathedral"), losing its content and provenance.
     let norm = |s: &str| s.trim().to_lowercase();
     let first = first_raw.trim().to_string();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    seen.insert(norm(&first));
+    let mut seen = HashSet::from([norm(&first)]);
     let mut out = first;
     for (id, content) in rest {
         let c = content.trim();
         if c.is_empty() || !seen.insert(norm(c)) {
-            continue; // empty or an exact (normalized) duplicate already present
+            continue;
         }
         out.push_str("\n\n[merged from ");
         out.push_str(id);
@@ -383,9 +217,9 @@ pub fn compose_merged_content(members: &[(String, String)]) -> String {
     out
 }
 
-/// Union the tag sets of all members, preserving first-seen order.
+/// Union member tag sets while preserving first-seen casing and order.
 pub fn compose_merged_tags(member_tags: &[Vec<String>]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for tags in member_tags {
         for t in tags {
@@ -396,7 +230,3 @@ pub fn compose_merged_tags(member_tags: &[Vec<String>]) -> Vec<String> {
     }
     out
 }
-
-// ============================================================================
-// TESTS
-// ============================================================================

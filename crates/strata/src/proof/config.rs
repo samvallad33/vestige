@@ -1,27 +1,10 @@
-//! The witness allowlist.
-//!
-//! Two files use the same two tables: the owner's `<data dir>/vestige.toml`
-//! and a repository's `.vestige/witness.toml`.
-//!
-//! ```toml
-//! [witness]
-//! commands = ["cargo test --workspace", "pnpm test"]
-//!
-//! [witness.junit]
-//! "cargo nextest run --profile ci" = "target/nextest/ci/junit.xml"
-//! ```
-//!
-//! A command is witnessed only when the whole command the agent ran equals one
-//! entry exactly, after trimming surrounding whitespace. `cargo test | tail`
-//! is a different command: its exit code is `tail`'s. Like the rest of
-//! `vestige.toml` the reader is a small TOML subset: tables, string arrays,
-//! basic and literal strings. Unknown tables and keys are ignored.
+//! Witness command allowlist parser (`vestige.toml` and `.vestige/witness.toml`).
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WitnessConfig {
     /// Exact commands, in file order, without duplicates.
     pub commands: Vec<String>,
-    /// A junit report path, relative to the repository root, per command.
+    /// Junit report path (relative to repository root) per command.
     pub junit: Vec<(String, String)>,
 }
 
@@ -39,7 +22,7 @@ impl WitnessConfig {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Both lists of `other` added after this one's, without duplicates.
+    /// Append `other`'s entries after `self`'s without duplicates.
     pub fn merge(mut self, other: WitnessConfig) -> WitnessConfig {
         for c in other.commands {
             if !self.commands.contains(&c) {
@@ -63,9 +46,11 @@ impl WitnessConfig {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if line.starts_with('[') && !line.starts_with("[[") {
-                if let Some(end) = line.find(']') {
-                    table = line[1..end].trim().to_string();
+            if let Some(inner) = line.strip_prefix('[')
+                && !inner.starts_with('[')
+            {
+                if let Some((name, _)) = inner.split_once(']') {
+                    table = name.trim().to_string();
                 }
                 continue;
             }
@@ -78,7 +63,6 @@ impl WitnessConfig {
                         continue;
                     }
                     let mut value = rest.trim().to_string();
-                    // An array may run over several lines.
                     while value.starts_with('[') && !array_closed(&value) {
                         let Some(next) = lines.next() else { break };
                         value.push('\n');
@@ -95,8 +79,7 @@ impl WitnessConfig {
                     let Some((key, after)) = take_string(line) else {
                         continue;
                     };
-                    let after = after.trim_start();
-                    let Some(after) = after.strip_prefix('=') else {
+                    let Some(after) = after.trim_start().strip_prefix('=') else {
                         continue;
                     };
                     let Some((path, _)) = take_string(after.trim_start()) else {
@@ -117,8 +100,6 @@ impl WitnessConfig {
     }
 }
 
-/// Read one TOML basic (`"…"`) or literal (`'…'`) string from the start of
-/// `s`, returning it and the text after it.
 fn take_string(s: &str) -> Option<(String, &str)> {
     let mut chars = s.char_indices();
     let (_, quote) = chars.next()?;
@@ -139,7 +120,7 @@ fn take_string(s: &str) -> Option<(String, &str)> {
         } else if quote == '"' && c == '\\' {
             escaped = true;
         } else if c == quote {
-            return Some((out, &s[i + c.len_utf8()..]));
+            return Some((out, s.get(i + c.len_utf8()..).unwrap_or("")));
         } else {
             out.push(c);
         }

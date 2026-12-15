@@ -108,7 +108,6 @@ pub(in crate::retrieval) fn build_bridge_postings_and_ppmi(
     t_own_stats: &Stats,
 ) -> (Vocab, Vec<Vec<u32>>, DetHashMap<u32, Vec<(u32, f32)>>) {
     // 1-hop ingest WordNet bridge postings in private `bridge_vocab` (`ix.vocab` untouched!).
-    // Memoize WordNet + stem expansion once per unique rare `cid` (0-diff exact parity, ~5x faster).
     let n_turns_u32 = (t_own_stats.n as u32).max(1);
     let max_rare_df = (n_turns_u32 / 8).max(4);
     let mut bridge_vocab = Vocab::default();
@@ -150,8 +149,7 @@ pub(in crate::retrieval) fn build_bridge_postings_and_ppmi(
                     for lemma in wordnet_lemmas_with_morph(word) {
                         push_str(lemma);
                     }
-                    // Hovy 3-hop upward-only `@` hypernyms across surface + noun-singular forms
-                    // (never bare suffix stems like "landed"->"land" which conflate verbs with nouns!).
+                    // Hovy 3-hop upward-only `@` hypernyms across surface + noun-singular forms (never bare suffix stems like "landed"->"land" which conflate verbs with nouns!).
                     let mut hyp_forms: Vec<String> = vec![word.clone()];
                     if let Some(sing) = word.strip_suffix("ies") {
                         if sing.len() >= 3 {

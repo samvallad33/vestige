@@ -1,9 +1,4 @@
-//! #774 quarantine records carried by the same admitted frames mesh sync folds.
-//!
-//! An orphan is an `UpsertNode` whose content is the canonical quarantine body.
-//! A release is a later `UpsertNode`. The first node stays in the log.
-//! `fold_chains` already hashes both, so a loopback sync lands both devices
-//! on one digest.
+//! #774 quarantine records carried by admitted frames folded during mesh sync.
 
 #![forbid(unsafe_code)]
 
@@ -16,24 +11,20 @@ use vestige_core::provenance::{
 
 use crate::strata_memory::with_store;
 
-/// Append the orphan body when this store does not already hold it.
 pub fn quarantine(storage: &Storage, summary: &str) -> Result<Value, String> {
     with_store(storage, |store| quarantine_store(store, summary))?
 }
 
-/// Append the anchor frame when this store does not already hold it.
 pub fn release(storage: &Storage, receipt_hex: &str, anchor_hex: &str) -> Result<Value, String> {
     with_store(storage, |store| {
         release_store(store, receipt_hex, anchor_hex)
     })?
 }
 
-/// Quarantine projection plus the mesh digest. Reads the log and opens no socket.
 pub fn status(storage: &Storage) -> Result<Value, String> {
-    with_store(storage, |store| status_store(store))
+    with_store(storage, |s| status_store(s))
 }
 
-/// [`quarantine`] against an already-open store.
 pub fn quarantine_store(store: &mut StrataStore, summary: &str) -> Result<Value, String> {
     let (body, receipt) = quarantine_body("", summary)?;
     let appended = ingest_if_absent(store, &body, &["provenance:quarantine".to_string()])?;
@@ -45,7 +36,6 @@ pub fn quarantine_store(store: &mut StrataStore, summary: &str) -> Result<Value,
     ))
 }
 
-/// [`release`] against an already-open store.
 pub fn release_store(
     store: &mut StrataStore,
     receipt_hex: &str,
@@ -53,23 +43,16 @@ pub fn release_store(
 ) -> Result<Value, String> {
     let receipt_digest = decode_hex_32(receipt_hex).ok_or("receipt must be 64 hex characters")?;
     let anchor_digest = decode_hex_32(anchor_hex).ok_or("anchor must be 64 hex characters")?;
-    let known = project_provenance_bodies(&live_bodies(store));
-    if !known
+    let known = project_provenance_bodies(&store.mesh_upsert_contents());
+    let summary = known
         .retained
         .iter()
-        .any(|record| record.receipt.receipt_digest == receipt_digest)
-    {
-        return Err("no quarantined memory has that receipt".to_string());
-    }
+        .find(|record| record.receipt.receipt_digest == receipt_digest)
+        .map(|record| record.summary.clone())
+        .ok_or_else(|| "no quarantined memory has that receipt".to_string())?;
     let marker = release_body(receipt_digest, anchor_digest);
     let appended = ingest_if_absent(store, &marker, &["provenance:release".to_string()])?;
     if appended {
-        let summary = known
-            .retained
-            .iter()
-            .find(|record| record.receipt.receipt_digest == receipt_digest)
-            .map(|record| record.summary.clone())
-            .ok_or("quarantine record disappeared before the release frame")?;
         ingest_if_absent(
             store,
             &summary,
@@ -82,29 +65,28 @@ pub fn release_store(
     Ok(outcome("released", appended, &receipt_digest, store))
 }
 
-/// [`status`] against an already-open store.
 pub fn status_store(store: &StrataStore) -> Value {
-    let view = project_provenance_bodies(&live_bodies(store));
+    let view = project_provenance_bodies(&store.mesh_upsert_contents());
     let quarantined: Vec<Value> = view
         .quarantined
         .iter()
-        .map(|record| {
+        .map(|r| {
             json!({
-                "receipt_digest": encode_hex(&record.receipt.receipt_digest),
-                "summary_digest": encode_hex(&record.receipt.summary_digest),
-                "summary": record.summary,
-                "reason": record.receipt.reason,
+                "receipt_digest": encode_hex(&r.receipt.receipt_digest),
+                "summary_digest": encode_hex(&r.receipt.summary_digest),
+                "summary": r.summary,
+                "reason": r.receipt.reason,
             })
         })
         .collect();
     let released: Vec<Value> = view
         .released
         .iter()
-        .map(|record| {
+        .map(|r| {
             json!({
-                "receipt_digest": encode_hex(&record.receipt_digest),
-                "anchor_digest": encode_hex(&record.anchor_digest),
-                "summary": record.summary,
+                "receipt_digest": encode_hex(&r.receipt_digest),
+                "anchor_digest": encode_hex(&r.anchor_digest),
+                "summary": r.summary,
             })
         })
         .collect();
@@ -123,10 +105,6 @@ fn outcome(state: &str, appended: bool, receipt: &[u8; 32], store: &StrataStore)
         "receipt_digest": encode_hex(receipt),
         "mesh_digest": encode_hex(&store.mesh_digest()),
     })
-}
-
-fn live_bodies(store: &StrataStore) -> Vec<String> {
-    store.mesh_upsert_contents()
 }
 
 fn ingest_if_absent(

@@ -41,9 +41,6 @@ pub(in crate::retrieval) fn turn_novel_slot_profile(
 }
 
 /// Rung 1: Declarative Answer-Slot Specificity vs. Question-Echo Penalty.
-/// Runs on factual WH-queries (`!pref_on && !is_event_sequence`):
-/// - Penalizes turns with `is_question == true` that merely echo query nouns without introducing a slot filler.
-/// - Boosts declarative user turns (`!is_question`) that introduce novel entities/numbers/titles absent from Q.
 pub(in crate::retrieval) fn apply_rung1_declarative_slot_specificity(
     ix: &Index,
     plan: &QueryPlan,
@@ -82,7 +79,6 @@ pub(in crate::retrieval) fn apply_rung1_declarative_slot_specificity(
 }
 
 /// Step 3A (#2 Panini karaka): Closed-class WH target shape -> required structural slot match.
-/// Zero open-domain word lists: uses `wh_slots(q_text)` + ingest structural form/entity traits.
 pub(in crate::retrieval) fn apply_panini_karaka_slot_shape(
     ix: &Index,
     q_text: &str,
@@ -151,9 +147,7 @@ pub(in crate::retrieval) fn apply_panini_karaka_slot_shape(
     }
 }
 
-/// Bit 0: Deprioritize redundant assistant mirror turn (`ti` = assistant, adjacent partner `|ti - prev| == 1`
-/// already selected in same session) inside greedy top-5 on contended multi-session queries (`max_per_session_top5 < 3`)
-/// when query is not asking what the assistant said.
+/// Bit 0: Deprioritize redundant assistant mirror turn (`ti` = assistant, adjacent partner `|ti - prev| == 1` already selected in same session) inside greedy top-5 on contended multi-session queries (`max_per_session_top5 < 3`) when query is not asking what the assistant said.
 #[inline]
 pub(in crate::retrieval) fn adj_partner_diversity_factor(
     ix: &Index,
@@ -180,8 +174,6 @@ pub(in crate::retrieval) fn adj_partner_diversity_factor(
 }
 
 /// Rung 2: Novelty-Gated `session_opener_lift` Guard.
-/// Suppresses promoting a `turn_pos == 0` opener turn `cand` over `top` when `cand` is a question
-/// or has strictly lower `novel_ic` + lower query-cue coverage than a later declarative turn in the same session.
 pub(in crate::retrieval) fn rung2_opener_lift_allowed(
     ix: &Index,
     plan: &QueryPlan,
@@ -205,9 +197,6 @@ pub(in crate::retrieval) fn rung2_opener_lift_allowed(
 }
 
 /// Rung 4: Hub-Damped RM3 Pseudo-Relevance Feedback on `s_score` (Multi-Session All@5).
-/// Takes the top-2 anchored sessions on multi-group queries (`plan.terms.len() >= 3`),
-/// extracts top-4 hub-damped non-query tokens shared across them (`2 <= df <= N/6`),
-/// and adds a bounded `0.20 * rm3_score` over top-20 session candidates so sibling sessions jump from #6..#10 into #2..#5.
 pub(in crate::retrieval) fn apply_rung4_hub_damped_rm3(
     ix: &Index,
     plan: &QueryPlan,
@@ -296,8 +285,7 @@ pub(in crate::retrieval) struct RelTimeSpec {
     pub(in crate::retrieval) points: Vec<(i64, f32)>,
     /// Bounded span windows: `(start_ts, end_ts)`
     pub(in crate::retrieval) windows: Vec<(i64, i64)>,
-    /// Per-token positions in `raw_tokens(&q.text)` that belong strictly to parsed relative-time scaffolding
-    /// so BM25F can zero-weight pure temporal scaffolding words when domain words remain (`81507db6` guard).
+    /// Per-token positions in `raw_tokens(&q.text)` that belong strictly to parsed relative-time scaffolding so BM25F can zero-weight pure temporal scaffolding words when domain words remain (`81507db6` guard).
     pub(in crate::retrieval) scaffold_positions: Vec<bool>,
 }
 

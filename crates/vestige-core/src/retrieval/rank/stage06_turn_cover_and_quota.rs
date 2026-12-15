@@ -61,8 +61,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     );
     let mut t_scene = std::mem::take(&mut ctx.t_scene);
 
-    // Q4: Multi-session turn quota guarantee inside top-5 so Session #1 redundant
-    // turns cannot crowd out strong Sessions #2..#5 before exact-edge/RSB stages.
+    // Q4: Multi-session turn quota guarantee inside top-5 so Session #1 redundant turns cannot crowd out strong Sessions #2..#5 before exact-edge/RSB stages.
     if !eff_it.is_event_sequence
         && !pref_on
         && !eff_it.task_under_rules
@@ -137,10 +136,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // `jefferson_apportionment` + `lex_rhodia_shedding` (`BEAM MSR`, `LME_M MS`, `MAB MS`):
-    // On multi-session / count queries with `strong_top_sessions >= 2`, allocate Top-5 seats
-    // by D'Hondt greatest divisors `s_sight / (seats + 1)` and evict only from the session
-    // holding the most seats (protecting Slot 0).
+    // `jefferson_apportionment` + `lex_rhodia_shedding` (`BEAM MSR`, `LME_M MS`, `MAB MS`): On multi-session / count queries with `strong_top_sessions >= 2`, allocate Top-5 seats by D'Hondt greatest divisors `s_sight / (seats + 1)` and evict only from the session holding the most seats (protecting Slot 0).
     if (eff_it.multi_hop || eff_it.sniper_how_many)
         && !eff_it.is_event_sequence
         && !pref_on
@@ -177,8 +173,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             else {
                 continue;
             };
-            // `lex_rhodia_shedding`: find the lowest-ranked turn in `1..5` belonging to the session
-            // with the largest seat count (`>= 2`), when D'Hondt quotient `cand_sight / 1 > over_sight / over_cnt`.
+            // `lex_rhodia_shedding`: find the lowest-ranked turn in `1..5` belonging to the session with the largest seat count (`>= 2`), when D'Hondt quotient `cand_sight / 1 > over_sight / over_cnt`.
             let mut shed_target: Option<(usize, usize, f32)> = None;
             for slot in (1..5usize).rev() {
                 let vti = final_turn_indices[slot];
@@ -247,9 +242,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         );
     }
 
-    // Phase 4 Step 10C (T63 Question->Answer Adjacency Pairing on named-speaker dialogues):
-    // When a question turn occupies Top-4 (`0..4`) and its immediate declarative reply by the partner
-    // in the same session is missing from Top-5, seat that reply inside Top-5 (never displacing Slot 0).
+    // Phase 4 Step 10C (T63 Question->Answer Adjacency Pairing on named-speaker dialogues): When a question turn occupies Top-4 (`0..4`) and its immediate declarative reply by the partner in the same session is missing from Top-5, seat that reply inside Top-5 (never displacing Slot 0).
     if has_named_speakers_top
         && !eff_it.is_event_sequence
         && !pref_on

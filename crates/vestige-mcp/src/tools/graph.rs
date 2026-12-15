@@ -1,11 +1,13 @@
-//! memory_graph tool — Subgraph export with force-directed layout for visualization.
-//! v1.9.0: Computes Fruchterman-Reingold layout server-side.
+//! `memory_graph` tool — Subgraph export with Fruchterman-Reingold force-directed layout.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use serde_json::{Value, json};
 use vestige_core::Storage;
 
-pub fn schema() -> serde_json::Value {
-    serde_json::json!({
+pub fn schema() -> Value {
+    json!({
         "type": "object",
         "properties": {
             "center_id": {
@@ -33,7 +35,6 @@ pub fn schema() -> serde_json::Value {
     })
 }
 
-/// Simple Fruchterman-Reingold force-directed layout
 fn fruchterman_reingold(
     node_count: usize,
     edges: &[(usize, usize, f64)],
@@ -50,10 +51,8 @@ fn fruchterman_reingold(
 
     let node_count_f64 = f64::from(u32::try_from(node_count).unwrap_or(u32::MAX));
     let iterations_f64 = f64::from(u32::try_from(iterations.max(1)).unwrap_or(u32::MAX));
-    let area = width * height;
-    let k = (area / node_count_f64).sqrt();
+    let k = ((width * height) / node_count_f64).sqrt();
 
-    // Initialize positions in a circle
     let mut positions: Vec<(f64, f64)> = (0..node_count)
         .map(|i| {
             let i_f64 = f64::from(u32::try_from(i).unwrap_or(u32::MAX));
@@ -71,7 +70,6 @@ fn fruchterman_reingold(
     for _ in 0..iterations {
         let mut displacements = vec![(0.0f64, 0.0f64); node_count];
 
-        // Repulsive forces between all pairs
         for i in 0..node_count {
             let Some(&(xi, yi)) = positions.get(i) else {
                 continue;
@@ -80,12 +78,10 @@ fn fruchterman_reingold(
                 let Some(&(xj, yj)) = positions.get(j) else {
                     continue;
                 };
-                let dx = xi - xj;
-                let dy = yi - yj;
+                let (dx, dy) = (xi - xj, yi - yj);
                 let dist = (dx * dx + dy * dy).sqrt().max(0.01);
                 let force = k * k / dist;
-                let fx = dx / dist * force;
-                let fy = dy / dist * force;
+                let (fx, fy) = (dx / dist * force, dy / dist * force);
                 if let Some(di) = displacements.get_mut(i) {
                     di.0 += fx;
                     di.1 += fy;
@@ -97,17 +93,14 @@ fn fruchterman_reingold(
             }
         }
 
-        // Attractive forces along edges
         for &(u, v, weight) in edges {
             let (Some(&(xu, yu)), Some(&(xv, yv))) = (positions.get(u), positions.get(v)) else {
                 continue;
             };
-            let dx = xu - xv;
-            let dy = yu - yv;
+            let (dx, dy) = (xu - xv, yu - yv);
             let dist = (dx * dx + dy * dy).sqrt().max(0.01);
             let force = dist * dist / k * weight;
-            let fx = dx / dist * force;
-            let fy = dy / dist * force;
+            let (fx, fy) = (dx / dist * force, dy / dist * force);
             if let Some(du) = displacements.get_mut(u) {
                 du.0 -= fx;
                 du.1 -= fy;
@@ -118,7 +111,6 @@ fn fruchterman_reingold(
             }
         }
 
-        // Apply displacements with temperature limiting
         for (pos, &(dx, dy)) in positions.iter_mut().zip(displacements.iter()) {
             let dist = (dx * dx + dy * dy).sqrt().max(0.01);
             let capped = dist.min(temperature);
@@ -135,16 +127,10 @@ fn fruchterman_reingold(
     positions
 }
 
-/// Exact center for a Strata `memory_graph`. `query` is refused: picking a
-/// center by text would be keyword or semantic search, which this log does
-/// not admit.
-fn strata_center(
-    storage: &Arc<Storage>,
-    args: Option<&serde_json::Value>,
-) -> Result<String, String> {
+fn strata_center(storage: &Arc<Storage>, args: Option<&Value>) -> Result<String, String> {
     if let Some(id) = args
         .and_then(|a| a.get("center_id"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
@@ -152,8 +138,8 @@ fn strata_center(
     }
     if args
         .and_then(|a| a.get("query"))
-        .and_then(|v| v.as_str())
-        .is_some_and(|query| !query.trim().is_empty())
+        .and_then(Value::as_str)
+        .is_some_and(|q| !q.trim().is_empty())
     {
         return Err(
             "similarity_disabled: memory_graph: embeddings, cosine, BM25, FTS, Jaccard, and keyword or name matching are not Strata operations; pass center_id"
@@ -174,59 +160,51 @@ fn strata_center(
     clippy::unused_async,
     reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
 )]
-pub async fn execute(
-    storage: &Arc<Storage>,
-    args: Option<serde_json::Value>,
-) -> Result<serde_json::Value, String> {
-    let depth = args
+pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
+    let raw_depth = args
         .as_ref()
         .and_then(|a| a.get("depth"))
-        .and_then(serde_json::Value::as_u64)
+        .and_then(Value::as_u64)
         .unwrap_or(2)
-        .min(3) as u32;
+        .min(3);
+    let depth = u32::try_from(raw_depth).unwrap_or(2);
 
-    let max_nodes = args
+    let raw_max = args
         .as_ref()
         .and_then(|a| a.get("max_nodes"))
-        .and_then(serde_json::Value::as_u64)
+        .and_then(Value::as_u64)
         .unwrap_or(50)
-        .min(200) as usize;
+        .min(200);
+    let max_nodes = usize::try_from(raw_max).unwrap_or(50);
 
-    // Determine center node. On Strata the center is an exact handle or the
-    // newest live record — a query is not a search.
     let center_id = if crate::strata_memory::is_strata_backend(storage.as_ref()) {
         strata_center(storage, args.as_ref())?
     } else if let Some(id) = args
         .as_ref()
         .and_then(|a| a.get("center_id"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
     {
         id.to_string()
     } else if let Some(query) = args
         .as_ref()
         .and_then(|a| a.get("query"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
     {
-        // Search for center node
-        let results = storage
+        storage
             .search(query, 1)
-            .map_err(|e| format!("Search failed: {e}"))?;
-        results
+            .map_err(|e| format!("Search failed: {e}"))?
             .first()
             .map(|n| n.id.clone())
             .ok_or_else(|| "No memories found matching query".to_string())?
     } else {
-        // Default: use the most recent memory
-        let recent = storage
+        storage
             .get_all_nodes(1, 0)
-            .map_err(|e| format!("Failed to get recent node: {e}"))?;
-        recent
+            .map_err(|e| format!("Failed to get recent node: {e}"))?
             .first()
             .map(|n| n.id.clone())
             .ok_or_else(|| "No memories in database".to_string())?
     };
 
-    // Get subgraph
     let (nodes, edges) = storage
         .get_memory_subgraph(&center_id, depth, max_nodes)
         .map_err(|e| format!("Failed to get subgraph: {e}"))?;
@@ -237,32 +215,30 @@ pub async fn execute(
         ));
     }
 
-    // Build index map for FR layout
-    let id_to_idx: std::collections::HashMap<&str, usize> = nodes
+    let id_to_idx: HashMap<&str, usize> = nodes
         .iter()
         .enumerate()
         .map(|(i, n)| (n.id.as_str(), i))
         .collect();
-
     let layout_edges: Vec<(usize, usize, f64)> = edges
         .iter()
         .filter_map(|e| {
-            let u = id_to_idx.get(e.source_id.as_str())?;
-            let v = id_to_idx.get(e.target_id.as_str())?;
-            Some((*u, *v, e.strength))
+            Some((
+                *id_to_idx.get(e.source_id.as_str())?,
+                *id_to_idx.get(e.target_id.as_str())?,
+                e.strength,
+            ))
         })
         .collect();
 
-    // Compute force-directed layout
     let positions = fruchterman_reingold(nodes.len(), &layout_edges, 800.0, 600.0, 50);
 
-    // Build response
-    let nodes_json: Vec<serde_json::Value> = nodes
+    let nodes_json: Vec<Value> = nodes
         .iter()
         .enumerate()
         .map(|(i, n)| {
             let (x, y) = positions.get(i).copied().unwrap_or((400.0, 300.0));
-            serde_json::json!({
+            json!({
                 "id": n.id,
                 "label": if n.content.chars().count() > 60 {
                     format!("{}...", n.content.chars().take(57).collect::<String>())
@@ -275,17 +251,16 @@ pub async fn execute(
                 "x": (x * 100.0).round() / 100.0,
                 "y": (y * 100.0).round() / 100.0,
                 "isCenter": n.id == center_id,
-                // v2.0.5 Active Forgetting — dashboard uses these to dim suppressed nodes
                 "suppression_count": n.suppression_count,
                 "suppressed_at": n.suppressed_at.map(|t| t.to_rfc3339()),
             })
         })
         .collect();
 
-    let edges_json: Vec<serde_json::Value> = edges
+    let edges_json: Vec<Value> = edges
         .iter()
         .map(|e| {
-            serde_json::json!({
+            json!({
                 "source": e.source_id,
                 "target": e.target_id,
                 "weight": e.strength,
@@ -294,7 +269,7 @@ pub async fn execute(
         })
         .collect();
 
-    Ok(serde_json::json!({
+    Ok(json!({
         "nodes": nodes_json,
         "edges": edges_json,
         "center_id": center_id,

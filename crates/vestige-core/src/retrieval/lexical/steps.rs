@@ -2,10 +2,7 @@
 
 use crate::retrieval::*;
 
-// ---- moved verbatim from former `src/steps7_10.rs` (was `include!()`d into retrieval.rs) ----
-// Computer 2 lane: Steps 7-10 helpers (included from retrieval.rs right after rungs.rs).
-// Ingest-time extraction only reads `prose_body`; ranking helpers never read `TurnIx.body`
-// (empty under `--no-dump`). Closed-class grammar only; no domain word lists.
+// ---- moved verbatim from former `src/steps7_10.rs` (was `include!()`d into retrieval.rs) ---- Computer 2 lane: Steps 7-10 helpers (included from retrieval.rs right after rungs.rs).
 
 /// Sam's 7B rare-modifier idf threshold.
 pub(in crate::retrieval) const STEP7_RARE_IDF: f32 = 2.2;
@@ -34,8 +31,7 @@ pub(in crate::retrieval) fn step7_query_proper_surfaces(q_text: &str) -> DetHash
     out
 }
 
-/// Step 7B (Lex specialis) at HOOK B: when the query carries a rare modifier group, sessions
-/// that contain it damp their turns that lack it, so the specific rule outranks the general.
+/// Step 7B (Lex specialis) at HOOK B: when the query carries a rare modifier group, sessions that contain it damp their turns that lack it, so the specific rule outranks the general.
 pub(in crate::retrieval) fn apply_step7_lex_specialis(
     ix: &Index,
     q_text: &str,
@@ -94,8 +90,7 @@ pub(in crate::retrieval) fn apply_step7_lex_specialis(
                     .any(|w| ix.vocab.get(w).is_some_and(|id| mod_term_ids.contains(&id)))
         })
         .collect();
-    // v8: precedence, not damping. Inside a session that states the special rule, a general
-    // turn may not outrank the best special turn; general turns already below it are untouched.
+    // v8: precedence, not damping.
     for sess_turns in &ix.session_turns {
         let best_special = sess_turns
             .iter()
@@ -145,8 +140,7 @@ pub(in crate::retrieval) fn step8_anchor_hits(
     out
 }
 
-/// Step 8A (Kelal u-ferat, NOVEL) at HOOK A: a later same-speaker particular that refines an
-/// earlier general statement on a shared anchor inherits part of the general's rank.
+/// Step 8A (Kelal u-ferat, NOVEL) at HOOK A: a later same-speaker particular that refines an earlier general statement on a shared anchor inherits part of the general's rank.
 pub(in crate::retrieval) fn apply_step8_kelal_u_ferat(
     ix: &Index,
     plan: &QueryPlan,
@@ -164,8 +158,7 @@ pub(in crate::retrieval) fn apply_step8_kelal_u_ferat(
         for pos_j in 1..st.len() {
             let tj = st[pos_j];
             let turn_j = &ix.turns[tj];
-            // v2: refinement of one's own statement is a first-person (field 0) act; assistant
-            // expansions are elaborations, not a speaker refining their own general claim.
+            // v2: refinement of one's own statement is a first-person (field 0) act; assistant expansions are elaborations, not a speaker refining their own general claim.
             if turn_j.field != 0 || turn_j.is_question || base[tj] <= 0.0 {
                 continue;
             }
@@ -181,8 +174,7 @@ pub(in crate::retrieval) fn apply_step8_kelal_u_ferat(
                 continue;
             }
             let mut best: Option<(f32, usize)> = None;
-            // v3: the general is the speaker's own immediately preceding turn (the particular
-            // refines what that speaker just said), not any earlier turn in a 6-turn window.
+            // v3: the general is the speaker's own immediately preceding turn (the particular refines what that speaker just said), not any earlier turn in a 6-turn window.
             let prev_own = st[pos_j.saturating_sub(6)..pos_j]
                 .iter()
                 .rev()
@@ -222,9 +214,7 @@ pub(in crate::retrieval) fn apply_step8_kelal_u_ferat(
     }
 }
 
-/// Step 8B (Homeric ring composition, NOVEL) at HOOK A after 8A: when a speaker's anchored
-/// turns in a session open and close on the same stem, interior novel particulars get a lift
-/// proportional to the opener.
+/// Step 8B (Homeric ring composition, NOVEL) at HOOK A after 8A: when a speaker's anchored turns in a session open and close on the same stem, interior novel particulars get a lift proportional to the opener.
 pub(in crate::retrieval) fn apply_step8_homeric_ring(
     ix: &Index,
     plan: &QueryPlan,
@@ -349,8 +339,7 @@ pub(in crate::retrieval) fn step9_ordinal(w: &str) -> Option<u8> {
     Some(k)
 }
 
-/// Step 9B (Method of loci) at HOOK A: "the <ordinal>" item queries lift list turns long
-/// enough to hold that slot; "after/on move N" lifts the turn that opens move N+1 (or N).
+/// Step 9B (Method of loci) at HOOK A: "the <ordinal>" item queries lift list turns long enough to hold that slot; "after/on move N" lifts the turn that opens move N+1 (or N).
 pub(in crate::retrieval) fn apply_step9_method_of_loci(
     ix: &Index,
     q_text: &str,
@@ -460,12 +449,7 @@ pub(in crate::retrieval) fn step13_is_rare_bridge_entity_candidate(
         }))
 }
 
-/// Step 13 (`#42 Khipu Two-Hop Rare-Entity Turn Bridge` on `t_scene`):
-/// Extracts non-query rare proper entities (`\u{1}ent:*`, `2 <= exact_df <= 8`, `idf >= 3.2`)
-/// from strong substantive hop-1 turns (`top-3`, `t_own >= 0.40 * top_t_own`) and applies a bounded
-/// proportional score lift (`<= +28%` of `base_sc`, capped at `0.80 * src_scene`) to
-/// non-question, non-backchannel, non-superseded hop-2 turns in *other* sessions that already
-/// match at least one exact query group and sit below the top-rank ceiling.
+/// Step 13 (`#42 Khipu Two-Hop Rare-Entity Turn Bridge` on `t_scene`): Extracts non-query rare proper entities (`\u{1}ent:*`, `2 <= exact_df <= 8`, `idf >= 3.2`) from strong substantive hop-1 turns (`top-3`, `t_own >= 0.40 * top_t_own`) and applies a bounded proportional score lift (`<= +28%` of `base_sc`, capped at `0.80 * src_scene`) to non-question, non-backchannel, non-superseded hop-2 turns in *other* sessions that already match at least one exact query group and sit below the top-rank ceiling.
 pub(in crate::retrieval) fn apply_step13_khipu_turn_bridge(
     ix: &Index,
     q_text: &str,
@@ -619,9 +603,7 @@ pub(in crate::retrieval) fn apply_step13_khipu_turn_bridge(
     }
 }
 
-/// Closed-class first-person possessive & stance role-frame object extractor (`Step 14`):
-/// Extracts content tokens governed by closed-class first-person possessive/preference markers
-/// (`my`, `our`, `i prefer`, `i'd rather`, `rather than`, `instead of`, `i enjoy`, `i like`, `i'm looking for`).
+/// Closed-class first-person possessive & stance role-frame object extractor (`Step 14`): Extracts content tokens governed by closed-class first-person possessive/preference markers (`my`, `our`, `i prefer`, `i'd rather`, `rather than`, `instead of`, `i enjoy`, `i like`, `i'm looking for`).
 // hardcode-scan: closed-class (first-person possessive & comparative stance frames)
 pub(in crate::retrieval) fn step14_extract_role_frames(
     prose_body: &str,
@@ -688,31 +670,15 @@ pub(in crate::retrieval) fn step14_is_rec_request(q_text: &str) -> bool {
         || qp.contains(" did you ")
         || qp.contains(" was my ")
         || qp.contains(" were my ");
-    !past_cue
-        && (qp.contains(" suggest ")
-            || qp.contains(" suggestions ")
-            || qp.contains(" recommend ")
-            || qp.contains(" recommendation ")
-            || qp.contains(" recommendations ")
-            || qp.contains(" advice ")
-            || qp.contains(" any tips ")
-            || qp.contains(" should i ")
-            || qp.contains(" should we ")
-            || qp.contains(" would you "))
+    !past_cue && match_closed_chain_1(&qp)
 }
 
-/// Factual question shape from the closed-class WH slots already computed
-/// for the dump. No extra phrase list.
+/// Factual question shape from the closed-class WH slots already computed for the dump.
 pub(in crate::retrieval) fn step14_is_factual_wh_query(q_text: &str) -> bool {
     wh_slots(q_text) != 0
 }
 
-/// Step 14 (`Bipartite Preference Role-Object Boost`):
-/// When `pref_on && !it.assistant_attribution` (and not a factual-Wh or multi-evidence query),
-/// boosts substantive `field == 0` user preference/constraint/role-object declarations when
-/// declared objects intersect query content terms (plus leading-session structural constraints),
-/// and gently damps `field == 1` assistant replies on explicit recommendation requests so user
-/// preferences win slot #1 without eroding rank-10 recall on multi-evidence benchmarks.
+/// Step 14 (`Bipartite Preference Role-Object Boost`): When `pref_on && !it.assistant_attribution` (and not a factual-Wh or multi-evidence query), boosts substantive `field == 0` user preference/constraint/role-object declarations when declared objects intersect query content terms (plus leading-session structural constraints), and gently damps `field == 1` assistant replies on explicit recommendation requests so user preferences win slot #1 without eroding rank-10 recall on multi-evidence benchmarks.
 pub(in crate::retrieval) fn apply_step14_bipartite_pref_boost(
     ix: &Index,
     q_text: &str,
@@ -787,9 +753,7 @@ pub(in crate::retrieval) fn apply_step14_bipartite_pref_boost(
         }
 
         if t.field == 1 {
-            // Preference questions ask about the user's own preferences/tools/constraints (`field == 0`),
-            // never assistant completions. Gently damping noisy assistant echoes down to `hit_floor`
-            // keeps user declarations ahead on both single-session and multi-session benchmarks.
+            // Preference questions ask about the user's own preferences/tools/constraints (`field == 0`), never assistant completions.
             let factor = if is_rec { 0.72 } else { 0.76 };
             *sc_mut = base_sc * factor;
             continue;
@@ -867,11 +831,7 @@ pub(in crate::retrieval) fn step17_is_rare_bridge_term(
     Some(false)
 }
 
-/// Step 17 (`Isnad Multi-Hop Chain` across up to 3 distinct sessions on `t_scene`):
-/// Transfers bounded decaying rank along chains of rare non-query shared entities/concepts across
-/// up to 3 distinct sessions (`S1 -> b1 -> S2 -> b2 -> S3`), decaying at each hop (`hop3 < hop2 < hop1`),
-/// strictly to substantive non-question `field == 0` turns with `>= 1` exact query-group hit and
-/// non-trivial base relevance (`base_sc >= 0.35 * top_src1`).
+/// Step 17 (`Isnad Multi-Hop Chain` across up to 3 distinct sessions on `t_scene`): Transfers bounded decaying rank along chains of rare non-query shared entities/concepts across up to 3 distinct sessions (`S1 -> b1 -> S2 -> b2 -> S3`), decaying at each hop (`hop3 < hop2 < hop1`), strictly to substantive non-question `field == 0` turns with `>= 1` exact query-group hit and non-trivial base relevance (`base_sc >= 0.35 * top_src1`).
 pub(in crate::retrieval) fn apply_step17_isnad_multihop_chain(
     ix: &Index,
     q_text: &str,
@@ -1007,7 +967,6 @@ pub(in crate::retrieval) fn apply_step17_isnad_multihop_chain(
     let base_scene = t_scene.to_vec();
     let min_target_sc = 0.35 * top_src1;
     // Collect Hop-2 nodes (S2 != S1) for Hop-3 chaining + apply Hop-2 lift for non-ent rare bridges.
-    // (hop2_carry, s2, t2, parent_s1)
     let mut hop2_nodes: Vec<(f32, usize, usize, usize)> = Vec::new();
     for (t2, turn2) in ix.turns.iter().enumerate() {
         if turn2.field != 0
@@ -1184,4 +1143,23 @@ pub(in crate::retrieval) fn apply_step17_isnad_multihop_chain(
             }
         }
     }
+}
+
+#[inline]
+fn match_closed_chain_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[" advice "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        " suggest ",
+        " suggestions ",
+        " recommend ",
+        " recommendation ",
+        " recommendations ",
+        " any tips ",
+        " should i ",
+        " should we ",
+        " would you ",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

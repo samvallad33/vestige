@@ -1,13 +1,7 @@
 //! Pure, deterministic intention evidence lifecycle evaluation.
-//!
-//! This module deliberately has no storage, network, model, or side-effect
-//! dependencies. Callers provide evidence snapshots and persist the serialized
-//! graph plus their own immutable command journal. Evidence is caller-asserted:
-//! an evaluation label records what this state machine concluded from those
-//! assertions, but is not cryptographic proof, truth verification, or authority
-//! to perform an external effect.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -39,19 +33,17 @@ const MAX_TEXT_BYTES: usize = 4_096;
 const MAX_ATTENTION_INTERVAL_SECONDS: u64 = 365 * 24 * 60 * 60;
 const MAX_RECEIPT_RESPONSE_BYTES: usize = 256 * 1_024;
 
-fn default_attention_interval_seconds() -> u64 {
+const fn default_attention_interval_seconds() -> u64 {
     60 * 60
 }
-
-fn default_schema_version() -> u32 {
+const fn default_schema_version() -> u32 {
     INTENTION_GRAPH_SCHEMA_VERSION
 }
-
 fn default_algorithm_version() -> String {
     INTENTION_GRAPH_ALGORITHM_VERSION.to_owned()
 }
 
-/// A bounded scalar suitable for exact deterministic evidence comparisons.
+/// Bounded scalar suitable for exact deterministic evidence comparisons.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum EvidenceValue {
@@ -85,7 +77,7 @@ pub enum EvidenceCondition {
     NotEquals { value: EvidenceValue },
 }
 
-/// A requirement is exact and declarative. No semantic inference is performed.
+/// Declarative requirement evaluated without semantic inference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Requirement {
@@ -153,8 +145,7 @@ pub struct TimedCommand {
     pub now: DateTime<Utc>,
 }
 
-/// Public command contract. It is internally tagged so MCP callers send a
-/// single object with an `action` field.
+/// Public command contract internally tagged by `action`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
@@ -291,15 +282,21 @@ pub struct Plan {
     pub last_attention_acknowledged_at: Option<DateTime<Utc>>,
 }
 
+static EMPTY_PLAN_VERSION: std::sync::OnceLock<PlanVersion> = std::sync::OnceLock::new();
+
 impl Plan {
-    #[allow(
-        clippy::expect_used,
-        reason = "validated Plan invariant: plans always carry at least one PlanVersion"
-    )]
     pub fn current(&self) -> &PlanVersion {
-        self.versions
-            .last()
-            .expect("a validated plan always has one version")
+        self.versions.last().unwrap_or_else(|| {
+            EMPTY_PLAN_VERSION.get_or_init(|| PlanVersion {
+                version: 0,
+                revised_at: DateTime::UNIX_EPOCH,
+                description: String::new(),
+                priority: Priority::Normal,
+                requirements: Vec::new(),
+                min_attention_interval_seconds: 0,
+                conflict_keys: Vec::new(),
+            })
+        })
     }
 }
 
@@ -316,7 +313,6 @@ pub struct EvidenceSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_end: Option<DateTime<Utc>>,
     pub observed_at: DateTime<Utc>,
-    /// Fixed provenance label; callers cannot mark supplied evidence verified.
     pub provenance: EvidenceProvenance,
 }
 
@@ -429,8 +425,7 @@ pub struct AttentionEvent {
     pub superseded_at: Option<DateTime<Utc>>,
 }
 
-/// Serializable state. BTreeMap/BTreeSet are used throughout so snapshots and
-/// responses are stable across runs.
+/// Deterministic serializable intention graph state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntentionGraph {
     #[serde(default = "default_schema_version")]
@@ -481,8 +476,7 @@ impl Default for IntentionGraph {
 }
 
 impl IntentionGraph {
-    /// Apply one command atomically. Read-only commands borrow the current
-    /// graph; mutating commands commit only after every validation succeeds.
+    /// Apply one command atomically.
     pub fn apply(&mut self, command: Command, now: DateTime<Utc>) -> Result<Value, String> {
         if self.validated_in_memory {
             self.validate_engine_version()?;
@@ -500,41 +494,39 @@ impl IntentionGraph {
                 self.portfolio(now)
             }
             _ => {
-                let is_noop_reapplication = match &command {
+                let is_noop = match &command {
                     Command::Observe { event_id, .. } => {
                         self.observation_receipts.contains_key(event_id)
                     }
                     Command::Acknowledge { queue_id } => self
                         .attention_queue
                         .get(queue_id)
-                        .is_some_and(|event| event.acknowledged_at.is_some()),
+                        .is_some_and(|e| e.acknowledged_at.is_some()),
                     Command::Complete {
                         id,
                         expected_version,
                         basis,
-                    } => self.plans.get(id).is_some_and(|plan| {
-                        plan.lifecycle == PlanLifecycle::Fulfilled
-                            && plan.current().version == *expected_version
-                            && plan.completion.as_ref().is_some_and(|completion| {
-                                completion.plan_version == *expected_version
-                                    && completion.basis == *basis
+                    } => self.plans.get(id).is_some_and(|p| {
+                        p.lifecycle == PlanLifecycle::Fulfilled
+                            && p.current().version == *expected_version
+                            && p.completion.as_ref().is_some_and(|c| {
+                                c.plan_version == *expected_version && c.basis == *basis
                             })
                     }),
                     Command::Cancel {
                         id,
                         expected_version,
                         reason,
-                    } => self.plans.get(id).is_some_and(|plan| {
-                        plan.lifecycle == PlanLifecycle::Cancelled
-                            && plan.current().version == *expected_version
-                            && plan.cancellation.as_ref().is_some_and(|cancellation| {
-                                cancellation.plan_version == *expected_version
-                                    && cancellation.reason == *reason
+                    } => self.plans.get(id).is_some_and(|p| {
+                        p.lifecycle == PlanLifecycle::Cancelled
+                            && p.current().version == *expected_version
+                            && p.cancellation.as_ref().is_some_and(|c| {
+                                c.plan_version == *expected_version && c.reason == *reason
                             })
                     }),
                     _ => false,
                 };
-                if !is_noop_reapplication
+                if !is_noop
                     && let Some(last_mutation_at) = self.last_mutation_at
                     && now < last_mutation_at
                 {
@@ -546,14 +538,14 @@ impl IntentionGraph {
                 // plans depend on mutation rollback: avoids cloning 12k+ receipts per call.
                 if matches!(&command, Command::Observe { .. }) && self.plans.is_empty() {
                     let response = self.apply_mutating(command, now)?;
-                    if !is_noop_reapplication {
+                    if !is_noop {
                         self.last_mutation_at = Some(now);
                     }
                     return Ok(response);
                 }
                 let mut next = self.clone();
                 let response = next.apply_mutating(command, now)?;
-                if !is_noop_reapplication {
+                if !is_noop {
                     next.last_mutation_at = Some(now);
                 }
                 next.validated_in_memory = true;
@@ -563,6 +555,18 @@ impl IntentionGraph {
         }
     }
 
+    fn reject_historical_read(&self, now: DateTime<Utc>) -> Result<(), String> {
+        if let Some(last) = self.last_mutation_at
+            && now < last
+        {
+            return Err(format!(
+                "historical evaluation is unsupported: requested {now}, current state is from {last}",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a deserialized graph before relying on its internal invariants.
     fn validate_engine_version(&self) -> Result<(), String> {
         if self.schema_version != INTENTION_GRAPH_SCHEMA_VERSION {
             return Err(format!(
@@ -579,45 +583,26 @@ impl IntentionGraph {
         Ok(())
     }
 
-    fn reject_historical_read(&self, now: DateTime<Utc>) -> Result<(), String> {
-        if let Some(last_mutation_at) = self.last_mutation_at
-            && now < last_mutation_at
-        {
-            return Err(format!(
-                "historical evaluation is unsupported: requested {now}, current state is from {last_mutation_at}",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Validate a deserialized graph before any evaluator path can rely on its
-    /// internal invariants.
     pub fn validate_state(&self) -> Result<(), String> {
         self.validate_engine_version()?;
-        if self.plans.len() > MAX_PLANS {
-            return Err(format!(
-                "serialized graph exceeds plan limit of {MAX_PLANS}"
-            ));
-        }
-        if self.sources.len() > MAX_SOURCES {
-            return Err(format!(
-                "serialized graph exceeds source limit of {MAX_SOURCES}"
-            ));
-        }
-        if self.observation_receipts.len() > MAX_EVENT_RECEIPTS {
-            return Err(format!(
-                "serialized graph exceeds observation receipt limit of {MAX_EVENT_RECEIPTS}"
-            ));
-        }
-        if self.evaluations.len() > MAX_EVALUATIONS {
-            return Err(format!(
-                "serialized graph exceeds evaluation limit of {MAX_EVALUATIONS}"
-            ));
-        }
-        if self.attention_queue.len() > MAX_ATTENTION_EVENTS {
-            return Err(format!(
-                "serialized graph exceeds attention limit of {MAX_ATTENTION_EVENTS}"
-            ));
+        for (len, max, name) in [
+            (self.plans.len(), MAX_PLANS, "plan"),
+            (self.sources.len(), MAX_SOURCES, "source"),
+            (
+                self.observation_receipts.len(),
+                MAX_EVENT_RECEIPTS,
+                "observation receipt",
+            ),
+            (self.evaluations.len(), MAX_EVALUATIONS, "evaluation"),
+            (
+                self.attention_queue.len(),
+                MAX_ATTENTION_EVENTS,
+                "attention",
+            ),
+        ] {
+            if len > max {
+                return Err(format!("serialized graph exceeds {name} limit of {max}"));
+            }
         }
 
         let mut latest_stored_at: Option<DateTime<Utc>> = None;
@@ -754,7 +739,7 @@ impl IntentionGraph {
             )?;
             if source
                 .coverage_end
-                .is_some_and(|coverage_end| coverage_end > source.observed_at)
+                .is_some_and(|end| end > source.observed_at)
             {
                 return Err(format!(
                     "serialized source '{source_key}' promises coverage after it was observed"
@@ -788,7 +773,7 @@ impl IntentionGraph {
                 || !receipt
                     .command_digest
                     .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit())
+                    .all(|b| b.is_ascii_hexdigit())
             {
                 return Err(format!(
                     "serialized observation receipt '{event_id}' has invalid command digest"
@@ -861,21 +846,21 @@ impl IntentionGraph {
             }
             if event
                 .acknowledged_at
-                .is_some_and(|acknowledged_at| acknowledged_at < event.created_at)
+                .is_some_and(|ack| ack < event.created_at)
                 || event
                     .superseded_at
-                    .is_some_and(|superseded_at| superseded_at < event.created_at)
+                    .is_some_and(|sup| sup < event.created_at)
             {
                 return Err(format!(
                     "serialized attention '{queue_id}' has an invalid lifecycle timestamp"
                 ));
             }
             update_latest(&mut latest_stored_at, event.created_at);
-            if let Some(acknowledged_at) = event.acknowledged_at {
-                update_latest(&mut latest_stored_at, acknowledged_at);
+            if let Some(ack) = event.acknowledged_at {
+                update_latest(&mut latest_stored_at, ack);
             }
-            if let Some(superseded_at) = event.superseded_at {
-                update_latest(&mut latest_stored_at, superseded_at);
+            if let Some(sup) = event.superseded_at {
+                update_latest(&mut latest_stored_at, sup);
             }
         }
         for plan_id in self.attention_sequence_by_plan.keys() {
@@ -889,17 +874,12 @@ impl IntentionGraph {
             return Err("serialized graph has too many attention sequence entries".to_owned());
         }
         match (latest_stored_at, self.last_mutation_at) {
-            (Some(_), None) => {
-                return Err("serialized non-empty graph has no last_mutation_at".to_owned());
-            }
-            (Some(latest), Some(last)) if latest > last => {
-                return Err(format!(
-                    "serialized state timestamp {latest} is later than last_mutation_at {last}"
-                ));
-            }
-            _ => {}
+            (Some(_), None) => Err("serialized non-empty graph has no last_mutation_at".to_owned()),
+            (Some(latest), Some(last)) if latest > last => Err(format!(
+                "serialized state timestamp {latest} is later than last_mutation_at {last}"
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn apply_mutating(&mut self, command: Command, now: DateTime<Utc>) -> Result<Value, String> {
@@ -1027,13 +1007,7 @@ impl IntentionGraph {
                 last_attention_acknowledged_at: None,
             },
         );
-
-        let evaluations = self.evaluate_plan_set(&[id.to_owned()].into_iter().collect(), now)?;
-        Ok(json!({
-            "plan": self.plans.get(id),
-            "evaluations": evaluations,
-            "attention": self.queue_partition(now),
-        }))
+        self.plan_mutation_response(id, &BTreeSet::from([id.to_owned()]), now)
     }
 
     #[allow(
@@ -1111,14 +1085,8 @@ impl IntentionGraph {
                 ));
             }
         }
-
-        let affected = self.dependent_closure([id.to_owned()].into_iter().collect());
-        let evaluations = self.evaluate_plan_set(&affected, now)?;
-        Ok(json!({
-            "plan": self.plans.get(id),
-            "evaluations": evaluations,
-            "attention": self.queue_partition(now),
-        }))
+        let affected = self.dependent_closure(BTreeSet::from([id.to_owned()]));
+        self.plan_mutation_response(id, &affected, now)
     }
 
     #[allow(
@@ -1147,7 +1115,7 @@ impl IntentionGraph {
             return Err("source_revision must be greater than zero".to_owned());
         }
 
-        let digest_material = Command::Observe {
+        let command_digest = stable_digest(&Command::Observe {
             event_id: event_id.clone(),
             source_key: source_key.clone(),
             source_revision,
@@ -1156,8 +1124,7 @@ impl IntentionGraph {
             covered_events: covered_events.clone(),
             coverage_start,
             coverage_end,
-        };
-        let command_digest = stable_digest(&digest_material)?;
+        })?;
         if let Some(prior) = self.observation_receipts.get(&event_id) {
             if prior.command_digest != command_digest {
                 return Err(format!(
@@ -1170,7 +1137,7 @@ impl IntentionGraph {
             }
             return Ok(response);
         }
-        if coverage_end.is_some_and(|coverage_end| coverage_end > now) {
+        if coverage_end.is_some_and(|end| end > now) {
             return Err("coverage_end cannot be later than the observation time".to_owned());
         }
 
@@ -1207,13 +1174,13 @@ impl IntentionGraph {
         let direct: BTreeSet<String> = self
             .plans
             .iter()
-            .filter(|(_, plan)| {
-                plan.current()
+            .filter(|(_, p)| {
+                p.current()
                     .requirements
                     .iter()
-                    .any(|requirement| requirement.source_key() == Some(source_key.as_str()))
+                    .any(|r| r.source_key() == Some(source_key.as_str()))
             })
-            .map(|(plan_id, _)| plan_id.clone())
+            .map(|(id, _)| id.clone())
             .collect();
         let affected = self.dependent_closure(direct);
         let affected_plan_ids: Vec<String> = affected.iter().cloned().collect();
@@ -1254,7 +1221,7 @@ impl IntentionGraph {
             if !self.plans.contains_key(id) {
                 return Err(format!("unknown plan '{id}'"));
             }
-            self.dependent_closure([id.to_owned()].into_iter().collect())
+            self.dependent_closure(BTreeSet::from([id.to_owned()]))
         } else {
             self.plans.keys().cloned().collect()
         };
@@ -1314,12 +1281,12 @@ impl IntentionGraph {
             let by_id: BTreeMap<&str, RequirementState> = snapshot
                 .requirements
                 .iter()
-                .map(|evaluation| (evaluation.requirement_id.as_str(), evaluation.state))
+                .map(|e| (e.requirement_id.as_str(), e.state))
                 .collect();
             if let Some(unsatisfied) = snapshot
                 .requirements
                 .iter()
-                .find(|evaluation| evaluation.state != RequirementState::Satisfied)
+                .find(|e| e.state != RequirementState::Satisfied)
             {
                 return Err(format!(
                     "evidence completion rejected: all current requirements must be satisfied; '{}' is {:?}",
@@ -1357,13 +1324,8 @@ impl IntentionGraph {
         });
         plan.cancellation = None;
 
-        let affected = self.dependent_closure([id.to_owned()].into_iter().collect());
-        let evaluations = self.evaluate_plan_set(&affected, now)?;
-        Ok(json!({
-            "plan": self.plans.get(id),
-            "evaluations": evaluations,
-            "attention": self.queue_partition(now),
-        }))
+        let affected = self.dependent_closure(BTreeSet::from([id.to_owned()]));
+        self.plan_mutation_response(id, &affected, now)
     }
 
     fn cancel(
@@ -1408,8 +1370,17 @@ impl IntentionGraph {
             cancelled_at: now,
         });
 
-        let affected = self.dependent_closure([id.to_owned()].into_iter().collect());
-        let evaluations = self.evaluate_plan_set(&affected, now)?;
+        let affected = self.dependent_closure(BTreeSet::from([id.to_owned()]));
+        self.plan_mutation_response(id, &affected, now)
+    }
+
+    fn plan_mutation_response(
+        &mut self,
+        id: &str,
+        affected: &BTreeSet<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Value, String> {
+        let evaluations = self.evaluate_plan_set(affected, now)?;
         Ok(json!({
             "plan": self.plans.get(id),
             "evaluations": evaluations,
@@ -1451,20 +1422,16 @@ impl IntentionGraph {
             .current()
             .requirements
             .iter()
-            .filter_map(|requirement| requirement.source_key().map(str::to_owned))
+            .filter_map(|r| r.source_key().map(str::to_owned))
             .collect();
         let sources: Vec<&EvidenceSource> = source_keys
             .iter()
-            .filter_map(|source_key| self.sources.get(source_key))
+            .filter_map(|k| self.sources.get(k))
             .collect();
         let pending_attention: Vec<&AttentionEvent> = self
             .attention_queue
             .values()
-            .filter(|event| {
-                event.plan_id == id
-                    && event.acknowledged_at.is_none()
-                    && event.superseded_at.is_none()
-            })
+            .filter(|e| e.plan_id == id && e.acknowledged_at.is_none() && e.superseded_at.is_none())
             .collect();
 
         Ok(json!({
@@ -1498,15 +1465,12 @@ impl IntentionGraph {
         summaries.sort_by(|a, b| {
             let a_id = a.get("id").and_then(Value::as_str).unwrap_or_default();
             let b_id = b.get("id").and_then(Value::as_str).unwrap_or_default();
-            let a_priority = self
-                .plans
-                .get(a_id)
-                .map_or(Priority::Low, |plan| plan.current().priority);
-            let b_priority = self
-                .plans
-                .get(b_id)
-                .map_or(Priority::Low, |plan| plan.current().priority);
-            b_priority.cmp(&a_priority).then_with(|| a_id.cmp(b_id))
+            let prio = |id: &str| {
+                self.plans
+                    .get(id)
+                    .map_or(Priority::Low, |p| p.current().priority)
+            };
+            prio(b_id).cmp(&prio(a_id)).then_with(|| a_id.cmp(b_id))
         });
 
         let mut shared_by_signature: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -1515,12 +1479,11 @@ impl IntentionGraph {
         for plan in self
             .plans
             .values()
-            .filter(|plan| !matches!(plan.lifecycle, PlanLifecycle::Cancelled))
+            .filter(|p| p.lifecycle != PlanLifecycle::Cancelled)
         {
             for requirement in &plan.current().requirements {
-                let signature = requirement_signature(requirement)?;
                 shared_by_signature
-                    .entry(signature)
+                    .entry(requirement_signature(requirement)?)
                     .or_default()
                     .push(json!({
                         "plan_id": plan.id,
@@ -1531,10 +1494,8 @@ impl IntentionGraph {
                     plan_id: prerequisite_plan_id,
                 } = requirement
                 {
-                    let prerequisite_status = self
-                        .plans
-                        .get(prerequisite_plan_id)
-                        .map(|prerequisite| prerequisite.lifecycle);
+                    let prerequisite_status =
+                        self.plans.get(prerequisite_plan_id).map(|p| p.lifecycle);
                     if prerequisite_status != Some(PlanLifecycle::Fulfilled) {
                         unmet_prerequisites.push(json!({
                             "plan_id": plan.id,
@@ -1560,15 +1521,14 @@ impl IntentionGraph {
 
         let shared_requirements: Vec<Value> = shared_by_signature
             .into_iter()
-            .filter_map(|(signature, uses)| {
-                (uses.len() > 1).then(|| json!({ "signature": signature, "uses": uses }))
+            .filter_map(|(sig, uses)| {
+                (uses.len() > 1).then(|| json!({ "signature": sig, "uses": uses }))
             })
             .collect();
         let conflicts: Vec<Value> = conflicts_by_key
             .into_iter()
-            .filter_map(|(conflict_key, plan_ids)| {
-                (plan_ids.len() > 1)
-                    .then(|| json!({ "conflict_key": conflict_key, "plan_ids": plan_ids }))
+            .filter_map(|(k, ids)| {
+                (ids.len() > 1).then(|| json!({ "conflict_key": k, "plan_ids": ids }))
             })
             .collect();
 
@@ -1586,12 +1546,10 @@ impl IntentionGraph {
         plan_ids: &BTreeSet<String>,
         now: DateTime<Utc>,
     ) -> Result<Vec<EvaluationRecord>, String> {
-        let ordered = self.topological_plan_ids(plan_ids);
-        let mut records = Vec::with_capacity(ordered.len());
-        for plan_id in ordered {
-            records.push(self.evaluate_and_record(&plan_id, now)?);
-        }
-        Ok(records)
+        self.topological_plan_ids(plan_ids)
+            .into_iter()
+            .map(|plan_id| self.evaluate_and_record(&plan_id, now))
+            .collect()
     }
 
     fn evaluate_and_record(
@@ -1605,15 +1563,17 @@ impl IntentionGraph {
                 .plans
                 .get(plan_id)
                 .ok_or_else(|| format!("unknown plan '{plan_id}'"))?;
-            if plan.lifecycle == PlanLifecycle::Fulfilled {
-                match plan.completion.as_ref().map(|record| &record.basis) {
-                    Some(CompletionBasis::Evidence { .. }) => initial
-                        .requirements
-                        .iter()
-                        .find(|evaluation| evaluation.state != RequirementState::Satisfied)
-                        .map(|evaluation| evaluation.requirement_id.clone()),
-                    _ => None,
-                }
+            if plan.lifecycle == PlanLifecycle::Fulfilled
+                && matches!(
+                    plan.completion.as_ref().map(|r| &r.basis),
+                    Some(CompletionBasis::Evidence { .. })
+                )
+            {
+                initial
+                    .requirements
+                    .iter()
+                    .find(|e| e.state != RequirementState::Satisfied)
+                    .map(|e| e.requirement_id.clone())
             } else {
                 None
             }
@@ -1633,15 +1593,17 @@ impl IntentionGraph {
         }
 
         let snapshot = self.evaluate_plan_read_only(plan_id, now)?;
-        let label_material = json!({
-            "plan_id": snapshot.plan_id,
-            "plan_version": snapshot.plan_version,
-            "lifecycle": snapshot.lifecycle,
-            "readiness": snapshot.readiness,
-            "requirements": snapshot.requirements,
-            "evaluated_at": now,
-        });
-        let label = format!("eval_{}", stable_digest(&label_material)?);
+        let label = format!(
+            "eval_{}",
+            stable_digest(&json!({
+                "plan_id": snapshot.plan_id,
+                "plan_version": snapshot.plan_version,
+                "lifecycle": snapshot.lifecycle,
+                "readiness": snapshot.readiness,
+                "requirements": snapshot.requirements,
+                "evaluated_at": now,
+            }))?
+        );
         let record = EvaluationRecord {
             label: label.clone(),
             evaluated_at: now,
@@ -1673,18 +1635,16 @@ impl IntentionGraph {
         let requirements: Vec<RequirementEvaluation> = current
             .requirements
             .iter()
-            .map(|requirement| self.evaluate_requirement(requirement, now))
+            .map(|r| self.evaluate_requirement(r, now))
             .collect();
-        let readiness = if requirements.iter().any(|evaluation| {
-            matches!(
-                evaluation.state,
-                RequirementState::Unmet | RequirementState::Missing
-            )
-        }) {
+        let readiness = if requirements
+            .iter()
+            .any(|e| matches!(e.state, RequirementState::Unmet | RequirementState::Missing))
+        {
             Readiness::Blocked
         } else if requirements
             .iter()
-            .any(|evaluation| evaluation.state == RequirementState::Unknown)
+            .any(|e| e.state == RequirementState::Unknown)
         {
             Readiness::Unknown
         } else {
@@ -1774,9 +1734,9 @@ impl IntentionGraph {
                     );
                 };
                 let occurred = source.observed_events.contains(event);
-                let occurrence_applies =
+                let applies =
                     occurred && event_occurrence_applies(source, *window_start, *window_end);
-                let coverage_complete = event_coverage_complete(
+                let complete = event_coverage_complete(
                     source,
                     event,
                     *window_start,
@@ -1784,12 +1744,7 @@ impl IntentionGraph {
                     *grace_seconds,
                     now,
                 );
-                let (state, detail) = match (
-                    expectation,
-                    occurred,
-                    occurrence_applies,
-                    coverage_complete,
-                ) {
+                let (state, detail) = match (expectation, occurred, applies, complete) {
                     (EventExpectation::Occurred, true, true, _) => (
                         RequirementState::Satisfied,
                         "required event is present in the supplied snapshot",
@@ -1864,38 +1819,33 @@ impl IntentionGraph {
             .snapshot
             .requirements
             .iter()
-            .map(|requirement| {
-                json!({
-                    "requirement_id": requirement.requirement_id,
-                    "state": requirement.state,
-                })
-            })
+            .map(|r| json!({ "requirement_id": r.requirement_id, "state": r.state }))
             .collect();
-        let fingerprint_material = json!({
+        let fingerprint = stable_digest(&json!({
             "plan_id": record.snapshot.plan_id,
             "plan_version": record.snapshot.plan_version,
             "lifecycle": record.snapshot.lifecycle,
             "readiness": record.snapshot.readiness,
             "requirement_states": requirement_states,
-        });
-        let fingerprint = stable_digest(&fingerprint_material)?;
-        if self.attention_queue.values().any(|event| {
-            event.plan_id == record.snapshot.plan_id
-                && event.superseded_at.is_none()
-                && event.fingerprint == fingerprint
+        }))?;
+        if self.attention_queue.values().any(|e| {
+            e.plan_id == record.snapshot.plan_id
+                && e.superseded_at.is_none()
+                && e.fingerprint == fingerprint
         }) {
             return Ok(());
         }
-        for event in self.attention_queue.values_mut().filter(|event| {
-            event.plan_id == record.snapshot.plan_id
-                && event.superseded_at.is_none()
-                && event.fingerprint != fingerprint
+        for event in self.attention_queue.values_mut().filter(|e| {
+            e.plan_id == record.snapshot.plan_id
+                && e.superseded_at.is_none()
+                && e.fingerprint != fingerprint
         }) {
             event.superseded_at = Some(now);
         }
-        let needs_attention = record.snapshot.lifecycle == PlanLifecycle::Disputed
-            || record.snapshot.lifecycle == PlanLifecycle::Active;
-        if !needs_attention {
+        if !matches!(
+            record.snapshot.lifecycle,
+            PlanLifecycle::Disputed | PlanLifecycle::Active
+        ) {
             return Ok(());
         }
         if self.attention_queue.len() >= MAX_ATTENTION_EVENTS {
@@ -2040,14 +1990,12 @@ impl IntentionGraph {
         loop {
             let mut changed = false;
             for (plan_id, plan) in &self.plans {
-                if affected.contains(plan_id) {
-                    continue;
-                }
-                if plan.current().requirements.iter().any(|requirement| {
-                    requirement
-                        .prerequisite_plan_id()
-                        .is_some_and(|prerequisite| affected.contains(prerequisite))
-                }) {
+                if !affected.contains(plan_id)
+                    && plan.current().requirements.iter().any(|r| {
+                        r.prerequisite_plan_id()
+                            .is_some_and(|p| affected.contains(p))
+                    })
+                {
                     affected.insert(plan_id.clone());
                     changed = true;
                 }
@@ -2059,36 +2007,36 @@ impl IntentionGraph {
     }
 
     fn topological_plan_ids(&self, plan_ids: &BTreeSet<String>) -> Vec<String> {
-        fn visit(
-            graph: &IntentionGraph,
-            plan_ids: &BTreeSet<String>,
-            plan_id: &str,
-            visited: &mut BTreeSet<String>,
-            ordered: &mut Vec<String>,
-        ) {
-            if !visited.insert(plan_id.to_owned()) {
-                return;
-            }
-            if let Some(plan) = graph.plans.get(plan_id) {
-                for prerequisite in plan
-                    .current()
-                    .requirements
-                    .iter()
-                    .filter_map(Requirement::prerequisite_plan_id)
-                    .filter(|prerequisite| plan_ids.contains(*prerequisite))
-                {
-                    visit(graph, plan_ids, prerequisite, visited, ordered);
-                }
-            }
-            ordered.push(plan_id.to_owned());
-        }
-
         let mut visited = BTreeSet::new();
         let mut ordered = Vec::with_capacity(plan_ids.len());
         for plan_id in plan_ids {
-            visit(self, plan_ids, plan_id, &mut visited, &mut ordered);
+            self.visit_topological(plan_ids, plan_id, &mut visited, &mut ordered);
         }
         ordered
+    }
+
+    fn visit_topological(
+        &self,
+        plan_ids: &BTreeSet<String>,
+        plan_id: &str,
+        visited: &mut BTreeSet<String>,
+        ordered: &mut Vec<String>,
+    ) {
+        if !visited.insert(plan_id.to_owned()) {
+            return;
+        }
+        if let Some(plan) = self.plans.get(plan_id) {
+            for prereq in plan
+                .current()
+                .requirements
+                .iter()
+                .filter_map(Requirement::prerequisite_plan_id)
+                .filter(|p| plan_ids.contains(*p))
+            {
+                self.visit_topological(plan_ids, prereq, visited, ordered);
+            }
+        }
+        ordered.push(plan_id.to_owned());
     }
 
     fn validate_dependency_graph(
@@ -2096,68 +2044,19 @@ impl IntentionGraph {
         candidate_id: &str,
         candidate_requirements: &[Requirement],
     ) -> Result<(), String> {
-        fn visit(
-            graph: &IntentionGraph,
-            candidate_id: &str,
-            candidate_requirements: &[Requirement],
-            current: &str,
-            visiting: &mut BTreeSet<String>,
-            visited: &mut BTreeSet<String>,
-        ) -> bool {
-            if !visiting.insert(current.to_owned()) {
-                return true;
-            }
-            if visited.contains(current) {
-                visiting.remove(current);
-                return false;
-            }
-
-            let requirements: &[Requirement] = if current == candidate_id {
-                candidate_requirements
-            } else if let Some(plan) = graph.plans.get(current) {
-                &plan.current().requirements
-            } else {
-                visiting.remove(current);
-                visited.insert(current.to_owned());
-                return false;
-            };
-
-            for prerequisite in requirements
-                .iter()
-                .filter_map(Requirement::prerequisite_plan_id)
-            {
-                if visit(
-                    graph,
-                    candidate_id,
-                    candidate_requirements,
-                    prerequisite,
-                    visiting,
-                    visited,
-                ) {
-                    return true;
-                }
-            }
-
-            visiting.remove(current);
-            visited.insert(current.to_owned());
-            false
-        }
-
-        for prerequisite_id in candidate_requirements
+        for prereq in candidate_requirements
             .iter()
             .filter_map(Requirement::prerequisite_plan_id)
         {
-            if !self.plans.contains_key(prerequisite_id) {
+            if !self.plans.contains_key(prereq) {
                 return Err(format!(
-                    "plan '{candidate_id}' references unknown prerequisite plan '{prerequisite_id}'"
+                    "plan '{candidate_id}' references unknown prerequisite plan '{prereq}'"
                 ));
             }
         }
-
         let mut visiting = BTreeSet::new();
         let mut visited = BTreeSet::new();
-        if visit(
-            self,
+        if self.has_dependency_cycle(
             candidate_id,
             candidate_requirements,
             candidate_id,
@@ -2171,11 +2070,54 @@ impl IntentionGraph {
         Ok(())
     }
 
+    fn has_dependency_cycle(
+        &self,
+        candidate_id: &str,
+        candidate_requirements: &[Requirement],
+        current: &str,
+        visiting: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        if !visiting.insert(current.to_owned()) {
+            return true;
+        }
+        if visited.contains(current) {
+            visiting.remove(current);
+            return false;
+        }
+        let requirements: &[Requirement] = if current == candidate_id {
+            candidate_requirements
+        } else if let Some(plan) = self.plans.get(current) {
+            &plan.current().requirements
+        } else {
+            visiting.remove(current);
+            visited.insert(current.to_owned());
+            return false;
+        };
+        for prereq in requirements
+            .iter()
+            .filter_map(Requirement::prerequisite_plan_id)
+        {
+            if self.has_dependency_cycle(
+                candidate_id,
+                candidate_requirements,
+                prereq,
+                visiting,
+                visited,
+            ) {
+                return true;
+            }
+        }
+        visiting.remove(current);
+        visited.insert(current.to_owned());
+        false
+    }
+
     fn queue_partition(&self, now: DateTime<Utc>) -> Value {
         let mut pending: Vec<&AttentionEvent> = self
             .attention_queue
             .values()
-            .filter(|event| event.acknowledged_at.is_none() && event.superseded_at.is_none())
+            .filter(|e| e.acknowledged_at.is_none() && e.superseded_at.is_none())
             .collect();
         pending.sort_by(|a, b| {
             b.priority
@@ -2183,18 +2125,11 @@ impl IntentionGraph {
                 .then_with(|| a.deliver_after.cmp(&b.deliver_after))
                 .then_with(|| a.queue_id.cmp(&b.queue_id))
         });
-        let (deliverable, withheld): (Vec<_>, Vec<_>) = pending
-            .into_iter()
-            .partition(|event| event.deliver_after <= now);
+        let (deliverable, withheld): (Vec<_>, Vec<_>) =
+            pending.into_iter().partition(|e| e.deliver_after <= now);
         json!({
-            "deliverable_queue_ids": deliverable
-                .iter()
-                .map(|event| event.queue_id.as_str())
-                .collect::<Vec<_>>(),
-            "withheld_queue_ids": withheld
-                .iter()
-                .map(|event| event.queue_id.as_str())
-                .collect::<Vec<_>>(),
+            "deliverable_queue_ids": deliverable.iter().map(|e| e.queue_id.as_str()).collect::<Vec<_>>(),
+            "withheld_queue_ids": withheld.iter().map(|e| e.queue_id.as_str()).collect::<Vec<_>>(),
             "pending_count": deliverable.len() + withheld.len(),
         })
     }
@@ -2211,10 +2146,29 @@ pub fn replay(entries: &[TimedCommand]) -> Result<IntentionGraph, String> {
     Ok(graph)
 }
 
-/// Public schema for the nested command payload. It intentionally documents
-/// semantic boundaries in addition to field types because the engine cannot
-/// verify a source or authorize an external action.
+fn closed_obj(title: Option<&str>, required: &[&str], properties: Value) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(t) = title {
+        map.insert("title".to_owned(), json!(t));
+    }
+    map.insert("type".to_owned(), json!("object"));
+    map.insert("required".to_owned(), json!(required));
+    map.insert("properties".to_owned(), properties);
+    map.insert("additionalProperties".to_owned(), Value::Bool(false));
+    Value::Object(map)
+}
+
+/// Public JSON Schema for the nested command payload.
 pub fn schema() -> Value {
+    let id_str = bounded_string_schema(MAX_ID_BYTES);
+    let desc_str = bounded_string_schema(MAX_DESCRIPTION_BYTES);
+    let text_str = bounded_string_schema(MAX_TEXT_BYTES);
+    let interval_int =
+        json!({ "type": "integer", "minimum": 0, "maximum": MAX_ATTENTION_INTERVAL_SECONDS });
+    let pos_int = json!({ "type": "integer", "minimum": 1 });
+    let dt_str = json!({ "type": "string", "format": "date-time" });
+    let conflicts = bounded_string_array_schema(MAX_CONFLICT_KEYS, MAX_ID_BYTES);
+
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Vestige Intention Evidence Lifecycle",
@@ -2222,116 +2176,66 @@ pub fn schema() -> Value {
         "algorithm_version": INTENTION_GRAPH_ALGORITHM_VERSION,
         "type": "object",
         "oneOf": [
-                {
-                    "title": "plan",
-                    "type": "object",
-                    "required": ["action", "id", "description"],
-                    "properties": {
-                        "action": { "const": "plan" },
-                        "id": bounded_string_schema(MAX_ID_BYTES),
-                        "description": bounded_string_schema(MAX_DESCRIPTION_BYTES),
-                        "priority": priority_schema(),
-                        "requirements": requirements_schema(),
-                        "min_attention_interval_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_ATTENTION_INTERVAL_SECONDS },
-                        "conflict_keys": bounded_string_array_schema(MAX_CONFLICT_KEYS, MAX_ID_BYTES),
-                    },
-                    "additionalProperties": false,
-                },
-                {
-                    "title": "revise",
-                    "type": "object",
-                    "required": ["action", "id", "expected_version"],
-                    "properties": {
-                        "action": { "const": "revise" },
-                        "id": bounded_string_schema(MAX_ID_BYTES),
-                        "expected_version": { "type": "integer", "minimum": 1 },
-                        "description": bounded_string_schema(MAX_DESCRIPTION_BYTES),
-                        "priority": priority_schema(),
-                        "requirements": requirements_schema(),
-                        "min_attention_interval_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_ATTENTION_INTERVAL_SECONDS },
-                        "conflict_keys": bounded_string_array_schema(MAX_CONFLICT_KEYS, MAX_ID_BYTES),
-                    },
-                    "additionalProperties": false,
-                },
-                {
-                    "title": "observe",
-                    "type": "object",
-                    "required": ["action", "event_id", "source_key", "source_revision"],
-                    "properties": {
-                        "action": { "const": "observe" },
-                        "event_id": bounded_string_schema(MAX_ID_BYTES),
-                        "source_key": bounded_string_schema(MAX_SOURCE_KEY_BYTES),
-                        "source_revision": { "type": "integer", "minimum": 1 },
-                        "value": evidence_value_schema(true),
-                        "observed_events": bounded_string_array_schema(MAX_EVENTS_PER_OBSERVATION, MAX_ID_BYTES),
-                        "covered_events": bounded_string_array_schema(MAX_EVENTS_PER_OBSERVATION, MAX_ID_BYTES),
-                        "coverage_start": { "type": "string", "format": "date-time" },
-                        "coverage_end": { "type": "string", "format": "date-time" },
-                    },
-                    "additionalProperties": false,
-                },
-                {
-                    "title": "evaluate",
-                    "type": "object",
-                    "required": ["action"],
-                    "properties": { "action": { "const": "evaluate" }, "id": bounded_string_schema(MAX_ID_BYTES) },
-                    "additionalProperties": false,
-                },
-                {
-                    "title": "explain",
-                    "type": "object",
-                    "required": ["action", "id"],
-                    "properties": { "action": { "const": "explain" }, "id": bounded_string_schema(MAX_ID_BYTES) },
-                    "additionalProperties": false,
-                },
-                {
-                    "title": "portfolio",
-                    "type": "object",
-                    "required": ["action"],
-                    "properties": { "action": { "const": "portfolio" } },
-                    "additionalProperties": false,
-                },
-                {
-                    "title": "complete",
-                    "type": "object",
-                    "required": ["action", "id", "expected_version", "basis"],
-                    "properties": {
-                        "action": { "const": "complete" },
-                        "id": bounded_string_schema(MAX_ID_BYTES),
-                        "expected_version": { "type": "integer", "minimum": 1 },
-                        "basis": {
-                            "oneOf": [
-                                {
-                                    "type": "object",
-                                    "required": ["type", "report"],
-                                    "properties": { "type": { "const": "user_report" }, "report": bounded_string_schema(MAX_TEXT_BYTES) },
-                                    "additionalProperties": false,
-                                },
-                                {
-                                    "type": "object",
-                                    "required": ["type", "requirement_ids"],
-                                    "properties": { "type": { "const": "evidence" }, "requirement_ids": bounded_string_array_schema(MAX_REQUIREMENTS_PER_PLAN, MAX_ID_BYTES) },
-                                    "additionalProperties": false,
-                                }
-                            ]
-                        }
-                    },
-                    "additionalProperties": false,
-                },
-                {
-                    "title": "cancel",
-                    "type": "object",
-                    "required": ["action", "id", "expected_version", "reason"],
-                    "properties": { "action": { "const": "cancel" }, "id": bounded_string_schema(MAX_ID_BYTES), "expected_version": { "type": "integer", "minimum": 1 }, "reason": bounded_string_schema(MAX_TEXT_BYTES) },
-                    "additionalProperties": false,
-                },
-                {
-                    "title": "acknowledge",
-                    "type": "object",
-                    "required": ["action", "queue_id"],
-                    "properties": { "action": { "const": "acknowledge" }, "queue_id": bounded_string_schema(MAX_ID_BYTES) },
-                    "additionalProperties": false,
+            closed_obj(Some("plan"), &["action", "id", "description"], json!({
+                "action": { "const": "plan" },
+                "id": id_str,
+                "description": desc_str,
+                "priority": priority_schema(),
+                "requirements": requirements_schema(),
+                "min_attention_interval_seconds": interval_int,
+                "conflict_keys": conflicts,
+            })),
+            closed_obj(Some("revise"), &["action", "id", "expected_version"], json!({
+                "action": { "const": "revise" },
+                "id": id_str,
+                "expected_version": pos_int,
+                "description": desc_str,
+                "priority": priority_schema(),
+                "requirements": requirements_schema(),
+                "min_attention_interval_seconds": interval_int,
+                "conflict_keys": conflicts,
+            })),
+            closed_obj(Some("observe"), &["action", "event_id", "source_key", "source_revision"], json!({
+                "action": { "const": "observe" },
+                "event_id": id_str,
+                "source_key": bounded_string_schema(MAX_SOURCE_KEY_BYTES),
+                "source_revision": pos_int,
+                "value": evidence_value_schema(true),
+                "observed_events": bounded_string_array_schema(MAX_EVENTS_PER_OBSERVATION, MAX_ID_BYTES),
+                "covered_events": bounded_string_array_schema(MAX_EVENTS_PER_OBSERVATION, MAX_ID_BYTES),
+                "coverage_start": dt_str,
+                "coverage_end": dt_str,
+            })),
+            closed_obj(Some("evaluate"), &["action"], json!({ "action": { "const": "evaluate" }, "id": id_str })),
+            closed_obj(Some("explain"), &["action", "id"], json!({ "action": { "const": "explain" }, "id": id_str })),
+            closed_obj(Some("portfolio"), &["action"], json!({ "action": { "const": "portfolio" } })),
+            closed_obj(Some("complete"), &["action", "id", "expected_version", "basis"], json!({
+                "action": { "const": "complete" },
+                "id": id_str,
+                "expected_version": pos_int,
+                "basis": {
+                    "oneOf": [
+                        closed_obj(None, &["type", "report"], json!({
+                            "type": { "const": "user_report" },
+                            "report": text_str,
+                        })),
+                        closed_obj(None, &["type", "requirement_ids"], json!({
+                            "type": { "const": "evidence" },
+                            "requirement_ids": bounded_string_array_schema(MAX_REQUIREMENTS_PER_PLAN, MAX_ID_BYTES),
+                        })),
+                    ]
                 }
+            })),
+            closed_obj(Some("cancel"), &["action", "id", "expected_version", "reason"], json!({
+                "action": { "const": "cancel" },
+                "id": id_str,
+                "expected_version": pos_int,
+                "reason": text_str,
+            })),
+            closed_obj(Some("acknowledge"), &["action", "queue_id"], json!({
+                "action": { "const": "acknowledge" },
+                "queue_id": id_str,
+            })),
         ],
         "semantics": {
             "evidence_provenance": "caller_asserted",
@@ -2350,58 +2254,43 @@ pub fn schema() -> Value {
 }
 
 fn requirements_schema() -> Value {
+    let id_str = bounded_string_schema(MAX_ID_BYTES);
+    let src_str = bounded_string_schema(MAX_SOURCE_KEY_BYTES);
+    let val_schema = evidence_value_schema(false);
     json!({
         "type": "array",
         "maxItems": MAX_REQUIREMENTS_PER_PLAN,
         "items": {
             "oneOf": [
-                {
-                    "title": "evidence",
-                    "type": "object",
-                    "required": ["type", "id", "source_key", "condition"],
-                    "properties": {
-                        "type": { "const": "evidence" },
-                        "id": bounded_string_schema(MAX_ID_BYTES),
-                        "source_key": bounded_string_schema(MAX_SOURCE_KEY_BYTES),
-                        "memory_id": bounded_string_schema(MAX_ID_BYTES),
-                        "condition": {
-                            "oneOf": [
-                                { "type": "object", "required": ["op"], "properties": { "op": { "const": "exists" } }, "additionalProperties": false },
-                                { "type": "object", "required": ["op", "value"], "properties": { "op": { "const": "equals" }, "value": evidence_value_schema(false) }, "additionalProperties": false },
-                                { "type": "object", "required": ["op", "value"], "properties": { "op": { "const": "not_equals" }, "value": evidence_value_schema(false) }, "additionalProperties": false },
-                            ]
-                        }
-                    },
-                    "additionalProperties": false,
-                },
-                {
-                    "title": "event",
-                    "type": "object",
-                    "required": ["type", "id", "source_key", "event", "expectation"],
-                    "properties": {
-                        "type": { "const": "event" },
-                        "id": bounded_string_schema(MAX_ID_BYTES),
-                        "source_key": bounded_string_schema(MAX_SOURCE_KEY_BYTES),
-                        "memory_id": bounded_string_schema(MAX_ID_BYTES),
-                        "event": bounded_string_schema(MAX_ID_BYTES),
-                        "expectation": { "enum": ["occurred", "absent"] },
-                        "window_start": { "type": "string", "format": "date-time" },
-                        "window_end": { "type": "string", "format": "date-time" },
-                        "grace_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_ATTENTION_INTERVAL_SECONDS },
-                    },
-                    "additionalProperties": false,
-                },
-                {
-                    "title": "plan_fulfilled",
-                    "type": "object",
-                    "required": ["type", "id", "plan_id"],
-                    "properties": {
-                        "type": { "const": "plan_fulfilled" },
-                        "id": bounded_string_schema(MAX_ID_BYTES),
-                        "plan_id": bounded_string_schema(MAX_ID_BYTES),
-                    },
-                    "additionalProperties": false,
-                }
+                closed_obj(Some("evidence"), &["type", "id", "source_key", "condition"], json!({
+                    "type": { "const": "evidence" },
+                    "id": id_str,
+                    "source_key": src_str,
+                    "memory_id": id_str,
+                    "condition": {
+                        "oneOf": [
+                            closed_obj(None, &["op"], json!({ "op": { "const": "exists" } })),
+                            closed_obj(None, &["op", "value"], json!({ "op": { "const": "equals" }, "value": val_schema })),
+                            closed_obj(None, &["op", "value"], json!({ "op": { "const": "not_equals" }, "value": val_schema })),
+                        ]
+                    }
+                })),
+                closed_obj(Some("event"), &["type", "id", "source_key", "event", "expectation"], json!({
+                    "type": { "const": "event" },
+                    "id": id_str,
+                    "source_key": src_str,
+                    "memory_id": id_str,
+                    "event": id_str,
+                    "expectation": { "enum": ["occurred", "absent"] },
+                    "window_start": { "type": "string", "format": "date-time" },
+                    "window_end": { "type": "string", "format": "date-time" },
+                    "grace_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_ATTENTION_INTERVAL_SECONDS },
+                })),
+                closed_obj(Some("plan_fulfilled"), &["type", "id", "plan_id"], json!({
+                    "type": { "const": "plan_fulfilled" },
+                    "id": id_str,
+                    "plan_id": id_str,
+                })),
             ]
         }
     })
@@ -2469,8 +2358,7 @@ fn validate_plan_fields(
             ));
         }
     }
-    validate_unique_strings("conflict_keys", conflict_keys, MAX_ID_BYTES)?;
-    Ok(())
+    validate_unique_strings("conflict_keys", conflict_keys, MAX_ID_BYTES)
 }
 
 fn validate_requirement(plan_id: &str, requirement: &Requirement) -> Result<(), String> {
@@ -2487,11 +2375,10 @@ fn validate_requirement(plan_id: &str, requirement: &Requirement) -> Result<(), 
                 validate_id("memory id", memory_id)?;
             }
             validate_memory_binding(source_key, memory_id.as_deref())?;
-            match condition {
-                EvidenceCondition::Exists => {}
-                EvidenceCondition::Equals { value } | EvidenceCondition::NotEquals { value } => {
-                    validate_evidence_value(Some(value))?;
-                }
+            if let EvidenceCondition::Equals { value } | EvidenceCondition::NotEquals { value } =
+                condition
+            {
+                validate_evidence_value(Some(value))?;
             }
         }
         Requirement::Event {
@@ -2591,7 +2478,7 @@ fn validate_window(
 ) -> Result<(), String> {
     match (start, end) {
         (None, None) => Ok(()),
-        (Some(start), Some(end)) if start < end => Ok(()),
+        (Some(s), Some(e)) if s < e => Ok(()),
         (Some(_), Some(_)) => Err(format!("{label} start must be before end")),
         _ => Err(format!("{label} requires both start and end")),
     }
@@ -2644,12 +2531,9 @@ fn normalized_unique(mut values: Vec<String>) -> Vec<String> {
 }
 
 fn stable_digest<T: Serialize>(value: &T) -> Result<String, String> {
-    use std::fmt::Write as _;
     let bytes = serde_json::to_vec(value)
-        .map_err(|error| format!("failed to serialize deterministic digest input: {error}"))?;
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
+        .map_err(|e| format!("failed to serialize deterministic digest input: {e}"))?;
+    let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
         let _ = write!(hex, "{b:02x}");
@@ -2701,14 +2585,14 @@ fn requirement_evaluation(
     requirement_id: &str,
     state: RequirementState,
     detail: &str,
-    source_key: Option<&String>,
+    source_key: Option<&str>,
     source_revision: Option<u64>,
 ) -> RequirementEvaluation {
     RequirementEvaluation {
         requirement_id: requirement_id.to_owned(),
         state,
         detail: detail.to_owned(),
-        source_key: source_key.cloned(),
+        source_key: source_key.map(str::to_owned),
         source_revision,
     }
 }
@@ -2725,17 +2609,15 @@ fn event_coverage_complete(
         return false;
     }
     match (window_start, window_end) {
-        (Some(required_start), Some(required_end)) => {
-            let grace_elapsed = required_end
-                .checked_add_signed(Duration::seconds(
-                    i64::try_from(grace_seconds).unwrap_or(i64::MAX),
-                ))
+        (Some(req_start), Some(req_end)) => {
+            let grace = Duration::seconds(i64::try_from(grace_seconds).unwrap_or(i64::MAX));
+            let grace_elapsed = req_end
+                .checked_add_signed(grace)
                 .is_some_and(|deadline| now >= deadline);
-            let covers_window = source.coverage_start.zip(source.coverage_end).is_some_and(
-                |(actual_start, actual_end)| {
-                    actual_start <= required_start && actual_end >= required_end
-                },
-            );
+            let covers_window = source
+                .coverage_start
+                .zip(source.coverage_end)
+                .is_some_and(|(s, e)| s <= req_start && e >= req_end);
             grace_elapsed && covers_window
         }
         (None, None) => true,
@@ -2749,12 +2631,10 @@ fn event_occurrence_applies(
     window_end: Option<DateTime<Utc>>,
 ) -> bool {
     match (window_start, window_end) {
-        (Some(required_start), Some(required_end)) => source
+        (Some(req_start), Some(req_end)) => source
             .coverage_start
             .zip(source.coverage_end)
-            .is_some_and(|(observed_start, observed_end)| {
-                observed_start >= required_start && observed_end <= required_end
-            }),
+            .is_some_and(|(s, e)| s >= req_start && e <= req_end),
         (None, None) => true,
         _ => false,
     }

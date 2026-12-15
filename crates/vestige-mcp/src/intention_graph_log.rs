@@ -1,11 +1,4 @@
 //! Strata journal for `intention` `action=graph`.
-//!
-//! Each committed command and the scope snapshot are intention rows admitted
-//! by [`strata::store::StrataStore::upsert_intentions`]
-//! (`StoreOp::UpsertIntentions`). One check of the journal is one admitted
-//! batch. Replay applies those recorded commands in order. It does not invent
-//! a link from keywords, entity names, embeddings, or cosine similarity.
-//! A memory commitment is an exact id lookup.
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -14,7 +7,6 @@ use sha2::{Digest, Sha256};
 use strata::store::VALID_FOREVER_MS;
 use vestige_core::intention_graph::{Command, IntentionGraph};
 
-/// `source_type` on journal and snapshot rows. Prospective readers skip it.
 pub(crate) const SOURCE: &str = "intention_graph";
 
 const JOURNAL_KIND: &str = "graph_journal";
@@ -37,11 +29,7 @@ fn storage_error(error: impl std::fmt::Display) -> String {
 }
 
 fn digest(value: &str) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in Sha256::digest(value.as_bytes()) {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
-    }
-    out
+    crate::capsule::hex(&Sha256::digest(value.as_bytes()))
 }
 
 fn validate_scope(scope: &str) -> Result<(), String> {
@@ -63,14 +51,10 @@ fn require_memory_id(memory_id: &str) -> Result<(), String> {
         .strip_prefix("mem-")
         .is_some_and(|rest| rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_hexdigit()));
     if mem || uuid::Uuid::parse_str(memory_id).is_ok() {
-        return Ok(());
+        Ok(())
+    } else {
+        Err("memory_id must be a mem- id or UUID".into())
     }
-    Err("memory_id must be a mem- id or UUID".into())
-}
-
-fn effective_scope(scope: &str) -> &str {
-    let trimmed = scope.trim();
-    if trimmed.is_empty() { "user" } else { trimmed }
 }
 
 fn journal_id(scope: &str, seq: i64) -> String {
@@ -81,12 +65,19 @@ fn snapshot_id(scope: &str) -> String {
     format!("igs|{scope}")
 }
 
-fn blank_intention(id: String, scope: &str, now: DateTime<Utc>) -> strata::store::IntentionRecord {
+fn graph_intention(
+    id: String,
+    scope: &str,
+    now: DateTime<Utc>,
+    content: String,
+    trigger_type: &str,
+    trigger_data: String,
+) -> strata::store::IntentionRecord {
     strata::store::IntentionRecord {
         id,
-        content: String::new(),
-        trigger_type: String::new(),
-        trigger_data: String::new(),
+        content,
+        trigger_type: trigger_type.to_string(),
+        trigger_data,
         priority: 0,
         status: RECORDED.to_string(),
         created_at_ms: now.timestamp_millis(),
@@ -140,24 +131,17 @@ fn load_graph(store: &strata::store::StrataStore, scope: &str) -> Result<Intenti
     serde_json::from_str(&row.content).map_err(storage_error)
 }
 
-/// Refuse text that looks like a credential. The refusal names kinds only, so
-/// neither the scope nor the command is echoed back.
 fn refuse_credentials<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
     let kinds = crate::strata_memory::blocking_secrets_in(texts);
     if kinds.is_empty() {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(format!(
+            "Refused to store probable credential(s): {kinds:?}. Secret bytes were not stored, logged, or returned."
+        ))
     }
-    Err(format!(
-        "Refused to store probable credential(s): {kinds:?}. Secret bytes were not stored, logged, or returned."
-    ))
 }
 
-fn journal_limit() -> String {
-    "intention graph journal limit reached; preserve this scope and create a new scope with reviewed plan definitions".into()
-}
-
-/// Apply one graph command. A state change appends the command and replaces
-/// the snapshot in a single `UpsertIntentions` batch.
 pub(crate) fn apply(
     store: &mut strata::store::StrataStore,
     scope: &str,
@@ -182,7 +166,7 @@ pub(crate) fn apply(
     if before != after {
         let seq = i64::try_from(prior.len()).map_err(storage_error)? + 1;
         if seq > MAX_JOURNAL_ENTRIES {
-            return Err(journal_limit());
+            return Err("intention graph journal limit reached; preserve this scope and create a new scope with reviewed plan definitions".into());
         }
         let output_json = serde_json::to_string(&output).map_err(storage_error)?;
         let meta = json!({
@@ -191,14 +175,22 @@ pub(crate) fn apply(
             "state_digest": digest(&after),
             "evaluated_at": now.to_rfc3339(),
         });
-        let mut journal = blank_intention(journal_id(scope, seq), scope, now);
-        journal.content = command_json;
-        journal.trigger_type = JOURNAL_KIND.to_string();
-        journal.trigger_data = meta.to_string();
-        let mut snapshot = blank_intention(snapshot_id(scope), scope, now);
-        snapshot.content = after;
-        snapshot.trigger_type = STATE_KIND.to_string();
-        snapshot.trigger_data = json!({"updated_at": now.to_rfc3339()}).to_string();
+        let journal = graph_intention(
+            journal_id(scope, seq),
+            scope,
+            now,
+            command_json,
+            JOURNAL_KIND,
+            meta.to_string(),
+        );
+        let snapshot = graph_intention(
+            snapshot_id(scope),
+            scope,
+            now,
+            after,
+            STATE_KIND,
+            json!({"updated_at": now.to_rfc3339()}).to_string(),
+        );
         store
             .upsert_intentions(vec![journal, snapshot])
             .map_err(storage_error)?;
@@ -212,7 +204,6 @@ pub(crate) fn apply(
     }))
 }
 
-/// Rebuild one scope from the recorded command journal and compare digests.
 pub(crate) fn replay(store: &strata::store::StrataStore, scope: &str) -> Result<Value, String> {
     validate_scope(scope)?;
     refuse_credentials([scope])?;
@@ -239,13 +230,18 @@ pub(crate) fn replay(store: &strata::store::StrataStore, scope: &str) -> Result<
         }
     }
     let replayed = serde_json::to_string(&graph).map_err(storage_error)?;
-    let stored = store.get_intention(&snapshot_id(scope));
-    if let Some(row) = &stored {
-        if row.source_type != SOURCE || row.trigger_type != STATE_KIND || row.content != replayed {
+    match store.get_intention(&snapshot_id(scope)) {
+        Some(row)
+            if row.source_type != SOURCE
+                || row.trigger_type != STATE_KIND
+                || row.content != replayed =>
+        {
             return Err("intention graph replay differs from the current snapshot".into());
         }
-    } else if count != 0 {
-        return Err("intention graph replay differs from the current snapshot".into());
+        None if count != 0 => {
+            return Err("intention graph replay differs from the current snapshot".into());
+        }
+        _ => {}
     }
     Ok(json!({
         "scope": scope,
@@ -256,7 +252,6 @@ pub(crate) fn replay(store: &strata::store::StrataStore, scope: &str) -> Result<
     }))
 }
 
-/// Exact-id content commitment. The memory text is not copied into the result.
 pub(crate) fn memory_snapshot(
     store: &strata::store::StrataStore,
     scope: &str,
@@ -268,11 +263,18 @@ pub(crate) fn memory_snapshot(
     require_memory_id(memory_id)?;
     let now_ms = now.timestamp_millis();
     let value = store.get_node(memory_id).and_then(|record| {
-        let in_scope = effective_scope(&record.scope) == scope;
-        let live = record.superseded_by.is_none();
-        let started = record.valid_from_ms <= now_ms;
+        let rec_scope = record.scope.trim();
+        let eff_scope = if rec_scope.is_empty() {
+            "user"
+        } else {
+            rec_scope
+        };
         let open = record.valid_until_ms == VALID_FOREVER_MS || record.valid_until_ms > now_ms;
-        (in_scope && live && started && open).then(|| digest(&record.content))
+        (eff_scope == scope
+            && record.superseded_by.is_none()
+            && record.valid_from_ms <= now_ms
+            && open)
+            .then(|| digest(&record.content))
     });
     Ok(json!({
         "source_key": format!("memory:{memory_id}"),

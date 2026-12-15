@@ -1,25 +1,18 @@
-//! `precedent` MCP tool — what the Operator gate ruled, and why. Read-only.
-//!
-//! Reads the Operator gate's own record at `$OPERATOR_HOME` or `~/.operator`:
-//! `receipts/YYYY-MM-DD.jsonl` (one JSON object per line, UTC `ts`, hash-chained
-//! `digest`) and `permits/<action_digest>.json[.used|.expired]`. A receipt links
-//! to the permit whose `stop_receipt` names it, or else to a permit for the same
-//! `action_digest` paired by grant time (older permits carry no `stop_receipt`).
-//! Day files that end before the window are not read. Before answering, the
-//! digest chain of the day files it reads is verified the way `operator-gate
-//! verify` does it, anchored to the last line of the newest file before them.
-//! History queries never approve, issue, or reuse permits. The explicit
-//! `prove` query may write the same proof artifacts as the native proof handler.
+//! `precedent` MCP tool — Operator gate rulings, receipt replay, log verification, and rule linting.
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::Digest;
 use vestige_core::Storage;
 
 const PERMIT_NOTE: &str = "history, not permission. Permits are single-use and cannot be reused or issued through this tool.";
+const AGENT_LIMIT: usize = 50;
 
 pub fn schema() -> Value {
     let mut schema = json!({
@@ -88,11 +81,13 @@ fn nonempty(s: Option<String>) -> Option<String> {
     s.map(|x| x.trim().to_string()).filter(|x| !x.is_empty())
 }
 
+fn bad_since(s: &str) -> String {
+    format!("invalid since {s:?}: use forms like 30m, 24h, 7d")
+}
+
 fn parse_since(s: &str) -> Result<i64, String> {
-    let t = s.trim();
-    let mut chars = t.chars();
-    let unit = chars.next_back().ok_or_else(|| bad_since(s))?;
-    let mult: u64 = match unit {
+    let mut chars = s.trim().chars();
+    let mult: u64 = match chars.next_back().ok_or_else(|| bad_since(s))? {
         's' => 1,
         'm' => 60,
         'h' => 3600,
@@ -108,17 +103,17 @@ fn parse_since(s: &str) -> Result<i64, String> {
     if n == 0 {
         return Err(bad_since(s));
     }
-    let secs = n.checked_mul(mult).ok_or_else(|| bad_since(s))?;
-    i64::try_from(secs).map_err(|_| bad_since(s))
-}
-
-fn bad_since(s: &str) -> String {
-    format!("invalid since {s:?}: use forms like 30m, 24h, 7d")
+    n.checked_mul(mult)
+        .and_then(|secs| i64::try_from(secs).ok())
+        .ok_or_else(|| bad_since(s))
 }
 
 fn parse_decision(v: Option<&str>) -> Result<Option<Vec<String>>, String> {
-    let d = v.map(str::trim).filter(|s| !s.is_empty());
-    match d.map(str::to_uppercase) {
+    match v
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_uppercase)
+    {
         None => Ok(Some(vec!["STOP".into(), "ALLOW".into()])),
         Some(x) if x == "ALL" => Ok(None),
         Some(x)
@@ -140,13 +135,6 @@ fn parse_decision(v: Option<&str>) -> Result<Option<Vec<String>>, String> {
             "unknown decision {other:?}: use STOP, ALLOW, SHADOW_STOP, PASS, or all"
         )),
     }
-}
-
-/// Records an agent gets per call: a page that fits in a context.
-const AGENT_LIMIT: usize = 50;
-
-fn parse_query(args: Option<Value>) -> Result<Query, String> {
-    parse_query_capped(args, AGENT_LIMIT)
 }
 
 fn parse_query_capped(args: Option<Value>, max_limit: usize) -> Result<Query, String> {
@@ -194,10 +182,6 @@ fn ts_unix(ts: &str) -> Option<i64> {
         .map(|t| t.and_utc().timestamp())
 }
 
-/// The gate's `digest_of`: SHA-256 of the record without its `digest`, spelled
-/// as Python's `json.dumps(sort_keys=True, separators=(",", ":"),
-/// ensure_ascii=False)`. None when the record holds a non-integer number, whose
-/// Python spelling this cannot reproduce byte for byte.
 pub(crate) fn gate_digest(rec: &Value) -> Option<String> {
     fn canonical(v: &Value, out: &mut String, top: bool) -> bool {
         match v {
@@ -205,7 +189,6 @@ pub(crate) fn gate_digest(rec: &Value) -> Option<String> {
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Value::Number(n) if n.is_f64() => return false,
             Value::Number(n) => out.push_str(&n.to_string()),
-            // serde_json escapes `"`, `\` and controls below 0x20 as Python does.
             Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
             Value::Array(a) => {
                 out.push('[');
@@ -220,7 +203,6 @@ pub(crate) fn gate_digest(rec: &Value) -> Option<String> {
                 out.push(']');
             }
             Value::Object(o) => {
-                // UTF-8 byte order is code point order, Python's sort_keys order.
                 let mut keys: Vec<&String> =
                     o.keys().filter(|k| !(top && *k == "digest")).collect();
                 keys.sort();
@@ -231,7 +213,10 @@ pub(crate) fn gate_digest(rec: &Value) -> Option<String> {
                     }
                     out.push_str(&serde_json::to_string(k).unwrap_or_default());
                     out.push(':');
-                    if !canonical(&o[k], out, false) {
+                    let Some(val) = o.get(k) else {
+                        return false;
+                    };
+                    if !canonical(val, out, false) {
                         return false;
                     }
                 }
@@ -240,8 +225,6 @@ pub(crate) fn gate_digest(rec: &Value) -> Option<String> {
         }
         true
     }
-    use sha2::Digest;
-    use std::fmt::Write as _;
 
     let mut text = String::new();
     if !canonical(rec, &mut text, true) {
@@ -254,7 +237,6 @@ pub(crate) fn gate_digest(rec: &Value) -> Option<String> {
     Some(hex)
 }
 
-/// What the digest chain of the day files a call read shows.
 #[derive(Default)]
 struct ChainCheck {
     checked: usize,
@@ -287,7 +269,6 @@ fn file_name(p: &Path) -> String {
         .to_string()
 }
 
-/// The stored digest on the last non-empty line of a day file, if it parses.
 pub(crate) fn last_digest(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let line = text.lines().rev().find(|l| !l.trim().is_empty())?;
@@ -298,23 +279,17 @@ pub(crate) fn last_digest(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// (ts, scan order, record) for every receipt in the window, oldest scan first.
-/// Lines that do not parse, or carry no readable ts, count in the second slot.
-/// The third slot is the digest chain of every line in the files read.
 fn read_receipts(home: &Path, cutoff: i64) -> (Vec<(i64, usize, Value)>, usize, ChainCheck) {
-    let rdir = home.join("receipts");
-    let mut files: Vec<PathBuf> = match std::fs::read_dir(&rdir) {
-        Ok(rd) => rd
-            .filter_map(std::result::Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-            .collect(),
-        Err(_) => return (Vec::new(), 0, ChainCheck::default()),
+    let Ok(rd) = std::fs::read_dir(home.join("receipts")) else {
+        return (Vec::new(), 0, ChainCheck::default());
     };
+    let mut files: Vec<PathBuf> = rd
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
     files.sort();
     let all = files.clone();
-    // A day file holds that UTC day's receipts. Skip days that end before the
-    // cutoff, keeping one spare day in case a file was named by local date.
     if let Some(first) = DateTime::from_timestamp(cutoff, 0).map(|t| t.date_naive() - Days::new(1))
     {
         files.retain(|p| {
@@ -324,7 +299,6 @@ fn read_receipts(home: &Path, cutoff: i64) -> (Vec<(i64, usize, Value)>, usize, 
                 .is_none_or(|day| day >= first)
         });
     }
-    // The first file read chains to the last line of the newest file before it.
     let mut chain = ChainCheck {
         first_file: files.first().map(|p| file_name(p)),
         ..ChainCheck::default()
@@ -405,13 +379,11 @@ fn read_receipts(home: &Path, cutoff: i64) -> (Vec<(i64, usize, Value)>, usize, 
     (out, skipped, chain)
 }
 
-/// Every permit file in name order, each carrying its suffix status and the note.
 fn load_permits(home: &Path) -> Vec<Value> {
-    let pdir = home.join("permits");
-    let Ok(rd) = std::fs::read_dir(&pdir) else {
+    let Ok(rd) = std::fs::read_dir(home.join("permits")) else {
         return Vec::new();
     };
-    let mut entries: Vec<_> = rd.filter_map(std::result::Result::ok).collect();
+    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
     entries.sort_by_key(std::fs::DirEntry::file_name);
     let mut out = Vec::new();
     for e in entries {
@@ -454,12 +426,6 @@ fn load_permits(home: &Path) -> Vec<Value> {
     out
 }
 
-/// The permit that answers this receipt. A permit for the same action naming
-/// the receipt as its `stop_receipt` is that receipt's. Otherwise permits for
-/// the same action are paired by grant time, in whole seconds: an ALLOW or
-/// PERMIT_GRANTED takes the latest granted at or before it, any other record
-/// the earliest granted at or after it that names no other stop. Ties go to
-/// the first file by name.
 fn find_permit<'a>(permits: &'a [Value], rec: &Value) -> Option<&'a Value> {
     fn field<'v>(v: &'v Value, k: &str) -> Option<&'v str> {
         v.get(k).and_then(Value::as_str)
@@ -529,10 +495,7 @@ fn normalize_cwd_for_match(raw: &str) -> String {
 fn cwd_matches_prefix(candidate: &str, want: &str) -> bool {
     let c_norm = normalize_cwd_for_match(candidate);
     let w_norm = normalize_cwd_for_match(want);
-    if w_norm.is_empty() {
-        return true;
-    }
-    if c_norm == w_norm {
+    if w_norm.is_empty() || c_norm == w_norm {
         return true;
     }
     let prefix = if w_norm.ends_with('/') {
@@ -545,10 +508,11 @@ fn cwd_matches_prefix(candidate: &str, want: &str) -> bool {
 
 fn keep(rec: &Value, q: &Query) -> bool {
     let d = rec.get("decision").and_then(Value::as_str).unwrap_or("");
-    if !match &q.decisions {
+    let decision_ok = match &q.decisions {
         Some(set) => set.iter().any(|x| x == d),
         None => !d.is_empty(),
-    } {
+    };
+    if !decision_ok {
         return false;
     }
     for (filter, field) in [(&q.source, "source"), (&q.session, "session")] {
@@ -610,8 +574,6 @@ fn build_item(rec: &Value, permits: &[Value]) -> Value {
         "detail": rec.get("detail").or_else(|| rec.get("why")).cloned().unwrap_or(Value::Null),
         "digest": rec.get("digest").cloned().unwrap_or(Value::Null),
     });
-    // `prev` is the digest this receipt chains to; `normalized` and
-    // `transforms` are what the gate saw through before it judged the call.
     if let Some(obj) = item.as_object_mut() {
         for k in [
             "via",
@@ -695,7 +657,10 @@ pub(crate) fn mask_secrets(s: &str) -> String {
             out.push_str("[REDACTED]");
             i = next;
         } else {
-            let ch = s[i..].chars().next().unwrap_or('?');
+            let ch = s
+                .get(i..)
+                .and_then(|rest| rest.chars().next())
+                .unwrap_or('?');
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -704,19 +669,21 @@ pub(crate) fn mask_secrets(s: &str) -> String {
 }
 
 fn boundary_before(s: &str, i: usize) -> bool {
-    s[..i]
+    s.get(..i)
+        .unwrap_or("")
         .chars()
         .next_back()
         .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
 }
 
-/// One secret-shaped run starting exactly at `i`, as the end offset of the
-/// whole match, or None. Mirrors the gate's own redact() backstop.
 fn secret_at(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let tail = text.get(start..)?;
+    if !boundary_before(text, start) {
+        return None;
+    }
     for pat in ["sk_live_", "rk_live_", "ghp_", "sk-"] {
-        if tail.starts_with(pat) && boundary_before(text, start) {
+        if tail.starts_with(pat) {
             let mut pos = start + pat.len();
             while bytes
                 .get(pos)
@@ -729,7 +696,7 @@ fn secret_at(text: &str, start: usize) -> Option<usize> {
             }
         }
     }
-    if tail.starts_with("AKIA") && boundary_before(text, start) {
+    if tail.starts_with("AKIA") {
         let mut pos = start + 4;
         while bytes
             .get(pos)
@@ -741,25 +708,17 @@ fn secret_at(text: &str, start: usize) -> Option<usize> {
             return Some(pos);
         }
     }
-    if !boundary_before(text, start) {
-        return None;
-    }
     for name in [
         "api_key", "api-key", "apikey", "token", "secret", "password",
     ] {
-        let name_bytes = name.as_bytes();
-        if bytes
-            .get(start..start + name_bytes.len())
-            .is_none_or(|slice| {
-                !slice
-                    .iter()
-                    .zip(name_bytes)
-                    .all(|(lhs, rhs)| lhs.eq_ignore_ascii_case(rhs))
-            })
+        let nb = name.as_bytes();
+        if !bytes
+            .get(start..start + nb.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(nb))
         {
             continue;
         }
-        let mut pos = start + name_bytes.len();
+        let mut pos = start + nb.len();
         while bytes.get(pos).is_some_and(|ch| *ch == b' ' || *ch == b'\t') {
             pos += 1;
         }
@@ -773,7 +732,7 @@ fn secret_at(text: &str, start: usize) -> Option<usize> {
         let mut end = pos;
         while let Some(ch) = text
             .get(end..)
-            .and_then(|rest| rest.chars().next())
+            .and_then(|r| r.chars().next())
             .filter(|ch| !ch.is_whitespace())
         {
             end += ch.len_utf8();
@@ -782,16 +741,14 @@ fn secret_at(text: &str, start: usize) -> Option<usize> {
             return Some(end);
         }
     }
-    if bytes.get(start..start + 7).is_some_and(|slice| {
-        slice
-            .iter()
-            .zip(b"bearer ")
-            .all(|(lhs, rhs)| lhs.eq_ignore_ascii_case(rhs))
-    }) {
+    if bytes
+        .get(start..start + 7)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"bearer "))
+    {
         let mut end = start + 7;
         while let Some(ch) = text
             .get(end..)
-            .and_then(|rest| rest.chars().next())
+            .and_then(|r| r.chars().next())
             .filter(|ch| !ch.is_whitespace())
         {
             end += ch.len_utf8();
@@ -813,8 +770,6 @@ fn mask_value(v: &mut Value) {
 }
 
 fn run(home: &Path, q: &Query) -> Value {
-    use std::fmt::Write as _;
-
     let rdir = home.join("receipts");
     if !rdir.is_dir() {
         return json!({
@@ -833,24 +788,25 @@ fn run(home: &Path, q: &Query) -> Value {
         .collect();
     let stops = hits
         .iter()
-        .filter(|(_, _, i)| i["decision"] == "STOP")
+        .filter(|(_, _, i)| i.get("decision").and_then(Value::as_str) == Some("STOP"))
         .count();
     let allowed = hits
         .iter()
-        .filter(|(_, _, i)| i["decision"] == "ALLOW" && i["via"] == "permit")
+        .filter(|(_, _, i)| {
+            i.get("decision").and_then(Value::as_str) == Some("ALLOW")
+                && i.get("via").and_then(Value::as_str) == Some("permit")
+        })
         .count();
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     let mut summary = format!(
-        "{} stop{} in the last {}",
-        stops,
+        "{stops} stop{} in the last {}",
         if stops == 1 { "" } else { "s" },
         q.label
     );
     if allowed > 0 {
         let _ = write!(
             summary,
-            ", {} permit{} used",
-            allowed,
+            ", {allowed} permit{} used",
             if allowed == 1 { "" } else { "s" }
         );
     }
@@ -867,13 +823,37 @@ fn run(home: &Path, q: &Query) -> Value {
         obj.insert(
             "warning".to_string(),
             json!(format!(
-            "The receipt chain is broken at {first} ({} break{} in the files read): a receipt was edited, removed or reordered after the gate wrote it, or another writer forked the chain. Treat these records as unverified and run `operator-gate verify`.",
-            chain.breaks.len(),
-            if chain.breaks.len() == 1 { "" } else { "s" }
+                "The receipt chain is broken at {first} ({} break{} in the files read): a receipt was edited, removed or reordered after the gate wrote it, or another writer forked the chain. Treat these records as unverified and run `operator-gate verify`.",
+                chain.breaks.len(),
+                if chain.breaks.len() == 1 { "" } else { "s" }
             )),
         );
     }
     out
+}
+
+fn push_secret_findings<'a>(
+    results: &mut Vec<Value>,
+    seen: &mut HashSet<String>,
+    node_id: &str,
+    record_kind: &str,
+    retired: bool,
+    texts: impl IntoIterator<Item = &'a String>,
+) {
+    for text in texts {
+        for finding in vestige_core::scan_secrets(text) {
+            if seen.insert(format!("{node_id}:{}", finding.fingerprint)) {
+                results.push(json!({
+                    "node_id": node_id,
+                    "record_kind": record_kind,
+                    "retired": retired,
+                    "kind": format!("{:?}", finding.kind),
+                    "confidence": format!("{:?}", finding.confidence),
+                    "fingerprint": finding.fingerprint,
+                }));
+            }
+        }
+    }
 }
 
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
@@ -886,22 +866,20 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 
     match query_type {
         "receipt" | "replay" | "prove" => {
-            let mut r_args = raw.clone();
+            let r_action = match query_type {
+                "receipt" => "get",
+                "replay" => "replay",
+                _ => "prove",
+            };
+            let mut r_args = raw;
             if let Some(obj) = r_args.as_object_mut() {
                 obj.remove("query");
-                obj.insert(
-                    "action".to_string(),
-                    json!(if query_type == "receipt" {
-                        "get"
-                    } else {
-                        query_type
-                    }),
-                );
+                obj.insert("action".to_string(), json!(r_action));
             }
             crate::tools::receipt::execute(storage, Some(r_args)).await
         }
         "forgotten_lesson" => {
-            let mut f_args = raw.clone();
+            let mut f_args = raw;
             if let Some(obj) = f_args.as_object_mut() {
                 obj.remove("query");
                 obj.remove("action");
@@ -917,51 +895,37 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 .map_err(|e| format!("Invalid verify report JSON: {e}"))
         }
         "scan_secrets" => {
-            let storage_guard = storage.clone();
+            let storage_guard = Arc::clone(storage);
             let findings = tokio::task::spawn_blocking(move || {
                 let mut results = Vec::new();
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = HashSet::new();
                 if let Some(audit_rows) =
                     crate::strata_memory::secret_audit_records(storage_guard.as_ref())
                 {
                     for row in audit_rows {
-                        let record_kind = match row.kind {
+                        let kind = match row.kind {
                             crate::strata_memory::AuditKind::Memory => "memory",
                             crate::strata_memory::AuditKind::Intention => "intention",
                         };
-                        for text in &row.texts {
-                            for finding in vestige_core::scan_secrets(text) {
-                                let key = format!("{}:{}", row.id, finding.fingerprint);
-                                if seen.insert(key) {
-                                    results.push(json!({
-                                        "node_id": row.id,
-                                        "record_kind": record_kind,
-                                        "retired": row.retired,
-                                        "kind": format!("{:?}", finding.kind),
-                                        "confidence": format!("{:?}", finding.confidence),
-                                        "fingerprint": finding.fingerprint,
-                                    }));
-                                }
-                            }
-                        }
+                        push_secret_findings(
+                            &mut results,
+                            &mut seen,
+                            &row.id,
+                            kind,
+                            row.retired,
+                            &row.texts,
+                        );
                     }
                 } else if let Ok(nodes) = storage_guard.get_all_nodes(i32::MAX, 0) {
                     for node in nodes {
-                        for text in std::iter::once(&node.content).chain(node.tags.iter()) {
-                            for finding in vestige_core::scan_secrets(text) {
-                                let key = format!("{}:{}", node.id, finding.fingerprint);
-                                if seen.insert(key) {
-                                    results.push(json!({
-                                        "node_id": node.id,
-                                        "record_kind": "memory",
-                                        "retired": false,
-                                        "kind": format!("{:?}", finding.kind),
-                                        "confidence": format!("{:?}", finding.confidence),
-                                        "fingerprint": finding.fingerprint,
-                                    }));
-                                }
-                            }
-                        }
+                        push_secret_findings(
+                            &mut results,
+                            &mut seen,
+                            &node.id,
+                            "memory",
+                            false,
+                            std::iter::once(&node.content).chain(node.tags.iter()),
+                        );
                     }
                 }
                 results
@@ -1008,8 +972,8 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 _ => vestige_hook::rules::RuleSurface::AllOutput,
             };
             let snap = vestige_hook::rules::load_snapshot(storage.data_dir());
-            let engine = vestige_hook::rules::RuleEngine::new(&snap);
-            let violations = engine.evaluate_text(text, surface);
+            let violations =
+                vestige_hook::rules::RuleEngine::new(&snap).evaluate_text(text, surface);
             Ok(json!({
                 "query": "lint_text",
                 "surface": surface,
@@ -1020,7 +984,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             }))
         }
         "stops" => {
-            let q = parse_query(Some(raw))?;
+            let q = parse_query_capped(Some(raw), AGENT_LIMIT)?;
             Ok(run(&operator_home(), &q))
         }
         "reopen_triangle" => crate::tools::reopen_triangle::execute(storage, Some(raw)),
@@ -1028,8 +992,6 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
     }
 }
 
-/// The same reader with a wider cap, for the dashboard: it draws every stop
-/// in a window, not one page of them. Agents keep the 50-record page.
 pub fn execute_wide(args: Option<Value>, max_limit: usize) -> Result<Value, String> {
     let q = parse_query_capped(args, max_limit)?;
     Ok(run(&operator_home(), &q))

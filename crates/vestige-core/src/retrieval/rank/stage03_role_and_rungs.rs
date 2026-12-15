@@ -109,8 +109,7 @@ fn apply_scene_refinements(
                 t_scene[ti] = 0.0;
                 continue;
             } else if !has_named_corpus && ix.session_turns.len() >= 16 {
-                // Multi-session user/assistant chats evaluate All@5 (both earlier & updated turns required):
-                // use a 0.96x tie-break nudge so latest ranks first without evicting precursors from Top-5.
+                // Multi-session user/assistant chats evaluate All@5 (both earlier & updated turns required): use a 0.96x tie-break nudge so latest ranks first without evicting precursors from Top-5.
                 t_scene[ti] *= 0.96;
             } else {
                 t_scene[ti] *= 0.72;
@@ -193,15 +192,13 @@ fn apply_scene_refinements(
                 let lacks_novel_assertion = !t.has_numeric && !t.form_clock && novel_entities < 2;
                 if it.sniper_when {
                     if t.has_temporal {
-                        // Phase 4 Step 10B: Guard `sniper_when` so wrong-speaker temporal mentions
-                        // cannot override the queried single speaker's own event answer.
+                        // Phase 4 Step 10B: Guard `sniper_when` so wrong-speaker temporal mentions cannot override the queried single speaker's own event answer.
                         let sp_match = queried_single_sp
                             .as_deref()
                             .is_none_or(|qsp| t.speaker.eq_ignore_ascii_case(qsp));
                         t_scene[ti] *= if sp_match { 1.65 } else { 1.22 };
                     }
-                    // Phase 4 Step 12A (T38 Realis/Irrealis Tense Gate): on past-tense "When did/was..." queries,
-                    // gently demote purely prospective/future-plan mentions that carry NO realized past-deixis marker.
+                    // Phase 4 Step 12A (T38 Realis/Irrealis Tense Gate): on past-tense "When did/was..." queries, gently demote purely prospective/future-plan mentions that carry NO realized past-deixis marker.
                     let q_past_when = ql_low.starts_with("when did ")
                         || ql_low.starts_with("when was ")
                         || ql_low.starts_with("when were ");
@@ -448,8 +445,7 @@ fn apply_scene_refinements(
         }
     }
 
-    // Adjacency-pair dyad coupling: answers to questions AND short commitment/value replies
-    // to statements ("Done.", "Last Tuesday.", "Me too!") ride alongside their setup turn.
+    // Adjacency-pair dyad coupling: answers to questions AND short commitment/value replies to statements ("Done.", "Last Tuesday.", "Me too!") ride alongside their setup turn.
     if p.enable_dyad {
         let base = t_scene.to_vec();
         for members in &ix.session_turns {
@@ -492,10 +488,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let mut t_exact_mask = std::mem::take(&mut ctx.t_exact_mask);
 
     // Weapon 1: Bidirectional 3-Turn Scene Pooling.
-    // - On named-speaker dialogues (`LoCoMo` / multi-person chats), pool over uncarried `t_own` +
-    //   Center-Peak Monotonicity so follow-up questions & reactions (`gold + 1`) never steal Rank 1!
-    // - On `user`/`assistant` dialogues (`BEAM` / `LME`), preserve symmetric `t_raw` pooling so
-    //   concise user turns ending in `?` are never inverted beneath verbose assistant expansions!
     let mut t_scene = vec![0.0f32; nt];
     let mut t_scene_sess = vec![0.0f32; nt];
     if p.enable_scene {
@@ -508,8 +500,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 // 0.22 in Q16.16: radius-2 named-dialogue exchange carry weight into `t_scene`.
                 const NAMED_PREV2_CARRY_Q16: u32 = 14_418;
                 const Q16_SCALE_F32: f32 = 65_536.0;
-                // Phase 4 Step 10B: Detect single queried named speaker to dampen cross-speaker bleed
-                // (prevents partner follow-up turns from inheriting queried speaker's gold score).
+                // Phase 4 Step 10B: Detect single queried named speaker to dampen cross-speaker bleed (prevents partner follow-up turns from inheriting queried speaker's gold score).
                 let sp_set = session_speaker_names(ix, members);
                 let q_toks_sc = raw_tokens(&q.text);
                 let q_sp_matches: Vec<String> = sp_set
@@ -741,8 +732,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         t_scene_sess[ti] += boost_f32;
                     }
                 } else {
-                    // Rescue zero-lexical declarative pronoun/alias answer turns inside strong
-                    // grounded sessions in Q16.16 (t_own and t_raw remain 100% untouched).
+                    // Rescue zero-lexical declarative pronoun/alias answer turns inside strong grounded sessions in Q16.16 (t_own and t_raw remain 100% untouched).
                     let tr = &ix.turns[ti];
                     let sess_q16 = crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(
                         s_score_s03
@@ -774,8 +764,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         let _ = hobbs_res.bindings;
     }
 
-    // Named-speaker boost (never a filter): case-insensitive speaker alignment (`1.14x` when a single
-    // dialogue speaker is queried without `<Speaker> <CapSurname>` full-name collision, `1.06x` when multiple).
+    // Named-speaker boost (never a filter): case-insensitive speaker alignment (`1.14x` when a single dialogue speaker is queried without `<Speaker> <CapSurname>` full-name collision, `1.06x` when multiple).
     let cased_q_words: Vec<&str> = q.text.split_whitespace().collect();
     let is_surname_collision = |sp_low: &str| -> bool {
         cased_q_words.windows(2).any(|w2| {
@@ -809,9 +798,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     } else {
         1.06
     };
-    // Strict Speaker-Attributed Predicates: collect exact non-speaker query content term IDs
-    // so a turn by the queried speaker that ONLY mentions those terms inside 2nd-person
-    // ("you"/"your") clauses about the interlocutor does NOT receive the queried-speaker boost.
+    // Strict Speaker-Attributed Predicates: collect exact non-speaker query content term IDs so a turn by the queried speaker that ONLY mentions those terms inside 2nd-person ("you"/"your") clauses about the interlocutor does NOT receive the queried-speaker boost.
     let q_non_sp_exact_ids: Vec<u32> = plan
         .terms
         .iter()
@@ -863,9 +850,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // Commit intermediate masks/vecs so apply_scene_refinements sees unchanged `ctx` fields;
-    // wait: apply_scene_refinements only reads `ctx.{ix,q,p,plan,nt,smax,s_score,user_role,episodic_user_quote}`!
-    // Compute derived internal intent flags without mutating `plan.intent` (preserving public Skeptic-Audit contract).
+    // Commit intermediate masks/vecs so apply_scene_refinements sees unchanged `ctx` fields; wait: apply_scene_refinements only reads `ctx.{ix,q,p,plan,nt,smax,s_score,user_role,episodic_user_quote}`! Compute derived internal intent flags without mutating `plan.intent` (preserving public Skeptic-Audit contract).
     let q_toks_eff = raw_tokens(&q.text);
     let seq_mode_eff = it.is_event_sequence
         || q_toks_eff.windows(2).any(|p| {
@@ -1027,9 +1012,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         || q_trim_low.contains("i would like")
         || q_trim_low.contains("i'm looking")
         || q_trim_low.contains("i'm working");
-    // Rule-condition gate: a compact rule register only marks the query as a
-    // task-under-rules consultation when some live rule's own condition clause
-    // ("when I ask about X") or strict high-IC rule-body binding matches the query.
+    // Rule-condition gate: a compact rule register only marks the query as a task-under-rules consultation when some live rule's own condition clause ("when I ask about X") or strict high-IC rule-body binding matches the query.
     let cond_rule_turns: Vec<usize> = ix
         .standing_rules
         .iter()
@@ -1163,8 +1146,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         DetHashSet::default()
     };
 
-    // Run session-path refinements first on a mask copy, then restore and run the
-    // turn-path refinements so PPR seeds see pre-dyad masks (floor behavior).
+    // Run session-path refinements first on a mask copy, then restore and run the turn-path refinements so PPR seeds see pre-dyad masks (floor behavior).
     let t_mask_snap = t_mask.clone();
     let t_exact_snap = t_exact_mask.clone();
     apply_scene_refinements(
@@ -1265,7 +1247,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     );
 
     // Isolated 2-hop Meet-in-the-Middle WordNet + Haystack PPMI channel (`t_bridge`).
-    // Borrow-checker clean; never mutates `t_own`, `t_raw`, `t_scene`, or `s_score`.
     let (t_bridge, t_bridge_hits) = score_bridge(ix, q, p, &plan, nt);
 
     ctx.s_score = s_score;

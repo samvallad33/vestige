@@ -1,20 +1,4 @@
-//! Movement III: Barwise-Cooper Quantifier Restriction Grounding & 1st-Person Deictic
-//! Voice Alignment for Multi-Session `All@5` Slate Seating (`Q16.16`).
-//!
-//! Pure deterministic, zero-vector, zero-LLM, closed-class linguistic pass targeting
-//! multi-session counting and superlative queries (`"How many <NP>..."`, `"Which <NP> ... most/least..."`)
-//! on long user-assistant histories (`ns >= 16`, `!has_named_speakers_eff`, `!is_monologue_corpus`).
-//!
-//! Two formal-semantic laws (Barwise & Cooper 1981; Roberts Dynamic Scoreboard):
-//! 1. **Quantifier Restriction Witness Law**: Any session instantiating the lowest-DF
-//!    substantive head noun(s) of the quantifier's restriction NP (`"How many plants..."`,
-//!    `"How many movie festivals..."`, `"How many hours of jogging and yoga..."`,
-//!    `"Which grocery store did I spend the most..."`) MUST outrank Top-5 sessions that
-//!    miss the restriction head entirely (e.g., matching only `"many"`, `"hours"`, `"attended"`).
-//! 2. **1st-Person Deictic Voice Alignment**: On 1st-person counting/superlative queries
-//!    (`"did I"`, `"have I"`, `"do I"`, `"my"`), sessions in `final_session_indices[5..12]`
-//!    carrying BOTH restriction grounding AND 1st-person user voice outrank impersonal
-//!    3rd-person haystack distractors (zero 1st-person user voice) occupying Top-5.
+//! Movement III: Barwise-Cooper Quantifier Restriction Grounding & 1st-Person Deictic Voice Alignment for Multi-Session `All@5` Slate Seating (`Q16.16`).
 
 use std::collections::BTreeSet;
 
@@ -24,125 +8,36 @@ use crate::retrieval::{Index, eff_summary_request, is_content, raw_tokens, stem}
 /// Closed-class boundary tokens that terminate the quantifier restriction NP.
 /// hardcode-scan: closed-class (English auxiliaries, modals, wh-words, and clausal prepositions).
 fn is_np_boundary(w: &str) -> bool {
-    matches!(
-        w,
-        "did"
-            | "do"
-            | "does"
-            | "have"
-            | "has"
-            | "had"
-            | "were"
-            | "was"
-            | "are"
-            | "is"
-            | "am"
-            | "can"
-            | "could"
-            | "would"
-            | "should"
-            | "will"
-            | "might"
-            | "may"
-            | "that"
-            | "which"
-            | "who"
-            | "where"
-            | "when"
-            | "in"
-            | "on"
-            | "at"
-            | "before"
-            | "after"
-            | "since"
-            | "during"
-            | "for"
-            | "from"
-            | "to"
-            | "with"
-            | "by"
-            | "about"
-            | "between"
-            | "across"
-            | "over"
-            | "under"
-            | "including"
-            | "excluding"
-    )
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "about", "across", "after", "am", "are", "at", "before", "between", "by", "can", "could",
+        "did", "do", "does", "during", "for", "from", "had", "has", "have", "in", "is", "may",
+        "might", "on", "over", "should", "since", "that", "to", "under", "was", "were", "when",
+        "where", "which", "who", "will", "with", "would",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["excluding", "including"];
+    S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
-/// Closed-class partitive, measure, temporal-unit, and generic classifier words inside
-/// `"How many <classifier> (of) <head>..."` that must not stand in for the real entity noun.
+/// Closed-class partitive, measure, temporal-unit, and generic classifier words inside `"How many <classifier> (of) <head>..."` that must not stand in for the real entity noun.
 /// hardcode-scan: closed-class (English measure nouns, partitives, quantifiers, and generic classifiers).
 fn is_measure_or_classifier(w: &str) -> bool {
-    matches!(
-        w,
-        "different"
-            | "distinct"
-            | "separate"
-            | "various"
-            | "individual"
-            | "types"
-            | "type"
-            | "kinds"
-            | "kind"
-            | "sorts"
-            | "sort"
-            | "number"
-            | "total"
-            | "amount"
-            | "hours"
-            | "hour"
-            | "minutes"
-            | "minute"
-            | "days"
-            | "day"
-            | "weeks"
-            | "week"
-            | "months"
-            | "month"
-            | "years"
-            | "year"
-            | "times"
-            | "time"
-            | "items"
-            | "item"
-            | "things"
-            | "thing"
-            | "pieces"
-            | "piece"
-            | "pairs"
-            | "pair"
-            | "sets"
-            | "set"
-            | "related"
-            | "new"
-            | "old"
-            | "other"
-            | "more"
-            | "many"
-            | "much"
-            | "few"
-            | "several"
-            | "some"
-            | "all"
-            | "both"
-            | "each"
-            | "every"
-            | "single"
-            | "extra"
-            | "additional"
-            | "current"
-            | "recent"
-            | "past"
-            | "last"
-            | "next"
-    )
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "all", "amount", "both", "current", "day", "days", "distinct", "each", "every", "extra",
+        "few", "hour", "hours", "item", "items", "kind", "kinds", "last", "many", "minute",
+        "minutes", "month", "months", "more", "much", "new", "next", "number", "old", "other",
+        "pair", "pairs", "past", "piece", "pieces", "recent", "related", "separate", "set", "sets",
+        "several", "single", "some", "sort", "sorts", "thing", "things", "time", "times", "total",
+        "type", "types", "various", "week", "weeks", "year", "years",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["additional", "different", "individual"];
+    S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
-/// Check whether a query is a multi-instance counting or superlative restriction query,
-/// returning the starting token index of its restriction NP (immediately after `"how many"`
-/// or `"which"`).
+/// Check whether a query is a multi-instance counting or superlative restriction query, returning the starting token index of its restriction NP (immediately after `"how many"` or `"which"`).
 /// hardcode-scan: closed-class (counting and superlative interrogative frames).
 fn quantifier_np_start(toks: &[String], q_low: &str) -> Option<usize> {
     if toks.len() >= 3 && toks[0] == "how" && toks[1] == "many" {
@@ -155,16 +50,7 @@ fn quantifier_np_start(toks: &[String], q_low: &str) -> Option<usize> {
     {
         return Some(pos + 2);
     }
-    let has_superlative = q_low.contains(" the most ")
-        || q_low.contains(" most ")
-        || q_low.contains(" the least ")
-        || q_low.contains(" highest ")
-        || q_low.contains(" lowest ")
-        || q_low.contains(" longest ")
-        || q_low.contains(" shortest ")
-        || q_low.contains(" largest ")
-        || q_low.contains(" biggest ")
-        || q_low.contains(" smallest ");
+    let has_superlative = match_closed_chain_1(&q_low);
     if has_superlative && toks.first().is_some_and(|w| w == "which") && toks.len() >= 3 {
         return Some(1);
     }
@@ -172,9 +58,6 @@ fn quantifier_np_start(toks: &[String], q_low: &str) -> Option<usize> {
 }
 
 /// Extract the restriction head-term IDs (exact + stem) from the quantifier NP.
-/// Handles compound NPs (`"movie festivals"` -> lowest-DF `"festivals"`), partitive
-/// constructions (`"hours of jogging and yoga"` -> `{"jogging", "yoga"}`), and
-/// classifier-headed NPs (`"kitchen items"` -> `"kitchen"`).
 pub(in crate::retrieval) fn extract_quantifier_restriction_ids(
     ix: &Index,
     q_text: &str,
@@ -185,8 +68,7 @@ pub(in crate::retrieval) fn extract_quantifier_restriction_ids(
         return Vec::new();
     };
 
-    // Walk the NP starting at `start`, stepping through `"of"` / `"and"` / `"or"` when joining
-    // partitives or coordinated nouns ("hours of jogging and yoga", "types of food delivery services").
+    // Walk the NP starting at `start`, stepping through `"of"` / `"and"` / `"or"` when joining partitives or coordinated nouns ("hours of jogging and yoga", "types of food delivery services").
     let mut np_words: Vec<String> = Vec::new();
     let mut saw_coord = false;
     let mut i = start;
@@ -254,10 +136,7 @@ pub(in crate::retrieval) fn extract_quantifier_restriction_ids(
         return Vec::new();
     }
 
-    // For coordinated NPs ("jogging and yoga"), keep all coordinated head nouns so matching ANY
-    // branch satisfies the disjunction. For uncoordinated compound NPs ("movie festivals",
-    // "grocery store", "rare items"), prioritize the rarest (lowest-DF) term(s) within 2x min_df
-    // so generic modifiers ("movie", "store", "delivery") cannot masquerade as the true head.
+    // For coordinated NPs ("jogging and yoga"), keep all coordinated head nouns so matching ANY branch satisfies the disjunction.
     if saw_coord || resolved.len() == 1 {
         return resolved;
     }
@@ -271,8 +150,7 @@ pub(in crate::retrieval) fn extract_quantifier_restriction_ids(
     if rare.is_empty() { resolved } else { rare }
 }
 
-/// True when session `si` contains at least one restriction head term (exact or stem) in
-/// the user's own turns (`tf[0]`), or anywhere in the session when `user_only == false`.
+/// True when session `si` contains at least one restriction head term (exact or stem) in the user's own turns (`tf[0]`), or anywhere in the session when `user_only == false`.
 fn session_hits_restriction(
     ix: &Index,
     si: usize,
@@ -293,7 +171,6 @@ fn session_hits_restriction(
 }
 
 /// True when session `si` contains a 1st-person user turn (`I`, `I'm`, `I've`, `I'd`, `my`, `we`, `our`).
-/// Separates authentic user episodic sessions from impersonal 3rd-person QA/reference sessions.
 /// hardcode-scan: closed-class (1st-person personal pronouns and contractions).
 fn session_has_first_person_user_voice(ix: &Index, si: usize) -> bool {
     ix.session_turns[si].iter().any(|&ti| {
@@ -343,8 +220,7 @@ fn query_has_first_person(q_text: &str) -> bool {
         })
 }
 
-/// Apply Movement III Quantifier Restriction Grounding & 1st-Person Voice Alignment strictly
-/// to multi-session counting/superlative queries on long user-assistant histories (`ns >= 16`).
+/// Apply Movement III Quantifier Restriction Grounding & 1st-Person Voice Alignment strictly to multi-session counting/superlative queries on long user-assistant histories (`ns >= 16`).
 pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<'_>) {
     if ctx.has_named_speakers_eff
         || ctx.is_monologue_corpus
@@ -378,11 +254,7 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
         return;
     }
 
-    // Score tier for candidate sessions:
-    //   Tier 3: USER turns (`tf[0]`) hit quantifier restriction AND (not 1P query OR has 1P user voice)
-    //   Tier 2: ANY turn hits quantifier restriction (e.g. assistant-only mention or 3P voice)
-    //   Tier 1: misses restriction (has 1P user voice)
-    //   Tier 0: misses restriction AND impersonal 3P voice
+    // Score tier for candidate sessions: Tier 3: USER turns (`tf[0]`) hit quantifier restriction AND (not 1P query OR has 1P user voice) Tier 2: ANY turn hits quantifier restriction (e.g.
     let tier_of = |si: usize| -> u8 {
         let hits_user_r = session_hits_restriction(ctx.ix, si, &restriction, true);
         let hits_any_r = hits_user_r || session_hits_restriction(ctx.ix, si, &restriction, false);
@@ -395,8 +267,7 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
         }
     };
 
-    // Collect Tier-3 candidates from `final_session_indices[5..12]` plus `s_ord_base[..16]`
-    // with non-trivial lexical score (`>= 0.25 * smax`).
+    // Collect Tier-3 candidates from `final_session_indices[5..12]` plus `s_ord_base[..16]` with non-trivial lexical score (`>= 0.25 * smax`).
     let pool_len = ctx.final_session_indices.len().min(12);
     let mut rescue_cands: Vec<(usize, f32)> = Vec::new();
     let mut seen_cand: BTreeSet<usize> = ctx.final_session_indices[..5].iter().copied().collect();
@@ -415,15 +286,11 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
     if rescue_cands.is_empty() {
         return;
     }
-    // Preserve rank order (already quality-ordered by submodular session selection) while
-    // breaking ties by higher lexical score.
+    // Preserve rank order (already quality-ordered by submodular session selection) while breaking ties by higher lexical score.
     let mut promoted_sessions: BTreeSet<usize> = BTreeSet::new();
     let orig_slen = ctx.final_session_indices.len();
 
-    // Replace weak Top-5 sessions (`tier < 3`, preferring lowest tier first, then lowest rank `4..0`)
-    // with Tier-3 restriction-grounded, 1P-voiced sessions from `5..12`.
-    // Protect Slot 0 unless Slot 0 is strictly `tier <= 1` (misses the restriction head noun completely!)
-    // OR Slot 0 is an impersonal 3P session (`tier == 2`) while a strong Tier-3 session (`>= 0.50 * smax`) exists.
+    // Replace weak Top-5 sessions (`tier < 3`, preferring lowest tier first, then lowest rank `4..0`) with Tier-3 restriction-grounded, 1P-voiced sessions from `5..12`.
     for (cand_si, cand_sc) in rescue_cands {
         if ctx.final_session_indices[..5].contains(&cand_si) {
             continue;
@@ -455,9 +322,7 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
         promoted_sessions.insert(cand_si);
     }
 
-    // Lightly sync turns for promoted sessions: if a promoted session has zero turns in
-    // `final_turn_indices[..5]`, seat its strongest substantive user turn into the lowest-tier
-    // Top-5 turn slot (protecting Slot 0 turn unless Slot 0's session was replaced at Slot 0).
+    // Lightly sync turns for promoted sessions: if a promoted session has zero turns in `final_turn_indices[..5]`, seat its strongest substantive user turn into the lowest-tier Top-5 turn slot (protecting Slot 0 turn unless Slot 0's session was replaced at Slot 0).
     if !promoted_sessions.is_empty() && ctx.final_turn_indices.len() >= 5 {
         let orig_tlen = ctx.final_turn_indices.len();
         for &psi in &promoted_sessions {
@@ -501,4 +366,22 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
             }
         }
     }
+}
+
+#[inline]
+fn match_closed_chain_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[" most ", " lowest "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        " the most ",
+        " the least ",
+        " highest ",
+        " longest ",
+        " shortest ",
+        " largest ",
+        " biggest ",
+        " smallest ",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

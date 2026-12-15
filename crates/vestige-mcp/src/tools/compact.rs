@@ -1,35 +1,14 @@
 //! Compact wire schemas for `tools/list` (#212).
-//!
-//! `tools/list` serves a budgeted compact view of every tool schema:
-//! discriminator enums, types, and required arrays survive; deep variant
-//! trees, per-field prose, and defaults do not. The FULL schema for any
-//! tool stays on the wire through `memory_status` with `view='tools'` and
-//! `tool='<name>'` (see [`full_schema`]), so compaction loses no
-//! discoverability — it moves it one call deeper, which is the progressive
-//! disclosure the server already documents in its instructions string.
-//!
-//! Budget: the serialized `tools/list` payload must stay under 22 KiB. The
-//! guard test in `server.rs` fails the build when a schema change pushes
-//! the catalog over.
 
 use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
-/// Cap for tool-level and inputSchema-root descriptions.
 const ROOT_DESCRIPTION_CAP: usize = 60;
-/// Cap for descriptions on discriminator properties (`action`/`view`/`mode`).
 const SELECTOR_DESCRIPTION_CAP: usize = 50;
-/// Properties this deep in the tree keep their `items` shape only as a type.
 const ITEMS_FLATTEN_DEPTH: usize = 2;
-/// An object this deep keeps only its type. Every field a call names at the
-/// root or one level down (a variant's field, a grouped filter) is above it.
 const OBJECT_FLATTEN_DEPTH: usize = 3;
 
-/// Filter fields grouped into objects at the root of a schema. Keeps flat
-/// filter lists from dominating the wire budget while staying one level deep
-/// instead of one property each. Handler parsing is unchanged: a group is a
-/// normal object property, and nothing here moves a required field.
 const FOLD_GROUPS: &[(&str, &[&str])] = &[
     (
         "source",
@@ -63,24 +42,6 @@ const FOLD_GROUPS: &[(&str, &[&str])] = &[
     ),
 ];
 
-fn truncate(s: &str, limit: usize) -> String {
-    if s.len() <= limit {
-        return s.to_string();
-    }
-    let end = s.floor_char_boundary(limit);
-    let cut = &s[..end];
-    if let Some(i) = cut.rfind(". ")
-        && i > limit / 2
-    {
-        return cut[..=i].to_string();
-    }
-    match cut.rfind(' ') {
-        Some(i) if i > 0 => cut[..i].to_string(),
-        _ => cut.to_string(),
-    }
-}
-
-/// Keywords a union node keeps from its own schema.
 // hardcode-scan: protocol (JSON-schema keywords)
 const UNION_OWN_KEYWORDS: &[&str] = &[
     "type",
@@ -100,7 +61,22 @@ const UNION_OWN_KEYWORDS: &[&str] = &[
     "pattern",
 ];
 
-/// JSON type name of a discriminator value.
+fn truncate(s: &str, limit: usize) -> String {
+    if s.len() <= limit {
+        return s.to_string();
+    }
+    let cut = s.get(..s.floor_char_boundary(limit)).unwrap_or(s);
+    if let Some(i) = cut.rfind(". ")
+        && i > limit / 2
+    {
+        return cut.get(..=i).unwrap_or(cut).to_string();
+    }
+    match cut.rfind(' ') {
+        Some(i) if i > 0 => cut.get(..i).unwrap_or(cut).to_string(),
+        _ => cut.to_string(),
+    }
+}
+
 fn json_type(value: &Value) -> &'static str {
     match value {
         Value::Bool(_) => "boolean",
@@ -156,14 +132,11 @@ fn compact_union(
         }
         return match types.as_slice() {
             [] => json!({}),
-            [only] => json!({ "type": only }),
-            _ => json!({ "type": types }),
+            [only] => json!({"type": only}),
+            _ => json!({"type": types}),
         };
     }
 
-    // The node's own schema keywords only. Annotations some unions carry
-    // (`$schema`, `algorithm_version`, `limits`, ...) make strict JSON Schema
-    // compilers reject the whole tool.
     let mut own = map.clone();
     own.retain(|key, _| UNION_OWN_KEYWORDS.contains(&key.as_str()));
     let mut out = match compact(&Value::Object(own), depth, keep_desc, defs, visited) {
@@ -203,7 +176,7 @@ fn compact_union(
     };
     for (name, values) in &discriminators {
         let kind = values.first().map_or("string", json_type);
-        props.insert(name.clone(), json!({ "type": kind, "enum": values }));
+        props.insert(name.clone(), json!({"type": kind, "enum": values}));
     }
     for (name, schema) in variant_fields {
         if !props.contains_key(&name) {
@@ -211,7 +184,6 @@ fn compact_union(
         }
     }
 
-    // A field every variant requires is required whichever variant is sent.
     if let Some((first, rest)) = required_sets.split_first() {
         let mut always: Vec<Value> = first
             .iter()
@@ -230,11 +202,6 @@ fn compact_union(
         }
     }
     out.insert("properties".into(), Value::Object(props));
-
-    // The enum already lists the variants; the text only says where their
-    // exact fields are.
-    // Which field goes with which variant is one call deeper; memory_status
-    // says so in its own description, so no pointer is repeated here.
     out.remove("description");
     Value::Object(out)
 }
@@ -267,7 +234,7 @@ fn compact(
                     || map.contains_key("oneOf")
                     || map.contains_key("anyOf"))
             {
-                return json!({ "type": "object" });
+                return json!({"type": "object"});
             }
             if map.contains_key("oneOf") || map.contains_key("anyOf") {
                 return compact_union(map, depth, keep_desc, defs, visited);
@@ -290,19 +257,7 @@ fn compact(
                             }
                         }
                     }
-                    // Anthropic rejects a tool `inputSchema` whose ROOT carries
-                    // `oneOf`/`anyOf`/`allOf` (400 invalid_request_error:
-                    // "input_schema does not support oneOf, allOf, or anyOf at
-                    // the top level"). A root union is already flattened by
-                    // `compact_union` above; a root `allOf` holds only the
-                    // per-action `params` guides, and those stay in the full
-                    // schema served by `session status view='tools'
-                    // tool='<name>'`, so dropping it here loses nothing.
                     "oneOf" | "anyOf" | "allOf" if depth == 0 => {}
-                    // Defaults, examples, formats, and shared definition
-                    // blocks are full-schema material. A `$ref` into a dropped
-                    // `$defs` block becomes a plain object; the full schema
-                    // keeps the real shape.
                     "default" | "examples" | "format" | "$defs" => {}
                     "$ref" => {
                         out.insert("type".into(), json!("object"));
@@ -396,22 +351,15 @@ fn compact_root_properties(
             out.insert(name.clone(), compact(schema, 1, is_selector, defs, visited));
         }
     }
-    // A group's name says what it holds (`filters`, `source`); every member
-    // is optional, so the group carries no text of its own on the wire.
     for (group, members) in groups {
         out.insert(
             group,
-            json!({
-                "type": "object",
-                "properties": Value::Object(members),
-            }),
+            json!({"type": "object", "properties": Value::Object(members)}),
         );
     }
     Value::Object(out)
 }
 
-/// Compact one full tool schema for the `tools/list` wire. Idempotent on
-/// already-compact input; the full schema passed in is never mutated.
 pub fn of(full: &Value) -> Value {
     let defs = full
         .get("$defs")
@@ -425,9 +373,9 @@ pub fn of(full: &Value) -> Value {
     let root_props: Vec<Value> = compacted
         .get("properties")
         .and_then(Value::as_object)
-        .map_or_default(|props| props.keys().map(|key| Value::String(key.clone())).collect());
+        .map_or_default(|props| props.keys().map(|k| Value::String(k.clone())).collect());
     if let Some(required) = compacted.get_mut("required").and_then(Value::as_array_mut) {
-        required.retain(|entry| root_props.iter().any(|prop| prop == entry));
+        required.retain(|entry| root_props.contains(entry));
     }
     compacted
 }
@@ -488,47 +436,34 @@ pub fn unfold_arguments(tool: &str, args: &mut Value) {
     }
 }
 
-/// Full schemas by advertised tool name. `tools/list` serves the compact
-/// form; this registry is how `memory_status` `view='tools'` hands back the
-/// complete schema for a selected tool, so no detail is lost — it lives one
-/// call deeper. The parity guard test in `server.rs` fails the build if this
-/// registry and the catalog ever disagree on a name.
 pub fn full_schema(name: &str) -> Option<Value> {
-    use super::{
-        backfill, causal_walk, codebase_unified, curate_unified, dedup, forgotten_lesson, gather,
-        ghostlink, intention_graph, maintain, memory_status, memory_unified, precedent, project,
-        recall, receipt, remember_unified, selftest, session_context, session_unified,
-        smart_ingest, suppress,
-    };
     Some(match name {
-        "session" => session_unified::schema(),
-        "remember" => remember_unified::schema(),
-        "curate" => curate_unified::schema(),
-        "recall" => recall::schema(),
-        "receipt" => receipt::schema(),
-        "memory" => memory_unified::schema(),
-        "codebase" => codebase_unified::schema(),
-        "project" => project::schema(),
-        "intention" => intention_graph::schema(),
-        "smart_ingest" => smart_ingest::schema(),
+        "session" => super::session_unified::schema(),
+        "remember" => super::remember_unified::schema(),
+        "curate" => super::curate_unified::schema(),
+        "recall" => super::recall::schema(),
+        "receipt" => super::receipt::schema(),
+        "memory" => super::memory_unified::schema(),
+        "codebase" => super::codebase_unified::schema(),
+        "project" => super::project::schema(),
+        "intention" => super::intention_graph::schema(),
+        "smart_ingest" => super::smart_ingest::schema(),
         #[cfg(feature = "connectors")]
         "source_sync" => super::source_sync::schema(),
-        "memory_status" => memory_status::schema(),
-        "maintain" => maintain::schema(),
-        "dedup" => dedup::unified_schema(),
-        "ghostlink" => ghostlink::schema(),
-        "session_start" => session_context::schema(),
-        "suppress" => suppress::schema(),
-        "backfill" => backfill::schema(),
-        "causal_walk" => causal_walk::schema(),
-        "selftest" => selftest::schema(),
-        "forgotten_lesson" => forgotten_lesson::schema(),
-        "precedent" => precedent::schema(),
-        "gather" => gather::schema(),
+        "memory_status" => super::memory_status::schema(),
+        "maintain" => super::maintain::schema(),
+        "dedup" => super::dedup::unified_schema(),
+        "ghostlink" => super::ghostlink::schema(),
+        "session_start" => super::session_context::schema(),
+        "suppress" => super::suppress::schema(),
+        "backfill" => super::backfill::schema(),
+        "causal_walk" => super::causal_walk::schema(),
+        "selftest" => super::selftest::schema(),
+        "forgotten_lesson" => super::forgotten_lesson::schema(),
+        "precedent" => super::precedent::schema(),
+        "gather" => super::gather::schema(),
         "graph" => super::graph_unified::schema(),
-        "purge" => memory_unified::purge_schema(),
+        "purge" => super::memory_unified::purge_schema(),
         _ => return None,
     })
 }
-
-// Every tool name `full_schema` knows, for the guards below.

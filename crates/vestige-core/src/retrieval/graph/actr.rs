@@ -3,13 +3,7 @@
 
 use crate::retrieval::lexical::dph::{Q16, log2_q16};
 
-/// Anderson (1974) ACT-R Fan Effect associative strength multiplier in `Q16.16`:
-///
-///   `S_j = S_max - log2(max(1, fan_j))`
-///
-/// Normalized monotonically into `[0.55, 1.35]` (`36_045..=88_474` in `Q16.16`) so
-/// one-of-a-kind personal anchors (`fan == 1..2`) are boosted up to `1.35x` while
-/// high-fan ambient words (`fan` approaching `n_docs`) attenuate cleanly down to `0.55x`.
+/// Anderson (1974) ACT-R Fan Effect associative strength multiplier in `Q16.16`: `S_j = S_max - log2(max(1, fan_j))` Normalized monotonically into `[0.55, 1.35]` (`36_045..=88_474` in `Q16.16`) so one-of-a-kind personal anchors (`fan == 1..2`) are boosted up to `1.35x` while high-fan ambient words (`fan` approaching `n_docs`) attenuate cleanly down to `0.55x`.
 pub(in crate::retrieval) fn actr_fan_strength_q16(fan: u32, n_docs: u32) -> u64 {
     const Q16_U64: u64 = 65_536;
     const FAN_MIN_Q16: u64 = 36_045; // 0.55

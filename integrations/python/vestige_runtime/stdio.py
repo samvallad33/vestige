@@ -7,6 +7,8 @@ import signal
 import subprocess
 import time
 
+_PASSTHROUGH_ENV = ("PATH", "VESTIGE_DATA_DIR", "XDG_DATA_HOME", "VESTIGE_PASSPORT", "HOME", "SYSTEMROOT", "WINDIR", "TMPDIR")
+
 
 class StdioMcp:
     def __init__(self, command, *, env=None, timeout=30, max_response_bytes=4_000_000):
@@ -27,39 +29,17 @@ class StdioMcp:
             raise RuntimeError("transport is already open")
         if os.name != "posix":
             raise RuntimeError("stdio transport currently requires POSIX pipes")
-        self.buffer = b""
-        self.sequence = 0
-        environment = {
-            key: value
-            for key, value in os.environ.items()
-            if key in ("PATH", "VESTIGE_DATA_DIR", "XDG_DATA_HOME", "VESTIGE_PASSPORT", "HOME", "SYSTEMROOT", "WINDIR", "TMPDIR")
-        }
+        self.buffer, self.sequence = b"", 0
+        environment = {k: v for k, v in os.environ.items() if k in _PASSTHROUGH_ENV}
         environment.update(self.env or {})
         self.process = subprocess.Popen(
-            self.command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=environment,
-            start_new_session=True,
+            self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env=environment, start_new_session=True,
         )
         try:
             os.set_blocking(self.process.stdin.fileno(), False)
-            self.rpc(
-                "initialize",
-                {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "vestige-runtime", "version": "3.0.0a1"},
-                },
-            )
-            self._write(
-                json.dumps(
-                    {"jsonrpc": "2.0", "method": "notifications/initialized"}
-                ).encode()
-                + b"\n",
-                time.monotonic() + self.timeout,
-            )
+            self.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "vestige-runtime", "version": "3.0.0a1"}})
+            self._write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n', time.monotonic() + self.timeout)
         except BaseException:
             self.__exit__(None, None, None)
             raise
@@ -87,47 +67,29 @@ class StdioMcp:
         self.process = None
 
     def _write(self, body, deadline):
-        remaining_body = memoryview(body)
-        while remaining_body:
-            remaining = deadline - time.monotonic()
-            if (
-                remaining <= 0
-                or not select.select([], [self.process.stdin], [], remaining)[1]
-            ):
+        view = memoryview(body)
+        while view:
+            rem = deadline - time.monotonic()
+            if rem <= 0 or not select.select([], [self.process.stdin], [], rem)[1]:
                 raise TimeoutError("MCP request write timeout")
             try:
-                written = os.write(self.process.stdin.fileno(), remaining_body)
+                view = view[os.write(self.process.stdin.fileno(), view):]
             except BlockingIOError:
                 continue
-            remaining_body = remaining_body[written:]
 
     def rpc(self, method, params):
         if self.process is None:
             raise RuntimeError("transport is not open")
         self.sequence += 1
-        body = (
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": self.sequence,
-                    "method": method,
-                    "params": params,
-                },
-                allow_nan=False,
-            ).encode()
-            + b"\n"
-        )
+        body = json.dumps({"jsonrpc": "2.0", "id": self.sequence, "method": method, "params": params}, allow_nan=False).encode() + b"\n"
         if len(body) > self.max_response_bytes:
             raise ValueError("request exceeds transport bound")
         deadline = time.monotonic() + self.timeout
         self._write(body, deadline)
         while True:
             while b"\n" not in self.buffer:
-                remaining = deadline - time.monotonic()
-                if (
-                    remaining <= 0
-                    or not select.select([self.process.stdout], [], [], remaining)[0]
-                ):
+                rem = deadline - time.monotonic()
+                if rem <= 0 or not select.select([self.process.stdout], [], [], rem)[0]:
                     raise TimeoutError("MCP response timeout")
                 data = os.read(self.process.stdout.fileno(), 65536)
                 if not data:
@@ -136,16 +98,14 @@ class StdioMcp:
                 if len(self.buffer) > self.max_response_bytes:
                     raise ValueError("MCP response exceeds transport bound")
             line, self.buffer = self.buffer.split(b"\n", 1)
-            message = json.loads(line)
-            if message.get("id") == self.sequence:
-                if "error" in message:
-                    err_obj = message["error"]
-                    if isinstance(err_obj, dict):
-                        code = err_obj.get("code", "unknown")
-                        emsg = err_obj.get("message", "MCP JSON-RPC error")
-                        raise RuntimeError(f"MCP JSON-RPC error ({code}): {emsg}")
-                    raise RuntimeError(f"MCP JSON-RPC error: {err_obj}")
-                return message["result"]
+            msg = json.loads(line)
+            if msg.get("id") == self.sequence:
+                if "error" in msg:
+                    err = msg["error"]
+                    if isinstance(err, dict):
+                        raise RuntimeError(f"MCP JSON-RPC error ({err.get('code', 'unknown')}): {err.get('message', 'MCP JSON-RPC error')}")
+                    raise RuntimeError(f"MCP JSON-RPC error: {err}")
+                return msg["result"]
             if time.monotonic() >= deadline:
                 raise TimeoutError("MCP response timeout")
 

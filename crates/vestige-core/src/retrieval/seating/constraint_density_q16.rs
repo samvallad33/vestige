@@ -1,7 +1,4 @@
 //! Closed-Class Constraint & Directive Density Scorer (#3).
-//!
-//! Uses strictly closed-class deontic modals, negation/polarity markers, and preference
-//! connectives to score turns carrying user preferences or standing instructions.
 
 use crate::retrieval::raw_tokens;
 
@@ -35,27 +32,7 @@ pub(in crate::retrieval) fn deontic_directive_density_q16(text: &str) -> u64 {
     }
     let mut hits: u64 = 0;
     for t in &toks {
-        if matches!(
-            t.as_str(),
-            "prefer"
-                | "always"
-                | "never"
-                | "avoid"
-                | "must"
-                | "should"
-                | "instead"
-                | "rather"
-                | "need"
-                | "want"
-                | "unless"
-                | "only"
-                | "without"
-                | "dont"
-                | "cant"
-                | "cannot"
-                | "wont"
-                | "shouldnt"
-        ) {
+        if in_closed_set_1(t.as_str()) {
             hits += 1;
         }
     }
@@ -72,4 +49,14 @@ pub(in crate::retrieval) fn deontic_directive_density_q16(text: &str) -> u64 {
     // Saturating density per 24 tokens so concise constraints beat bloated boilerplate.
     let norm = (toks.len() as u64).max(8).min(48);
     hits.saturating_mul(Q16_ONE) / norm
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "always", "avoid", "cannot", "cant", "dont", "instead", "must", "need", "never", "only",
+        "prefer", "rather", "should", "shouldnt", "unless", "want", "without", "wont",
+    ];
+    S.binary_search(&k.as_ref()).is_ok()
 }

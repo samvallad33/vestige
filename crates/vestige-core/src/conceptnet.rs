@@ -1,13 +1,6 @@
-//! Packed ConceptNet 5.7.0 commonsense graph for Ounis-gated zero-overlap
-//! query/index bridging (Issue #817).
-//!
-//! Covers `{AtLocation, UsedFor, CapableOf, HasA}` English single-word edges
-//! packed deterministically by `scripts/build_conceptnet_table.py` from
-//! `conceptnet-assertions-5.7.0.csv.gz` (CC-BY-SA 4.0).
-//!
-//! sha256 of `conceptnet-5.7-4rel.tsv` is pinned in [`DATA_SHA256`] and
-//! verified by a unit test. Zero floats, zero hand-typed word lists.
+//! Packed ConceptNet 5.7.0 commonsense graph for Ounis-gated zero-overlap query/index bridging.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -43,71 +36,7 @@ fn graph() -> &'static Graph {
     })
 }
 
-/// Return up to `max_out` deterministic 1-hop and 2-hop ConceptNet neighbors
-/// `(term, integer_weight)` for `word` (where 100 = raw ConceptNet weight 1.0).
-/// Zero floats; deterministic ordering.
-pub fn two_hop_neighbors(word: &str, max_out: usize) -> Vec<(&'static str, u16)> {
-    type TwoHopKey = (String, usize);
-    type TwoHopVal = Vec<(&'static str, u16)>;
-    thread_local! {
-        static CACHE: std::cell::RefCell<HashMap<TwoHopKey, TwoHopVal>> =
-            std::cell::RefCell::new(HashMap::new());
-    }
-    if let Some(hit) = CACHE.with(|c| {
-        let map = c.borrow();
-        map.get(&(word.to_string(), max_out)).cloned()
-    }) {
-        return hit;
-    }
-    let g = graph();
-    let mut scores: HashMap<&'static str, u16> = HashMap::new();
-
-    if let Some(edges) = g.fwd.get(word) {
-        for &(dst, w) in edges.iter().take(6) {
-            if dst != word {
-                let e = scores.entry(dst).or_insert(0);
-                *e = (*e).max(w);
-            }
-            if let Some(hop2) = g.fwd.get(dst) {
-                for &(dst2, w2) in hop2.iter().take(3) {
-                    if dst2 != word && dst2 != dst {
-                        let hw = w.min(w2) / 3;
-                        if hw > 0 {
-                            let e = scores.entry(dst2).or_insert(0);
-                            *e = (*e).max(hw);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(edges) = g.rev.get(word) {
-        for &(src, w) in edges.iter().take(6) {
-            if src != word && w > 0 {
-                let e = scores.entry(src).or_insert(0);
-                *e = (*e).max(w);
-            }
-        }
-    }
-
-    let mut out: Vec<(&'static str, u16)> = scores.into_iter().collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    out.truncate(max_out);
-    CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= 32_768 {
-            map.clear();
-        }
-        map.insert((word.to_string(), max_out), out.clone());
-    });
-    out
-}
-
-/// Reciprocal-link expansion filter: keeps a 2-hop ConceptNet neighbor `dst` for `word`
-/// only when supported by a direct 1-hop assertion, a reciprocal back-edge (`dst -> word`),
-/// or >= 2 independent intermediate 2-hop paths. Stops 2-hop synonym drift.
-pub fn reciprocal_two_hop_neighbors(word: &str, max_out: usize) -> Vec<(&'static str, u16)> {
+fn collect_two_hop(word: &str, max_out: usize, reciprocal_only: bool) -> Vec<(&'static str, u16)> {
     let g = graph();
     let mut scores: HashMap<&'static str, u16> = HashMap::new();
     let mut path_counts: HashMap<&'static str, u8> = HashMap::new();
@@ -117,15 +46,15 @@ pub fn reciprocal_two_hop_neighbors(word: &str, max_out: usize) -> Vec<(&'static
             if dst != word {
                 let e = scores.entry(dst).or_insert(0);
                 *e = (*e).max(w);
-                *path_counts.entry(dst).or_insert(0) = 2;
+                path_counts.insert(dst, 2);
             }
             if let Some(hop2) = g.fwd.get(dst) {
                 for &(dst2, w2) in hop2.iter().take(3) {
                     if dst2 != word && dst2 != dst {
-                        let has_back = g
-                            .fwd
-                            .get(dst2)
-                            .is_some_and(|b| b.iter().any(|&(x, _)| x == word || x == dst));
+                        let has_back = reciprocal_only
+                            && g.fwd
+                                .get(dst2)
+                                .is_some_and(|b| b.iter().any(|&(x, _)| x == word || x == dst));
                         let hw = w.min(w2) / if has_back { 2 } else { 3 };
                         if hw > 0 {
                             let cnt = path_counts.entry(dst2).or_insert(0);
@@ -144,16 +73,42 @@ pub fn reciprocal_two_hop_neighbors(word: &str, max_out: usize) -> Vec<(&'static
             if src != word && w > 0 {
                 let e = scores.entry(src).or_insert(0);
                 *e = (*e).max(w);
-                *path_counts.entry(src).or_insert(0) = 2;
+                path_counts.insert(src, 2);
             }
         }
     }
 
     let mut out: Vec<(&'static str, u16)> = scores
         .into_iter()
-        .filter(|&(cand, _)| path_counts.get(cand).copied().unwrap_or(0) >= 2)
+        .filter(|&(cand, _)| !reciprocal_only || path_counts.get(cand).copied().unwrap_or(0) >= 2)
         .collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     out.truncate(max_out);
     out
+}
+
+/// Return up to `max_out` deterministic 1-hop and 2-hop ConceptNet neighbors `(term, weight_u16)`.
+pub fn two_hop_neighbors(word: &str, max_out: usize) -> Vec<(&'static str, u16)> {
+    type TwoHopCache = HashMap<(String, usize), Vec<(&'static str, u16)>>;
+    thread_local! {
+        static CACHE: RefCell<TwoHopCache> = RefCell::new(HashMap::new());
+    }
+    let key = (word.to_string(), max_out);
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let out = collect_two_hop(word, max_out, false);
+    CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 32_768 {
+            map.clear();
+        }
+        map.insert(key, out.clone());
+    });
+    out
+}
+
+/// Reciprocal-link expansion filter for 2-hop ConceptNet neighbors.
+pub fn reciprocal_two_hop_neighbors(word: &str, max_out: usize) -> Vec<(&'static str, u16)> {
+    collect_two_hop(word, max_out, true)
 }

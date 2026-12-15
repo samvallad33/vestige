@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
-from ..client import VestigeClient
+from ..client import VestigeClient, extract_node_ids, extract_recall_rows
 
 try:
     from langchain_core.stores import BaseStore as _LCBaseStore  # type: ignore
@@ -32,22 +32,18 @@ class VestigeStore(_LCBaseStore):
 
     @staticmethod
     def _tag_for(namespace: tuple[str, ...], key: str) -> str:
-        ns = "/".join(namespace) if namespace else "default"
-        return f"lg:{ns}:{key}"
+        return f"lg:{'/'.join(namespace) if namespace else 'default'}:{key}"
+
+    def _prior_ids(self, tag: str) -> Optional[list[str]]:
+        return extract_node_ids(self.client.recall(handle=tag, limit=20, scope=self.scope)) or None
 
     def put(self, namespace: tuple[str, ...], key: str, value: dict[str, Any]) -> StoreItem:
         tag = self._tag_for(namespace, key)
-        existing = self.client.recall(handle=tag, limit=20, scope=self.scope)
-        prior_ids = [
-            n.get("id") or n.get("nodeId")
-            for n in (existing.get("nodes") or existing.get("results") or [])
-            if (n.get("id") or n.get("nodeId"))
-        ]
         receipt = self.client.remember(
             json.dumps(value, sort_keys=True),
             node_type="fact",
             tags=[tag, f"ns:{'/'.join(namespace)}"],
-            supersedes=prior_ids or None,
+            supersedes=self._prior_ids(tag),
             source=f"langgraph:{tag}",
             evidence=f"LangGraph BaseStore put on key {key}",
             implication=f"Canonical state value for {tag}",
@@ -57,67 +53,36 @@ class VestigeStore(_LCBaseStore):
 
     def get(self, namespace: tuple[str, ...], key: str) -> Optional[StoreItem]:
         tag = self._tag_for(namespace, key)
-        res = self.client.recall(handle=tag, limit=10, scope=self.scope)
-        items = [
-            n
-            for n in (res.get("nodes") or res.get("results") or res.get("memories") or [])
-            if "tombstone" not in (n.get("tags") or [])
-        ]
+        items = extract_recall_rows(self.client.recall(handle=tag, limit=10, scope=self.scope))
         if not items:
             return None
         top = items[0]
-        raw_text = top.get("content", "{}")
-        if "\n\n[RESEARCH-WHY]" in raw_text:
-            raw_text = raw_text.split("\n\n[RESEARCH-WHY]", 1)[0]
+        raw_text = top.get("content", "{}").split("\n\n[RESEARCH-WHY]", 1)[0]
         try:
             parsed = json.loads(raw_text)
         except json.JSONDecodeError:
             parsed = {"content": raw_text}
-        return StoreItem(
-            namespace=namespace,
-            key=key,
-            value=parsed,
-            receipt_id=top.get("receiptId") or top.get("id"),
-        )
+        return StoreItem(namespace=namespace, key=key, value=parsed, receipt_id=top.get("receiptId") or top.get("id"))
 
     def delete(self, namespace: tuple[str, ...], key: str) -> dict[str, Any]:
         tag = self._tag_for(namespace, key)
-        existing = self.client.recall(handle=tag, limit=20, scope=self.scope)
-        prior_ids = [
-            n.get("id") or n.get("nodeId")
-            for n in (existing.get("nodes") or existing.get("results") or [])
-            if (n.get("id") or n.get("nodeId"))
-        ]
-        receipt = self.client.remember(
+        return self.client.remember(
             f"Deleted LangGraph key {tag}",
             node_type="note",
             tags=["tombstone", tag],
-            supersedes=prior_ids or None,
+            supersedes=self._prior_ids(tag),
             source=f"langgraph:{tag}",
             evidence=f"LangGraph BaseStore delete on key {key}",
             implication=f"Retires live state for {tag} without erasing Strata bytes",
             scope=self.scope,
-        )
-        return receipt.raw
+        ).raw
 
-    def search(
-        self,
-        namespace_prefix: tuple[str, ...],
-        *,
-        query: Optional[str] = None,
-        limit: int = 10,
-    ) -> list[dict[str, Any]]:
+    def search(self, namespace_prefix: tuple[str, ...], *, query: Optional[str] = None, limit: int = 10) -> list[dict[str, Any]]:
         ns_tag = f"ns:{'/'.join(namespace_prefix)}" if namespace_prefix else None
-        res = self.client.recall(handle=ns_tag, query=query, limit=limit, scope=self.scope)
-        rows = list(res.get("nodes") or res.get("results") or res.get("memories") or [])
-        return [r for r in rows if "tombstone" not in (r.get("tags") or [])]
+        return extract_recall_rows(self.client.recall(handle=ns_tag, query=query, limit=limit, scope=self.scope))
 
     def mget(self, keys: Iterable[str]) -> list[Optional[dict[str, Any]]]:
-        out: list[Optional[dict[str, Any]]] = []
-        for k in keys:
-            item = self.get(("langchain",), k)
-            out.append(item.value if item else None)
-        return out
+        return [item.value if (item := self.get(("langchain",), k)) else None for k in keys]
 
     def mset(self, key_value_pairs: Iterable[tuple[str, dict[str, Any]]]) -> None:
         for k, v in key_value_pairs:

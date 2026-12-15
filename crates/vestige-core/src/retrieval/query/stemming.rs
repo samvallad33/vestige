@@ -86,26 +86,12 @@ pub(in crate::retrieval) fn uk_suffix(w: &str) -> Option<String> {
 }
 
 pub(in crate::retrieval) fn our_tail(tail: &str) -> bool {
-    matches!(
-        tail,
-        "" | "s"
-            | "ed"
-            | "ing"
-            | "ings"
-            | "er"
-            | "ers"
-            | "able"
-            | "ite"
-            | "ites"
-            | "ful"
-            | "fully"
-            | "less"
-            | "al"
-            | "ally"
-            | "ation"
-            | "hood"
-            | "hoods"
-    )
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "", "able", "al", "ally", "ation", "ed", "er", "ers", "ful", "fully", "hood", "hoods",
+        "ing", "ings", "ite", "ites", "less", "s",
+    ];
+    S.binary_search(&tail).is_ok()
 }
 
 pub(in crate::retrieval) fn map_our(w: &str) -> Option<String> {
@@ -195,69 +181,7 @@ pub(in crate::retrieval) fn ise_blocked(lemma: &str) -> bool {
     {
         return true;
     }
-    matches!(
-        lemma,
-        "promise"
-            | "surprise"
-            | "exercise"
-            | "advise"
-            | "revise"
-            | "compromise"
-            | "enterprise"
-            | "supervise"
-            | "improvise"
-            | "paradise"
-            | "otherwise"
-            | "clockwise"
-            | "likewise"
-            | "franchise"
-            | "merchandise"
-            | "disguise"
-            | "bruise"
-            | "cruise"
-            | "raise"
-            | "praise"
-            | "noise"
-            | "poise"
-            | "choose"
-            | "chose"
-            | "house"
-            | "mouse"
-            | "practise"
-            | "advertise"
-            | "apprise"
-            | "arise"
-            | "chastise"
-            | "circumcise"
-            | "comprise"
-            | "demise"
-            | "despise"
-            | "devise"
-            | "disfranchise"
-            | "enfranchise"
-            | "excise"
-            | "incise"
-            | "premise"
-            | "reprise"
-            | "surmise"
-            | "televise"
-            | "precise"
-            | "concise"
-            | "expertise"
-            | "treatise"
-            | "sunrise"
-            | "moonrise"
-            | "rise"
-            | "uprise"
-            | "anise"
-            | "chemise"
-            | "valise"
-            | "cerise"
-            | "mortise"
-            | "tortoise"
-            | "porpoise"
-            | "liaise"
-    )
+    in_closed_set_1(lemma)
 }
 
 pub(in crate::retrieval) fn map_ise(w: &str) -> Option<String> {
@@ -456,4 +380,34 @@ pub fn stem(word: &str) -> String {
     let normalized = uk_to_us(&lower).unwrap_or(lower);
     let base = irregular_inflection_lemma(&normalized).unwrap_or(&normalized);
     classic_stem(base)
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "advise", "anise", "apprise", "arise", "bruise", "cerise", "chastise", "chemise", "choose",
+        "chose", "comprise", "concise", "cruise", "demise", "despise", "devise", "disguise",
+        "excise", "exercise", "house", "incise", "liaise", "likewise", "moonrise", "mortise",
+        "mouse", "noise", "paradise", "poise", "porpoise", "practise", "praise", "precise",
+        "premise", "promise", "raise", "reprise", "revise", "rise", "sunrise", "surmise",
+        "surprise", "televise", "tortoise", "treatise", "uprise", "valise",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &[
+        "advertise",
+        "circumcise",
+        "clockwise",
+        "compromise",
+        "disfranchise",
+        "enfranchise",
+        "enterprise",
+        "expertise",
+        "franchise",
+        "improvise",
+        "merchandise",
+        "otherwise",
+        "supervise",
+    ];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }

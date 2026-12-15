@@ -1,23 +1,18 @@
-//! Restore Tool
-//!
-//! Restores memories from a JSON backup file.
-//! Previously CLI-only (vestige-restore binary), now available as an MCP tool
-//! so Claude Code can trigger restores directly.
+//! Restore Tool — restores memories from a portable or legacy JSON backup file.
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
+use vestige_core::{IngestInput, PortableArchive, PortableImportMode, Storage};
+
 const MAX_RESTORE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LEGACY_MEMORIES: usize = 10_000;
 
-use vestige_core::{IngestInput, PortableArchive, PortableImportMode, Storage};
-
-/// Input schema for restore tool
 pub fn schema() -> Value {
-    serde_json::json!({
+    json!({
         "type": "object",
         "properties": {
             "path": {
@@ -70,26 +65,41 @@ struct MemoryBackup {
     source: Option<String>,
 }
 
+fn parse_legacy_memories(backup_content: &str) -> Result<Vec<MemoryBackup>, String> {
+    if let Ok(wrapper) = serde_json::from_str::<Vec<BackupWrapper>>(backup_content) {
+        let first = wrapper
+            .first()
+            .ok_or_else(|| "Empty backup file".to_string())?;
+        return serde_json::from_str::<RecallResult>(&first.text)
+            .map(|r| r.results)
+            .map_err(|e| format!("Failed to parse backup contents: {e}"));
+    }
+    if let Ok(recall) = serde_json::from_str::<RecallResult>(backup_content) {
+        return Ok(recall.results);
+    }
+    serde_json::from_str::<Vec<MemoryBackup>>(backup_content).map_err(|_| {
+        "Unrecognized backup format. Expected MCP wrapper, RecallResult, or array of memories."
+            .to_string()
+    })
+}
+
 #[allow(
     clippy::unused_async,
     reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
 )]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    let args: RestoreArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
-        None => return Err("Missing arguments".to_string()),
-    };
+    let v = args.ok_or_else(|| "Missing arguments".to_string())?;
+    let args: RestoreArgs =
+        serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?;
 
     let path = Path::new(&args.path);
     if !path.exists() {
         return Err(format!("Backup file not found: {}", args.path));
     }
-
     if !args.allow_any_path {
         ensure_restore_path_allowed(storage, path)?;
     }
 
-    // Enforce the bound while reading, including files that grow after metadata.
     let file = std::fs::File::open(path).map_err(|e| format!("Failed to read backup: {e}"))?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("Restore requires a regular file".into());
@@ -98,7 +108,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
     file.take(MAX_RESTORE_BYTES + 1)
         .read_to_end(&mut backup_bytes)
         .map_err(|e| format!("Failed to read backup: {e}"))?;
-    if backup_bytes.len() as u64 > MAX_RESTORE_BYTES {
+    if u64::try_from(backup_bytes.len()).unwrap_or(u64::MAX) > MAX_RESTORE_BYTES {
         return Err("Restore exceeds the 64 MiB input limit".into());
     }
     if backup_bytes.starts_with(b"SQLite format 3\0") {
@@ -113,8 +123,6 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
     if let Ok(archive) = serde_json::from_str::<PortableArchive>(&backup_content)
         && archive.archive_format == vestige_core::PORTABLE_ARCHIVE_FORMAT
     {
-        let rows = archive.total_rows();
-        let tables = archive.tables.len();
         let mode = if args.merge {
             PortableImportMode::Merge
         } else {
@@ -123,12 +131,12 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         let report = storage
             .import_portable_archive(&archive, mode)
             .map_err(|e| e.to_string())?;
-        return Ok(serde_json::json!({
+        return Ok(json!({
             "tool": "restore",
             "success": true,
             "mode": if args.merge { "portable-merge" } else { "portable" },
-            "tables": tables,
-            "rows": rows,
+            "tables": archive.tables.len(),
+            "rows": archive.total_rows(),
             "tablesImported": report.tables_imported,
             "rowsImported": report.rows_imported,
             "tablesSkipped": report.tables_skipped,
@@ -142,34 +150,13 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         }));
     }
 
-    // Try parsing as wrapped format first (MCP response wrapper),
-    // then fall back to direct RecallResult
-    let memories: Vec<MemoryBackup> =
-        if let Ok(wrapper) = serde_json::from_str::<Vec<BackupWrapper>>(&backup_content) {
-            if let Some(first) = wrapper.first() {
-                let recall: RecallResult = serde_json::from_str(&first.text)
-                    .map_err(|e| format!("Failed to parse backup contents: {e}"))?;
-                recall.results
-            } else {
-                return Err("Empty backup file".to_string());
-            }
-        } else if let Ok(recall) = serde_json::from_str::<RecallResult>(&backup_content) {
-            recall.results
-        } else if let Ok(nodes) = serde_json::from_str::<Vec<MemoryBackup>>(&backup_content) {
-            nodes
-        } else {
-            return Err(
-            "Unrecognized backup format. Expected MCP wrapper, RecallResult, or array of memories."
-                .to_string(),
-        );
-        };
-
+    let memories = parse_legacy_memories(&backup_content)?;
     let total = memories.len();
     if total > MAX_LEGACY_MEMORIES {
         return Err("Legacy restore exceeds the 10000-memory limit".into());
     }
     if total == 0 {
-        return Ok(serde_json::json!({
+        return Ok(json!({
             "tool": "restore",
             "success": true,
             "restored": 0,
@@ -178,49 +165,41 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         }));
     }
 
-    // Validate and ingest outside the target, then reuse the transactional importer.
-    let staging_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let staging_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let staging = vestige_core::open_storage(Some(staging_dir.path().join("restore.db")))
-        .map_err(|error| format!("Restore staging failed: {error}"))?;
+        .map_err(|e| format!("Restore staging failed: {e}"))?;
 
     for memory in &memories {
         if memory.content.trim().is_empty() {
             return Err("Restore validation failed; target unchanged: empty memory content".into());
         }
-        let input = IngestInput {
-            content: memory.content.clone(),
-            node_type: memory
-                .node_type
-                .clone()
-                .unwrap_or_else(|| "fact".to_string()),
-            source: memory.source.clone(),
-            sentiment_score: 0.0,
-            sentiment_magnitude: 0.0,
-            tags: memory.tags.clone().unwrap_or_default(),
-            valid_from: None,
-            valid_until: None,
-            validity_inferred: false,
-            source_envelope: None,
-        };
-
         staging
-            .ingest(input)
-            .map_err(|error| format!("Restore validation failed; target unchanged: {error}"))?;
+            .ingest(IngestInput {
+                content: memory.content.clone(),
+                node_type: memory
+                    .node_type
+                    .clone()
+                    .unwrap_or_else(|| "fact".to_string()),
+                source: memory.source.clone(),
+                sentiment_score: 0.0,
+                sentiment_magnitude: 0.0,
+                tags: memory.tags.clone().unwrap_or_default(),
+                valid_from: None,
+                valid_until: None,
+                validity_inferred: false,
+                source_envelope: None,
+            })
+            .map_err(|e| format!("Restore validation failed; target unchanged: {e}"))?;
     }
 
     let mut archive = staging
         .export_portable_archive()
-        .map_err(|error| error.to_string())?;
-    // Legacy JSON carries memory content, not settings, vector profiles or audit journals.
+        .map_err(|e| e.to_string())?;
     archive
         .tables
         .retain(|table| table.name == "knowledge_nodes");
     for table in &mut archive.tables {
-        if let Some(index) = table
-            .columns
-            .iter()
-            .position(|column| column == "has_embedding")
-        {
+        if let Some(index) = table.columns.iter().position(|c| c == "has_embedding") {
             for row in &mut table.rows {
                 if let Some(slot) = row.get_mut(index) {
                     *slot = vestige_core::storage::PortableValue::Integer(0);
@@ -230,19 +209,19 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
     }
     storage
         .import_portable_archive(&archive, PortableImportMode::Merge)
-        .map_err(|error| {
-            format!("Restore import reported an error; inspect target before retrying: {error}")
+        .map_err(|e| {
+            format!("Restore import reported an error; inspect target before retrying: {e}")
         })?;
-    let success_count = total;
-    Ok(serde_json::json!({
+
+    Ok(json!({
         "tool": "restore",
         "success": true,
         "atomic": true,
         "embeddingStatus": "pending",
-        "restored": success_count,
+        "restored": total,
         "errors": 0,
         "total": total,
-        "message": format!("Restored {}/{} memories from backup.", success_count, total),
+        "message": format!("Restored {total}/{total} memories from backup."),
     }))
 }
 
@@ -250,25 +229,23 @@ fn ensure_restore_path_allowed(storage: &Arc<Storage>, path: &Path) -> Result<()
     let canonical_path = path
         .canonicalize()
         .map_err(|e| format!("Failed to resolve restore path: {e}"))?;
+    let exports_dir = storage.sidecar_dir("exports");
+    let backups_dir = storage.sidecar_dir("backups");
 
-    for dir in [
-        storage.sidecar_dir("exports"),
-        storage.sidecar_dir("backups"),
-    ] {
-        if !dir.exists() {
-            continue;
-        }
-        let canonical_dir = dir
-            .canonicalize()
-            .map_err(|e| format!("Failed to resolve allowed restore directory: {e}"))?;
-        if canonical_path.starts_with(&canonical_dir) {
-            return Ok(());
+    for dir in [&exports_dir, &backups_dir] {
+        if dir.exists() {
+            let canonical_dir = dir
+                .canonicalize()
+                .map_err(|e| format!("Failed to resolve allowed restore directory: {e}"))?;
+            if canonical_path.starts_with(&canonical_dir) {
+                return Ok(());
+            }
         }
     }
 
     Err(format!(
         "MCP restore is restricted to {} and {} by default. Pass allowAnyPath=true only for trusted local files.",
-        storage.sidecar_dir("exports").display(),
-        storage.sidecar_dir("backups").display()
+        exports_dir.display(),
+        backups_dir.display()
     ))
 }

@@ -1,9 +1,7 @@
-//! Viral CLI commands for Vestige (`bench-proof`, `demo`, `diff-mind`, `vaccine`, `replay`).
-//!
-//! 100% local, zero-vector, zero-LLM, `$0.00` deterministic developer tools backed directly by
-//! `vestige-core` retrieval, `strata-kernel` (`ALGO_V1`..=`ALGO_V4` FSRS-6/7), and local Strata.
+//! Viral CLI commands (`bench-proof`, `demo`, `diff-mind`, `vaccine`, `replay`).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -21,10 +19,6 @@ use vestige_core::fsrs::{
 };
 use vestige_core::retrieval::{Params, Query, RankRequest, Session, Turn, rank};
 use vestige_core::{IngestInput, Storage};
-
-// ============================================================================
-// 1. `vestige bench-proof`
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BenchProofCase {
@@ -58,70 +52,89 @@ fn mk_turn(id: &str, role: &str, content: &str) -> Turn {
     }
 }
 
-/// Run the live deterministic zero-vector retrieval + FSRS-7 proof suite on local CPU.
+fn mk_session(id: &str, date: &str, timestamp: i64, turns: Vec<Turn>) -> Session {
+    Session {
+        id: id.into(),
+        date: date.into(),
+        timestamp,
+        turns,
+    }
+}
+
+fn run_rank_case(
+    id: &str,
+    category: &str,
+    expected_id: &str,
+    query: &str,
+    sessions: Vec<Session>,
+) -> BenchProofCase {
+    let c_start = Instant::now();
+    let res = rank(&RankRequest {
+        sessions,
+        queries: vec![Query {
+            text: query.into(),
+            date: String::new(),
+        }],
+        top_k: 5,
+        params: Params::default(),
+    });
+    let top1 = res
+        .results
+        .first()
+        .and_then(|r| r.turns.first())
+        .map_or_default(|t| t.id.clone());
+    BenchProofCase {
+        id: id.into(),
+        category: category.into(),
+        passed: top1 == expected_id,
+        top1_id: top1,
+        expected_id: expected_id.into(),
+        latency_us: c_start.elapsed().as_micros(),
+    }
+}
+
 pub fn run_bench_proof() -> BenchProofReport {
     let t_start = Instant::now();
-    let mut cases = Vec::new();
-
-    // Case 1: Bi-temporal state supersession (updated deadline beats stale initial deadline)
-    {
-        let c_start = Instant::now();
-        let req = RankRequest {
-            sessions: vec![
-                Session {
-                    id: "s0".into(),
-                    date: "2026-05-01".into(),
-                    timestamp: 1,
-                    turns: vec![mk_turn(
+    let mut cases = vec![
+        run_rank_case(
+            "supersession_update",
+            "Bi-Temporal Supersession",
+            "t_new",
+            "What time is the database migration scheduled?",
+            vec![
+                mk_session(
+                    "s0",
+                    "2026-05-01",
+                    1,
+                    vec![mk_turn(
                         "t_old",
                         "user",
                         "I initially scheduled the database migration for Tuesday afternoon at 2 PM.",
                     )],
-                },
-                Session {
-                    id: "s1".into(),
-                    date: "2026-05-03".into(),
-                    timestamp: 2,
-                    turns: vec![mk_turn(
+                ),
+                mk_session(
+                    "s1",
+                    "2026-05-03",
+                    2,
+                    vec![mk_turn(
                         "t_new",
                         "user",
                         "Ops called to reschedule the database migration, and now it is moved to Wednesday at 9 AM.",
                     )],
-                },
+                ),
             ],
-            queries: vec![Query {
-                text: "What time is the database migration scheduled?".into(),
-                date: String::new(),
-            }],
-            top_k: 5,
-            params: Params::default(),
-        };
-        let res = rank(&req);
-        let top1 = res
-            .results
-            .first()
-            .and_then(|r| r.turns.first())
-            .map_or_default(|t| t.id.clone());
-        cases.push(BenchProofCase {
-            id: "supersession_update".into(),
-            category: "Bi-Temporal Supersession".into(),
-            passed: top1 == "t_new",
-            top1_id: top1,
-            expected_id: "t_new".into(),
-            latency_us: c_start.elapsed().as_micros(),
-        });
-    }
-
-    // Case 2: Exact entity / zero-entity steal guard
-    {
-        let c_start = Instant::now();
-        let req = RankRequest {
-            sessions: vec![
-                Session {
-                    id: "s0".into(),
-                    date: "2026-06-01".into(),
-                    timestamp: 1,
-                    turns: vec![
+        ),
+        run_rank_case(
+            "exact_entity_anchor",
+            "Exact Entity Anchor",
+            "t_gold",
+            "For the Starlight renewal, what is the approved discount percentage?",
+            vec![
+                mk_session(
+                    "s0",
+                    "2026-06-01",
+                    1,
+                    vec![
                         mk_turn(
                             "t_noise",
                             "user",
@@ -133,50 +146,29 @@ pub fn run_bench_proof() -> BenchProofReport {
                             "I configured the Starlight renewal discount cap at 5% after reviewing margins.",
                         ),
                     ],
-                },
-                Session {
-                    id: "s1".into(),
-                    date: "2026-06-02".into(),
-                    timestamp: 2,
-                    turns: vec![mk_turn(
+                ),
+                mk_session(
+                    "s1",
+                    "2026-06-02",
+                    2,
+                    vec![mk_turn(
                         "t_decoy",
                         "user",
                         "All assets for the quarterly newsletter were approved ahead of schedule.",
                     )],
-                },
+                ),
             ],
-            queries: vec![Query {
-                text: "For the Starlight renewal, what is the approved discount percentage?".into(),
-                date: String::new(),
-            }],
-            top_k: 5,
-            params: Params::default(),
-        };
-        let res = rank(&req);
-        let top1 = res
-            .results
-            .first()
-            .and_then(|r| r.turns.first())
-            .map_or_default(|t| t.id.clone());
-        cases.push(BenchProofCase {
-            id: "exact_entity_anchor".into(),
-            category: "Exact Entity Anchor".into(),
-            passed: top1 == "t_gold",
-            top1_id: top1,
-            expected_id: "t_gold".into(),
-            latency_us: c_start.elapsed().as_micros(),
-        });
-    }
-
-    // Case 3: Causal Source-Attribution Snap (substantive user origin beats verbose assistant echo)
-    {
-        let c_start = Instant::now();
-        let req = RankRequest {
-            sessions: vec![Session {
-                id: "s0".into(),
-                date: "2026-03-15".into(),
-                timestamp: 1,
-                turns: vec![
+        ),
+        run_rank_case(
+            "causal_source_snap",
+            "Source-Attribution Snap",
+            "u_origin",
+            "How many weeks are between finishing the transaction management features and the final deployment deadline?",
+            vec![mk_session(
+                "s0",
+                "2026-03-15",
+                1,
+                vec![
                     mk_turn(
                         "u_origin",
                         "user",
@@ -188,140 +180,91 @@ pub fn run_bench_proof() -> BenchProofReport {
                         "Certainly! Let us build a comprehensive sprint plan covering March 29, April 19, transaction management features, and the final deployment deadline with thorough weekly milestones.",
                     ),
                 ],
-            }],
-            queries: vec![Query {
-                text: "How many weeks are between finishing the transaction management features and the final deployment deadline?".into(),
-                date: String::new(),
-            }],
-            top_k: 5,
-            params: Params::default(),
-        };
-        let res = rank(&req);
-        let top1 = res
-            .results
-            .first()
-            .and_then(|r| r.turns.first())
-            .map_or_default(|t| t.id.clone());
-        cases.push(BenchProofCase {
-            id: "causal_source_snap".into(),
-            category: "Source-Attribution Snap".into(),
-            passed: top1 == "u_origin",
-            top1_id: top1,
-            expected_id: "u_origin".into(),
-            latency_us: c_start.elapsed().as_micros(),
-        });
-    }
-
-    // Case 4: Standing Policy / Constraint Priority
-    {
-        let c_start = Instant::now();
-        let req = RankRequest {
-            sessions: vec![
-                Session {
-                    id: "s0".into(),
-                    date: "2026-04-01".into(),
-                    timestamp: 1,
-                    turns: vec![mk_turn(
+            )],
+        ),
+        run_rank_case(
+            "standing_policy_rule",
+            "Standing Policy Recall",
+            "t_rule",
+            "Draft a production deployment checklist for tonight's release.",
+            vec![
+                mk_session(
+                    "s0",
+                    "2026-04-01",
+                    1,
+                    vec![mk_turn(
                         "t_rule",
                         "user",
                         "Always include rollback verification steps whenever I ask you to draft a production deployment checklist.",
                     )],
-                },
-                Session {
-                    id: "s1".into(),
-                    date: "2026-04-10".into(),
-                    timestamp: 2,
-                    turns: vec![mk_turn(
+                ),
+                mk_session(
+                    "s1",
+                    "2026-04-10",
+                    2,
+                    vec![mk_turn(
                         "t_chatter",
                         "user",
                         "The staging deployment finished quickly today.",
                     )],
-                },
+                ),
             ],
-            queries: vec![Query {
-                text: "Draft a production deployment checklist for tonight's release.".into(),
-                date: String::new(),
-            }],
-            top_k: 5,
-            params: Params::default(),
-        };
-        let res = rank(&req);
-        let top1 = res
-            .results
-            .first()
-            .and_then(|r| r.turns.first())
-            .map_or_default(|t| t.id.clone());
+        ),
+    ];
+
+    let c_start = Instant::now();
+    if let Ok(k) = Kernel::<ReviewEvent>::for_version(ALGO_V4) {
+        let events = [
+            ReviewEvent {
+                card_id: 1,
+                rating: 3,
+                event_seq: 1,
+            },
+            ReviewEvent {
+                card_id: 1,
+                rating: 4,
+                event_seq: 5,
+            },
+            ReviewEvent {
+                card_id: 1,
+                rating: 1,
+                event_seq: 20,
+            },
+            ReviewEvent {
+                card_id: 1,
+                rating: 3,
+                event_seq: 23,
+            },
+        ];
+        let (mut s1, mut s2) = (State::default(), State::default());
+        for e in &events {
+            k.apply(&mut s1, e);
+            k.apply(&mut s2, e);
+        }
+        let (r1, r2) = (state_root(&s1), state_root(&s2));
+        let ok = s1.cards.get(&1).is_some_and(|c| {
+            let short = s1.short_stability_q.get(&1).copied();
+            let ret_now = FsrsFold::retrievability_v4(c, short, 23);
+            let ret_30d = FsrsFold::retrievability_v4(c, short, 53);
+            r1 == r2 && (ret_now - 1.0).abs() < 1e-12 && ret_30d < ret_now && ret_30d > 0.0
+        });
         cases.push(BenchProofCase {
-            id: "standing_policy_rule".into(),
-            category: "Standing Policy Recall".into(),
-            passed: top1 == "t_rule",
-            top1_id: top1,
-            expected_id: "t_rule".into(),
+            id: "fsrs7_strata_replay".into(),
+            category: "FSRS-7 Bit-Exact Replay".into(),
+            passed: ok,
+            top1_id: hex_prefix(&r1, 16),
+            expected_id: hex_prefix(&r2, 16),
             latency_us: c_start.elapsed().as_micros(),
         });
-    }
-
-    // Case 5: FSRS-7 (`ALGO_V4`) bit-exact dual-stability replay & monotonicity
-    {
-        let c_start = Instant::now();
-        if let Ok(k) = Kernel::<ReviewEvent>::for_version(ALGO_V4) {
-            let events = [
-                ReviewEvent {
-                    card_id: 1,
-                    rating: 3,
-                    event_seq: 1,
-                },
-                ReviewEvent {
-                    card_id: 1,
-                    rating: 4,
-                    event_seq: 5,
-                },
-                ReviewEvent {
-                    card_id: 1,
-                    rating: 1,
-                    event_seq: 20,
-                },
-                ReviewEvent {
-                    card_id: 1,
-                    rating: 3,
-                    event_seq: 23,
-                },
-            ];
-            let mut s1 = State::default();
-            let mut s2 = State::default();
-            for e in &events {
-                k.apply(&mut s1, e);
-                k.apply(&mut s2, e);
-            }
-            let r1 = state_root(&s1);
-            let r2 = state_root(&s2);
-            let ok = if let Some(c) = s1.cards.get(&1) {
-                let ret_now =
-                    FsrsFold::retrievability_v4(c, s1.short_stability_q.get(&1).copied(), 23);
-                let ret_30d =
-                    FsrsFold::retrievability_v4(c, s1.short_stability_q.get(&1).copied(), 53);
-                r1 == r2 && (ret_now - 1.0).abs() < 1e-12 && ret_30d < ret_now && ret_30d > 0.0
-            } else {
-                false
-            };
-            cases.push(BenchProofCase {
-                id: "fsrs7_strata_replay".into(),
-                category: "FSRS-7 Bit-Exact Replay".into(),
-                passed: ok,
-                top1_id: hex_prefix(&r1, 16),
-                expected_id: hex_prefix(&r2, 16),
-                latency_us: c_start.elapsed().as_micros(),
-            });
-        } else {
-            cases.push(BenchProofCase {
-                id: "fsrs7_strata_replay".into(),
-                category: "FSRS-7 Bit-Exact Replay".into(),
-                passed: false,
-                top1_id: "kernel-error".into(),
-                expected_id: "ok".into(),
-                latency_us: c_start.elapsed().as_micros(),
-            });
-        }
+    } else {
+        cases.push(BenchProofCase {
+            id: "fsrs7_strata_replay".into(),
+            category: "FSRS-7 Bit-Exact Replay".into(),
+            passed: false,
+            top1_id: "kernel-error".into(),
+            expected_id: "ok".into(),
+            latency_us: c_start.elapsed().as_micros(),
+        });
     }
 
     let passed = cases.iter().filter(|c| c.passed).count();
@@ -335,8 +278,6 @@ pub fn run_bench_proof() -> BenchProofReport {
         hasher.update(if c.passed { b":PASS:" } else { b":FAIL:" });
         hasher.update(c.top1_id.as_bytes());
     }
-    let receipt_blake3 = hasher.finalize().to_hex().to_string();
-
     BenchProofReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         passed,
@@ -344,31 +285,31 @@ pub fn run_bench_proof() -> BenchProofReport {
         total_latency_ms,
         cost_usd: 0.0,
         vectors: 0,
-        receipt_blake3,
+        receipt_blake3: hasher.finalize().to_hex().to_string(),
         cases,
     }
 }
 
 pub fn render_bench_proof_ascii(r: &BenchProofReport) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    out.push_str("+------------------------------------------------------------------+\n");
+    const SEP: &str = "+------------------------------------------------------------------+\n";
+    let mut out = String::from(SEP);
     let _ = writeln!(
         out,
         "| VESTIGE v{:<8} DETERMINISTIC BENCH-PROOF ({}/{} PASSED)          |",
         r.version, r.passed, r.total
     );
-    out.push_str("+------------------------------------------------------------------+\n");
+    out.push_str(SEP);
     for c in &r.cases {
-        let status = if c.passed { "PASS" } else { "FAIL" };
         let _ = writeln!(
             out,
             "| [{}] {:<26} top1={:<16} {:>6} us |",
-            status, c.category, c.top1_id, c.latency_us
+            if c.passed { "PASS" } else { "FAIL" },
+            c.category,
+            c.top1_id,
+            c.latency_us
         );
     }
-    out.push_str("+------------------------------------------------------------------+\n");
+    out.push_str(SEP);
     let _ = writeln!(
         out,
         "| Latency: {:>6.2} ms | Vectors: {} | LLM Calls: 0 | Cost: $0.00   |",
@@ -377,23 +318,19 @@ pub fn render_bench_proof_ascii(r: &BenchProofReport) -> String {
     let _ = writeln!(
         out,
         "| BLAKE3 Receipt: {:<48} |",
-        &r.receipt_blake3[..48.min(r.receipt_blake3.len())]
+        r.receipt_blake3.get(..48).unwrap_or(&r.receipt_blake3)
     );
-    out.push_str("+------------------------------------------------------------------+\n");
+    out.push_str(SEP);
     out
 }
 
 pub fn render_bench_proof_markdown(r: &BenchProofReport) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "## Vestige v{} Bench-Proof ({}/{} Passed)\n",
+    let mut out = format!(
+        "## Vestige v{} Bench-Proof ({}/{} Passed)\n\n\
+         | Check | Category | Result | Top-1 | Latency |\n\
+         | :--- | :--- | :---: | :--- | ---: |\n",
         r.version, r.passed, r.total
     );
-    out.push_str("| Check | Category | Result | Top-1 | Latency |\n");
-    out.push_str("| :--- | :--- | :---: | :--- | ---: |\n");
     for c in &r.cases {
         let _ = writeln!(
             out,
@@ -413,10 +350,6 @@ pub fn render_bench_proof_markdown(r: &BenchProofReport) -> String {
     out
 }
 
-// ============================================================================
-// 2. `vestige demo`
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize)]
 pub struct DemoReport {
     pub winner_turn_id: String,
@@ -432,31 +365,27 @@ pub struct DemoReport {
     pub checkpoint_hash: String,
 }
 
-/// Run an ephemeral zero-pollution end-to-end demo of Strata + FSRS-7 + zero-vector retrieval.
 pub fn run_demo() -> DemoReport {
+    const FIX_EXCERPT: &str = "Root cause confirmed: switched the Redis session TTL to 900 seconds with jittered refresh; checkout timeouts dropped to zero.";
     let t0 = Instant::now();
-    let req = RankRequest {
+    let ranked = rank(&RankRequest {
         sessions: vec![
-            Session {
-                id: "day1_incident".into(),
-                date: "2026-07-01".into(),
-                timestamp: 1,
-                turns: vec![mk_turn(
+            mk_session(
+                "day1_incident",
+                "2026-07-01",
+                1,
+                vec![mk_turn(
                     "m_initial",
                     "user",
                     "We initially set the Redis session TTL to 60 seconds, which caused checkout timeouts under spike load.",
                 )],
-            },
-            Session {
-                id: "day3_fix".into(),
-                date: "2026-07-03".into(),
-                timestamp: 2,
-                turns: vec![mk_turn(
-                    "m_verified_fix",
-                    "user",
-                    "Root cause confirmed: switched the Redis session TTL to 900 seconds with jittered refresh; checkout timeouts dropped to zero.",
-                )],
-            },
+            ),
+            mk_session(
+                "day3_fix",
+                "2026-07-03",
+                2,
+                vec![mk_turn("m_verified_fix", "user", FIX_EXCERPT)],
+            ),
         ],
         queries: vec![Query {
             text: "What is the configured Redis session TTL?".into(),
@@ -464,8 +393,7 @@ pub fn run_demo() -> DemoReport {
         }],
         top_k: 5,
         params: Params::default(),
-    };
-    let ranked = rank(&req);
+    });
     let retrieval_latency_us = t0.elapsed().as_micros();
     let winner_id = ranked
         .results
@@ -473,20 +401,12 @@ pub fn run_demo() -> DemoReport {
         .and_then(|r| r.turns.first())
         .map_or_default(|t| t.id.clone());
     let winner_excerpt = if winner_id == "m_verified_fix" {
-        "Root cause confirmed: switched the Redis session TTL to 900 seconds with jittered refresh; checkout timeouts dropped to zero.".to_string()
+        FIX_EXCERPT.to_string()
     } else {
         winner_id.clone()
     };
 
-    // Real FSRS-7 (`ALGO_V4`) dual-stability evolution
-    let fs7_0 = initial_state_fsrs7(Rating::Good);
-    let fs7_1 = next_state_fsrs7(fs7_0, 3.0, Rating::Easy);
-    let r1 = retrievability_fsrs7(fs7_1, 1.0);
-    let r7 = retrievability_fsrs7(fs7_1, 7.0);
-    let r30 = retrievability_fsrs7(fs7_1, 30.0);
-    let next_ivl = next_interval_fsrs7(fs7_1, 0.90);
-
-    // Real Strata ALGO_V4 checkpoint seal
+    let fs7_1 = next_state_fsrs7(initial_state_fsrs7(Rating::Good), 3.0, Rating::Easy);
     let (strata_state_root, checkpoint_hash) =
         if let Ok(k) = Kernel::<ReviewEvent>::for_version(ALGO_V4) {
             let mut state = State::default();
@@ -524,10 +444,10 @@ pub fn run_demo() -> DemoReport {
         retrieval_latency_us,
         fsrs7_s_long_days: fs7_1.s_long,
         fsrs7_s_short_days: fs7_1.s_short,
-        fsrs7_r_day1: r1,
-        fsrs7_r_day7: r7,
-        fsrs7_r_day30: r30,
-        fsrs7_next_review_days: next_ivl,
+        fsrs7_r_day1: retrievability_fsrs7(fs7_1, 1.0),
+        fsrs7_r_day7: retrievability_fsrs7(fs7_1, 7.0),
+        fsrs7_r_day30: retrievability_fsrs7(fs7_1, 30.0),
+        fsrs7_next_review_days: next_interval_fsrs7(fs7_1, 0.90),
         strata_state_root,
         checkpoint_hash,
     }
@@ -535,16 +455,13 @@ pub fn run_demo() -> DemoReport {
 
 pub fn render_demo_ascii(d: &DemoReport) -> String {
     format!(
-        "=== VESTIGE LIVE DEMO (0 vectors, 0 LLM calls, $0.00 cost) ===\n\
-         \n\
+        "=== VESTIGE LIVE DEMO (0 vectors, 0 LLM calls, $0.00 cost) ===\n\n\
          1. Bi-Temporal Supersession Retrieval ({} us):\n\
             Query:  \"What is the configured Redis session TTL?\"\n\
-            Rank 1: [{}] {}\n\
-         \n\
+            Rank 1: [{}] {}\n\n\
          2. FSRS-7 (ALGO_V4) Dual-Stability Memory Curve:\n\
             S_long = {:.2}d | S_short = {:.2}d | Next 90% review = {:.1}d\n\
-            Retention: Day 1 = {:.1}% | Day 7 = {:.1}% | Day 30 = {:.1}%\n\
-         \n\
+            Retention: Day 1 = {:.1}% | Day 7 = {:.1}% | Day 30 = {:.1}%\n\n\
          3. Strata Cryptographic Proof (BLAKE3):\n\
             State Root:      {}\n\
             Checkpoint Hash: {}\n",
@@ -561,10 +478,6 @@ pub fn render_demo_ascii(d: &DemoReport) -> String {
         d.checkpoint_hash,
     )
 }
-
-// ============================================================================
-// 3. `vestige diff-mind`
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MindDiffItem {
@@ -587,26 +500,22 @@ pub struct DiffMindReport {
     pub strongest: Vec<MindDiffItem>,
 }
 
-/// Compute a git-diff-style cognitive diff over the local Strata memory store.
 pub fn run_diff_mind(storage: &Storage, since_days: i64) -> Result<DiffMindReport, String> {
     let nodes = storage
         .get_all_nodes(2000, 0)
         .map_err(|e| format!("failed to read memories: {e}"))?;
-    let now = Utc::now();
-    let cutoff = now - Duration::days(since_days.max(1));
-
+    let cutoff = Utc::now() - Duration::days(since_days.max(1));
     let mut added = Vec::new();
     let mut fading = Vec::new();
     let mut strongest = Vec::new();
 
     for n in &nodes {
-        let excerpt: String = n.content.replace('\n', " ").chars().take(88).collect();
         let item = MindDiffItem {
             id: n.id.clone(),
             node_type: n.node_type.clone(),
             retention_pct: (n.retention_strength * 100.0).clamp(0.0, 100.0),
             stability_days: n.stability,
-            excerpt,
+            excerpt: n.content.replace('\n', " ").chars().take(88).collect(),
         };
         if n.created_at >= cutoff {
             added.push(item.clone());
@@ -618,25 +527,11 @@ pub fn run_diff_mind(storage: &Storage, since_days: i64) -> Result<DiffMindRepor
         }
     }
 
-    added.sort_by(|a, b| {
-        b.stability_days
-            .partial_cmp(&a.stability_days)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    fading.sort_by(|a, b| {
-        a.retention_pct
-            .partial_cmp(&b.retention_pct)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    strongest.sort_by(|a, b| {
-        b.stability_days
-            .partial_cmp(&a.stability_days)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    added.sort_by(|a, b| b.stability_days.total_cmp(&a.stability_days));
+    fading.sort_by(|a, b| a.retention_pct.total_cmp(&b.retention_pct));
+    strongest.sort_by(|a, b| b.stability_days.total_cmp(&a.stability_days));
 
-    let added_count = added.len();
-    let fading_count = fading.len();
-    let strongest_count = strongest.len();
+    let (added_count, fading_count, strongest_count) = (added.len(), fading.len(), strongest.len());
     added.truncate(12);
     fading.truncate(10);
     strongest.truncate(10);
@@ -654,22 +549,17 @@ pub fn run_diff_mind(storage: &Storage, since_days: i64) -> Result<DiffMindRepor
 }
 
 pub fn render_diff_mind_text(r: &DiffMindReport, markdown: bool) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    if markdown {
-        let _ = writeln!(
-            out,
-            "## Vestige Cognitive Diff (last {}d | {} total memories)\n",
+    let mut out = if markdown {
+        format!(
+            "## Vestige Cognitive Diff (last {}d | {} total memories)\n\n",
             r.since_days, r.total_memories
-        );
+        )
     } else {
-        let _ = writeln!(
-            out,
-            "=== VESTIGE DIFF-MIND (last {}d | {} total memories) ===",
+        format!(
+            "=== VESTIGE DIFF-MIND (last {}d | {} total memories) ===\n",
             r.since_days, r.total_memories
-        );
-    }
+        )
+    };
     let _ = writeln!(
         out,
         "+ Newly Anchored: {} | Strong Core: {} | Fading (<60%): {}\n",
@@ -710,10 +600,6 @@ pub fn render_diff_mind_text(r: &DiffMindReport, markdown: bool) -> String {
     out
 }
 
-// ============================================================================
-// 4. `vestige vaccine`
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize)]
 pub struct VaccineAntibody {
     pub file: String,
@@ -732,7 +618,6 @@ pub struct VaccineReport {
     pub antibodies: Vec<VaccineAntibody>,
 }
 
-/// Scan git history for recurring bug/revert hotspots and synthesize deterministic antibodies.
 pub fn run_vaccine(
     repo: &Path,
     max_commits: usize,
@@ -763,7 +648,6 @@ pub fn run_vaccine(
     let mut cur_is_bug = false;
     let mut cur_is_revert = false;
     let mut cur_subject = String::new();
-    // file -> (bug_count, revert_count, latest_subject)
     let mut hotspots: BTreeMap<String, (usize, usize, String)> = BTreeMap::new();
 
     for raw in stdout.lines() {
@@ -775,10 +659,9 @@ pub fn run_vaccine(
             cur_is_revert = low.starts_with("revert ") || low.contains("revert \"");
             cur_is_bug = cur_is_revert
                 || low.starts_with("fix")
-                || low.contains("hotfix")
-                || low.contains("regression")
-                || low.contains("bugfix")
-                || low.contains("panic");
+                || ["hotfix", "regression", "bugfix", "panic"]
+                    .iter()
+                    .any(|k| low.contains(k));
             cur_subject = subj.to_string();
         } else if !line.is_empty() && cur_is_bug {
             let entry = hotspots
@@ -803,38 +686,37 @@ pub fn run_vaccine(
     });
     ranked.truncate(10);
 
-    let mut antibodies = Vec::new();
-    for (file, bugs, revs, sample) in ranked {
-        let rule = format!(
-            "VACCINE GUARD for `{file}` ({bugs} fix commits, {revs} reverts; latest: \"{sample}\"): run targeted tests + `vestige fence --target {file}` before modifying."
-        );
-        let mut anchored_id = None;
-        if inject && let Some(st) = storage {
-            let input = IngestInput {
-                content: rule.clone(),
-                node_type: "correction".to_string(),
-                source: Some(format!("vestige-vaccine:{file}")),
-                tags: vec!["vaccine".to_string(), "guard".to_string()],
-                sentiment_score: 0.0,
-                sentiment_magnitude: 0.0,
-                valid_from: None,
-                valid_until: None,
-                validity_inferred: false,
-                source_envelope: None,
+    let antibodies = ranked
+        .into_iter()
+        .map(|(file, bugs, revs, sample)| {
+            let rule = format!(
+                "VACCINE GUARD for `{file}` ({bugs} fix commits, {revs} reverts; latest: \"{sample}\"): run targeted tests + `vestige fence --target {file}` before modifying."
+            );
+            let anchored_memory_id = if inject {
+                storage.and_then(|st| {
+                    st.ingest(IngestInput {
+                        content: rule.clone(),
+                        node_type: "correction".to_string(),
+                        source: Some(format!("vestige-vaccine:{file}")),
+                        tags: vec!["vaccine".to_string(), "guard".to_string()],
+                        ..Default::default()
+                    })
+                    .ok()
+                    .map(|n| n.id)
+                })
+            } else {
+                None
             };
-            if let Ok(node) = st.ingest(input) {
-                anchored_id = Some(node.id);
+            VaccineAntibody {
+                file,
+                bug_commits: bugs,
+                revert_commits: revs,
+                rule,
+                sample_subject: sample,
+                anchored_memory_id,
             }
-        }
-        antibodies.push(VaccineAntibody {
-            file,
-            bug_commits: bugs,
-            revert_commits: revs,
-            rule,
-            sample_subject: sample,
-            anchored_memory_id: anchored_id,
-        });
-    }
+        })
+        .collect();
 
     Ok(VaccineReport {
         repo: repo.display().to_string(),
@@ -845,25 +727,20 @@ pub fn run_vaccine(
 }
 
 pub fn render_vaccine_text(r: &VaccineReport, markdown: bool) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    if markdown {
-        let _ = writeln!(
-            out,
-            "## Vestige Regression Vaccine ({} commits scanned, {} antibodies)\n",
+    let mut out = if markdown {
+        format!(
+            "## Vestige Regression Vaccine ({} commits scanned, {} antibodies)\n\n",
             r.commits_scanned,
             r.antibodies.len()
-        );
+        )
     } else {
-        let _ = writeln!(
-            out,
-            "=== VESTIGE VACCINE ({} commits scanned | {} regression antibodies | injected={}) ===",
+        format!(
+            "=== VESTIGE VACCINE ({} commits scanned | {} regression antibodies | injected={}) ===\n",
             r.commits_scanned,
             r.antibodies.len(),
             r.injected
-        );
-    }
+        )
+    };
     if r.antibodies.is_empty() {
         out.push_str("No repeat regression hotspots found in the scanned commit window.\n");
         return out;
@@ -875,16 +752,12 @@ pub fn render_vaccine_text(r: &VaccineReport, markdown: bool) -> String {
             .map_or_default(|id| format!(" [anchored: {id}]"));
         let _ = writeln!(
             out,
-            "- `{}` ({} fixes, {} reverts){}\n  {}",
-            a.file, a.bug_commits, a.revert_commits, id_tag, a.rule
+            "- `{}` ({} fixes, {} reverts){id_tag}\n  {}",
+            a.file, a.bug_commits, a.revert_commits, a.rule
         );
     }
     out
 }
-
-// ============================================================================
-// 5. `vestige replay`
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReplayStep {
@@ -925,7 +798,6 @@ fn algo_name(v: u32) -> &'static str {
     }
 }
 
-/// Deterministic time-travel replay of a Strata review trace under `algo_version` (`1..=4`).
 pub fn run_replay(algo_version: u32, compare: bool) -> Result<ReplayReport, String> {
     if !is_known_algo_version(algo_version) {
         return Err(format!(
@@ -978,10 +850,7 @@ pub fn run_replay(algo_version: u32, compare: bool) -> Result<ReplayReport, Stri
             checkpoint_hash(&prev_cp),
             &state,
         );
-        let card = state
-            .cards
-            .get(&1)
-            .ok_or_else(|| "missing card 1 after replay".to_string())?;
+        let card = state.cards.get(&1).ok_or("missing card 1 after replay")?;
         steps.push(ReplayStep {
             step: idx + 1,
             event_seq: ev.event_seq,
@@ -995,13 +864,11 @@ pub fn run_replay(algo_version: u32, compare: bool) -> Result<ReplayReport, Stri
         prev_cp = cp;
     }
 
-    // Second independent replay to prove bit-exact determinism.
     let mut state_check = State::default();
     for ev in &trace {
         kernel.apply(&mut state_check, ev);
     }
-    let root1 = state_root(&state);
-    let root2 = state_root(&state_check);
+    let (root1, root2) = (state_root(&state), state_root(&state_check));
 
     let mut fsrs6_vs_fsrs7 = Vec::new();
     if compare {
@@ -1009,28 +876,20 @@ pub fn run_replay(algo_version: u32, compare: bool) -> Result<ReplayReport, Stri
             .map_err(|e| format!("kernel v3 error: {e}"))?;
         let k4 = Kernel::<ReviewEvent>::for_version(ALGO_V4)
             .map_err(|e| format!("kernel v4 error: {e}"))?;
-        let mut s3 = State::default();
-        let mut s4 = State::default();
+        let (mut s3, mut s4) = (State::default(), State::default());
         for ev in &trace {
             k3.apply(&mut s3, ev);
             k4.apply(&mut s4, ev);
         }
-        let c3 = s3
-            .cards
-            .get(&1)
-            .ok_or_else(|| "missing v3 card 1".to_string())?;
-        let c4 = s4
-            .cards
-            .get(&1)
-            .ok_or_else(|| "missing v4 card 1".to_string())?;
+        let c3 = s3.cards.get(&1).ok_or("missing v3 card 1")?;
+        let c4 = s4.cards.get(&1).ok_or("missing v4 card 1")?;
         let ss4 = s4.short_stability_q.get(&1).copied();
         for elapsed in [1u64, 3, 7, 14, 30, 90] {
-            let r3 = FsrsFold::retrievability(c3, c3.last_seq + elapsed, ALGO_V3).unwrap_or(0.0);
-            let r4 = FsrsFold::retrievability_v4(c4, ss4, c4.last_seq + elapsed);
             fsrs6_vs_fsrs7.push(ReplayComparison {
                 elapsed_days: elapsed,
-                fsrs6_v3_r: r3,
-                fsrs7_v4_r: r4,
+                fsrs6_v3_r: FsrsFold::retrievability(c3, c3.last_seq + elapsed, ALGO_V3)
+                    .unwrap_or(0.0),
+                fsrs7_v4_r: FsrsFold::retrievability_v4(c4, ss4, c4.last_seq + elapsed),
             });
         }
     }
@@ -1046,12 +905,8 @@ pub fn run_replay(algo_version: u32, compare: bool) -> Result<ReplayReport, Stri
 }
 
 pub fn render_replay_text(r: &ReplayReport) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "=== VESTIGE STRATA REPLAY | {} | bit-exact={} ===",
+    let mut out = format!(
+        "=== VESTIGE STRATA REPLAY | {} | bit-exact={} ===\n",
         r.algo_label, r.deterministic_verified
     );
     for s in &r.steps {
@@ -1060,12 +915,11 @@ pub fn render_replay_text(r: &ReplayReport) -> String {
             .map_or_default(|v| format!(" S_short={v:>6.2}d"));
         let _ = writeln!(
             out,
-            "  step {:>2} | seq={:<3} G={} | S={:>6.2}d{} D={:.2} | root={} cp={}",
+            "  step {:>2} | seq={:<3} G={} | S={:>6.2}d{ss} D={:.2} | root={} cp={}",
             s.step,
             s.event_seq,
             s.rating,
             s.s_long_days,
-            ss,
             s.difficulty,
             s.state_root,
             s.checkpoint_hash
@@ -1088,6 +942,9 @@ pub fn render_replay_text(r: &ReplayReport) -> String {
 }
 
 fn hex_prefix(bytes: &[u8; 32], chars: usize) -> String {
-    let full = blake3::Hash::from_bytes(*bytes).to_hex().to_string();
-    full.chars().take(chars).collect()
+    blake3::Hash::from_bytes(*bytes)
+        .to_hex()
+        .chars()
+        .take(chars)
+        .collect()
 }

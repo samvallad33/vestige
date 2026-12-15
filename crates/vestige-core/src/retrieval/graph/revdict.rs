@@ -1,25 +1,6 @@
-//! Reverse-Dictionary, Local Push-PPR, Harmonic Laplacian Voltage, Intrinsic-IC ESA,
-//! 4-Hop Upward/Derivational Taxonomic Closure, and Sentence-Anchored Bridge Expansion (`Q16.16`).
-//!
-//! Pure deterministic fixed-point integer arithmetic (`ONE = 65_536`), zero vectors,
-//! zero embeddings, zero LLMs, zero open-class word lists. Built strictly over Vestige's
-//! SHA-256-pinned offline lexicons (WordNet 3.1, ConceptNet 5.7, Roget 1911, Wikidata CC0)
-//! and closed-class English morphology.
-//!
-//! Grounded in:
-//! - Thorat & Choudhari (COLING 2016, C16-1263): Hub-pruned bidirectional distance-decay
-//!   reverse dictionary with `> 256` back-link hub cutoff and clause-conjunction filtering.
-//! - Agirre, Lopez de Lacalle & Soroa (CL 2014, J14-1003): Degree-normalized local
-//!   Push-PPR (`UKB`) with symmetric `1 / sqrt(deg(u) * deg(v))` edge scaling and
-//!   `deg > 2048` hub-sink containment.
-//! - Rao, Yarowsky & Callison-Burch (COLING 2008, W08-2006): Local Graph Laplacian
-//!   Dirichlet harmonic voltage relaxation over `<= 160` nodes (`16` Gauss-Seidel rounds).
-//! - Seco et al. (2004), Sanchez et al. (2011), Lin (1998), Patwardhan & Pedersen (2006,
-//!   W06-2501), Gabrilovich & Markovitch (2007): Intrinsic IC, hub-rejecting Lin LCS,
-//!   and sparse top-24 second-order gloss/ESA intersection.
-//! - Wu (2026, `arXiv:2610.22588`, `2611.33124`): Deterministic 4-signal sentence-anchored
-//!   bridge expansion (`SAG2`) with top-5 exact-match protection.
+//! Reverse-Dictionary, Local Push-PPR, Harmonic Laplacian Voltage, Intrinsic-IC ESA, 4-Hop Upward/Derivational Taxonomic Closure, and Sentence-Anchored Bridge Expansion (`Q16.16`).
 
+use crate::retrieval::rank::hawkes::isqrt_u64;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::retrieval::context::RankCtx;
@@ -105,26 +86,7 @@ const DERIV_PREFIXES: &[&str] = &[
     "auto", "semi", "out",
 ];
 
-// =========================================================================
 // DETERMINISTIC FIXED-POINT Q16.16 INTEGER ARITHMETIC
-// =========================================================================
-
-/// Exact deterministic integer square root (`floor(sqrt(n))`).
-#[inline]
-fn isqrt_u64(n: u64) -> u64 {
-    if n <= 1 {
-        return n;
-    }
-    let shift = (64 - n.leading_zeros()).div_ceil(2);
-    let mut x = 1u64 << shift;
-    loop {
-        let next = (x + n / x) >> 1;
-        if next >= x {
-            return x;
-        }
-        x = next;
-    }
-}
 
 /// Deterministic `Q16.16` multiply using `i128` intermediate precision.
 #[inline]
@@ -217,13 +179,9 @@ fn collect_content_words(words: &[&str], cap: usize) -> Vec<String> {
     out
 }
 
-// =========================================================================
 // 1. HUB-PRUNED BIDIRECTIONAL DISTANCE-DECAY REVERSE DICTIONARY (C16-1263)
-// =========================================================================
 
 /// Estimated reverse-definition back-link fanout for a WordNet token.
-/// High-polysemy words whose reverse gloss map was already pruned (`> 140` in `wordnet.rs`)
-/// and whose sense fanout is broad are treated as `> RD_HUB_BACKLINK_CAP`.
 fn wordnet_rev_backlink_count(tok: &str) -> usize {
     let syn_hits = crate::wordnet::synsets_with_gloss(tok).len();
     let sense_cnt = crate::wordnet::senses(tok).len();
@@ -235,8 +193,7 @@ fn wordnet_rev_backlink_count(tok: &str) -> usize {
     syn_hits.saturating_add(comp_hits).saturating_add(full_hits)
 }
 
-/// Definition-side Information Content `IC_def(tok)` in `Q16.16` derived from back-link fanout
-/// and optional corpus IDF.
+/// Definition-side Information Content `IC_def(tok)` in `Q16.16` derived from back-link fanout and optional corpus IDF.
 fn def_ic_q16(ix: &Index, tok: &str, backlinks: usize) -> i64 {
     let lex_ic = (ONE
         - q16_div(
@@ -261,17 +218,7 @@ struct RevDictExpandCfg {
     top_k: usize,
 }
 
-/// Core Thorat & Choudhari (COLING 2016) hub-pruned bidirectional reverse-dictionary scorer
-/// operating on an explicit reverse-gloss map (`query_tok -> defined_headword_ids`),
-/// 1-hop forward neighbors (`query_tok -> neighbor_toks`), and per-token back-link counts.
-///
-/// Guarantees:
-/// - Any query token with `backlinks > RD_HUB_BACKLINK_CAP` (`256`) CANNOT seed candidates;
-///   it only applies a bounded verifier bonus to headwords already reached by `>= min_hits`
-///   low-degree seeds.
-/// - Clause-conjunction filter requires `hits >= cfg.min_hits`.
-/// - Scores by `base * (1 + 0.5 * min(hits - 1, 4))` in `Q16.16`, deterministic tie-break.
-/// Returns `(target_id, sim_rd_q16, hit_mask)`.
+/// Core Thorat & Choudhari (COLING 2016) hub-pruned bidirectional reverse-dictionary scorer operating on an explicit reverse-gloss map (`query_tok -> defined_headword_ids`), 1-hop forward neighbors (`query_tok -> neighbor_toks`), and per-token back-link counts.
 fn reverse_dict_expand_core(
     q_tokens: &[u32],
     backlink_counts: &BTreeMap<u32, usize>,
@@ -329,8 +276,7 @@ fn reverse_dict_expand_core(
         .min(if rare_seed_count >= 2 { 2 } else { 1 })
         .max(1);
 
-    // Dual-tier hub verifier bonus: >256-backlink hubs never seed candidates,
-    // they only verify candidates already conjunctively reached by >= eff_min_hits rare seeds.
+    // Dual-tier hub verifier bonus: >256-backlink hubs never seed candidates, they only verify candidates already conjunctively reached by >= eff_min_hits rare seeds.
     for &(qi, hub_tok, ic_hub) in &hub_tokens {
         let Some(rev_h) = rev_gloss.get(&hub_tok) else {
             continue;
@@ -364,10 +310,7 @@ fn reverse_dict_expand_core(
     out
 }
 
-/// Resolve top-8 canonical corpus-attested headwords `(vocab_id, Sim_RD_q16)` for a
-/// definitional or circumlocution query via hub-pruned bidirectional reverse-dictionary
-/// expansion over WordNet 3.1 (`synsets_with_gloss`, `gloss_tokens_of`, `upward_hypernyms`,
-/// `full_lexicon_neighbors`, `gloss_and_compound_concepts`).
+/// Resolve top-8 canonical corpus-attested headwords `(vocab_id, Sim_RD_q16)` for a definitional or circumlocution query via hub-pruned bidirectional reverse-dictionary expansion over WordNet 3.1 (`synsets_with_gloss`, `gloss_tokens_of`, `upward_hypernyms`, `full_lexicon_neighbors`, `gloss_and_compound_concepts`).
 pub(in crate::retrieval) fn reverse_dict_headwords(
     ix: &Index,
     q_words: &[&str],
@@ -541,8 +484,7 @@ pub(in crate::retrieval) fn reverse_dict_headwords(
         }
     }
 
-    // Dual-tier hub verifier bonus (Thorat & Choudhari 2016):
-    // Hubs (>256 backlinks) NEVER create candidates, only verify conjunctively reached ones.
+    // Dual-tier hub verifier bonus (Thorat & Choudhari 2016): Hubs (>256 backlinks) NEVER create candidates, only verify conjunctively reached ones.
     if !hub_words.is_empty() {
         for (&vid, entry) in &mut vid_acc {
             if entry.1.count_ones() < min_hits {
@@ -584,9 +526,7 @@ pub(in crate::retrieval) fn reverse_dict_headwords(
     out
 }
 
-// =========================================================================
 // 2. DEGREE-NORMALIZED LOCAL PUSH-PPR (`UKB`, Agirre & Soroa CL 2014)
-// =========================================================================
 
 /// Compact deterministic sparse graph for local Push-PPR (`<= 200` nodes).
 struct LocalPprGraph {
@@ -637,9 +577,7 @@ impl LocalPprGraph {
             .max(self.adj.get(u as usize).map_or(1, |v| v.len() as u32))
     }
 
-    /// Normalize raw undirected/directed edge weights by `w_tilde = w / sqrt(deg(u) * deg(v))`
-    /// and row-normalize each node's outgoing distribution (leaking deficit mass when a node
-    /// connects only into high-degree hubs).
+    /// Normalize raw undirected/directed edge weights by `w_tilde = w / sqrt(deg(u) * deg(v))` and row-normalize each node's outgoing distribution (leaking deficit mass when a node connects only into high-degree hubs).
     fn finalize_symmetric_transitions(&mut self, raw_edges: &BTreeMap<(u32, u32), i64>) {
         let n = self.labels.len();
         let mut temp: Vec<Vec<(u32, i64)>> = vec![Vec::new(); n];
@@ -754,8 +692,7 @@ fn sparse_push_ppr_q16(
     out
 }
 
-/// Build a query-local multi-relational concept graph (WordNet 3.1 + ConceptNet 5.7 +
-/// Roget 1911 + Wikidata CC0, `<= 200` nodes) and run degree-normalized Push-PPR.
+/// Build a query-local multi-relational concept graph (WordNet 3.1 + ConceptNet 5.7 + Roget 1911 + Wikidata CC0, `<= 200` nodes) and run degree-normalized Push-PPR.
 fn query_local_push_ppr(ix: &Index, q_words: &[String]) -> Vec<(String, i64)> {
     if q_words.is_empty() {
         return Vec::new();
@@ -896,9 +833,7 @@ fn query_local_push_ppr(ix: &Index, q_words: &[String]) -> Vec<(String, i64)> {
         .collect()
 }
 
-// =========================================================================
 // 3. LOCAL GRAPH LAPLACIAN HARMONIC VOLTAGE RELAXATION (COLING 2008 W08-2006)
-// =========================================================================
 
 /// Undirected weighted local subgraph (`<= 160` nodes) for Dirichlet harmonic relaxation.
 struct HarmonicSubgraph {
@@ -929,10 +864,7 @@ impl HarmonicSubgraph {
     }
 }
 
-/// Run `HARMONIC_ITERS` (`16`) integer Gauss-Seidel Dirichlet relaxation updates:
-/// `u(v) = (sum_{z in N(v)} w_{vz} * u(z)) / (gamma + sum_{z in N(v)} w_{vz})`
-/// with pinned boundary sources `q_sources` (`u(q) = 65_536`) and ground leakage `gamma_q16`.
-/// Returns mean equilibrium voltage across `d_targets` in `Q16.16`.
+/// Run `HARMONIC_ITERS` (`16`) integer Gauss-Seidel Dirichlet relaxation updates: `u(v) = (sum_{z in N(v)} w_{vz} * u(z)) / (gamma + sum_{z in N(v)} w_{vz})` with pinned boundary sources `q_sources` (`u(q) = 65_536`) and ground leakage `gamma_q16`.
 fn harmonic_affinity_q16(
     sub: &HarmonicSubgraph,
     q_sources: &[(usize, i64)],
@@ -985,13 +917,9 @@ fn harmonic_affinity_q16(
     }
 }
 
-// =========================================================================
-// 4 & 6. SECO/SANCHEZ INTRINSIC IC, LIN LCS, SPARSE TOP-24 ESA,
-//        4-HOP UPWARD WORDNET/WIKIDATA CLOSURE & DERIVATIONAL MORPHOLOGY
-// =========================================================================
+// 4 & 6. SECO/SANCHEZ INTRINSIC IC, LIN LCS, SPARSE TOP-24 ESA, 4-HOP UPWARD WORDNET/WIKIDATA CLOSURE & DERIVATIONAL MORPHOLOGY
 
-/// Seco, Veale & Hayes (2004) Intrinsic IC in `Q16.16`:
-/// `IC_Seco(c) = 1 - ln(desc + 1) / ln(max_nodes)`.
+/// Seco, Veale & Hayes (2004) Intrinsic IC in `Q16.16`: `IC_Seco(c) = 1 - ln(desc + 1) / ln(max_nodes)`.
 #[inline]
 fn seco_ic_q16(desc_count: u32) -> i64 {
     if (desc_count as u64) >= WN_MAX_NODES {
@@ -1001,8 +929,7 @@ fn seco_ic_q16(desc_count: u32) -> i64 {
     (ONE - q16_div(num, LN_WN_MAX_NODES_Q16)).clamp(0, ONE)
 }
 
-/// Sanchez, Batet & Isern (2011) DAG-safe Intrinsic IC in `Q16.16` normalized to `[0, ONE]`:
-/// `IC_Sanchez(c) = -ln(((leaves / subsumers) + 1) / (max_leaves + 1)) / ln(max_leaves + 1)`.
+/// Sanchez, Batet & Isern (2011) DAG-safe Intrinsic IC in `Q16.16` normalized to `[0, ONE]`: `IC_Sanchez(c) = -ln(((leaves / subsumers) + 1) / (max_leaves + 1)) / ln(max_leaves + 1)`.
 #[inline]
 fn sanchez_ic_q16(leaves: u32, subsumers: u32) -> i64 {
     let eff_leaves = (leaves as u64) / (subsumers.max(1) as u64);
@@ -1027,8 +954,7 @@ fn word_intrinsic_ic_q16(ancestors: &[(u32, u32)]) -> i64 {
     ((seco + sanchez) >> 1).clamp(ONE >> 3, ONE)
 }
 
-/// Lin (1998) taxonomic similarity in `Q16.16` over precomputed specific ancestor synsets:
-/// `sim_Lin(c1, c2) = 2 * IC(LCS) / (IC(c1) + IC(c2))`, automatically `0` at root hubs.
+/// Lin (1998) taxonomic similarity in `Q16.16` over precomputed specific ancestor synsets: `sim_Lin(c1, c2) = 2 * IC(LCS) / (IC(c1) + IC(c2))`, automatically `0` at root hubs.
 fn lin_similarity_q16(anc1: &[(u32, u32)], ic1: i64, anc2: &[(u32, u32)], ic2: i64) -> i64 {
     if anc1.is_empty() || anc2.is_empty() || ic1 + ic2 <= 0 {
         return 0;
@@ -1048,9 +974,7 @@ fn lin_similarity_q16(anc1: &[(u32, u32)], ic1: i64, anc2: &[(u32, u32)], ic2: i
     q16_div(2 * best_ic_lcs, ic1 + ic2).clamp(0, ONE)
 }
 
-/// Deterministic derivational morphology variants (closed-class suffixes via
-/// `derivational_base_stems` + closed-class prefixes verified against `wordnet::senses` +
-/// WordNet `+` derivationally related forms). 100% multibyte UTF-8 safe.
+/// Deterministic derivational morphology variants (closed-class suffixes via `derivational_base_stems` + closed-class prefixes verified against `wordnet::senses` + WordNet `+` derivationally related forms).
 fn derivational_variants(word: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push_uniq = |cand: String| {
@@ -1254,7 +1178,6 @@ fn build_word_profile(word: &str) -> WordSymbolicProfile {
 }
 
 /// `O(K)` sorted merge-join dot-product / overlap over sparse top-24 L1-normalized ESA lists.
-/// Scaled by `min(ONE, 2 * sum min(a_i, b_i))` + quadratic emphasis on multi-term overlap.
 fn sparse_esa_overlap_q16(a: &[(String, i64)], b: &[(String, i64)]) -> i64 {
     if a.is_empty() || b.is_empty() {
         return 0;
@@ -1303,8 +1226,7 @@ fn pair_symbolic_similarity_q16(q_prof: &WordSymbolicProfile, d_prof: &WordSymbo
     // 2. Sparse top-24 2nd-order gloss/ESA intersection.
     let esa = sparse_esa_overlap_q16(&q_prof.sparse_esa, &d_prof.sparse_esa);
 
-    // 3. Asymmetric 4-hop upward closure (`turn_word => query_word` concrete->abstract!)
-    //    + Heyting implication + derivational morphology bridge.
+    // 3. Asymmetric 4-hop upward closure (`turn_word => query_word` concrete->abstract!) + Heyting implication + derivational morphology bridge.
     let mut upward_sim: i64 = 0;
     if let Some(&w_up) = d_prof.upward_4hop.get(&q_prof.word) {
         upward_sim = upward_sim.max(w_up);
@@ -1344,8 +1266,7 @@ fn pair_symbolic_similarity_q16(q_prof: &WordSymbolicProfile, d_prof: &WordSymbo
         return 0;
     }
 
-    // 4. WordNet `supersense_mask` selectional compatibility check:
-    //    Boost compatible semantic classes (+12.5%); dampen disjoint narrow-sense noise (*0.75).
+    // 4. WordNet `supersense_mask` selectional compatibility check: Boost compatible semantic classes (+12.5%); dampen disjoint narrow-sense noise (*0.75).
     if q_prof.supersense != 0 && d_prof.supersense != 0 {
         if (q_prof.supersense & d_prof.supersense) != 0 {
             best = best.saturating_add(best >> 3).min(ONE);
@@ -1361,8 +1282,7 @@ fn pair_symbolic_similarity_q16(q_prof: &WordSymbolicProfile, d_prof: &WordSymbo
     best.clamp(0, ONE)
 }
 
-/// Build the local 2-hop Harmonic Laplacian subgraph (`<= 160` nodes) bridging query
-/// profiles `S_Q` and turn profiles `S_D`, then return equilibrium mean voltage in `Q16.16`.
+/// Build the local 2-hop Harmonic Laplacian subgraph (`<= 160` nodes) bridging query profiles `S_Q` and turn profiles `S_D`, then return equilibrium mean voltage in `Q16.16`.
 fn local_harmonic_bridge_q16(
     q_profs: &[&WordSymbolicProfile],
     d_profs: &[&WordSymbolicProfile],
@@ -1505,8 +1425,7 @@ fn local_harmonic_bridge_q16(
     harmonic_affinity_q16(&sub, &q_sources, &d_targets, HARMONIC_GAMMA_Q16)
 }
 
-/// Compute BMA (Seco/Sanchez IC + Lin + Sparse Top-24 ESA + 4-hop Upward + Derivational)
-/// fused with optional Harmonic Laplacian Voltage Relaxation in pure `Q16.16`.
+/// Compute BMA (Seco/Sanchez IC + Lin + Sparse Top-24 ESA + 4-hop Upward + Derivational) fused with optional Harmonic Laplacian Voltage Relaxation in pure `Q16.16`.
 fn score_profiles_bma_q16(
     q_profs: &[&WordSymbolicProfile],
     d_profs: &[&WordSymbolicProfile],
@@ -1542,19 +1461,11 @@ fn score_profiles_bma_q16(
     bma.clamp(0, ONE)
 }
 
-//  Score semantic/taxonomic affinity between query words and candidate turn words in pure
-//  `Q16.16`, fusing Seco/Sanchez Intrinsic IC + Lin LCS + Sparse Top-24 2nd-Order Gloss/ESA
-//  + 4-Hop Upward WordNet/Wikidata + Derivational Morphology + Local Graph Laplacian Harmonic
-//  Voltage Relaxation (`16` Gauss-Seidel sweeps).
+// Score semantic/taxonomic affinity between query words and candidate turn words in pure `Q16.16`, fusing Seco/Sanchez Intrinsic IC + Lin LCS + Sparse Top-24 2nd-Order Gloss/ESA + 4-Hop Upward WordNet/Wikidata + Derivational Morphology + Local Graph Laplacian Harmonic Voltage Relaxation (`16` Gauss-Seidel sweeps).
 
-// =========================================================================
 // 5. DETERMINISTIC SAG2 4-SIGNAL SENTENCE-ANCHORED BRIDGE EXPANSION
-// =========================================================================
 
-/// Extract up to `top_l` (`<= 16`) sentence-anchored bridge terms `(vocab_id, a_r_q16)`
-/// from seed turns `seeds = [(turn_idx, score_q16)]` using the exact 4-signal `SAG2` formula:
-/// `a_r(t) = max_{d in S_r} [ (1 + ln(tf(t, d))) * I(t) * (1 + g_q(t, d)) * w_r(d) ]`
-/// in pure deterministic `Q16.16` integer arithmetic.
+/// Extract up to `top_l` (`<= 16`) sentence-anchored bridge terms `(vocab_id, a_r_q16)` from seed turns `seeds = [(turn_idx, score_q16)]` using the exact 4-signal `SAG2` formula: `a_r(t) = max_{d in S_r} [ (1 + ln(tf(t, d))) * I(t) * (1 + g_q(t, d)) * w_r(d) ]` in pure deterministic `Q16.16` integer arithmetic.
 fn sag2_extract_bridge_terms(
     ix: &Index,
     seeds: &[(usize, i64)],
@@ -1651,13 +1562,9 @@ fn sag2_extract_bridge_terms(
     ranked
 }
 
-// =========================================================================
 // 7. PIPELINE ENTRY POINT: DEFICIT-GATED BRIDGE & OWNER-DIRECTIVE SEATING
-// =========================================================================
 
-/// Closed-class biographical / taxonomic hypernym recall shape detector:
-/// matches WH-interrogatives (`what`/`which`/`who`/`whose`) paired with an abstract
-/// WordNet hypernym noun (`desc_count >= 12`), zero open-class word lists.
+/// Closed-class biographical / taxonomic hypernym recall shape detector: matches WH-interrogatives (`what`/`which`/`who`/`whose`) paired with an abstract WordNet hypernym noun (`desc_count >= 12`), zero open-class word lists.
 fn is_biographical_hypernym_shape(tokens: &[&str]) -> bool {
     if tokens.len() < 3 {
         return false;
@@ -1682,7 +1589,6 @@ fn is_biographical_hypernym_shape(tokens: &[&str]) -> bool {
 }
 
 /// Extract the lowest-DF exact non-stopword query group bit (`star_bit`, Owner Directive).
-/// Prefers non-speaker content terms when named speakers are present.
 fn lowest_df_star_bit(ctx: &RankCtx<'_>, speaker_lowers: &[String]) -> u64 {
     let stop = stopwords();
     let mut best_non_sp: Option<(u32, usize)> = None;
@@ -1741,17 +1647,7 @@ fn turn_rare_content_words(ix: &Index, ti: usize, cap: usize) -> Vec<String> {
     scored.into_iter().map(|(_, w)| w).collect()
 }
 
-/// Deficit-gated Reverse-Dictionary + Push-PPR + Harmonic Laplacian + Intrinsic-IC ESA +
-/// `SAG2` bridge pass over `RankCtx`.
-///
-/// Activates ONLY when the query exhibits lexical deficit (incomplete exact group coverage,
-/// zero-overlap candidates, ungrounded rare OOV, inferential/open-domain shape, or biographical
-/// hypernym recall). Strictly enforces:
-/// - Additive bridge updates bounded to `<= 0.35 * max_bm25` whenever `star_bit` is covered.
-/// - Zero promotion of question or backchannel turns.
-/// - Never displaces a declarative turn containing `star_bit` with one missing `star_bit`.
-/// - Promotes proven symbolic bridges into Slots `2..=4` (or Slot `0` ONLY when Top-5 has
-///   zero exact `star_bit` coverage and zero exact lexical overlap).
+/// Deficit-gated Reverse-Dictionary + Push-PPR + Harmonic Laplacian + Intrinsic-IC ESA + `SAG2` bridge pass over `RankCtx`.
 pub(in crate::retrieval) fn apply_revdict_harmonic_bridge(ctx: &mut RankCtx<'_>) {
     if ctx.nt == 0
         || ctx.ns == 0
@@ -1815,9 +1711,7 @@ pub(in crate::retrieval) fn apply_revdict_harmonic_bridge(ctx: &mut RankCtx<'_>)
             .any(|&ti| (ctx.t_exact_mask.get(ti).copied().unwrap_or(0) & q_mask) != 0);
     let is_inferential = is_open_domain_inferential_shape(&q_refs);
     let is_bio_hypernym = is_biographical_hypernym_shape(&q_refs);
-    // Restrict reverse-dictionary/harmonic expansion strictly to genuine zero-overlap deficits,
-    // explicit open-domain inferential queries, or ungrounded biographical hypernym queries so
-    // solved factual / temporal / multi-session queries keep 100% latency & Top-5 integrity.
+    // Restrict reverse-dictionary/harmonic expansion strictly to genuine zero-overlap deficits, explicit open-domain inferential queries, or ungrounded biographical hypernym queries so solved factual / temporal / multi-session queries keep 100% latency & Top-5 integrity.
     let has_deficit = if ctx.has_named_speakers_eff {
         !top5_has_any_exact || is_inferential
     } else if ctx.eff_it.temporal || ctx.eff_it.sniper_when || ctx.eff_it.current_state {
@@ -2107,8 +2001,7 @@ pub(in crate::retrieval) fn apply_revdict_harmonic_bridge(ctx: &mut RankCtx<'_>)
         || top5_has_star_bit
         || top5_has_any_exact;
 
-    // Case A: Top-5 has ZERO exact `star_bit` coverage AND zero exact lexical overlap ->
-    // allow the strongest proven symbolic bridge into Slot 0 (with session sync).
+    // Case A: Top-5 has ZERO exact `star_bit` coverage AND zero exact lexical overlap -> allow the strongest proven symbolic bridge into Slot 0 (with session sync).
     if !slot0_protected
         && let Some(top_ev) = evals.first()
         && top_ev.total_q16 >= STRONG_SLOT0_PROOF_Q16
@@ -2130,9 +2023,7 @@ pub(in crate::retrieval) fn apply_revdict_harmonic_bridge(ctx: &mut RankCtx<'_>)
         ctx.final_session_indices.insert(0, top_ev.si);
     }
 
-    // Case B: Promote proven symbolic bridges strictly without disturbing calibrated exact-hit
-    // multi-hop / temporal Top-5 slates. When `top5_has_star_bit` is already satisfied, allow at
-    // most 1 bridge into Slot 4 ONLY if Slot 4 lacks exact lexical hits (protecting Slots 0..=3).
+    // Case B: Promote proven symbolic bridges strictly without disturbing calibrated exact-hit multi-hop / temporal Top-5 slates.
     let skip_case_b = (ctx.eff_it.multi_hop || ctx.eff_it.temporal || ctx.eff_it.sniper_when)
         && top5_has_any_exact;
     let top_window = ctx.k.min(5);

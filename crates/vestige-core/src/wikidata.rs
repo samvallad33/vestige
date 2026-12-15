@@ -1,10 +1,7 @@
 //! Packed Wikidata CC0 1.0 topological containment & composition graph
-//! (`P17` country, `P131` admin-unit/location, `P195` collection, `P159` HQ, `P527` part/ingredient)
-//! built deterministically by `scripts/build_wikidata_table.py`.
-//!
-//! sha256 of `wikidata-cc0-4rel.tsv` is pinned in [`DATA_SHA256`] and verified by a unit test.
-//! Zero floats, zero hand-typed open-class word lists.
+//! (`P17` country, `P131` admin-unit/location, `P195` collection, `P159` HQ, `P527` part/ingredient).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -36,9 +33,6 @@ impl EdgeRel {
 struct TopoGraph {
     fwd: HashMap<&'static str, Vec<(&'static str, EdgeRel, u16)>>,
     rev: HashMap<&'static str, Vec<(&'static str, EdgeRel, u16)>>,
-    /// Nodes whose outgoing `Country` (`P17`) edges point to >= 2 distinct countries
-    /// (e.g., `"central district"` shared across Israel, Botswana, Iran, Russia) —
-    /// forbidden as multi-hop intermediate bridges so cities never cross country borders!
     ambiguous_admin: HashSet<&'static str>,
 }
 
@@ -61,9 +55,7 @@ fn graph() -> &'static TopoGraph {
             if rel == EdgeRel::Country {
                 let cs = p17_countries.entry(src).or_default();
                 if let Some(existing) = cs.iter_mut().find(|(c, _)| *c == dst) {
-                    if w > existing.1 {
-                        existing.1 = w;
-                    }
+                    existing.1 = existing.1.max(w);
                 } else {
                     cs.push((dst, w));
                 }
@@ -81,19 +73,15 @@ fn graph() -> &'static TopoGraph {
                 }
             }
         }
-        // Distinctiveness-gated sub-phrase alias: any >=5-char constituent token appearing in
-        // <= 2 multi-word entity names across the entire graph, NOT already a standalone key,
-        // and NOT a common English noun in WordNet (`senses(tok).is_empty()` prevents `"stuck"` -> `"villa stuck"`,
-        // `"attic"` -> `"our lord in the attic museum"`, `"operation"` -> `"OEEC"`) inherits its owner's edges.
         for (tok, owners) in token_owners {
             if owners.len() <= 2 && !fwd.contains_key(tok) && crate::wordnet::senses(tok).is_empty()
             {
-                let mut inherited: Vec<(&'static str, EdgeRel, u16)> = Vec::new();
-                for owner in owners {
-                    if let Some(edges) = fwd.get(owner) {
-                        inherited.extend_from_slice(edges);
-                    }
-                }
+                let inherited: Vec<_> = owners
+                    .into_iter()
+                    .filter_map(|owner| fwd.get(owner))
+                    .flatten()
+                    .copied()
+                    .collect();
                 if !inherited.is_empty() {
                     fwd.insert(tok, inherited);
                 }
@@ -115,8 +103,6 @@ fn graph() -> &'static TopoGraph {
                     (countries.first(), countries.get(1))
                     && top_w < second_w.saturating_mul(3)
                 {
-                    // Only block multi-hop traversal when no single country dominates (>= 3x sitelinks);
-                    // e.g. "paris" (france:367 vs us:33) is canonical, whereas "central district" is ambiguous.
                     ambiguous_admin.insert(node);
                 }
             }
@@ -133,18 +119,14 @@ fn resolve_source_key(g: &'static TopoGraph, entity: &str) -> Option<&'static st
     if let Some((&seed, _)) = g.fwd.get_key_value(entity) {
         return Some(seed);
     }
-    // Closed-compound & Germanic/Romance apocopated compound resolution
-    // (e.g., `"semper opera"` / `"semper opera house"` -> `"semperoper"`):
     let mut parts = entity.split_ascii_whitespace();
     let (Some(w0), Some(w1)) = (parts.next(), parts.next()) else {
         return None;
     };
     if w0.len() >= 4 && w1.len() >= 4 {
-        let mut joined = format!("{w0}{w1}");
-        if let Some((&seed, _)) = g.fwd.get_key_value(joined.as_str()) {
+        if let Some((&seed, _)) = g.fwd.get_key_value(format!("{w0}{w1}").as_str()) {
             return Some(seed);
         }
-        // Double-consonant Italian/French loanword reduction (`"caffe mocha"` -> `"cafe mocha"`):
         let mut dedup_w0 = String::with_capacity(w0.len());
         let mut prev_c = '\0';
         for ch in w0.chars() {
@@ -153,20 +135,19 @@ fn resolve_source_key(g: &'static TopoGraph, entity: &str) -> Option<&'static st
             }
             prev_c = ch;
         }
-        if dedup_w0 != w0 {
-            let dedup_phrase = format!("{dedup_w0} {w1}");
-            if let Some((&seed, _)) = g.fwd.get_key_value(dedup_phrase.as_str()) {
-                return Some(seed);
-            }
-        }
-        joined.clear();
-        if w1.chars().count() >= 5
-            && let Some((last_idx, _)) = w1.char_indices().next_back()
+        if dedup_w0 != w0
+            && let Some((&seed, _)) = g.fwd.get_key_value(format!("{dedup_w0} {w1}").as_str())
         {
-            let apoc = format!("{w0}{}", &w1[..last_idx]);
-            if let Some((&seed, _)) = g.fwd.get_key_value(apoc.as_str()) {
-                return Some(seed);
-            }
+            return Some(seed);
+        }
+        if w1.chars().count() >= 5
+            && let Some(stem) = w1
+                .char_indices()
+                .next_back()
+                .and_then(|(idx, _)| w1.get(..idx))
+            && let Some((&seed, _)) = g.fwd.get_key_value(format!("{w0}{stem}").as_str())
+        {
+            return Some(seed);
         }
     }
     None
@@ -177,90 +158,75 @@ pub fn has_source(entity: &str) -> bool {
     resolve_source_key(graph(), entity).is_some()
 }
 
-/// Direct 1-hop typed outgoing edges (`src -> [(dst, rel)]`) for exact-edge reachability walks.
+/// Direct 1-hop typed outgoing edges (`src -> [(dst, rel)]`).
 pub fn direct_typed_edges(entity: &str) -> Vec<(&'static str, EdgeRel)> {
     let g = graph();
-    let Some(seed) = resolve_source_key(g, entity) else {
-        return Vec::new();
-    };
-    let Some(edges) = g.fwd.get(seed) else {
-        return Vec::new();
-    };
-    edges
-        .iter()
-        .take(8)
-        .map(|&(dst, rel, _)| (dst, rel))
-        .collect()
+    resolve_source_key(g, entity)
+        .and_then(|seed| g.fwd.get(seed))
+        .map_or_else(Vec::new, |edges| {
+            edges
+                .iter()
+                .take(8)
+                .map(|&(dst, rel, _)| (dst, rel))
+                .collect()
+        })
 }
 
-/// True if `node` is an ambiguous cross-country administrative label (e.g. `"central district"`)
-/// that must never be used as a multi-hop geographic intermediate.
+/// True if `node` is an ambiguous cross-country administrative label.
 pub fn is_ambiguous_admin(node: &str) -> bool {
     graph().ambiguous_admin.contains(node)
 }
 
-/// Forward 1..=3 hop topological containment closure (`entity -> container -> country`),
-/// e.g. `"girl with a pearl earring" -> "mauritshuis" -> "the hague" -> "netherlands"`.
-/// Zero floats; deterministic ordering.
+/// Forward `1..=max_hops` topological containment closure (`entity -> container -> country`).
 pub fn upward_containers(entity: &str, max_hops: usize) -> Vec<&'static str> {
     thread_local! {
-        static CACHE: std::cell::RefCell<HashMap<(String, usize), Vec<&'static str>>> =
-            std::cell::RefCell::new(HashMap::new());
+        static CACHE: RefCell<HashMap<(String, usize), Vec<&'static str>>> =
+            RefCell::new(HashMap::new());
     }
-    if let Some(hit) = CACHE.with(|c| c.borrow().get(&(entity.to_string(), max_hops)).cloned()) {
+    let cache_key = (entity.to_string(), max_hops);
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
         return hit;
     }
     let g = graph();
-    let Some(seed) = resolve_source_key(g, entity) else {
-        CACHE.with(|c| {
-            let mut m = c.borrow_mut();
-            if m.len() >= 32_768 {
-                m.clear();
-            }
-            m.insert((entity.to_string(), max_hops), Vec::new());
-        });
-        return Vec::new();
-    };
     let mut visited: Vec<&'static str> = Vec::new();
-    let mut frontier: Vec<&'static str> = vec![seed];
-    for hop in 0..max_hops {
-        let mut next: Vec<&'static str> = Vec::new();
-        for &cur in &frontier {
-            if hop > 0 && g.ambiguous_admin.contains(cur) {
-                continue;
-            }
-            if let Some(edges) = g.fwd.get(cur) {
-                for &(dst, _, _) in edges.iter().take(6) {
-                    if dst != entity && !visited.contains(&dst) {
-                        visited.push(dst);
-                        next.push(dst);
+    if let Some(seed) = resolve_source_key(g, entity) {
+        let mut frontier = vec![seed];
+        for hop in 0..max_hops {
+            let mut next = Vec::new();
+            for &cur in &frontier {
+                if hop > 0 && g.ambiguous_admin.contains(cur) {
+                    continue;
+                }
+                if let Some(edges) = g.fwd.get(cur) {
+                    for &(dst, _, _) in edges.iter().take(6) {
+                        if dst != entity && !visited.contains(&dst) {
+                            visited.push(dst);
+                            next.push(dst);
+                        }
                     }
                 }
             }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
         }
-        if next.is_empty() {
-            break;
-        }
-        frontier = next;
+        visited.sort_unstable();
+        visited.dedup();
     }
-    visited.sort_unstable();
-    visited.dedup();
     CACHE.with(|c| {
         let mut m = c.borrow_mut();
         if m.len() >= 32_768 {
             m.clear();
         }
-        m.insert((entity.to_string(), max_hops), visited.clone());
+        m.insert(cache_key, visited.clone());
     });
     visited
 }
 
-/// Inverse 1-hop contained members (`country/region/ingredient -> notable instances`),
-/// capped to `max_out` highest-sitelink entries.
+/// Inverse 1-hop contained members capped to `max_out` highest-sitelink entries.
 pub fn direct_instances_of(container: &str, max_out: usize) -> Vec<&'static str> {
-    let g = graph();
-    let Some(edges) = g.rev.get(container) else {
-        return Vec::new();
-    };
-    edges.iter().take(max_out).map(|&(src, _, _)| src).collect()
+    graph().rev.get(container).map_or_else(Vec::new, |edges| {
+        edges.iter().take(max_out).map(|&(src, _, _)| src).collect()
+    })
 }

@@ -4,8 +4,7 @@ use crate::retrieval::*;
 
 pub(in crate::retrieval) use super::at1_scorer_q16::apply_at1_gatekeeper_q16;
 
-/// Rank-1 gatekeeper. Runs after RSB. Reorders the RSB window. It does not
-/// grow the window. The pool is that window, so its size is the caller's k.
+/// Rank-1 gatekeeper.
 pub(in crate::retrieval) fn rank1_gatekeeper(
     ix: &Index,
     query: &str,
@@ -77,9 +76,7 @@ pub(in crate::retrieval) fn rank1_gatekeeper(
     *list = turned;
 }
 
-/// Slot 1 is the RSB v4 head. The gatekeeper reorders only the rest.
-/// ATMS, the four ballots, and the Copeland cap run on that tail exactly as
-/// they do on a full window. The head is not a candidate for demotion.
+/// Slot 1 is the RSB v4 head.
 pub(in crate::retrieval) fn rank1_gatekeeper_keep_rsb_head(
     ix: &Index,
     query: &str,

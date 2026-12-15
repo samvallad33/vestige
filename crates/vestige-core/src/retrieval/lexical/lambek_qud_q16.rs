@@ -1,17 +1,4 @@
 //! Wave 5: Lambek Categorial Grammar / Question-Under-Discussion (QUD) Type-Slash Transfer (`Q16.16`).
-//!
-//! Models every query as an unsaturated Lambek functor `S / X` seeking a typed filler `X`
-//! (Location, Temporal, Quantity, Person/Agent, Causal, Procedural, or Attribute/Category),
-//! using 100% pure-integer `Q16.16` arithmetic, closed-class grammar, and existing structural
-//! `TurnIx` signals (zero vectors, zero LLMs, zero hand-typed topic lists):
-//!
-//! 1. **Lambek Elimination (`(S / X) · X -> S`)**: declarative turns supplying the exact missing
-//!    type `X` cancel the QUD functor and receive positive `Q16.16` elimination mass.
-//! 2. **Echo Non-Cancellation (`(S / X) · (S / X)`)**: pure questions and discourse-closure echoes
-//!    repeating query tokens without supplying `X` fail to reduce to `S` and incur a penalty.
-//! 3. **2-Hop Lambek Composition (`(S / Y) · (Y / X) -> S / X`)**: when a query-matched bridge turn
-//!    introduces a corpus-rare carrier entity `Y` (`entities` / `coref_entities`), QUD demand
-//!    transfers across `Y` to declarative turns carrying both `Y` and the target filler `X`.
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
 use crate::retrieval::lexical::tier_bridge_q16::detect_single_subject_speaker;
@@ -203,9 +190,6 @@ pub(in crate::retrieval) fn parse_lambek_qud_frame(
 }
 
 /// Check whether turn `ti` structurally supplies the missing Lambek filler category `X`.
-///
-/// Returns `(filler_satisfied, filler_strength_q16)` using purely structural `TurnIx` flags
-/// and closed-class grammar (zero open-class topic dictionaries).
 pub(in crate::retrieval) fn turn_satisfies_qud_filler(
     ix: &Index,
     ti: usize,
@@ -314,8 +298,7 @@ pub(in crate::retrieval) fn turn_satisfies_qud_filler(
     (scaled >= (ELIM_EXACT_FILLER_Q16 >> 1), scaled)
 }
 
-/// Score a candidate turn pool under pure-integer `Q16.16` Lambek QUD Elimination +
-/// 2-Hop Composition Transfer (`(S / Y) · (Y / X) -> S / X`).
+/// Score a candidate turn pool under pure-integer `Q16.16` Lambek QUD Elimination + 2-Hop Composition Transfer (`(S / Y) · (Y / X) -> S / X`).
 pub(in crate::retrieval) fn score_lambek_qud_candidates_q16(
     ctx: &LambekSlot0Ctx<'_>,
     cand_turns: &[usize],
@@ -328,8 +311,7 @@ pub(in crate::retrieval) fn score_lambek_qud_candidates_q16(
     let ns_u32 = (ix.session_turns.len() as u32).max(1);
     let max_bridge_df = (ns_u32 / 5).max(3);
 
-    // Phase 1: Collect rare carrier entities `Y` introduced by query-matched bridge turns
-    // (`(S / Y)` premises) so QUD demand can transfer to declarative filler turns `(Y / X)`.
+    // Phase 1: Collect rare carrier entities `Y` introduced by query-matched bridge turns (`(S / Y)` premises) so QUD demand can transfer to declarative filler turns `(Y / X)`.
     let mut bridge_carriers: Vec<(u32, i64, usize)> = Vec::new();
     let mut seen_carriers: DetHashSet<u32> = DetHashSet::default();
     for &ti in cand_turns {
@@ -351,8 +333,7 @@ pub(in crate::retrieval) fn score_lambek_qud_candidates_q16(
         }
     }
 
-    // Phase 2: Evaluate each candidate for direct elimination, echo non-cancellation,
-    // speaker ownership, and 2-hop Lambek composition transfer.
+    // Phase 2: Evaluate each candidate for direct elimination, echo non-cancellation, speaker ownership, and 2-hop Lambek composition transfer.
     let q_toks_len = raw_tokens(&ctx.q.text).len();
     let mut out = Vec::with_capacity(cand_turns.len());
     for &ti in cand_turns {
@@ -419,11 +400,6 @@ pub(in crate::retrieval) fn score_lambek_qud_candidates_q16(
 }
 
 /// Conservative Slot-0 QUD-Closure tie-breaker (`(S / X) · X -> S`).
-///
-/// Never overrides a protected standing policy, preference turn, event-sequence query, or an
-/// incumbent Slot-0 turn that already cancels the QUD filler `X`. Only promotes a Top-5
-/// declarative filler turn that beats an unsaturated Slot-0 turn by a decisive Lambek margin
-/// (`>= 0.50 * Q16`) while preserving exact topical anchor coverage.
 pub(in crate::retrieval) fn apply_lambek_qud_slot0_tiebreak(
     ctx: &LambekSlot0Ctx<'_>,
     final_turn_indices: &mut Vec<usize>,
@@ -468,8 +444,7 @@ pub(in crate::retrieval) fn apply_lambek_qud_slot0_tiebreak(
 
     let t0_sess = ctx.ix.turns[t0].session;
     let t0_scene = ctx.t_scene.get(t0).copied().unwrap_or(0.0);
-    // Any non-echo declarative Slot-0 turn (including Speaker #2 `field == 1` on named-speaker
-    // dialogues and assistant-authored facts) must never be displaced across sessions.
+    // Any non-echo declarative Slot-0 turn (including Speaker #2 `field == 1` on named-speaker dialogues and assistant-authored facts) must never be displaced across sessions.
     let t0_is_protected_decl = !t0_unsaturated_echo;
 
     let mut best: Option<(usize, i64, u32)> = None;
@@ -480,9 +455,7 @@ pub(in crate::retrieval) fn apply_lambek_qud_slot0_tiebreak(
         {
             continue;
         }
-        // Protect substantive declarative Slot-0 turns from cross-session displacement:
-        // only allow cross-session Slot-0 swap when incumbent Slot 0 is an unsaturated echo/question;
-        // otherwise restrict to decisive same-session tie-break.
+        // Protect substantive declarative Slot-0 turns from cross-session displacement: only allow cross-session Slot-0 swap when incumbent Slot 0 is an unsaturated echo/question; otherwise restrict to decisive same-session tie-break.
         if t0_is_protected_decl {
             if ctx.ix.turns[sc.turn_idx].session != t0_sess {
                 continue;

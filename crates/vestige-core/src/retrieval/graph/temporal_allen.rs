@@ -1,10 +1,4 @@
-//! Issues #805, #808, #812: Allen Interval Algebra, Temporal Contradiction Pruning,
-//! and Pure-Integer Q16.16 Box-Cox / Power-Law Normalization.
-//!
-//! Zero floats (`f32`/`f64`), zero open-class word lists.
-//! Computes deterministic Allen's 13 interval relations over session timestamps and
-//! turn order, verifies temporal contradiction consistency on candidate tail chains,
-//! and applies concave Box-Cox (lambda = 0 and lambda = 1/2) damping in Q16.16.
+//! Issues #805, #808, #812: Allen Interval Algebra, Temporal Contradiction Pruning, and Pure-Integer Q16.16 Box-Cox / Power-Law Normalization.
 
 use crate::retrieval::index::Index;
 
@@ -65,8 +59,7 @@ pub(in crate::retrieval) fn classify_allen_relation(a: TimeInterval, b: TimeInte
     }
 }
 
-/// Build an exact integer `[start, end]` interval for turn `ti` from its session
-/// timestamp and ordinal index.
+/// Build an exact integer `[start, end]` interval for turn `ti` from its session timestamp and ordinal index.
 #[inline]
 pub(in crate::retrieval) fn turn_time_interval(ix: &Index, ti: usize) -> TimeInterval {
     let sess = ix.turns[ti].session;
@@ -78,9 +71,7 @@ pub(in crate::retrieval) fn turn_time_interval(ix: &Index, ti: usize) -> TimeInt
     }
 }
 
-/// IA-RAG (`2606.06044`, Jun 2026) Directional Allen Interval Cone:
-/// Maps closed-class temporal prepositions onto Allen forward (`R_F`), backward (`R_B`), or
-/// overlap cones for sub-graph time tightening around an anchor event turn.
+/// IA-RAG (`2606.06044`, Jun 2026) Directional Allen Interval Cone: Maps closed-class temporal prepositions onto Allen forward (`R_F`), backward (`R_B`), or overlap cones for sub-graph time tightening around an anchor event turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::retrieval) enum AllenDirCone {
     None,
@@ -102,8 +93,7 @@ pub(in crate::retrieval) fn detect_ia_rag_cone(q_text: &str) -> AllenDirCone {
     }
 }
 
-/// Returns `true` when `cand_ti` satisfies the requested IA-RAG Allen directional cone relative
-/// to `anchor_ti` (`Before/Meets` for `Backward`, `After/MetBy` for `Forward`, same-session for `Overlap`).
+/// Returns `true` when `cand_ti` satisfies the requested IA-RAG Allen directional cone relative to `anchor_ti` (`Before/Meets` for `Backward`, `After/MetBy` for `Forward`, same-session for `Overlap`).
 pub(in crate::retrieval) fn satisfies_ia_rag_cone(
     ix: &Index,
     cone: AllenDirCone,

@@ -1,18 +1,10 @@
 //! Actor provenance response surfaces (#252 Phase A).
-//!
-//! One place builds the wire shapes for actor identity, role resolution, and
-//! endorsement events so every mutating tool reports provenance the same way.
-//! The rule these surfaces must never violate: provenance records who made or
-//! endorsed a claim; it never establishes that the claim is true, and a
-//! claimed role never overrides process identity or self-grants authority.
 
 use serde_json::{Value, json};
 use std::sync::Arc;
 use vestige_core::actor::RoleResolution;
 use vestige_core::storage::{ActorMutationOutcome, EndorsementEventRecord, Storage};
 
-/// The `actor` block from a fresh role resolution. Field-for-field identical
-/// to [`actor_block`] and to the persisted receipt's `actor` provenance.
 pub fn actor_block_from_resolution(did: &str, resolution: &RoleResolution) -> Value {
     json!({
         "id": did,
@@ -24,9 +16,6 @@ pub fn actor_block_from_resolution(did: &str, resolution: &RoleResolution) -> Va
     })
 }
 
-/// Resolve the call's claimed role and attach the `actor` block to a
-/// mutating response. Silent when no process actor is bound: surfaces never
-/// claim an identity that is not bound to the store.
 pub fn attach_actor_block(
     response: &mut Value,
     storage: &Arc<Storage>,
@@ -42,7 +31,6 @@ pub fn attach_actor_block(
     }
 }
 
-/// The `actor` block from a recorded endorsement event.
 pub fn actor_block(record: &EndorsementEventRecord) -> Value {
     json!({
         "id": record.actor_did,
@@ -54,8 +42,6 @@ pub fn actor_block(record: &EndorsementEventRecord) -> Value {
     })
 }
 
-/// The `endorsement` block: the actor-attributed evidence recorded beside the
-/// mutation, with its revision binding and independent-prior contribution.
 pub fn endorsement_block(outcome: &ActorMutationOutcome) -> Value {
     let record = &outcome.endorsement;
     json!({

@@ -1,57 +1,22 @@
-//! MCP App receipt card (`ui://vestige/receipt/{id}`) — SEP-1865.
-//!
-//! Renders ONE persisted retrieval receipt as a self-contained HTML document
-//! that hosts with MCP Apps support (Claude Desktop, Cursor) fetch through
-//! `resources/read` and show inline next to the conversation. The URI scheme
-//! is `ui://`, which is what tells a host "this resource is an app view", and
-//! the MIME type is the SEP-1865 app profile of HTML.
-//!
-//! Hard boundaries, per #241:
-//! * NO network access — no external fonts, scripts, images, or fetches. A
-//!   document-level CSP meta tag denies everything but the inline stylesheet,
-//!   so even a rendering bug cannot phone home.
-//! * NO memory content beyond what the receipt already carries — ids, trust
-//!   numbers, suppression reasons, the activation path. The card is a view of
-//!   the receipt, not a new retrieval surface.
-//! * Server-side rendered — plain HTML + CSS, zero JavaScript. The card needs
-//!   no postMessage conversation with the host, so it works in any app-capable
-//!   host and degrades to a static document everywhere else.
+//! Self-contained MCP App receipt card (`ui://vestige/receipt/{id}`) — SEP-1865.
 
 use std::sync::Arc;
 
 use vestige_core::{Receipt, Storage};
 
-/// The SEP-1865 MIME type for MCP App resources. The `profile` parameter is
-/// what distinguishes an app document from a plain web page.
 pub const MIME_TYPE: &str = "text/html;profile=mcp-app";
-
-/// URI template advertised through `resources/templates/list`.
 pub const URI_TEMPLATE: &str = "ui://vestige/receipt/{id}";
-
-/// Prefix of every concrete receipt-card URI.
 const URI_PREFIX: &str = "ui://vestige/receipt/";
 
-/// The stable `ui://vestige/receipt/{id}` URI for one receipt.
 pub fn resource_uri(receipt_id: &str) -> String {
     format!("{URI_PREFIX}{receipt_id}")
 }
 
-/// If `uri` names a receipt card, return the receipt id it targets.
-///
-/// Rejects traversal (`..`, `/`) and empty ids so a hand-crafted URI can only
-/// ever name a receipt id lookup, never another resource path.
 pub fn parse_uri(uri: &str) -> Option<&str> {
     let id = uri.strip_prefix(URI_PREFIX)?;
-    if id.is_empty() || id.contains('/') || id.contains("..") {
-        return None;
-    }
-    Some(id)
+    (!id.is_empty() && !id.contains('/') && !id.contains("..")).then_some(id)
 }
 
-/// Read one receipt card as an HTML string.
-///
-/// Errors read like resource-lookup failures (matched by the caller into
-/// "not found") or internal failures; success is the document text.
 #[allow(
     clippy::unused_async,
     reason = "MCP resource handler awaited by server::read_resource"
@@ -65,11 +30,6 @@ pub async fn read(storage: &Arc<Storage>, uri: &str) -> Result<String, String> {
     Ok(render_html(&receipt))
 }
 
-/// Escape a string for safe interpolation into HTML text and attribute
-/// positions. The receipt fields rendered here come from our own database,
-/// but ids and reasons pass through user-influenced content (memory ids are
-/// derived from agent-supplied strings), so they are escaped like untrusted
-/// input — because at render time, in someone else's iframe, they are.
 fn escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -85,7 +45,6 @@ fn escape(value: &str) -> String {
     out
 }
 
-/// Render the receipt as the complete HTML document.
 fn render_html(receipt: &Receipt) -> String {
     use std::fmt::Write as _;
 
@@ -101,32 +60,25 @@ fn render_html(receipt: &Receipt) -> String {
     };
 
     let mut body = String::with_capacity(4096);
-
-    // Retrieved, best-first — the ids that actually informed the answer.
     if receipt.retrieved.is_empty() {
         body.push_str("<p class=\"empty\">No memories informed this answer.</p>");
     } else {
-        body.push_str("<h2>Retrieved");
         let _ = write!(
             body,
-            " <span class=\"count\">{}</span>",
+            "<h2>Retrieved <span class=\"count\">{}</span></h2><ol class=\"ids\">",
             receipt.retrieved.len()
         );
-        body.push_str("</h2><ol class=\"ids\">");
         for id in &receipt.retrieved {
             let _ = write!(body, "<li><code>{}</code></li>", escape(id));
         }
         body.push_str("</ol>");
     }
 
-    // Suppressed — what the agent chose NOT to use, and why.
-    body.push_str("<h2>Suppressed");
     let _ = write!(
         body,
-        " <span class=\"count\">{}</span>",
+        "<h2>Suppressed <span class=\"count\">{}</span></h2>",
         receipt.suppressed.len()
     );
-    body.push_str("</h2>");
     if receipt.suppressed.is_empty() {
         body.push_str("<p class=\"empty\">Nothing was withheld.</p>");
     } else {
@@ -142,7 +94,6 @@ fn render_html(receipt: &Receipt) -> String {
         body.push_str("</ul>");
     }
 
-    // Activation path — how spreading activation surfaced the set.
     body.push_str("<h2>Activation path</h2>");
     if receipt.activation_path.is_empty() {
         body.push_str("<p class=\"empty\">No multi-hop path (direct retrieval).</p>");
@@ -154,7 +105,6 @@ fn render_html(receipt: &Receipt) -> String {
         body.push_str("</ol>");
     }
 
-    // Mutations the retrieval triggered, if any.
     if !receipt.mutations.is_empty() {
         body.push_str("<h2>Mutations</h2><ul class=\"mutations\">");
         for mutation in &receipt.mutations {
@@ -168,14 +118,13 @@ fn render_html(receipt: &Receipt) -> String {
         body.push_str("</ul>");
     }
 
+    let receipt_id = escape(&receipt.receipt_id);
+    let version = env!("CARGO_PKG_VERSION");
     format!(
         concat!(
             "<!DOCTYPE html>\n",
             "<html lang=\"en\">\n<head>\n",
             "<meta charset=\"utf-8\">\n",
-            // App-sandbox hardening: nothing loads from the network, nothing
-            // executes. Mirrors the no-network boundary of #241 at the
-            // document level as well as the host's iframe sandbox.
             "<meta http-equiv=\"Content-Security-Policy\" ",
             "content=\"default-src 'none'; style-src 'unsafe-inline'\">\n",
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
@@ -232,12 +181,12 @@ fn render_html(receipt: &Receipt) -> String {
              No network access; no memory content beyond the receipt itself.</footer>\n",
             "</body>\n</html>\n",
         ),
-        receipt_id = escape(&receipt.receipt_id),
-        risk_label = risk_label,
+        receipt_id = receipt_id,
         risk_class = risk_class,
+        risk_label = risk_label,
         trust_floor = trust_floor,
         trust_pct = trust_pct,
-        version = env!("CARGO_PKG_VERSION"),
         body = body,
+        version = version,
     )
 }

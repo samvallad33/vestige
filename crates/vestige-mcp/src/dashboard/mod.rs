@@ -1,9 +1,4 @@
-//! Memory Web Dashboard
-//!
-//! Self-contained web UI at localhost:3927 for browsing, searching,
-//! and managing Vestige memories. Auto-starts inside the MCP server process.
-//!
-//! v2.0: WebSocket real-time events, CognitiveEngine access, new API endpoints.
+//! Memory Web Dashboard router, access guard, and on-demand lifecycle.
 
 pub mod events;
 pub mod handlers;
@@ -11,37 +6,35 @@ pub mod state;
 pub mod static_files;
 pub mod websocket;
 
-use axum::Router;
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use tokio::sync::{Mutex, oneshot};
 use tower::ServiceBuilder;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing::{info, warn};
+use vestige_core::Storage;
 
 use crate::cognitive::CognitiveEngine;
 use state::AppState;
-use vestige_core::Storage;
 
-/// Build the axum router with all dashboard routes
 pub fn build_router(
     storage: Arc<Storage>,
     cognitive: Option<Arc<Mutex<CognitiveEngine>>>,
     port: u16,
 ) -> (Router, AppState) {
-    let state = AppState::new(storage, cognitive);
-    build_router_inner(state, port)
+    build_guarded_router(AppState::new(storage, cognitive), AccessGuard::new(port))
 }
 
-/// Build the axum router sharing an external event broadcast channel.
 pub fn build_router_with_event_tx(
     storage: Arc<Storage>,
     cognitive: Option<Arc<Mutex<CognitiveEngine>>>,
@@ -49,91 +42,67 @@ pub fn build_router_with_event_tx(
     port: u16,
 ) -> (Router, AppState) {
     let state = AppState::with_event_tx(storage, cognitive, event_tx);
-    build_router_inner(state, port)
+    build_guarded_router(state, AccessGuard::new(port))
 }
 
-fn build_router_inner(state: AppState, port: u16) -> (Router, AppState) {
-    build_guarded_router(state, AccessGuard::new(port))
+fn static_header(name: HeaderName, val: &'static str) -> SetResponseHeaderLayer<HeaderValue> {
+    SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(val))
 }
 
 pub fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppState) {
     let port = guard.port;
-    let origins: Vec<axum::http::HeaderValue> = guard
+    let origins: Vec<HeaderValue> = guard
         .origins
         .iter()
-        .filter_map(|origin| origin.parse().ok())
+        .filter_map(|o| o.parse().ok())
         .collect();
 
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
-        .allow_methods([
-            axum::http::Method::GET,
-            axum::http::Method::POST,
-            axum::http::Method::DELETE,
-            axum::http::Method::OPTIONS,
-        ])
-        .allow_headers([
-            axum::http::header::CONTENT_TYPE,
-            axum::http::header::AUTHORIZATION,
-        ]);
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
-    // Security: restrict WebSocket connections to localhost only (prevents cross-site WS hijacking)
     let csp_value = format!(
-        "default-src 'self'; \
-         script-src 'self' 'unsafe-inline'; \
-         style-src 'self' 'unsafe-inline'; \
-         img-src 'self' blob: data:; \
-         connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}; \
-         font-src 'self' data:; \
-         frame-ancestors 'none'; \
-         base-uri 'self'; \
-         form-action 'self';"
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' blob: data:; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}; \
+         font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self';"
     );
     let csp = SetResponseHeaderLayer::overriding(
-        axum::http::header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_str(&csp_value).unwrap_or_else(|_| {
-            axum::http::HeaderValue::from_static("default-src 'self'; frame-ancestors 'none';")
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_str(&csp_value).unwrap_or_else(|_| {
+            HeaderValue::from_static("default-src 'self'; frame-ancestors 'none';")
         }),
     );
 
     // Additional security headers
-    let x_frame_options = SetResponseHeaderLayer::overriding(
-        axum::http::header::X_FRAME_OPTIONS,
-        axum::http::HeaderValue::from_static("DENY"),
+    let x_frame_options = static_header(axum::http::header::X_FRAME_OPTIONS, "DENY");
+    let x_content_type_options =
+        static_header(axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    let referrer_policy = static_header(
+        HeaderName::from_static("referrer-policy"),
+        "strict-origin-when-cross-origin",
     );
-    let x_content_type_options = SetResponseHeaderLayer::overriding(
-        axum::http::header::X_CONTENT_TYPE_OPTIONS,
-        axum::http::HeaderValue::from_static("nosniff"),
+    let coop = static_header(
+        HeaderName::from_static("cross-origin-opener-policy"),
+        "same-origin",
     );
-    let referrer_policy = SetResponseHeaderLayer::overriding(
-        axum::http::HeaderName::from_static("referrer-policy"),
-        axum::http::HeaderValue::from_static("strict-origin-when-cross-origin"),
+    let coep = static_header(
+        HeaderName::from_static("cross-origin-embedder-policy"),
+        "require-corp",
     );
-    let coop = SetResponseHeaderLayer::overriding(
-        axum::http::HeaderName::from_static("cross-origin-opener-policy"),
-        axum::http::HeaderValue::from_static("same-origin"),
+    let permissions_policy = static_header(
+        HeaderName::from_static("permissions-policy"),
+        "camera=(), microphone=(), geolocation=()",
     );
-    let coep = SetResponseHeaderLayer::overriding(
-        axum::http::HeaderName::from_static("cross-origin-embedder-policy"),
-        axum::http::HeaderValue::from_static("require-corp"),
-    );
-    let permissions_policy = SetResponseHeaderLayer::overriding(
-        axum::http::HeaderName::from_static("permissions-policy"),
-        axum::http::HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
-    );
-
     let router = Router::new()
-        // SvelteKit Dashboard v2.0 (embedded static build)
         .route("/dashboard", get(static_files::serve_dashboard_spa))
         .route("/dashboard/", get(static_files::serve_dashboard_spa))
         .route(
             "/dashboard/{*path}",
             get(static_files::serve_dashboard_asset),
         )
-        // Legacy embedded HTML (keep for backward compat)
         .route("/", get(handlers::serve_dashboard))
         .route("/graph", get(handlers::serve_graph))
-        // WebSocket for real-time events
         .route("/ws", get(websocket::ws_handler))
         // Observatory live Strata bootstrap, causal why-inspector + cryptographic log verification
         .route(
@@ -144,14 +113,12 @@ pub fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, App
         .route("/api/strata/verify", get(handlers::verify_strata_log))
         // Memory CRUD
         .route("/api/memories", get(handlers::list_memories))
-        .route("/api/memories/{id}", get(handlers::get_memory))
-        .route("/api/memories/{id}", delete(handlers::delete_memory))
+        .route(
+            "/api/memories/{id}",
+            get(handlers::get_memory).delete(handlers::delete_memory),
+        )
         .route("/api/memories/{id}/promote", post(handlers::promote_memory))
         .route("/api/memories/{id}/demote", post(handlers::demote_memory))
-        // v2.0.7: active-forgetting HTTP surface. `suppress` was MCP-only
-        // since v2.0.5 despite having full graph event handlers; this closes
-        // the gap so dashboard users can trigger inhibition without dropping
-        // to the MCP layer.
         .route(
             "/api/memories/{id}/suppress",
             post(handlers::suppress_memory),
@@ -160,17 +127,13 @@ pub fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, App
             "/api/memories/{id}/unsuppress",
             post(handlers::unsuppress_memory),
         )
-        // Search
+        .route("/api/memories/{id}/audit", get(handlers::get_memory_audit))
         .route("/api/search", get(handlers::search_memories))
-        // Stats & health
         .route("/api/stats", get(handlers::get_stats))
         .route("/api/health", get(handlers::health_check))
-        // Timeline
         .route("/api/timeline", get(handlers::get_timeline))
         .route("/api/changelog", get(handlers::get_changelog))
-        // Graph
         .route("/api/graph", get(handlers::get_graph))
-        // Cognitive operations (v2.0)
         .route("/api/dream", post(handlers::trigger_dream))
         .route("/api/explore", post(handlers::explore_connections))
         .route("/api/predict", post(handlers::predict_memories))
@@ -180,45 +143,22 @@ pub fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, App
             "/api/retention-distribution",
             get(handlers::retention_distribution),
         )
-        // Intentions (v2.0)
         .route("/api/intentions", get(handlers::list_intentions))
-        // Reasoning Theater (v2.0.8) — 8-stage cognitive pipeline surface.
-        // Wraps crate::tools::cross_reference::execute. Emits
-        // DeepReferenceCompleted so Graph3D can glide, pulse, and arc.
         .route("/api/deep_reference", post(handlers::deep_reference_query))
-        // Retroactive Salience Backfill — an explicit preview/promote surface
-        // whose output is always persisted as a receipt before it reaches 3D.
         .route("/api/backfill", post(handlers::backfill_query))
-        // Sanhedrin receipts: latest local hook verdict + appeal training.
         .route("/api/sanhedrin/latest", get(handlers::get_sanhedrin_latest))
         .route(
             "/api/sanhedrin/telemetry",
             get(handlers::get_sanhedrin_telemetry),
         )
         .route("/api/sanhedrin/appeal", post(handlers::appeal_sanhedrin))
-        // ============================================================
-        // AGENT BLACK BOX (v2.2) — replayable agent-run traces
-        // ============================================================
         .route("/api/traces", get(handlers::list_traces))
         .route("/api/traces/{run_id}", get(handlers::get_trace))
         .route("/api/traces/{run_id}/export", get(handlers::export_trace))
-        // ============================================================
-        // MEMORY RECEIPTS (v2.2) — the nutrition label for a retrieval
-        // ============================================================
         .route("/api/receipts", get(handlers::list_receipts))
         .route("/api/receipts/{receipt_id}", get(handlers::get_receipt))
-        // ============================================================
-        // OPERATOR STOPS — the Guard organ reads the gate's receipts
-        // ============================================================
         .route("/api/stops", get(handlers::list_stops))
-        // ============================================================
-        // TOOL BRIDGE — every MCP tool through the agent's own path
-        // ============================================================
         .route("/api/mcp/{tool}", post(handlers::call_tool))
-        // ============================================================
-        // MEMORY HYGIENE + INTELLIGENCE (live-wire) — duplicates,
-        // contradictions, cross-project patterns, per-memory audit
-        // ============================================================
         .route("/api/duplicates", get(handlers::list_duplicates))
         .route(
             "/api/duplicates/plan",
@@ -233,17 +173,11 @@ pub fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, App
             "/api/patterns/cross-project",
             get(handlers::get_cross_project_patterns),
         )
-        .route("/api/memories/{id}/audit", get(handlers::get_memory_audit))
-        // ============================================================
-        // MEMORY PRs (v2.2) — risk-gated brain-change review queue
-        // ============================================================
         .route("/api/memory-prs", get(handlers::list_memory_prs))
-        // Static `/mode` routes declared BEFORE the dynamic `/{id}` route (B7
-        // hygiene). axum 0.8/matchit already prioritizes static segments, but
-        // declaring them first makes the intent unambiguous and guards against
-        // a future router that doesn't.
-        .route("/api/memory-prs/mode", get(handlers::get_review_mode))
-        .route("/api/memory-prs/mode", post(handlers::set_review_mode))
+        .route(
+            "/api/memory-prs/mode",
+            get(handlers::get_review_mode).post(handlers::set_review_mode),
+        )
         .route("/api/memory-prs/{id}", get(handlers::get_memory_pr))
         .route(
             "/api/memory-prs/{id}/{action}",
@@ -269,60 +203,28 @@ pub fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, App
     (router, state)
 }
 
-// ============================================================================
-// ACCESS GUARD
-// ============================================================================
-
-/// Who may talk to the dashboard.
-///
-/// The listener binds 127.0.0.1 only, yet any web page open in the user's
-/// browser can still send it requests, and a DNS-rebound hostname can read
-/// the answers. CORS does not stop either: it only decides whether a page may
-/// read a response, and a POST with no body or a form body runs without
-/// asking. So every request must:
-///
-/// - name this dashboard in `Host` (127.0.0.1 or localhost, on its port),
-///   which a rebound hostname cannot;
-/// - carry no `Origin` but the dashboard's own;
-/// - not be a load from another site (`Sec-Fetch-Site`), except a top-level
-///   navigation to a page;
-/// - when it changes anything (any method but GET, HEAD and OPTIONS), come
-///   from the dashboard's own page (browsers always send `Origin` on those)
-///   or carry `Authorization: Bearer <token>`, the token the HTTP MCP
-///   transport takes (`VESTIGE_AUTH_TOKEN`, else the `auth_token` file).
 #[derive(Clone)]
 pub struct AccessGuard {
     port: u16,
-    /// Accepted `Host` values, lowercase.
     hosts: Arc<[String]>,
-    /// Accepted `Origin` values, lowercase.
     origins: Arc<[String]>,
-    /// The bearer token for callers that are not the dashboard's page.
-    /// Read (never created) the first time a request presents one, so a
-    /// request without `Authorization` never touches the token file.
     token: Arc<OnceLock<Option<String>>>,
 }
 
 impl AccessGuard {
     fn new(port: u16) -> Self {
         let mut names = vec![("127.0.0.1", port), ("localhost", port)];
-        // SvelteKit dev server (`vite dev` proxies /api and /ws here) — only
-        // in debug builds, like the CORS list before it.
         if cfg!(debug_assertions) {
             names.extend([("127.0.0.1", 5173), ("localhost", 5173)]);
         }
-        let mut hosts: Vec<String> = names
-            .iter()
-            .map(|(name, port)| format!("{name}:{port}"))
-            .collect();
+        let mut hosts: Vec<String> = names.iter().map(|(n, p)| format!("{n}:{p}")).collect();
         if port == 80 {
-            // A browser leaves the default port out of `Host`.
             hosts.extend(["127.0.0.1".to_string(), "localhost".to_string()]);
         }
-        let origins = names
+        let origins: Vec<String> = names
             .iter()
-            .map(|(name, port)| format!("http://{name}:{port}"))
-            .collect::<Vec<_>>();
+            .map(|(n, p)| format!("http://{n}:{p}"))
+            .collect();
         Self {
             port,
             hosts: hosts.into(),
@@ -346,15 +248,13 @@ impl AccessGuard {
     fn check(&self, method: &Method, headers: &HeaderMap) -> Result<(), Refusal> {
         let host = headers
             .get(header::HOST)
-            .and_then(|value| value.to_str().ok())
+            .and_then(|v| v.to_str().ok())
             .map(str::to_ascii_lowercase);
-        if !host.is_some_and(|host| self.hosts.contains(&host)) {
+        if !host.is_some_and(|h| self.hosts.contains(&h)) {
+            let port = self.port;
             return Err(Refusal::forbidden(
                 "forbidden_host",
-                format!(
-                    "this dashboard answers only to 127.0.0.1:{port} and localhost:{port}",
-                    port = self.port
-                ),
+                format!("this dashboard answers only to 127.0.0.1:{port} and localhost:{port}"),
             ));
         }
 
@@ -362,10 +262,7 @@ impl AccessGuard {
             None => None,
             Some(value) => {
                 let origin = value.to_str().map(str::to_ascii_lowercase);
-                if !origin
-                    .as_ref()
-                    .is_ok_and(|origin| self.origins.contains(origin))
-                {
+                if !origin.as_ref().is_ok_and(|o| self.origins.contains(o)) {
                     return Err(Refusal::forbidden(
                         "forbidden_origin",
                         "only the dashboard's own page may call this API".to_string(),
@@ -376,23 +273,18 @@ impl AccessGuard {
         };
 
         let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
-        let fetch_site = headers
-            .get("sec-fetch-site")
-            .and_then(|value| value.to_str().ok());
+        let fetch_site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
         if !safe && matches!(fetch_site, Some(fs) if fs != "same-origin" && fs != "none") {
             return Err(Refusal::forbidden(
                 "forbidden_cross_site",
                 "mutating requests with Sec-Fetch-Site must be same-origin".to_string(),
             ));
         }
-        if (matches!(fetch_site, Some("cross-site"))
-            || (matches!(fetch_site, Some("same-site")) && origin.is_none()))
+        if matches!(fetch_site, Some("cross-site"))
+            || (matches!(fetch_site, Some("same-site")) && origin.is_none())
         {
             let navigation = safe
-                && headers
-                    .get("sec-fetch-mode")
-                    .and_then(|value| value.to_str().ok())
-                    == Some("navigate");
+                && headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) == Some("navigate");
             if !navigation {
                 return Err(Refusal::forbidden(
                     "forbidden_cross_site",
@@ -405,8 +297,6 @@ impl AccessGuard {
         if safe || origin.is_some() {
             return Ok(());
         }
-        // No Origin on a write: not the dashboard's page (a browser always
-        // sends one), so a script, which needs the token.
         if !headers.contains_key(header::AUTHORIZATION) {
             return Err(Refusal {
                 status: StatusCode::UNAUTHORIZED,
@@ -433,8 +323,6 @@ impl AccessGuard {
     }
 }
 
-/// Why the guard turned a request away, as the JSON `{error, code}` body the
-/// dashboard's fetcher shows.
 struct Refusal {
     status: StatusCode,
     code: &'static str,
@@ -465,7 +353,6 @@ async fn guard_access(State(guard): State<AccessGuard>, request: Request, next: 
     match guard.check(request.method(), request.headers()) {
         Ok(()) => next.run(request).await,
         Err(refusal) => {
-            // debug, not warn: a hostile page can send these in a loop.
             tracing::debug!(
                 method = %request.method(),
                 path = request.uri().path(),
@@ -477,9 +364,7 @@ async fn guard_access(State(guard): State<AccessGuard>, request: Request, next: 
     }
 }
 
-/// The port this process's dashboard is serving on (0 until it binds), so
-/// links handed to agents point at the dashboard that is actually running.
-pub static SERVING_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+pub static SERVING_PORT: AtomicU16 = AtomicU16::new(0);
 
 /// Bind a non-blocking local UDP telemetry receiver (`127.0.0.1:0` or `VESTIGE_TELEMETRY_UDP`)
 /// and write the bound address to the active Strata data directory, `VESTIGE_DATA_DIR/.telemetry.udp`,
@@ -591,24 +476,20 @@ pub async fn start_dashboard(
     let (app, state) = build_router(storage, cognitive, port);
     spawn_telemetry_udp_listener(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-
-    info!("Dashboard starting at http://127.0.0.1:{}", port);
-
+    info!("Dashboard starting at http://127.0.0.1:{port}");
     if open_browser {
         let url = format!("http://127.0.0.1:{port}");
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
             let _ = open::that(&url);
         });
     }
-
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    SERVING_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+    SERVING_PORT.store(port, Ordering::Relaxed);
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-/// Start the dashboard as a background task (non-blocking — use in MCP server)
 pub async fn start_background(
     storage: Arc<Storage>,
     cognitive: Option<Arc<Mutex<CognitiveEngine>>>,
@@ -616,6 +497,27 @@ pub async fn start_background(
 ) -> Result<AppState, Box<dyn std::error::Error>> {
     let (app, state) = build_router(storage, cognitive, port);
     start_background_inner(app, state, port).await
+}
+
+pub async fn start_background_with_event_tx(
+    storage: Arc<Storage>,
+    cognitive: Option<Arc<Mutex<CognitiveEngine>>>,
+    event_tx: tokio::sync::broadcast::Sender<events::VestigeEvent>,
+    port: u16,
+) -> Result<AppState, Box<dyn std::error::Error>> {
+    let (app, state) = build_router_with_event_tx(storage, cognitive, event_tx, port);
+    start_background_inner(app, state, port).await
+}
+
+async fn start_background_inner(
+    app: Router,
+    state: AppState,
+    port: u16,
+) -> Result<AppState, Box<dyn std::error::Error>> {
+    serve_until_stopped(app, state.clone(), port)
+        .await
+        .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+    Ok(state)
 }
 
 /// This process's dashboard, started on demand: by `VESTIGE_DASHBOARD_ENABLED`
@@ -640,17 +542,12 @@ pub struct DashboardOnDemand {
     telemetry_state: AppState,
 }
 
-/// The dashboard this process serves right now.
 struct Serving {
     port: u16,
     state: AppState,
-    /// Resolves once the listener has closed after `state.stop()`.
     closed: oneshot::Receiver<()>,
-    /// This process asked for it itself: served until the process exits.
     pinned: bool,
-    /// `vestige dashboard` runs holding it open.
     leases: usize,
-    /// Tells a late lease release from one that belongs to this server.
     generation: u64,
 }
 
@@ -688,8 +585,6 @@ impl DashboardOnDemand {
         Ok(port)
     }
 
-    /// Serve the dashboard for as long as the returned lease lives. When it
-    /// already runs, the lease names its port, which may differ from `port`.
     pub async fn lease(&self, port: u16) -> Result<DashboardLease, String> {
         let mut running = self.running.lock().await;
         let serving = if let Some(serving) = running.as_mut() {
@@ -722,8 +617,6 @@ impl DashboardOnDemand {
             return;
         };
         serving.state.stop();
-        // Hold the lock until the port is free, so a lease that arrives now
-        // binds it again instead of finding it still taken.
         if tokio::time::timeout(Duration::from_secs(5), serving.closed)
             .await
             .is_err()
@@ -741,7 +634,7 @@ impl DashboardOnDemand {
 
     async fn start(&self, port: u16, pinned: bool) -> Result<Serving, String> {
         let serving_state = self.telemetry_state.fork_serving_generation();
-        let (app, state) = build_router_inner(serving_state, port);
+        let (app, state) = build_guarded_router(serving_state, AccessGuard::new(port));
         let closed = serve_until_stopped(app, state.clone(), port)
             .await
             .map_err(|err| format!("the dashboard could not bind 127.0.0.1:{port}: {err}"))?;
@@ -755,8 +648,6 @@ impl DashboardOnDemand {
         })
     }
 
-    /// For the attach endpoint: start (or find) the dashboard for one
-    /// `vestige dashboard` run, as a URL plus the lease that keeps it serving.
     pub fn starter(&self) -> crate::attach::DashboardStarter {
         let this = self.clone();
         Arc::new(move |port| {
@@ -772,20 +663,14 @@ impl DashboardOnDemand {
     }
 }
 
-/// Keeps a dashboard that [`DashboardOnDemand::lease`] started serving.
-/// Dropping it (or [`DashboardLease::release`]) gives the claim back; after
-/// the last one the dashboard stops, unless this process pinned it.
 pub struct DashboardLease {
     owner: DashboardOnDemand,
     generation: u64,
-    /// Where the dashboard answers.
     pub port: u16,
     released: bool,
 }
 
 impl DashboardLease {
-    /// Give the claim back and wait until the dashboard has stopped, when
-    /// this was the last one.
     pub async fn release(mut self) {
         self.released = true;
         self.owner.release(self.generation).await;
@@ -805,53 +690,24 @@ impl Drop for DashboardLease {
     }
 }
 
-/// Start the dashboard sharing an external event broadcast channel.
-pub async fn start_background_with_event_tx(
-    storage: Arc<Storage>,
-    cognitive: Option<Arc<Mutex<CognitiveEngine>>>,
-    event_tx: tokio::sync::broadcast::Sender<events::VestigeEvent>,
-    port: u16,
-) -> Result<AppState, Box<dyn std::error::Error>> {
-    let (app, state) = build_router_with_event_tx(storage, cognitive, event_tx, port);
-    start_background_inner(app, state, port).await
-}
-
-async fn start_background_inner(
-    app: Router,
-    state: AppState,
-    port: u16,
-) -> Result<AppState, Box<dyn std::error::Error>> {
-    serve_until_stopped(app, state.clone(), port)
-        .await
-        .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
-    Ok(state)
-}
-
-/// Bind 127.0.0.1:`port` and serve `app` in the background until
-/// `state.stop()`. The receiver resolves once the listener has closed.
 async fn serve_until_stopped(
     app: Router,
     state: AppState,
     port: u16,
 ) -> std::io::Result<oneshot::Receiver<()>> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
             warn!(
-                "Dashboard could not bind to port {}: {} (MCP server continues without dashboard)",
-                port, e
+                "Dashboard could not bind to port {port}: {e} (MCP server continues without dashboard)"
             );
             return Err(e);
         }
     };
 
-    SERVING_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
-    info!(
-        "Dashboard available at http://127.0.0.1:{} (WebSocket at ws://127.0.0.1:{}/ws)",
-        port, port
-    );
+    SERVING_PORT.store(port, Ordering::Relaxed);
+    info!("Dashboard available at http://127.0.0.1:{port} (WebSocket at ws://127.0.0.1:{port}/ws)");
 
     let (closed_tx, closed_rx) = oneshot::channel();
     spawn_telemetry_udp_listener(state.clone());
@@ -861,20 +717,17 @@ async fn serve_until_stopped(
     };
     tokio::spawn(async move {
         let stop = state.clone();
-        let served = axum::serve(listener, app)
+        if let Err(e) = axum::serve(listener, app)
             .with_graceful_shutdown(async move { stop.stopped().await })
-            .await;
-        if let Err(e) = served {
-            warn!("Dashboard server error: {}", e);
+            .await
+        {
+            warn!("Dashboard server error: {e}");
         }
         drop(state);
     });
-
     Ok(closed_rx)
 }
 
-/// A TCP listener that reports when it has closed, so a stopped dashboard's
-/// port is known to be free before anything binds it again.
 struct ClosingListener {
     inner: Option<tokio::net::TcpListener>,
     closed: Option<oneshot::Sender<()>>,
@@ -906,7 +759,6 @@ impl axum::serve::Listener for ClosingListener {
 
 impl Drop for ClosingListener {
     fn drop(&mut self) {
-        // Close the socket first, then report it closed.
         drop(self.inner.take());
         if let Some(closed) = self.closed.take() {
             let _ = closed.send(());

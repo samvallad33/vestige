@@ -1,13 +1,4 @@
-//! Closed-Class Deontic & First-Person Standing-Constraint Matcher for
-//! long-horizon Preference Following and Instruction Following.
-//!
-//! Grounded in:
-//! - Palmer (2001) Mood and Modality (deontic obligation/prohibition & bouletic preference),
-//! - Karttunen (1973, 1977) presupposition projection & question answer-set semantics.
-//!
-//! Slot-protection guarantee: standing constraints only fire when sharing high-IC content
-//! entities with the query (`shared_ic_q16 >= min_entity_ic_q16`) and are gated strictly
-//! to `eff_it.preference || eff_it.task_under_rules`, preventing unrelated slot theft.
+//! Closed-Class Deontic & First-Person Standing-Constraint Matcher for long-horizon Preference Following and Instruction Following.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,8 +39,7 @@ pub(in crate::retrieval) fn is_standing_constraint_utterance(tokens: &[&str]) ->
     false
 }
 
-/// Closed-class first-person habitual aspect detector (distinguishes standing habits/traits
-/// like `"I always run on Sundays"` or `"My routine usually..."` from one-off episodic events).
+/// Closed-class first-person habitual aspect detector (distinguishes standing habits/traits like `"I always run on Sundays"` or `"My routine usually..."` from one-off episodic events).
 /// hardcode-scan: closed-class (1SG pronouns, copula/auxiliaries, and habitual frequency adverbs only).
 pub(in crate::retrieval) fn is_habitual_first_person_utterance(tokens: &[&str]) -> bool {
     if tokens.len() < 3 {
@@ -65,27 +55,7 @@ pub(in crate::retrieval) fn is_habitual_first_person_utterance(tokens: &[&str]) 
     if !has_1sg {
         return false;
     }
-    let has_habit_adv = low.iter().any(|w| {
-        matches!(
-            w.as_str(),
-            "always"
-                | "usually"
-                | "often"
-                | "normally"
-                | "generally"
-                | "typically"
-                | "regularly"
-                | "every"
-                | "daily"
-                | "weekly"
-                | "monthly"
-                | "rarely"
-                | "seldom"
-                | "sometimes"
-                | "constantly"
-                | "never"
-        )
-    });
+    let has_habit_adv = low.iter().any(|w| in_closed_set_1(w.as_str()));
     if has_habit_adv {
         return true;
     }
@@ -93,12 +63,7 @@ pub(in crate::retrieval) fn is_habitual_first_person_utterance(tokens: &[&str]) 
         .any(|w| (w[0] == "used" && w[1] == "to") || (w[0] == "tend" && w[1] == "to"))
 }
 
-/// Score a candidate standing constraint turn `turn_entities` against query high-IC entities
-/// `query_hi_ic_q16` in `Q16.16`.
-///
-/// Returns `0` unless the constraint is active (not superseded), passes the closed-class
-/// deontic grammar check, and shares at least `min_shared_ic_q16` entity information content
-/// with the query (guaranteeing zero unrelated-slot theft).
+/// Score a candidate standing constraint turn `turn_entities` against query high-IC entities `query_hi_ic_q16` in `Q16.16`.
 pub(in crate::retrieval) fn score_standing_constraint_q16(
     is_deontic_constraint: bool,
     is_active: bool,
@@ -121,4 +86,22 @@ pub(in crate::retrieval) fn score_standing_constraint_q16(
         return 0;
     }
     (((shared_ic as u128) << 16) / (total_q_ic as u128)).min(Q16_ONE as u128) as u64
+}
+
+#[inline]
+fn in_closed_set_1(k: impl AsRef<str>) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "always", "daily", "every", "monthly", "never", "normally", "often", "rarely", "seldom",
+        "usually", "weekly",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &[
+        "constantly",
+        "generally",
+        "regularly",
+        "sometimes",
+        "typically",
+    ];
+    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }

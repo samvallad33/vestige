@@ -1,23 +1,4 @@
 //! CORGI Deontic Policy & Frame-QCL Preference Seating (`Q16.16`).
-//!
-//! Deterministic zero-vector, zero-LLM rule detachment, specificity arbitration,
-//! and conditional preference scoring over pinned offline lexicons:
-//! 1. Taxonomic `Subsumption-CORGI` antecedent network (Weitekamp, ACS 2025,
-//!    `arXiv:2511.13942`) with four high-precision typed bridge channels
-//!    (exact/morphological, WordNet 3.1 Lin-LCS + Heyting intrinsic IC,
-//!    Roget 1911 / ConceptNet 5.7 reciprocal / Wikidata CC0 containment,
-//!    and Dual-Witness WordNet gloss co-occurrence) joined by an injective
-//!    backward iterator over restrictor modifiers.
-//! 2. Kratzerian Modal-Base Gate & Input/Output Logic detachment (Makinson &
-//!    van der Torre 2000/2003; Kratzer 1986/1991), hard-gating non-formatting
-//!    rules (`K = 0`) on episodic factual queries.
-//! 3. Defeasible Deontic Logic (`DDL`) Concept Abduction (`H`), Concept
-//!    Contraction (`G`), and Poole Specificity arbitration (Di Noia et al.,
-//!    JAIR 2007, `arXiv:1110.2742`; Poole 1985; `arXiv:2609.15113`).
-//! 4. Frame-Semantic Role Alignment + Qualitative Choice Logic (`QCL`) /
-//!    CP-Net conditional parent dominance (`arXiv:2209.12777v2`,
-//!    `arXiv:1107.0023`), enforcing a hard target guard, 5% beneficiary cap,
-//!    and unrequested temporal-constraint penalty.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -162,9 +143,7 @@ pub(in crate::retrieval) struct FramePrefScore {
     pub(in crate::retrieval) score_pref_q16: i64,
 }
 
-// =========================================================================
 // CLOSED-CLASS MORPHOLOGY & INTRINSIC WORDNET INFORMATION CONTENT
-// =========================================================================
 
 // hardcode-scan: closed-class (English inflectional suffix stripping for lexicon lemma resolution)
 const MORPH_SUFFIXES: &[(&str, &str)] = &[
@@ -216,8 +195,7 @@ fn lemma_variants(word: &str) -> Vec<String> {
     out
 }
 
-/// Corpus-free intrinsic WordNet 3.1 Information Content from synset descendant count:
-/// `IC_int(c) = (1 - log2(h(c)) / log2(N_max)) * ONE` in `[0, ONE]`.
+/// Corpus-free intrinsic WordNet 3.1 Information Content from synset descendant count: `IC_int(c) = (1 - log2(h(c)) / log2(N_max)) * ONE` in `[0, ONE]`.
 #[inline]
 fn intrinsic_ic_from_desc(desc_count: u32) -> i64 {
     let max_log = log2_u64_q16(WN_MAX_NOUN_SYNSETS) as i64;
@@ -228,8 +206,7 @@ fn intrinsic_ic_from_desc(desc_count: u32) -> i64 {
     ONE.saturating_sub(qdiv(d_log, max_log)).clamp(0, ONE)
 }
 
-/// Corpus-free intrinsic IC of a surface word in `Q16.16`, derived purely from WordNet
-/// descendant counts (zero domain lists).
+/// Corpus-free intrinsic IC of a surface word in `Q16.16`, derived purely from WordNet descendant counts (zero domain lists).
 fn word_intrinsic_ic_q16(word: &str) -> i64 {
     for cand in lemma_variants(word) {
         let own = crate::wordnet::specific_ancestor_synsets(&cand, 0, u32::MAX);
@@ -297,9 +274,7 @@ fn exact_or_morph_alpha_q16(a: &str, b: &str) -> i64 {
     0
 }
 
-// =========================================================================
 // PRECOMPUTED PER-QUERY 4-CHANNEL LEXICON BRIDGE CACHE
-// =========================================================================
 
 struct QueryBridgeCache {
     q_words: Vec<String>,
@@ -614,8 +589,6 @@ impl QueryBridgeCache {
     }
 
     /// Channel 4: Dual-Witness WordNet Gloss Bridge.
-    /// Emits a grounded witness edge only when `>= 2` distinct query lemmas co-occur in
-    /// the slot's WordNet gloss or a shared synset gloss (preventing single-word gloss drift).
     fn dual_witness_gloss_q16(&self, slot: &str) -> (i64, u64) {
         if self.q_words.len() < 2 {
             return (0, 0);
@@ -691,9 +664,7 @@ impl QueryBridgeCache {
     }
 }
 
-// =========================================================================
 // ALGORITHM 2: KRATZERIAN MODAL-BASE GATE & I/O LOGIC DETACHMENT
-// =========================================================================
 
 /// Classify a query into its closed-class Kratzerian `QueryModalBase` and WH `AnswerFocus`.
 pub(in crate::retrieval) fn classify_query_modal_base(
@@ -730,26 +701,9 @@ pub(in crate::retrieval) fn classify_query_modal_base(
     ];
     let asks_clock_time = CLOCK_TIME_CUES.iter().any(|p| ql.contains(p));
 
-    // hardcode-scan: closed-class (calendar-date interrogative phrases)
-    const DATE_POINT_CUES: &[&str] = &[
-        "when was ",
-        "when were ",
-        "when did ",
-        "when is ",
-        "when are ",
-        "when will ",
-        "what date",
-        "which date",
-        "what day ",
-        "which day ",
-        "which month",
-        "which year",
-    ];
     let asks_calendar_date = !is_ordering_q
         && !asks_clock_time
-        && ((slots & WH_TIME) != 0
-            || eff_it.sniper_when
-            || DATE_POINT_CUES.iter().any(|p| ql.contains(p)));
+        && ((slots & WH_TIME) != 0 || eff_it.sniper_when || has_closed_cue_1(&ql));
 
     // hardcode-scan: closed-class (WordNet high-level taxonomic roots for monetary value)
     const MONEY_WN_ROOTS: &[&str] = &[
@@ -793,83 +747,17 @@ pub(in crate::retrieval) fn classify_query_modal_base(
     };
 
     // 3. Determine `QueryModalBase` via closed-class tense, WH, procedural, and choice markers.
-    // hardcode-scan: closed-class (past/perfect episodic lookup and factual WH auxiliaries)
-    const EPISODIC_CUES: &[&str] = &[
-        "did i ",
-        "did we ",
-        "did you ",
-        "have i ",
-        "have we ",
-        "had i ",
-        "was my ",
-        "were my ",
-        "was i ",
-        "were we ",
-        "what was ",
-        "what were ",
-        "what did ",
-        "where did ",
-        "where was ",
-        "where do i ",
-        "where am i ",
-        "who did ",
-        "who was ",
-        "who is ",
-        "remind me of ",
-        "what is my current",
-        "what's my current",
-        "what\u{2019}s my current",
-    ];
     let is_episodic_fact = is_ordering_q
         || asks_calendar_date
         || asks_clock_time
         || asks_how_many
         || eff_it.sniper_how_many
-        || EPISODIC_CUES.iter().any(|p| ql.contains(p));
+        || has_closed_cue_2(&ql);
 
-    // hardcode-scan: closed-class (procedural how-to and explanatory request leads)
-    const PROCEDURAL_CUES: &[&str] = &[
-        "how should i ",
-        "how do i ",
-        "how can i ",
-        "how would i ",
-        "how to ",
-        "explain ",
-        "can you explain",
-        "could you explain",
-        "walk me through",
-        "show me how",
-        "what is the best way",
-        "what's the best way",
-        "step by step",
-    ];
-    let is_procedural_howto = PROCEDURAL_CUES.iter().any(|p| ql.contains(p))
+    let is_procedural_howto = has_closed_cue_3(&ql)
         || (ql.starts_with("if i ") && (ql.contains(" how ") || ql.contains(", how")));
 
-    // hardcode-scan: closed-class (choice, advice, planning, and recommendation leads)
-    const CHOICE_PREF_CUES: &[&str] = &[
-        "suggest",
-        "recommend",
-        "good options",
-        "any options",
-        "any tips",
-        "any advice",
-        "any ideas",
-        "what should i pick",
-        "what should i choose",
-        "which should i",
-        "i'm planning ",
-        "i\u{2019}m planning ",
-        "i am planning ",
-        "i'm looking for ",
-        "i\u{2019}m looking for ",
-        "i am looking for ",
-        "would you suggest",
-        "would you recommend",
-    ];
-    let is_choice_pref = step14_is_rec_request(query)
-        || eff_it.preference
-        || CHOICE_PREF_CUES.iter().any(|p| ql.contains(p));
+    let is_choice_pref = step14_is_rec_request(query) || eff_it.preference || has_closed_cue_4(&ql);
 
     let modal = if is_episodic_fact {
         QueryModalBase::EpisodicFact
@@ -939,26 +827,6 @@ fn classify_rule_output_and_focus(rule_text: &str) -> (DeonticOutputType, Answer
     let act_toks = raw_tokens(&action);
     let full_low = rule_text.to_lowercase();
 
-    // hardcode-scan: closed-class (deontic formatting, verification, and citation action verbs)
-    const FORMAT_VERIFY_OPS: &[&str] = &[
-        "format",
-        "confirm",
-        "verify",
-        "reconfirm",
-        "check",
-        "display",
-        "write",
-        "cite",
-        "quote",
-        "round",
-        "convert",
-        "specify",
-        "label",
-        "prefix",
-        "append",
-        "capitalize",
-        "abbreviate",
-    ];
     // hardcode-scan: closed-class (deontic recommendation and selection action verbs)
     const REC_RULE_OPS: &[&str] = &[
         "recommend",
@@ -1034,9 +902,7 @@ fn classify_rule_output_and_focus(rule_text: &str) -> (DeonticOutputType, Answer
 
     let is_format_verify = has_iso_date
         || has_clock_fmt
-        || act_toks
-            .iter()
-            .any(|t| FORMAT_VERIFY_OPS.contains(&t.as_str()))
+        || act_toks.iter().any(|t| in_closed_toks_5(t.as_str()))
         || (act_mentions_date && !act_toks.iter().any(|t| REC_RULE_OPS.contains(&t.as_str())));
 
     let is_rec_rule = act_toks.iter().any(|t| REC_RULE_OPS.contains(&t.as_str()))
@@ -1126,12 +992,9 @@ fn kratzer_gate_q16(
     }
 }
 
-// =========================================================================
 // ALGORITHM 1 & 3: SUBSUMPTION-CORGI + DDL ABDUCTION/CONTRACTION/POOLE
-// =========================================================================
 
-/// Extract rule scope/condition slots and partition them into `restrictors` vs generic meta-heads
-/// purely via WordNet intrinsic IC, syntactic head-noun lineage, and closed-class framing checks.
+/// Extract rule scope/condition slots and partition them into `restrictors` vs generic meta-heads purely via WordNet intrinsic IC, syntactic head-noun lineage, and closed-class framing checks.
 fn extract_rule_slots(ix: &Index, rule: &StandingRule) -> (Vec<String>, Vec<bool>, Vec<i64>) {
     // hardcode-scan: closed-class (deontic imperative heads excluded from topic scope slots)
     const DEONTIC_HEADS: &[&str] = &[
@@ -1197,8 +1060,7 @@ fn extract_rule_slots(ix: &Index, rule: &StandingRule) -> (Vec<String>, Vec<bool
     (raw_slots, is_restrictor, ics)
 }
 
-/// Exact injective 1-to-1 backward iterator join maximizing `sum IC(s) * alpha(q, s)`
-/// over the compact per-rule grounded bipartite graph (plus dual-witness gloss binding).
+/// Exact injective 1-to-1 backward iterator join maximizing `sum IC(s) * alpha(q, s)` over the compact per-rule grounded bipartite graph (plus dual-witness gloss binding).
 fn corgi_injective_backward_join(
     slots: &[String],
     is_restrictor: &[bool],
@@ -1443,9 +1305,7 @@ fn score_standing_rule_with_cache(
     }
 }
 
-/// True when `r2` strictly defeats `r1` under Poole's Specificity Principle:
-/// `r2` subsumes all of `r1`'s grounded query evidence and covers an extra grounded restrictor
-/// with zero abduction (`H == 0`) and zero contraction (`G == 0`).
+/// True when `r2` strictly defeats `r1` under Poole's Specificity Principle: `r2` subsumes all of `r1`'s grounded query evidence and covers an extra grounded restrictor with zero abduction (`H == 0`) and zero contraction (`G == 0`).
 pub(in crate::retrieval) fn poole_strictly_defeats(
     r2: &CorgiRuleScore,
     r1: &CorgiRuleScore,
@@ -1459,16 +1319,11 @@ pub(in crate::retrieval) fn poole_strictly_defeats(
             || r2.grounded_q_mask.count_ones() > r1.grounded_q_mask.count_ones())
 }
 
-//  Score one standing rule against `(query, plan, eff_it)` with full `Subsumption-CORGI`,
-//  `I/O-Kratzer Gate`, and `DDL` Concept Abduction / Contraction in `Q16.16`.
+// Score one standing rule against `(query, plan, eff_it)` with full `Subsumption-CORGI`, `I/O-Kratzer Gate`, and `DDL` Concept Abduction / Contraction in `Q16.16`.
 
-// =========================================================================
 // ALGORITHM 4: FRAME-QCL + CP-NET CONDITIONAL PARENT DOMINANCE
-// =========================================================================
 
-/// Closed-class 4-slot Frame-Semantic parser (`FE_Action`, `FE_Target`, `FE_Eval`, `FE_Beneficiary`,
-/// plus `has_time_constraint`) driven purely by English preposition/syntactic boundaries and WordNet
-/// high-level animate/social-group lineage (zero open-class domain lists).
+/// Closed-class 4-slot Frame-Semantic parser (`FE_Action`, `FE_Target`, `FE_Eval`, `FE_Beneficiary`, plus `has_time_constraint`) driven purely by English preposition/syntactic boundaries and WordNet high-level animate/social-group lineage (zero open-class domain lists).
 pub(in crate::retrieval) fn extract_semantic_frame(text: &str) -> SemanticFrame {
     let low = text.to_lowercase();
     let sw = stopwords();
@@ -1484,23 +1339,6 @@ pub(in crate::retrieval) fn extract_semantic_frame(text: &str) -> SemanticFrame 
     const BEN_WN_ROOTS: &[&str] = &["person", "social_group", "relative", "kin", "organization"];
     // hardcode-scan: closed-class (WordNet high-level taxonomic roots for time periods and intervals)
     const TIME_WN_ROOTS: &[&str] = &["time_period", "time_unit", "clock_time", "period"];
-    // hardcode-scan: closed-class (closed-class preference and advice action verbs)
-    const PREF_ACTION_VERBS: &[&str] = &[
-        "prefer",
-        "suggest",
-        "recommend",
-        "choose",
-        "pick",
-        "avoid",
-        "plan",
-        "planning",
-        "schedule",
-        "scheduling",
-        "like",
-        "love",
-        "enjoy",
-        "want",
-    ];
     // hardcode-scan: closed-class (pre-nominal evaluative modifier cues and head nouns)
     const EVAL_HEADS: &[&str] = &[
         "option", "options", "idea", "ideas", "choice", "choices", "one", "ones",
@@ -1582,7 +1420,7 @@ pub(in crate::retrieval) fn extract_semantic_frame(text: &str) -> SemanticFrame 
             }
 
             // 3. Action slot (preference/advice verb or gerund directly following it).
-            if PREF_ACTION_VERBS.contains(&w) {
+            if in_closed_toks_6(w) {
                 act_tokens.insert(w.to_string());
                 if i + 1 < len {
                     let next = toks[i + 1].as_str();
@@ -1702,8 +1540,7 @@ fn best_slot_bridge_q16(
     best
 }
 
-/// Score a candidate preference frame `p_frame` against a query frame `q_frame` using
-/// Frame-QCL hard target guard + CP-Net conditional parent dominance in `Q16.16`.
+/// Score a candidate preference frame `p_frame` against a query frame `q_frame` using Frame-QCL hard target guard + CP-Net conditional parent dominance in `Q16.16`.
 pub(in crate::retrieval) fn score_preference_frame_qcl(
     q_frame: &SemanticFrame,
     p_frame: &SemanticFrame,
@@ -1744,9 +1581,7 @@ pub(in crate::retrieval) fn score_preference_frame_qcl(
     }
 }
 
-// =========================================================================
 // PUBLIC SEATING ENTRY POINT (`apply_corgi_deontic_seating`)
-// =========================================================================
 
 /// Compute the bitmask of the query's rarest exact non-stopword anchor (`star_bit`).
 fn rarest_query_group_bit(ix: &Index, plan: &QueryPlan) -> u64 {
@@ -1800,15 +1635,7 @@ fn demote_below_top5(list: &mut Vec<usize>, item: usize) {
     list.insert(ins, item);
 }
 
-/// Unified CORGI Deontic Policy & Frame-QCL Preference Seating pass for Stage 12:
-/// 1. Scrubs `K == 0` standing-rule hijacks out of Top-5 on `EpisodicFact` queries
-///    while strictly protecting a factual Slot-0 turn carrying the query's rare anchor (`star_bit`).
-/// 2. Arbitrates active standing rules by `Subsumption-CORGI` + `DDL` + Poole Specificity,
-///    seating winners strictly inside their Deontic Slot Quarantine (Slot 4 on `EpisodicFact`
-///    with `K == ONE`, Slots 3..=4 on `ProceduralHowTo`).
-/// 3. Reranks user preferences on `ChoicePref` / `preference` queries via `Frame-QCL` + CP-Net
-///    parent dominance (capping beneficiary at 5%, enforcing Hard Target Guard, and penalizing
-///    unrequested temporal constraints).
+/// Unified CORGI Deontic Policy & Frame-QCL Preference Seating pass for Stage 12: 1. Scrubs `K == 0` standing-rule hijacks out of Top-5 on `EpisodicFact` queries while strictly protecting a factual Slot-0 turn carrying the query's rare anchor (`star_bit`).
 pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
     if ctx.has_named_speakers_eff
         || ctx.is_monologue_corpus
@@ -1837,9 +1664,7 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
                     || (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & star_bit) != 0)
         });
 
-    // -------------------------------------------------------------------------
     // PHASE 1 & 2: I/O-KRATZER HIJACK SCRUBBING + DDL/POOLE RULE SEATING
-    // -------------------------------------------------------------------------
     if !ix.standing_rules.is_empty() {
         let extra_focus: &[&str] = match q_focus {
             AnswerFocus::DatePoint => &["date", "calendar"],
@@ -1860,8 +1685,7 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
             scored_rules.push((ri, sc));
         }
 
-        // Phase 1: Scrub `K == 0` standing rules out of Top-5 on `EpisodicFact`,
-        // preserving condition-matched rules and `task_under_rules` queries.
+        // Phase 1: Scrub `K == 0` standing rules out of Top-5 on `EpisodicFact`, preserving condition-matched rules and `task_under_rules` queries.
         if modal == QueryModalBase::EpisodicFact && !ctx.eff_it.task_under_rules {
             let top5_rules_to_scrub: Vec<usize> = ctx
                 .final_turn_indices
@@ -1973,8 +1797,7 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
                 }
             }
             QueryModalBase::ChoicePref => {
-                // Quarantine choice-applicable rules to Slot 4 only on non-preference queries so
-                // calibrated `preference_following` Top-5 turns are never evicted.
+                // Quarantine choice-applicable rules to Slot 4 only on non-preference queries so calibrated `preference_following` Top-5 turns are never evicted.
                 if !ctx.pref_on
                     && !ctx.eff_it.preference
                     && let Some(&(ri, sc, false)) = eligible.first()
@@ -1990,9 +1813,7 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
         }
     }
 
-    // -------------------------------------------------------------------------
     // PHASE 3: FRAME-QCL + CP-NET PREFERENCE RERANKING
-    // -------------------------------------------------------------------------
     let run_pref_qcl =
         (modal == QueryModalBase::ChoicePref || ctx.pref_on || ctx.eff_it.preference)
             && modal != QueryModalBase::EpisodicFact
@@ -2081,8 +1902,7 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
 
     let (best_ti, _best_sc) = passing_prefs[0];
     let best_si = ix.turns[best_ti].session;
-    // Protect calibrated declarative user turns at Slots 0..=3; only take Slot 0 when incumbent
-    // is an assistant turn, question, backchannel, or stray standing rule, else co-seat at Slot 4.
+    // Protect calibrated declarative user turns at Slots 0..=3; only take Slot 0 when incumbent is an assistant turn, question, backchannel, or stray standing rule, else co-seat at Slot 4.
     let slot0_yields = ctx.final_turn_indices.first().is_none_or(|&t0| {
         if t0 == best_ti {
             return true;
@@ -2118,4 +1938,120 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
         }
     }
     let _ = pref_scores;
+}
+
+#[inline]
+fn has_closed_cue_1(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["when is "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "when was ",
+        "when were ",
+        "when did ",
+        "when are ",
+        "when will ",
+        "what date",
+        "which date",
+        "what day ",
+        "which day ",
+        "which month",
+        "which year",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_cue_2(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &[
+        "did i ", "did we ", "did you ", "have i ", "have we ", "had i ", "was my ", "were my ",
+        "was i ", "were we ", "who did ", "who was ", "who is ",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "what was ",
+        "what were ",
+        "what did ",
+        "where did ",
+        "where was ",
+        "where do i ",
+        "where am i ",
+        "remind me of ",
+        "what is my current",
+        "what's my current",
+        "what\u{2019}s my current",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_cue_3(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["how to ", "explain "];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "how should i ",
+        "how do i ",
+        "how can i ",
+        "how would i ",
+        "can you explain",
+        "could you explain",
+        "walk me through",
+        "show me how",
+        "what is the best way",
+        "what's the best way",
+        "step by step",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn has_closed_cue_4(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const S: &[&str] = &["suggest", "any tips"];
+    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
+    const L: &[&str] = &[
+        "recommend",
+        "good options",
+        "any options",
+        "any advice",
+        "any ideas",
+        "what should i pick",
+        "what should i choose",
+        "which should i",
+        "i'm planning ",
+        "i\u{2019}m planning ",
+        "i am planning ",
+        "i'm looking for ",
+        "i\u{2019}m looking for ",
+        "i am looking for ",
+        "would you suggest",
+        "would you recommend",
+    ];
+    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
+}
+
+#[inline]
+fn in_closed_toks_5(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "append", "check", "cite", "confirm", "convert", "display", "format", "label", "prefix",
+        "quote", "round", "specify", "verify", "write",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["abbreviate", "capitalize", "reconfirm"];
+    S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
+}
+
+#[inline]
+fn in_closed_toks_6(s: &str) -> bool {
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const S: &[&str] = &[
+        "avoid", "choose", "enjoy", "like", "love", "pick", "plan", "planning", "prefer",
+        "schedule", "suggest", "want",
+    ];
+    // hardcode-scan: closed-class (closed-class grammatical tokens)
+    const L: &[&str] = &["recommend", "scheduling"];
+    S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
 }

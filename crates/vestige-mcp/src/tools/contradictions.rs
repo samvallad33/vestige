@@ -1,18 +1,15 @@
-//! First-class contradiction surface.
-//!
-//! On Strata, a contradiction is a recorded tension edge (`corrects`,
-//! `supersedes`, `contradicts`, `closed_by`). A `topic` narrows that scan to
-//! an exact handle or an exact token. Pair text is never compared.
+//! First-class contradiction surface over recorded Strata tension edges.
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use vestige_core::{DEFAULT_MEMORY_SCOPE, Storage};
+use vestige_core::{DEFAULT_MEMORY_SCOPE, KnowledgeNode, Storage};
 
 pub fn schema() -> Value {
-    serde_json::json!({
+    json!({
         "type": "object",
         "properties": {
             "topic": {
@@ -37,10 +34,7 @@ pub fn schema() -> Value {
                 "maximum": 200,
                 "default": 50
             },
-            "scope": {
-                "type": "string",
-                "description": "Memory namespace. Defaults to 'user'."
-            },
+            "scope": { "type": "string", "description": "Memory namespace. Defaults to 'user'." },
             "includeCrossScope": {
                 "type": "boolean",
                 "description": "Inspect all namespaces only when explicitly true.",
@@ -50,7 +44,7 @@ pub fn schema() -> Value {
     })
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContradictionArgs {
     topic: Option<String>,
@@ -76,6 +70,15 @@ const SUPPORTED_FIELDS: &[&str] = &[
     "runId",
     "run_id",
 ];
+
+const TENSION_EDGES: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
+
+const STRATA_TOPIC_REQUIRED: &str = concat!(
+    "similarity_disabled: recall(mode=\"contradictions\"): ",
+    "Unscoped contradiction scan requires pairwise similarity; ",
+    "pass an exact handle (memory id or exact tag) in topic ",
+    "to inspect recorded tension edges"
+);
 
 fn validate_envelope(value: &Value) -> Result<(), String> {
     let object = value
@@ -111,7 +114,9 @@ fn parse_scope(args: &ContradictionArgs) -> Result<(String, bool), String> {
     Ok((scope, args.include_cross_scope.unwrap_or(false)))
 }
 
-const TENSION_EDGES: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
+fn node_trust(n: &KnowledgeNode) -> f64 {
+    super::cross_reference::compute_trust(n.retention_strength, n.stability, n.reps, n.lapses)
+}
 
 #[allow(
     clippy::unused_async,
@@ -123,183 +128,151 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             validate_envelope(&value)?;
             serde_json::from_value(value).map_err(|e| format!("Invalid arguments: {e}"))?
         }
-        None => ContradictionArgs {
-            topic: None,
-            since: None,
-            min_trust: None,
-            limit: None,
-            scope: None,
-            include_cross_scope: None,
-        },
+        None => ContradictionArgs::default(),
     };
 
     let (scope, cross_scope) = parse_scope(&args)?;
-    let since_dt = match args.since.as_deref() {
-        Some(raw) => Some(
+    let since_dt = args
+        .since
+        .as_deref()
+        .map(|raw| {
             DateTime::parse_from_rfc3339(raw)
-                .map_err(|e| format!("Invalid since timestamp: {e}"))?
-                .with_timezone(&Utc),
-        ),
-        None => None,
-    };
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|e| format!("Invalid since timestamp: {e}"))
+        })
+        .transpose()?;
 
-    if crate::strata_memory::is_strata_backend(storage.as_ref()) {
-        // On Strata a contradiction is a recorded tension edge. Topic is
-        // required: an omitted or unresolved handle would be an unscoped
-        // pairwise scan, which this log does not do.
-        const STRATA_TOPIC_REQUIRED: &str = concat!(
-            "similarity_disabled: recall(mode=\"contradictions\"): ",
-            "Unscoped contradiction scan requires pairwise similarity; ",
-            "pass an exact handle (memory id or exact tag) in topic ",
-            "to inspect recorded tension edges"
+    if !crate::strata_memory::is_strata_backend(storage.as_ref()) {
+        return Err(
+            "similarity_disabled: contradictions are not a recorded edge; embeddings, cosine, BM25, FTS, Jaccard, and keyword or name matching are not Strata operations"
+                .into(),
         );
-        let Some(t) = args
-            .topic
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        else {
-            return Err(STRATA_TOPIC_REQUIRED.into());
-        };
-        let resolved = storage.resolve_handle(t);
-        if resolved.ids.is_empty() {
-            return Err(STRATA_TOPIC_REQUIRED.into());
+    }
+
+    let topic = args
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| STRATA_TOPIC_REQUIRED.to_string())?;
+    let resolved = storage.resolve_handle(topic);
+    if resolved.ids.is_empty() {
+        return Err(STRATA_TOPIC_REQUIRED.into());
+    }
+    let tf: HashSet<String> = resolved.ids.into_iter().collect();
+    let retired = storage.superseded_node_ids().map_err(|e| e.to_string())?;
+    let min_trust = args.min_trust.unwrap_or(0.0).clamp(0.0, 1.0);
+    let max_pairs = usize::try_from(args.limit.unwrap_or(50).clamp(2, 200)).unwrap_or(50);
+
+    let mut edges: Vec<_> = storage
+        .get_all_connections()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|e| TENSION_EDGES.contains(&e.link_type.as_str()) && e.source_id != e.target_id)
+        .collect();
+    edges.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+
+    let mut seen = HashSet::new();
+    let mut pairs = Vec::new();
+    let mut supersessions = Vec::new();
+    for edge in edges {
+        if pairs.len() + supersessions.len() >= max_pairs {
+            break;
         }
-        let tf: std::collections::HashSet<String> = resolved.ids.into_iter().collect();
-
-        let retired = storage.superseded_node_ids().map_err(|e| e.to_string())?;
-        let min_trust = args.min_trust.unwrap_or(0.0).clamp(0.0, 1.0);
-        let max_pairs = usize::try_from(args.limit.unwrap_or(50).clamp(2, 200)).unwrap_or(50);
-
-        let mut edges: Vec<_> = storage
-            .get_all_connections()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|e| TENSION_EDGES.contains(&e.link_type.as_str()) && e.source_id != e.target_id)
-            .collect();
-        edges.sort_by_key(|e| std::cmp::Reverse(e.created_at));
-
-        let mut seen = std::collections::HashSet::new();
-        let mut pairs = Vec::new();
-        let mut supersessions = Vec::new();
-        for edge in edges {
-            if pairs.len() + supersessions.len() >= max_pairs {
-                break;
-            }
-            if !tf.contains(&edge.source_id) && !tf.contains(&edge.target_id) {
-                continue;
-            }
-            // Orthogonal separation: `supersedes` edges replace their target (so target is
-            // in `retired` by definition). Never self-cancel `supersedes`; report them under
-            // `supersessions` with HeadFull + DeltaPointer metadata, while keeping `contradictions`
-            // strictly for active, non-superseded intervals with overlapping valid time!
-            let is_supersedes = edge.link_type == "supersedes";
-            if !is_supersedes
-                && (retired.contains(&edge.source_id) || retired.contains(&edge.target_id))
-            {
-                continue;
-            }
-            if !cross_scope {
-                let s_ok = storage
-                    .node_is_in_scope(&edge.source_id, &scope)
-                    .unwrap_or(false);
-                let t_ok = storage
+        if !tf.contains(&edge.source_id) && !tf.contains(&edge.target_id) {
+            continue;
+        }
+        // Orthogonal separation: `supersedes` edges replace their target (so target is
+        // in `retired` by definition). Never self-cancel `supersedes`; report them under
+        // `supersessions` while keeping `contradictions` strictly for active overlapping intervals.
+        let is_supersedes = edge.link_type == "supersedes";
+        if !is_supersedes
+            && (retired.contains(&edge.source_id) || retired.contains(&edge.target_id))
+        {
+            continue;
+        }
+        if !cross_scope
+            && (!storage
+                .node_is_in_scope(&edge.source_id, &scope)
+                .unwrap_or(false)
+                || !storage
                     .node_is_in_scope(&edge.target_id, &scope)
-                    .unwrap_or(false);
-                if !s_ok || !t_ok {
-                    continue;
-                }
-            }
-            let Some(source) = storage
+                    .unwrap_or(false))
+        {
+            continue;
+        }
+        let (Some(source), Some(target)) = (
+            storage
                 .get_node(&edge.source_id)
-                .map_err(|e| e.to_string())?
-            else {
-                continue;
-            };
-            let Some(target) = storage
+                .map_err(|e| e.to_string())?,
+            storage
                 .get_node(&edge.target_id)
-                .map_err(|e| e.to_string())?
-            else {
-                continue;
-            };
-            if let Some(since) = since_dt
-                && source.updated_at < since
-                && target.updated_at < since
-                && edge.created_at < since
-            {
-                continue;
-            }
-            let trust_src = super::cross_reference::compute_trust(
-                source.retention_strength,
-                source.stability,
-                source.reps,
-                source.lapses,
-            );
-            let trust_tgt = super::cross_reference::compute_trust(
-                target.retention_strength,
-                target.stability,
-                target.reps,
-                target.lapses,
-            );
-            if trust_src < min_trust || trust_tgt < min_trust {
-                continue;
-            }
-            if !seen.insert((
+                .map_err(|e| e.to_string())?,
+        ) else {
+            continue;
+        };
+        if let Some(since) = since_dt
+            && source.updated_at < since
+            && target.updated_at < since
+            && edge.created_at < since
+        {
+            continue;
+        }
+        let (trust_src, trust_tgt) = (node_trust(&source), node_trust(&target));
+        if trust_src < min_trust
+            || trust_tgt < min_trust
+            || !seen.insert((
                 edge.source_id.clone(),
                 edge.target_id.clone(),
                 edge.link_type.clone(),
-            )) {
-                continue;
-            }
-            if is_supersedes {
-                supersessions.push(serde_json::json!({
-                    "head_id": source.id,
-                    "head_preview": source.content.chars().take(200).collect::<String>(),
-                    "superseded_id": target.id,
-                    "replaced_at": edge.created_at.to_rfc3339(),
-                    "relation": "supersedes",
-                    "tension_kind": "supersedes",
-                }));
-                continue;
-            }
-            let (a, ta, b, tb) = if source.created_at <= target.created_at {
-                (&source, trust_src, &target, trust_tgt)
-            } else {
-                (&target, trust_tgt, &source, trust_src)
-            };
-            pairs.push(serde_json::json!({
-                "memory_a_id": a.id,
-                "memory_b_id": b.id,
-                "memory_a_preview": a.content.chars().take(200).collect::<String>(),
-                "memory_b_preview": b.content.chars().take(200).collect::<String>(),
-                "memory_a_type": a.node_type,
-                "memory_b_type": b.node_type,
-                "memory_a_created": a.created_at.to_rfc3339(),
-                "memory_b_created": b.created_at.to_rfc3339(),
-                "memory_a_tags": a.tags,
-                "memory_b_tags": b.tags,
-                "trust_a": (ta * 100.0).round() / 100.0,
-                "trust_b": (tb * 100.0).round() / 100.0,
-                "strength": edge.strength.clamp(0.0, 1.0),
-                "relation": edge.link_type,
-                "tension_kind": "contradicts",
-                "source_id": edge.source_id,
-                "target_id": edge.target_id,
-                "recorded_at": edge.created_at.to_rfc3339(),
-            }));
+            ))
+        {
+            continue;
         }
-
-        return Ok(serde_json::json!({
-            "contradictions": pairs,
-            "supersessions": supersessions,
-            "total": pairs.len(),
-            "supersessions_total": supersessions.len(),
-            "scope": if cross_scope { "all" } else { scope.as_str() },
-            "source": "recorded_tension_edges",
+        if is_supersedes {
+            supersessions.push(json!({
+                "head_id": source.id,
+                "head_preview": source.content.chars().take(200).collect::<String>(),
+                "superseded_id": target.id,
+                "replaced_at": edge.created_at.to_rfc3339(),
+                "relation": "supersedes",
+                "tension_kind": "supersedes",
+            }));
+            continue;
+        }
+        let (a, ta, b, tb) = if source.created_at <= target.created_at {
+            (&source, trust_src, &target, trust_tgt)
+        } else {
+            (&target, trust_tgt, &source, trust_src)
+        };
+        pairs.push(json!({
+            "memory_a_id": a.id,
+            "memory_b_id": b.id,
+            "memory_a_preview": a.content.chars().take(200).collect::<String>(),
+            "memory_b_preview": b.content.chars().take(200).collect::<String>(),
+            "memory_a_type": a.node_type,
+            "memory_b_type": b.node_type,
+            "memory_a_created": a.created_at.to_rfc3339(),
+            "memory_b_created": b.created_at.to_rfc3339(),
+            "memory_a_tags": a.tags,
+            "memory_b_tags": b.tags,
+            "trust_a": (ta * 100.0).round() / 100.0,
+            "trust_b": (tb * 100.0).round() / 100.0,
+            "strength": edge.strength.clamp(0.0, 1.0),
+            "relation": edge.link_type,
+            "tension_kind": "contradicts",
+            "source_id": edge.source_id,
+            "target_id": edge.target_id,
+            "recorded_at": edge.created_at.to_rfc3339(),
         }));
     }
 
-    Err(
-        "similarity_disabled: contradictions are not a recorded edge; embeddings, cosine, BM25, FTS, Jaccard, and keyword or name matching are not Strata operations".into(),
-    )
+    Ok(json!({
+        "contradictions": pairs,
+        "supersessions": supersessions,
+        "total": pairs.len(),
+        "supersessions_total": supersessions.len(),
+        "scope": if cross_scope { "all" } else { scope.as_str() },
+        "source": "recorded_tension_edges",
+    }))
 }

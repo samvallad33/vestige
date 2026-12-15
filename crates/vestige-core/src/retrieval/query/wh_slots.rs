@@ -19,9 +19,7 @@ pub(in crate::retrieval) fn wh_slots(query: &str) -> u8 {
     let mut slots = 0u8;
     let has = |w: &str| tokens.iter().any(|t| t == w);
     let phrase = |a: &str, b: &str| tokens.windows(2).any(|p| p[0] == a && p[1] == b);
-    // "when" is interrogative only before a closed-class auxiliary ("when did"),
-    // not before a lexical verb ("when building"). Auxiliaries are the same
-    // function words already in STOPWORDS.
+    // "when" is interrogative only before a closed-class auxiliary ("when did"), not before a lexical verb ("when building").
     let when_interrogative = tokens.windows(2).any(|p| {
         p[0] == "when"
             && matches!(

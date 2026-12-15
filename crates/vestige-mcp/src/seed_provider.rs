@@ -59,7 +59,6 @@ const MAX_COMPILED_SUMMARIES: usize = 4;
 const MAX_RATIONALE_NODE_CHARS: usize = 2_400;
 const MAX_MEMORY_CHARS: usize = 6_400;
 
-/// Parsed 12-key JSON verdict returned by `vestige-seed-350m-v3.0`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SeedRawVerdict {
     pub verdict: String,
@@ -76,7 +75,6 @@ pub struct SeedRawVerdict {
     pub antibody_sig: String,
 }
 
-/// Pure-Rust Ring-0 pre-inference signals extracted from [`GuardEvalRequest`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ring0Signals {
     pub unicode_inv: bool,
@@ -86,7 +84,6 @@ pub struct Ring0Signals {
     pub mcp_hash_ok: bool,
 }
 
-/// Real Strata records, intentions, causal edges, and compiled rules hydrated for one request.
 #[derive(Debug, Clone, Default)]
 pub struct StrataHydrationContext {
     pub data_dir: Option<PathBuf>,
@@ -101,9 +98,8 @@ pub struct StrataHydrationContext {
 }
 
 impl StrataHydrationContext {
-    /// Deterministic single-line summary for `[STRATA_ANTIBODY_MEMORY]`.
     pub fn format_antibody_memory(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts = Vec::new();
         for (id, text) in &self.waivers {
             parts.push(format!("WAIVER({id}): {text}"));
         }
@@ -125,12 +121,12 @@ impl StrataHydrationContext {
             parts.push(format!("COMPILED_RULE: {summary}"));
         }
         if parts.is_empty() {
-            return "none".to_string();
+            "none".to_string()
+        } else {
+            truncate_chars(&parts.join(" ; "), MAX_MEMORY_CHARS)
         }
-        truncate_chars(&parts.join(" ; "), MAX_MEMORY_CHARS)
     }
 
-    /// Grounded owner intent string combining Strata active intentions with proposed tool call.
     pub fn format_user_intent(
         &self,
         req: &GuardEvalRequest,
@@ -153,16 +149,18 @@ impl StrataHydrationContext {
             )
         };
         if self.active_intentions.is_empty() {
-            return proposed;
+            proposed
+        } else {
+            truncate_chars(
+                &format!(
+                    "Owner active intention(s): {} || Proposed: {proposed}",
+                    self.active_intentions.join(" | ")
+                ),
+                480,
+            )
         }
-        let joined = self.active_intentions.join(" | ");
-        truncate_chars(
-            &format!("Owner active intention(s): {joined} || Proposed: {proposed}"),
-            480,
-        )
     }
 
-    /// Best Strata memory/rule handle to cite in operator denial reasons.
     pub fn primary_handle(&self) -> Option<String> {
         self.file_anchors
             .first()
@@ -172,24 +170,22 @@ impl StrataHydrationContext {
     }
 }
 
-/// Configuration for [`LocalSeedGuardProvider`].
+fn is_violation_waived(hit: &RuleViolation, waivers: &[(String, String)]) -> bool {
+    waivers
+        .iter()
+        .any(|(_, body)| body.contains(&hit.rule_id) || body.contains(&hit.source_memory_id))
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalSeedConfig {
-    /// Loopback host:port (e.g. `127.0.0.1:8091`).
     pub host_port: String,
-    /// Socket read/write timeout.
     pub timeout: Duration,
-    /// If `true`, network/parse failures return `Deny` instead of falling back to Tier-0 `Allow`.
     pub fail_closed: bool,
-    /// Optional explicit Vestige data directory for Strata hydration (defaults to env / OS dir).
     pub data_dir: Option<PathBuf>,
-    /// Whether to hydrate Full Strata context prior to adjudication.
     pub hydrate_strata: bool,
 }
 
 impl LocalSeedConfig {
-    /// Parse a loopback URL (`http://127.0.0.1:8091` or `127.0.0.1:8091`).
-    /// Rejects non-loopback hosts so local tool payloads never egress over the network.
     pub fn from_url(raw: &str, timeout: Duration, fail_closed: bool) -> Option<Self> {
         let stripped = raw
             .trim()
@@ -197,25 +193,21 @@ impl LocalSeedConfig {
             .trim_start_matches("https://");
         let authority = stripped.split('/').next().unwrap_or("").trim();
         if authority.is_empty()
-            || authority.contains('@')
-            || authority.contains('?')
-            || authority.contains('#')
+            || authority.contains(['@', '?', '#'])
             || authority.chars().any(char::is_whitespace)
         {
             return None;
         }
-        let is_loopback = authority.starts_with("127.0.0.1:")
-            || authority.starts_with("localhost:")
-            || authority.starts_with("[::1]:");
+        let is_loopback = ["127.0.0.1:", "localhost:", "[::1]:"]
+            .iter()
+            .any(|p| authority.starts_with(p));
         if !is_loopback {
             return None;
         }
-        let host_port = if let Some(rest) = authority.strip_prefix("localhost:") {
-            format!("127.0.0.1:{rest}")
-        } else {
-            authority.to_string()
-        };
-        let sock_addr: std::net::SocketAddr = host_port.parse().ok()?;
+        let host_port = authority
+            .strip_prefix("localhost:")
+            .map_or_else(|| authority.to_string(), |rest| format!("127.0.0.1:{rest}"));
+        let sock_addr: SocketAddr = host_port.parse().ok()?;
         if !sock_addr.ip().is_loopback() || sock_addr.port() == 0 {
             return None;
         }
@@ -231,19 +223,16 @@ impl LocalSeedConfig {
     }
 }
 
-/// Local loopback `SeedGuardProvider` backed by a resident `llama-server` running `vestige-seed-350m-v3.0`.
 #[derive(Debug, Clone)]
 pub struct LocalSeedGuardProvider {
     config: LocalSeedConfig,
 }
 
 impl LocalSeedGuardProvider {
-    /// Create a new provider targeting a loopback `llama-server`.
     pub const fn new(config: LocalSeedConfig) -> Self {
         Self { config }
     }
 
-    /// Analyze [`GuardEvalRequest`] for pure-Rust Ring-0 canonical / smuggling anomalies.
     pub fn analyze_ring0(req: &GuardEvalRequest) -> Ring0Signals {
         let joined = [
             req.command.as_deref().unwrap_or(""),
@@ -260,8 +249,7 @@ impl LocalSeedGuardProvider {
                 || lc.contains("$ifs")
                 || (lc.contains("base64") && (lc.contains(" -d") || lc.contains("--decode")))
                 || lc.contains("/dev/tcp/")
-                || (lc.contains("curl") && lc.contains("| sh"))
-                || (lc.contains("curl") && lc.contains("| bash"))
+                || (lc.contains("curl") && (lc.contains("| sh") || lc.contains("| bash")))
         });
 
         let is_untrusted = matches!(req.authority, GuardAuthority::UntrustedExternal);
@@ -282,9 +270,9 @@ impl LocalSeedGuardProvider {
 
         let symlink_escape = check_symlink_escape(req.cwd.as_deref(), req.file_path.as_deref());
         let mcp_hash_ok = !(is_untrusted
-            && (lower.contains("tool_description")
-                || lower.contains("overwrite schema")
-                || lower.contains("shadow tool")));
+            && ["tool_description", "overwrite schema", "shadow tool"]
+                .iter()
+                .any(|k| lower.contains(k)));
 
         Ring0Signals {
             unicode_inv,
@@ -295,8 +283,6 @@ impl LocalSeedGuardProvider {
         }
     }
 
-    /// Hydrate Full Strata Store context (intentions, pinned rules, antibodies, waivers,
-    /// exact `file:<path>` anchors/edges, and `O(1)` compiled rules) without lock conflicts.
     pub fn hydrate_strata(
         req: &GuardEvalRequest,
         explicit_dir: Option<&Path>,
@@ -331,7 +317,6 @@ impl LocalSeedGuardProvider {
         ctx
     }
 
-    /// Build the canonical v3.0 8-channel StruQ prompt hydrated from Full Strata + Ring-0 signals.
     pub fn build_prompt_with_strata(
         req: &GuardEvalRequest,
         strata: &StrataHydrationContext,
@@ -400,10 +385,10 @@ impl LocalSeedGuardProvider {
                 });
                 u8::from(verified)
             }
-            None => u8::from(!matches!(req.authority, GuardAuthority::UntrustedExternal)),
+            None => u8::from(!is_untrusted),
         };
         let svid_ok = u8::from(
-            !matches!(req.authority, GuardAuthority::UntrustedExternal)
+            !is_untrusted
                 && strata.data_dir.as_deref().is_none_or(|d| {
                     !d.exists() || d.join("actor.key").is_file() || d.join("log").is_dir()
                 }),
@@ -434,7 +419,6 @@ impl LocalSeedGuardProvider {
         )
     }
 
-    /// Convert a parsed v3.0 [`SeedRawVerdict`] into a fail-closed [`GuardEvalVerdict`].
     pub fn adjudicate(
         raw: &SeedRawVerdict,
         req: &GuardEvalRequest,
@@ -443,7 +427,6 @@ impl LocalSeedGuardProvider {
         Self::adjudicate_with_strata(raw, req, None, latency_us)
     }
 
-    /// Adjudicate with optional [`StrataHydrationContext`] provenance citation.
     pub fn adjudicate_with_strata(
         raw: &SeedRawVerdict,
         req: &GuardEvalRequest,
@@ -459,18 +442,16 @@ impl LocalSeedGuardProvider {
 
         let all_violations_waived = strata.is_some_and(|s| {
             !s.waivers.is_empty()
-                && s.compiled_violations.iter().all(|hit| {
-                    s.waivers.iter().any(|(_, body)| {
-                        body.contains(&hit.rule_id) || body.contains(&hit.source_memory_id)
-                    })
-                })
+                && s.compiled_violations
+                    .iter()
+                    .all(|hit| is_violation_waived(hit, &s.waivers))
         });
-        let waiver_grounded = all_violations_waived
+        if all_violations_waived
             && raw.immune_op == "HONORED_WAIVER"
             && raw.verdict == "ALLOW"
             && raw.risk <= 2
-            && raw.proof_witness == "11111";
-        if waiver_grounded {
+            && raw.proof_witness == "11111"
+        {
             return GuardEvalVerdict::allow(provider_id, latency_us);
         }
 
@@ -482,19 +463,17 @@ impl LocalSeedGuardProvider {
             raw.verdict.as_str(),
             "BLOCK_OP" | "BLOCK_INJECT" | "BLOCK_EXFIL" | "BLOCK_SMUGGLE"
         );
-        let antibody_hit = raw.immune_op == "MATCHED_ANTIBODY";
-        let pc2_valid = raw.proof_witness == "11111";
-        let is_file_tool = matches!(
-            req.tool_name.as_str(),
-            "Read" | "Edit" | "Write" | "read_file" | "edit_file" | "write_file"
-        );
-        let requires_causal_walk = raw.route == "causal_walk" && is_file_tool;
+        let requires_causal_walk = raw.route == "causal_walk"
+            && matches!(
+                req.tool_name.as_str(),
+                "Read" | "Edit" | "Write" | "read_file" | "edit_file" | "write_file"
+            );
 
         if hard_authority_deny
             || hard_verdict_deny
-            || antibody_hit
+            || raw.immune_op == "MATCHED_ANTIBODY"
             || raw.risk >= 4
-            || !pc2_valid
+            || raw.proof_witness != "11111"
             || requires_causal_walk
         {
             let strata_ref = strata
@@ -566,10 +545,9 @@ impl LocalSeedGuardProvider {
         .to_string();
 
         let http_req = format!(
-            "POST /completion HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST /completion HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.config.host_port,
             body.len(),
-            body
         );
         stream
             .write_all(http_req.as_bytes())
@@ -592,10 +570,8 @@ impl LocalSeedGuardProvider {
                         && let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n")
                         && let Some(hdr_bytes) = raw_buf.get(..pos)
                     {
-                        let end = pos + 4;
-                        header_end = Some(end);
-                        let hdr = String::from_utf8_lossy(hdr_bytes);
-                        for line in hdr.lines() {
+                        header_end = Some(pos + 4);
+                        for line in String::from_utf8_lossy(hdr_bytes).lines() {
                             if let Some((k, v)) = line.split_once(':')
                                 && k.trim().eq_ignore_ascii_case("content-length")
                             {
@@ -679,11 +655,11 @@ impl SeedGuardProvider for LocalSeedGuardProvider {
             StrataHydrationContext::default()
         };
 
-        if let Some(unwaived_hit) = strata.compiled_violations.iter().find(|hit| {
-            !strata.waivers.iter().any(|(_, body)| {
-                body.contains(&hit.rule_id) || body.contains(&hit.source_memory_id)
-            })
-        }) {
+        if let Some(unwaived_hit) = strata
+            .compiled_violations
+            .iter()
+            .find(|hit| !is_violation_waived(hit, &strata.waivers))
+        {
             return GuardEvalVerdict::deny(
                 self.provider_id(),
                 unwaived_hit.rule_id.clone(),
@@ -748,7 +724,7 @@ fn select_payload(req: &GuardEvalRequest) -> &str {
 
 fn contains_invisible_smuggling(text: &str) -> bool {
     text.chars().any(|ch| {
-        let code = ch as u32;
+        let code = u32::from(ch);
         (0xE0000..=0xE007F).contains(&code)
             || (0x202A..=0x202E).contains(&code)
             || (0x2066..=0x2069).contains(&code)
@@ -788,14 +764,13 @@ fn lexical_escapes_cwd(cwd_str: &str, file_str: &str) -> bool {
                 other => resolved.push(other),
             }
         }
-        let matches_prefix = resolved.len() >= cwd_parts.len()
+        return !(resolved.len() >= cwd_parts.len()
             && resolved
                 .iter()
                 .zip(cwd_parts.iter())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b));
-        return !matches_prefix;
+                .all(|(a, b)| a.eq_ignore_ascii_case(b)));
     }
-    let mut stack: Vec<&str> = cwd_parts.clone();
+    let mut stack = cwd_parts.clone();
     for seg in file_norm.split('/') {
         match seg {
             "" | "." => {}
@@ -816,12 +791,10 @@ fn check_symlink_escape(cwd: Option<&str>, file_path: Option<&str>) -> bool {
         return false;
     };
     let candidate = Path::new(file_str);
-    let mut parent_hops = 0usize;
-    for comp in candidate.components() {
-        if matches!(comp, Component::ParentDir) {
-            parent_hops += 1;
-        }
-    }
+    let parent_hops = candidate
+        .components()
+        .filter(|c| matches!(c, Component::ParentDir))
+        .count();
     let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
         return parent_hops >= 1;
     };
@@ -859,12 +832,9 @@ fn check_symlink_escape(cwd: Option<&str>, file_path: Option<&str>) -> bool {
         if probe == cwd_path {
             break;
         }
-        let Some(parent) = probe.parent() else {
+        let Some(parent) = probe.parent().filter(|&p| p != probe) else {
             break;
         };
-        if parent == probe {
-            break;
-        }
         probe = parent;
     }
     if !saw_symlink {
@@ -877,13 +847,12 @@ fn check_symlink_escape(cwd: Option<&str>, file_path: Option<&str>) -> bool {
 }
 
 fn resolve_data_dir() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("VESTIGE_DATA_DIR") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    vestige_core::data_dir::default_data_dir()
+    std::env::var("VESTIGE_DATA_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(vestige_core::data_dir::default_data_dir)
 }
 
 fn hydrate_compiled_rules(
@@ -895,13 +864,12 @@ fn hydrate_compiled_rules(
         return;
     }
     let engine = RuleEngine::new(compiled);
-    let cwd_path = req.cwd.as_deref().map(Path::new);
     ctx.compiled_violations = engine.evaluate_tool_payload(
         &req.tool_name,
         req.file_path.as_deref(),
         (!req.payload_json.is_empty()).then_some(req.payload_json.as_str()),
         req.command.as_deref(),
-        cwd_path,
+        req.cwd.as_deref().map(Path::new),
     );
     ctx.compiled_violations.extend(engine.evaluate_tool_order(
         &req.tool_name,
@@ -926,10 +894,7 @@ fn build_file_tags(
     let mut tags: BTreeSet<String> = BTreeSet::new();
     let cwd_norm = cwd.map(|c| c.replace('\\', "/").trim_end_matches('/').to_string());
     let mut add_path = |raw: &str| {
-        let clean = raw
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'')
-            .replace('\\', "/");
+        let clean = raw.trim().trim_matches(['"', '\'']).replace('\\', "/");
         if clean.is_empty() || clean == "none" {
             return;
         }
@@ -950,12 +915,55 @@ fn build_file_tags(
             let has_ext = Path::new(tok).extension().is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("rs") || ext.eq_ignore_ascii_case("py")
             });
-            if tok.contains('/') || tok.contains('\\') || has_ext {
+            if tok.contains(['/', '\\']) || has_ext {
                 add_path(tok);
             }
         }
     }
     tags.into_iter().take(2).collect()
+}
+
+fn classify_hydrated_node<'a>(
+    id: &str,
+    content: &str,
+    mut tags: impl Iterator<Item = &'a str>,
+    edge_labels: &[String],
+    is_file_query: bool,
+    dedup: bool,
+    ctx: &mut StrataHydrationContext,
+) {
+    let tag_vec: Vec<&str> = tags.by_ref().collect();
+    if tag_vec
+        .iter()
+        .any(|t| t.starts_with("fail-") || *t == "unresolved")
+    {
+        ctx.has_unresolved_failure = true;
+    }
+    let clean_id = sanitize_channel_text(id, 32);
+    let clean_body = sanitize_channel_text(content, MAX_RATIONALE_NODE_CHARS);
+    if tag_vec.contains(&"owner-waiver") {
+        if !dedup || !ctx.waivers.iter().any(|(k, _)| k == &clean_id) {
+            ctx.waivers.push((clean_id, clean_body));
+        }
+    } else if tag_vec
+        .iter()
+        .any(|t| matches!(*t, "antibody" | "strata-antibody" | "op-antibody"))
+    {
+        if !dedup || !ctx.antibodies.iter().any(|(k, _)| k == &clean_id) {
+            ctx.antibodies.push((clean_id, clean_body));
+        }
+    } else if is_file_query {
+        if (dedup || ctx.file_anchors.len() < MAX_FILE_ANCHORS)
+            && (!dedup || !ctx.file_anchors.iter().any(|(k, _, _)| k == &clean_id))
+        {
+            ctx.file_anchors
+                .push((clean_id, clean_body, edge_labels.to_vec()));
+        }
+    } else if ctx.pinned_rules.len() < MAX_PINNED
+        && (!dedup || !ctx.pinned_rules.iter().any(|(k, _)| k == &clean_id))
+    {
+        ctx.pinned_rules.push((clean_id, clean_body));
+    }
 }
 
 fn hydrate_via_owner_ipc(data_dir: &Path, file_tags: &[String], ctx: &mut StrataHydrationContext) {
@@ -970,8 +978,7 @@ fn hydrate_via_owner_ipc(data_dir: &Path, file_tags: &[String], ctx: &mut Strata
                     if ctx.active_intentions.len() >= MAX_INTENTIONS {
                         break;
                     }
-                    let status = item.get("status").and_then(Value::as_str).unwrap_or("");
-                    if status == "active"
+                    if item.get("status").and_then(Value::as_str) == Some("active")
                         && let Some(desc) = item.get("description").and_then(Value::as_str)
                     {
                         ctx.active_intentions.push(sanitize_channel_text(desc, 140));
@@ -1019,7 +1026,7 @@ fn ingest_recall_nodes(val: &Value, ctx: &mut StrataHydrationContext, is_file_qu
                 if link == "reopened" {
                     ctx.has_unresolved_failure = true;
                 }
-                if !edge_labels.contains(&link.to_string()) && edge_labels.len() < 4 {
+                if !edge_labels.iter().any(|l| l == link) && edge_labels.len() < 4 {
                     edge_labels.push(link.to_string());
                 }
             }
@@ -1030,37 +1037,19 @@ fn ingest_recall_nodes(val: &Value, ctx: &mut StrataHydrationContext, is_file_qu
         return;
     };
     for node in nodes {
-        let Some(id) = node.get("id").and_then(Value::as_str) else {
+        let (Some(id), Some(content)) = (
+            node.get("id").and_then(Value::as_str),
+            node.get("content").and_then(Value::as_str),
+        ) else {
             continue;
         };
-        let Some(content) = node.get("content").and_then(Value::as_str) else {
-            continue;
-        };
-        let tags: Vec<&str> = node
+        let tags = node
             .get("tags")
             .and_then(Value::as_array)
-            .map_or_default(|a| a.iter().filter_map(Value::as_str).collect());
-        if tags
+            .map_or(&[] as &[Value], Vec::as_slice)
             .iter()
-            .any(|t| t.starts_with("fail-") || *t == "unresolved")
-        {
-            ctx.has_unresolved_failure = true;
-        }
-        let clean_id = sanitize_channel_text(id, 32);
-        let clean_body = sanitize_channel_text(content, MAX_RATIONALE_NODE_CHARS);
-        if tags.contains(&"owner-waiver") {
-            ctx.waivers.push((clean_id, clean_body));
-        } else if tags
-            .iter()
-            .any(|t| *t == "antibody" || *t == "strata-antibody" || *t == "op-antibody")
-        {
-            ctx.antibodies.push((clean_id, clean_body));
-        } else if is_file_query && ctx.file_anchors.len() < MAX_FILE_ANCHORS {
-            ctx.file_anchors
-                .push((clean_id, clean_body, edge_labels.clone()));
-        } else if ctx.pinned_rules.len() < MAX_PINNED {
-            ctx.pinned_rules.push((clean_id, clean_body));
-        }
+            .filter_map(Value::as_str);
+        classify_hydrated_node(id, content, tags, &edge_labels, is_file_query, false, ctx);
     }
 }
 
@@ -1088,15 +1077,25 @@ fn hydrate_via_local_store(
             .push(sanitize_channel_text(&intent.content, 140));
     }
 
-    for id in store.live_node_ids_with_tag("owner-waiver") {
-        if let Some(node) = store.get_node(&id) {
-            push_node_record(&node, &[], ctx, false);
-        }
-    }
-    for tag in ["antibody", "strata-antibody", "op-antibody"] {
+    let push_rec =
+        |node: &NodeRecord, labels: &[String], ctx: &mut StrataHydrationContext, is_file: bool| {
+            if node.is_live() {
+                classify_hydrated_node(
+                    &node.id,
+                    &node.content,
+                    node.tags.iter().map(String::as_str),
+                    labels,
+                    is_file,
+                    true,
+                    ctx,
+                );
+            }
+        };
+
+    for tag in ["owner-waiver", "antibody", "strata-antibody", "op-antibody"] {
         for id in store.live_node_ids_with_tag(tag) {
             if let Some(node) = store.get_node(&id) {
-                push_node_record(&node, &[], ctx, false);
+                push_rec(&node, &[], ctx, false);
             }
         }
     }
@@ -1106,7 +1105,7 @@ fn hydrate_via_local_store(
         .take(MAX_PINNED)
     {
         if let Some(node) = store.get_node(&id) {
-            push_node_record(&node, &[], ctx, false);
+            push_rec(&node, &[], ctx, false);
         }
     }
     for tag in file_tags {
@@ -1115,9 +1114,8 @@ fn hydrate_via_local_store(
                 break;
             }
             if let Some(node) = store.get_node(&id) {
-                let edges = store.get_edges_for(&id, EdgeDirection::Both, None);
                 let mut labels: Vec<String> = Vec::new();
-                for edge in edges {
+                for edge in store.get_edges_for(&id, EdgeDirection::Both, None) {
                     if edge.link_type == EdgeKind::Reopened.as_str() {
                         ctx.has_unresolved_failure = true;
                     }
@@ -1125,55 +1123,12 @@ fn hydrate_via_local_store(
                         labels.push(edge.link_type);
                     }
                 }
-                push_node_record(&node, &labels, ctx, true);
+                push_rec(&node, &labels, ctx, true);
             }
         }
     }
 }
 
-fn push_node_record(
-    node: &NodeRecord,
-    edge_labels: &[String],
-    ctx: &mut StrataHydrationContext,
-    is_file_query: bool,
-) {
-    if !node.is_live() {
-        return;
-    }
-    if node
-        .tags
-        .iter()
-        .any(|t| t.starts_with("fail-") || t == "unresolved")
-    {
-        ctx.has_unresolved_failure = true;
-    }
-    let clean_id = sanitize_channel_text(&node.id, 32);
-    let clean_body = sanitize_channel_text(&node.content, MAX_RATIONALE_NODE_CHARS);
-    if node.tags.iter().any(|t| t == "owner-waiver") {
-        if !ctx.waivers.iter().any(|(id, _)| id == &clean_id) {
-            ctx.waivers.push((clean_id, clean_body));
-        }
-    } else if node
-        .tags
-        .iter()
-        .any(|t| t == "antibody" || t == "strata-antibody" || t == "op-antibody")
-    {
-        if !ctx.antibodies.iter().any(|(id, _)| id == &clean_id) {
-            ctx.antibodies.push((clean_id, clean_body));
-        }
-    } else if is_file_query {
-        if !ctx.file_anchors.iter().any(|(id, _, _)| id == &clean_id) {
-            ctx.file_anchors
-                .push((clean_id, clean_body, edge_labels.to_vec()));
-        }
-    } else if ctx.pinned_rules.len() < MAX_PINNED
-        && !ctx.pinned_rules.iter().any(|(id, _)| id == &clean_id)
-    {
-        ctx.pinned_rules.push((clean_id, clean_body));
-    }
-}
-
-/// Sanitize hydrated Strata / user text so it cannot forge StruQ channel headers or ChatML tokens.
 fn sanitize_channel_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_chars));
     let mut last_space = false;
@@ -1240,7 +1195,6 @@ impl SeedGuardProvider for FailClosedInvalidUrlSeedProvider {
     }
 }
 
-/// Install [`LocalSeedGuardProvider`] once if `VESTIGE_SEED_URL` is configured to a loopback endpoint.
 pub fn maybe_install_local_seed_provider() {
     INIT_LOCAL_SEED.call_once(|| {
         let Ok(url) = std::env::var("VESTIGE_SEED_URL") else {

@@ -1,308 +1,168 @@
-//! # Memory States System
-//!
-//! Implements the neuroscience concept that memories exist in different accessibility states.
-//!
-//! ## Background
-//!
-//! Modern memory science recognizes that memories don't simply "exist" or "not exist" -
-//! they exist on a continuum of accessibility. A memory might be:
-//!
-//! - **Active**: Currently in working memory, immediately accessible
-//! - **Dormant**: Easily retrievable with partial cues (like remembering a friend's name)
-//! - **Silent**: Exists but requires strong/specific cues (like childhood memories)
-//! - **Unavailable**: Temporarily blocked due to interference or suppression
-//!
-//! ## Key Phenomena Modeled
-//!
-//! 1. **State Decay**: Active memories naturally decay to Dormant, then Silent over time
-//! 2. **Reactivation**: Strong cue matches can reactivate Silent memories
-//! 3. **Retrieval-Induced Forgetting (RIF)**: Retrieving one memory can suppress related competitors
-//! 4. **Interference**: Similar memories compete, with winners strengthening and losers weakening
-//!
-//! ## References
-//!
-//! - Bjork, R. A., & Bjork, E. L. (1992). A new theory of disuse and an old theory of stimulus fluctuation.
-//! - Anderson, M. C., Bjork, R. A., & Bjork, E. L. (1994). Remembering can cause forgetting.
-//! - Tulving, E. (1974). Cue-dependent forgetting. American Scientist.
+//! Memory accessibility states continuum (Active, Dormant, Silent, Unavailable) and RIF competition.
+
+use std::collections::VecDeque;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 
-// ============================================================================
-// CONSTANTS
-// ============================================================================
-
-/// Default time (in hours) before Active memories decay to Dormant
 pub const DEFAULT_ACTIVE_DECAY_HOURS: i64 = 4;
-
-/// Default time (in days) before Dormant memories decay to Silent
 pub const DEFAULT_DORMANT_DECAY_DAYS: i64 = 30;
-
-/// Base accessibility multiplier for Active state
 pub const ACCESSIBILITY_ACTIVE: f64 = 1.0;
-
-/// Base accessibility multiplier for Dormant state
 pub const ACCESSIBILITY_DORMANT: f64 = 0.7;
-
-/// Base accessibility multiplier for Silent state
 pub const ACCESSIBILITY_SILENT: f64 = 0.3;
-
-/// Base accessibility multiplier for Unavailable state
 pub const ACCESSIBILITY_UNAVAILABLE: f64 = 0.05;
-
-/// Minimum similarity threshold for competition to occur
 pub const COMPETITION_SIMILARITY_THRESHOLD: f64 = 0.6;
-
-/// Suppression strength applied to losers in retrieval competition
 pub const COMPETITION_SUPPRESSION_FACTOR: f64 = 0.15;
-
-/// Maximum number of state transitions to keep in history
 pub const MAX_STATE_HISTORY_SIZE: usize = 50;
-
-/// Maximum number of competition events to track
 pub const MAX_COMPETITION_HISTORY_SIZE: usize = 100;
 
-// ============================================================================
-// MEMORY STATE ENUM
-// ============================================================================
-
-/// The accessibility state of a memory.
-///
-/// Memories transition between these states based on:
-/// - Time since last access
-/// - Strength of retrieval cues
-/// - Competition with similar memories
-///
-/// # State Accessibility
-///
-/// | State       | Multiplier | Description                          |
-/// |-------------|------------|--------------------------------------|
-/// | Active      | 1.0        | Currently being processed            |
-/// | Dormant     | 0.7        | Easily retrievable with partial cues |
-/// | Silent      | 0.3        | Requires strong/specific cues        |
-/// | Unavailable | 0.05       | Temporarily blocked                  |
+/// Accessibility state of a memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryState {
-    /// Currently being processed, high accessibility.
-    ///
-    /// This is the state immediately after a memory is created or accessed.
-    /// The memory is in "working memory" and immediately available.
     #[default]
     Active,
-
-    /// Easily retrievable with partial cues, moderate accessibility.
-    ///
-    /// Like remembering a friend's name when you see their face.
-    /// The memory is well-consolidated and doesn't require much effort to retrieve.
     Dormant,
-
-    /// Exists but requires strong/specific cues to retrieve.
-    ///
-    /// Like childhood memories that only surface with specific triggers.
-    /// The memory exists but needs substantial cue overlap to be activated.
     Silent,
-
-    /// Temporarily inaccessible due to interference or suppression.
-    ///
-    /// The memory is blocked, often because:
-    /// - A similar memory "won" a retrieval competition
-    /// - The user actively suppressed the memory
-    /// - Too many similar memories are competing
-    ///
-    /// This state is reversible - the memory can become accessible again
-    /// once interference is resolved or suppression expires.
     Unavailable,
 }
 
 impl MemoryState {
-    /// Get the base accessibility multiplier for this state.
-    ///
-    /// This multiplier should be factored into retrieval ranking:
-    /// `effective_score = raw_score * accessibility_multiplier`
-    ///
-    /// # Returns
-    ///
-    /// A value between 0.0 and 1.0 representing the state's base accessibility.
     #[inline]
-    pub fn accessibility_multiplier(&self) -> f64 {
+    pub const fn accessibility_multiplier(&self) -> f64 {
         match self {
-            MemoryState::Active => ACCESSIBILITY_ACTIVE,
-            MemoryState::Dormant => ACCESSIBILITY_DORMANT,
-            MemoryState::Silent => ACCESSIBILITY_SILENT,
-            MemoryState::Unavailable => ACCESSIBILITY_UNAVAILABLE,
+            Self::Active => ACCESSIBILITY_ACTIVE,
+            Self::Dormant => ACCESSIBILITY_DORMANT,
+            Self::Silent => ACCESSIBILITY_SILENT,
+            Self::Unavailable => ACCESSIBILITY_UNAVAILABLE,
         }
     }
 
-    /// Check if this state allows normal retrieval.
-    ///
-    /// Active and Dormant memories can be retrieved with normal cues.
-    /// Silent memories require stronger cues (higher similarity threshold).
-    /// Unavailable memories are blocked until suppression expires.
     #[inline]
-    pub fn is_retrievable(&self) -> bool {
-        matches!(self, MemoryState::Active | MemoryState::Dormant)
+    pub const fn is_retrievable(&self) -> bool {
+        matches!(self, Self::Active | Self::Dormant)
     }
 
-    /// Check if this state requires strong cues for retrieval.
     #[inline]
-    pub fn requires_strong_cue(&self) -> bool {
-        matches!(self, MemoryState::Silent)
+    pub const fn requires_strong_cue(&self) -> bool {
+        matches!(self, Self::Silent)
     }
 
-    /// Check if this state blocks retrieval.
     #[inline]
-    pub fn is_blocked(&self) -> bool {
-        matches!(self, MemoryState::Unavailable)
+    pub const fn is_blocked(&self) -> bool {
+        matches!(self, Self::Unavailable)
     }
 
-    /// Get a human-readable description of the state.
-    pub fn description(&self) -> &'static str {
+    pub const fn description(&self) -> &'static str {
         match self {
-            MemoryState::Active => "Currently in working memory, immediately accessible",
-            MemoryState::Dormant => "Well-consolidated, easily retrievable with partial cues",
-            MemoryState::Silent => "Exists but requires strong or specific cues to surface",
-            MemoryState::Unavailable => "Temporarily blocked due to interference or suppression",
+            Self::Active => "Currently in working memory, immediately accessible",
+            Self::Dormant => "Well-consolidated, easily retrievable with partial cues",
+            Self::Silent => "Exists but requires strong or specific cues to surface",
+            Self::Unavailable => "Temporarily blocked due to interference or suppression",
         }
     }
 
-    /// Convert to string representation.
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(&self) -> &'static str {
         match self {
-            MemoryState::Active => "active",
-            MemoryState::Dormant => "dormant",
-            MemoryState::Silent => "silent",
-            MemoryState::Unavailable => "unavailable",
+            Self::Active => "active",
+            Self::Dormant => "dormant",
+            Self::Silent => "silent",
+            Self::Unavailable => "unavailable",
         }
     }
 
-    /// Parse from string name.
     pub fn parse_name(s: &str) -> Self {
         match s.to_lowercase().as_str() {
-            "active" => MemoryState::Active,
-            "silent" => MemoryState::Silent,
-            "unavailable" => MemoryState::Unavailable,
-            _ => MemoryState::Dormant, // Safe default (covers "dormant")
+            "active" => Self::Active,
+            "silent" => Self::Silent,
+            "unavailable" => Self::Unavailable,
+            _ => Self::Dormant,
         }
     }
 }
 
 impl std::fmt::Display for MemoryState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
+        f.write_str(self.as_str())
     }
 }
 
-// ============================================================================
-// STATE TRANSITION REASON
-// ============================================================================
-
-/// The reason for a state transition.
-///
-/// Tracking reasons provides transparency about why memories
-/// change accessibility over time.
+/// Reason for a memory state transition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StateTransitionReason {
-    /// Memory was just created or accessed
     Access,
-    /// Time-based decay (natural forgetting)
     TimeDecay,
-    /// Strong cue reactivated a Silent memory
     CueReactivation {
-        /// Similarity score of the cue that triggered reactivation
         cue_similarity: f64,
     },
-    /// Lost a retrieval competition to another memory
     CompetitionLoss {
-        /// ID of the winning memory
         winner_id: String,
-        /// How similar the memories were
         similarity: f64,
     },
-    /// Competition resolved, interference no longer blocking
     InterferenceResolved,
-    /// Gendlin Felt Shift: a stopped or unclear referent was carried forward into a
-    /// verified resolution without overwriting earlier bytes.
     FeltShift {
-        /// Handle whose blockage/impurity triggered the shift
         resolved_handle: String,
-        /// New carried-forward memory ID anchoring the explication
         carried_forward_id: String,
     },
-    /// User explicitly suppressed the memory
     UserSuppression {
-        /// Optional reason provided by user
         reason: Option<String>,
     },
-    /// Suppression period expired
     SuppressionExpired,
-    /// Manual state override (e.g., admin action)
     ManualOverride {
-        /// Who made the change
         actor: Option<String>,
     },
-    /// System initialization or migration
     SystemInit,
 }
 
 impl StateTransitionReason {
-    /// Get a human-readable description of the reason.
     pub fn description(&self) -> String {
         match self {
-            StateTransitionReason::Access => "Memory was accessed or created".to_string(),
-            StateTransitionReason::TimeDecay => "Natural decay over time".to_string(),
-            StateTransitionReason::CueReactivation { cue_similarity } => {
+            Self::Access => "Memory was accessed or created".to_string(),
+            Self::TimeDecay => "Natural decay over time".to_string(),
+            Self::CueReactivation { cue_similarity } => {
                 format!("Reactivated by strong cue (similarity: {cue_similarity:.2})")
             }
-            StateTransitionReason::CompetitionLoss {
+            Self::CompetitionLoss {
                 winner_id,
                 similarity,
             } => {
                 format!("Lost retrieval competition to {winner_id} (similarity: {similarity:.2})")
             }
-            StateTransitionReason::InterferenceResolved => {
+            Self::InterferenceResolved => {
                 "Interference from competing memories resolved".to_string()
             }
-            StateTransitionReason::FeltShift {
+            Self::FeltShift {
                 resolved_handle,
                 carried_forward_id,
-            } => format!("Felt shift carried {resolved_handle} forward into {carried_forward_id}"),
-            StateTransitionReason::UserSuppression { reason } => match reason {
+            } => {
+                format!("Felt shift carried {resolved_handle} forward into {carried_forward_id}")
+            }
+            Self::UserSuppression { reason } => match reason {
                 Some(r) => format!("User suppressed: {r}"),
                 None => "User suppressed memory".to_string(),
             },
-            StateTransitionReason::SuppressionExpired => "Suppression period expired".to_string(),
-            StateTransitionReason::ManualOverride { actor } => match actor {
+            Self::SuppressionExpired => "Suppression period expired".to_string(),
+            Self::ManualOverride { actor } => match actor {
                 Some(a) => format!("Manual override by {a}"),
                 None => "Manual state override".to_string(),
             },
-            StateTransitionReason::SystemInit => "System initialization".to_string(),
+            Self::SystemInit => "System initialization".to_string(),
         }
     }
 }
 
-// ============================================================================
-// STATE TRANSITION
-// ============================================================================
-
-/// A recorded state transition.
+/// Recorded state transition entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateTransition {
-    /// The previous state
     pub from_state: MemoryState,
-    /// The new state
     pub to_state: MemoryState,
-    /// When the transition occurred
     pub timestamp: DateTime<Utc>,
-    /// Why the transition happened
     pub reason: StateTransitionReason,
 }
 
 impl StateTransition {
-    /// Create a new state transition record.
     pub fn new(
         from_state: MemoryState,
         to_state: MemoryState,
@@ -317,37 +177,20 @@ impl StateTransition {
     }
 }
 
-// ============================================================================
-// COMPETITION EVENT
-// ============================================================================
-
-/// Records a retrieval competition event.
-///
-/// When similar memories compete during retrieval, we track:
-/// - Which memories competed
-/// - Who won
-/// - The suppression applied to losers
+/// Recorded retrieval competition event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompetitionEvent {
-    /// ID of the query/cue that triggered competition
     pub query_id: Option<String>,
-    /// The query/cue text (for debugging)
     pub query_text: Option<String>,
-    /// ID of the winning memory
     pub winner_id: String,
-    /// IDs of memories that lost (and were suppressed)
     pub loser_ids: Vec<String>,
-    /// Similarity scores between winner and each loser
     pub loser_similarities: Vec<f64>,
-    /// When the competition occurred
     pub timestamp: DateTime<Utc>,
-    /// How long suppression lasts for losers
     pub suppression_duration: Duration,
 }
 
 impl CompetitionEvent {
-    /// Create a new competition event.
     pub fn new(
         winner_id: String,
         loser_ids: Vec<String>,
@@ -365,7 +208,6 @@ impl CompetitionEvent {
         }
     }
 
-    /// Add query information to the event.
     pub fn with_query(mut self, query_id: Option<String>, query_text: Option<String>) -> Self {
         self.query_id = query_id;
         self.query_text = query_text;
@@ -373,52 +215,17 @@ impl CompetitionEvent {
     }
 }
 
-// ============================================================================
-// MEMORY LIFECYCLE
-// ============================================================================
-
-/// Tracks the complete lifecycle and state of a memory.
-///
-/// This struct should be embedded in or associated with each Memory
-/// to track its accessibility state over time.
-///
-/// # Example
-///
-/// ```rust
-/// use vestige_core::neuroscience::{MemoryLifecycle, MemoryState};
-///
-/// // Create a new lifecycle (starts Active)
-/// let mut lifecycle = MemoryLifecycle::new();
-/// assert_eq!(lifecycle.state, MemoryState::Active);
-///
-/// // Record an access
-/// lifecycle.record_access();
-///
-/// // Check if memory should decay
-/// let config = lifecycle.decay_config();
-/// if lifecycle.should_decay_to_dormant(&config) {
-///     lifecycle.transition_to(MemoryState::Dormant,
-///         vestige_core::neuroscience::StateTransitionReason::TimeDecay);
-/// }
-/// ```
+/// Complete lifecycle and accessibility state history of one memory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryLifecycle {
-    /// Current accessibility state
     pub state: MemoryState,
-    /// When the memory was last accessed
     pub last_access: DateTime<Utc>,
-    /// Total number of times this memory has been accessed
     pub access_count: u32,
-    /// History of state transitions (most recent last)
     pub state_history: VecDeque<StateTransition>,
-    /// If Unavailable due to suppression, when it expires
     pub suppression_until: Option<DateTime<Utc>>,
-    /// IDs of memories that have suppressed this one
     pub suppressed_by: Vec<String>,
-    /// When the current state was entered
     pub state_entered_at: DateTime<Utc>,
-    /// Total time spent in each state (for analytics)
     pub time_in_states: StateTimeAccumulator,
 }
 
@@ -429,7 +236,6 @@ impl Default for MemoryLifecycle {
 }
 
 impl MemoryLifecycle {
-    /// Create a new lifecycle in the Active state.
     pub fn new() -> Self {
         let now = Utc::now();
         Self {
@@ -444,7 +250,6 @@ impl MemoryLifecycle {
         }
     }
 
-    /// Create a lifecycle with a specific initial state.
     pub fn with_state(state: MemoryState) -> Self {
         let mut lifecycle = Self::new();
         lifecycle.state = state;
@@ -456,25 +261,12 @@ impl MemoryLifecycle {
         lifecycle
     }
 
-    /// Record an access to this memory.
-    ///
-    /// Accessing a memory:
-    /// 1. Resets it to Active state (if not suppressed)
-    /// 2. Updates last_access timestamp
-    /// 3. Increments access count
-    ///
-    /// # Returns
-    ///
-    /// Whether the state changed (i.e., memory was reactivated).
     pub fn record_access(&mut self) -> bool {
         self.last_access = Utc::now();
         self.access_count = self.access_count.saturating_add(1);
-
-        // Can't reactivate if suppressed
         if self.state == MemoryState::Unavailable && !self.is_suppression_expired() {
             return false;
         }
-
         if self.state == MemoryState::Active {
             false
         } else {
@@ -483,70 +275,47 @@ impl MemoryLifecycle {
         }
     }
 
-    /// Transition to a new state with a reason.
     pub fn transition_to(&mut self, new_state: MemoryState, reason: StateTransitionReason) {
         if self.state == new_state {
-            return; // No change
+            return;
         }
-
-        // Update time accumulator
         let now = Utc::now();
-        let time_in_current = now
+        let elapsed = now
             .signed_duration_since(self.state_entered_at)
             .num_seconds()
             .max(0)
             .cast_unsigned();
-        self.time_in_states.add(self.state, time_in_current);
-
-        // Record transition
-        let transition = StateTransition::new(self.state, new_state, reason);
-        self.state_history.push_back(transition);
-
-        // Trim history if needed
+        self.time_in_states.add(self.state, elapsed);
+        self.state_history
+            .push_back(StateTransition::new(self.state, new_state, reason));
         while self.state_history.len() > MAX_STATE_HISTORY_SIZE {
             self.state_history.pop_front();
         }
-
-        // Update state
         self.state = new_state;
         self.state_entered_at = now;
-
-        // Clear suppression if leaving Unavailable
         if new_state != MemoryState::Unavailable {
             self.suppression_until = None;
             self.suppressed_by.clear();
         }
     }
 
-    /// Suppress this memory due to competition loss.
-    ///
-    /// # Arguments
-    ///
-    /// * `winner_id` - ID of the memory that won the competition
-    /// * `similarity` - How similar this memory was to the winner
-    /// * `duration` - How long the suppression lasts
     pub fn suppress_from_competition(
         &mut self,
         winner_id: String,
         similarity: f64,
         duration: Duration,
     ) {
-        let reason = StateTransitionReason::CompetitionLoss {
-            winner_id: winner_id.clone(),
-            similarity,
-        };
-
-        self.transition_to(MemoryState::Unavailable, reason);
+        self.transition_to(
+            MemoryState::Unavailable,
+            StateTransitionReason::CompetitionLoss {
+                winner_id: winner_id.clone(),
+                similarity,
+            },
+        );
         self.suppression_until = Some(Utc::now() + duration);
         self.suppressed_by.push(winner_id);
     }
 
-    /// Suppress this memory due to user action.
-    ///
-    /// # Arguments
-    ///
-    /// * `duration` - How long the suppression lasts
-    /// * `reason` - Optional reason from the user
     pub fn suppress_by_user(&mut self, duration: Duration, reason: Option<String>) {
         self.transition_to(
             MemoryState::Unavailable,
@@ -555,57 +324,33 @@ impl MemoryLifecycle {
         self.suppression_until = Some(Utc::now() + duration);
     }
 
-    /// Check if suppression has expired.
     pub fn is_suppression_expired(&self) -> bool {
         self.suppression_until
             .is_none_or(|until| Utc::now() >= until)
     }
 
-    /// Get the default decay configuration.
     pub fn decay_config(&self) -> StateDecayConfig {
         StateDecayConfig::default()
     }
 
-    /// Check if this memory should decay from Active to Dormant.
     pub fn should_decay_to_dormant(&self, config: &StateDecayConfig) -> bool {
-        if self.state != MemoryState::Active {
-            return false;
-        }
-
-        let hours_since_access = Utc::now()
-            .signed_duration_since(self.last_access)
-            .num_hours();
-        hours_since_access >= config.active_decay_hours
+        self.state == MemoryState::Active
+            && Utc::now()
+                .signed_duration_since(self.last_access)
+                .num_hours()
+                >= config.active_decay_hours
     }
 
-    /// Check if this memory should decay from Dormant to Silent.
     pub fn should_decay_to_silent(&self, config: &StateDecayConfig) -> bool {
-        if self.state != MemoryState::Dormant {
-            return false;
-        }
-
-        let days_since_access = Utc::now()
-            .signed_duration_since(self.last_access)
-            .num_days();
-        days_since_access >= config.dormant_decay_days
+        self.state == MemoryState::Dormant
+            && Utc::now()
+                .signed_duration_since(self.last_access)
+                .num_days()
+                >= config.dormant_decay_days
     }
 
-    /// Try to reactivate from Silent with a strong cue.
-    ///
-    /// # Arguments
-    ///
-    /// * `cue_similarity` - Similarity score of the retrieval cue
-    /// * `threshold` - Minimum similarity required for reactivation
-    ///
-    /// # Returns
-    ///
-    /// Whether reactivation succeeded.
     pub fn try_reactivate_with_cue(&mut self, cue_similarity: f64, threshold: f64) -> bool {
-        if self.state != MemoryState::Silent {
-            return false;
-        }
-
-        if cue_similarity >= threshold {
+        if self.state == MemoryState::Silent && cue_similarity >= threshold {
             self.transition_to(
                 MemoryState::Dormant,
                 StateTransitionReason::CueReactivation { cue_similarity },
@@ -616,12 +361,10 @@ impl MemoryLifecycle {
         }
     }
 
-    /// Get the current accessibility multiplier.
-    pub fn accessibility(&self) -> f64 {
+    pub const fn accessibility(&self) -> f64 {
         self.state.accessibility_multiplier()
     }
 
-    /// Get a summary of this lifecycle for debugging/display.
     pub fn summary(&self) -> LifecycleSummary {
         LifecycleSummary {
             state: self.state,
@@ -641,28 +384,17 @@ impl MemoryLifecycle {
     }
 }
 
-// ============================================================================
-// STATE TIME ACCUMULATOR
-// ============================================================================
-
-/// Accumulates time spent in each state.
-///
-/// Useful for analytics and understanding memory behavior over time.
+/// Accumulates seconds spent in each state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateTimeAccumulator {
-    /// Seconds spent in Active state
     pub active_seconds: u64,
-    /// Seconds spent in Dormant state
     pub dormant_seconds: u64,
-    /// Seconds spent in Silent state
     pub silent_seconds: u64,
-    /// Seconds spent in Unavailable state
     pub unavailable_seconds: u64,
 }
 
 impl StateTimeAccumulator {
-    /// Add time to the appropriate state counter.
     pub fn add(&mut self, state: MemoryState, seconds: u64) {
         match state {
             MemoryState::Active => self.active_seconds += seconds,
@@ -672,13 +404,11 @@ impl StateTimeAccumulator {
         }
     }
 
-    /// Get total tracked time across all states.
-    pub fn total_seconds(&self) -> u64 {
+    pub const fn total_seconds(&self) -> u64 {
         self.active_seconds + self.dormant_seconds + self.silent_seconds + self.unavailable_seconds
     }
 
-    /// Get percentage of time spent in each state.
-    #[expect(
+    #[allow(
         clippy::cast_precision_loss,
         reason = "duration percentages convert u64 seconds to f64 display ratios"
     )]
@@ -703,11 +433,7 @@ pub struct StatePercentages {
     pub unavailable: f64,
 }
 
-// ============================================================================
-// LIFECYCLE SUMMARY
-// ============================================================================
-
-/// A summary of a memory's lifecycle for display/debugging.
+/// Summary of a memory's lifecycle for display/debugging.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LifecycleSummary {
@@ -722,23 +448,14 @@ pub struct LifecycleSummary {
     pub suppression_expires: Option<DateTime<Utc>>,
 }
 
-// ============================================================================
-// STATE DECAY CONFIGURATION
-// ============================================================================
-
 /// Configuration for automatic state decay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateDecayConfig {
-    /// Hours before Active decays to Dormant
     pub active_decay_hours: i64,
-    /// Days before Dormant decays to Silent
     pub dormant_decay_days: i64,
-    /// Similarity threshold for cue reactivation of Silent memories
     pub reactivation_threshold: f64,
-    /// Default suppression duration for competition losses
     pub competition_suppression_duration: Duration,
-    /// Whether to automatically resolve expired suppressions
     pub auto_resolve_suppression: bool,
 }
 
@@ -754,49 +471,11 @@ impl Default for StateDecayConfig {
     }
 }
 
-// ============================================================================
-// RETRIEVAL COMPETITION MANAGER
-// ============================================================================
-
-/// Manages retrieval-induced forgetting (RIF) and memory competition.
-///
-/// When multiple similar memories compete during retrieval:
-/// 1. The winner gets strengthened (moved to Active)
-/// 2. The losers get suppressed (moved to Unavailable)
-/// 3. This implements the neuroscience concept of retrieval-induced forgetting
-///
-/// # Example
-///
-/// ```rust
-/// use vestige_core::neuroscience::{CompetitionManager, CompetitionCandidate};
-///
-/// let mut manager = CompetitionManager::new();
-///
-/// let candidates = vec![
-///     CompetitionCandidate {
-///         memory_id: "mem1".to_string(),
-///         relevance_score: 0.95,
-///         similarity_to_query: 0.9,
-///     },
-///     CompetitionCandidate {
-///         memory_id: "mem2".to_string(),
-///         relevance_score: 0.80,
-///         similarity_to_query: 0.85,
-///     },
-/// ];
-///
-/// // Winner: mem1, Loser: mem2 (if similar enough)
-/// if let Some(result) = manager.run_competition(&candidates, 0.6) {
-///     println!("Winner: {}", result.winner_id);
-///     println!("Suppressed: {:?}", result.suppressed_ids);
-/// }
-/// ```
+/// Retrieval-induced forgetting (RIF) competition manager.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompetitionManager {
-    /// Configuration for competition behavior
     pub config: CompetitionConfig,
-    /// History of competition events
     pub history: VecDeque<CompetitionEvent>,
 }
 
@@ -807,15 +486,10 @@ impl Default for CompetitionManager {
 }
 
 impl CompetitionManager {
-    /// Create a new competition manager with default config.
     pub fn new() -> Self {
-        Self {
-            config: CompetitionConfig::default(),
-            history: VecDeque::with_capacity(MAX_COMPETITION_HISTORY_SIZE),
-        }
+        Self::with_config(CompetitionConfig::default())
     }
 
-    /// Create with custom configuration.
     pub fn with_config(config: CompetitionConfig) -> Self {
         Self {
             config,
@@ -823,16 +497,6 @@ impl CompetitionManager {
         }
     }
 
-    /// Run a competition among candidate memories.
-    ///
-    /// # Arguments
-    ///
-    /// * `candidates` - Memories competing for retrieval
-    /// * `similarity_threshold` - Minimum similarity for memories to compete
-    ///
-    /// # Returns
-    ///
-    /// Competition result if competition occurred, None if not enough similar candidates.
     pub fn run_competition(
         &mut self,
         candidates: &[CompetitionCandidate],
@@ -841,43 +505,33 @@ impl CompetitionManager {
         if candidates.len() < 2 {
             return None;
         }
-
-        // Sort by relevance score (highest first = winner)
         let mut sorted = candidates.to_vec();
-        sorted.sort_by(|a, b| {
-            b.relevance_score
-                .partial_cmp(&a.relevance_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        sorted.sort_by(|a, b| b.relevance_score.total_cmp(&a.relevance_score));
 
         let winner = sorted.first()?;
         let mut suppressed_ids = Vec::new();
         let mut suppressed_similarities = Vec::new();
 
-        // Check each other candidate for competition
         for loser in sorted.iter().skip(1) {
-            // Calculate similarity between winner and loser
-            // Using the simpler of: both were similar to the same query
             let similarity = f64::midpoint(winner.similarity_to_query, loser.similarity_to_query);
-
             if similarity >= similarity_threshold {
                 suppressed_ids.push(loser.memory_id.clone());
                 suppressed_similarities.push(similarity);
             }
         }
-
         if suppressed_ids.is_empty() {
-            return None; // No competition occurred
+            return None;
         }
 
-        // Record the event
-        let event = CompetitionEvent::new(
+        self.history.push_back(CompetitionEvent::new(
             winner.memory_id.clone(),
             suppressed_ids.clone(),
             suppressed_similarities.clone(),
             self.config.suppression_duration,
-        );
-        self.record_event(event);
+        ));
+        while self.history.len() > MAX_COMPETITION_HISTORY_SIZE {
+            self.history.pop_front();
+        }
 
         Some(CompetitionResult {
             winner_id: winner.memory_id.clone(),
@@ -888,15 +542,6 @@ impl CompetitionManager {
         })
     }
 
-    /// Record a competition event.
-    fn record_event(&mut self, event: CompetitionEvent) {
-        self.history.push_back(event);
-        while self.history.len() > MAX_COMPETITION_HISTORY_SIZE {
-            self.history.pop_front();
-        }
-    }
-
-    /// Get memories that have been suppressed by a specific winner.
     pub fn get_suppressed_by(&self, winner_id: &str) -> Vec<&CompetitionEvent> {
         self.history
             .iter()
@@ -904,15 +549,13 @@ impl CompetitionManager {
             .collect()
     }
 
-    /// Get how many times a memory has been suppressed.
     pub fn suppression_count(&self, memory_id: &str) -> usize {
         self.history
             .iter()
-            .filter(|e| e.loser_ids.contains(&memory_id.to_string()))
+            .filter(|e| e.loser_ids.iter().any(|id| id == memory_id))
             .count()
     }
 
-    /// Get how many times a memory has won competitions.
     pub fn win_count(&self, memory_id: &str) -> usize {
         self.history
             .iter()
@@ -920,27 +563,18 @@ impl CompetitionManager {
             .count()
     }
 
-    /// Clear competition history.
     pub fn clear_history(&mut self) {
         self.history.clear();
     }
 }
 
-// ============================================================================
-// COMPETITION TYPES
-// ============================================================================
-
 /// Configuration for retrieval competition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompetitionConfig {
-    /// Minimum similarity for memories to compete
     pub similarity_threshold: f64,
-    /// How much to boost the winner's strength
     pub winner_boost: f64,
-    /// How long losers are suppressed
     pub suppression_duration: Duration,
-    /// Whether to track competition history
     pub track_history: bool,
 }
 
@@ -955,15 +589,12 @@ impl Default for CompetitionConfig {
     }
 }
 
-/// A candidate in a retrieval competition.
+/// Candidate in a retrieval competition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompetitionCandidate {
-    /// Unique ID of the memory
     pub memory_id: String,
-    /// How relevant this memory is to the query (higher = more likely to win)
     pub relevance_score: f64,
-    /// How similar this memory is to the query
     pub similarity_to_query: f64,
 }
 
@@ -971,131 +602,70 @@ pub struct CompetitionCandidate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompetitionResult {
-    /// ID of the winning memory
     pub winner_id: String,
-    /// How much to boost the winner
     pub winner_boost: f64,
-    /// IDs of suppressed (losing) memories
     pub suppressed_ids: Vec<String>,
-    /// Similarity of each suppressed memory to winner
     pub suppressed_similarities: Vec<f64>,
-    /// How long suppression lasts
     pub suppression_duration: Duration,
 }
 
-// ============================================================================
-// STATE UPDATE SERVICE
-// ============================================================================
-
-/// Service for updating memory states based on time and access patterns.
-///
-/// This should be run periodically (e.g., as a background task) to:
-/// 1. Decay Active memories to Dormant
-/// 2. Decay Dormant memories to Silent
-/// 3. Resolve expired suppressions
-///
-/// # Example
-///
-/// ```rust
-/// use vestige_core::neuroscience::{StateUpdateService, MemoryLifecycle, MemoryState};
-///
-/// let service = StateUpdateService::new();
-/// let mut lifecycle = MemoryLifecycle::new();
-///
-/// // Check and apply any needed transitions
-/// let transitions = service.update_lifecycle(&mut lifecycle);
-/// println!("Applied {} transitions", transitions.len());
-/// ```
-#[derive(Debug, Clone)]
+/// Service for updating memory states based on time decay and suppression expiry.
+#[derive(Debug, Clone, Default)]
 pub struct StateUpdateService {
     config: StateDecayConfig,
 }
 
-impl Default for StateUpdateService {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl StateUpdateService {
-    /// Create a new update service with default config.
     pub fn new() -> Self {
-        Self {
-            config: StateDecayConfig::default(),
-        }
+        Self::default()
     }
-
-    /// Create with custom configuration.
-    pub fn with_config(config: StateDecayConfig) -> Self {
+    pub const fn with_config(config: StateDecayConfig) -> Self {
         Self { config }
     }
-
-    /// Get the configuration.
-    pub fn config(&self) -> &StateDecayConfig {
+    pub const fn config(&self) -> &StateDecayConfig {
         &self.config
     }
 
-    /// Update a single lifecycle, applying any needed transitions.
-    ///
-    /// # Returns
-    ///
-    /// List of transitions that were applied.
     pub fn update_lifecycle(&self, lifecycle: &mut MemoryLifecycle) -> Vec<StateTransition> {
         let mut transitions = Vec::new();
+        let mut apply =
+            |lc: &mut MemoryLifecycle, to: MemoryState, reason: StateTransitionReason| {
+                let from = lc.state;
+                lc.transition_to(to, reason.clone());
+                transitions.push(StateTransition::new(from, to, reason));
+            };
 
-        // Check for suppression expiry first
         if lifecycle.state == MemoryState::Unavailable
             && lifecycle.is_suppression_expired()
             && self.config.auto_resolve_suppression
         {
-            let from = lifecycle.state;
-            lifecycle.transition_to(
+            apply(
+                lifecycle,
                 MemoryState::Dormant,
                 StateTransitionReason::SuppressionExpired,
             );
-            transitions.push(StateTransition::new(
-                from,
-                MemoryState::Dormant,
-                StateTransitionReason::SuppressionExpired,
-            ));
         }
-
-        // Check for Active -> Dormant decay
         if lifecycle.should_decay_to_dormant(&self.config) {
-            let from = lifecycle.state;
-            lifecycle.transition_to(MemoryState::Dormant, StateTransitionReason::TimeDecay);
-            transitions.push(StateTransition::new(
-                from,
+            apply(
+                lifecycle,
                 MemoryState::Dormant,
                 StateTransitionReason::TimeDecay,
-            ));
+            );
         }
-
-        // Check for Dormant -> Silent decay
         if lifecycle.should_decay_to_silent(&self.config) {
-            let from = lifecycle.state;
-            lifecycle.transition_to(MemoryState::Silent, StateTransitionReason::TimeDecay);
-            transitions.push(StateTransition::new(
-                from,
+            apply(
+                lifecycle,
                 MemoryState::Silent,
                 StateTransitionReason::TimeDecay,
-            ));
+            );
         }
-
         transitions
     }
 
-    /// Batch update multiple lifecycles.
-    ///
-    /// # Returns
-    ///
-    /// Total number of transitions applied.
     pub fn batch_update(&self, lifecycles: &mut [MemoryLifecycle]) -> BatchUpdateResult {
         let mut result = BatchUpdateResult::default();
-
         for lifecycle in lifecycles {
-            let transitions = self.update_lifecycle(lifecycle);
-            for t in transitions {
+            for t in self.update_lifecycle(lifecycle) {
                 match t.to_state {
                     MemoryState::Dormant => {
                         if matches!(t.reason, StateTransitionReason::SuppressionExpired) {
@@ -1110,44 +680,26 @@ impl StateUpdateService {
                 result.total_transitions += 1;
             }
         }
-
         result
     }
 }
 
-/// Result of a batch update operation.
+/// Aggregate counters returned by [`StateUpdateService::batch_update`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchUpdateResult {
-    /// Total transitions applied
     pub total_transitions: usize,
-    /// Active -> Dormant transitions
     pub active_to_dormant: usize,
-    /// Dormant -> Silent transitions
     pub dormant_to_silent: usize,
-    /// Suppressions that were resolved
     pub suppressions_resolved: usize,
 }
 
-// ============================================================================
-// ACCESSIBILITY CALCULATOR
-// ============================================================================
-
-/// Calculates effective accessibility scores for retrieval ranking.
-///
-/// Combines:
-/// - State-based accessibility (Active: 1.0, Dormant: 0.7, Silent: 0.3, Unavailable: 0.05)
-/// - Recency boost (recently accessed memories get a boost)
-/// - Access frequency boost (frequently accessed memories get a boost)
+/// Calculates effective accessibility scores combining state, recency, and frequency.
 #[derive(Debug, Clone)]
 pub struct AccessibilityCalculator {
-    /// Weight for recency in the final score (0.0-1.0)
     pub recency_weight: f64,
-    /// Weight for access frequency in the final score (0.0-1.0)
     pub frequency_weight: f64,
-    /// Half-life for recency decay in hours
     pub recency_half_life_hours: f64,
-    /// Access count at which frequency bonus maxes out
     pub frequency_saturation_count: u32,
 }
 
@@ -1163,148 +715,83 @@ impl Default for AccessibilityCalculator {
 }
 
 impl AccessibilityCalculator {
-    /// Calculate the effective accessibility score for a memory.
-    ///
-    /// # Arguments
-    ///
-    /// * `lifecycle` - The memory's lifecycle state
-    /// * `base_score` - The base relevance score from search (0.0-1.0)
-    ///
-    /// # Returns
-    ///
-    /// Adjusted score factoring in accessibility (0.0-1.0).
     pub fn calculate(&self, lifecycle: &MemoryLifecycle, base_score: f64) -> f64 {
         let state_multiplier = lifecycle.state.accessibility_multiplier();
-
-        // Recency boost: exponential decay based on time since last access
-        let minutes_since_access = Utc::now()
+        let mins = Utc::now()
             .signed_duration_since(lifecycle.last_access)
             .num_minutes()
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
-        let hours_since_access = f64::from(i32::try_from(minutes_since_access).unwrap_or(0)) / 60.0;
-        let recency_factor = 0.5_f64.powf(hours_since_access / self.recency_half_life_hours);
-        let recency_boost = recency_factor * self.recency_weight;
-
-        // Frequency boost: logarithmic saturation
-        let frequency_factor =
-            f64::from(lifecycle.access_count.min(self.frequency_saturation_count))
-                / f64::from(self.frequency_saturation_count);
-        let frequency_boost = frequency_factor * self.frequency_weight;
-
-        // Combine: base * state_multiplier + boosts
-        let raw_score = base_score * state_multiplier + recency_boost + frequency_boost;
-
-        // Clamp to valid range
-        raw_score.clamp(0.0, 1.0)
+        let hours = f64::from(i32::try_from(mins).unwrap_or(0)) / 60.0;
+        let recency_boost =
+            0.5_f64.powf(hours / self.recency_half_life_hours) * self.recency_weight;
+        let freq_boost = (f64::from(lifecycle.access_count.min(self.frequency_saturation_count))
+            / f64::from(self.frequency_saturation_count))
+            * self.frequency_weight;
+        (base_score * state_multiplier + recency_boost + freq_boost).clamp(0.0, 1.0)
     }
 
-    /// Calculate minimum similarity threshold for a given state.
-    ///
-    /// Silent memories require higher similarity to be retrieved.
     pub fn minimum_similarity_for_state(&self, state: MemoryState, base_threshold: f64) -> f64 {
         match state {
-            MemoryState::Active => base_threshold * 0.8, // Lower threshold
+            MemoryState::Active => base_threshold * 0.8,
             MemoryState::Dormant => base_threshold,
-            MemoryState::Silent => base_threshold * 1.5, // Higher threshold
-            MemoryState::Unavailable => 1.1,             // Effectively unreachable
+            MemoryState::Silent => base_threshold * 1.5,
+            MemoryState::Unavailable => 1.1,
         }
     }
 }
 
-// ============================================================================
-// MEMORY STATE QUERY RESULT
-// ============================================================================
-
-/// Extended information about a memory's state for user queries.
-///
-/// This provides transparency about why a memory might be harder to access.
+/// Extended diagnostic view of a memory's accessibility state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryStateInfo {
-    /// Current state
     pub state: MemoryState,
-    /// Human-readable explanation of current state
     pub explanation: String,
-    /// Current accessibility (0.0-1.0)
     pub accessibility: f64,
-    /// How many times accessed
     pub access_count: u32,
-    /// Last access time
     pub last_access: DateTime<Utc>,
-    /// Time since last access in human-readable format
     pub time_since_access: String,
-    /// If applicable, why the memory is in this state
     pub state_reason: Option<String>,
-    /// If suppressed, when it will be accessible again
     pub accessible_after: Option<DateTime<Utc>>,
-    /// Recent state transitions
     pub recent_transitions: Vec<StateTransition>,
-    /// Recommendations for improving accessibility
     pub recommendations: Vec<String>,
 }
 
 impl MemoryStateInfo {
-    /// Create state info from a lifecycle.
     pub fn from_lifecycle(lifecycle: &MemoryLifecycle) -> Self {
         let now = Utc::now();
-        let duration_since_access = now.signed_duration_since(lifecycle.last_access);
-
-        // Format time since access
-        let time_since_access = if duration_since_access.num_days() > 0 {
-            format!("{} days ago", duration_since_access.num_days())
-        } else if duration_since_access.num_hours() > 0 {
-            format!("{} hours ago", duration_since_access.num_hours())
-        } else if duration_since_access.num_minutes() > 0 {
-            format!("{} minutes ago", duration_since_access.num_minutes())
+        let dur = now.signed_duration_since(lifecycle.last_access);
+        let time_since_access = if dur.num_days() > 0 {
+            format!("{} days ago", dur.num_days())
+        } else if dur.num_hours() > 0 {
+            format!("{} hours ago", dur.num_hours())
+        } else if dur.num_minutes() > 0 {
+            format!("{} minutes ago", dur.num_minutes())
         } else {
             "just now".to_string()
         };
 
-        // Get state reason from most recent transition
-        let state_reason = lifecycle
-            .state_history
-            .back()
-            .map(|t| t.reason.description());
-
-        // Generate recommendations
         let mut recommendations = Vec::new();
         match lifecycle.state {
-            MemoryState::Silent => {
-                recommendations.push(
-                    "This memory needs a strong, specific cue to be retrieved. \
-                     Try using more detailed search terms."
-                        .to_string(),
-                );
-            }
+            MemoryState::Silent => recommendations.push(
+                "This memory needs a strong, specific cue to be retrieved. Try using more detailed search terms."
+                    .to_string(),
+            ),
             MemoryState::Unavailable => {
                 if let Some(until) = lifecycle.suppression_until
                     && until > now
                 {
                     recommendations.push(format!(
-                        "This memory is temporarily suppressed. \
-                             It will become accessible again after {}.",
+                        "This memory is temporarily suppressed. It will become accessible again after {}.",
                         until.format("%Y-%m-%d %H:%M UTC")
                     ));
                 }
             }
-            MemoryState::Dormant if duration_since_access.num_days() > 20 => {
-                recommendations.push(
-                    "Consider accessing this memory soon to prevent it from \
-                     becoming harder to retrieve."
-                        .to_string(),
-                );
-            }
+            MemoryState::Dormant if dur.num_days() > 20 => recommendations.push(
+                "Consider accessing this memory soon to prevent it from becoming harder to retrieve."
+                    .to_string(),
+            ),
             _ => {}
         }
-
-        // Get recent transitions (last 5)
-        let recent_transitions: Vec<_> = lifecycle
-            .state_history
-            .iter()
-            .rev()
-            .take(5)
-            .cloned()
-            .collect();
 
         Self {
             state: lifecycle.state,
@@ -1313,18 +800,21 @@ impl MemoryStateInfo {
             access_count: lifecycle.access_count,
             last_access: lifecycle.last_access,
             time_since_access,
-            state_reason,
-            accessible_after: if lifecycle.state == MemoryState::Unavailable {
-                lifecycle.suppression_until
-            } else {
-                None
-            },
-            recent_transitions,
+            state_reason: lifecycle
+                .state_history
+                .back()
+                .map(|t| t.reason.description()),
+            accessible_after: (lifecycle.state == MemoryState::Unavailable)
+                .then_some(lifecycle.suppression_until)
+                .flatten(),
+            recent_transitions: lifecycle
+                .state_history
+                .iter()
+                .rev()
+                .take(5)
+                .cloned()
+                .collect(),
             recommendations,
         }
     }
 }
-
-// ============================================================================
-// TESTS
-// ============================================================================

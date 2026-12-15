@@ -1,24 +1,20 @@
 //! GhostLink on a Strata log: the causal proof engine surface.
-//!
-//! Both propose lenses, weave, inspect, bounty, explore, predict and harden,
-//! answered from the log's recorded structure: ids, exact scope / node_type
-//! / tag identity, typed edges, woven composition records, FSRS state and
-//! log sequence numbers. No content text, embedding, keyword, BM25/FTS or
-//! tag-name overlap admits, ranks, pairs or explains anything here; content
-//! previews ride along as reading material only. Every write goes through
-//! the store's PROPOSE -> GATE -> EFFECT path and reports its receipt.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use strata::store::{
-    BridgeCandidate, BridgeReport, CompositionRecord, DivergentEval, GhostSnapshot, Lane, PathStep,
-    PoolFilter, StrataStore, W_CLOSED_BY, W_DERIVED_FROM, W_TOUCHED_ARTIFACT,
-    W_TOUCHED_ASSOCIATION,
+    BridgeCandidate, BridgeReport, COMPOSITION_NODE_TYPE, CompositionRecord, ConnectionRecord,
+    DivergentEval, EdgeKind, GHOSTLINK_TAG, GhostSnapshot, HYPOTHESIS_NODE_TYPE,
+    HYPOTHESIS_SOURCE_PREFIX, HYPOTHESIS_TAG, LEGACY_INFERRED, LENS_TAG_PREFIX, Lane,
+    MEASURED_MEMBER_CAP, NodeRecord, OUTCOME_TAG_PREFIX, PathStep, PoolFilter, SourceKey,
+    StrataStore, W_CLOSED_BY, W_DERIVED_FROM, W_TOUCHED_ARTIFACT, W_TOUCHED_ASSOCIATION, WEAVE_TAG,
+    composition_pair, hypothesis_record, weave_source,
 };
 use vestige_core::Storage;
 use vestige_core::composition::{
@@ -27,10 +23,10 @@ use vestige_core::composition::{
 use vestige_core::storage::NeverComposedCandidate;
 
 use super::{
-    StrataMemory, blocking_secrets_in, live_memory, map_store, receipt_id_for, retrievable,
+    StrataMemory, blocking_secrets_in, i64_to_f64, live_memory, map_store, receipt_id_for,
+    retrievability_at_of, retrievability_of, retrievable, similarity,
 };
 
-/// What no lens ever uses to admit, rank, pair or explain.
 pub const NEVER_USES: &[&str] = &[
     "embeddings",
     "text-vector cosine",
@@ -39,27 +35,27 @@ pub const NEVER_USES: &[&str] = &[
     "tag-name overlap",
     "free-text retrieval",
 ];
-
-/// Source-system prefix of a seeded invariant law.
 pub const HARDEN_SOURCE_PREFIX: &str = "ghostlink-harden:";
+pub const MAX_WEAVE_EVIDENCE: usize = 8;
+pub const EVIDENCE_TAG_PREFIX: &str = "evidence:";
+pub const SPAN_TAG_PREFIX: &str = "span:";
 
 const PREVIEW_CHARS: usize = 160;
 const EXPLORE_MAX_HOPS: u32 = 6;
-
+const CARD_MAX_CHARS: usize = 400;
+const STRENGTH_WEIGHT: f64 = 3.0;
 const CLAIM_BOUNDARY: &str = "Pairs have no recorded joint composition in this log. A bridge pair is connected by recorded typed edges; a divergent pair is joined by no recorded edge at all. Neither is proof of causality, correctness or worldwide novelty: weave the outcome once tested.";
 const JUXTAPOSITION_NOTE: &str = "Juxtaposition pairs are forced, not found: no recorded relation joins them and at least one member has no typed profile, so nothing measured their divergence. Treat each as an experiment to run, then weave the outcome; weaving gives both members a typed profile.";
 
-/// Which propose lens.
+type PartnerTally = (usize, Vec<String>, String);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lens {
-    /// Pairs within three recorded typed-edge hops.
     Bridge,
-    /// Pairs no recorded edge joins.
     Divergent,
 }
 
 impl Lens {
-    /// Parse the wire value; absent is the bridge lens.
     pub fn parse(value: Option<&str>) -> Result<Lens, String> {
         match value.map(str::trim) {
             None | Some("bridge") => Ok(Lens::Bridge),
@@ -70,7 +66,6 @@ impl Lens {
         }
     }
 
-    /// Wire name.
     pub fn as_str(self) -> &'static str {
         match self {
             Lens::Bridge => "bridge",
@@ -79,34 +74,21 @@ impl Lens {
     }
 }
 
-/// A propose call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposeRequest {
-    /// Lens.
     pub lens: Lens,
-    /// Exact scope; `None` considers every scope.
     pub scope: Option<String>,
-    /// Exact tags; both members must carry one. Empty is no filter.
     pub tags: Vec<String>,
-    /// Page size.
     pub limit: usize,
-    /// Divergent-lens cursor from the previous page.
     pub cursor: Option<String>,
-    /// Most pairs one memory may take on a page (`usize::MAX` is
-    /// uncapped).
     pub per_memory: usize,
 }
 
-/// One invariant law to seed through `harden`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardenSeed {
-    /// Law id (a tag and the idempotency key).
     pub law_id: String,
-    /// Law name.
     pub name: String,
-    /// Plain reading-material content.
     pub content: String,
-    /// Exact tags.
     pub tags: Vec<String>,
 }
 
@@ -115,19 +97,14 @@ fn memory(storage: &Storage) -> Result<Arc<StrataMemory>, String> {
         .ok_or_else(|| "ghostlink: the Strata log is not open in this process".to_string())
 }
 
-/// `mem-` ids keep their last 8 chars; other ids their first 8 chars.
 pub fn short_id(id: &str) -> String {
-    match id.strip_prefix("mem-") {
-        Some(rest) => {
-            let count = rest.chars().count();
-            if count > 8 {
-                rest.chars().skip(count - 8).collect()
-            } else {
-                id.chars().take(8).collect()
-            }
+    if let Some(rest) = id.strip_prefix("mem-") {
+        let count = rest.chars().count();
+        if count > 8 {
+            return rest.chars().skip(count - 8).collect();
         }
-        None => id.chars().take(8).collect(),
     }
+    id.chars().take(8).collect()
 }
 
 fn preview(content: &str) -> String {
@@ -140,26 +117,19 @@ fn preview(content: &str) -> String {
 
 fn node_type_of(store: &StrataStore, id: &str) -> String {
     store
-        .get_node(id)
-        .map_or_else(|| "artifact".to_string(), |record| record.node_type)
+        .node_record(id)
+        .map_or_else(|| "artifact".to_string(), |r| r.node_type.clone())
 }
 
 fn path_json(path: &[PathStep]) -> Vec<Value> {
     path.iter()
-        .map(|step| {
-            json!({
-                "from": step.from,
-                "kind": step.kind,
-                "to": step.to,
-                "reversed": step.reversed,
-            })
-        })
+        .map(|s| json!({ "from": s.from, "kind": s.kind, "to": s.to, "reversed": s.reversed }))
         .collect()
 }
 
 fn kinds_arrow(path: &[PathStep]) -> String {
     path.iter()
-        .map(|step| step.kind.as_str())
+        .map(|s| s.kind.as_str())
         .collect::<Vec<_>>()
         .join(" -> ")
 }
@@ -168,20 +138,20 @@ fn plural(count: u32, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-fn record_json(store: &StrataStore, record: &CompositionRecord) -> Value {
+fn record_json(store: &StrataStore, r: &CompositionRecord) -> Value {
     json!({
-        "id": record.id,
-        "firstId": record.first_id,
-        "secondId": record.second_id,
-        "outcomeType": record.outcome_type,
-        "lens": record.lens,
-        "scope": record.scope,
-        "createdAtMs": record.created_at_ms,
-        "receiptId": record.origin_seq.map(receipt_id_for),
-        "memberEdges": record.member_edges,
-        "complete": record.complete,
-        "firstNodeType": node_type_of(store, &record.first_id),
-        "secondNodeType": node_type_of(store, &record.second_id),
+        "id": r.id,
+        "firstId": r.first_id,
+        "secondId": r.second_id,
+        "outcomeType": r.outcome_type,
+        "lens": r.lens,
+        "scope": r.scope,
+        "createdAtMs": r.created_at_ms,
+        "receiptId": r.origin_seq.map(receipt_id_for),
+        "memberEdges": r.member_edges,
+        "complete": r.complete,
+        "firstNodeType": node_type_of(store, &r.first_id),
+        "secondNodeType": node_type_of(store, &r.second_id),
     })
 }
 
@@ -200,24 +170,10 @@ fn filter_of(request: &ProposeRequest) -> PoolFilter {
     }
 }
 
-// ----------------------------------------------------------------------
-// Bridge lens
-// ----------------------------------------------------------------------
-
-/// Weight of the proof-strength term in a Strata bridge score.
-const STRENGTH_WEIGHT: f64 = 3.0;
-
-/// A Strata bridge score: `1.5 + 3 * strength + 1.5 * novelty + trust +
-/// outcomeAdjustment`. `strength` (0..=1) is the proof path's strength
-/// ([`GhostSnapshot::path_evidence`]); it takes the place the legacy score
-/// gives `1/hops`, so a strong 2-hop causal path outranks a 1-hop
-/// auto-connect association, and only a 1-hop causal pair between two
-/// memories nothing else touches can reach the 7.0 ceiling.
 pub fn strata_bridge_score(strength: f64, novelty: f64, trust: f64, adjustment: f64) -> f64 {
     1.5 + STRENGTH_WEIGHT * strength + 1.5 * novelty + trust + adjustment
 }
 
-/// A bridge candidate with its score parts.
 struct ScoredBridge {
     candidate: BridgeCandidate,
     score: f64,
@@ -228,13 +184,6 @@ struct ScoredBridge {
     prior_outcomes: Vec<String>,
 }
 
-/// The best `limit` bridge pairs with their score parts, best first, each
-/// memory at most `per_memory` times, plus the walk's report and how many
-/// pairs it admitted. Pairs are scored as the bounded walk finds them
-/// (`GhostSnapshot::bridge_ranked`), by their proof path's strength, with
-/// retention read at the log's head clock, so a page is a function of the
-/// log head and memory stays bounded by the page however many pairs a hub
-/// admits.
 fn rank_bridges(
     store: &StrataStore,
     snapshot: &GhostSnapshot<'_>,
@@ -242,13 +191,7 @@ fn rank_bridges(
     per_memory: usize,
 ) -> (BridgeReport, usize, Vec<ScoredBridge>) {
     let clock = store.head_clock_ms();
-    let retention_of = |id: &str| {
-        store
-            .retrievability_at(id, clock)
-            .ok()
-            .flatten()
-            .unwrap_or(0.0)
-    };
+    let retention_of = |id: &str| retrievability_at_of(store, id, clock);
     let mut retention: HashMap<String, f64> = HashMap::new();
     let mut outcomes: HashMap<String, Vec<String>> = HashMap::new();
     let (report, admitted) =
@@ -302,14 +245,14 @@ fn rank_bridges(
     (report, admitted, scored)
 }
 
-fn bridge_question(store: &StrataStore, candidate: &BridgeCandidate) -> String {
+fn bridge_question(store: &StrataStore, c: &BridgeCandidate) -> String {
     format!(
         "{} {} reaches {} {} through {}, but they were never composed. What does the first establish about the second along this path? State one testable claim and the observation that would falsify it, then weave the outcome.",
-        node_type_of(store, &candidate.first_id),
-        short_id(&candidate.first_id),
-        node_type_of(store, &candidate.second_id),
-        short_id(&candidate.second_id),
-        kinds_arrow(&candidate.path),
+        node_type_of(store, &c.first_id),
+        short_id(&c.first_id),
+        node_type_of(store, &c.second_id),
+        short_id(&c.second_id),
+        kinds_arrow(&c.path),
     )
 }
 
@@ -322,11 +265,10 @@ fn bridge_reason(hops: u32) -> String {
 
 fn content_preview(store: &StrataStore, id: &str) -> String {
     store
-        .get_node(id)
-        .map_or_default(|record| preview(&record.content))
+        .node_record(id)
+        .map_or_else(String::new, |r| preview(&r.content))
 }
 
-/// Bridge candidates as the `MemoryStore` trait returns them (no proof).
 pub(super) fn bridge_trait_candidates(
     memory: &StrataMemory,
     scope: Option<&str>,
@@ -342,8 +284,8 @@ pub(super) fn bridge_trait_candidates(
     scored
         .into_iter()
         .map(|item| {
-            let first = store.get_node(&item.candidate.first_id);
-            let second = store.get_node(&item.candidate.second_id);
+            let first = store.node_record(&item.candidate.first_id);
+            let second = store.node_record(&item.candidate.second_id);
             NeverComposedCandidate {
                 first_id: item.candidate.first_id.clone(),
                 second_id: item.candidate.second_id.clone(),
@@ -456,18 +398,16 @@ fn propose_bridge(memory: &StrataMemory, request: &ProposeRequest) -> Value {
     if candidates.is_empty()
         && let Some(obj) = admission.as_object_mut()
     {
-        obj.insert(
-            "emptyBecause".to_string(),
-            json!(if pool_size < 2 {
-                "the pool has fewer than two live memories for this scope and tag filter"
-            } else if with_edges == 0 {
-                "no pool memory has a recorded touched, derived_from or closed_by edge; record typed edges or weave compositions, or ask lens='divergent' for pairs no recorded edge joins"
-            } else if woven > 0 && admitted == 0 {
-                "every pair within 3 typed hops is already woven"
-            } else {
-                "no two pool memories are within 3 recorded typed-edge hops"
-            }),
-        );
+        let why = if pool_size < 2 {
+            "the pool has fewer than two live memories for this scope and tag filter"
+        } else if with_edges == 0 {
+            "no pool memory has a recorded touched, derived_from or closed_by edge; record typed edges or weave compositions, or ask lens='divergent' for pairs no recorded edge joins"
+        } else if woven > 0 && admitted == 0 {
+            "every pair within 3 typed hops is already woven"
+        } else {
+            "no two pool memories are within 3 recorded typed-edge hops"
+        };
+        obj.insert("emptyBecause".to_string(), json!(why));
     }
     json!({
         "mode": "propose",
@@ -483,42 +423,28 @@ fn propose_bridge(memory: &StrataMemory, request: &ProposeRequest) -> Value {
     })
 }
 
-// ----------------------------------------------------------------------
-// Divergent lens
-// ----------------------------------------------------------------------
-
 fn path_min_json(eval: &DivergentEval) -> Value {
-    match eval.path_min {
-        Some(hops) => json!(hops),
-        None => json!("beyond_6"),
-    }
+    eval.path_min
+        .map_or_else(|| json!("beyond_6"), |hops| json!(hops))
 }
 
 fn nearest_path(eval: &DivergentEval) -> String {
-    match eval.path_min {
-        None => "none within 6 hops".to_string(),
-        Some(hops) => format!(
-            "{} via {}",
-            plural(hops, "hop", "hops"),
-            kinds_arrow(&eval.path)
-        ),
-    }
+    eval.path_min.map_or_else(
+        || "none within 6 hops".to_string(),
+        |hops| {
+            format!(
+                "{} via {}",
+                plural(hops, "hop", "hops"),
+                kinds_arrow(&eval.path)
+            )
+        },
+    )
 }
 
 fn divergent_json(store: &StrataStore, head: u64, as_of_ms: i64, eval: &DivergentEval) -> Value {
     let (first, second) = (&eval.first_id, &eval.second_id);
-    let first_record = store.get_node(first);
-    let second_record = store.get_node(second);
-    let scope_of = |record: &Option<strata::store::NodeRecord>| {
-        record.as_ref().map_or_default(|r| r.scope.clone())
-    };
-    let retention = |id: &str| {
-        store
-            .retrievability_at(id, as_of_ms)
-            .ok()
-            .flatten()
-            .unwrap_or(0.0)
-    };
+    let first_record = store.node_record(first);
+    let second_record = store.node_record(second);
     let (first_type, second_type) = (node_type_of(store, first), node_type_of(store, second));
     let reason = match (eval.lane, eval.divergence) {
         (Lane::Measured, Some(divergence)) => format!(
@@ -560,10 +486,10 @@ fn divergent_json(store: &StrataStore, head: u64, as_of_ms: i64, eval: &Divergen
         "divergence": eval.divergence,
         "firstNodeType": first_type,
         "secondNodeType": second_type,
-        "firstScope": scope_of(&first_record),
-        "secondScope": scope_of(&second_record),
-        "firstRetention": retention(first),
-        "secondRetention": retention(second),
+        "firstScope": first_record.as_ref().map_or_default(|r| r.scope.clone()),
+        "secondScope": second_record.as_ref().map_or_default(|r| r.scope.clone()),
+        "firstRetention": retrievability_at_of(store, first, as_of_ms),
+        "secondRetention": retrievability_at_of(store, second, as_of_ms),
         "firstPreview": first_record.as_ref().map_or_default(|r| preview(&r.content)),
         "secondPreview": second_record.as_ref().map_or_default(|r| preview(&r.content)),
         "sharedTags": [],
@@ -577,16 +503,13 @@ fn divergent_json(store: &StrataStore, head: u64, as_of_ms: i64, eval: &Divergen
 
 fn propose_divergent(memory: &StrataMemory, request: &ProposeRequest) -> Result<Value, String> {
     let store = memory.lock();
-    // Every typed member is measured: block pairs seeded by the log head,
-    // walked across pages.
     let snapshot = store
         .ghost_snapshot(filter_of(request))
         .with_rotating_window();
     let page = snapshot
         .divergent_page_with(request.cursor.as_deref(), request.limit, request.per_memory)
         .map_err(|err| err.to_string())?;
-    let head = page.head_seq;
-    let as_of = page.retention_as_of_ms;
+    let (head, as_of) = (page.head_seq, page.retention_as_of_ms);
     let candidates: Vec<Value> = page
         .measured
         .iter()
@@ -601,8 +524,7 @@ fn propose_divergent(memory: &StrataMemory, request: &ProposeRequest) -> Result<
         "divergence": "1 - |Nt(a) & Nt(b)| / sqrt(|Nt(a)| * |Nt(b)|), Nt = neighbor ids over touched / derived_from / closed_by edges",
         "lanes": "measured (both typed profiles exist): score = min(pathMin, 7) x divergence, best first, ties to the pair whose weaker side has more typed neighbors (min(|Nt(a)|, |Nt(b)|)), then ids. juxtaposition (a profile is empty): no score; a deterministic spread sampler picks pairs, preferring pairs beyond the radius",
         "measuredWindow": format!(
-            "every typed member is measured: up to {} members per window, in blocks seeded by the log head; the lane walks every block pair across pages (window {} of {} on this page)",
-            strata::store::MEASURED_MEMBER_CAP,
+            "every typed member is measured: up to {MEASURED_MEMBER_CAP} members per window, in blocks seeded by the log head; the lane walks every block pair across pages (window {} of {} on this page)",
             s.measured_window_index + 1,
             s.measured_windows
         ),
@@ -616,25 +538,20 @@ fn propose_divergent(memory: &StrataMemory, request: &ProposeRequest) -> Result<
     if candidates.is_empty()
         && let Some(obj) = admission.as_object_mut()
     {
-        obj.insert(
-            "emptyBecause".to_string(),
-            json!(if s.pool_size < 2 {
-                "the pool has fewer than two live memories for this scope and tag filter"
-            } else if s.eligible_pairs == 0 {
-                "every pool pair is already joined by a recorded edge or woven"
-            } else {
-                "this cursor has walked the whole schedule; omit it to start again"
-            }),
-        );
+        let why = if s.pool_size < 2 {
+            "the pool has fewer than two live memories for this scope and tag filter"
+        } else if s.eligible_pairs == 0 {
+            "every pool pair is already joined by a recorded edge or woven"
+        } else {
+            "this cursor has walked the whole schedule; omit it to start again"
+        };
+        obj.insert("emptyBecause".to_string(), json!(why));
     }
     Ok(json!({
         "mode": "propose",
         "lens": "divergent",
         "candidates": candidates,
-        "laneCounts": {
-            "measured": page.measured.len(),
-            "juxtaposition": page.juxtaposition.len(),
-        },
+        "laneCounts": { "measured": page.measured.len(), "juxtaposition": page.juxtaposition.len() },
         "eligiblePairs": {
             "total": s.eligible_pairs,
             "measured": s.measured_eligible_pairs,
@@ -666,13 +583,10 @@ fn propose_divergent(memory: &StrataMemory, request: &ProposeRequest) -> Result<
     }))
 }
 
-/// `propose` on a Strata log.
 pub fn propose(storage: &Storage, request: &ProposeRequest) -> Result<Value, String> {
-    let memory = memory(storage)?;
-    propose_with(&memory, request)
+    propose_with(memory(storage)?.as_ref(), request)
 }
 
-/// `propose` against an open [`StrataMemory`].
 pub fn propose_with(memory: &StrataMemory, request: &ProposeRequest) -> Result<Value, String> {
     match request.lens {
         Lens::Bridge => Ok(propose_bridge(memory, request)),
@@ -680,12 +594,6 @@ pub fn propose_with(memory: &StrataMemory, request: &ProposeRequest) -> Result<V
     }
 }
 
-/// One line for the reflex hook. `UserPromptSubmit` and `SessionStart` name
-/// a single never-composed pair (handles, path, composition question) and
-/// tell the agent to seal it with `open`. `Stop` and `SubagentStop` name one
-/// sealed hypothesis that `weave` has not closed. Anything else, and any
-/// store that is not a Strata log, yields nothing. Errors yield nothing: the
-/// hook must not fail.
 pub fn reflex_line(storage: &Storage, event: &str) -> Option<String> {
     type ReflexLineCacheMap = HashMap<(PathBuf, String), (u64, Option<String>)>;
     static REFLEX_LINE_CACHE: OnceLock<Mutex<ReflexLineCacheMap>> = OnceLock::new();
@@ -731,30 +639,22 @@ fn propose_reflex_line(storage: &Storage) -> Option<String> {
         cursor: None,
         per_memory: 1,
     };
-    let page = propose(storage, &request).ok()?;
-    if page
-        .get("candidates")
-        .and_then(Value::as_array)
-        .is_none_or(std::vec::Vec::is_empty)
-    {
-        request.lens = Lens::Divergent;
-        let page = propose(storage, &request).ok()?;
-        return page
-            .get("candidates")
+    let first_of = |page: &Value| {
+        page.get("candidates")
             .and_then(Value::as_array)
             .and_then(|rows| rows.first())
-            .map(format_reflex_pair);
+            .map(format_reflex_pair)
+    };
+    if let Some(line) = propose(storage, &request).ok().and_then(|p| first_of(&p)) {
+        return Some(line);
     }
-    page.get("candidates")
-        .and_then(Value::as_array)
-        .and_then(|rows| rows.first())
-        .map(format_reflex_pair)
+    request.lens = Lens::Divergent;
+    propose(storage, &request).ok().and_then(|p| first_of(&p))
 }
 
 fn format_reflex_pair(candidate: &Value) -> String {
-    let first = candidate["firstId"].as_str().unwrap_or("");
-    let second = candidate["secondId"].as_str().unwrap_or("");
-    let question = candidate["compositionQuestion"].as_str().unwrap_or("");
+    let s = |k: &str| candidate.get(k).and_then(Value::as_str).unwrap_or("");
+    let (first, second, question) = (s("firstId"), s("secondId"), s("compositionQuestion"));
     format!(
         "GhostLink: compose {first} and {second}. {question} Seal the card with ghostlink open (claim, bridge, discriminator, predict_if_true, predict_if_false) before writing a claim that joins them. recall(handle=\"{first}\") and recall(handle=\"{second}\")."
     )
@@ -766,28 +666,19 @@ fn unclosed_reflex_line(storage: &Storage) -> Option<String> {
     let nodes = store.get_all_nodes_in_scope(vestige_core::DEFAULT_MEMORY_SCOPE);
     let closed: HashSet<&str> = nodes
         .iter()
-        .flat_map(|node| node.tags.iter())
-        .filter_map(|tag| tag.strip_prefix("closes:"))
+        .flat_map(|n| n.tags.iter())
+        .filter_map(|t| t.strip_prefix("closes:"))
         .collect();
     let open = nodes
         .iter()
-        .filter(|node| {
-            node.is_live()
-                && strata::store::hypothesis_record(node)
-                && !closed.contains(node.id.as_str())
-        })
-        .max_by_key(|node| node.created_at_ms)?;
+        .filter(|n| n.is_live() && hypothesis_record(n) && !closed.contains(n.id.as_str()))
+        .max_by_key(|n| n.created_at_ms)?;
     let id = &open.id;
     Some(format!(
         "GhostLink: hypothesis {id} is sealed and not closed. After the discriminator runs, weave the outcome with hypothesis_id=\"{id}\". recall(handle=\"{id}\")."
     ))
 }
 
-// ----------------------------------------------------------------------
-// Open: seal a hypothesis before the test
-// ----------------------------------------------------------------------
-
-/// The four fields the model may write. None of them is an outcome enum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HypothesisCard {
     pub claim: String,
@@ -796,8 +687,6 @@ pub struct HypothesisCard {
     pub predict_if_true: String,
     pub predict_if_false: String,
 }
-
-const CARD_MAX_CHARS: usize = 400;
 
 fn card_field(name: &str, value: &str) -> Result<String, String> {
     let value = value.trim();
@@ -811,7 +700,7 @@ fn card_field(name: &str, value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
-fn hypothesis_parents(record: &strata::store::NodeRecord) -> Option<(String, String)> {
+fn hypothesis_parents(record: &NodeRecord) -> Option<(String, String)> {
     let mut first = None;
     let mut second = None;
     for tag in &record.tags {
@@ -824,96 +713,88 @@ fn hypothesis_parents(record: &strata::store::NodeRecord) -> Option<(String, Str
     Some((first?, second?))
 }
 
-fn commitment_hash(
-    a: &str,
-    b: &str,
-    card: &HypothesisCard,
-    path: Option<&[strata::store::PathStep]>,
-) -> String {
+fn commitment_hash(a: &str, b: &str, card: &HypothesisCard, path: Option<&[PathStep]>) -> String {
     let mut body = format!(
         "v1\n{a}\n{b}\n{}\n{}\n{}\n{}\n{}\n",
         card.claim, card.bridge, card.discriminator, card.predict_if_true, card.predict_if_false
     );
-    match path {
-        None => body.push_str("witness:none\n"),
-        Some(steps) => {
-            body.push_str("witness:path\n");
-            for step in steps {
-                let _ = writeln!(
-                    body,
-                    "{}\t{}\t{}\t{}",
-                    step.from,
-                    step.kind,
-                    step.to,
-                    u8::from(step.reversed)
-                );
-            }
+    if let Some(steps) = path {
+        body.push_str("witness:path\n");
+        for step in steps {
+            let _ = writeln!(
+                body,
+                "{}\t{}\t{}\t{}",
+                step.from,
+                step.kind,
+                step.to,
+                u8::from(step.reversed)
+            );
         }
+    } else {
+        body.push_str("witness:none\n");
     }
-    hex_sha256(body.as_bytes())
+    let digest = Sha256::digest(body.as_bytes());
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
+fn canonical_pair<'a>(
+    op: &str,
+    first_id: &'a str,
+    second_id: &'a str,
+) -> Result<(&'a str, &'a str), String> {
+    let (f, s) = (first_id.trim(), second_id.trim());
+    if f.is_empty() || s.is_empty() {
+        return Err(format!("{op} needs first_id and second_id"));
     }
-    out
+    if f == s {
+        return Err(format!("{op} needs two distinct memories"));
+    }
+    Ok(if f <= s { (f, s) } else { (s, f) })
 }
 
-fn path_json_steps(path: &[strata::store::PathStep]) -> Value {
-    Value::Array(
-        path.iter()
-            .map(|step| {
-                json!({
-                    "from": step.from,
-                    "kind": step.kind,
-                    "to": step.to,
-                    "reversed": step.reversed,
-                })
-            })
-            .collect(),
-    )
+fn verify_payload_clean(
+    op: &str,
+    secret_what: &str,
+    content: &str,
+    tags: &[String],
+) -> Result<(), String> {
+    if !crate::tools::bot_fleet::scan_concealed_unicode(content).is_empty()
+        || tags
+            .iter()
+            .any(|t| !crate::tools::bot_fleet::scan_concealed_unicode(t).is_empty())
+    {
+        return Err(format!(
+            "GhostLink {op} rejected: concealed Unicode TAG/Bidi characters are forbidden in Strata"
+        ));
+    }
+    let texts = std::iter::once(content).chain(tags.iter().map(String::as_str));
+    if !blocking_secrets_in(texts).is_empty() {
+        return Err(format!(
+            "GhostLink {op} rejected: high-confidence secret detected in {secret_what} payload"
+        ));
+    }
+    Ok(())
 }
 
-/// Seal a hypothesis for a pair before any test runs.
-///
-/// The record commits to both parents, the card, and the admitting path
-/// frozen at this log head (or to the absence of one). It writes no
-/// admitting edge, so both lenses still propose the pair. `weave` with
-/// `hypothesis_id` is what closes it.
 pub fn open(
     storage: &Storage,
     first_id: &str,
     second_id: &str,
     card: &HypothesisCard,
 ) -> Result<Value, String> {
-    let claim = card_field("claim", &card.claim)?;
-    let bridge = card_field("bridge", &card.bridge)?;
-    let discriminator = card_field("discriminator", &card.discriminator)?;
-    let predict_if_true = card_field("predict_if_true", &card.predict_if_true)?;
-    let predict_if_false = card_field("predict_if_false", &card.predict_if_false)?;
     let card = HypothesisCard {
-        claim,
-        bridge,
-        discriminator,
-        predict_if_true,
-        predict_if_false,
+        claim: card_field("claim", &card.claim)?,
+        bridge: card_field("bridge", &card.bridge)?,
+        discriminator: card_field("discriminator", &card.discriminator)?,
+        predict_if_true: card_field("predict_if_true", &card.predict_if_true)?,
+        predict_if_false: card_field("predict_if_false", &card.predict_if_false)?,
     };
-    let (first_id, second_id) = (first_id.trim(), second_id.trim());
-    if first_id.is_empty() || second_id.is_empty() {
-        return Err("open needs first_id and second_id".into());
-    }
-    if first_id == second_id {
-        return Err("open needs two distinct memories".into());
-    }
-    let (a, b) = if first_id <= second_id {
-        (first_id, second_id)
-    } else {
-        (second_id, first_id)
-    };
+    let (a, b) = canonical_pair("open", first_id, second_id)?;
     let memory = memory(storage)?;
     let mut store = memory.lock();
     for id in [a, b] {
@@ -921,9 +802,7 @@ pub fn open(
             .get_node(id)
             .filter(retrievable)
             .ok_or_else(|| format!("memory not found or retired: {id}"))?;
-        if strata::store::composition_pair(&record).is_some()
-            || strata::store::hypothesis_record(&record)
-        {
+        if composition_pair(&record).is_some() || hypothesis_record(&record) {
             return Err(format!(
                 "{id} is a composition or a hypothesis; open seals two memories"
             ));
@@ -938,18 +817,23 @@ pub fn open(
     let path = snapshot.admitting_path(a, b);
     let hash = commitment_hash(a, b, &card, path.as_deref());
     let commit_tag = format!("commit:{hash}");
-    let scope = store.get_node(a).map_or_else(
+    let scope = store.node_record(a).map_or_else(
         || vestige_core::DEFAULT_MEMORY_SCOPE.to_string(),
-        |record| record.scope,
+        |r| r.scope.clone(),
     );
+    let witness = if path.is_some() {
+        "admitting_path"
+    } else {
+        "no_admitting_path"
+    };
+    let hops = path.as_ref().map(Vec::len);
+    let path_val = path
+        .as_ref()
+        .map_or_else(|| json!([]), |s| Value::Array(path_json(s)));
     if let Some(existing) = store
         .get_all_nodes_in_scope(&scope)
         .into_iter()
-        .find(|node| {
-            node.is_live()
-                && strata::store::hypothesis_record(node)
-                && node.tags.iter().any(|tag| tag == &commit_tag)
-        })
+        .find(|n| n.is_live() && hypothesis_record(n) && n.tags.iter().any(|t| t == &commit_tag))
     {
         return Ok(json!({
             "mode": "open",
@@ -958,61 +842,43 @@ pub fn open(
             "commitment": hash,
             "firstId": a,
             "secondId": b,
-            "witness": if path.is_some() { "admitting_path" } else { "no_admitting_path" },
-            "hops": path.as_ref().map(std::vec::Vec::len),
-            "path": path.as_ref().map(|steps| path_json_steps(steps)).unwrap_or(json!([])),
+            "witness": witness,
+            "hops": hops,
+            "path": path_val,
             "pairStillProposed": true,
             "note": "This card was already sealed at this log. The pair stays never-composed until weave closes it.",
         }));
     }
     drop(snapshot);
-    let witness_line = match &path {
-        Some(steps) => format!("Witness: admitting path of {} hop(s).", steps.len()),
-        None => "Witness: no admitting path within 3 hops.".to_string(),
-    };
+    let witness_line = path.as_ref().map_or_else(
+        || "Witness: no admitting path within 3 hops.".to_string(),
+        |steps| format!("Witness: admitting path of {} hop(s).", steps.len()),
+    );
     let content = format!(
         "GhostLink hypothesis {a} {b} commitment {hash}.\n{witness_line}\nClaim: {}\nBridge: {}\nDiscriminator: {}\nPredict if true: {}\nPredict if false: {}",
         card.claim, card.bridge, card.discriminator, card.predict_if_true, card.predict_if_false
     );
     let tags = vec![
-        strata::store::GHOSTLINK_TAG.to_string(),
-        strata::store::HYPOTHESIS_TAG.to_string(),
+        GHOSTLINK_TAG.to_string(),
+        HYPOTHESIS_TAG.to_string(),
         commit_tag,
         format!("hyp-a:{a}"),
         format!("hyp-b:{b}"),
     ];
-    if !crate::tools::bot_fleet::scan_concealed_unicode(&content).is_empty()
-        || tags
-            .iter()
-            .any(|t| !crate::tools::bot_fleet::scan_concealed_unicode(t).is_empty())
-    {
-        return Err(
-            "GhostLink open rejected: concealed Unicode TAG/Bidi characters are forbidden in Strata"
-                .into(),
-        );
-    }
-    let secret_texts: Vec<&str> = std::iter::once(content.as_str())
-        .chain(tags.iter().map(String::as_str))
-        .collect();
-    if !super::blocking_secrets_in(secret_texts).is_empty() {
-        return Err(
-            "GhostLink open rejected: high-confidence secret detected in hypothesis payload".into(),
-        );
-    }
-    let now = Utc::now().timestamp_millis();
+    verify_payload_clean("open", "hypothesis", &content, &tags)?;
     let (record_id, effect) = store
         .ingest_in_scope_with_receipt(
             strata::store::IngestInput {
                 content,
-                source: Some(strata::store::SourceKey {
-                    system: format!("{}{hash}", strata::store::HYPOTHESIS_SOURCE_PREFIX),
+                source: Some(SourceKey {
+                    system: format!("{HYPOTHESIS_SOURCE_PREFIX}{hash}"),
                     project: String::new(),
                     id: hash.clone(),
                 }),
                 source_updated_at_ms: None,
-                node_type: strata::store::HYPOTHESIS_NODE_TYPE.to_string(),
+                node_type: HYPOTHESIS_NODE_TYPE.to_string(),
                 tags,
-                created_at_ms: Some(now),
+                created_at_ms: Some(Utc::now().timestamp_millis()),
                 valid_from_ms: None,
                 valid_until_ms: None,
             },
@@ -1026,27 +892,16 @@ pub fn open(
         "commitment": hash,
         "firstId": a,
         "secondId": b,
-        "witness": if path.is_some() { "admitting_path" } else { "no_admitting_path" },
-        "hops": path.as_ref().map(std::vec::Vec::len),
-        "path": path.as_ref().map(|steps| path_json_steps(steps)).unwrap_or(json!([])),
-        "receipts": [{
-            "write": "hypothesis",
-            "id": record_id,
-            "receiptId": receipt_id_for(effect),
-        }],
+        "witness": witness,
+        "hops": hops,
+        "path": path_val,
+        "receipts": [{ "write": "hypothesis", "id": record_id, "receiptId": receipt_id_for(effect) }],
         "pairStillProposed": true,
         "globalNoveltyVerified": false,
         "note": "Sealed before the test. No admitting edge was written, so both lenses still propose the pair. weave with hypothesis_id closes it; the outcome enum is the tool's, not this card's.",
     }))
 }
 
-// ----------------------------------------------------------------------
-// Weave
-// ----------------------------------------------------------------------
-
-/// Record a composition outcome for a pair: one composition record through
-/// the gated ingest path, then `derived_from` edges from the record to each
-/// member. Every write reports its receipt. Re-weaving appends a record.
 pub fn weave(
     storage: &Storage,
     first_id: &str,
@@ -1057,27 +912,17 @@ pub fn weave(
     weave_with_evidence(storage, first_id, second_id, outcome_type, lens, &[])
 }
 
-/// One external finding woven into a pair: where it came from, the sha256 of
-/// the content that was fetched, and when. Vestige never fetches the URL; the
-/// hash lets anyone who fetches it later prove it is the same content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalEvidence {
     pub url: String,
     pub sha256: String,
     pub retrieved_at_ms: i64,
     pub note: Option<String>,
-    /// sha256 of the byte span the caller actually read inside the page.
     pub span_sha256: Option<String>,
     pub span_start: Option<u64>,
     pub span_end: Option<u64>,
 }
 
-/// Most external findings one weave may carry.
-pub const MAX_WEAVE_EVIDENCE: usize = 8;
-
-/// Parse `evidence` from a weave call. Everything is checked before anything
-/// is written: http(s) URLs only, a 64-hex sha256, an RFC 3339 `retrievedAt`
-/// that is not in the future, and a short optional note.
 pub fn parse_evidence(raw: Option<&Value>) -> Result<Vec<ExternalEvidence>, String> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
@@ -1098,8 +943,10 @@ pub fn parse_evidence(raw: Option<&Value>) -> Result<Vec<ExternalEvidence>, Stri
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        let scheme_ok = url.starts_with("https://") || url.starts_with("http://");
-        if !scheme_ok || url.len() > 2048 || url.chars().any(char::is_whitespace) {
+        if !(url.starts_with("https://") || url.starts_with("http://"))
+            || url.len() > 2048
+            || url.chars().any(char::is_whitespace)
+        {
             return Err(format!(
                 "evidence url must be an http(s) URL of at most 2048 characters: {url:?}"
             ));
@@ -1119,7 +966,7 @@ pub fn parse_evidence(raw: Option<&Value>) -> Result<Vec<ExternalEvidence>, Stri
             .get("retrievedAt")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let retrieved_at_ms = chrono::DateTime::parse_from_rfc3339(retrieved)
+        let retrieved_at_ms = DateTime::parse_from_rfc3339(retrieved)
             .map_err(|_| format!("evidence retrievedAt must be an RFC 3339 time for {url}"))?
             .timestamp_millis();
         if retrieved_at_ms > now_ms + 300_000 {
@@ -1152,7 +999,6 @@ pub fn parse_evidence(raw: Option<&Value>) -> Result<Vec<ExternalEvidence>, Stri
     Ok(out)
 }
 
-/// [`weave`] that closes a sealed hypothesis when `hypothesis_id` is set.
 pub fn weave_closing(
     storage: &Storage,
     first_id: &str,
@@ -1162,9 +1008,8 @@ pub fn weave_closing(
     evidence: &[ExternalEvidence],
     hypothesis_id: Option<&str>,
 ) -> Result<Value, String> {
-    let memory = memory(storage)?;
     weave_with(
-        &memory,
+        memory(storage)?.as_ref(),
         first_id,
         second_id,
         outcome_type,
@@ -1182,9 +1027,8 @@ pub fn weave_with_evidence(
     lens: Option<&str>,
     evidence: &[ExternalEvidence],
 ) -> Result<Value, String> {
-    let memory = memory(storage)?;
-    weave_with(
-        &memory,
+    weave_closing(
+        storage,
         first_id,
         second_id,
         outcome_type,
@@ -1193,12 +1037,6 @@ pub fn weave_with_evidence(
         None,
     )
 }
-
-/// Exact tag prefix for a woven finding: `evidence:<sha256>`, so `recall`
-/// finds the composition record by the content hash alone.
-pub const EVIDENCE_TAG_PREFIX: &str = "evidence:";
-/// Exact tag prefix for the byte span inside that page: `span:<sha256>`.
-pub const SPAN_TAG_PREFIX: &str = "span:";
 
 fn parse_span(entry: &Value, url: &str) -> Result<Option<(String, u64, u64)>, String> {
     let sha = entry.get("spanSha256").and_then(Value::as_str);
@@ -1226,8 +1064,6 @@ fn parse_span(entry: &Value, url: &str) -> Result<Option<(String, u64, u64)>, St
     Ok(Some((sha, start, end)))
 }
 
-/// The composition record's text: the pair, the outcome, and one line per
-/// external finding.
 fn composition_content(
     a: &str,
     b: &str,
@@ -1240,8 +1076,8 @@ fn composition_content(
     if !evidence.is_empty() {
         content.push_str("\nEvidence:");
         for e in evidence {
-            let when = chrono::DateTime::from_timestamp_millis(e.retrieved_at_ms)
-                .map_or_default(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let when = DateTime::from_timestamp_millis(e.retrieved_at_ms)
+                .map_or_default(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true));
             let _ = write!(
                 content,
                 "\n- {} sha256:{} retrieved {when}",
@@ -1279,7 +1115,6 @@ fn evidence_json(evidence: &[ExternalEvidence]) -> Value {
     )
 }
 
-/// [`weave`] against an open [`StrataMemory`].
 pub fn weave_with(
     memory: &StrataMemory,
     first_id: &str,
@@ -1302,33 +1137,22 @@ pub fn weave_with(
             ));
         }
     };
-    let (first_id, second_id) = (first_id.trim(), second_id.trim());
-    if first_id.is_empty() || second_id.is_empty() {
-        return Err("weave needs first_id and second_id".into());
-    }
-    if first_id == second_id {
-        return Err("weave needs two distinct memories".into());
-    }
-    let (a, b) = if first_id <= second_id {
-        (first_id, second_id)
-    } else {
-        (second_id, first_id)
-    };
+    let (a, b) = canonical_pair("weave", first_id, second_id)?;
     let mut store = memory.lock();
     for id in [a, b] {
         let record = store
             .get_node(id)
             .filter(retrievable)
             .ok_or_else(|| format!("memory not found or retired: {id}"))?;
-        if strata::store::composition_pair(&record).is_some() {
+        if composition_pair(&record).is_some() {
             return Err(format!(
                 "{id} is a composition record; weave composes two memories"
             ));
         }
     }
-    let scope = store.get_node(a).map_or_else(
+    let scope = store.node_record(a).map_or_else(
         || vestige_core::DEFAULT_MEMORY_SCOPE.to_string(),
-        |record| record.scope,
+        |r| r.scope.clone(),
     );
     let hypothesis_id = hypothesis_id.map(str::trim).filter(|id| !id.is_empty());
     if let Some(id) = hypothesis_id {
@@ -1336,7 +1160,7 @@ pub fn weave_with(
             .get_node(id)
             .filter(retrievable)
             .ok_or_else(|| format!("hypothesis not found or retired: {id}"))?;
-        if !strata::store::hypothesis_record(&record) {
+        if !hypothesis_record(&record) {
             return Err(format!("{id} is not a sealed GhostLink hypothesis"));
         }
         let parents = hypothesis_parents(&record)
@@ -1351,17 +1175,17 @@ pub fn weave_with(
         if store
             .get_all_nodes_in_scope(&scope)
             .iter()
-            .any(|node| node.tags.iter().any(|tag| tag == &closes))
+            .any(|n| n.tags.iter().any(|t| t == &closes))
         {
             return Err(format!("hypothesis {id} is already closed"));
         }
     }
     let content = composition_content(a, b, outcome_type, lens, evidence);
     let tags: Vec<String> = [
-        strata::store::GHOSTLINK_TAG.to_string(),
-        strata::store::WEAVE_TAG.to_string(),
-        format!("{}{outcome_type}", strata::store::OUTCOME_TAG_PREFIX),
-        format!("{}{lens}", strata::store::LENS_TAG_PREFIX),
+        GHOSTLINK_TAG.to_string(),
+        WEAVE_TAG.to_string(),
+        format!("{OUTCOME_TAG_PREFIX}{outcome_type}"),
+        format!("{LENS_TAG_PREFIX}{lens}"),
     ]
     .into_iter()
     .chain(
@@ -1372,41 +1196,23 @@ pub fn weave_with(
     .chain(evidence.iter().filter_map(|e| {
         e.span_sha256
             .as_ref()
-            .map(|span| format!("{SPAN_TAG_PREFIX}{span}"))
+            .map(|s| format!("{SPAN_TAG_PREFIX}{s}"))
     }))
     .chain(hypothesis_id.map(|id| format!("closes:{id}")))
     .collect();
-    if !crate::tools::bot_fleet::scan_concealed_unicode(&content).is_empty()
-        || tags
-            .iter()
-            .any(|t| !crate::tools::bot_fleet::scan_concealed_unicode(t).is_empty())
-    {
-        return Err(
-            "GhostLink weave rejected: concealed Unicode TAG/Bidi characters are forbidden in Strata"
-                .into(),
-        );
-    }
-    let secret_texts: Vec<&str> = std::iter::once(content.as_str())
-        .chain(tags.iter().map(String::as_str))
-        .collect();
-    if !super::blocking_secrets_in(secret_texts).is_empty() {
-        return Err(
-            "GhostLink weave rejected: high-confidence secret detected in composition/evidence payload"
-                .into(),
-        );
-    }
+    verify_payload_clean("weave", "composition/evidence", &content, &tags)?;
     let now = Utc::now().timestamp_millis();
     let (record_id, record_effect) = store
         .ingest_in_scope_with_receipt(
             strata::store::IngestInput {
                 content,
-                source: Some(strata::store::SourceKey {
-                    system: strata::store::weave_source(a, b),
+                source: Some(SourceKey {
+                    system: weave_source(a, b),
                     project: String::new(),
                     id: String::new(),
                 }),
                 source_updated_at_ms: None,
-                node_type: strata::store::COMPOSITION_NODE_TYPE.to_string(),
+                node_type: COMPOSITION_NODE_TYPE.to_string(),
                 tags,
                 created_at_ms: Some(now),
                 valid_from_ms: None,
@@ -1420,17 +1226,17 @@ pub fn weave_with(
         "id": record_id,
         "receiptId": receipt_id_for(record_effect),
     })];
+    let make_edge = |target: &str, kind: EdgeKind| ConnectionRecord {
+        source_id: record_id.clone(),
+        target_id: target.to_string(),
+        strength_milli: 1000,
+        link_type: kind.as_str().to_string(),
+        meta_sha: None,
+        created_at_ms: now,
+        activation_count: 0,
+    };
     for member in [a, b] {
-        let edge = strata::store::ConnectionRecord {
-            source_id: record_id.clone(),
-            target_id: member.to_string(),
-            strength_milli: 1000,
-            link_type: strata::store::EdgeKind::DerivedFrom.as_str().to_string(),
-            meta_sha: None,
-            created_at_ms: now,
-            activation_count: 0,
-        };
-        match store.save_connection(&edge) {
+        match store.save_connection(&make_edge(member, EdgeKind::DerivedFrom)) {
             Ok(effect) => receipts.push(json!({
                 "write": "derived_from",
                 "source": record_id,
@@ -1447,46 +1253,32 @@ pub fn weave_with(
         }
     }
     if let Some(id) = hypothesis_id {
-        let edge = strata::store::ConnectionRecord {
-            source_id: record_id.clone(),
-            target_id: id.to_string(),
-            strength_milli: 1000,
-            link_type: strata::store::EdgeKind::EvidenceOf.as_str().to_string(),
-            meta_sha: None,
-            created_at_ms: now,
-            activation_count: 0,
+        let entry = match store.save_connection(&make_edge(id, EdgeKind::EvidenceOf)) {
+            Ok(effect) => json!({
+                "write": "evidence_of", "source": record_id, "target": id, "receiptId": receipt_id_for(effect),
+            }),
+            Err(err) => json!({
+                "write": "evidence_of", "source": record_id, "target": id, "error": map_store(err).to_string(),
+            }),
         };
-        match store.save_connection(&edge) {
-            Ok(effect) => receipts.push(json!({
-                "write": "evidence_of",
-                "source": record_id,
-                "target": id,
-                "receiptId": receipt_id_for(effect),
-            })),
-            Err(err) => receipts.push(json!({
-                "write": "evidence_of",
-                "source": record_id,
-                "target": id,
-                "error": map_store(err).to_string(),
-            })),
-        }
+        receipts.push(entry);
     }
     let snapshot = store.ghost_snapshot(PoolFilter::default());
     let mut pair_records: Vec<&CompositionRecord> = snapshot
         .records()
         .iter()
-        .filter(|record| record.complete && record.first_id == a && record.second_id == b)
+        .filter(|r| r.complete && r.first_id == a && r.second_id == b)
         .collect();
     newest_first(&mut pair_records);
     let mut pair_outcomes: Vec<String> = pair_records
         .iter()
-        .filter_map(|record| record.outcome_type.clone())
+        .filter_map(|r| r.outcome_type.clone())
         .collect();
     pair_outcomes.sort();
     pair_outcomes.dedup();
     let records_json: Vec<Value> = pair_records
         .iter()
-        .map(|record| record_json(&store, record))
+        .map(|r| record_json(&store, r))
         .collect();
     Ok(json!({
         "mode": "weave",
@@ -1509,11 +1301,6 @@ pub fn weave_with(
     }))
 }
 
-// ----------------------------------------------------------------------
-// Inspect
-// ----------------------------------------------------------------------
-
-/// `inspect` on a Strata log: composition records and the members they wove.
 pub fn inspect(
     storage: &Storage,
     view: &str,
@@ -1532,7 +1319,7 @@ pub fn inspect(
             let events: Vec<Value> = all
                 .iter()
                 .take(limit)
-                .map(|record| record_json(&store, record))
+                .map(|r| record_json(&store, r))
                 .collect();
             Ok(json!({ "view": "recent", "events": events, "headSeq": snapshot.head_seq() }))
         }
@@ -1543,12 +1330,12 @@ pub fn inspect(
                 .ok_or("event_id (a composition record id) is required for inspect view 'get'")?;
             let record = records
                 .iter()
-                .find(|record| record.id == id)
+                .find(|r| r.id == id)
                 .ok_or_else(|| format!("composition record not found: {id}"))?;
             let members: Vec<Value> = [&record.first_id, &record.second_id]
                 .iter()
                 .map(|member| {
-                    let node = store.get_node(member).filter(retrievable);
+                    let node = store.node_record(member).filter(|r| retrievable(r));
                     json!({
                         "memoryId": member,
                         "live": node.is_some(),
@@ -1574,14 +1361,14 @@ pub fn inspect(
                 .ok_or_else(|| format!("memory_id is required for inspect view '{view}'"))?;
             let mut involving: Vec<&CompositionRecord> = records
                 .iter()
-                .filter(|record| record.first_id == id || record.second_id == id)
+                .filter(|r| r.first_id == id || r.second_id == id)
                 .collect();
             newest_first(&mut involving);
             if view == "memory" {
                 let events: Vec<Value> = involving
                     .iter()
                     .take(limit)
-                    .map(|record| record_json(&store, record))
+                    .map(|r| record_json(&store, r))
                     .collect();
                 return Ok(json!({
                     "view": "memory",
@@ -1590,10 +1377,8 @@ pub fn inspect(
                     "headSeq": snapshot.head_seq(),
                 }));
             }
-            // Memories woven with `id`, from complete records only.
-            let mut by_partner: std::collections::BTreeMap<String, PartnerTally> =
-                std::collections::BTreeMap::new();
-            for record in involving.iter().filter(|record| record.complete) {
+            let mut by_partner: BTreeMap<String, PartnerTally> = BTreeMap::new();
+            for record in involving.iter().filter(|r| r.complete) {
                 let partner = if record.first_id == id {
                     &record.second_id
                 } else {
@@ -1638,57 +1423,42 @@ pub fn inspect(
     }
 }
 
-/// Per woven partner: composition count, distinct outcomes, latest record id.
-type PartnerTally = (usize, Vec<String>, String);
-
-// ----------------------------------------------------------------------
-// Bounty
-// ----------------------------------------------------------------------
-
-/// `bounty` on a Strata log: lanes from woven records by their exact
-/// outcome types, plus the bridge lens as the never-composed lane.
 pub fn bounty(storage: &Storage, request: &ProposeRequest) -> Result<Value, String> {
     let memory = memory(storage)?;
     let (lanes, head) = {
         let store = memory.lock();
         let snapshot = store.ghost_snapshot(PoolFilter::default());
-        let member_tagged = |record: &CompositionRecord| {
-            request.tags.is_empty()
-                || [&record.first_id, &record.second_id].iter().any(|member| {
-                    store
-                        .get_node(member)
-                        .is_some_and(|node| node.tags.iter().any(|tag| request.tags.contains(tag)))
-                })
-        };
-        let in_scope = |record: &CompositionRecord| {
-            request
-                .scope
-                .as_deref()
-                .is_none_or(|scope| record.scope == scope)
-        };
         let mut records: Vec<&CompositionRecord> = snapshot
             .records()
             .iter()
-            .filter(|record| record.complete && member_tagged(record) && in_scope(record))
+            .filter(|r| {
+                r.complete
+                    && request.scope.as_deref().is_none_or(|s| r.scope == s)
+                    && (request.tags.is_empty()
+                        || [&r.first_id, &r.second_id].iter().any(|m| {
+                            store
+                                .node_record(m)
+                                .is_some_and(|n| n.tags.iter().any(|t| request.tags.contains(t)))
+                        }))
+            })
             .collect();
         newest_first(&mut records);
-        let lane = |keep: &dyn Fn(&str) -> bool| -> Vec<Value> {
+        let lane = |keep: fn(&str) -> bool| -> Vec<Value> {
             records
                 .iter()
-                .filter(|record| record.outcome_type.as_deref().is_some_and(keep))
+                .filter(|r| r.outcome_type.as_deref().is_some_and(keep))
                 .take(request.limit)
-                .map(|record| record_json(&store, record))
+                .map(|r| record_json(&store, r))
                 .collect()
         };
         let already: Vec<Value> = records
             .iter()
             .take(request.limit)
-            .map(|record| record_json(&store, record))
+            .map(|r| record_json(&store, r))
             .collect();
-        // Same closed-door set as the SQLite bounty lanes.
-        let closed = lane(&|outcome| {
+        let closed = lane(|o| {
             matches!(
-                outcome,
+                o,
                 "dead_end"
                     | "rejected"
                     | "bad_severity"
@@ -1699,9 +1469,8 @@ pub fn bounty(storage: &Storage, request: &ProposeRequest) -> Result<Value, Stri
                     | "expired_lane"
             )
         });
-        let duplicate =
-            lane(&|outcome| matches!(outcome, "duplicate_risk" | "closed_by_duplicate"));
-        let needs_poc = lane(&|outcome| outcome == "needs_poc");
+        let duplicate = lane(|o| matches!(o, "duplicate_risk" | "closed_by_duplicate"));
+        let needs_poc = lane(|o| o == "needs_poc");
         ((already, closed, duplicate, needs_poc), snapshot.head_seq())
     };
     let never = propose_bridge(
@@ -1736,14 +1505,6 @@ pub fn bounty(storage: &Storage, request: &ProposeRequest) -> Result<Value, Stri
     }))
 }
 
-// ----------------------------------------------------------------------
-// Explore (structural)
-// ----------------------------------------------------------------------
-
-/// `explore` on a Strata log: recorded structure only. `chain` is the
-/// shortest path over typed vocabulary edges, `associations` the recorded
-/// typed neighbors, `bridges` the nodes on every shortest typed path.
-/// `legacy_inferred` links are not causal hops and are never walked.
 pub fn explore(
     storage: &Storage,
     kind: &str,
@@ -1754,21 +1515,23 @@ pub fn explore(
     let memory = memory(storage)?;
     let store = memory.lock();
     let from = from.trim();
-    let live = |id: &str| {
-        store
-            .get_node(id)
-            .is_some_and(|record| retrievable(&record))
-    };
+    let live = |id: &str| store.node_record(id).is_some_and(retrievable);
     let snapshot = store.ghost_snapshot(PoolFilter::default());
     let describe = |id: &str| -> Value {
-        match store.get_node(id).filter(retrievable) {
-            Some(record) => json!({
-                "memory_id": id,
-                "nodeType": record.node_type,
-                "memory_preview": preview(&record.content),
-            }),
+        match store.node_record(id).filter(|r| retrievable(r)) {
+            Some(r) => {
+                json!({ "memory_id": id, "nodeType": &r.node_type, "memory_preview": preview(&r.content) })
+            }
             None => json!({ "memory_id": id, "nodeType": Value::Null, "artifact": true }),
         }
+    };
+    let edge_strength = |src: &str, dst: &str, edge_kind: &str| -> f64 {
+        let milli = snapshot
+            .recorded_strengths(src)
+            .get(&(dst.to_string(), edge_kind.to_string()))
+            .copied()
+            .unwrap_or(1000);
+        i64_to_f64(milli) / 1000.0
     };
     let basis = "recorded typed vocabulary edges only (legacy_inferred excluded); shortest paths break ties by id";
     match kind {
@@ -1777,31 +1540,13 @@ pub fn explore(
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .ok_or("'to' is required for chain")?;
-            let path = if live(from) && live(to) {
-                snapshot.recorded_path(from, to, EXPLORE_MAX_HOPS)
-            } else {
-                None
-            };
+            let path = (live(from) && live(to))
+                .then(|| snapshot.recorded_path(from, to, EXPLORE_MAX_HOPS))
+                .flatten();
             if let Some(path) = path {
-                // `steps` lists every memory on the chain, origin first,
-                // as the legacy chain contract does. The origin arrives
-                // by no edge; each later step names the recorded edge it
-                // arrived by. `path` carries the edges themselves.
-                // connection_strength is the recorded edge's own strength
-                // and confidence their geometric mean (the legacy
-                // formula), read as written: no score is derived.
                 let strengths: Vec<f64> = path
                     .iter()
-                    .map(|step| {
-                        let milli = snapshot
-                            .recorded_strengths(&step.from)
-                            .get(&(step.to.clone(), step.kind.clone()))
-                            .copied()
-                            .unwrap_or(1000);
-                        let hi = i32::try_from(milli >> 32).unwrap_or(0);
-                        let lo = u32::try_from(milli & 0xFFFF_FFFF).unwrap_or(0);
-                        (f64::from(hi) * 4_294_967_296.0 + f64::from(lo)) / 1000.0
-                    })
+                    .map(|s| edge_strength(&s.from, &s.to, &s.kind))
                     .collect();
                 let confidence = if strengths.is_empty() {
                     1.0
@@ -1826,14 +1571,12 @@ pub fn explore(
                             obj.insert("connection_type".to_string(), json!(step.kind));
                             obj.insert("reversed".to_string(), json!(step.reversed));
                             obj.insert("connection_strength".to_string(), json!(strength));
-                            obj.insert(
-                                "reasoning".to_string(),
-                                json!(if step.reversed {
-                                    format!("recorded {} edge, walked from its target", step.kind)
-                                } else {
-                                    format!("recorded {} edge", step.kind)
-                                }),
-                            );
+                            let why = if step.reversed {
+                                format!("recorded {} edge, walked from its target", step.kind)
+                            } else {
+                                format!("recorded {} edge", step.kind)
+                            };
+                            obj.insert("reasoning".to_string(), json!(why));
                         }
                         item
                     }))
@@ -1850,16 +1593,14 @@ pub fn explore(
                     "headSeq": snapshot.head_seq(),
                 }))
             } else {
-                // `message` is the stable no-chain contract; `reason`
-                // says which way the walk ended.
                 let reason = if !live(from) {
                     format!("'from' {from} is not a live memory")
-                } else if !live(to) {
-                    format!("'to' {to} is not a live memory")
-                } else {
+                } else if live(to) {
                     format!(
                         "no recorded typed path within {EXPLORE_MAX_HOPS} hops between these memories"
                     )
+                } else {
+                    format!("'to' {to} is not a live memory")
                 };
                 Ok(json!({
                     "action": "chain",
@@ -1875,34 +1616,25 @@ pub fn explore(
         }
         "associations" => {
             let (typed, legacy) = if live(from) {
-                let all = snapshot.recorded_neighbors(from, true);
-                let legacy = all
+                let legacy = snapshot
+                    .recorded_neighbors(from, true)
                     .iter()
-                    .filter(|(_, kind, _)| kind == strata::store::LEGACY_INFERRED)
+                    .filter(|(_, k, _)| k == LEGACY_INFERRED)
                     .count();
                 (snapshot.recorded_neighbors(from, false), legacy)
             } else {
                 (Vec::new(), 0)
             };
-            let strengths = snapshot.recorded_strengths(from);
             let associations: Vec<Value> = typed
                 .iter()
                 .take(limit)
                 .map(|(neighbor, kind, forward)| {
                     let mut item = describe(neighbor);
-                    let milli = strengths
-                        .get(&(neighbor.clone(), kind.clone()))
-                        .copied()
-                        .unwrap_or(1000);
-                    let hi = i32::try_from(milli >> 32).unwrap_or(0);
-                    let lo = u32::try_from(milli & 0xFFFF_FFFF).unwrap_or(0);
                     if let Some(obj) = item.as_object_mut() {
                         obj.insert(
                             "strength".to_string(),
-                            json!((f64::from(hi) * 4_294_967_296.0 + f64::from(lo)) / 1000.0),
+                            json!(edge_strength(from, neighbor, kind)),
                         );
-                    }
-                    if let Some(obj) = item.as_object_mut() {
                         obj.insert("link_type".to_string(), json!(kind));
                         obj.insert(
                             "direction".to_string(),
@@ -1933,8 +1665,6 @@ pub fn explore(
             } else {
                 Vec::new()
             };
-            // `bridges` stays the legacy list of memory ids; each described
-            // bridge rides along in `bridgeDetails`, in the same order.
             let details: Vec<Value> = bridges
                 .iter()
                 .take(limit)
@@ -1968,24 +1698,16 @@ pub fn explore(
     }
 }
 
-// ----------------------------------------------------------------------
-// Predict (structural)
-// ----------------------------------------------------------------------
-
-/// `predict` on a Strata log. `current_topics` is free text, so it is
-/// refused with `similarity_disabled`. `current_file` is an exact handle:
-/// memories with a code anchor on exactly that path, by retention.
 pub fn predict(storage: &Storage, context: Option<&Value>) -> Result<Value, String> {
-    let topics = context
+    let has_topics = context
         .and_then(|c| c.get("current_topics"))
         .and_then(Value::as_array)
-        .is_some_and(|topics| {
-            topics
-                .iter()
-                .any(|topic| topic.as_str().is_some_and(|t| !t.trim().is_empty()))
+        .is_some_and(|ts| {
+            ts.iter()
+                .any(|t| t.as_str().is_some_and(|s| !s.trim().is_empty()))
         });
-    if topics {
-        return Err(super::similarity("predict current_topics").to_string());
+    if has_topics {
+        return Err(similarity("predict current_topics").to_string());
     }
     let memory = memory(storage)?;
     let store = memory.lock();
@@ -1993,19 +1715,16 @@ pub fn predict(storage: &Storage, context: Option<&Value>) -> Result<Value, Stri
         .and_then(|c| c.get("current_file"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|file| !file.is_empty());
+        .filter(|f| !f.is_empty());
     let mut predictions: Vec<(f64, String, Value)> = Vec::new();
     if let Some(file) = file {
         for record in store.nodes().into_iter().filter(retrievable) {
-            for anchor in store.anchors_for(&record.id) {
-                if anchor.file_path != file {
-                    continue;
-                }
-                let retention = store
-                    .retrievability(&record.id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0.0);
+            if let Some(anchor) = store
+                .anchors_for(&record.id)
+                .into_iter()
+                .find(|a| a.file_path == file)
+            {
+                let retention = retrievability_of(&store, &record.id);
                 predictions.push((
                     retention,
                     record.id.clone(),
@@ -2018,7 +1737,6 @@ pub fn predict(storage: &Storage, context: Option<&Value>) -> Result<Value, Stri
                         "symbol": anchor.symbol,
                     }),
                 ));
-                break;
             }
         }
     }
@@ -2039,25 +1757,14 @@ pub fn predict(storage: &Storage, context: Option<&Value>) -> Result<Value, Stri
     }))
 }
 
-// ----------------------------------------------------------------------
-// Harden
-// ----------------------------------------------------------------------
-
-/// Seed invariant laws through the gated ingest path. Idempotent by the
-/// live source `ghostlink-harden:<ID>`: a law already present is reported
-/// with its memory id and not written again.
 pub fn harden(storage: &Storage, seeds: &[HardenSeed]) -> Result<Vec<Value>, String> {
-    let memory = memory(storage)?;
-    Ok(harden_with(&memory, seeds))
+    Ok(harden_with(memory(storage)?.as_ref(), seeds))
 }
 
-/// [`harden`] against an open [`StrataMemory`].
 pub fn harden_with(memory: &StrataMemory, seeds: &[HardenSeed]) -> Vec<Value> {
     let mut store = memory.lock();
     let now = Utc::now().timestamp_millis();
-    // Live laws by exact source key, first by id. Law ids are unique, so a
-    // law seeded in this call cannot be asked for again in it.
-    let mut present: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut present: HashMap<String, String> = HashMap::new();
     for record in store.nodes().into_iter().filter(retrievable) {
         if let Some(key) = &record.source
             && key.system.starts_with(HARDEN_SOURCE_PREFIX)
@@ -2068,80 +1775,71 @@ pub fn harden_with(memory: &StrataMemory, seeds: &[HardenSeed]) -> Vec<Value> {
                 .or_insert_with(|| record.id.clone());
         }
     }
-    let mut out = Vec::with_capacity(seeds.len());
-    for seed in seeds {
-        let source = format!("{HARDEN_SOURCE_PREFIX}{}", seed.law_id);
-        if let Some(id) = present.get(&source) {
-            out.push(json!({
-                "lawId": seed.law_id,
-                "name": seed.name,
-                "decision": "already_present",
-                "id": id,
-                "receiptId": store.origin_seq(id).map(receipt_id_for),
-            }));
-            continue;
-        }
-        let mut all_texts = vec![
-            seed.law_id.as_str(),
-            seed.name.as_str(),
-            seed.content.as_str(),
-        ];
-        all_texts.extend(seed.tags.iter().map(String::as_str));
-        if let Some(bad_u) = all_texts.iter().find_map(|t| {
-            crate::tools::bot_fleet::scan_concealed_unicode(t)
-                .into_iter()
-                .next()
-        }) {
-            out.push(json!({
-                "lawId": seed.law_id,
-                "name": seed.name,
-                "decision": "failed",
-                "error": format!("UNICODE_CONCEALMENT_REJECTED: {} ({})", bad_u.kind, bad_u.codepoint),
-            }));
-            continue;
-        }
-        let secrets = blocking_secrets_in(all_texts);
-        if !secrets.is_empty() {
-            out.push(json!({
-                "lawId": seed.law_id,
-                "name": seed.name,
-                "decision": "failed",
-                "error": format!("law text looks like a secret ({}); not written", secrets.join(", ")),
-            }));
-            continue;
-        }
-        let written = store.ingest_in_scope_with_receipt(
-            strata::store::IngestInput {
-                content: seed.content.clone(),
-                source: Some(strata::store::SourceKey {
-                    system: source,
-                    project: String::new(),
-                    id: seed.law_id.clone(),
+    seeds
+        .iter()
+        .map(|seed| {
+            let source = format!("{HARDEN_SOURCE_PREFIX}{}", seed.law_id);
+            if let Some(id) = present.get(&source) {
+                return json!({
+                    "lawId": seed.law_id,
+                    "name": seed.name,
+                    "decision": "already_present",
+                    "id": id,
+                    "receiptId": store.origin_seq(id).map(receipt_id_for),
+                });
+            }
+            let mut all_texts = vec![seed.law_id.as_str(), seed.name.as_str(), seed.content.as_str()];
+            all_texts.extend(seed.tags.iter().map(String::as_str));
+            if let Some(bad_u) = all_texts.iter().find_map(|t| {
+                crate::tools::bot_fleet::scan_concealed_unicode(t).into_iter().next()
+            }) {
+                return json!({
+                    "lawId": seed.law_id,
+                    "name": seed.name,
+                    "decision": "failed",
+                    "error": format!("UNICODE_CONCEALMENT_REJECTED: {} ({})", bad_u.kind, bad_u.codepoint),
+                });
+            }
+            let secrets = blocking_secrets_in(all_texts);
+            if !secrets.is_empty() {
+                return json!({
+                    "lawId": seed.law_id,
+                    "name": seed.name,
+                    "decision": "failed",
+                    "error": format!("law text looks like a secret ({}); not written", secrets.join(", ")),
+                });
+            }
+            match store.ingest_in_scope_with_receipt(
+                strata::store::IngestInput {
+                    content: seed.content.clone(),
+                    source: Some(SourceKey {
+                        system: source,
+                        project: String::new(),
+                        id: seed.law_id.clone(),
+                    }),
+                    source_updated_at_ms: None,
+                    node_type: "pattern".to_string(),
+                    tags: seed.tags.clone(),
+                    created_at_ms: Some(now),
+                    valid_from_ms: None,
+                    valid_until_ms: None,
+                },
+                vestige_core::DEFAULT_MEMORY_SCOPE,
+            ) {
+                Ok((id, effect)) => json!({
+                    "lawId": seed.law_id,
+                    "name": seed.name,
+                    "decision": "seeded",
+                    "id": id,
+                    "receiptId": receipt_id_for(effect),
                 }),
-                source_updated_at_ms: None,
-                node_type: "pattern".to_string(),
-                tags: seed.tags.clone(),
-                created_at_ms: Some(now),
-                valid_from_ms: None,
-                valid_until_ms: None,
-            },
-            vestige_core::DEFAULT_MEMORY_SCOPE,
-        );
-        out.push(match written {
-            Ok((id, effect)) => json!({
-                "lawId": seed.law_id,
-                "name": seed.name,
-                "decision": "seeded",
-                "id": id,
-                "receiptId": receipt_id_for(effect),
-            }),
-            Err(err) => json!({
-                "lawId": seed.law_id,
-                "name": seed.name,
-                "decision": "failed",
-                "error": map_store(err).to_string(),
-            }),
-        });
-    }
-    out
+                Err(err) => json!({
+                    "lawId": seed.law_id,
+                    "name": seed.name,
+                    "decision": "failed",
+                    "error": map_store(err).to_string(),
+                }),
+            }
+        })
+        .collect()
 }

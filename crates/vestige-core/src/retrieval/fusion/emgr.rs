@@ -1,21 +1,4 @@
-//! EMGR speaker-coupling, QUEST DPBF Group Steiner with FlowReader bridge kernel,
-//! PM-2 Sainte-Laguë seat apportionment, xQuAD aspect diversification, and fast
-//! Cholesky greedy MAP Determinantal Point Process (DPP) fusion.
-//!
-//! All scoring, graph routing, and matrix factorization operate strictly in
-//! deterministic fixed-point integer arithmetic (`Q16.16` with `Q32.32` Cholesky
-//! accumulators). Zero vectors, zero embeddings, zero LLMs, and deterministic
-//! tie-breaking throughout.
-//!
-//! References:
-//! - Sun (2026), *Entity-Memory Graph Retrieval* (arXiv:2608.27925, Eqs. 2-5)
-//! - Huang et al. (2026), *ContextFact* (arXiv:2611.29155)
-//! - Lu et al. (SIGIR 2019), *QUEST* (arXiv:1908.00469, DPBF Group Steiner)
-//! - Mehrish & Vascon (2026), *FlowReader* (arXiv:2606.07235, bridge kernel)
-//! - Dang & Croft (SIGIR 2012), *PM-2* Sainte-Laguë proportional apportionment
-//! - Santos, Macdonald & Ounis (WWW 2010), *xQuAD* aspect diversification
-//! - Chen, Zhang & Zhou (NeurIPS 2018), *Fast Greedy MAP Inference for DPP*
-//!   (arXiv:1709.05135, Algorithm 1)
+//! EMGR speaker-coupling, QUEST DPBF Group Steiner with FlowReader bridge kernel, PM-2 Sainte-Laguë seat apportionment, xQuAD aspect diversification, and fast Cholesky greedy MAP Determinantal Point Process (DPP) fusion.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -83,9 +66,7 @@ const COUNTING_MARKERS: &[&str] = &[
     "every time",
 ];
 
-// =========================================================================
 // FIXED-POINT Q16.16 ARITHMETIC HELPERS
-// =========================================================================
 
 #[inline]
 fn mul_q16(a: i64, b: i64) -> i64 {
@@ -143,8 +124,7 @@ fn exp_q16(x_q16: i64) -> i64 {
     let y = mul_q16(x_q16.min(8 * ONE), LOG2_E_Q16);
     let int_part = ((y >> 16) as u32).min(10);
     let f = y & (ONE - 1);
-    // 4th-order Taylor polynomial of 2^f = exp(f * ln(2)) on f in [0, 1):
-    // coefficients in Q16.16: ln(2)=45426, ln(2)^2/2=15743, ln(2)^3/6=3638, ln(2)^4/24=630.
+    // 4th-order Taylor polynomial of 2^f = exp(f * ln(2)) on f in [0, 1): coefficients in Q16.16: ln(2)=45426, ln(2)^2/2=15743, ln(2)^3/6=3638, ln(2)^4/24=630.
     let poly = 630;
     let poly = 3_638 + mul_q16(f, poly);
     let poly = 15_743 + mul_q16(f, poly);
@@ -154,7 +134,6 @@ fn exp_q16(x_q16: i64) -> i64 {
 }
 
 /// FlowReader moderate-overlap bridge kernel: `p_uv = c_uv * sqrt(1 - c_uv^2)` in `Q16.16`.
-/// Peaks at `c_uv = 1 / sqrt(2)` and vanishes for unrelated (`0`) or clone (`1`) pairs.
 #[inline]
 fn flowreader_bridge_kernel_q16(c_uv_q16: i64) -> i64 {
     let c = c_uv_q16.clamp(0, ONE);
@@ -232,15 +211,9 @@ fn is_named_speaker(speaker: &str) -> bool {
         && !speaker.eq_ignore_ascii_case("assistant")
 }
 
-// =========================================================================
 // 1. EMGR SPEAKER-GATED ATTRIBUTION & 1-HOP CHRONOLOGICAL COUPLING
-// =========================================================================
 
-/// Compute EMGR speaker-gated attribution, adjacency-pair transfer, 1-hop chronological
-/// coupling, and `0.30 / 0.70` BM25 blend over all turns in `cand_sessions`.
-///
-/// Returns `(turn_idx, score_q16)` sorted descending by score with deterministic
-/// tie-breaking by ascending `turn_idx`.
+/// Compute EMGR speaker-gated attribution, adjacency-pair transfer, 1-hop chronological coupling, and `0.30 / 0.70` BM25 blend over all turns in `cand_sessions`.
 pub(in crate::retrieval) fn compute_emgr_turn_scores(
     ix: &Index,
     query: &str,
@@ -378,8 +351,7 @@ pub(in crate::retrieval) fn compute_emgr_turn_scores(
         h_speaker_fallback.insert(sp.clone(), div_q16(ONE, denom));
     }
 
-    // Eq. 3: Speaker-only reaction dampening:
-    //   s_e0(m) = if c_m > 0 { max(c_m, w_m) } else { w_m >> 2 }
+    // Eq. 3: Speaker-only reaction dampening: s_e0(m) = if c_m > 0 { max(c_m, w_m) } else { w_m >> 2 }
     let n_cand = cand_turns.len();
     let mut s_e0: Vec<i64> = vec![0; n_cand];
     let mut c_score: Vec<i64> = vec![0; n_cand];
@@ -427,9 +399,7 @@ pub(in crate::retrieval) fn compute_emgr_turn_scores(
         s_e0[local] = if c_m > 0 { c_m.max(w_m) } else { w_m >> 2 };
     }
 
-    // Adjacency-Pair Transfer:
-    // When m is a reactive turn by Speaker(m) != QueriedSpeaker(q), transfer its attribution
-    // mass to adjacent t +/- 1 owned by QueriedSpeaker(q) within the same session.
+    // Adjacency-Pair Transfer: When m is a reactive turn by Speaker(m) != QueriedSpeaker(q), transfer its attribution mass to adjacent t +/- 1 owned by QueriedSpeaker(q) within the same session.
     let mut s_e0_adj = s_e0.clone();
     let mut transferred_from = vec![false; n_cand];
     if let Some(ref q_sp) = single_queried_speaker {
@@ -482,10 +452,7 @@ pub(in crate::retrieval) fn compute_emgr_turn_scores(
         }
     }
 
-    // Eq. 4: 1-Hop Chronological Coupling within the same session:
-    //   s_e(m) = max(s_e0(m), max_{m' in {t-1, t+1}} (s_e0(m') >> 1))
-    // Pure backchannel turns, transferred partner prompts, and zero-content partner
-    // reactions do not receive 1-hop lift from an adjacent hit.
+    // Eq. 4: 1-Hop Chronological Coupling within the same session: s_e(m) = max(s_e0(m), max_{m' in {t-1, t+1}} (s_e0(m') >> 1)) Pure backchannel turns, transferred partner prompts, and zero-content partner reactions do not receive 1-hop lift from an adjacent hit.
     let mut s_e = s_e0_adj.clone();
     let mut zero_content_partner_reaction = vec![false; n_cand];
     for (local, &ti) in cand_turns.iter().enumerate() {
@@ -526,8 +493,7 @@ pub(in crate::retrieval) fn compute_emgr_turn_scores(
         }
     }
 
-    // Normalize both channels to [0, ONE] and apply Eq. 5 blend:
-    //   score(m) = 0.30 * s_e_norm(m) + 0.70 * bm25_norm(m)
+    // Normalize both channels to [0, ONE] and apply Eq. 5 blend: score(m) = 0.30 * s_e_norm(m) + 0.70 * bm25_norm(m)
     let max_se = s_e.iter().copied().max().unwrap_or(0);
     let bm25_raw: Vec<i64> = cand_turns
         .iter()
@@ -563,16 +529,9 @@ pub(in crate::retrieval) fn compute_emgr_turn_scores(
     out
 }
 
-// =========================================================================
 // 2. PM-2 SAINTE-LAGUË APPORTIONMENT & xQuAD ASPECT DIVERSIFICATION
-// =========================================================================
 
 /// PM-2 Sainte-Laguë proportional seat apportionment (`SIGIR 2012`) across session clusters.
-///
-/// Each session cluster `i` holds vote weight `v_i = max_{t in i} score_q16(t)` and awarded
-/// seats `s_i` (`0, 1, 2, ...`). At every slot, selects the session maximizing odd-divisor
-/// quotient `(v_i << 16) / (2 * s_i + 1)` (`1, 3, 5, 7...`), guaranteeing Slot 0 goes to the
-/// highest-vote session before dividing its priority by 3 so distinct sessions fill Slots 1..k.
 pub(in crate::retrieval) fn select_pm2_sainte_lague(
     session_turns: &[(usize, Vec<(usize, i64)>)],
     k: usize,
@@ -664,10 +623,6 @@ pub(in crate::retrieval) fn select_pm2_sainte_lague(
 }
 
 /// xQuAD (`WWW 2010`) greedy multi-aspect turn selector in `Q16.16`.
-///
-/// Preserves Slot 0 (`prod_uncovered == ONE`, or explicit `lock_slot0`), then maximizes
-/// `(1 - lambda) * rel[d] + lambda * sum_a P(a|q) * p(d|a) * prod_{j in S}(1 - p(j|a))`
-/// so Slots `1..k` cover uncovered multi-hop aspects.
 fn select_xquad_turns_q16(
     ix: &Index,
     plan: &QueryPlan,
@@ -830,9 +785,7 @@ fn select_xquad_turns_q16(
     selected
 }
 
-// =========================================================================
 // 3. FLOWREADER BRIDGE KERNEL + EXACT BITMASK QUEST DPBF GROUP STEINER TREE
-// =========================================================================
 
 #[derive(Clone, Copy)]
 enum SteinerParent {
@@ -842,9 +795,7 @@ enum SteinerParent {
     Merge { left_mask: u8, right_mask: u8 },
 }
 
-/// Extract minimum-cost connected cross-session hop turns using exact bitmask QUEST DPBF
-/// Group Steiner Tree (`l <= 5` terminal groups, bounded `<= 2048` pops) enhanced with the
-/// FlowReader moderate-overlap bridge kernel `p_uv = c_uv * sqrt(1 - c_uv^2)`.
+/// Extract minimum-cost connected cross-session hop turns using exact bitmask QUEST DPBF Group Steiner Tree (`l <= 5` terminal groups, bounded `<= 2048` pops) enhanced with the FlowReader moderate-overlap bridge kernel `p_uv = c_uv * sqrt(1 - c_uv^2)`.
 fn extract_quest_steiner_turns(
     ix: &Index,
     plan: &QueryPlan,
@@ -1250,12 +1201,9 @@ fn extract_quest_steiner_turns(
     out
 }
 
-// =========================================================================
 // 4. O(N^2 M) FAST CHOLESKY GREEDY MAP DETERMINANTAL POINT PROCESS (DPP)
-// =========================================================================
 
-/// Build L2-normalized sparse feature vector `phi_i` in `Q16.16` over
-/// `[IC-weighted content IDs, entity IDs, session_id tag]` (zero embeddings).
+/// Build L2-normalized sparse feature vector `phi_i` in `Q16.16` over `[IC-weighted content IDs, entity IDs, session_id tag]` (zero embeddings).
 fn build_turn_sparse_phi_q16(ix: &Index, ti: usize) -> Vec<(u64, i64)> {
     let tr = &ix.turns[ti];
     let n_turns = (ix.turns.len() as u32).max(1);
@@ -1279,10 +1227,7 @@ fn build_turn_sparse_phi_q16(ix: &Index, ti: usize) -> Vec<(u64, i64)> {
         raw.insert((1u64 << 32) | (eid as u64), ent_w);
     }
 
-    // Compute content+entity squared L2 norm in Q32.32, then set the session tag
-    // weight so same-session identity contributes an exact length-invariant 50%
-    // of ||phi||_2^2 (eliminating duplicate same-session reaction turns while
-    // keeping cross-session evidence orthogonal).
+    // Compute content+entity squared L2 norm in Q32.32, then set the session tag weight so same-session identity contributes an exact length-invariant 50% of ||phi||_2^2 (eliminating duplicate same-session reaction turns while keeping cross-session evidence orthogonal).
     let mut content_norm_sq: u128 = 0;
     for &w in raw.values() {
         let wu = w.max(0) as u128;
@@ -1328,12 +1273,7 @@ fn sparse_dot_q16(a: &[(u64, i64)], b: &[(u64, i64)]) -> i64 {
     ((acc >> 16).clamp(0, ONE as i128)) as i64
 }
 
-/// Fast `O(N^2 M)` Cholesky greedy MAP Determinantal Point Process selector
-/// (`NeurIPS 2018 arXiv:1709.05135`, Algorithm 1) over an exact PSD sparse lexical,
-/// entity, and session Gram kernel `L_{ij} = r_i * <phi_i, phi_j> * r_j`.
-///
-/// Uses `Q32.32` (`i128`) Cholesky accumulators with integer `isqrt_u128` for zero
-/// floating-point drift and deterministic tie-breaking.
+/// Fast `O(N^2 M)` Cholesky greedy MAP Determinantal Point Process selector (`NeurIPS 2018 arXiv:1709.05135`, Algorithm 1) over an exact PSD sparse lexical, entity, and session Gram kernel `L_{ij} = r_i * <phi_i, phi_j> * r_j`.
 pub(in crate::retrieval) fn select_cholesky_dpp(
     ix: &Index,
     cands: &[(usize, i64)],
@@ -1457,8 +1397,7 @@ pub(in crate::retrieval) fn select_cholesky_dpp(
         j = next_j;
     }
 
-    // If Cholesky terminated early due to numerical rank exhaustion, backfill remaining slots
-    // deterministically by base score.
+    // If Cholesky terminated early due to numerical rank exhaustion, backfill remaining slots deterministically by base score.
     if selected_indices.len() < target_k {
         for (idx, &is_chosen) in chosen.iter().enumerate() {
             if !is_chosen {
@@ -1476,9 +1415,7 @@ pub(in crate::retrieval) fn select_cholesky_dpp(
         .collect()
 }
 
-// =========================================================================
 // 5. PIPELINE ENTRY POINT FOR RankCtx
-// =========================================================================
 
 /// Identify the query's lowest-DF exact non-stopword term ID (`star_id`) for Slot-0 safety.
 fn lowest_df_star_term(ix: &Index, plan: &QueryPlan) -> Option<u32> {
@@ -1526,8 +1463,7 @@ fn is_declarative_evidence(ix: &Index, ti: usize, query: &str) -> bool {
         && !is_discourse_closure_or_meta_echo(ix, ti, query)
 }
 
-/// Splice a prioritized Top-`top_n` turn list into `final_turn_indices`, preserving
-/// original list length and tail candidates without duplicates.
+/// Splice a prioritized Top-`top_n` turn list into `final_turn_indices`, preserving original list length and tail candidates without duplicates.
 fn splice_top_turns(final_turn_indices: &mut Vec<usize>, prioritized: &[usize], top_n: usize) {
     if prioritized.is_empty() || final_turn_indices.is_empty() || top_n == 0 {
         return;
@@ -1551,14 +1487,7 @@ fn splice_top_turns(final_turn_indices: &mut Vec<usize>, prioritized: &[usize], 
     *final_turn_indices = next;
 }
 
-/// Stage 12 pipeline entry point applying EMGR speaker-coupled attribution, QUEST DPBF
-/// Group Steiner / xQuAD multi-hop bridging, PM-2 Sainte-Laguë seat apportionment, and
-/// Cholesky MAP DPP diversification over `RankCtx`.
-///
-/// Strictly skips specialized domain engines (`has_tool_calls`, `is_monologue_corpus`,
-/// `is_event_sequence`, `eff_summary_request`, `implicit_disclosure_locked`,
-/// `torrens_locked_head`, `task_under_rules`, `preference`) and preserves Slot 0 on
-/// solved declarative single-hop hits (`star_bit` & `R@1` safety).
+/// Stage 12 pipeline entry point applying EMGR speaker-coupled attribution, QUEST DPBF Group Steiner / xQuAD multi-hop bridging, PM-2 Sainte-Laguë seat apportionment, and Cholesky MAP DPP diversification over `RankCtx`.
 pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>) {
     if ctx.ix.has_tool_calls
         || ctx.is_monologue_corpus
@@ -1603,14 +1532,12 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
             && (ctx.ghostcurrent.open_circuit
                 || !ctx.ghostcurrent.missing_query_groups.is_empty()));
 
-    // Strictly gate EMGR / QUEST DPBF / PM-2 / Cholesky DPP to genuine multi-hop or counting
-    // queries (never disrupt calibrated single-hop / adversarial Top-5 slates).
+    // Strictly gate EMGR / QUEST DPBF / PM-2 / Cholesky DPP to genuine multi-hop or counting queries (never disrupt calibrated single-hop / adversarial Top-5 slates).
     if !multi_hop && !counting {
         return;
     }
 
-    // Check whether calibrated Top-3 already covers every query group; only fill Slots 3..=4
-    // when there is an uncovered query aspect or a counting distinct-session deficit.
+    // Check whether calibrated Top-3 already covers every query group; only fill Slots 3..=4 when there is an uncovered query aspect or a counting distinct-session deficit.
     let mut top3_cov_mask = 0u64;
     let mut top3_sessions: DetHashSet<usize> = DetHashSet::default();
     for &ti in ctx.final_turn_indices.iter().take(3) {
@@ -1702,9 +1629,7 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
         select_cholesky_dpp(ctx.ix, &emgr_scored, top_n.saturating_mul(2))
     };
 
-    // Protect calibrated Slots 0..=3 everywhere (preserving multi-session & named-speaker Top-4),
-    // plus any Slot 4 declarative turn carrying `star_id`. Only allow an additive Slot-4 co-seat
-    // when it genuinely covers a missing query aspect in a new session (or new counting session).
+    // Protect calibrated Slots 0..=3 everywhere (preserving multi-session & named-speaker Top-4), plus any Slot 4 declarative turn carrying `star_id`.
     let protect_slots = 4usize.min(top_n);
     let mut selected: Vec<usize> = ctx
         .final_turn_indices
@@ -1776,8 +1701,7 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
     }
 
     splice_top_turns(&mut ctx.final_turn_indices, &selected, top_n);
-    // Sync newly added session strictly into Slot 4 ONLY if it is not already in Top-5 and Slot 4
-    // does not already cover a unique exact query group (protects calibrated Sessions 0..=3).
+    // Sync newly added session strictly into Slot 4 ONLY if it is not already in Top-5 and Slot 4 does not already cover a unique exact query group (protects calibrated Sessions 0..=3).
     let mut top5_s: Vec<usize> = ctx.final_session_indices.iter().take(4).copied().collect();
     let mut top4_s_cov = 0u64;
     for &si in &top5_s {

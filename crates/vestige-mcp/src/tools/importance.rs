@@ -1,20 +1,8 @@
-//! Importance Score Tool
-//!
-//! `maintain(action='importance_score', id=...)` reports how much recorded
-//! structure hangs on one memory: the typed edges that touch it and the FSRS
-//! reviews the log holds for it. Every number is a count from the log and is
-//! returned beside the score it feeds, and nothing is read from the memory's
-//! content, tags or name, so the same store and the same id give the same
-//! bytes.
-//!
-//! The v3 tool scored free text instead (`content`): novelty against a
-//! learned word model, arousal from an emotion lexicon, combined with
-//! weights. That is a word heuristic, and the model it learned made two
-//! identical calls answer differently. It runs only in a legacy engine build
-//! on a legacy store; a Strata log refuses it and names `id`.
+//! Importance Score Tool — structural score from recorded edges and FSRS reviews on Strata,
+//! with legacy free-text heuristic fallback on legacy stores.
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -23,9 +11,8 @@ use crate::cognitive::CognitiveEngine;
 use vestige_core::neuroscience::importance_signals::TEXT_SCORING_COMPILED_IN;
 use vestige_core::{ImportanceContext, Storage};
 
-/// Input schema for importance_score tool
 pub fn schema() -> Value {
-    serde_json::json!({
+    json!({
         "type": "object",
         "properties": {
             "id": {
@@ -59,13 +46,8 @@ struct ImportanceArgs {
     project: Option<String>,
 }
 
-/// How the structural score is put together. Returned with every score.
 const FORMULA: &str = "edges.total + reviews.count - reviews.lapses";
-
-/// What the counts are, returned with every score.
 const STRUCTURE_NOTE: &str = "Counted from the log: the typed edges that touch this memory, and its FSRS reviews (the save itself, each promote, each demote, each dream replay). A lapse is a review rated 1, which is what demote records. No content, tag or name is read.";
-
-/// Why free text is not scored on a Strata log.
 const TEXT_SCORING_REFUSAL: &str = "scoring free text needs word heuristics (novelty against a learned word model, an emotion lexicon), which are not Strata operations; pass id, the full id of a memory, to score it from its recorded edges and reviews";
 
 pub async fn execute(
@@ -73,10 +55,9 @@ pub async fn execute(
     cognitive: &Arc<Mutex<CognitiveEngine>>,
     args: Option<Value>,
 ) -> Result<Value, String> {
-    let args: ImportanceArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
-        None => return Err("Missing arguments".to_string()),
-    };
+    let v = args.ok_or_else(|| "Missing arguments".to_string())?;
+    let args: ImportanceArgs =
+        serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?;
 
     let id = args
         .id
@@ -86,7 +67,7 @@ pub async fn execute(
     let has_content = args
         .content
         .as_deref()
-        .is_some_and(|content| !content.trim().is_empty());
+        .is_some_and(|c| !c.trim().is_empty());
 
     if let Some(id) = id {
         if has_content {
@@ -112,7 +93,6 @@ pub async fn execute(
     legacy_text_score(cognitive, args).await
 }
 
-/// Score one memory from what the log recorded about it.
 fn structural_score(storage: &Arc<Storage>, id: &str) -> Result<Value, String> {
     let node = storage
         .get_node(id)
@@ -126,10 +106,8 @@ fn structural_score(storage: &Arc<Storage>, id: &str) -> Result<Value, String> {
         .get_connections_for_memory(&node.id)
         .map_err(|e| e.to_string())?;
 
-    // A BTreeMap, so the kinds come back in name order every time.
     let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
-    let mut incoming = 0u64;
-    let mut outgoing = 0u64;
+    let (mut incoming, mut outgoing) = (0_u64, 0_u64);
     for edge in &edges {
         *by_kind.entry(edge.link_type.clone()).or_default() += 1;
         if edge.source_id == node.id {
@@ -139,18 +117,18 @@ fn structural_score(storage: &Arc<Storage>, id: &str) -> Result<Value, String> {
             incoming += 1;
         }
     }
-    let total = edges.len() as u64;
+    let total = u64::try_from(edges.len()).unwrap_or(u64::MAX);
     let reviews = u64::try_from(node.reps).unwrap_or(0);
     let lapses = u64::try_from(node.lapses).unwrap_or(0);
-    let score = i64::try_from(total + reviews).unwrap_or(i64::MAX)
+    let score = i64::try_from(total.saturating_add(reviews)).unwrap_or(i64::MAX)
         - i64::try_from(lapses).unwrap_or(i64::MAX);
     let latest_receipt = storage
         .get_receipt(&node.id)
         .ok()
         .flatten()
-        .map(|receipt| receipt.receipt_id);
+        .map(|r| r.receipt_id);
 
-    Ok(serde_json::json!({
+    Ok(json!({
         "id": node.id,
         "nodeType": node.node_type,
         "basis": "recorded_structure",
@@ -173,8 +151,6 @@ fn structural_score(storage: &Arc<Storage>, id: &str) -> Result<Value, String> {
     }))
 }
 
-/// The v3 word-heuristic scorer. Reached only in a legacy engine build on a
-/// legacy store.
 async fn legacy_text_score(
     cognitive: &Arc<Mutex<CognitiveEngine>>,
     args: ImportanceArgs,
@@ -188,28 +164,21 @@ async fn legacy_text_score(
         context = context.with_tags(topics);
     }
 
-    // Use CognitiveEngine's persistent signals (novelty/reward/attention accumulate)
-    let cog = cognitive.lock().await;
-    let score = cog
-        .importance_signals
-        .compute_importance(&content, &context);
-
-    // Also detect emotional markers for richer output
-    let emotional_markers = cog.arousal_signal.detect_emotional_markers(&content);
-    drop(cog);
+    let (score, emotional_markers) = {
+        let cog = cognitive.lock().await;
+        (
+            cog.importance_signals
+                .compute_importance(&content, &context),
+            cog.arousal_signal.detect_emotional_markers(&content),
+        )
+    };
 
     let markers_json: Vec<Value> = emotional_markers
         .iter()
-        .map(|m| {
-            serde_json::json!({
-                "type": format!("{:?}", m.marker_type),
-                "text": m.text,
-                "intensity": m.intensity
-            })
-        })
+        .map(|m| json!({ "type": format!("{:?}", m.marker_type), "text": m.text, "intensity": m.intensity }))
         .collect();
 
-    Ok(serde_json::json!({
+    Ok(json!({
         "basis": "text_heuristics",
         "composite": score.composite,
         "channels": {
@@ -237,5 +206,3 @@ async fn legacy_text_score(
         "dominantSignal": score.dominant_signal()
     }))
 }
-
-// The structural score on a Strata log (the default build's store).
