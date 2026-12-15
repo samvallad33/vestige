@@ -9,6 +9,7 @@
 //! anchors (`src/auth.rs#verify_jwt:L42@a3f`), and 3-tier `V5:DENY` hook coaching.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "exact-bpe")]
 use std::sync::OnceLock;
 
 use base64::Engine as _;
@@ -24,21 +25,101 @@ pub const SKELETON_MAX_TOKENS: usize = 48;
 pub const MAX_BRIDGE_RATIO_DENOM: usize = 4;
 
 // ============================================================================
-// 1. EXACT BPE TOKEN COUNTER & `<= 48-TOK` SKELETONS (`bpe-openai`)
+// 1. BPE TOKEN COUNTER & `<= 48-TOK` SKELETONS (`o200k_base`)
 // ============================================================================
 
+#[cfg(feature = "exact-bpe")]
 fn o200k_tokenizer() -> &'static bpe_openai::Tokenizer {
     static TOK: OnceLock<&'static bpe_openai::Tokenizer> = OnceLock::new();
     TOK.get_or_init(bpe_openai::o200k_base)
 }
 
-/// Exact `o200k_base` BPE token count for `text`.
+#[cfg(not(feature = "exact-bpe"))]
+fn count_tokens_o200k_slim(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut tokens = 0usize;
+    while i < len {
+        let mut b = bytes.get(i).copied().unwrap_or(0);
+        // Optional single leading space attaches to the next word/digit/punct piece in o200k_base.
+        if b == b' '
+            && let Some(&next) = bytes.get(i + 1)
+            && !next.is_ascii_whitespace()
+        {
+            i += 1;
+            b = next;
+        }
+        if b.is_ascii_whitespace() {
+            while i < len && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            tokens += 1;
+        } else if b.is_ascii_digit() {
+            let start = i;
+            while i < len && bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            tokens += (i - start).div_ceil(3);
+        } else if b.is_ascii_alphabetic() {
+            let start = i;
+            let first_upper = b.is_ascii_uppercase();
+            i += 1;
+            if first_upper && bytes.get(i).is_some_and(u8::is_ascii_uppercase) {
+                while i < len && bytes.get(i).is_some_and(u8::is_ascii_uppercase) {
+                    i += 1;
+                }
+            } else {
+                while i < len && bytes.get(i).is_some_and(u8::is_ascii_lowercase) {
+                    i += 1;
+                }
+            }
+            if bytes.get(i) == Some(&b'\'')
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|c| matches!(c.to_ascii_lowercase(), b's' | b't' | b'm' | b'd'))
+            {
+                i += 2;
+            }
+            tokens += (i - start).div_ceil(7);
+        } else if b < 0x80 {
+            let start = i;
+            i += 1;
+            while i < len
+                && bytes
+                    .get(i)
+                    .is_some_and(|&c| c == b && (c == b'-' || c == b'=' || c == b'_' || c == b'/'))
+            {
+                i += 1;
+            }
+            tokens += (i - start).div_ceil(4);
+        } else {
+            let ch_len = text
+                .get(i..)
+                .and_then(|s| s.chars().next())
+                .map_or(1, char::len_utf8);
+            i += ch_len;
+            tokens += 1;
+        }
+    }
+    tokens
+}
+
+/// `o200k_base` BPE token count for `text` (uses `bpe-openai` when `exact-bpe` is enabled,
+/// or the zero-table `o200k_base` pretokenizer counter in slim default release binaries).
 #[must_use]
 pub fn count_tokens_o200k(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
-    o200k_tokenizer().count(text)
+    #[cfg(feature = "exact-bpe")]
+    {
+        o200k_tokenizer().count(text)
+    }
+    #[cfg(not(feature = "exact-bpe"))]
+    {
+        count_tokens_o200k_slim(text)
+    }
 }
 
 /// Deterministically truncate `text` to at most `max_tokens` `o200k_base` BPE tokens

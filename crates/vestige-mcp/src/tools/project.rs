@@ -442,13 +442,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 );
             }
             if added == 0 && removed == 0 {
-                let receipt =
-                    match admit_if_strata(storage.as_ref(), &proj.items, &path, &proj.region) {
-                        Ok(Ok(rec)) => rec,
-                        Ok(Err(refused_json)) => return Ok(refused_json),
-                        Err(err) => return Err(err),
-                    };
-                let mut response = json!({
+                return Ok(json!({
                     "action": "write",
                     "written": false,
                     "path": path.display().to_string(),
@@ -456,13 +450,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                     "added": 0,
                     "removed": 0,
                     "note": "The file already holds this projection; nothing to change.",
-                });
-                if let Some(receipt) = receipt
-                    && let Some(obj) = response.as_object_mut()
-                {
-                    obj.insert("receipt".to_string(), receipt);
-                }
-                return Ok(response);
+                }));
             }
             // Locked BLAKE3-CAS atomic write first; commit `admit_if_strata` LAST so a
             // failed disk write never leaves a phantom receipt in Strata. If Strata refuses

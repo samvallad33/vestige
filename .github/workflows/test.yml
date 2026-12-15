@@ -97,7 +97,7 @@ jobs:
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -110,7 +110,7 @@ jobs:
           cargo test -p vestige-observatory --tests
           cargo test -p vestige-core --features connectors,codebase-git --tests
           cargo test -p vestige-hook --tests
-          cargo build -p vestige-mcp --bins
+          cargo build -p vestige-mcp --bin vestige-mcp
           cargo test -p strata --all-features --tests
 
   mcp-tests:

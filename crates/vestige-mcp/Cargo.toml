@@ -14,13 +14,14 @@ publish = false
 autobins = false
 
 [features]
-default = ["codebase-git", "mesh"]
+default = ["codebase-git"]
 legacy-sqlite = []
 migrate-to-strata = ["strata/sqlite-reader", "dep:rusqlite"]
 v3-engine = []
 codebase-git = ["vestige-core/codebase-git"]
 connectors = ["vestige-core/connectors"]
 cloud-sync = ["vestige-core/cloud-sync"]
+exact-bpe = ["dep:bpe", "dep:bpe-openai"]
 # Peer-to-peer chain sync. Off by default: an unpaired store must not link a
 # socket into the boot path, and a build without the feature has no endpoint.
 mesh = ["strata/mesh"]
@@ -139,8 +140,8 @@ base64 = { workspace = true }
 
 # Phase P4 Maximum Token-Compression Wire Stack
 toon-format = { workspace = true }
-bpe = { workspace = true }
-bpe-openai = { workspace = true }
+bpe = { workspace = true, optional = true }
+bpe-openai = { workspace = true, optional = true }
 
 # Attach tokens for the local serve endpoint (OS CSPRNG).
 getrandom = "0.4"

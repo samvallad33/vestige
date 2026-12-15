@@ -518,3 +518,51 @@ fn full_schemas_resolve_every_embedded_local_json_pointer() {
         validate(schema, schema);
     }
 }
+
+#[test]
+fn superseded_fact_orders_newest_first_and_retains_prior_fact() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Server::open(dir.path(), "on");
+    s.tool(
+        "smart_ingest",
+        json!({
+            "content": "Maya lives in Austin",
+            "entities": ["person:Maya", "place:Austin"]
+        }),
+    );
+    s.tool(
+        "smart_ingest",
+        json!({
+            "content": "Maya moved to Denver",
+            "entities": ["person:Maya", "place:Denver"]
+        }),
+    );
+    let pkt = s.tool(
+        "session",
+        json!({
+            "action": "start",
+            "memory_hook": {
+                "prompt": "Where does Maya live now? Austin or Denver?",
+                "limit": 8,
+                "session": "supersession-order-e2e",
+                "host": "claude",
+                "event": "prompt"
+            }
+        }),
+    );
+    let texts: Vec<&str> = pkt["memories"]
+        .as_array()
+        .expect("memories array")
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(
+        texts.first().copied(),
+        Some("Maya moved to Denver"),
+        "expected superseded newest fact first, got {texts:?}"
+    );
+    assert!(
+        texts.contains(&"Maya lives in Austin"),
+        "expected prior fact preserved in packet, got {texts:?}"
+    );
+}

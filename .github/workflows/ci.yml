@@ -118,7 +118,7 @@ jobs:
           cargo test -p vestige-hook
           cargo test -p vestige-audio
           cargo test -p vestige-observatory
-          cargo build -p vestige-mcp --bins
+          cargo build -p vestige-mcp --bin vestige-mcp
           cargo test -p strata --all-features
           cargo test -p vestige-core --features connectors,codebase-git --tests
           cargo test -p vestige-mcp --test three_tool_surface_e2e

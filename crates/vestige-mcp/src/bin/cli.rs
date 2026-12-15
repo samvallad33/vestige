@@ -4597,6 +4597,7 @@ fn run_init(
         }
     }
 
+    let explicit_home = home.is_some();
     let home_dir = home
         .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
         .ok_or_else(|| {
@@ -4605,6 +4606,7 @@ fn run_init(
     let report = vestige_mcp::native_init_proxy::run_native_runtime_init(
         &vestige_mcp::native_init_proxy::NativeInitOptions {
             home_dir,
+            explicit_home,
             data_dir: cli_data_dir()?,
             requested_runtimes: parse_csv_tags(runtime.as_deref()),
             guard,
