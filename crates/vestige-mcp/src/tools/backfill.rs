@@ -10,7 +10,7 @@ use vestige_core::advanced::retroactive_backfill::{
 };
 use vestige_core::{KnowledgeNode, Storage};
 
-type BackfillWatermarkKey = ([u8; 16], String, String);
+type BackfillWatermarkKey = ([u8; 16], String, String, i64, bool);
 type BackfillWatermarkMap = Mutex<BTreeMap<BackfillWatermarkKey, u64>>;
 
 /// Process-local monotonic Strata `LogSeq` watermark keyed by `(segment_id, scope, trigger_id)`
@@ -170,7 +170,15 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
         (head.segment_id, head.last_acked_seq)
     });
     let current_log_seq = head_info.map(|(_, seq)| seq);
-    let wm_key = head_info.map(|(seg_id, _)| (seg_id, scope.to_string(), trigger_id.to_string()));
+    let wm_key = head_info.map(|(seg_id, _)| {
+        (
+            seg_id,
+            scope.to_string(),
+            trigger_id.to_string(),
+            lookback,
+            manual_eligible,
+        )
+    });
     if !dry_run
         && let (Some(seq), Some(key)) = (current_log_seq, wm_key.as_ref())
         && let Ok(guard) = backfill_watermarks().lock()
@@ -296,9 +304,12 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
             rows.push(receipt);
         }
     }
+    let change_budget_reached = changes.len() == retroactive_backfill::MAX_PLANNED_SALIENCE_CHANGES;
     let final_log_seq =
         crate::strata_memory::read_store(storage, |store| store.log().head().last_acked_seq);
     if !dry_run
+        && !truncated
+        && !change_budget_reached
         && let (Some(seq), Some(key)) = (final_log_seq.or(current_log_seq), wm_key)
         && let Ok(mut guard) = backfill_watermarks().lock()
     {
@@ -310,7 +321,7 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
         "would_change": rows.len(), "scanned": candidates.len(),
         "truncated": truncated,
         "watermark_seq": final_log_seq.or(current_log_seq),
-        "change_budget_reached": changes.len() == retroactive_backfill::MAX_PLANNED_SALIENCE_CHANGES,
+        "change_budget_reached": change_budget_reached,
         "causality_verified": false,
         "ranking_signal": "bounded_salience_from_exact_shared_entities"
     }))

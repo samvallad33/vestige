@@ -363,7 +363,10 @@ fn receipt_replay_and_project_complete_over_real_stdio() {
 
     let second = server.tool("project", write_args);
     assert_eq!(second["written"], false, "{second}");
-    assert_eq!(second["receipt"]["hash"], hash);
+    assert!(
+        second.get("receipt").is_none(),
+        "no-op project write must not emit a spurious receipt: {second}"
+    );
     assert_eq!(std::fs::read(&target).unwrap(), bytes);
 
     if let Ok(path) = std::env::var("VESTIGE_STDIO_TRANSCRIPT") {

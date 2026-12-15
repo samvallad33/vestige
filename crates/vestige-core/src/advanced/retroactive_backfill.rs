@@ -274,12 +274,18 @@ pub fn has_salient_personal_attribute(tags: &[String]) -> bool {
     tags.iter().any(|tag| is_personal_attribute(tag))
 }
 
+fn is_symptom_tag(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    lower.starts_with("symptom:") || lower.starts_with("reaction:") || lower == "health_event"
+}
+
 /// Keep only typed tags interpreted by [`plan_salience`].
 pub fn salience_metadata_tags(tags: &[String]) -> Vec<String> {
     tags.iter()
         .filter(|tag| {
             is_salience_identity(tag)
                 || is_personal_attribute(tag)
+                || is_symptom_tag(tag)
                 || typed_tag_value(tag, "contradicts:").is_some()
                 || typed_tag_value(tag, "supersedes:").is_some()
         })
@@ -385,10 +391,7 @@ fn personal_health_reason(candidate: &SalienceMemory, shared_person: &str) -> St
         .tags
         .iter()
         .find_map(|tag| typed_tag_value(tag, "place:"));
-    let has_symptom_tag = candidate.tags.iter().any(|tag| {
-        let lower = tag.trim().to_ascii_lowercase();
-        lower.starts_with("symptom:") || lower.starts_with("reaction:") || lower == "health_event"
-    });
+    let has_symptom_tag = candidate.tags.iter().any(|tag| is_symptom_tag(tag));
 
     if let Some(place) = place.filter(|_| has_symptom_tag) {
         format!(
