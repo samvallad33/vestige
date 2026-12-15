@@ -563,7 +563,7 @@ impl RuleEngine {
                         !tokens.is_empty()
                             && tokens.iter().all(|t| {
                                 let tl = t.to_ascii_lowercase();
-                                !tl.is_empty() && norm_cmd.contains(&tl)
+                                contains_command_token(&norm_cmd, &tl)
                             })
                     };
                     if matched {
@@ -655,6 +655,13 @@ impl RuleEngine {
         }
         violations
     }
+}
+
+fn contains_command_token(haystack: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && haystack
+            .match_indices(needle)
+            .any(|(start, _)| is_word_boundary(haystack, start, start + needle.len()))
 }
 
 fn matches_exact_command_segment(cmd: &str, forbidden_tokens: &[String]) -> bool {

@@ -368,10 +368,11 @@ function extractEmbeddedShellFragments(seg) {
   return frags;
 }
 
-function splitShellSegments(cmd, depth = 0) {
+function splitShellSegmentsWithMeta(cmd, depth = 0, firstPiped = false) {
   const MAX_EXPANDED = 256;
   const out = [];
   let cur = '', inSingle = false, inDouble = false, parenDepth = 0, braceDepth = 0;
+  let nextPiped = Boolean(firstPiped);
   for (let i = 0; i < cmd.length; i += 1) {
     const c = cmd[i];
     if (c === '\\' && !inSingle && i + 1 < cmd.length) { cur += c + cmd[i + 1]; i += 1; continue; }
@@ -383,42 +384,117 @@ function splitShellSegments(cmd, depth = 0) {
       if (c === '{') { braceDepth += 1; cur += c; continue; }
       if (c === '}' && braceDepth > 0) { braceDepth -= 1; cur += c; continue; }
       if (parenDepth === 0 && braceDepth === 0) {
-        if (c === '\n' || c === '\r' || c === ';') { if (cur.trim()) out.push(cur.trim()); cur = ''; continue; }
-        if ((c === '&' && cmd[i + 1] === '&') || (c === '|' && cmd[i + 1] === '|')) { if (cur.trim()) out.push(cur.trim()); cur = ''; i += 1; continue; }
-        if (c === '|' || c === '&') { if (cur.trim()) out.push(cur.trim()); cur = ''; continue; }
+        if (c === '\n' || c === '\r' || c === ';') {
+          if (cur.trim()) out.push({ seg: cur.trim(), isPiped: nextPiped });
+          cur = ''; nextPiped = false; continue;
+        }
+        if ((c === '&' && cmd[i + 1] === '&') || (c === '|' && cmd[i + 1] === '|')) {
+          if (cur.trim()) out.push({ seg: cur.trim(), isPiped: nextPiped });
+          cur = ''; nextPiped = false; i += 1; continue;
+        }
+        if (c === '|' || c === '&') {
+          if (cur.trim()) out.push({ seg: cur.trim(), isPiped: nextPiped });
+          cur = ''; nextPiped = (c === '|'); continue;
+        }
       }
     }
     cur += c;
   }
-  if (cur.trim()) out.push(cur.trim());
+  if (cur.trim()) out.push({ seg: cur.trim(), isPiped: nextPiped });
   const expanded = [];
-  const pushSubs = (str) => {
-    for (const sub of splitShellSegments(str, depth + 1)) {
+  const pushSubs = (str, inheritedPipe) => {
+    for (const sub of splitShellSegmentsWithMeta(str, depth + 1, inheritedPipe)) {
       if (expanded.length >= MAX_EXPANDED) break;
       expanded.push(sub);
     }
   };
-  for (const seg of out) {
+  for (const entry of out) {
     if (expanded.length >= MAX_EXPANDED) break;
-    expanded.push(seg);
+    expanded.push(entry);
     if (depth >= 4) continue;
-    for (const frag of extractEmbeddedShellFragments(seg)) {
+    for (const frag of extractEmbeddedShellFragments(entry.seg)) {
       if (expanded.length >= MAX_EXPANDED) break;
-      if (frag !== seg) pushSubs(frag);
+      if (frag !== entry.seg) pushSubs(frag, false);
     }
-    const toks = stripShellWrappers(tokenizeShellSegment(seg));
+    const toks = stripShellWrappers(tokenizeShellSegment(entry.seg));
     if (toks.length >= 2) {
       const exe = baseExeName(toks[0]);
-      if (exe === 'eval') pushSubs(toks.slice(1).join(' '));
+      if (exe === 'eval') pushSubs(toks.slice(1).join(' '), entry.isPiped);
       else if (toks.length >= 3 && /^(?:bash|sh|zsh|dash|pwsh|powershell|cmd)$/.test(exe)) {
         for (let idx = 1; idx < toks.length - 1; idx += 1) {
-          if (/^(?:-c|\/c|-command|-lc|-ic|-xc)$/i.test(toks[idx])) { pushSubs(toks.slice(idx + 1).join(' ')); break; }
+          if (/^(?:-c|\/c|-command|-lc|-ic|-xc)$/i.test(toks[idx])) { pushSubs(toks.slice(idx + 1).join(' '), entry.isPiped); break; }
         }
       }
     }
   }
   return expanded;
 }
+
+function splitShellSegments(cmd, depth = 0) {
+  return splitShellSegmentsWithMeta(cmd, depth, false).map((x) => x.seg);
+}
+
+function isHelpOrVersionProbe(toks) {
+  if (!Array.isArray(toks) || toks.length < 2) return false;
+  const preDash = [];
+  for (let i = 1; i < toks.length; i += 1) {
+    if (toks[i] === '--') break;
+    preDash.push(toks[i]);
+  }
+  if (!preDash.length) return false;
+  if (preDash.some((t) => /^--(?:help|version)$/i.test(t) || t === '-V')) return true;
+  return preDash.every((t) => t === '-h' || /^(?:-help|help)$/i.test(t));
+}
+
+function isPipedStdinSearchFilter(toks, exe) {
+  if (exe === 'fd' || exe === 'find') return false;
+  const args = exe === 'git' ? toks.slice(2) : toks.slice(1);
+  let hasExplicitPattern = false, pastEndOpts = false;
+  const positional = [];
+  const patValueFlags = /^(?:-e|--regexp|-f|--file|-Pattern)$/i;
+  const pathValueFlags = /^(?:-Path|-LiteralPath)$/i;
+  const skipValueFlags = /^(?:-m|--max-count|-A|--after-context|-B|--before-context|-C|--context|-g|--glob|-t|--type|-T|--type-not|--include|--exclude|--exclude-dir|-Encoding)$/i;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (!pastEndOpts && a === '--') { pastEndOpts = true; continue; }
+    if (!pastEndOpts && a.startsWith('-') && a !== '-') {
+      if (/^-(?:[a-z]*[rR]|-recursive|-files)$/i.test(a)) return false;
+      if (/^(?:-f|--file)(?:=|$)/i.test(a) || pathValueFlags.test(a)) return false;
+      if (patValueFlags.test(a)) { hasExplicitPattern = true; i += 1; continue; }
+      if (/^(?:-e|--regexp)=/i.test(a)) { hasExplicitPattern = true; continue; }
+      if (skipValueFlags.test(a)) { i += 1; continue; }
+      continue;
+    }
+    if (a !== '-') positional.push(a);
+  }
+  return hasExplicitPattern ? positional.length === 0 : positional.length <= 1;
+}
+
+function extractPipedReaderOperands(toks, exe) {
+  const args = toks.slice(1);
+  const positional = [];
+  let hasScriptFlag = false, pastEndOpts = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (!pastEndOpts && a === '--') { pastEndOpts = true; continue; }
+    if (!pastEndOpts && a.startsWith('-') && a !== '-') {
+      if (exe === 'sed' && /^(?:-f|--file)$/i.test(a)) { if (args[i + 1]) positional.push(args[i + 1]); i += 1; continue; }
+      if (exe === 'awk' && /^-f$/i.test(a)) { if (args[i + 1]) positional.push(args[i + 1]); i += 1; continue; }
+      if (exe === 'sed' && /^(?:-e|--expression)$/i.test(a)) { hasScriptFlag = true; i += 1; continue; }
+      if ((exe === 'head' || exe === 'tail') && /^(?:-n|-c|--lines|--bytes)$/i.test(a)) { i += 1; continue; }
+      if (exe === 'awk' && /^-v$/i.test(a)) { i += 1; continue; }
+      continue;
+    }
+    positional.push(a);
+  }
+  if ((exe === 'sed' || exe === 'awk') && !hasScriptFlag && positional.length > 0) {
+    positional.shift();
+  }
+  return positional.filter((p) => p !== '-');
+}
+
+const READ_SOURCE_EXT_RE = /\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml|yaml|yml|json|go|java|cpp|cc|c|h|hpp|md|sh|ps1|sql|css|html)\b/i;
+const READ_SPECIAL_FILE_RE = /\b(?:Makefile|Dockerfile|Cargo\.lock|README|LICENSE)\b/i;
 
 function isShellSourceMutation(cmd) {
   const ext = '(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|json|toml|yaml|yml|md|sh|ps1|go|java|c|cc|cpp|h|hpp|sql|css|html)';
@@ -432,11 +508,14 @@ function isShellSourceMutation(cmd) {
 function isShellSearchCommand(cmd) {
   const s = String(cmd || '').trim();
   if (!s || isShellSourceMutation(s)) return false;
-  for (const seg of splitShellSegments(stripShellComment(s))) {
+  for (const { seg, isPiped } of splitShellSegmentsWithMeta(stripShellComment(s))) {
     const toks = stripShellWrappers(tokenizeShellSegment(seg));
-    if (!toks.length) continue;
+    if (!toks.length || isHelpOrVersionProbe(toks)) continue;
     const exe = baseExeName(toks[0]);
-    if (SHELL_SEARCH_VERB_RE.test(exe) || (exe === 'git' && String(toks[1] || '').toLowerCase() === 'grep')) return true;
+    if (SHELL_SEARCH_VERB_RE.test(exe) || (exe === 'git' && String(toks[1] || '').toLowerCase() === 'grep')) {
+      if (isPiped && isPipedStdinSearchFilter(toks, exe)) continue;
+      return true;
+    }
   }
   return false;
 }
@@ -445,14 +524,21 @@ function isShellBlindRead(cmd) {
   const s = String(cmd || '').trim();
   if (!s || isShellSourceMutation(s)) return false;
   if (isShellSearchCommand(s)) return true;
-  for (const seg of splitShellSegments(s)) {
-    const trimmed = seg.trim();
+  for (const { seg: trimmed, isPiped } of splitShellSegmentsWithMeta(stripShellComment(s))) {
     if (!trimmed) continue;
-    if (SHELL_SEARCH_VERB_RE.test(baseExeName(trimmed.split(/\s+/)[0]))) return true;
-    if (/^(?:cat|get-content|gc|type|head|tail|sed\s+-n|awk|less|more|bat|nl)\b/i.test(trimmed)
-      && !/<<|^cat\s*$/i.test(trimmed)
-      && (/\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml|yaml|yml|json|go|java|cpp|cc|c|h|hpp|md|sh|ps1|sql|css|html)\b/i.test(trimmed)
-        || /\b(?:Makefile|Dockerfile|Cargo\.lock|README|LICENSE)\b/i.test(trimmed))) return true;
+    const toks = stripShellWrappers(tokenizeShellSegment(trimmed));
+    if (!toks.length || isHelpOrVersionProbe(toks)) continue;
+    const exe = baseExeName(toks[0]);
+    if (/^(?:cat|get-content|gc|type|head|tail|sed|awk|less|more|bat|nl)$/i.test(exe)
+      && !(exe === 'sed' && !toks.slice(1).some((t) => /^-n$/i.test(t)))
+      && !/<<|^cat\s*$/i.test(trimmed)) {
+      if (isPiped) {
+        const fileArgs = extractPipedReaderOperands(toks, exe);
+        if (fileArgs.some((arg) => READ_SOURCE_EXT_RE.test(arg) || READ_SPECIAL_FILE_RE.test(arg))) return true;
+        continue;
+      }
+      if (READ_SOURCE_EXT_RE.test(trimmed) || READ_SPECIAL_FILE_RE.test(trimmed)) return true;
+    }
     if (/^(?:python|python3|py)\s+-c\b/i.test(trimmed) && /(?:open\(|read_text\(|read_bytes\()/i.test(trimmed)) return true;
     if (/^node\s+(?:-e|--eval)\b/i.test(trimmed) && /readFile(?:Sync)?\(/i.test(trimmed)) return true;
   }

@@ -1551,3 +1551,74 @@ fn gate_and_dispatch_emit_live_256b_udp_telemetry_packets() {
         b"error[E0382]: borrow of moved value"
     );
 }
+
+#[test]
+fn forbid_command_pattern_enforces_token_boundaries_and_allows_substrings() {
+    let dir = TempDir::new().unwrap();
+    let op_home = dir.path().join("operator");
+    let data_dir = dir.path().join("store");
+    let rules_dir = data_dir.join("rules");
+    std::fs::create_dir_all(&op_home).unwrap();
+    std::fs::create_dir_all(&rules_dir).unwrap();
+
+    vestige_hook::rules::upsert_memory_rules(
+        &data_dir,
+        "mem-000000000000beef",
+        "RULE: forbid-command rm",
+        "rule",
+        &["owner-directive".into(), "pinned".into()],
+        "user",
+        1_700_000_000_000,
+    )
+    .unwrap();
+
+    let run_bash = |cmd: &str| {
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd },
+            "session_id": "cmd-boundary-1"
+        });
+        let mut child = Command::new(HOOK_BIN)
+            .args(["gate", "--source", "claude", "--data-dir"])
+            .arg(&data_dir)
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("OPERATOR_HOME", &op_home)
+            .env("VESTIGE_DATA_DIR", &data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn vestige-hook gate");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let blocked = run_bash("rm stale.tmp");
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(
+        blocked.status.code(),
+        Some(2),
+        "standalone `rm` must still be blocked: {blocked_err}"
+    );
+    assert!(
+        blocked_err.contains("MEM-RULE") && blocked_err.contains("mem-000000000000beef"),
+        "expected MEM-RULE for mem-000000000000beef, got: {blocked_err}"
+    );
+
+    for safe_cmd in ["format_output --arm", "cargo fmt"] {
+        let allowed = run_bash(safe_cmd);
+        assert_eq!(
+            allowed.status.code(),
+            Some(0),
+            "`{safe_cmd}` must not false-positive match `rm`: {}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+    }
+}
