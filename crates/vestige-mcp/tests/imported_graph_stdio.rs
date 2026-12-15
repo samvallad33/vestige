@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const FIXTURE_SHA256: &str = "961f12d1750dbd2f6e6a8fc365c4a4bb42dd1b7e49cbf465985a36b665e10479";
 const A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -23,17 +24,17 @@ fn fixture() -> PathBuf {
 }
 
 fn sha256_file(path: &Path) -> String {
-    let output = std::process::Command::new("sha256sum")
-        .arg(path)
-        .output()
-        .expect("sha256sum");
-    assert!(output.status.success(), "sha256sum failed");
-    String::from_utf8(output.stdout)
-        .expect("sha256sum utf8")
-        .split_whitespace()
-        .next()
-        .expect("sha256 digest")
-        .to_string()
+    assert!(path.is_file(), "fixture path must exist");
+    let bytes = std::fs::read(path).expect("read fixture for sha256");
+    assert!(!bytes.is_empty(), "fixture bytes must be non-empty");
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut hex, "{byte:02x}").expect("format sha256 byte");
+    }
+    assert_eq!(hex.len(), 64, "sha256 hex digest length");
+    hex
 }
 
 fn plant_touched_chain(db: &Path) {
