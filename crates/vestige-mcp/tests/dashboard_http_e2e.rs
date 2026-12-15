@@ -1524,6 +1524,7 @@ async fn native_gate_and_reflex_post_tool_use_emit_real_udp_telemetry_frames() {
         deterministic_rule_hit: None,
         file_path: None,
         payload_json: String::new(),
+        ..Default::default()
     };
     let verdict = vestige_mcp::native_gate::evaluate_gate_request(req.clone());
     assert!(
