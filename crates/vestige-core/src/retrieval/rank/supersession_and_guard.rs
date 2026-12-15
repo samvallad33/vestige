@@ -1055,12 +1055,32 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
         let head_ti = ctx.final_turn_indices[0];
         let head_s = ctx.ix.turns[head_ti].session;
         let cur_s0 = ctx.final_session_indices[0];
-        if head_s != cur_s0
-            && ctx.ix.turns[head_ti]
-                .supersedes_turns
+        let head_supersedes_s0 = ctx.ix.turns[head_ti]
+            .supersedes_turns
+            .iter()
+            .any(|&old| ctx.ix.turns[old].session == cur_s0);
+        let head_exact_dom = !ctx.pref_on
+            && !ctx.eff_it.task_under_rules
+            && !eff_summary_request(&ctx.q.text)
+            && !ctx.ix.turns[head_ti].is_standing_policy
+            && ctx.t_own.get(head_ti).copied().unwrap_or(0.0) > 0.0
+            && !ctx.ix.session_turns[cur_s0]
                 .iter()
-                .any(|&old| ctx.ix.turns[old].session == cur_s0)
-        {
+                .any(|&ti| ctx.ix.turns[ti].is_standing_policy)
+            && {
+                let h_ex = (ctx.t_exact_mask.get(head_ti).copied().unwrap_or(0) & ctx.q_group_mask)
+                    .count_ones();
+                let s0_max_ex = ctx.ix.session_turns[cur_s0]
+                    .iter()
+                    .map(|&ti| {
+                        (ctx.t_exact_mask.get(ti).copied().unwrap_or(0) & ctx.q_group_mask)
+                            .count_ones()
+                    })
+                    .max()
+                    .unwrap_or(0);
+                h_ex >= 2 && h_ex > s0_max_ex
+            };
+        if head_s != cur_s0 && head_supersedes_s0 {
             if let Some(sp) = ctx.final_session_indices.iter().position(|&s| s == head_s) {
                 if sp < 5 {
                     ctx.final_session_indices[..=sp].rotate_right(1);
@@ -1072,6 +1092,16 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
                 ctx.final_session_indices.insert(0, head_s);
                 ctx.final_session_indices.truncate(ctx.k);
             }
+        } else if head_s != cur_s0
+            && head_exact_dom
+            && let Some(sp) = ctx
+                .final_session_indices
+                .iter()
+                .take(5)
+                .position(|&s| s == head_s)
+            && sp > 0
+        {
+            ctx.final_session_indices[..=sp].rotate_right(1);
         }
     }
     // Wave 3: 5-Channel Dual-QPP HodgeRank-BTL Calibrator with Exact Curl-Ratio Brake

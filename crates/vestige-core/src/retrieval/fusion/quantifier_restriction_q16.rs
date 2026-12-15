@@ -40,7 +40,7 @@ fn is_measure_or_classifier(w: &str) -> bool {
 /// Check whether a query is a multi-instance counting or superlative restriction query, returning the starting token index of its restriction NP (immediately after `"how many"` or `"which"`).
 /// hardcode-scan: closed-class (counting and superlative interrogative frames).
 fn quantifier_np_start(toks: &[String], q_low: &str) -> Option<usize> {
-    if toks.len() >= 3 && toks[0] == "how" && toks[1] == "many" {
+    if toks.len() >= 3 && toks[0] == "how" && (toks[1] == "many" || toks[1] == "much") {
         return Some(2);
     }
     if let Some(pos) = toks
@@ -226,12 +226,15 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
         || ctx.is_monologue_corpus
         || ctx.ix.has_tool_calls
         || ctx.eff_it.is_event_sequence
-        || ctx.eff_it.temporal
+        || (ctx.eff_it.temporal
+            && !ctx.eff_it.sniper_how_many
+            && !ctx.q.text.to_ascii_lowercase().contains("how many ")
+            && !ctx.q.text.to_ascii_lowercase().contains("how much "))
         || ctx.torrens_locked_head
         || ctx.implicit_disclosure_locked
         || eff_summary_request(&ctx.q.text)
         || ctx.ix.session_turns.len() < 16
-        || ctx.final_session_indices.len() < 6
+        || ctx.final_session_indices.len() < 5
         || ctx.k < 5
     {
         return;
@@ -313,11 +316,17 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
         let Some((v_slot, _)) = best_victim else {
             break;
         };
-        if let Some(pos) = ctx.final_session_indices.iter().position(|&s| s == cand_si) {
+        let evicted_si = ctx.final_session_indices[v_slot];
+        if let Some(pos) = ctx.final_session_indices.iter().position(|&s| s == cand_si)
+            && pos >= 5
+        {
             ctx.final_session_indices.remove(pos);
         }
-        let ins = v_slot.min(ctx.final_session_indices.len());
-        ctx.final_session_indices.insert(ins, cand_si);
+        ctx.final_session_indices[v_slot] = cand_si;
+        if !ctx.final_session_indices.contains(&evicted_si) {
+            let ins5 = 5.min(ctx.final_session_indices.len());
+            ctx.final_session_indices.insert(ins5, evicted_si);
+        }
         ctx.final_session_indices.truncate(orig_slen);
         promoted_sessions.insert(cand_si);
     }
@@ -357,11 +366,17 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
                 .rev()
                 .find(|&slot| tier_of(ctx.ix.turns[ctx.final_turn_indices[slot]].session) < 3);
             if let Some(tslot) = victim_t_slot {
-                if let Some(pos) = ctx.final_turn_indices.iter().position(|&t| t == new_ti) {
+                let evicted_ti = ctx.final_turn_indices[tslot];
+                if let Some(pos) = ctx.final_turn_indices.iter().position(|&t| t == new_ti)
+                    && pos >= 5
+                {
                     ctx.final_turn_indices.remove(pos);
                 }
-                let ins = tslot.min(ctx.final_turn_indices.len());
-                ctx.final_turn_indices.insert(ins, new_ti);
+                ctx.final_turn_indices[tslot] = new_ti;
+                if !ctx.final_turn_indices.contains(&evicted_ti) {
+                    let ins5 = 5.min(ctx.final_turn_indices.len());
+                    ctx.final_turn_indices.insert(ins5, evicted_ti);
+                }
                 ctx.final_turn_indices.truncate(orig_tlen);
             }
         }

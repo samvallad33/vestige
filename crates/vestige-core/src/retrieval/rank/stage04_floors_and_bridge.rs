@@ -180,6 +180,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         (vec![false; ns], vec![false; nt])
     };
     if eff_it.is_event_sequence {
+        // Wave 3.3: Causal Multi-Resolution Haar Wavelet Innovation Energy + VisuShrink onset boost.
+        crate::retrieval::graph::haar_onset_q16::apply_stage04_haar_onset_q16(&mut s_score);
         let _ = raise_floor(&mut s_score, lexical_smax, 0.42, |si| {
             ix.session_turns[si]
                 .iter()
@@ -764,7 +766,68 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             vec![0u64; ns]
         };
 
-        // C11: Deformed Bethe-Hessian Resolvent above Kesten-Stigum `r_c` + Non-Hermitian Hatano-Nelson Causal Transport + Marchenko-Pastur Random Matrix Bulk Deflation for 100K-1M haystacks.
+        // Wave 3.2: Normalized Min-Sum LDPC Belief Propagation over Query-Lexicon-Turn Tanner Graph
+        // (un-gated from named speakers; enforces Pigeonhole check-surplus over top0).
+        let ldpc_res = crate::retrieval::lexical::ldpc_minsum_paraphrase_q16::compute_ldpc_paraphrase_lifts_q16(
+            ix,
+            plan,
+            s_exact_mask,
+            &s_score,
+            &s_ord_base,
+            top0,
+            top0_ceiling_q16,
+        );
+        if !invariant_crisp_lock && !top0_full_cov && !eff_it.sniper_how_many {
+            let ldpc_lock_top0 = if has_named_speakers_eff { (s_exact_mask[top0] & q_full_mask).count_ones() >= 2 } else { (s_exact_mask[top0] & q_full_mask).count_ones() >= 1 };
+            apply_rule8_capped_q16_lifts(
+                &ldpc_res.session_lifts_q16,
+                top0,
+                top0_ceiling_q16,
+                ldpc_lock_top0,
+                &s_score,
+                &mut bridge_boost,
+            );
+            let ldpc_tmax = t_scene.iter().cloned().fold(0.0f32, f32::max);
+            if ldpc_tmax > 0.0 && !ldpc_res.session_matched_ids.is_empty() {
+                for (si, lids) in &ldpc_res.session_matched_ids {
+                    if ldpc_res.session_lifts_q16[*si] == 0 {
+                        continue;
+                    }
+                    let best_ti = ix.session_turns[*si]
+                        .iter()
+                        .copied()
+                        .filter(|&ti| {
+                            let tr = &ix.turns[ti];
+                            !tr.is_question
+                                && !tr.is_backchannel
+                                && !tr.is_standing_policy
+                                && lids.iter().any(|id| {
+                                    tr.content.contains(id) || tr.feats.iter().any(|f| f.id == *id)
+                                })
+                        })
+                        .max_by(|&a, &b| {
+                            t_scene[a]
+                                .partial_cmp(&t_scene[b])
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| b.cmp(&a))
+                        });
+                    if let Some(ti) = best_ti {
+                        let lift_f = 0.16
+                            * ldpc_tmax
+                            * (ldpc_res.session_lifts_q16[*si] as f32
+                                / (top0_ceiling_q16.max(1) as f32))
+                                .min(1.0);
+                        t_scene[ti] += lift_f;
+                        if t_scene[ti] > t_scene_sess[ti] {
+                            t_scene_sess[ti] = t_scene[ti];
+                        }
+                    }
+                }
+            }
+        }
+
+        // C11: Deformed Bethe-Hessian Resolvent above Kesten-Stigum `r_c` + Non-Hermitian Hatano-Nelson
+        // Causal Transport + Marchenko-Pastur Random Matrix Bulk Deflation for 100K-1M haystacks.
         let pre_sight_q16: Vec<u64> = (0..ns)
             .map(|si| {
                 crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(
@@ -871,8 +934,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             * (cowitness_lifts[*si] as f32 / (top0_ceiling_q16.max(1) as f32))
                                 .min(1.0);
                         t_scene[ti] += lift_f;
-                        if t_scene[ti] > t_scene_sess[*si] {
-                            t_scene_sess[*si] = t_scene[ti];
+                        if t_scene[ti] > t_scene_sess[ti] {
+                            t_scene_sess[ti] = t_scene[ti];
                         }
                     }
                 }
@@ -1474,10 +1537,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
 
-        // Domain E (Step 12B — HeidelTime Relative-Date Valid-Time Interval Overlap): Strictly gated to `eff_it.temporal` (never Single-Hop queries that happen to contain "first"/"before").
-        if eff_it.temporal && smax > 0.0 {
+        // Domain E (Step 12B — HeidelTime Relative-Date Valid-Time Interval Overlap):
+        // Strictly gated to `eff_it.temporal` (never Single-Hop queries that happen to contain "first"/"before").
+        if eff_it.temporal && !plan.intent.current_state && smax > 0.0 {
             use crate::retrieval::graph::bitemporal_heideltime::{
-                interval_overlap_q16, resolve_relative_interval,
+                interval_overlap_q16, resolve_relative_interval, wasserstein1_cauchy_q16,
             };
             let q_toks_ht = raw_tokens(&q.text);
             let q_refs_ht: Vec<&str> = q_toks_ht.iter().map(String::as_str).collect();
@@ -1485,13 +1549,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let q_anchor = parse_date(&q.date).max(max_sts);
             if q_anchor > 0 {
                 if let Some(q_iv) = resolve_relative_interval(&q_refs_ht, q_anchor) {
-                    let ht_cap = 0.18 * smax;
+                    let ht_cap = 0.22 * smax;
                     for si in 0..ns {
                         let sts = ix.session_ts[si];
                         if sts <= 0 || (s_score[si] <= 0.0 && bridge_boost[si] <= 0.0) {
                             continue;
                         }
-                        let mut best_ov = interval_overlap_q16(q_iv, (sts, sts + 86_400));
+                        let mut best_ov = interval_overlap_q16(q_iv, (sts, sts + 86_400))
+                            .max((wasserstein1_cauchy_q16(q_iv, (sts, sts + 86_400)) * 3) / 4);
                         let mut best_timex_turn: Option<(usize, u64)> = None;
                         for &ti in &ix.session_turns[si] {
                             let tr = &ix.turns[ti];
@@ -1501,7 +1566,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             {
                                 let mut t_ov: u64 = 0;
                                 for &t_iv in &tr.resolved_timex {
-                                    let ov = interval_overlap_q16(q_iv, t_iv);
+                                    let ov = interval_overlap_q16(q_iv, t_iv)
+                                        .max((wasserstein1_cauchy_q16(q_iv, t_iv) * 3) / 4);
                                     if ov > t_ov {
                                         t_ov = ov;
                                     }
@@ -1509,19 +1575,23 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                 if t_ov > best_ov {
                                     best_ov = t_ov;
                                 }
-                                if t_ov > 0 && best_timex_turn.is_none_or(|(_, bo)| t_ov > bo) {
+                                if t_ov > 16_384 && best_timex_turn.is_none_or(|(_, bo)| t_ov > bo) {
                                     best_timex_turn = Some((ti, t_ov));
                                 }
                             }
                         }
-                        if best_ov > 0 {
-                            let lift = ht_cap * ((best_ov as f32) / 65_536.0);
+                        // Couple W1 temporal transport with user-origin topical relevance so
+                        // chronologically nearby distractors cannot hijack topically unrelated queries.
+                        let rel_ratio = ((s_score[si].max(0.0)) / smax).clamp(0.0, 1.0);
+                        if best_ov > 16_384 && rel_ratio >= 0.35 {
+                            let lift = ht_cap * ((best_ov as f32) / 65_536.0) * rel_ratio;
                             bridge_boost[si] += lift;
                         }
                         if let Some((ti, t_ov)) = best_timex_turn
                             && lexical_tmax > 0.0
+                            && rel_ratio >= 0.35
                         {
-                            let t_lift = 0.16 * lexical_tmax * ((t_ov as f32) / 65_536.0);
+                            let t_lift = 0.18 * lexical_tmax * ((t_ov as f32) / 65_536.0) * rel_ratio;
                             t_scene[ti] += t_lift;
                             t_scene_sess[ti] += t_lift;
                         }

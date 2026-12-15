@@ -76,7 +76,20 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // Preference source: ReplySource is skipped on assistant_attribution, but "can you recommend..." is tagged that way by a present-tense cue.
         apply_c2_preference_source_seat(ix, &plan, &q.text, &mut final_turn_indices);
     }
-    // RSB: the retrieved turn is the symptom.
+    // Wave 3.2: Owen-Shapley Coalitional Speaker-Attribution Core (pre-RSB & pre-gatekeeper).
+    if !eff_it.is_event_sequence && !eff_it.assistant_attribution && !c2_text_preference(&q.text) {
+        crate::retrieval::seating::owen_shapley_attr_q16::apply_stage08_owen_shapley_attr_seat(
+            ix,
+            &plan,
+            &q.text,
+            t_exact_mask,
+            t_scene,
+            &mut final_turn_indices,
+        );
+    }
+    // RSB: the retrieved turn is the symptom. Seat its structural cause
+    // immediately after it. The cause can share no words with the query.
+    // Never in front of the symptom. A full window does not grow.
     if !eff_it.is_event_sequence {
         rsb_seat_behind(ix, &mut final_turn_indices, k);
     }

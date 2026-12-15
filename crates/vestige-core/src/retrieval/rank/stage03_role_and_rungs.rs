@@ -1105,11 +1105,33 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             &q_toks_eff,
         );
     let mh_eff = it.multi_hop || closed_class_mh;
+    // hardcode-scan: closed-class (past-aspect auxiliary frames excluded from present-state default)
+    let is_past_aspect_q = q_trim_low.contains("did i ")
+        || q_trim_low.contains("did we ")
+        || q_trim_low.contains("did you ")
+        || q_trim_low.contains("have i ")
+        || q_trim_low.contains("was my ")
+        || q_trim_low.contains("were my ")
+        || q_trim_low.starts_with("what was ")
+        || q_trim_low.starts_with("how long ");
+    let present_state_eff = if is_monologue_corpus {
+        !past_cue_eff && !it.temporal && !seq_mode_eff && !it.sniper_how_many
+    } else {
+        !past_cue_eff
+            && !is_past_aspect_q
+            && !it.temporal
+            && !seq_mode_eff
+            && !it.sniper_how_many
+            && !it.preference
+            && !pref_live_eff
+            && !mh_eff
+            && !eff_summary_request(&q.text)
+            && !crate::retrieval::step14_is_rec_request(&q.text)
+    };
     let eff_it = QueryIntent {
         preference: it.preference || pref_live_eff,
         assistant_attribution: it.assistant_attribution || asst_attr_eff,
-        current_state: it.current_state
-            || (!past_cue_eff && !it.temporal && !seq_mode_eff && !it.sniper_how_many),
+        current_state: it.current_state || present_state_eff,
         multi_hop: mh_eff,
         is_event_sequence: if large_or_mono {
             seq_mode_eff

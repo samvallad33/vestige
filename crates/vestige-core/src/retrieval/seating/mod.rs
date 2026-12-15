@@ -1,5 +1,6 @@
 //! Stage 7: Final turn seating passes, gatekeeper, C2 lane, W2 passes, and vault closers.
 
+pub(in crate::retrieval) mod mdl_pregroup_q16;
 pub(in crate::retrieval) mod abduct;
 pub(in crate::retrieval) mod adjacency_reply;
 pub(in crate::retrieval) mod afriat_kratzer_garp_q16;
@@ -37,3 +38,8 @@ pub(in crate::retrieval) use self::slot_promotions::*;
 pub(in crate::retrieval) use self::step11_wh_voter::*;
 pub(in crate::retrieval) use self::step15_comparative::*;
 pub(in crate::retrieval) use self::w2_standing_register::*;
+
+pub(in crate::retrieval) mod ruzzo_theil_q16;
+pub(in crate::retrieval) mod owen_shapley_attr_q16;
+pub(in crate::retrieval) mod matroid_ir_q16;
+pub(in crate::retrieval) mod sr_cusum_onset_q16;

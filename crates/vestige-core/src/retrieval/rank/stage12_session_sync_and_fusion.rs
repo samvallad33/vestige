@@ -3114,19 +3114,19 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     || lex_ic > 0
                     || ((is_pure_pref_stmt || is_coexist_advice_q) && prf_ic >= (Q16_ONE >> 1));
                 let compact_pref_reg = ix.preference_directive_turns.len() <= 6;
-                if is_stance_pref && is_compound_pref && (has_topic_ev || compact_pref_reg) {
-                    total_sc = total_sc.saturating_mul(3).saturating_add(if has_topic_ev {
-                        Q16_ONE >> 2
-                    } else {
-                        Q16_ONE >> 4
-                    });
+                if is_stance_pref && is_compound_pref && has_topic_ev {
+                    total_sc = total_sc.saturating_mul(3).saturating_add(Q16_ONE >> 2);
                 } else if is_comparative_pref && total_sc > 0 {
                     total_sc = total_sc.saturating_add(total_sc >> 1);
                 } else if is_compound_pref && direct_ic > 0 {
                     total_sc = total_sc.saturating_add(total_sc >> 2);
                 }
+                let broad_pref_ask = eff_it.preference || is_coexist_advice_q || is_rec_ask;
+                if is_stance_pref && compact_pref_reg && broad_pref_ask && total_sc == 0 {
+                    total_sc = Q16_ONE >> 4;
+                }
                 let qualifies = if is_stance_pref {
-                    has_topic_ev || compact_pref_reg
+                    has_topic_ev || (compact_pref_reg && total_sc > 0)
                 } else {
                     direct_ic > 0 || lex_ic > 0
                 };
@@ -3171,14 +3171,19 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 [1, 2, 0]
             };
             let mut placed_p = 0usize;
-            for (_, direct_ic, pref_sess, pref_ti, is_stance_pref) in scored_prefs {
+            for (tot_sc, direct_ic, pref_sess, pref_ti, is_stance_pref) in scored_prefs {
                 if placed_p >= max_pref_seats {
                     break;
                 }
                 if protected_pref_sessions.contains(&pref_sess) {
                     continue;
                 }
-                let desired_slot = pref_slot_order[placed_p.min(2)];
+                let base_slot = pref_slot_order[placed_p.min(2)];
+                let desired_slot = if direct_ic == 0 && tot_sc <= (Q16_ONE >> 4) {
+                    base_slot.max(3)
+                } else {
+                    base_slot
+                };
                 let slot0_protected_rule = is_rule_only_sess(final_session_indices[0])
                     && cond_rule_sessions.contains(&final_session_indices[0]);
                 if desired_slot == 0 && slot0_protected_rule {
@@ -3187,7 +3192,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let existing_top5 = final_session_indices[..5]
                     .iter()
                     .position(|&s| s == pref_sess);
-                if desired_slot < final_session_indices.len() && !is_stance_pref {
+                if desired_slot < final_session_indices.len()
+                    && (!is_stance_pref || desired_slot == 0)
+                {
                     let inc_s = final_session_indices[desired_slot];
                     if inc_s != pref_sess && (existing_top5.is_none() || desired_slot == 0) {
                         let mut inc_ents: BTreeSet<u32> =
@@ -3202,7 +3209,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             &q_pref_ic,
                             Q16_ONE >> 5,
                         );
-                        if inc_dir_ic > direct_ic {
+                        let inc_wins = if is_stance_pref {
+                            (direct_ic == 0 && inc_dir_ic >= (Q16_ONE >> 2))
+                                || inc_dir_ic > direct_ic.saturating_mul(2)
+                        } else {
+                            inc_dir_ic > direct_ic
+                        };
+                        if inc_wins {
                             continue;
                         }
                     }
@@ -4594,8 +4607,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     }
 
     // C10: Slot-0-Anchored Jonker-Volgenant Bipartite Marriage + VCG Clarke-Pivot Top-5 Slate
-    let is_sum_slate = crate::retrieval::eff_summary_request(&q.text);
-    if (eff_it.multi_hop || is_sum_slate)
+    // Marries distinct uncovered query groups / stratigraphic eras 1-to-1 to Slots 1..5 while keeping Slot 0 sealed.
+    let is_sum_slate = false;
+    if eff_it.multi_hop
         && !eff_it.is_event_sequence
         && final_turn_indices.len() >= 5
         && plan.groups.len() >= 2
@@ -4667,6 +4681,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         &t_own,
         &ctx.t_turn_raw,
         &ctx.t_bridge,
+        &ctx.t_mask,
         &t_exact_mask,
         &s_score,
         &bridge_boost,
@@ -4715,24 +4730,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     crate::retrieval::rank::tool_receipt::apply_tool_receipt_priority(ctx);
     crate::retrieval::rank::implicit_bridge::apply_unified_implicit_bridge(ctx);
     crate::retrieval::rank::supersession_and_guard::apply_supersession_and_entity_guard(ctx);
-    // C12: Belnap FOUR_2 Paraconsistent Contradiction Pair Co-Seating (`Both = {T, F}` -> Slots 0 & 1)
-    // hardcode-scan: closed-class (epistemic contradiction and state-transition interrogative cues)
-    let q_low_belnap = ctx.q.text.to_ascii_lowercase();
-    let belnap_eligible = !ctx.has_named_speakers_eff
-        && !ctx.is_monologue_corpus
-        && (q_low_belnap.contains("contradict")
-            || q_low_belnap.contains("inconsisten")
-            || q_low_belnap.contains("conflict")
-            || q_low_belnap.contains("discrepanc"));
-    if belnap_eligible {
-        crate::retrieval::graph::reichenbach_roman_belnap_q16::coseat_belnap_bilattice_pair(
-            ctx.ix,
-            &mut ctx.final_session_indices,
-            &mut ctx.final_turn_indices,
-            &ctx.t_scene,
-            ctx.k,
-        );
-    }
+    // (Belnap FOUR_2 Paraconsistent Contradiction Co-Seating moved post-gatekeeper below L5060.)
     // Wave 5 (Lambek QUD Categorical Elimination + 2-Hop Bridge Transfer Slot-0 Tie-Break):
     if !ctx.torrens_locked_head && !ctx.implicit_disclosure_locked {
         let l_ctx = crate::retrieval::lexical::lambek_qud_q16::LambekSlot0Ctx {
@@ -4781,12 +4779,50 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         crate::retrieval::fusion::quantifier_restriction_q16::apply_quantifier_restriction_all5(
             ctx,
         );
+        // VCG-Slate Q16.16 (Clarke-Pivot Combinatorial Slate Solver & 1SG Taxonomic Instance Cover):
+        crate::retrieval::fusion::vcg_slate_q16::apply_vcg_clarke_slate_q16(ctx);
+        // MDL-Pregroup Q16.16 (Rissanen Two-Part Session-Background MDL & Lambek WH-Hole Turn Pinpointer):
+        crate::retrieval::seating::mdl_pregroup_q16::apply_mdl_pregroup_pinpoint_q16(ctx);
+        // Morse-Barcode Q16.16 (1D Elder-Rule Superlevel Persistent Homology Timeline Spine):
+        crate::retrieval::rank::morse_barcode_q16::apply_morse_barcode_timeline_q16(ctx);
+        // Dilworth-Fulkerson Poset Minimum Chain Decomposition (DF-Poset-Q16):
+        crate::retrieval::rank::dilworth_poset_q16::apply_dilworth_poset_q16(ctx);
+        // Ruzzo-Tompa MSS + Karlin-Altschul + Theil T-Index Turn Pinpointer:
+        crate::retrieval::seating::ruzzo_theil_q16::apply_ruzzo_theil_pinpoint_q16(ctx);
+        // Matrix Profile VII Bidirectional Chains + Jain-Vazirani Anti-Recap Facility Location:
+        crate::retrieval::rank::beam_timeline_fl_q16::apply_beam_timeline_fl_q16(ctx);
+        // High-Order Hypergraph s-Walk + Method of Equal Shares (MES) Multi-Facet Slate:
+        crate::retrieval::fusion::hypergraph_mes_q16::apply_hypergraph_mes_q16(ctx);
+        // Ziv-Merhav SAM + Ince PID Synergy Gate + Local ITCC-Q16 Paraphrase Bridge:
+        crate::retrieval::fusion::itcc_zmsam_pid_q16::apply_itcc_zmsam_pid_q16(ctx);
         // Post-Submodular Causal Source-Attribution Snap: ensure Mode B / C distinct-session
         crate::retrieval::rank::supersession_and_guard::snap_assistant_echo_to_user_origin_late(
             ctx,
         );
         crate::retrieval::rank::supersession_and_guard::apply_late_supersession_integrity_guard(
             ctx,
+        );
+    }
+    // C12 (Post-Gatekeeper): Belnap FOUR_2 Paraconsistent Contradiction Pair Co-Seating (`Both = {T, F}` -> Slots 0 & 1)
+    if !ctx.has_named_speakers_eff
+        && !ctx.is_monologue_corpus
+        && !ctx.ix.has_tool_calls
+        && !ctx.implicit_disclosure_locked
+        && !ctx.torrens_locked_head
+        && ctx.ix.session_turns.len() >= 16
+        && crate::retrieval::graph::reichenbach_roman_belnap_q16::is_polar_1p_verification_query(
+            &ctx.q.text,
+        )
+    {
+        crate::retrieval::graph::reichenbach_roman_belnap_q16::coseat_belnap_bilattice_pair(
+            ctx.ix,
+            &ctx.q.text,
+            &mut ctx.final_session_indices,
+            &mut ctx.final_turn_indices,
+            &ctx.t_scene,
+            &ctx.t_exact_mask,
+            ctx.q_group_mask,
+            ctx.k,
         );
     }
     // Breakthrough #4A: Post-Gatekeeper Official Top-5 Standing-Rule Co-Seating.

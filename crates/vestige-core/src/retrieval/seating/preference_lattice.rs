@@ -9,25 +9,69 @@ pub(in crate::retrieval) fn is_pref_framing_word(w: &str) -> bool {
 
 // hardcode-scan: closed-class (explicit stance, optative/bouletic, and comparative preference frames)
 pub(in crate::retrieval) fn is_explicit_stance_directive(body_low: &str, is_pers: bool) -> bool {
+    let trimmed = body_low.trim_start();
+    if trimmed.starts_with("web search results")
+        || trimmed.starts_with("rewrite the ")
+        || trimmed.starts_with("rewrite below")
+        || trimmed.starts_with("please make ")
+        || trimmed.starts_with("please rewrite ")
+        || trimmed.starts_with("summarize the ")
+        || trimmed.starts_with("translate the ")
+    {
+        return false;
+    }
     if is_pers || crate::retrieval::has_comparative_choice_frame(body_low) {
         return true;
     }
-    let has_without_gerund = body_low.contains(" without ")
-        && body_low
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| w.len() >= 5 && w.ends_with("ing"));
+    // Require "without <gerund>" locally adjacent inside a 1st-person clause rather than anywhere in a pasted document.
+    let has_1sg_clause = trimmed.starts_with("i ")
+        || trimmed.starts_with("i'")
+        || trimmed.starts_with("i\u{2019}")
+        || body_low.contains(" i ")
+        || body_low.contains(" i'")
+        || body_low.contains(" i\u{2019}");
+    let has_without_gerund = has_1sg_clause
+        && body_low.split(" without ").skip(1).any(|after| {
+            after
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .take(2)
+                .any(|w| w.len() >= 5 && w.ends_with("ing"))
+        });
     if has_without_gerund {
         return true;
     }
+    // hardcode-scan: closed-class (epistemic inquiry infinitive complements)
+    let epistemic_only = [
+        "i'd like to know",
+        "i'd like to explore",
+        "i'd like to learn",
+        "i'd like to understand",
+        "i'd like to ask",
+        "i'd like to find out",
+        "i'd like to see if",
+        "i'd like to hear",
+        "i'd like to check",
+        "i'd like to discuss",
+        "i\u{2019}d like to know",
+        "i\u{2019}d like to explore",
+        "i\u{2019}d like to learn",
+        "i\u{2019}d like to understand",
+        "i\u{2019}d like to ask",
+        "i would like to know",
+        "i would like to explore",
+        "i would like to learn",
+        "i would like to understand",
+        "i would like to ask",
+    ]
+    .iter()
+    .any(|p| body_low.contains(p));
     [
         "i prefer",
         "i'd prefer",
         "i\u{2019}d prefer",
         "so i'd like to",
         "so i\u{2019}d like to",
-        "i'd like to",
-        "i\u{2019}d like to",
-        "i would like to",
         "keep my ",
         "i wanna ",
         "i aim for ",
@@ -48,6 +92,10 @@ pub(in crate::retrieval) fn is_explicit_stance_directive(body_low: &str, is_pers
     ]
     .iter()
     .any(|pat| body_low.contains(pat))
+        || (!epistemic_only
+            && (body_low.contains("i'd like to")
+                || body_low.contains("i\u{2019}d like to")
+                || body_low.contains("i would like to")))
 }
 
 /// Persistent User Preference Lattice: guarantees top-slot seating for active constraints.

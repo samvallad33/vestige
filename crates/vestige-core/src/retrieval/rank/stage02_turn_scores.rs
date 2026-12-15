@@ -55,6 +55,19 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         crate::retrieval::lexical::query_frame_ic::compute_query_surprisal_weights(ix, plan);
     let slot_kind = crate::retrieval::lexical::query_frame_ic::query_slot_witness_kind(&q.text);
     let has_surp_contrast = g_surp.iter().any(|&w| (w - 1.0).abs() > 0.02);
+    // Upstream Ruzzo-Tompa MSS + Karlin-Altschul IC lookup for verbose-turn evidence islands.
+    let mut rt_ic_q16: DetHashMap<u32, i64> = DetHashMap::default();
+    let ns_u32_rt = (ix.session_turns.len() as u32).max(1);
+    for qt in &plan.terms {
+        if qt.weight >= 0.45 {
+            let df = ix.s_stats.df.get(&qt.id).copied().unwrap_or(1).max(1);
+            let ic = (crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16(df, ns_u32_rt)
+                as i64)
+                .max(32_768);
+            rt_ic_q16.entry(qt.id).and_modify(|v| *v = (*v).max(ic)).or_insert(ic);
+        }
+    }
+    let mut rt_w_buf: Vec<i64> = Vec::with_capacity(64);
     let t_own_prep = prepare_plan(&plan, &ix.t_own_stats, p);
     let t_prep = prepare_plan(&plan, &ix.t_stats, p);
     for ti in collect_posting_candidates(&ix.t_postings, &plan, nt) {
@@ -98,6 +111,36 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let sw_mult = (sw_q16 as f32) / 65_536.0;
                 sc_own *= sw_mult;
                 sc *= sw_mult;
+            }
+        }
+        // Upstream Ruzzo-Tompa MSS + Karlin-Altschul Verbose-Turn Evidence Island Boost:
+        // Rescues dense local evidence clauses buried inside long verbose turns (`seq.len() >= 18`).
+        if sc_own > 0.0 && !t.is_question && !t.is_backchannel && t.seq.len() >= 18 && !rt_ic_q16.is_empty() {
+            const RT_MU_BG: i64 = 16_384; // 0.25 Q16.16 background drift
+            rt_w_buf.clear();
+            for &(ex_id, st_id) in &t.seq {
+                let w = if let Some(&ic) = rt_ic_q16.get(&ex_id) {
+                    ic.saturating_sub(RT_MU_BG)
+                } else if let Some(&ic) = rt_ic_q16.get(&st_id) {
+                    ((ic * 3) / 4).saturating_sub(RT_MU_BG)
+                } else {
+                    -RT_MU_BG
+                };
+                rt_w_buf.push(w);
+            }
+            let (mss_q16, s_i, e_i) = crate::retrieval::seating::ruzzo_theil_q16::ruzzo_tompa_mss_q16(&rt_w_buf);
+            let span_len = e_i.saturating_sub(s_i);
+            if span_len >= 2 && span_len <= 12 {
+                let ka_q16 = mss_q16
+                    .saturating_sub(crate::retrieval::seating::ruzzo_theil_q16::int_log2_q16((t.seq.len() as u64) + 1) >> 1)
+                    .max(0);
+                if ka_q16 > 131_072 {
+                    // Smooth bounded [1.00, 1.14] multiplier in Q16.16
+                    let extra_q16 = ((ka_q16 - 131_072) >> 5).min(9_175); // max +0.14
+                    let rt_mult = ((65_536 + extra_q16) as f32) / 65_536.0;
+                    sc_own *= rt_mult;
+                    sc *= rt_mult;
+                }
             }
         }
         let prox = p.enable_proximity && proximity_hit(t.seq.iter(), &plan, p.proximity_span);

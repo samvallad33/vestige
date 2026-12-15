@@ -2818,8 +2818,8 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
     let max_own = own_q16.iter().copied().max().unwrap_or(1).max(1);
     let max_raw = raw_q16.iter().copied().max().unwrap_or(1).max(1);
     let max_sess = sess_q16.iter().copied().max().unwrap_or(1).max(1);
-    let max_t_bridge = t_bridge_q16.iter().copied().max().unwrap_or(1).max(1);
-    let max_s_bridge = s_bridge_q16.iter().copied().max().unwrap_or(1).max(1);
+    let max_t_bridge = t_bridge_q16.iter().copied().max().unwrap_or(4_096).max(4_096);
+    let max_s_bridge = s_bridge_q16.iter().copied().max().unwrap_or(4_096).max(4_096);
 
     let turn_prose_and_blip_masks = |ti: usize| -> (u64, u64) {
         let bag = &ix.turn_own_bags[ti];
@@ -4284,6 +4284,13 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 }
                 continue;
             }
+            let has_state_revision_ev = turn_is_superseded(ix, t0)
+                || turn_has_revision_cue(&trc.body_for_headers)
+                || ix
+                    .session_supersedes_back
+                    .get(trc.session)
+                    .is_some_and(|v| v.contains(&s0))
+                || ownc >= own0_c;
             if ctx.eff_it.current_state
                 && !spec.past_override
                 && !is_history_or_agg
@@ -4293,6 +4300,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 && trc.session > s0
                 && ex0_c >= 1
                 && exc >= ex0_c
+                && has_state_revision_ev
                 && ownc.saturating_mul(100) >= own0_c.saturating_mul(88)
             {
                 let key = (1u8, trc.session as u64, exc, slot);
@@ -4397,6 +4405,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
     t_own: &[f32],
     t_turn_raw: &[f32],
     t_bridge: &[f32],
+    t_mask: &[u64],
     t_exact_mask: &[u64],
     s_score: &[f32],
     bridge_boost: &[f32],
@@ -5527,7 +5536,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             &q.text,
             &mut new_turns,
             t_scene,
-            t_exact_mask,
+            t_mask,
             t_exact_mask,
         );
     }

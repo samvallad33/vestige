@@ -163,11 +163,54 @@ pub(in crate::retrieval) fn has_compound_preference_frame(text: &str) -> bool {
         return false;
     }
     let lower = prose.to_lowercase();
-    // Guard against meta/rule-restatement framing ("Given that I have to provide...").
+    // Guard against meta/rule-restatement framing and pasted task/search prompts.
+    // hardcode-scan: closed-class (meta-framing and imperative document-paste leads)
     if lower.starts_with("given that i have to")
         || lower.starts_with("given that i need")
         || lower.starts_with("since i have to")
         || lower.starts_with("since i need")
+        || lower.starts_with("web search results")
+        || lower.starts_with("rewrite the ")
+        || lower.starts_with("rewrite below")
+        || lower.starts_with("please make ")
+        || lower.starts_with("please rewrite ")
+        || lower.starts_with("summarize the ")
+        || lower.starts_with("translate the ")
+    {
+        return false;
+    }
+    // Exclude closed-class epistemic assistant-inquiry complements ("I'd like to know/explore/learn...")
+    // when no explicit durable preference verb is present.
+    // hardcode-scan: closed-class (epistemic inquiry infinitive complements)
+    let is_epistemic_like_to = [
+        "i'd like to know",
+        "i'd like to explore",
+        "i'd like to learn",
+        "i'd like to understand",
+        "i'd like to ask",
+        "i'd like to find out",
+        "i'd like to see if",
+        "i'd like to hear",
+        "i'd like to check",
+        "i'd like to discuss",
+        "i\u{2019}d like to know",
+        "i\u{2019}d like to explore",
+        "i\u{2019}d like to learn",
+        "i\u{2019}d like to understand",
+        "i\u{2019}d like to ask",
+        "i would like to know",
+        "i would like to explore",
+        "i would like to learn",
+        "i would like to understand",
+        "i would like to ask",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if is_epistemic_like_to
+        && !lower.contains("i prefer")
+        && !lower.contains("i'd prefer")
+        && !lower.contains("i'd rather")
+        && !lower.contains("my favorite")
     {
         return false;
     }

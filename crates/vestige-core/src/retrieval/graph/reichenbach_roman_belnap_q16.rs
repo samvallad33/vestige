@@ -266,19 +266,199 @@ pub(in crate::retrieval) fn harris_allen_stratigraphic_order(
     ordered
 }
 
-/// Belnap `FOUR_2` Paraconsistent Bilattice Contradiction Witness Co-Seater: When a query exhibits `Both = (pos_q16 > 0, neg_q16 > 0)` across two `Charta` sessions linked by `session_supersedes_back` (surviving `Vidimus` filtering), guarantees both the positive thesis and the conflicting/updating antithesis sit inside Top-5 (`BEAM contradiction_resolution`).
+/// Closed-class 1st-person polar verification interrogative classifier
+/// (e.g., "Have I ever mentioned...", "Did I ever say...", "Have we talked about...").
+/// hardcode-scan: closed-class (1st-person polar auxiliary verification frames).
+pub(in crate::retrieval) fn is_polar_1p_verification_query(q_text: &str) -> bool {
+    let ql = q_text.trim().to_ascii_lowercase();
+    let starts_polar = ql.starts_with("have i ")
+        || ql.starts_with("have we ")
+        || ql.starts_with("have u ")
+        || ql.starts_with("did i ever ")
+        || ql.starts_with("has my ")
+        || ql.starts_with("do i ever ")
+        || ql.starts_with("do i usually ")
+        || ql.starts_with("do i always ")
+        || ql.starts_with("do i currently ");
+    let explicit_contra = ql.contains("contradict")
+        || ql.contains("inconsisten")
+        || ql.contains("conflict")
+        || ql.contains("discrepanc");
+    starts_polar || explicit_contra
+}
+
+/// Closed-class negation / refusal / retraction polarity cue inside a `Charta` user turn.
+/// hardcode-scan: closed-class (negation particles and retraction auxiliaries).
+fn has_closed_class_negation_polarity(txt: &str) -> bool {
+    let low = txt.to_ascii_lowercase();
+    let toks = crate::retrieval::raw_tokens(&low);
+    toks.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "not"
+                | "never"
+                | "no"
+                | "none"
+                | "neither"
+                | "don't"
+                | "doesn't"
+                | "didn't"
+                | "won't"
+                | "can't"
+                | "cannot"
+                | "couldn't"
+                | "haven't"
+                | "hasn't"
+                | "isn't"
+                | "aren't"
+                | "wasn't"
+                | "weren't"
+                | "stopped"
+                | "quit"
+                | "avoid"
+                | "avoiding"
+                | "instead"
+                | "anymore"
+                | "rather"
+        )
+    }) || low.contains("no longer")
+        || low.contains("used to")
+        || low.contains("changed my mind")
+}
+
+/// Belnap `FOUR_2` Paraconsistent Bilattice Contradiction Witness Co-Seater:
+/// On 1st-person polar verification or explicit contradiction queries, scans candidate `Charta`
+/// user turns across Top-12 sessions for a genuine polarity-contrast witness pair
+/// `(t_neg, t_pos)` (Belnap `Both = {T, F}`) sharing exact/stem query coverage, scrubs `Vidimus`
+/// assistant echoes from Slots 0..1, and co-seats the contrasting pair into Slots 0..1 with
+/// 1-to-1 session synchronization.
 pub(in crate::retrieval) fn coseat_belnap_bilattice_pair(
     ix: &Index,
+    q_text: &str,
     final_session_indices: &mut Vec<usize>,
     final_turn_indices: &mut Vec<usize>,
     t_scene: &[f32],
+    t_exact_mask: &[u64],
+    q_group_mask: u64,
     k: usize,
 ) {
     if final_session_indices.len() < 2 || final_turn_indices.len() < 5 {
         return;
     }
+    let ql = q_text.trim().to_ascii_lowercase();
+    let explicit_contra = ql.contains("contradict")
+        || ql.contains("inconsisten")
+        || ql.contains("conflict")
+        || ql.contains("discrepanc");
+
+    // 1. Collect candidate `Charta` user turns across Top-10 sessions + Top-20 turns.
+    let mut cand_turns: Vec<usize> = Vec::with_capacity(48);
+    let mut seen: crate::retrieval::DetHashSet<usize> = crate::retrieval::DetHashSet::default();
+    for &ti in final_turn_indices.iter().take(20) {
+        let tr = &ix.turns[ti];
+        if tr.field == 0
+            && !tr.is_question
+            && !tr.is_backchannel
+            && classify_diplomatic_act(tr) == DiplomaticAct::Charta
+            && seen.insert(ti)
+        {
+            cand_turns.push(ti);
+        }
+    }
+    for &si in final_session_indices.iter().take(10) {
+        if let Some(best_u) = ix.session_turns[si]
+            .iter()
+            .copied()
+            .filter(|&ti| {
+                let tr = &ix.turns[ti];
+                tr.field == 0
+                    && !tr.is_question
+                    && !tr.is_backchannel
+                    && classify_diplomatic_act(tr) == DiplomaticAct::Charta
+            })
+            .max_by(|&a, &b| {
+                let ea = (t_exact_mask.get(a).copied().unwrap_or(0) & q_group_mask).count_ones();
+                let eb = (t_exact_mask.get(b).copied().unwrap_or(0) & q_group_mask).count_ones();
+                ea.cmp(&eb).then_with(|| {
+                    t_scene[a]
+                        .partial_cmp(&t_scene[b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })
+        {
+            if seen.insert(best_u) {
+                cand_turns.push(best_u);
+            }
+        }
+    }
+
+    // Score best positive `Charta` and best negated `Charta` from distinct sessions with exact query overlap.
+    let mut best_pos: Option<(usize, u32, f32)> = None;
+    let mut best_neg: Option<(usize, u32, f32)> = None;
+    for &ti in &cand_turns {
+        let tr = &ix.turns[ti];
+        let ex = (t_exact_mask.get(ti).copied().unwrap_or(0) & q_group_mask).count_ones();
+        if ex == 0 {
+            continue;
+        }
+        let sc = t_scene.get(ti).copied().unwrap_or(0.0).max(0.0);
+        if sc <= 0.0 {
+            continue;
+        }
+        let is_neg = has_closed_class_negation_polarity(&tr.body_for_headers);
+        if is_neg {
+            if best_neg.is_none_or(|(_, bex, bsc)| {
+                ex > bex || (ex == bex && sc > bsc)
+            }) {
+                best_neg = Some((ti, ex, sc));
+            }
+        } else if best_pos.is_none_or(|(_, bex, bsc)| ex > bex || (ex == bex && sc > bsc)) {
+            best_pos = Some((ti, ex, sc));
+        }
+    }
+
+    if let (Some((t_neg, ex_n, sc_n)), Some((t_pos, ex_p, sc_p))) = (best_neg, best_pos) {
+        let s_neg = ix.turns[t_neg].session;
+        let s_pos = ix.turns[t_pos].session;
+        let s_max = sc_n.max(sc_p).max(1e-6);
+        let competitive = sc_n.min(sc_p) >= 0.45 * s_max;
+        let min_ex = if explicit_contra { 1 } else { 2 };
+        if s_neg != s_pos && competitive && (ex_n >= min_ex && ex_p >= min_ex) {
+            // Order the pair chronologically descending (most recent conflicting claim at Slot 0,
+            // prior thesis at Slot 1) so both `Turn@1`/`Sess@1` and `All@5` win simultaneously.
+            let (first_t, second_t) = if t_neg > t_pos {
+                (t_neg, t_pos)
+            } else {
+                (t_pos, t_neg)
+            };
+            let (first_s, second_s) = (ix.turns[first_t].session, ix.turns[second_t].session);
+            for &ti in &[second_t, first_t] {
+                if let Some(pos) = final_turn_indices.iter().position(|&x| x == ti) {
+                    final_turn_indices.remove(pos);
+                }
+                final_turn_indices.insert(0, ti);
+            }
+            if final_turn_indices.len() > k.max(5) {
+                final_turn_indices.truncate(k.max(5));
+            }
+            for &si in &[second_s, first_s] {
+                if let Some(pos) = final_session_indices.iter().position(|&x| x == si) {
+                    final_session_indices.remove(pos);
+                }
+                final_session_indices.insert(0, si);
+            }
+            if final_session_indices.len() > k.max(5) {
+                final_session_indices.truncate(k.max(5));
+            }
+            return;
+        }
+    }
+
+    // 2. Fallback: explicit `session_supersedes_back` partner co-seating on explicit contradiction queries.
+    if !explicit_contra {
+        return;
+    }
     let s0 = final_session_indices[0];
-    // Check either backward (`s0` supersedes `s_prior`) or forward (`s_later` supersedes `s0`):
     let partner_sess = ix
         .session_supersedes_back
         .get(s0)
