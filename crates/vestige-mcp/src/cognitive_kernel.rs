@@ -1204,6 +1204,24 @@ pub fn issue_subagent_passport(
     k.runtime_mtime = std::fs::metadata(kernel_runtime_path(&dir))
         .and_then(|m| m.modified())
         .ok();
+    {
+        let mut itc = [0u8; 32];
+        let _ = vestige_telemetry::copy_truncated_utf8(branch_name.as_bytes(), &mut itc);
+        let payload = vestige_telemetry::PassportLifecyclePayload {
+            lifecycle_kind: vestige_telemetry::PassportEventKind::Fork as u8,
+            _pad: [0; 3],
+            status_code: 0,
+            branch_id: vestige_telemetry::fnv1a_64(branch_name.as_bytes()),
+            parent_branch_id: vestige_telemetry::fnv1a_64(b"main"),
+            itc_pair_bytes: itc,
+        };
+        let frame = vestige_telemetry::TelemetryFrame::from_passport_lifecycle(
+            0,
+            crate::dashboard::state::AppState::now_us(),
+            &payload,
+        );
+        crate::dashboard::state::emit_udp_telemetry_nonblocking(&dir, &frame);
+    }
 
     (passport, branch_name)
 }
@@ -1312,6 +1330,22 @@ pub fn verify_subagent_tool_ext(
     passport
         .verify_in_cwd(&secret, &ctx, cwd, extra_paths)
         .map_err(|code| {
+            let mut itc = [0u8; 32];
+            let _ = vestige_telemetry::copy_truncated_utf8(agent_label.as_bytes(), &mut itc);
+            let payload = vestige_telemetry::PassportLifecyclePayload {
+                lifecycle_kind: vestige_telemetry::PassportEventKind::Quarantine as u8,
+                _pad: [0; 3],
+                status_code: 1,
+                branch_id: vestige_telemetry::fnv1a_64(agent_label.as_bytes()),
+                parent_branch_id: vestige_telemetry::fnv1a_64(b"main"),
+                itc_pair_bytes: itc,
+            };
+            let frame = vestige_telemetry::TelemetryFrame::from_passport_lifecycle(
+                0,
+                crate::dashboard::state::AppState::now_us(),
+                &payload,
+            );
+            crate::dashboard::state::emit_udp_telemetry_nonblocking(storage.data_dir(), &frame);
             format!(
                 "SubagentPassport `{}` denied `{tool_name}` for agent `{agent_label}`: {code}",
                 passport.passport_id
@@ -1394,6 +1428,29 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
         for qid in &quarantined_handles {
             let _ = storage.demote_memory(qid);
         }
+    }
+    {
+        let mut itc = [0u8; 32];
+        let _ = vestige_telemetry::copy_truncated_utf8(branch_name.as_bytes(), &mut itc);
+        let kind = if branch_merged {
+            vestige_telemetry::PassportEventKind::Join
+        } else {
+            vestige_telemetry::PassportEventKind::Quarantine
+        };
+        let payload = vestige_telemetry::PassportLifecyclePayload {
+            lifecycle_kind: kind as u8,
+            _pad: [0; 3],
+            status_code: u32::try_from(merged_count).unwrap_or(0),
+            branch_id: vestige_telemetry::fnv1a_64(branch_name.as_bytes()),
+            parent_branch_id: vestige_telemetry::fnv1a_64(b"main"),
+            itc_pair_bytes: itc,
+        };
+        let frame = vestige_telemetry::TelemetryFrame::from_passport_lifecycle(
+            0,
+            crate::dashboard::state::AppState::now_us(),
+            &payload,
+        );
+        crate::dashboard::state::emit_udp_telemetry_nonblocking(&dir, &frame);
     }
     Some(SubagentFoldReport {
         agent: child_agent.to_string(),

@@ -1528,23 +1528,12 @@ pub(crate) fn upstream_end<'a>(
     edge: &'a vestige_core::ConnectionRecord,
     node_id: &str,
 ) -> Option<&'a str> {
-    if edge.source_id == edge.target_id {
-        return None;
-    }
-    match edge.link_type.as_str() {
-        // `derived_from`: source came from target; git revert `corrects`: source is revert, target is older commit.
-        "derived_from" | "corrects" if edge.source_id == node_id => Some(edge.target_id.as_str()),
-        "corrects" if edge.target_id == node_id => Some(edge.source_id.as_str()),
-        "closed_by" | "evidence_of" | "touched" if edge.target_id == node_id => {
-            Some(edge.source_id.as_str())
-        }
-        // Package anchors are not memories. `commit supersedes pkg@old` is the
-        // lockfile's old version; only that anchor walks back to the commit.
-        "supersedes" if edge.target_id == node_id && node_id.starts_with("pkg:") => {
-            Some(edge.source_id.as_str())
-        }
-        _ => None,
-    }
+    vestige_core::causal::upstream_end(
+        &edge.link_type,
+        &edge.source_id,
+        &edge.target_id,
+        node_id,
+    )
 }
 
 /// The recorded causal edges that lead upstream from `node_id`, each with the
@@ -1675,9 +1664,16 @@ fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) -> Value {
     } else {
         "completed"
     };
+    let causes_json: Vec<Value> = walk.causes.iter().enumerate().map(cause_json).collect();
+    let vwc1 = super::wire_codec::format_vwc1_chain(
+        walk.starts.first().map_or("none", String::as_str),
+        if walk.truncated { "PARTIAL" } else { "EXACT" },
+        &causes_json,
+    );
     json!({
         "tool": "causal_walk",
         "status": walk_status,
+        "vwc1": vwc1,
         "scope": scope,
         "direction": "backward",
         "emptyBecause": empty_because,
@@ -1693,7 +1689,7 @@ fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) -> Value {
         "truncated": walk.truncated,
         "bounds": { "max_depth": MAX_DEPTH, "max_nodes": walk.node_cap },
         "nodes": walk.nodes.iter().map(&node_json).collect::<Vec<_>>(),
-        "causes": walk.causes.iter().enumerate().map(cause_json).collect::<Vec<_>>(),
+        "causes": causes_json,
         "ranking": ranking,
         "not_followed": not_followed,
         "needs_report": walk.needs_report,

@@ -18,10 +18,10 @@ export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 
-echo "==> 1/10 Checking 4-crate workspace topology & cargo fmt"
+echo "==> 1/10 Checking 7-crate workspace topology & cargo fmt"
 CRATES_LIST="$(find crates -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort | tr '\n' ' ' | sed 's/ *$//')"
-if [ "$CRATES_LIST" != "strata vestige-core vestige-hook vestige-mcp" ]; then
-  echo "ERROR: Expected strictly 4 crates (strata vestige-core vestige-hook vestige-mcp), found: $CRATES_LIST" >&2
+if [ "$CRATES_LIST" != "strata vestige-audio vestige-core vestige-hook vestige-mcp vestige-observatory vestige-telemetry" ]; then
+  echo "ERROR: Expected strictly 7 crates (strata vestige-audio vestige-core vestige-hook vestige-mcp vestige-observatory vestige-telemetry), found: $CRATES_LIST" >&2
   exit 1
 fi
 cargo fmt --all -- --check
@@ -48,7 +48,9 @@ echo "==> 5/10 Checking Cargo & npm/extension manifest version parity"
 WORKSPACE_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
 python3 ./scripts/prepare-release.py check-version --version "$WORKSPACE_VER"
 
-echo "==> 6/10 Running vestige-core, vestige-hook, and strata (--all-features) E2E suites"
+echo "==> 6/10 Running vestige-telemetry, vestige-audio, vestige-core, vestige-hook, and strata (--all-features) E2E suites"
+cargo test --locked -p vestige-telemetry --tests
+cargo test --locked -p vestige-audio --tests
 cargo test --locked -p vestige-core --features connectors,codebase-git --tests
 find -L target/debug/build/vestige-core -type f -executable ! -name "build-script-build" -delete 2>/dev/null || true
 cargo test --locked -p vestige-hook --tests

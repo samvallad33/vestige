@@ -151,49 +151,7 @@ struct RememberArgs {
 }
 
 pub(crate) fn scan_value_for_concealed_unicode(val: &Value, path: &str) -> Result<(), String> {
-    match val {
-        Value::String(s) => {
-            let hits = crate::tools::bot_fleet::scan_concealed_unicode(s);
-            if let Some(first) = hits.first() {
-                let where_label = if path.is_empty() { "input" } else { path };
-                return Err(format!(
-                    "UNICODE_CONCEALMENT_REJECTED: refused invisible {} ({}) in {where_label} at char offset {} — nothing was written to Strata.",
-                    first.kind, first.codepoint, first.char_offset
-                ));
-            }
-            Ok(())
-        }
-        Value::Array(arr) => {
-            for (idx, item) in arr.iter().enumerate() {
-                let child = if path.is_empty() {
-                    format!("[{idx}]")
-                } else {
-                    format!("{path}[{idx}]")
-                };
-                scan_value_for_concealed_unicode(item, &child)?;
-            }
-            Ok(())
-        }
-        Value::Object(map) => {
-            for (k, v) in map {
-                let hits = crate::tools::bot_fleet::scan_concealed_unicode(k);
-                if let Some(first) = hits.first() {
-                    return Err(format!(
-                        "UNICODE_CONCEALMENT_REJECTED: refused invisible {} ({}) in key '{k}' at char offset {} — nothing was written to Strata.",
-                        first.kind, first.codepoint, first.char_offset
-                    ));
-                }
-                let child = if path.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{path}.{k}")
-                };
-                scan_value_for_concealed_unicode(v, &child)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
+    crate::unicode_firewall::scan_value_for_concealed_unicode(val, path)
 }
 
 fn has_unsafe_rel_components(rel_path: &str) -> bool {
@@ -348,48 +306,10 @@ pub async fn execute_with_authority(
     // `commit-receipt` / `commit-receipt-auto` are permitted ONLY on top-level `event`
     // writes that passed `is_machine_receipt` (`git rev-parse --verify <sha>^{commit}`)
     // so `vestige hook post-commit` works over daemon-attach IPC while `vestige-mcp` runs.
-    // hardcode-scan: protocol — reserved authority and machine-receipt tag handles
-    let unconditional_reserved_tags: &[&str] = &[
-        "owner-waiver",
-        "waiver",
-        "actor:human-git",
-        "reflex-witness",
-        "operator-stop",
-        "operator-rule",
-        "owner-directive",
-        "auto-reflex-directive",
-    ];
-    let commit_receipt_tags: &[&str] = &["commit-receipt", "commit-receipt-auto"];
-    let check_reserved_tags = |tags: &[String],
-                               allow_verified_commit_receipt: bool|
-     -> Result<(), String> {
-        for tag in tags {
-            let low = tag.trim().to_ascii_lowercase();
-            if unconditional_reserved_tags.contains(&low.as_str())
-                || (!allow_verified_commit_receipt && commit_receipt_tags.contains(&low.as_str()))
-            {
-                return Err(format!(
-                    "Reserved system/authority tag '{tag}' cannot be minted via public MCP remember."
-                ));
-            }
-        }
-        Ok(())
-    };
-    if let Some(tags) = parsed.tags.as_deref() {
-        check_reserved_tags(tags, machine_receipt)?;
-    }
-    if let Some(items) = raw_args.get("items").and_then(Value::as_array) {
-        for item in items {
-            if let Some(tags) = item.get("tags").and_then(Value::as_array) {
-                let tag_strs: Vec<String> = tags
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect();
-                check_reserved_tags(&tag_strs, false)?;
-            }
-        }
-    }
+    // Reject reserved system/authority tags, attributes, and entities on public MCP
+    // remember writes so an untrusted agent cannot self-mint waivers, human-git authority,
+    // or operator receipts (`smart_ingest::personal_metadata` folds attributes/entities -> tags).
+    crate::provenance::reject_reserved_provenance_claims(&raw_args, machine_receipt)?;
     let mut extra_tags = Vec::new();
     let mut extracted_file_anchors = Vec::new();
     let mut extracted_symbol_anchors: Vec<String> = Vec::new();
@@ -699,6 +619,13 @@ pub async fn execute_with_authority(
 
     // Hard-Fail Causal & Research Completeness Gates: reject incomplete engineering/codebase
     // OR bare un-explained research saves BEFORE writing to Strata.
+    // Dry-run tag-suggestion preflight (`previewTagSuggestions: true`) writes zero bytes
+    // and short-circuits before pre-commit clock advancement and post-ingest side effects.
+    let is_preflight = raw_args
+        .get("previewTagSuggestions")
+        .or_else(|| raw_args.get("preview_tag_suggestions"))
+        .and_then(Value::as_bool)
+        == Some(true);
     let needs_code_gate = if is_control_plane {
         parsed.repo_path.is_some()
             || raw_args.get("repoPath").is_some()
@@ -706,7 +633,7 @@ pub async fn execute_with_authority(
     } else {
         requires_causal_completeness(&raw_args, &parsed)
     };
-    if !machine_receipt {
+    if !machine_receipt && !is_preflight {
         if needs_code_gate {
             let gate_repo_dir = if is_control_plane {
                 fence_base_dir(&raw_args, &parsed)
@@ -823,29 +750,54 @@ pub async fn execute_with_authority(
         }
     }
     let passport_digest = decoded_passport.as_ref().map(|p| p.signature_tag);
+    if is_preflight {
+        return tools::smart_ingest::execute(storage, cognitive, Some(ingest_payload)).await;
+    }
 
-    // Step 1: Execute Smart Ingest
-    let ingest_res = tools::smart_ingest::execute(storage, cognitive, Some(ingest_payload)).await?;
-
-    let active_receipt_hash = ingest_res
-        .get("receiptId")
+    let prov_session_id = raw_args
+        .get("session_id")
+        .or_else(|| raw_args.get("sessionId"))
         .and_then(Value::as_str)
-        .map(|s| *blake3::hash(s.as_bytes()).as_bytes());
-    let prov_outcome = strata::gate::verify_or_autobind(strata::gate::ProvenanceInput {
+        .filter(|s| !s.trim().is_empty())
+        .or(parsed.scope.as_deref())
+        .unwrap_or("user")
+        .to_string();
+    let prov_session_ts = raw_args
+        .get("session_ts")
+        .or_else(|| raw_args.get("sessionTs"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| Utc::now().timestamp_millis().max(0).cast_unsigned());
+    let active_receipt_hash =
+        (!raw_content_str.trim().is_empty() || raw_args.get("items").is_some()).then(|| {
+            *blake3::hash(
+                format!("precommit:{prov_session_id}:{prov_session_ts}:{raw_content_str}")
+                    .as_bytes(),
+            )
+            .as_bytes()
+        });
+    let bound_proof = crate::provenance::verify_pre_commit_gate(strata::gate::ProvenanceInput {
         writer_id: if effective_subagent.is_empty() {
             "vestige-mcp".to_string()
         } else {
             format!("subagent:{effective_subagent}")
         },
         passport_digest,
-        session_id: parsed.scope.as_deref().unwrap_or("user").to_string(),
+        session_id: prov_session_id,
         prev_session_ts: None,
-        session_ts: Utc::now().timestamp_millis().max(0).cast_unsigned(),
+        session_ts: prov_session_ts,
         explicit_links: explicit_links.clone(),
         explicit_files: explicit_files.clone(),
         active_tool_receipt: active_receipt_hash,
-    });
-    let prov_admitted = matches!(prov_outcome, strata::gate::ProvenanceOutcome::Admitted(_));
+    })?;
+    let prov_admitted = true;
+
+    // Step 1: Execute Smart Ingest
+    let ingest_res = tools::smart_ingest::execute(storage, cognitive, Some(ingest_payload)).await?;
+    if ingest_res.get("replayed").and_then(Value::as_bool) == Some(true)
+        || ingest_res.get("decision").and_then(Value::as_str) == Some("preflight")
+    {
+        return Ok(ingest_res);
+    }
 
     // Step 2: Extract created/reinforced node IDs
     let mut new_node_ids = Vec::new();
@@ -1111,30 +1063,35 @@ pub async fn execute_with_authority(
     // write already committed; a graph refusal is reported, not fatal.
     let standing_policies = register_standing_policies(storage, scope, &raw_args);
 
-    // Wave 14M (#774): Birth Certificate computed pre-rule-compilation above.
-    let birth_cert_json = match prov_outcome {
-        strata::gate::ProvenanceOutcome::Admitted(cert) => json!({
-            "status": "admitted",
-            "writer_id": cert.writer_id,
-            "session_id": cert.session_id,
-            "anchors_count": cert.anchors.len(),
-            "auto_bound": cert.auto_bound,
-        }),
-        strata::gate::ProvenanceOutcome::Quarantined(q) => json!({
-            "status": "quarantined",
-            "code": q.code,
-            "reason": q.reason,
-        }),
-        strata::gate::ProvenanceOutcome::ClockSpoofRejected(s) => json!({
-            "status": "clock_spoof_rejected",
-            "prev_ts": s.prev_ts,
-            "attempted_ts": s.attempted_ts,
-        }),
-    };
+    // Wave 14M (#774): Birth Certificate bound pre-commit via provenance gate.
+    let cert = bound_proof.certificate;
+    let birth_cert_json = json!({
+        "status": "admitted",
+        "writer_id": cert.writer_id,
+        "session_id": cert.session_id,
+        "anchors_count": cert.anchors.len(),
+        "auto_bound": cert.auto_bound,
+    });
 
     // Step 6: Format upgraded response
     let mut response = ingest_res;
     if let Some(obj) = response.as_object_mut() {
+        let primary_id = new_node_ids.first().map_or("batch", String::as_str);
+        let op_name = obj
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("saved");
+        let log_seq = crate::strata_memory::read_store(storage.as_ref(), |store| {
+            store.log().head().last_acked_seq
+        })
+        .unwrap_or(0);
+        let compact_ack = tools::wire_codec::format_remember_ack_compact(
+            primary_id,
+            op_name,
+            explicit_links.len() + explicitly_superseded_ids.len() + explicitly_closed_ids.len(),
+            log_seq,
+        );
+        obj.insert("compactAck".to_string(), json!(compact_ack));
         obj.insert("birth_certificate".to_string(), birth_cert_json);
         obj.insert("intake_compile".to_string(), json!(intake_reports));
         if !all_conflict_holds.is_empty() {
@@ -1523,6 +1480,7 @@ fn enforce_non_code_completeness(
         for (idx, item) in items.iter().enumerate() {
             let item_nt = item
                 .get("node_type")
+                .or_else(|| item.get("nodeType"))
                 .and_then(Value::as_str)
                 .unwrap_or(top_nt);
             let label = format!("[item #{idx}] ");

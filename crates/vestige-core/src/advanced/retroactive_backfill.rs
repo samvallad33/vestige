@@ -559,19 +559,14 @@ fn personal_health_reason(candidate: &SalienceMemory, shared_person: &str) -> St
         .tags
         .iter()
         .find_map(|tag| typed_tag_value(tag, "place:"));
-    let content: String = candidate
-        .content
-        .chars()
-        .take(512)
-        .flat_map(char::to_lowercase)
-        .collect();
-    let describes_reaction = content.contains("felt off after")
-        && !content.contains("never felt off")
-        && !content.contains("not felt off");
+    let has_symptom_tag = candidate.tags.iter().any(|tag| {
+        let lower = tag.trim().to_ascii_lowercase();
+        lower.starts_with("symptom:") || lower.starts_with("reaction:") || lower == "health_event"
+    });
 
-    if let Some(place) = place.filter(|_| describes_reaction) {
+    if let Some(place) = place.filter(|_| has_symptom_tag) {
         return format!(
-            "A new health fact about {person} makes the earlier bad reaction after {place} relevant. The exact shared identity is {shared_person}; this does not imply anything about ingredients at {place} or prove what caused the reaction."
+            "A new health fact about {person} makes the earlier recorded event at {place} relevant. The exact shared identity is {shared_person}; shared identity supports relevance, not causation."
         );
     }
 

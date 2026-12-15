@@ -957,6 +957,981 @@ async fn a_dashboard_this_process_asked_for_outlives_leases() {
     );
 }
 
+    // 6. Symlinked `latest.json` in `VESTIGE_SANHEDRIN_STATE_DIR` returns 403 FORBIDDEN!
+    #[cfg(unix)]
+    {
+        let sanh_dir = tempfile::tempdir().expect("sanh tempdir");
+        let target_secret = sanh_dir.path().join("outside.json");
+        std::fs::write(&target_secret, r#"{"receiptId":"stolen"}"#).unwrap();
+        std::os::unix::fs::symlink(&target_secret, sanh_dir.path().join("latest.json")).unwrap();
+        // SAFETY: isolated test directory override for Sanhedrin latest.json symlink check.
+        unsafe {
+            std::env::set_var("VESTIGE_SANHEDRIN_STATE_DIR", sanh_dir.path());
+        }
+        let latest_res = own(&app, "GET", "/api/sanhedrin/latest", None).await;
+        let appeal_res = own(
+            &app,
+            "POST",
+            "/api/sanhedrin/appeal",
+            Some(r#"{"reason":"stale","note":"test"}"#),
+        )
+        .await;
+        // SAFETY: restoring env immediately after handler check.
+        unsafe {
+            std::env::remove_var("VESTIGE_SANHEDRIN_STATE_DIR");
+        }
+        assert_eq!(latest_res.status, StatusCode::FORBIDDEN);
+        assert_eq!(appeal_res.status, StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn observatory_coop_coep_cinema_proof_frame_and_precedent_execution_fields() {
+    let (_dir, storage) = strata();
+    let app = router(&storage);
+
+    // 1. Observatory bootstrap endpoint carries COOP + COEP isolation headers.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/observatory/bootstrap")
+        .header("host", HOST)
+        .header("origin", OWN_ORIGIN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("cross-origin-opener-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("cross-origin-embedder-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("require-corp")
+    );
+
+    // 2. cinema_proof_frame shapes ALLOW vs STOP frames strictly without spawning external processes.
+    let allow_frame = vestige_mcp::dashboard::handlers::cinema_proof_frame(&serde_json::json!({
+        "decision": "ALLOW",
+    }));
+    assert_eq!(allow_frame["stop"], serde_json::json!(false));
+    assert_eq!(allow_frame["kind"], serde_json::json!("not-stop"));
+
+    let digest_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let stop_frame = vestige_mcp::dashboard::handlers::cinema_proof_frame(&serde_json::json!({
+        "decision": "STOP",
+        "digest": digest_hex,
+        "commitment": "OP-006",
+        "chain_break": false,
+    }));
+    assert_eq!(stop_frame["stop"], serde_json::json!(true));
+    assert_eq!(stop_frame["kind"], serde_json::json!("stop"));
+    assert_eq!(
+        stop_frame["proof_handle"],
+        serde_json::json!("op-receipt-0123456789abcdef")
+    );
+    assert_eq!(
+        stop_frame["tool_process_created"],
+        serde_json::json!(false)
+    );
+
+    // 3. precedent::execute_wide_in_home preserves execution fields, derives runtime, and masks secrets.
+    let op_home = tempfile::tempdir().unwrap();
+    let receipts_dir = op_home.path().join("receipts");
+    std::fs::create_dir_all(&receipts_dir).unwrap();
+    let today_file = receipts_dir.join(format!("{}.jsonl", chrono::Utc::now().format("%Y-%m-%d")));
+    let rec = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "decision": "STOP",
+        "source": "vestige-hook:cursor",
+        "session": "sess-exec-fields",
+        "cwd": op_home.path().to_string_lossy(),
+        "tool": "Bash",
+        "action_preview": "curl api",
+        "rule": "OP-006",
+        "commitment": "OP-006",
+        "why": "blocked command",
+        "owasp_asi": "ASI01",
+        "latency_us": 142,
+        "event": "PreToolUse",
+        "target": "deploy token=testval123",
+        "command": "curl api_key=testval123 https://example.com",
+        "call": "Bash(deploy)",
+        "provider_id": "anthropic",
+        "prev": "0".repeat(64),
+        "digest": digest_hex,
+    });
+    std::fs::write(&today_file, format!("{}\n", serde_json::to_string(&rec).unwrap())).unwrap();
+
+    let wide = vestige_mcp::tools::precedent::execute_wide_in_home(
+        op_home.path(),
+        Some(serde_json::json!({ "since": "24h", "limit": 10 })),
+        100,
+    )
+    .unwrap();
+    let items = wide["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "expected 1 wide precedent item: {wide}");
+    let item = &items[0];
+    assert_eq!(item["owasp_asi"], serde_json::json!("ASI01"));
+    assert_eq!(item["latency_us"], serde_json::json!(142));
+    assert_eq!(item["event"], serde_json::json!("PreToolUse"));
+    assert_eq!(item["call"], serde_json::json!("Bash(deploy)"));
+    assert_eq!(item["provider_id"], serde_json::json!("anthropic"));
+    assert_eq!(item["runtime"], serde_json::json!("cursor"));
+    assert_eq!(item["target"], serde_json::json!("deploy [REDACTED]"));
+    assert_eq!(
+        item["command"],
+        serde_json::json!("curl [REDACTED] https://example.com")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Gate 6: End-to-End UDP -> /ws binary TelemetryFrame burst + latency check.
+// ---------------------------------------------------------------------------
+
+async fn read_ws_frame(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).await.unwrap();
+    let opcode = hdr[0] & 0x0f;
+    let masked = (hdr[1] & 0x80) != 0;
+    let len_byte = hdr[1] & 0x7f;
+    let payload_len: usize = match len_byte {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await.unwrap();
+            u16::from_be_bytes(ext) as usize
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await.unwrap();
+            u64::from_be_bytes(ext) as usize
+        }
+        n => n as usize,
+    };
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        stream.read_exact(&mut m).await.unwrap();
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; payload_len];
+    stream.read_exact(&mut payload).await.unwrap();
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    (opcode, payload)
+}
+
+#[tokio::test]
+async fn telemetry_spine_udp_to_ws_e2e_burst_and_latency() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use vestige_telemetry::{
+        BlockReason, EventKind, GateVerdict,
+        PassportEventKind, PassportLifecyclePayload, RsbHydrationPayload, RuntimeKind,
+        StrataCommitPayload, TELEMETRY_FRAME_BYTES, TelemetryFrame, fnv1a_64, q16_from_int,
+    };
+
+    let (_dir, storage) = strata();
+    let port = free_port();
+    let (app, state) = vestige_mcp::dashboard::build_router(Arc::clone(&storage), None, port);
+    let udp_addr = vestige_mcp::dashboard::bind_test_udp_listener(state.clone()).await;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let stop_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { stop_state.stopped().await })
+            .await;
+    });
+
+    // Perform RFC 6455 WebSocket upgrade on /ws with matching localhost Host/Origin.
+    let mut ws = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let req = format!(
+        "GET /ws HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Origin: http://127.0.0.1:{port}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws.write_all(req.as_bytes()).await.unwrap();
+
+    // Read HTTP 101 response headers.
+    let mut header_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !header_buf.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut byte).await.unwrap();
+        header_buf.push(byte[0]);
+    }
+    let header_str = String::from_utf8_lossy(&header_buf);
+    assert!(
+        header_str.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got: {header_str}"
+    );
+
+    // Build the 6-frame burst covering every Observatory telemetry event type.
+    let mut tool_label = [0u8; 32];
+    tool_label[..4].copy_from_slice(b"Bash");
+    let mut stdout_slice = [0u8; 128];
+    let pty_msg = b"\x1b]133;A\x07$ cargo test\n\x1b]133;C\x07ok\n\x1b]133;D;0\x07";
+    stdout_slice[..pty_msg.len()].copy_from_slice(pty_msg);
+
+    let mut pre_pass = vestige_mcp::dashboard::state::zeroed_pre_tool_use_payload();
+    pre_pass.runtime_id = RuntimeKind::ClaudeCode as u8;
+    pre_pass.verdict = GateVerdict::Pass as u8;
+    pre_pass.block_reason = BlockReason::None as u8;
+    pre_pass.tool_label_len = 4;
+    pre_pass.latency_us = 320;
+    pre_pass.tool_name_hash = fnv1a_64(b"Bash");
+    pre_pass.target_resource_id = fnv1a_64(b"crates/vestige-observatory");
+    pre_pass.tool_label = tool_label;
+    pre_pass.session_hash = fnv1a_64(b"sess-e2e-1");
+    pre_pass.set_target_preview(b"crates/vestige-observatory");
+
+    let mut pre_block = vestige_mcp::dashboard::state::zeroed_pre_tool_use_payload();
+    pre_block.runtime_id = RuntimeKind::Codex as u8;
+    pre_block.verdict = GateVerdict::Block as u8;
+    pre_block.block_reason = BlockReason::VestigeRules as u8;
+    pre_block.tool_label_len = 4;
+    pre_block.latency_us = 410;
+    pre_block.tool_name_hash = fnv1a_64(b"Bash");
+    pre_block.target_resource_id = fnv1a_64(b"rm -rf /");
+    pre_block.tool_label = tool_label;
+    pre_block.session_hash = fnv1a_64(b"sess-e2e-1");
+    pre_block.set_rule_id("OP-001");
+    pre_block.set_owasp_asi("ASI01");
+    pre_block.set_target_preview(b"rm -rf /");
+
+    let mut post_ok = vestige_mcp::dashboard::state::zeroed_post_tool_use_payload();
+    post_ok.runtime_id = RuntimeKind::ClaudeCode as u8;
+    post_ok.touched_count = 2;
+    post_ok.slice_len = u16::try_from(pty_msg.len()).unwrap_or(128);
+    post_ok.exit_code = 0;
+    post_ok.tool_name_hash = fnv1a_64(b"Bash");
+    post_ok.target_resource_id = fnv1a_64(b"crates/vestige-observatory");
+    post_ok.touched_node_ids = [101, 102, 0, 0];
+    post_ok.stdout_diff_slice = stdout_slice;
+    post_ok.session_hash = fnv1a_64(b"sess-e2e-1");
+    post_ok.tool_label = tool_label;
+    post_ok.tool_label_len = 4;
+
+    let burst = [
+        TelemetryFrame::from_rsb_hydration(
+            1,
+            1_000,
+            &RsbHydrationPayload {
+                query_anchor: [q16_from_int(1), q16_from_int(2), 0, 0],
+                candidate_count: 24,
+                winning_count: 3,
+                winning_node_ids: [101, 102, 103, 0],
+                fsrs_stability_deltas: [q16_from_int(4), q16_from_int(2), q16_from_int(1), 0],
+                retroactive_salience_boost: q16_from_int(3),
+                _pad: 0,
+                query_hash: fnv1a_64(b"observatory"),
+            },
+        ),
+        TelemetryFrame::from_pre_tool_use(2, 2_000, &pre_pass),
+        TelemetryFrame::from_pre_tool_use(3, 3_000, &pre_block),
+        TelemetryFrame::from_post_tool_use(4, 4_000, &post_ok),
+        TelemetryFrame::from_strata_commit(
+            5,
+            5_000,
+            &StrataCommitPayload {
+                merkle_tip: [0xAB; 32],
+                receipt_id: [0xCD; 32],
+                parent_edge_ids: [101, 102, 0, 0],
+                parent_count: 2,
+                crypto_suite: 1,
+            },
+        ),
+        TelemetryFrame::from_passport_lifecycle(
+            6,
+            6_000,
+            &PassportLifecyclePayload {
+                lifecycle_kind: PassportEventKind::Fork as u8,
+                _pad: [0; 3],
+                status_code: 0,
+                branch_id: 77,
+                parent_branch_id: 1,
+                itc_pair_bytes: [0x55; 32],
+            },
+        ),
+    ];
+
+    // Emit over non-blocking local UDP socket and measure per-frame latency.
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.set_nonblocking(true).unwrap();
+    // Warm up socket send path once.
+    let _ = sender.send_to(b"warm", udp_addr);
+
+    let t0 = std::time::Instant::now();
+    for frame in &burst {
+        let sent = sender.send_to(frame.as_bytes(), udp_addr).unwrap();
+        assert_eq!(sent, TELEMETRY_FRAME_BYTES);
+    }
+    let avg_udp_us = t0.elapsed().as_micros() / burst.len() as u128;
+    assert!(
+        avg_udp_us < 50,
+        "non-blocking UDP emission exceeded 50 us budget: avg {avg_udp_us} us"
+    );
+
+    // Receive all 6 binary frames from /ws (ignoring any text/ping control frames).
+    let mut received = Vec::with_capacity(burst.len());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while received.len() < burst.len() {
+        let (opcode, payload) = tokio::time::timeout_at(deadline, read_ws_frame(&mut ws))
+            .await
+            .expect("timed out waiting for binary TelemetryFrame on /ws");
+        if opcode == 0x2 && payload.len() == TELEMETRY_FRAME_BYTES {
+            let frame = *TelemetryFrame::from_bytes(&payload).expect("valid TelemetryFrame");
+            assert_ne!(
+                frame.kind(),
+                EventKind::EventsDropped,
+                "unexpected EventsDropped backpressure marker"
+            );
+            received.push(frame);
+        }
+    }
+
+    let kinds: Vec<EventKind> = received.iter().map(TelemetryFrame::kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            EventKind::RsbHydration,
+            EventKind::OperatorPreToolUse,
+            EventKind::OperatorPreToolUse,
+            EventKind::OperatorPostToolUse,
+            EventKind::StrataCommit,
+            EventKind::PassportLifecycle,
+        ]
+    );
+    assert_eq!(
+        received[1].as_pre_tool_use().unwrap().verdict,
+        GateVerdict::Pass as u8
+    );
+    assert_eq!(
+        received[2].as_pre_tool_use().unwrap().verdict,
+        GateVerdict::Block as u8
+    );
+
+    state.stop();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn observatory_bootstrap_and_strata_verify_serve_real_empty_and_live_strata_state() {
+    use vestige_telemetry::fnv1a_64;
+
+    let (_dir, storage) = strata();
+    let app = router(&storage);
+
+    // 1. Empty Strata store MUST answer 200 OK with nodes: [], edges: [], never 404.
+    let empty_reply = own(&app, "GET", "/api/observatory/bootstrap", None).await;
+    assert_eq!(empty_reply.status, StatusCode::OK, "{}", empty_reply.body);
+    let empty_json = empty_reply.json();
+    assert_eq!(empty_json["isStrata"], true, "{empty_json}");
+    assert_eq!(empty_json["nodes"].as_array().unwrap().len(), 0);
+    assert_eq!(empty_json["edges"].as_array().unwrap().len(), 0);
+    assert_eq!(empty_json["mode"], "fast");
+
+    // 2. Populate two linked memories and re-fetch bootstrap + verify endpoints.
+    let first = remember(&storage, "Strata causal anchor alpha", &["observatory"]);
+    let second = remember(&storage, "Strata derived invariant beta", &["observatory"]);
+    link(&storage, &second, &first);
+
+    let live_reply = own(&app, "GET", "/api/observatory/bootstrap", None).await;
+    assert_eq!(live_reply.status, StatusCode::OK, "{}", live_reply.body);
+    let live = live_reply.json();
+    assert_eq!(live["nodes"].as_array().unwrap().len(), 2, "{live}");
+    assert_eq!(live["edges"].as_array().unwrap().len(), 1, "{live}");
+    assert!(live["headSeq"].as_u64().unwrap() > 0, "{live}");
+    assert_eq!(live["headFrameHash"].as_str().unwrap().len(), 64);
+    assert_eq!(live["meshDigest"].as_str().unwrap().len(), 64);
+    assert_ne!(live["headFrameHash"].as_str().unwrap(), "0".repeat(64));
+
+    let node0 = &live["nodes"][0];
+    let id0 = node0["id"].as_str().unwrap();
+    let expected_uid = fnv1a_64(id0.as_bytes());
+    assert_eq!(
+        node0["uidLo"].as_u64().unwrap(),
+        expected_uid & 0xFFFF_FFFF
+    );
+    assert_eq!(node0["uidHi"].as_u64().unwrap(), expected_uid >> 32);
+    assert_eq!(node0["sealed"], true);
+
+    let edge0 = &live["edges"][0];
+    assert_eq!(edge0["source"], second);
+    assert_eq!(edge0["target"], first);
+    assert_eq!(edge0["edgeType"], "derived_from");
+
+    // 3. Cryptographic log verification endpoint.
+    let verify_reply = own(&app, "GET", "/api/strata/verify", None).await;
+    assert_eq!(verify_reply.status, StatusCode::OK, "{}", verify_reply.body);
+    let verified = verify_reply.json();
+    assert_eq!(verified["verified"], true, "{verified}");
+    assert!(verified["error"].is_null(), "{verified}");
+    assert!(verified["segments"].as_u64().unwrap() >= 1, "{verified}");
+    assert!(verified["frames"].as_u64().unwrap() > 0, "{verified}");
+    assert_eq!(
+        verified["headFrameHash"], live["headFrameHash"],
+        "{verified}"
+    );
+    assert_eq!(verified["meshDigest"], live["meshDigest"], "{verified}");
+    assert!(
+        verified["proofHeader"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("PROOF "),
+        "{verified}"
+    );
+}
+
+#[tokio::test]
+async fn event_tx_bridges_real_strata_commits_and_early_udp_without_duplicates() {
+    use vestige_telemetry::{EventKind, RuntimeKind, fnv1a_64};
+
+    let (dir, storage) = strata();
+    let mem_id = remember(&storage, "real strata commit frame", &["strata"]);
+    let (expected_tip, expected_mesh, expected_seq) =
+        vestige_mcp::strata_memory::read_store(storage.as_ref(), |store| {
+            let h = store.log().head();
+            (h.last_frame_hash, store.mesh_digest(), h.last_acked_seq)
+        })
+        .expect("open strata store");
+
+    let cognitive = Arc::new(tokio::sync::Mutex::new(
+        vestige_mcp::cognitive::CognitiveEngine::new(),
+    ));
+    let (event_tx, _) = tokio::sync::broadcast::channel(32);
+    let on_demand = vestige_mcp::dashboard::DashboardOnDemand::new(
+        Arc::clone(&storage),
+        cognitive,
+        event_tx.clone(),
+    );
+
+    // Wait briefly for early `.telemetry.udp` socket binding in `DashboardOnDemand::new`.
+    let udp_file = dir.path().join(".telemetry.udp");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !udp_file.is_file() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        udp_file.is_file(),
+        "DashboardOnDemand::new must bind .telemetry.udp before HTTP starts"
+    );
+
+    // Emit live McpServer-style events over `event_tx` BEFORE HTTP server starts.
+    let _ = event_tx.send(vestige_mcp::dashboard::events::VestigeEvent::MemoryCreated {
+        id: mem_id.clone(),
+        content_preview: "real strata commit frame".into(),
+        node_type: "fact".into(),
+        tags: vec!["strata".into()],
+        timestamp: chrono::Utc::now(),
+    });
+    let _ = event_tx.send(
+        vestige_mcp::dashboard::events::VestigeEvent::HookVerdictRecorded {
+            hook: "cursor-pre-tool".into(),
+            verdict: "deny".into(),
+            phase: "PreToolUse".into(),
+            reason: "git push --force origin main".into(),
+            receipt_id: None,
+            timestamp: chrono::Utc::now(),
+        },
+    );
+
+    // Emit a native UDP frame using the early-bound `.telemetry.udp` file.
+    let mut pre = vestige_mcp::dashboard::state::zeroed_pre_tool_use_payload();
+    pre.runtime_id = RuntimeKind::Antigravity as u8;
+    pre.latency_us = 17;
+    pre.set_rule_id("OP-004");
+    pre.set_target_preview(b"git reset --hard");
+    let udp_frame = vestige_telemetry::TelemetryFrame::from_pre_tool_use(0, 0, &pre);
+    vestige_mcp::dashboard::state::emit_udp_telemetry_nonblocking(dir.path(), &udp_frame);
+
+    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while on_demand.replay_telemetry().len() < 3 && tokio::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let frames = on_demand.replay_telemetry();
+    assert_eq!(
+        frames.len(),
+        3,
+        "each event must be converted once with zero duplicate loops"
+    );
+
+    let commit_frame = frames
+        .iter()
+        .find(|f| f.kind() == EventKind::StrataCommit)
+        .expect("StrataCommit frame");
+    let commit = commit_frame.as_strata_commit().unwrap();
+    assert_eq!(commit.merkle_tip, expected_tip);
+    assert_eq!(commit.receipt_id, expected_mesh);
+    assert_eq!(
+        commit.parent_edge_ids,
+        [fnv1a_64(mem_id.as_bytes()), expected_seq, 0, 0]
+    );
+    assert_eq!(commit.crypto_suite, 1);
+
+    let hook_frame = frames
+        .iter()
+        .filter_map(|f| f.as_pre_tool_use())
+        .find(|p| p.runtime_id == RuntimeKind::Cursor as u8)
+        .expect("Cursor HookVerdictRecorded frame");
+    assert_eq!(hook_frame.latency_us, 0, "must never fake 1_000 us");
+    assert_eq!(
+        &hook_frame.rule_id[..usize::from(hook_frame.rule_id_len)],
+        b"cursor-pre-tool"
+    );
+    let (preview, plen) = hook_frame.target_preview_flat();
+    assert_eq!(&preview[..plen], b"git push --force origin main");
+}
+
+#[tokio::test]
+async fn native_gate_and_reflex_post_tool_use_emit_real_udp_telemetry_frames() {
+    use vestige_telemetry::{EventKind, GateVerdict, RuntimeKind, decode_hex_32, fnv1a_64};
+
+    let (dir, storage) = strata();
+    let (_app, state) = vestige_mcp::dashboard::build_router(Arc::clone(&storage), None, PORT);
+    let udp_addr = vestige_mcp::dashboard::bind_test_udp_listener(state.clone()).await;
+    std::fs::write(dir.path().join(".telemetry.udp"), udp_addr.to_string()).unwrap();
+
+    // 1. Native pre-tool gate evaluation -> receipt + UDP OperatorPreToolUse frame.
+    let req = vestige_core::GuardEvalRequest {
+        event: "PreToolUse".into(),
+        runtime: "codex".into(),
+        tool_name: "Bash".into(),
+        command: Some("git push --force origin main".into()),
+        cwd: Some("/workspace".into()),
+        authority: vestige_core::GuardAuthority::Agent,
+        session_id: "sess-gate-live-9".into(),
+        deterministic_rule_hit: None,
+        file_path: None,
+        payload_json: String::new(),
+    };
+    let verdict = vestige_mcp::native_gate::evaluate_gate_request(req.clone());
+    assert!(
+        verdict.latency_us >= 1,
+        "expected real measured latency >= 1 us"
+    );
+    let op_home = tempfile::tempdir().unwrap();
+    let receipt_path = vestige_mcp::native_gate::today_receipts_path(op_home.path());
+    let receipt = vestige_mcp::native_gate::append_receipt_o1(&receipt_path, &req, &verdict).unwrap();
+    vestige_mcp::native_gate::emit_pre_tool_telemetry_to_dir(
+        dir.path(),
+        &req,
+        &verdict,
+        Some(&receipt),
+    );
+
+    // 2. Reflex PostToolUse -> UDP OperatorPostToolUse frame.
+    let conn = vestige_mcp::tools::reflex::new_connection();
+    let cog = Arc::new(tokio::sync::Mutex::new(
+        vestige_mcp::cognitive::CognitiveEngine::new(),
+    ));
+    let out_cfg = Arc::new(vestige_core::OutputConfig::default());
+    let _ = vestige_mcp::tools::reflex::execute_with(
+        &storage,
+        &cog,
+        &out_cfg,
+        &conn,
+        Some(serde_json::json!({
+            "action": "hook",
+            "event": "PostToolUse",
+            "host": "cursor",
+            "session": "sess-reflex-77",
+            "tool": "Bash",
+            "command": "cargo test -p vestige-mcp",
+            "file": "crates/vestige-mcp/src/dashboard/state.rs",
+            "stdout": "test result: ok. 29 passed; 0 failed",
+            "tool_response": { "exitCode": 0 }
+        })),
+        op_home.path(),
+    )
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while state.replay_telemetry().len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let frames = state.replay_telemetry();
+
+    let pre_frame = frames
+        .iter()
+        .find(|f| {
+            f.kind() == EventKind::OperatorPreToolUse
+                && f.as_pre_tool_use()
+                    .is_some_and(|p| p.session_hash == fnv1a_64(b"sess-gate-live-9"))
+        })
+        .expect("native_gate PreToolUse UDP frame");
+    let pre = pre_frame.as_pre_tool_use().unwrap();
+    assert_eq!(pre.runtime_id, RuntimeKind::Codex as u8);
+    assert_eq!(pre.verdict, GateVerdict::Block as u8);
+    assert!(pre.latency_us >= 1);
+    assert_eq!(&pre.rule_id[..usize::from(pre.rule_id_len)], b"OP-004");
+    assert_eq!(&pre.owasp_asi[..usize::from(pre.owasp_asi_len)], b"ASI04");
+    assert_eq!(pre.receipt_digest, decode_hex_32(&receipt.digest));
+    let (tprev, tlen) = pre.target_preview_flat();
+    assert_eq!(&tprev[..tlen], b"git push --force origin main");
+
+    let post_frame = frames
+        .iter()
+        .find(|f| f.kind() == EventKind::OperatorPostToolUse)
+        .expect("reflex PostToolUse UDP frame");
+    let post = post_frame.as_post_tool_use().unwrap();
+    assert_eq!(post.runtime_id, RuntimeKind::Cursor as u8);
+    assert_eq!(post.exit_code, 0);
+    assert_eq!(post.session_hash, fnv1a_64(b"sess-reflex-77"));
+    assert_eq!(
+        &post.tool_label[..usize::from(post.tool_label_len)],
+        b"Bash"
+    );
+    assert_eq!(
+        &post.stdout_diff_slice[..usize::from(post.slice_len)],
+        b"test result: ok. 29 passed; 0 failed"
+    );
+    assert!(post.touched_count >= 1);
+
+    state.stop();
+}
+
+#[tokio::test]
+async fn observatory_bootstrap_enriches_anchors_sessions_contradictions_and_verify_commands() {
+    let (dir, storage) = strata();
+
+    let upstream = storage
+        .ingest(IngestInput {
+            content: "Enforce deterministic gate receipts\nFull body for `crates/vestige-mcp/src/tools/precedent.rs`".to_string(),
+            node_type: "rule".to_string(),
+            tags: vec![
+                "symbol:build_item".to_string(),
+                "commit:a35ab7d".to_string(),
+                "project:vestige".to_string(),
+            ],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+
+    let tagged = storage
+        .ingest(IngestInput {
+            content: "Keep Observatory bootstrap single-round-trip".to_string(),
+            node_type: "decision".to_string(),
+            tags: vec![
+                "file:crates/vestige-mcp/src/dashboard/handlers.rs".to_string(),
+                "symbol:get_observatory_bootstrap".to_string(),
+                "project:vestige".to_string(),
+            ],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+
+    let now = chrono::Utc::now();
+    storage
+        .save_connection(&vestige_core::ConnectionRecord {
+            source_id: tagged.clone(),
+            target_id: upstream.clone(),
+            strength: 0.95,
+            link_type: "corrects".to_string(),
+            created_at: now,
+            last_activated: now,
+            activation_count: 1,
+        })
+        .unwrap();
+
+    let reflex_dir = dir.path().join("reflex");
+    std::fs::create_dir_all(&reflex_dir).unwrap();
+    let sessions_payload = serde_json::json!({
+        "sess-wave2a-1": {
+            "turn": 4,
+            "touched": 1_797_120_000_i64,
+            "contexts": {
+                "": {
+                    "held": [
+                        [upstream, { "turn": 1, "via": "hook", "chars": 80, "hashes": [] }],
+                        [tagged, { "turn": 2, "via": "recall", "chars": 64, "hashes": [] }]
+                    ],
+                    "touched": 1_797_120_000_i64
+                }
+            }
+        }
+    });
+    std::fs::write(
+        reflex_dir.join("sessions.json"),
+        serde_json::to_string(&sessions_payload).unwrap(),
+    )
+    .unwrap();
+
+    let app = router(&storage);
+    let reply = own(&app, "GET", "/api/observatory/bootstrap", None).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let body = reply.json();
+
+    assert_eq!(
+        body["verifyCommands"]["commitProofCli"],
+        "vestige verify-proof --repo . --commit HEAD"
+    );
+    assert_eq!(
+        body["verifyCommands"]["strataVerifyEndpoint"],
+        "/api/strata/verify"
+    );
+
+    let nodes = body["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    let up_node = nodes.iter().find(|n| n["id"] == upstream).unwrap();
+    assert_eq!(up_node["headline"], "Enforce deterministic gate receipts");
+    assert_eq!(
+        up_node["fileAnchor"],
+        "crates/vestige-mcp/src/tools/precedent.rs"
+    );
+    assert_eq!(up_node["symbolAnchor"], "build_item");
+    assert_eq!(up_node["commitAnchor"], "a35ab7d");
+    assert_eq!(up_node["projectAnchor"], "vestige");
+    assert_eq!(up_node["isSuppressed"], false);
+
+    let tag_node = nodes.iter().find(|n| n["id"] == tagged).unwrap();
+    assert_eq!(
+        tag_node["fileAnchor"],
+        "crates/vestige-mcp/src/dashboard/handlers.rs"
+    );
+    assert_eq!(tag_node["symbolAnchor"], "get_observatory_bootstrap");
+
+    let sessions = body["activeSessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{body}");
+    assert_eq!(sessions[0]["sessionId"], "sess-wave2a-1");
+    assert_eq!(sessions[0]["lastActiveMs"], 1_797_120_000_000_i64);
+    let injected = sessions[0]["injectedMemoryIds"].as_array().unwrap();
+    assert_eq!(injected.len(), 2);
+
+    let contradictions = body["contradictions"].as_array().unwrap();
+    assert_eq!(contradictions.len(), 1, "{body}");
+    assert_eq!(contradictions[0]["relation"], "corrects");
+}
+
+#[tokio::test]
+async fn observatory_why_explains_stops_memories_and_files_with_causal_lineage() {
+    use vestige_telemetry::fnv1a_64;
+
+    let (dir, storage) = strata();
+    let root_cause = storage
+        .ingest(IngestInput {
+            content: "Root Strata invariant on precedent fields".to_string(),
+            node_type: "rule".to_string(),
+            tags: vec!["file:crates/vestige-mcp/src/tools/precedent.rs".to_string()],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+    let mid_anchor = storage
+        .ingest(IngestInput {
+            content: "Mid causal node wiring Observatory bootstrap".to_string(),
+            node_type: "decision".to_string(),
+            tags: vec!["file:crates/vestige-mcp/src/dashboard/handlers.rs".to_string()],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+    let leaf_dep = storage
+        .ingest(IngestInput {
+            content: "Downstream HTTP router registration in `crates/vestige-mcp/src/dashboard/mod.rs`".to_string(),
+            node_type: "fact".to_string(),
+            tags: vec![],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+
+    // Causal chain: root_cause -> mid_anchor -> leaf_dep
+    link(&storage, &root_cause, &mid_anchor);
+    link(&storage, &mid_anchor, &leaf_dep);
+
+    let reflex_dir = dir.path().join("reflex");
+    std::fs::create_dir_all(&reflex_dir).unwrap();
+    std::fs::write(
+        reflex_dir.join("sessions.json"),
+        serde_json::json!({
+            "sess-why-9": {
+                "touched": 1_797_120_500_i64,
+                "injectedMemoryIds": [root_cause]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let app = router(&storage);
+
+    // Case A: Agent tool call / STOP verdict explanation (synthesized live frame before disk flush)
+    let stop_reply = own(
+        &app,
+        "GET",
+        "/api/observatory/why?rule=OP-006&target=crates/vestige-mcp/src/dashboard/handlers.rs&session=sess-why-9",
+        None,
+    )
+    .await;
+    assert_eq!(stop_reply.status, StatusCode::OK, "{}", stop_reply.body);
+    let stop_why = stop_reply.json();
+    assert_eq!(stop_why["focusKind"], "stop");
+    assert_eq!(stop_why["verdict"]["decision"], "STOP");
+    assert_eq!(stop_why["verdict"]["processSpawned"], false);
+    assert_eq!(stop_why["verdict"]["ruleId"], "OP-006");
+    let stop_inputs = stop_why["inputs"].as_array().unwrap();
+    let firing_rule = stop_inputs
+        .iter()
+        .find(|i| i["kind"] == "rule" && i["relation"] == "firing_rule")
+        .expect("firing_rule input");
+    let expected_rule_uid = fnv1a_64(b"OP-006");
+    assert_eq!(
+        firing_rule["uidLo"].as_u64().unwrap(),
+        expected_rule_uid & 0xFFFF_FFFF
+    );
+    assert_eq!(
+        firing_rule["uidHi"].as_u64().unwrap(),
+        expected_rule_uid >> 32
+    );
+    assert!(
+        stop_inputs
+            .iter()
+            .any(|i| i["kind"] == "memory" && i["id"] == root_cause && i["relation"] == "hydrated_in_session"),
+        "expected session-hydrated memory in inputs: {stop_why}"
+    );
+    assert!(
+        stop_inputs
+            .iter()
+            .any(|i| i["kind"] == "memory" && i["id"] == mid_anchor && i["relation"] == "file_context"),
+        "expected file-anchored memory in inputs: {stop_why}"
+    );
+    assert!(
+        stop_why["blastRadius"]["affectedFiles"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(
+                "crates/vestige-mcp/src/dashboard/handlers.rs"
+            ))
+    );
+
+    // Case B1: Strata memory slab causal lineage (upstream cause + downstream blast radius)
+    let mem_reply = own(
+        &app,
+        "GET",
+        &format!("/api/observatory/why?memory_id={mid_anchor}"),
+        None,
+    )
+    .await;
+    assert_eq!(mem_reply.status, StatusCode::OK, "{}", mem_reply.body);
+    let mem_why = mem_reply.json();
+    assert_eq!(mem_why["focusKind"], "memory");
+    assert_eq!(mem_why["verdict"]["decision"], "COMMITTED");
+    assert_eq!(mem_why["verdict"]["processSpawned"], false);
+    assert_eq!(
+        mem_why["verdict"]["detail"],
+        "Persisted in Strata append-only causal log"
+    );
+    let mem_inputs = mem_why["inputs"].as_array().unwrap();
+    assert!(
+        mem_inputs
+            .iter()
+            .any(|i| i["id"] == root_cause && i["relation"] == "upstream_cause"),
+        "expected upstream cause in inputs: {mem_why}"
+    );
+    let deps = mem_why["blastRadius"]["dependentMemories"]
+        .as_array()
+        .unwrap();
+    assert!(
+        deps.iter().any(|d| d["id"] == leaf_dep),
+        "expected downstream dependent memory in blastRadius: {mem_why}"
+    );
+    let files = mem_why["blastRadius"]["affectedFiles"]
+        .as_array()
+        .unwrap();
+    assert!(files.contains(&serde_json::json!(
+        "crates/vestige-mcp/src/dashboard/handlers.rs"
+    )));
+    assert!(files.contains(&serde_json::json!(
+        "crates/vestige-mcp/src/dashboard/mod.rs"
+    )));
+
+    // Case B2: File filter focus
+    let file_reply = own(
+        &app,
+        "GET",
+        "/api/observatory/why?file=crates/vestige-mcp/src/dashboard/handlers.rs",
+        None,
+    )
+    .await;
+    assert_eq!(file_reply.status, StatusCode::OK, "{}", file_reply.body);
+    assert_eq!(file_reply.json()["focusKind"], "file");
+}
+
+#[tokio::test]
+async fn suppress_memory_http_endpoint_evicts_compiled_mem_rules() {
+    let (_dir, storage) = strata();
+    let rule_mem = storage
+        .ingest(IngestInput {
+            content: r#"RULE: forbid-command "git push --force""#.to_string(),
+            node_type: "rule".to_string(),
+            tags: vec!["owner-directive".to_string()],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+
+    let compiled = vestige_hook::rules::upsert_memory_rules(
+        storage.data_dir(),
+        &rule_mem,
+        r#"RULE: forbid-command "git push --force""#,
+        "rule",
+        &["owner-directive".to_string()],
+        "user",
+        1_797_120_000_000,
+    )
+    .unwrap();
+    assert!(
+        !compiled.is_empty(),
+        "expected compiled MEM-RULE before suppression"
+    );
+    assert!(
+        vestige_hook::rules::load_snapshot(storage.data_dir())
+            .rules
+            .iter()
+            .any(|r| r.source_memory_id == rule_mem)
+    );
+
+    let app = router(&storage);
+    let reply = own(
+        &app,
+        "POST",
+        &format!("/api/memories/{rule_mem}/suppress"),
+        Some(r#"{"reason":"superseded rule"}"#),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    let remaining = vestige_hook::rules::load_snapshot(storage.data_dir());
+    assert!(
+        remaining
+            .rules
+            .iter()
+            .all(|r| r.source_memory_id != rule_mem),
+        "HTTP suppress_memory left orphaned compiled MEM-RULEs: {:?}",
+        remaining.rules
+    );
+}
+
 #[tokio::test]
 async fn strata_delete_endpoint_is_withheld_409_and_sec_fetch_site_cross_site_blocked() {
     let (_dir, storage) = strata();
@@ -993,7 +1968,7 @@ async fn strata_delete_endpoint_is_withheld_409_and_sec_fetch_site_cross_site_bl
 
 #[tokio::test]
 async fn dashboard_blocks_get_cross_site_spoofed_origin_symlinks_ws_hijack_and_emits_structured_contracts()
- {
+{
     let (_dir, storage) = strata();
     let _m1 = remember(&storage, "first dashboard contract record", &["contract"]);
     let _m2 = remember(&storage, "second dashboard contract record", &["contract"]);
@@ -1111,4 +2086,107 @@ async fn dashboard_blocks_get_cross_site_spoofed_origin_symlinks_ws_hijack_and_e
         assert_eq!(latest_res.status, StatusCode::FORBIDDEN);
         assert_eq!(appeal_res.status, StatusCode::FORBIDDEN);
     }
+}
+
+#[tokio::test]
+async fn observatory_coop_coep_cinema_proof_frame_and_precedent_execution_fields() {
+    let (_dir, storage) = strata();
+    let app = router(&storage);
+
+    // 1. Observatory bootstrap endpoint carries COOP + COEP isolation headers.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/observatory/bootstrap")
+        .header("host", HOST)
+        .header("origin", OWN_ORIGIN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("cross-origin-opener-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("cross-origin-embedder-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("require-corp")
+    );
+
+    // 2. cinema_proof_frame shapes ALLOW vs STOP frames strictly without spawning external processes.
+    let allow_frame = vestige_mcp::dashboard::handlers::cinema_proof_frame(&serde_json::json!({
+        "decision": "ALLOW",
+    }));
+    assert_eq!(allow_frame["stop"], serde_json::json!(false));
+    assert_eq!(allow_frame["kind"], serde_json::json!("not-stop"));
+
+    let digest_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let stop_frame = vestige_mcp::dashboard::handlers::cinema_proof_frame(&serde_json::json!({
+        "decision": "STOP",
+        "digest": digest_hex,
+        "commitment": "OP-006",
+        "chain_break": false,
+    }));
+    assert_eq!(stop_frame["stop"], serde_json::json!(true));
+    assert_eq!(stop_frame["kind"], serde_json::json!("stop"));
+    assert_eq!(
+        stop_frame["proof_handle"],
+        serde_json::json!("op-receipt-0123456789abcdef")
+    );
+    assert_eq!(
+        stop_frame["tool_process_created"],
+        serde_json::json!(false)
+    );
+
+    // 3. precedent::execute_wide_in_home preserves execution fields, derives runtime, and masks secrets.
+    let op_home = tempfile::tempdir().unwrap();
+    let receipts_dir = op_home.path().join("receipts");
+    std::fs::create_dir_all(&receipts_dir).unwrap();
+    let today_file = receipts_dir.join(format!("{}.jsonl", chrono::Utc::now().format("%Y-%m-%d")));
+    let rec = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "decision": "STOP",
+        "source": "vestige-hook:cursor",
+        "session": "sess-exec-fields",
+        "cwd": op_home.path().to_string_lossy(),
+        "tool": "Bash",
+        "action_preview": "curl api",
+        "rule": "OP-006",
+        "commitment": "OP-006",
+        "why": "blocked command",
+        "owasp_asi": "ASI01",
+        "latency_us": 142,
+        "event": "PreToolUse",
+        "target": "deploy token=testval123",
+        "command": "curl api_key=testval123 https://example.com",
+        "call": "Bash(deploy)",
+        "provider_id": "anthropic",
+        "prev": "0".repeat(64),
+        "digest": digest_hex,
+    });
+    std::fs::write(&today_file, format!("{}\n", serde_json::to_string(&rec).unwrap())).unwrap();
+
+    let wide = vestige_mcp::tools::precedent::execute_wide_in_home(
+        op_home.path(),
+        Some(serde_json::json!({ "since": "24h", "limit": 10 })),
+        100,
+    )
+    .unwrap();
+    let items = wide["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "expected 1 wide precedent item: {wide}");
+    let item = &items[0];
+    assert_eq!(item["owasp_asi"], serde_json::json!("ASI01"));
+    assert_eq!(item["latency_us"], serde_json::json!(142));
+    assert_eq!(item["event"], serde_json::json!("PreToolUse"));
+    assert_eq!(item["call"], serde_json::json!("Bash(deploy)"));
+    assert_eq!(item["provider_id"], serde_json::json!("anthropic"));
+    assert_eq!(item["runtime"], serde_json::json!("cursor"));
+    assert_eq!(item["target"], serde_json::json!("deploy [REDACTED]"));
+    assert_eq!(
+        item["command"],
+        serde_json::json!("curl [REDACTED] https://example.com")
+    );
 }

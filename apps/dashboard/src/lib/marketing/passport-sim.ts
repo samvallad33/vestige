@@ -221,19 +221,19 @@ export const MEMORY_RIVALS: MemoryRival[] = [
 	{
 		id: 'claude-mem',
 		name: 'claude-mem',
-		category: 'SQLite Session Compression',
+		category: 'Relational Session Compression',
 		apiCost: 'LLM Summary Calls',
 		whatItDoes:
-			'Captures Claude Code tool observations into local SQLite and uses an LLM to compress session history into summaries for future chats.',
+			'Captures Claude Code tool observations into local relational tables and uses an LLM to compress session history into summaries for future chats.',
 		whereItBreaks:
 			'Lossy LLM summaries drop exact SHAs and file lines, lack cryptographic subagent passports, and cannot block destructive commands or fake-green claims.',
 		howVestigeDiffers:
-			'Vestige preserves exact lossless handles, code line anchors, signed BLAKE3 receipts, Subagent Passports, and 102 native Rust guardrail rules.',
+			'Vestige preserves exact lossless handles, code line anchors, signed BLAKE3 receipts, Subagent Passports, and 102 native Rust deterministic execution gates.',
 		scenarioNotes: {
 			'spawn-share': {
 				status: 'LOSSY SUMMARY INJECTION',
 				detail: 'Compressed prose summaries drop exact commit SHAs, rule IDs, and line ranges, forcing sibling subagents to guess or re-scan.',
-				storeState: 'Lossy LLM text summaries in SQLite'
+				storeState: 'Lossy LLM text summaries in local tables'
 			},
 			'scout-mutate': {
 				status: 'OBSERVES ONLY; NEVER BLOCKS',
@@ -242,7 +242,7 @@ export const MEMORY_RIVALS: MemoryRival[] = [
 			},
 			'scope-escape': {
 				status: 'NO SUBAGENT PATH CAVEATS',
-				detail: 'SQLite observation logs cannot deny out-of-scope file reads across parallel subagents.',
+				detail: 'Passive observation logs cannot deny out-of-scope file reads across parallel subagents.',
 				storeState: 'All subagents share unrestricted file access'
 			},
 			'poison-quarantine': {
@@ -253,7 +253,7 @@ export const MEMORY_RIVALS: MemoryRival[] = [
 			'correction-ripple': {
 				status: 'SINGLE-SESSION SUMMARY DRIFT',
 				detail: 'Retiring a rule in one session does not propagate exact handle invalidation to active sibling subagents.',
-				storeState: 'Old and new summaries coexist in SQLite'
+				storeState: 'Old and new summaries coexist in local tables'
 			},
 			'silent-drift': {
 				status: 'NO FILE-HASH ANCHOR WATCH',

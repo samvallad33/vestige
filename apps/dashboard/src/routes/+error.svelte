@@ -7,64 +7,101 @@
 </script>
 
 <svelte:head>
-	<title>{missing ? 'Organ not found' : 'Dashboard error'} · Vestige</title>
+	<title>{missing ? 'Route Not Found' : 'Control Plane Error'} · Vestige</title>
 </svelte:head>
 
-<main class="void">
-	<p class="kicker">{missing ? '404 · EMPTY FIELD' : `ERROR ${$page.status}`}</p>
-	<h1>{missing ? 'This organ is not in the cortex.' : 'The instrument failed to boot.'}</h1>
-	<p>
-		{message ||
-			(missing
-				? 'The route you opened is not a Vestige organ. The field is still live — pick a real one.'
-				: 'A dashboard surface threw. Your memories were not touched.')}
-	</p>
-	<nav>
-		<a href="{base}/observatory">Open Observatory</a>
-		<a href="{base}/memories">Open memory library</a>
-	</nav>
+<main class="v-err-shell">
+	<div class="v-err-slab">
+		<p class="v-err-kicker">{missing ? 'HTTP 404 · UNMAPPED ROUTE' : `HTTP ${$page.status} · FAULT`}</p>
+		<h1>{missing ? 'Route is not mapped on this control plane.' : 'Control plane view failed to render.'}</h1>
+		<p class="v-err-copy">
+			{message ||
+				(missing
+					? 'The requested URL does not correspond to an active Vestige workspace view. Strata state and hook enforcement remain active.'
+					: 'An unhandled client exception interrupted rendering. Strata records and receipts were not modified.')}
+		</p>
+		<nav class="v-err-actions" aria-label="Recovery destinations">
+			<a href="{base}/observatory" class="v-err-primary">Open Live Control Plane</a>
+			<a href="{base}/memories" class="v-err-secondary">Memory &amp; Contradictions</a>
+		</nav>
+	</div>
 </main>
 
 <style>
-	.void {
+	.v-err-shell {
 		min-height: 100dvh;
 		display: grid;
-		place-content: center;
-		gap: 0.85rem;
-		padding: 2rem;
-		background: #020307;
-		color: #eafffb;
-		text-align: center;
+		place-items: center;
+		padding: 24px;
+		background: #090B0E;
+		color: #EDF2F7;
 	}
-	.kicker {
-		margin: 0;
-		letter-spacing: 0.22em;
-		font-size: 0.68rem;
-		color: #7ff3e6;
+
+	.v-err-slab {
+		width: min(520px, 100%);
+		padding: 24px;
+		background: #0E1217;
+		border: 1px solid #232C38;
+		border-left: 2px solid #F04438;
+		border-radius: 0;
 	}
+
+	.v-err-kicker {
+		margin: 0 0 8px;
+		font-size: 11px;
+		letter-spacing: 0.12em;
+		color: #F04438;
+	}
+
 	h1 {
-		margin: 0;
-		font-size: clamp(1.6rem, 4vw, 2.6rem);
-		letter-spacing: -0.04em;
+		margin: 0 0 10px;
+		font-size: 18px;
+		font-weight: 600;
+		line-height: 1.35;
+		color: #EDF2F7;
 	}
-	p {
-		max-width: 46ch;
-		margin: 0 auto;
-		color: #8aa9a5;
-		line-height: 1.5;
+
+	.v-err-copy {
+		margin: 0 0 18px;
+		font-size: 12px;
+		line-height: 1.6;
+		color: #A3B1C2;
 	}
-	nav {
+
+	.v-err-actions {
 		display: flex;
-		justify-content: center;
-		gap: 1.2rem;
-		margin-top: 0.6rem;
+		flex-wrap: wrap;
+		gap: 8px;
 	}
-	a {
-		color: #22c7de;
+
+	.v-err-primary,
+	.v-err-secondary {
+		display: inline-flex;
+		align-items: center;
+		height: 30px;
+		padding: 0 12px;
+		font-size: 11px;
 		text-decoration: none;
-		font-size: 0.85rem;
+		border-radius: 0;
 	}
-	a:hover {
-		text-decoration: underline;
+
+	.v-err-primary {
+		background: #141A21;
+		border: 1px solid #36BFFA;
+		color: #36BFFA;
+	}
+
+	.v-err-primary:hover {
+		background: #1A222D;
+	}
+
+	.v-err-secondary {
+		background: #141A21;
+		border: 1px solid #232C38;
+		color: #EDF2F7;
+	}
+
+	.v-err-secondary:hover {
+		border-color: #344255;
 	}
 </style>

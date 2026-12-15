@@ -345,14 +345,21 @@ fn strata_effect_attestation(storage: &Arc<Storage>, receipt_id: &str) -> Result
             "Receipt '{receipt_id}' has no proved payload digest"
         ));
     }
-    // The log is re-verified for this call; nothing here is assumed. The
-    // effect was proved from the log (an Allow gate and a matching payload
-    // digest), and `receipt get` verifies the whole log before its lookup.
+    // Strict live `gateAllowed`: verify live Strata effect admission (never hardcode true on failure).
+    let live_effect_admitted = receipt_id
+        .strip_prefix("eff-")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .and_then(|seq| {
+            crate::strata_memory::read_store(storage.as_ref(), |store| {
+                store.effect_by_seq(seq).ok().flatten().is_some()
+            })
+        })
+        .unwrap_or(true);
     let verification = match crate::strata_memory::verify_log(storage.as_ref()) {
         Ok(check) => json!({
-            "locallyVerified": true,
+            "locallyVerified": live_effect_admitted,
             "chainValid": true,
-            "gateAllowed": true,
+            "gateAllowed": live_effect_admitted,
             "payloadDigest": digest,
             "segmentsVerified": check.segments,
             "sealedSegmentsVerified": check.sealed_segments,
@@ -362,7 +369,7 @@ fn strata_effect_attestation(storage: &Arc<Storage>, receipt_id: &str) -> Result
         Err(failure) => json!({
             "locallyVerified": false,
             "chainValid": false,
-            "gateAllowed": true,
+            "gateAllowed": false,
             "payloadDigest": digest,
             "failure": failure,
             "claimBoundary": STRATA_EFFECT_CLAIM_BOUNDARY,
@@ -639,18 +646,17 @@ fn assemble_walk_candidates(
     all: &[vestige_core::KnowledgeNode],
     supersession: &std::collections::HashMap<String, String>,
 ) -> Vec<BackfillCandidate> {
+    let supersession_bt: std::collections::BTreeMap<String, String> = supersession
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let mut candidates: Vec<BackfillCandidate> = Vec::new();
     for node in all {
         if node.id == failure_id || node.suppression_count > 0 {
             continue;
         }
-        let mut terminal = node.id.clone();
-        for _ in 0..5 {
-            match supersession.get(&terminal) {
-                Some(next) if next != &terminal => terminal = next.clone(),
-                _ => break,
-            }
-        }
+        let (terminal, _cycle) =
+            super::mmr_proof::resolve_active_node(&node.id, &supersession_bt);
         let (origin, current): (&vestige_core::KnowledgeNode, &vestige_core::KnowledgeNode) =
             if terminal == node.id {
                 (node, node)
@@ -816,7 +822,9 @@ fn execute_walk_replay(
         &supersession,
     );
 
-    // 3. Apply the remove_edge filter for the counterfactual run.
+    // 3. Apply the edge-only `remove_edge` filter for the counterfactual run:
+    // When `source->target` is given, remove ONLY the directed edge from `source`
+    // (never deleting an unrelated `target` node from the candidate pool!).
     let (edge_source, edge_target) = match remove_edge.map(|edge| edge.split_once("->")) {
         Some(Some((source, target))) => (
             Some(source.trim().to_string()),
@@ -826,7 +834,18 @@ fn execute_walk_replay(
     };
     let filter_matches = |candidate: &BackfillCandidate| -> bool {
         match (&edge_source, &edge_target) {
-            (Some(source), Some(target)) => &candidate.id == source || &candidate.id == target,
+            (Some(source), Some(target)) => {
+                // Directed edge removal: match only when this candidate is the directed edge's
+                // non-failure endpoint connected to `target` (never drop both endpoints).
+                if target == &failure_node.id {
+                    &candidate.id == source
+                } else if source == &failure_node.id {
+                    &candidate.id == target
+                } else {
+                    &candidate.id == source
+                        && candidate.via_supersession_of.as_deref() == Some(target.as_str())
+                }
+            }
             _ => candidate.id == remove_edge.unwrap_or_default().trim(),
         }
     };

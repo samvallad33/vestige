@@ -354,6 +354,15 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 None
             };
             let text = projection::splice(existing.as_deref().unwrap_or(""), &projection.region);
+            // No-op check BEFORE disk write or Strata admission.
+            if existing.as_deref() == Some(text.as_str()) {
+                continue;
+            }
+            // Perform locked BLAKE3-CAS atomic write first; commit `admit_projection` LAST
+            // so a failed/symlink/CAS disk write never leaves a phantom receipt in Strata.
+            // If Strata refuses the projection, immediately restore the previous file state.
+            projection::write_projection(&path, existing.as_deref(), &text)
+                .map_err(|e| format!("cannot update projection: {e}"))?;
             if crate::strata_memory::is_strata_backend(storage.as_ref()) {
                 let ids: Vec<String> = projection
                     .items
@@ -367,6 +376,14 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 ) {
                     Ok(_) => {}
                     Err(err) if gate_refused(&err.to_string()) => {
+                        match existing.as_deref() {
+                            Some(prev) => {
+                                let _ = projection::write_projection(&path, Some(&text), prev);
+                            }
+                            None => {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
                         return Ok(json!({
                             "action": "write",
                             "written": false,
@@ -375,11 +392,19 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                             "note": "The gate refused this projection. The file was not changed.",
                         }));
                     }
-                    Err(err) => return Err(err.to_string()),
+                    Err(err) => {
+                        match existing.as_deref() {
+                            Some(prev) => {
+                                let _ = projection::write_projection(&path, Some(&text), prev);
+                            }
+                            None => {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                        return Err(err.to_string());
+                    }
                 }
             }
-            projection::write_projection(&path, existing.as_deref(), &text)
-                .map_err(|e| format!("cannot update projection: {e}"))?;
             written.push(path.display().to_string());
         }
         return Ok(json!({
@@ -433,8 +458,22 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                         .to_string(),
                 );
             }
-            // The gate admits every projected_to edge before any byte of the
-            // target file is replaced. A refusal leaves the file alone.
+            if added == 0 && removed == 0 {
+                return Ok(json!({
+                    "action": "write",
+                    "written": false,
+                    "path": path.display().to_string(),
+                    "itemCount": projection.items.len(),
+                    "added": 0,
+                    "removed": 0,
+                    "note": "The file already holds this projection; nothing to change.",
+                }));
+            }
+            // Locked BLAKE3-CAS atomic write first; commit `admit_projection` LAST so a
+            // failed disk write never leaves a phantom receipt in Strata. If Strata refuses
+            // the projection, roll back the file cleanly.
+            projection::write_projection(&path, existing.as_deref(), &new_text)
+                .map_err(|e| format!("cannot update projection: {e}"))?;
             let receipt = if crate::strata_memory::is_strata_backend(storage.as_ref()) {
                 let ids: Vec<String> = projection
                     .items
@@ -451,6 +490,14 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                         "hash": hash,
                     })),
                     Err(err) if gate_refused(&err.to_string()) => {
+                        match existing.as_deref() {
+                            Some(prev) => {
+                                let _ = projection::write_projection(&path, Some(&new_text), prev);
+                            }
+                            None => {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
                         return Ok(json!({
                             "action": "write",
                             "written": false,
@@ -459,30 +506,21 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                             "note": "The gate refused this projection. The file was not changed.",
                         }));
                     }
-                    Err(err) => return Err(err.to_string()),
+                    Err(err) => {
+                        match existing.as_deref() {
+                            Some(prev) => {
+                                let _ = projection::write_projection(&path, Some(&new_text), prev);
+                            }
+                            None => {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                        return Err(err.to_string());
+                    }
                 }
             } else {
                 None
             };
-            if added == 0 && removed == 0 {
-                let mut response = json!({
-                    "action": "write",
-                    "written": false,
-                    "path": path.display().to_string(),
-                    "itemCount": projection.items.len(),
-                    "added": 0,
-                    "removed": 0,
-                    "note": "The file already holds this projection; nothing to change.",
-                });
-                if let Some(receipt) = receipt
-                    && let Some(obj) = response.as_object_mut()
-                {
-                    obj.insert("receipt".to_string(), receipt);
-                }
-                return Ok(response);
-            }
-            projection::write_projection(&path, existing.as_deref(), &new_text)
-                .map_err(|e| format!("cannot update projection: {e}"))?;
             let mut response = json!({
                 "action": "write",
                 "written": true,

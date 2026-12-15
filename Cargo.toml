@@ -5,6 +5,17 @@ members = [
     "crates/vestige-core",
     "crates/vestige-hook",
     "crates/vestige-mcp",
+    "crates/vestige-telemetry",
+    "crates/vestige-audio",
+    "crates/vestige-observatory",
+]
+default-members = [
+    "crates/strata",
+    "crates/vestige-core",
+    "crates/vestige-hook",
+    "crates/vestige-mcp",
+    "crates/vestige-telemetry",
+    "crates/vestige-audio",
 ]
 
 [workspace.package]
@@ -22,7 +33,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 tracing = "0.1"
 blake3 = "1.8.8"
 sha2 = "0.11.2"
@@ -30,6 +41,30 @@ base64 = "0.23"
 rapidhash = "4.5"
 mimalloc = "0.1.52"
 daachorse = "5.1"
+bytemuck = { version = "1.22", features = ["derive", "min_const_generics"] }
+vestige-telemetry = { path = "crates/vestige-telemetry" }
+# Phase P1 Frontier Security, AST, Unicode & Confinement pins
+anstyle-parse = "1.0.1"
+emojis = "0.9.1"
+icu_properties = "2.4.0"
+unicode-segmentation = "1.13"
+fs4 = "1.1.1"
+cap-std = "4.0.3"
+strict-path = "0.2.3"
+brush-parser = "0.5"
+zeroize = "1"
+fixedbitset = "0.5.9"
+# Phase P3 Pure-Rust Git, OS-Sandboxed Ablation & Cryptographic Proofs
+dunce = "1.0.5"
+gix = { version = "0.90.0", default-features = false, features = ["sha1", "revision", "blob-diff", "blame", "index", "attributes"] }
+process-wrap = { version = "11.0.0", features = ["std"] }
+serde_json_canonicalizer = "0.4"
+landlock = "0.4.8"
+seccompiler = "0.5"
+# Phase P4 Maximum Token-Compression Wire Stack
+toon-format = { version = "0.7.0", default-features = false }
+bpe = "0.2.3"
+bpe-openai = "0.3.3"
 
 [profile.release]
 lto = "thin"

@@ -85,32 +85,8 @@ fn git_stdout(repo: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn git_patch_id_stable(repo: &Path, diff_text: &str) -> Option<String> {
-    if diff_text.trim().is_empty() {
-        return None;
-    }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["patch-id", "--stable"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(diff_text.as_bytes());
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout
-        .split_whitespace()
-        .next()
-        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase)
+fn git_patch_id_stable(_repo: &Path, diff_text: &str) -> Option<String> {
+    super::git_native::stable_patch_id_native(diff_text)
 }
 
 fn validate_repo_dir(args: &Value) -> Result<PathBuf, String> {
@@ -133,7 +109,7 @@ fn validate_repo_dir(args: &Value) -> Result<PathBuf, String> {
             "repoPath '{raw}' does not exist or is not a directory"
         ));
     }
-    Ok(path)
+    super::git_native::canonical_repo_path(&path)
 }
 
 fn actor_provenance(node: &KnowledgeNode) -> &'static str {
@@ -283,56 +259,25 @@ struct BlamedCommit {
 }
 
 fn blame_target(repo: &Path, target: &FenceTarget) -> Result<Vec<BlamedCommit>, String> {
-    let mut args: Vec<String> = vec!["blame".into(), "--porcelain".into()];
-    if let (Some(s), Some(e)) = (target.start_line, target.end_line) {
-        args.push("-L".into());
-        args.push(format!("{s},{e}"));
-    }
-    args.push("--".into());
-    args.push(target.path.clone());
-    let str_args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = git_stdout(repo, &str_args)?;
-
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut authors: HashMap<String, String> = HashMap::new();
-    let mut current_sha: Option<String> = None;
-
-    for line in stdout.lines() {
-        if let Some(first) = line.split_whitespace().next()
-            && first.len() == 40
-            && first.bytes().all(|b| b.is_ascii_hexdigit())
-            && !first.bytes().all(|b| b == b'0')
-        {
-            let sha = first.to_ascii_lowercase();
-            *counts.entry(sha.clone()).or_insert(0) += 1;
-            current_sha = Some(sha);
-            continue;
-        }
-        if let Some(author) = line.strip_prefix("author ")
-            && let Some(ref sha) = current_sha
-        {
-            authors
-                .entry(sha.clone())
-                .or_insert_with(|| author.trim().to_string());
-        }
-    }
-
-    let mut out: Vec<BlamedCommit> = counts
+    let blamed = super::git_native::blame_lines_native(
+        repo,
+        "HEAD",
+        &target.path,
+        target.start_line,
+        target.end_line,
+    )?;
+    Ok(blamed
         .into_iter()
-        .map(|(sha, lines_blamed)| {
-            let author = authors
-                .get(&sha)
-                .cloned()
-                .unwrap_or_else(|| "unknown".to_string());
-            BlamedCommit {
-                sha,
-                author,
-                lines_blamed,
-            }
+        .map(|b| BlamedCommit {
+            sha: b.sha,
+            author: if b.author.is_empty() {
+                "unknown".to_string()
+            } else {
+                b.author
+            },
+            lines_blamed: b.lines_blamed,
         })
-        .collect();
-    out.sort_by(|a, b| b.lines_blamed.cmp(&a.lines_blamed).then(a.sha.cmp(&b.sha)));
-    Ok(out)
+        .collect())
 }
 
 /// Forward Strata BFS from a set of seed commit/file nodes to find EVERY
@@ -777,7 +722,8 @@ fn constrained_backward_path(
 
 type DiagHop = (String, String, String, bool);
 
-/// Unconstrained diagnostic BFS (upstream causal + unlimited `touched`, or undirected)
+/// Unconstrained diagnostic BFS using canonical `vestige_core::causal::EDGE_RULES`
+/// (`upstream_end` for forward-legal hops, plus reverse hops when `allow_reverse` is true)
 /// to isolate the minimal algebraic obstruction when the constrained walk fails.
 fn unconstrained_diagnostic_path(
     start: &str,
@@ -786,54 +732,52 @@ fn unconstrained_diagnostic_path(
     allow_reverse: bool,
 ) -> Option<Vec<DiagHop>> {
     // Each hop: (from, to, link_type, was_reversed)
-    let mut adj: HashMap<&str, Vec<(&str, &str, bool)>> = HashMap::new();
+    let mut adj: BTreeMap<&str, Vec<(&str, &str, bool)>> = BTreeMap::new();
     for e in edges {
-        match e.link_type.as_str() {
-            "derived_from" | "corrects" => {
-                adj.entry(e.source_id.as_str()).or_default().push((
-                    e.target_id.as_str(),
-                    e.link_type.as_str(),
-                    false,
-                ));
-                if allow_reverse {
-                    adj.entry(e.target_id.as_str()).or_default().push((
-                        e.source_id.as_str(),
-                        e.link_type.as_str(),
-                        true,
-                    ));
-                }
-            }
-            "evidence_of" | "closed_by" | "closes" => {
-                adj.entry(e.target_id.as_str()).or_default().push((
-                    e.source_id.as_str(),
-                    e.link_type.as_str(),
-                    false,
-                ));
-                if allow_reverse {
-                    adj.entry(e.source_id.as_str()).or_default().push((
-                        e.target_id.as_str(),
-                        e.link_type.as_str(),
-                        true,
-                    ));
-                }
-            }
-            "touched" | "supersedes" => {
-                adj.entry(e.source_id.as_str()).or_default().push((
-                    e.target_id.as_str(),
-                    e.link_type.as_str(),
-                    false,
-                ));
-                adj.entry(e.target_id.as_str()).or_default().push((
-                    e.source_id.as_str(),
-                    e.link_type.as_str(),
-                    allow_reverse,
-                ));
-            }
-            _ => {}
+        if e.source_id == e.target_id {
+            continue;
+        }
+        let src_up = vestige_core::causal::upstream_end(
+            &e.link_type,
+            &e.source_id,
+            &e.target_id,
+            &e.source_id,
+        );
+        let tgt_up = vestige_core::causal::upstream_end(
+            &e.link_type,
+            &e.source_id,
+            &e.target_id,
+            &e.target_id,
+        );
+        if let Some(next) = src_up {
+            adj.entry(e.source_id.as_str())
+                .or_default()
+                .push((next, e.link_type.as_str(), false));
+        } else if allow_reverse {
+            adj.entry(e.source_id.as_str()).or_default().push((
+                e.target_id.as_str(),
+                e.link_type.as_str(),
+                true,
+            ));
+        }
+        if let Some(next) = tgt_up {
+            adj.entry(e.target_id.as_str())
+                .or_default()
+                .push((next, e.link_type.as_str(), false));
+        } else if allow_reverse {
+            adj.entry(e.target_id.as_str()).or_default().push((
+                e.source_id.as_str(),
+                e.link_type.as_str(),
+                true,
+            ));
         }
     }
+    for neighbors in adj.values_mut() {
+        neighbors.sort_unstable();
+        neighbors.dedup();
+    }
 
-    let mut visited: HashSet<String> = HashSet::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<(String, Vec<DiagHop>)> = VecDeque::new();
     visited.insert(start.to_string());
     queue.push_back((start.to_string(), Vec::new()));
@@ -890,6 +834,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         return Ok(json!({
             "tool": "causal_walk",
             "action": "why_not",
+            "why_not_reason": vestige_core::causal::WhyNotReason::NodeMissingOrOutOfScope,
             "obstruction_code": "MISSING_START_NODE",
             "from_handle": from_raw,
             "expected_id": expected_raw,
@@ -901,6 +846,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         return Ok(json!({
             "tool": "causal_walk",
             "action": "why_not",
+            "why_not_reason": vestige_core::causal::WhyNotReason::NodeMissingOrOutOfScope,
             "obstruction_code": "MISSING_EXPECTED_NODE",
             "from_id": start_id,
             "expected_id": expected_raw,
@@ -928,12 +874,28 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         return Ok(json!({
             "tool": "causal_walk",
             "action": "why_not",
+            "why_not_reason": vestige_core::causal::WhyNotReason::NodeMissingOrOutOfScope,
             "obstruction_code": "SCOPE_MISMATCH",
             "from_id": start_id,
             "expected_id": expected_id,
             "walk_scope": scope,
             "detail": format!("Start node `{start_id}` or expected node `{expected_id}` is outside walk scope `{scope}` (cross-scope traversal is strictly disabled)."),
             "remedy": "Re-run causal_walk with the matching scope where both nodes were recorded.",
+        }));
+    }
+
+    // Tier 2: Bitemporal validity check (`valid_until <= now`).
+    let now = chrono::Utc::now();
+    if expected_node.valid_until.is_some_and(|vu| vu <= now) {
+        return Ok(json!({
+            "tool": "causal_walk",
+            "action": "why_not",
+            "why_not_reason": vestige_core::causal::WhyNotReason::TemporallyInvalidAtT,
+            "obstruction_code": "TEMPORALLY_INVALID_AT_T",
+            "from_id": start_id,
+            "expected_id": expected_id,
+            "valid_until": expected_node.valid_until.map(|t| t.to_rfc3339()),
+            "detail": format!("Expected node `{expected_id}` expired before the query instant."),
         }));
     }
 
@@ -948,6 +910,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         return Ok(json!({
             "tool": "causal_walk",
             "action": "why_not",
+            "why_not_reason": vestige_core::causal::WhyNotReason::Reached,
             "obstruction_code": "ALREADY_REACHED",
             "from_id": start_id,
             "expected_id": expected_id,
@@ -957,11 +920,25 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         }));
     }
 
-    // Check if superseded by a newer record.
+    // Tier 3: Check if superseded or suppressed before edge obstructions.
     let superseder = edges
         .iter()
         .find(|e| e.link_type == "supersedes" && e.target_id == expected_id)
         .map(|e| e.source_id.clone());
+    let is_suppressed = expected_node.tags.iter().any(|t| t == "suppressed");
+    if superseder.is_some() || is_suppressed {
+        return Ok(json!({
+            "tool": "causal_walk",
+            "action": "why_not",
+            "why_not_reason": vestige_core::causal::WhyNotReason::SuppressedOrSuperseded,
+            "obstruction_code": if superseder.is_some() { "SUPERSEDED_NODE" } else { "SUPPRESSED_NODE" },
+            "from_id": start_id,
+            "expected_id": expected_id,
+            "superseded_by": superseder,
+            "suppressed": is_suppressed,
+            "detail": format!("Expected node `{expected_id}` is superseded or suppressed."),
+        }));
+    }
 
     // Try upstream-only unconstrained (no touched cap, depth up to 16).
     if let Some(diag_path) = unconstrained_diagnostic_path(&start_id, &expected_id, &edges, false) {
@@ -980,6 +957,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
             return Ok(json!({
                 "tool": "causal_walk",
                 "action": "why_not",
+                "why_not_reason": vestige_core::causal::WhyNotReason::DirectionReversedObstruction,
                 "obstruction_code": "TOUCHED_EDGE_CAP_OBSTRUCTION",
                 "from_id": start_id,
                 "expected_id": expected_id,
@@ -1001,6 +979,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
             return Ok(json!({
                 "tool": "causal_walk",
                 "action": "why_not",
+                "why_not_reason": vestige_core::causal::WhyNotReason::CutByRankCap,
                 "obstruction_code": "DEPTH_BOUND_OBSTRUCTION",
                 "from_id": start_id,
                 "expected_id": expected_id,
@@ -1024,6 +1003,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         return Ok(json!({
             "tool": "causal_walk",
             "action": "why_not",
+            "why_not_reason": vestige_core::causal::WhyNotReason::DirectionReversedObstruction,
             "obstruction_code": "DIRECTION_REVERSED_OBSTRUCTION",
             "from_id": start_id,
             "expected_id": expected_id,
@@ -1060,6 +1040,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
     Ok(json!({
         "tool": "causal_walk",
         "action": "why_not",
+        "why_not_reason": vestige_core::causal::WhyNotReason::DisconnectedComponent,
         "obstruction_code": "DISCONNECTED_COMPONENT",
         "from_id": start_id,
         "expected_id": expected_id,
@@ -1203,74 +1184,40 @@ impl Drop for WorktreeGuard {
     }
 }
 
-fn run_oracle(worktree: &Path, oracle_cmd: &str) -> Result<bool, String> {
-    let gate_verdict = crate::native_gate::evaluate_gate_request(vestige_core::GuardEvalRequest {
-        event: "PreToolUse".into(),
-        runtime: "vestige-mcp-ablate".into(),
-        tool_name: "Bash".into(),
-        command: Some(oracle_cmd.to_string()),
-        cwd: Some(worktree.display().to_string()),
-        authority: vestige_core::GuardAuthority::Agent,
-        ..Default::default()
-    });
-    if gate_verdict.decision != vestige_core::GuardDecision::Allow {
-        let rule = gate_verdict.rule_id.unwrap_or_else(|| "OPERATOR".into());
+fn run_oracle(
+    worktree: &Path,
+    oracle_argv: &[String],
+    per_run_timeout: std::time::Duration,
+    global_deadline: std::time::Instant,
+) -> Result<bool, String> {
+    let outcome = super::git_native::run_sandboxed_oracle(
+        worktree,
+        oracle_argv,
+        per_run_timeout,
+        global_deadline,
+    )?;
+    if outcome.timed_out {
         return Err(format!(
-            "oracle_cmd blocked by Operator gate ({rule}): {}",
-            gate_verdict.reason
+            "sandboxed oracle {:?} timed out after {}ms",
+            oracle_argv, outcome.elapsed_ms
         ));
     }
-    #[cfg(windows)]
-    let mut cmd = {
-        use std::os::windows::process::CommandExt;
-        let mut c = Command::new("cmd");
-        // Pass `/C <oracle_cmd>` verbatim so embedded quotes inside oracle_cmd
-        // are not backslash-escaped by Rust's Windows Command argument quoting.
-        c.raw_arg(format!("/C {oracle_cmd}"));
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = Command::new("sh");
-        c.args(["-c", oracle_cmd]);
-        c
-    };
-    cmd.current_dir(worktree)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to execute oracle_cmd '{oracle_cmd}': {e}"))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.success()),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    #[cfg(windows)]
-                    {
-                        let _ = Command::new("taskkill")
-                            .args(["/F", "/T", "/PID", &child.id().to_string()])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("oracle_cmd '{oracle_cmd}' timed out after 120s"));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(e) => return Err(format!("failed waiting on oracle_cmd '{oracle_cmd}': {e}")),
-        }
-    }
+    Ok(outcome.passed)
 }
 
-fn apply_reverse_patch(worktree: &Path, patch: &str) -> bool {
+/// Apply reverse patch purely in memory via byte-slice hunk rewriting first
+/// (zero `git apply` subprocess), falling back to `git apply -R` only if needed.
+fn apply_reverse_patch_hunk(worktree: &Path, hunk: &AblationHunk) -> bool {
+    let rel = super::git_native::unquote_git_c_path(&hunk.file);
+    let target = worktree.join(&rel);
+    if let Ok(content) = std::fs::read_to_string(&target)
+        && let Ok(parsed) = super::git_native::parse_unified_hunks(&hunk.patch)
+        && !parsed.is_empty()
+        && let Ok(reverted) = super::git_native::apply_hunks_in_memory(&content, &parsed, true)
+        && std::fs::write(&target, reverted).is_ok()
+    {
+        return true;
+    }
     let Ok(mut child) = Command::new("git")
         .arg("-C")
         .arg(worktree)
@@ -1283,7 +1230,7 @@ fn apply_reverse_patch(worktree: &Path, patch: &str) -> bool {
         return false;
     };
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(patch.as_bytes());
+        let _ = stdin.write_all(hunk.patch.as_bytes());
     }
     child.wait().is_ok_and(|s| s.success())
 }
@@ -1298,17 +1245,43 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
         .unwrap_or("HEAD")
         .trim()
         .to_string();
-    let oracle_cmd = raw
-        .get("oracle_cmd")
-        .or_else(|| raw.get("oracleCmd"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "causal_walk action='ablate' requires `oracle_cmd` (the deterministic test command that must fail on commit^ and pass on commit)"
-                .to_string()
-        })?
-        .to_string();
+    let oracle_argv: Vec<String> = if let Some(arr) = raw
+        .get("oracle_argv")
+        .or_else(|| raw.get("oracleArgv"))
+        .and_then(Value::as_array)
+    {
+        let parsed: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        if parsed.is_empty() {
+            return Err("oracle_argv must be a non-empty array of strings".to_string());
+        }
+        parsed
+    } else {
+        let oracle_cmd = raw
+            .get("oracle_cmd")
+            .or_else(|| raw.get("oracleCmd"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "causal_walk action='ablate' requires `oracle_argv` or `oracle_cmd` (direct executable + arguments, no shell metacharacters)"
+                    .to_string()
+            })?;
+        super::git_native::parse_oracle_argv(oracle_cmd)?
+    };
+    let oracle_cmd = oracle_argv.join(" ");
+    let per_run_timeout_secs = raw
+        .get("timeout_secs")
+        .or_else(|| raw.get("timeoutSecs"))
+        .and_then(Value::as_u64)
+        .unwrap_or(super::git_native::DEFAULT_ORACLE_TIMEOUT_SECS)
+        .clamp(1, super::git_native::MAX_ORACLE_TIMEOUT_SECS);
+    let per_run_timeout = std::time::Duration::from_secs(per_run_timeout_secs);
+    let global_deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(super::git_native::GLOBAL_ABLATE_BUDGET_SECS);
     let max_hunks = raw
         .get("max_hunks")
         .or_else(|| raw.get("maxHunks"))
@@ -1358,7 +1331,7 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
         let guard = WorktreeGuard::create(&repo, &parent_sha)?;
 
         // Step 1: Tautology / Self-Confirming Test Proof (oracle MUST FAIL on parent commit!).
-        let parent_passes = run_oracle(&guard.worktree, &oracle_cmd)?;
+        let parent_passes = run_oracle(&guard.worktree, &oracle_argv, per_run_timeout, global_deadline)?;
         if parent_passes {
             return Ok(json!({
                 "tool": "causal_walk",
@@ -1374,7 +1347,7 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
 
         // Step 2: Target commit MUST PASS oracle_cmd.
         git_stdout(&guard.worktree, &["checkout", "--quiet", "--force", &target_sha])?;
-        let target_passes = run_oracle(&guard.worktree, &oracle_cmd)?;
+        let target_passes = run_oracle(&guard.worktree, &oracle_argv, per_run_timeout, global_deadline)?;
         if !target_passes {
             return Ok(json!({
                 "tool": "causal_walk",
@@ -1420,11 +1393,12 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
         for hunk in &tested_hunks {
             let _ = git_stdout(&guard.worktree, &["checkout", "--quiet", "--force", &target_sha]);
             let _ = git_stdout(&guard.worktree, &["clean", "-fdq"]);
-            if !apply_reverse_patch(&guard.worktree, &hunk.patch) {
+            if !apply_reverse_patch_hunk(&guard.worktree, hunk) {
                 coupled.push(hunk);
                 continue;
             }
-            let still_passes = run_oracle(&guard.worktree, &oracle_cmd)?;
+            let still_passes =
+                run_oracle(&guard.worktree, &oracle_argv, per_run_timeout, global_deadline)?;
             if still_passes {
                 superstitious.push(*hunk);
             } else {
@@ -1440,9 +1414,10 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
             let _ = git_stdout(&guard.worktree, &["clean", "-fdq"]);
             let all_applied = superstitious
                 .iter()
-                .all(|h| apply_reverse_patch(&guard.worktree, &h.patch));
+                .all(|h| apply_reverse_patch_hunk(&guard.worktree, h));
             if all_applied {
-                let joint_passes = run_oracle(&guard.worktree, &oracle_cmd)?;
+                let joint_passes =
+                    run_oracle(&guard.worktree, &oracle_argv, per_run_timeout, global_deadline)?;
                 (joint_passes, !joint_passes)
             } else {
                 (false, true)

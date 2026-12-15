@@ -517,7 +517,7 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                         s.ledger.completed_tools.remove(0);
                     }
                 }
-                if is_causal_walk_only(inp) && !mcp_has_error {
+                if is_causal_walk_fence(inp) && !mcp_has_error {
                     record_fenced_files(&mut s.ledger.fenced_files, inp);
                 }
                 if pairing::is_shell(&inp.tool)
@@ -679,6 +679,7 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                     );
                 }
             }
+            emit_reflex_post_tool_telemetry(g, inp, storage.data_dir(), false);
         }
         "PostToolUseFailure" => {
             let spiral_eligible = spiral_counts_failure(inp);
@@ -756,6 +757,7 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
             if pairing::is_shell(&inp.tool) {
                 super::lease::release_mutex_for_session(storage.data_dir(), &inp.session);
             }
+            emit_reflex_post_tool_telemetry(g, inp, storage.data_dir(), true);
         }
         "PostModelSwitch" => {
             lines.extend(crate::cognitive_kernel::anchor_watch_lines(
@@ -860,11 +862,22 @@ pub(super) fn decide(
         }
     }
     if inp.no_enforce {
+        if inp.event == "PreToolUse"
+            && (is_edit_tool(&inp.tool) || pairing::is_shell(&inp.tool))
+        {
+            let pre_t0 = Instant::now();
+            pre_tool_security_gates(g, inp, storage, &mut d);
+            emit_reflex_pre_tool_telemetry(inp, storage.data_dir(), &d, pre_t0.elapsed());
+        }
         return d;
     }
     match inp.event.as_str() {
         "Stop" | "SubagentStop" => stop_decision(g, inp, storage, &mut d),
-        "PreToolUse" => pre_tool_decision(g, inp, storage, &mut d),
+        "PreToolUse" => {
+            let pre_t0 = Instant::now();
+            pre_tool_decision(g, inp, storage, &mut d);
+            emit_reflex_pre_tool_telemetry(inp, storage.data_dir(), &d, pre_t0.elapsed());
+        }
         "PermissionRequest" => permit_decision(g, inp, &mut d),
         "PermissionDenied" => permission_denied_decision(g, inp, &mut d),
         "PreModelSwitch" => model_decision(g, inp, &mut d),
@@ -883,6 +896,194 @@ pub(super) fn decide(
         });
     }
     d
+}
+
+
+fn extract_reflex_rule_tag(reason: &str) -> &str {
+    if let Some(open) = reason.find('[')
+        && let Some(rel_close) = reason.get(open + 1..).and_then(|s| s.find(']'))
+        && let Some(inner) = reason.get(open + 1..open + 1 + rel_close)
+    {
+        let token = inner.split_whitespace().next().unwrap_or(inner).trim();
+        if !token.is_empty() {
+            return token;
+        }
+    }
+    if reason.contains("Operator already stopped") {
+        return "OP-REPEAT-STOP";
+    }
+    if reason.contains("SubagentPassport") {
+        return "PASSPORT-CAP";
+    }
+    if reason.contains("Execution Lease") || reason.contains("spin-loop") {
+        return "EXEC-LEASE";
+    }
+    if reason.contains("Anti-Spiral") {
+        return "ANTI-SPIRAL";
+    }
+    "REFLEX-GATE"
+}
+
+fn emit_reflex_pre_tool_telemetry(
+    inp: &Input,
+    data_dir: &Path,
+    d: &HostDecision,
+    elapsed: std::time::Duration,
+) {
+    let denied =
+        d.permission_decision.as_deref() == Some("deny") || d.block_reason.is_some() || d.halt_loop;
+    let mut pre = crate::dashboard::state::zeroed_pre_tool_use_payload();
+    pre.runtime_id = vestige_telemetry::RuntimeKind::from_label(&inp.host) as u8;
+    pre.verdict = if denied {
+        vestige_telemetry::GateVerdict::Block as u8
+    } else {
+        vestige_telemetry::GateVerdict::Pass as u8
+    };
+    let reason = d
+        .permission_reason
+        .as_deref()
+        .or(d.block_reason.as_deref())
+        .or(d.stop_reason.as_deref())
+        .unwrap_or("");
+    pre.block_reason = if denied {
+        let rl = reason.to_ascii_lowercase();
+        if rl.contains("spiral") || rl.contains("spin-loop") || rl.contains("loop") {
+            vestige_telemetry::BlockReason::LophatBeta1Loop as u8
+        } else {
+            vestige_telemetry::BlockReason::VestigeRules as u8
+        }
+    } else {
+        vestige_telemetry::BlockReason::None as u8
+    };
+    let tlen = vestige_telemetry::copy_truncated_utf8(inp.tool.as_bytes(), &mut pre.tool_label);
+    pre.tool_label_len = u8::try_from(tlen).unwrap_or(32);
+    pre.latency_us = u32::try_from(elapsed.as_nanos().div_ceil(1_000)).unwrap_or(u32::MAX);
+    pre.tool_name_hash = vestige_telemetry::fnv1a_64(inp.tool.as_bytes());
+    let target = if !inp.command.is_empty() {
+        inp.command.as_str()
+    } else if !inp.file.is_empty() {
+        inp.file.as_str()
+    } else {
+        reason
+    };
+    pre.target_resource_id = if target.is_empty() {
+        0
+    } else {
+        vestige_telemetry::fnv1a_64(target.as_bytes())
+    };
+    pre.session_hash = if inp.session.is_empty() {
+        0
+    } else {
+        vestige_telemetry::fnv1a_64(inp.session.as_bytes())
+    };
+    if denied {
+        pre.set_rule_id(extract_reflex_rule_tag(reason));
+    }
+    pre.set_target_preview(target.as_bytes());
+    let frame = vestige_telemetry::TelemetryFrame::from_pre_tool_use(
+        0,
+        crate::dashboard::state::AppState::now_us(),
+        &pre,
+    );
+    crate::dashboard::state::emit_udp_telemetry_nonblocking(data_dir, &frame);
+}
+
+fn emit_reflex_post_tool_telemetry(
+    g: &mut Global,
+    inp: &Input,
+    data_dir: &Path,
+    is_failure_event: bool,
+) {
+    let mut post = crate::dashboard::state::zeroed_post_tool_use_payload();
+    post.runtime_id = vestige_telemetry::RuntimeKind::from_label(&inp.host) as u8;
+    let mcp_has_error = inp.tool_response.get("error").is_some()
+        || inp.tool_response.get("isError").and_then(Value::as_bool) == Some(true);
+    let reported_code = inp
+        .tool_response
+        .get("exitCode")
+        .or_else(|| inp.tool_response.get("exit_code"))
+        .and_then(Value::as_i64);
+    post.exit_code = if let Some(code) = reported_code {
+        i32::try_from(code).unwrap_or(1)
+    } else {
+        i32::from(is_failure_event || mcp_has_error || !inp.error.is_empty())
+    };
+    post.tool_name_hash = vestige_telemetry::fnv1a_64(inp.tool.as_bytes());
+    let target = if !inp.file.is_empty() {
+        inp.file.as_str()
+    } else if !inp.command.is_empty() {
+        inp.command.as_str()
+    } else {
+        ""
+    };
+    post.target_resource_id = if target.is_empty() {
+        0
+    } else {
+        vestige_telemetry::fnv1a_64(target.as_bytes())
+    };
+    let mut touched_hashes: Vec<u64> = Vec::with_capacity(4);
+    if !inp.file.is_empty() {
+        touched_hashes.push(vestige_telemetry::fnv1a_64(inp.file.as_bytes()));
+    }
+    if let Some(nid) = inp
+        .tool_response
+        .get("nodeId")
+        .and_then(Value::as_str)
+        .filter(|id| is_memory_id(id))
+    {
+        let h = vestige_telemetry::fnv1a_64(nid.as_bytes());
+        if !touched_hashes.contains(&h) && touched_hashes.len() < 4 {
+            touched_hashes.push(h);
+        }
+    }
+    if let Some(s) = g.sessions.get(&inp.session) {
+        for ed in s.ledger.edited.iter().rev() {
+            if touched_hashes.len() >= 4 {
+                break;
+            }
+            let h = vestige_telemetry::fnv1a_64(ed.as_bytes());
+            if !touched_hashes.contains(&h) {
+                touched_hashes.push(h);
+            }
+        }
+    }
+    for (idx, &h) in touched_hashes.iter().take(4).enumerate() {
+        if let Some(slot) = post.touched_node_ids.get_mut(idx) {
+            *slot = h;
+        }
+    }
+    post.touched_count = u8::try_from(touched_hashes.len().min(4)).unwrap_or(0);
+    post.session_hash = if inp.session.is_empty() {
+        0
+    } else {
+        vestige_telemetry::fnv1a_64(inp.session.as_bytes())
+    };
+    let tlen = vestige_telemetry::copy_truncated_utf8(inp.tool.as_bytes(), &mut post.tool_label);
+    post.tool_label_len = u8::try_from(tlen).unwrap_or(32);
+
+    let preview_src = if !inp.stdout.is_empty() {
+        inp.stdout.as_str()
+    } else if !inp.stderr.is_empty() {
+        inp.stderr.as_str()
+    } else if !inp.error_raw.is_empty() {
+        inp.error_raw.as_str()
+    } else if !inp.error.is_empty() {
+        inp.error.as_str()
+    } else {
+        target
+    };
+    let slen = vestige_telemetry::copy_truncated_utf8(
+        preview_src.as_bytes(),
+        &mut post.stdout_diff_slice,
+    );
+    post.slice_len = u16::try_from(slen).unwrap_or(128);
+
+    let frame = vestige_telemetry::TelemetryFrame::from_post_tool_use(
+        0,
+        crate::dashboard::state::AppState::now_us(),
+        &post,
+    );
+    crate::dashboard::state::emit_udp_telemetry_nonblocking(data_dir, &frame);
 }
 
 fn note_intentions(g: &mut Global, inp: &Input) {
@@ -1790,13 +1991,143 @@ fn stop_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut Ho
     d.block_reason = reason;
 }
 
-fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut HostDecision) {
-    // Owner Execution Lease & instant mid-session HALT gate (highest priority).
+fn pre_tool_security_gates(
+    g: &mut Global,
+    inp: &Input,
+    storage: &Arc<Storage>,
+    d: &mut HostDecision,
+) -> bool {
     if let Some(reason) = g.session(&inp.session).ledger.pending_steer_halt.take() {
         d.permission_decision = Some("deny".into());
         d.permission_reason = Some(reason.clone());
         d.halt_loop = true;
         d.stop_reason = Some(reason);
+        return true;
+    }
+    let is_shell = pairing::is_shell(&inp.tool);
+    let (shell_write_targets, shell_has_dynamic_write) = if is_shell {
+        super::shell_ast::extract_write_targets(&inp.command)
+    } else {
+        (Vec::new(), false)
+    };
+    let current_fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
+    let (tool_calls_this_turn, last_fail_key, consecutive_same_fail) = {
+        let s = g.session(&inp.session);
+        (
+            s.ledger.tool_calls_this_turn,
+            s.ledger.last_fail_key.clone(),
+            s.ledger.consecutive_same_fail,
+        )
+    };
+    let verdict = super::lease::check_pre_tool(&super::lease::PreToolCheck {
+        data_dir: storage.data_dir(),
+        session: &inp.session,
+        is_edit: is_edit_tool(&inp.tool),
+        is_shell,
+        file: &inp.file,
+        extra_files: &shell_write_targets,
+        has_dynamic_write: shell_has_dynamic_write,
+        command: &inp.command,
+        tool_calls_this_turn,
+        last_fail_key: &last_fail_key,
+        consecutive_same_fail,
+        current_fail_key: &current_fail_key,
+    });
+    if let Some(reason) = verdict.deny_reason {
+        d.permission_decision = Some("deny".into());
+        d.permission_reason = Some(reason.clone());
+        if verdict.halt_loop {
+            d.halt_loop = true;
+            d.stop_reason = Some(reason);
+        }
+        return true;
+    }
+    // Cryptographic SubagentPassport capability gate: enforced BEFORE any tool executes.
+    let env_pass_tok = std::env::var(vestige_hook::passport::PASSPORT_ENV_VAR)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let inp_pass_tok = inp
+        .tool_input
+        .get("vestige_passport")
+        .or_else(|| inp.tool_input.get("passport"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or(env_pass_tok);
+    let require_passport = std::env::var("VESTIGE_REQUIRE_PASSPORT").ok().as_deref() == Some("1");
+    if !inp.agent.is_empty() || inp_pass_tok.is_some() || require_passport {
+        if is_shell && shell_has_dynamic_write {
+            d.permission_decision = Some("deny".into());
+            d.permission_reason = Some(
+                "Vestige SubagentPassport [DYNAMIC-WRITE-DENY]: dynamic or unparseable shell write target is refused under SubagentPassport.".into(),
+            );
+            return true;
+        }
+        let all_candidates = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+        let primary_target = (!inp.file.is_empty())
+            .then_some(inp.file.as_str())
+            .or_else(|| all_candidates.first().map(String::as_str))
+            .or_else(|| shell_write_targets.first().map(String::as_str));
+        let mut extra_targets: Vec<String> = all_candidates
+            .iter()
+            .filter(|p| Some(p.as_str()) != primary_target)
+            .cloned()
+            .collect();
+        for st in &shell_write_targets {
+            if Some(st.as_str()) != primary_target
+                && !extra_targets.iter().any(|existing| existing == st)
+            {
+                extra_targets.push(st.clone());
+            }
+        }
+        let cwd_opt = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+        let ns = inp
+            .tool_input
+            .get("scope")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let pre_mem_mut = {
+            let leaf = tool_leaf(&inp.tool);
+            let act = inp
+                .tool_input
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("save");
+            (leaf == "remember"
+                && (act.is_empty()
+                    || act.eq_ignore_ascii_case("save")
+                    || act.eq_ignore_ascii_case("backfill")))
+                || (leaf == "curate" && !matches!(act, "list" | "get" | "status" | "inspect"))
+        };
+        let is_mutation = is_edit_tool(&inp.tool) || pre_mem_mut || is_memory_write(inp) || is_shell;
+        if let Err(deny_reason) = crate::cognitive_kernel::verify_subagent_tool_ext(
+            storage.as_ref(),
+            &inp.session,
+            &inp.agent,
+            inp_pass_tok.as_deref(),
+            tool_leaf(&inp.tool),
+            primary_target,
+            &extra_targets,
+            cwd_opt,
+            ns,
+            is_mutation,
+        ) {
+            d.permission_decision = Some("deny".into());
+            d.permission_reason = Some(deny_reason);
+            return true;
+        }
+    }
+    if is_shell && let Some(bypass_reason) = detect_shell_control_or_git_bypass(&inp.command) {
+        d.permission_decision = Some("deny".into());
+        d.permission_reason = Some(bypass_reason);
+        return true;
+    }
+    false
+}
+
+fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut HostDecision) {
+    // Owner Execution Lease, instant mid-session HALT, SubagentPassport, and control-plane gates.
+    if pre_tool_security_gates(g, inp, storage, d) {
         return;
     }
     // Hard Deny: repeating an exact command that Operator already stopped while the stop remains open and unpermitted.
@@ -1836,99 +2167,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             return;
         }
     }
-    let current_fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
-    let (tool_calls_this_turn, last_fail_key, consecutive_same_fail) = {
-        let s = g.session(&inp.session);
-        (
-            s.ledger.tool_calls_this_turn,
-            s.ledger.last_fail_key.clone(),
-            s.ledger.consecutive_same_fail,
-        )
-    };
-    let verdict = super::lease::check_pre_tool(&super::lease::PreToolCheck {
-        data_dir: storage.data_dir(),
-        session: &inp.session,
-        is_edit: is_edit_tool(&inp.tool),
-        is_shell: pairing::is_shell(&inp.tool),
-        file: &inp.file,
-        command: &inp.command,
-        tool_calls_this_turn,
-        last_fail_key: &last_fail_key,
-        consecutive_same_fail,
-        current_fail_key: &current_fail_key,
-    });
-    if let Some(reason) = verdict.deny_reason {
-        d.permission_decision = Some("deny".into());
-        d.permission_reason = Some(reason.clone());
-        if verdict.halt_loop {
-            d.halt_loop = true;
-            d.stop_reason = Some(reason);
-        }
-        return;
-    }
-    // Cryptographic SubagentPassport capability gate: enforced BEFORE any tool executes across all touched paths.
-    let env_pass_tok = std::env::var(vestige_hook::passport::PASSPORT_ENV_VAR)
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let inp_pass_tok = inp
-        .tool_input
-        .get("vestige_passport")
-        .or_else(|| inp.tool_input.get("passport"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .or(env_pass_tok);
-    let require_passport = std::env::var("VESTIGE_REQUIRE_PASSPORT").ok().as_deref() == Some("1");
-    if !inp.agent.is_empty() || inp_pass_tok.is_some() || require_passport {
-        let all_candidates = extract_all_candidate_paths(&inp.file, &inp.tool_input);
-        let primary_target = (!inp.file.is_empty())
-            .then_some(inp.file.as_str())
-            .or_else(|| all_candidates.first().map(String::as_str));
-        let extra_targets: Vec<String> = all_candidates
-            .iter()
-            .filter(|p| Some(p.as_str()) != primary_target)
-            .cloned()
-            .collect();
-        let cwd_opt = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
-        let ns = inp
-            .tool_input
-            .get("scope")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let pre_mem_mut = {
-            let leaf = tool_leaf(&inp.tool);
-            let act = inp
-                .tool_input
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("save");
-            (leaf == "remember"
-                && (act.is_empty()
-                    || act.eq_ignore_ascii_case("save")
-                    || act.eq_ignore_ascii_case("backfill")))
-                || (leaf == "curate" && !matches!(act, "list" | "get" | "status" | "inspect"))
-        };
-        let is_mutation = is_edit_tool(&inp.tool)
-            || pre_mem_mut
-            || is_memory_write(inp)
-            || pairing::is_shell(&inp.tool);
-        if let Err(deny_reason) = crate::cognitive_kernel::verify_subagent_tool_ext(
-            storage.as_ref(),
-            &inp.session,
-            &inp.agent,
-            inp_pass_tok.as_deref(),
-            tool_leaf(&inp.tool),
-            primary_target,
-            &extra_targets,
-            cwd_opt,
-            ns,
-            is_mutation,
-        ) {
-            d.permission_decision = Some("deny".into());
-            d.permission_reason = Some(deny_reason);
-            return;
-        }
-    }
+    // Lease & SubagentPassport gates already ran in `pre_tool_security_gates`.
     if !inp.no_enforce {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
         let snap = load_effective_rules_snapshot(storage.data_dir());
@@ -1986,14 +2225,11 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             }
         }
     }
-    if !inp.no_enforce
-        && pairing::is_shell(&inp.tool)
-        && let Some(bypass_reason) = detect_shell_control_or_git_bypass(&inp.command)
-    {
-        d.permission_decision = Some("deny".into());
-        d.permission_reason = Some(bypass_reason);
-        return;
-    }
+    let shell_static_targets = if pairing::is_shell(&inp.tool) {
+        super::shell_ast::extract_write_targets(&inp.command).0
+    } else {
+        Vec::new()
+    };
     if pairing::is_shell(&inp.tool)
         && (is_git_commit(&inp.command) || is_git_history_write(&inp.command))
     {
@@ -2011,8 +2247,13 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     // Hard Pre-Edit Gate + Organ 2 (Matzinger Danger Co-Stimulation): block editing files with active
     // Chesterton's Fence, Labile drifted anchors, or co-stimulated conflict/danger tissue signals
     // strictly until `causal_walk` has inspected them (recall alone never unlocks a fence).
-    if !inp.no_enforce && is_edit_tool(&inp.tool) {
-        let candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+    if !inp.no_enforce && (is_edit_tool(&inp.tool) || !shell_static_targets.is_empty()) {
+        let mut candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+        for st in shell_static_targets {
+            if !candidate_paths.iter().any(|p| p == &st) {
+                candidate_paths.push(st);
+            }
+        }
         let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
         let has_open_danger = g.sessions.get(&inp.session).is_some_and(|s| {
             !s.ledger.unpaired.is_empty()
@@ -2070,18 +2311,20 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     return;
                 }
             }
-            let new_write_text = extract_write_payload_text(&inp.tool_input);
-            let old_write_text = extract_old_payload_text(&inp.tool_input);
-            if let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
-                storage.as_ref(),
-                &norm_file,
-                &candidate,
-                old_write_text.as_deref(),
-                new_write_text.as_deref(),
-            ) {
-                d.permission_decision = Some("deny".into());
-                d.permission_reason = Some(rejected_deny);
-                return;
+            if is_edit_tool(&inp.tool) {
+                let new_write_text = extract_write_payload_text(&inp.tool_input);
+                let old_write_text = extract_old_payload_text(&inp.tool_input);
+                if let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
+                    storage.as_ref(),
+                    &norm_file,
+                    &candidate,
+                    old_write_text.as_deref(),
+                    new_write_text.as_deref(),
+                ) {
+                    d.permission_decision = Some("deny".into());
+                    d.permission_reason = Some(rejected_deny);
+                    return;
+                }
             }
         }
     }
@@ -2099,8 +2342,12 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         ));
         return;
     }
-    // Mid-Conversation Anti-Spiral Interrupt (Level 1: recall/causal_walk -> Level 2: search_web/invoke_subagent).
-    if let Some(deny_reason) = anti_spiral_pre_tool_check(g, inp, &current_fail_key) {
+    if !inp.no_enforce
+        && let Some(deny_reason) = {
+            let current_fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
+            anti_spiral_pre_tool_check(g, inp, &current_fail_key)
+        }
+    {
         d.permission_decision = Some("deny".into());
         d.permission_reason = Some(deny_reason);
         return;
@@ -2126,7 +2373,6 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     }
     if rewritten {
         d.updated_input = Some(current_input);
-        d.permission_decision = Some("allow".into());
         if !notes.is_empty() {
             d.permission_reason = Some(notes.join(" "));
         }
@@ -3772,167 +4018,11 @@ fn extract_remember_covered_files(tool_input: &Value, cwd: &str) -> Vec<String> 
 }
 
 fn is_git_history_write(command: &str) -> bool {
-    let flat = command.replace("&&", "\n").replace("||", "\n");
-    for part in flat.split([';', '\n']) {
-        let words: Vec<&str> = part
-            .split_whitespace()
-            .skip_while(|w| w.contains('=') && !w.starts_with('-'))
-            .collect();
-        if words.first().copied() != Some("git") {
-            continue;
-        }
-        let mut i = 1;
-        while let Some(&w) = words.get(i) {
-            if matches!(w, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
-                i += 2;
-                continue;
-            }
-            if w.starts_with('-') {
-                i += 1;
-                continue;
-            }
-            if matches!(
-                w,
-                "commit" | "commit-tree" | "cherry-pick" | "am" | "revert" | "merge"
-            ) {
-                return true;
-            }
-            break;
-        }
-    }
-    false
+    super::shell_ast::is_git_history_write_ast(command)
 }
 
 fn detect_shell_control_or_git_bypass(command: &str) -> Option<String> {
-    let stripped: String = command
-        .lines()
-        .map(|l| match l.find('#') {
-            Some(0) => "",
-            Some(idx)
-                if l.as_bytes()
-                    .get(idx.wrapping_sub(1))
-                    .is_some_and(u8::is_ascii_whitespace) =>
-            {
-                &l[..idx]
-            }
-            _ => l,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let lower = stripped.to_ascii_lowercase();
-    if lower.contains(".serve.control") || lower.contains("vestige-attach/1") {
-        return Some(
-            "Vestige Security Gate [OP-CONTROL-PLANE]: Direct shell access to `.serve.control` or control-plane IPC handshakes is forbidden."
-                .to_string(),
-        );
-    }
-    let flat = stripped.replace("&&", "\n").replace("||", "\n");
-    for part in flat.split([';', '\n', '|']) {
-        let raw_tokens: Vec<&str> = part.split_whitespace().collect();
-        if raw_tokens.is_empty() {
-            continue;
-        }
-        let has_vestige_bin_override = raw_tokens.iter().any(|t| {
-            let tl = t
-                .trim_matches(|c| c == '"' || c == '\'')
-                .to_ascii_lowercase();
-            tl.starts_with("vestige_bin=")
-                || tl.starts_with("git_config_parameters=")
-                || tl.starts_with("git_config_count=")
-        });
-        let words: Vec<&str> = raw_tokens
-            .iter()
-            .copied()
-            .skip_while(|w| w.contains('=') && !w.starts_with('-'))
-            .collect();
-        let Some(&first) = words.first() else {
-            continue;
-        };
-        let exe = first
-            .trim_matches(|c| c == '"' || c == '\'')
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(first)
-            .trim_end_matches(".exe")
-            .to_ascii_lowercase();
-        if matches!(exe.as_str(), "vestige-mcp" | "vestige")
-            && words
-                .iter()
-                .any(|w| w.trim_matches(|c| c == '"' || c == '\'') == "--control-plane")
-        {
-            return Some(
-                "Vestige Security Gate [OP-CONTROL-PLANE]: Agent shell invocation of `--control-plane` is forbidden."
-                    .to_string(),
-            );
-        }
-        if exe == "git" {
-            if has_vestige_bin_override {
-                return Some(
-                    "Vestige Security Gate [OP-GIT-BYPASS]: Overriding `VESTIGE_BIN` or `GIT_CONFIG_*` on git commands is forbidden."
-                        .to_string(),
-                );
-            }
-            let mut subcmd = "";
-            let mut idx = 1;
-            while let Some(&w) = words.get(idx) {
-                let clean = w.trim_matches(|c| c == '"' || c == '\'');
-                let cl = clean.to_ascii_lowercase();
-                if cl.contains("core.hookspath") {
-                    return Some(
-                        "Vestige Security Gate [OP-GIT-BYPASS]: Overriding `core.hooksPath` to bypass Vestige git hooks is forbidden."
-                            .to_string(),
-                    );
-                }
-                if matches!(
-                    clean,
-                    "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
-                ) {
-                    if let Some(&next_val) = words.get(idx + 1)
-                        && next_val.to_ascii_lowercase().contains("core.hookspath")
-                    {
-                        return Some(
-                            "Vestige Security Gate [OP-GIT-BYPASS]: Overriding `core.hooksPath` to bypass Vestige git hooks is forbidden."
-                                .to_string(),
-                        );
-                    }
-                    idx += 2;
-                    continue;
-                }
-                if clean.starts_with('-') {
-                    idx += 1;
-                    continue;
-                }
-                subcmd = clean;
-                idx += 1;
-                break;
-            }
-            if subcmd.eq_ignore_ascii_case("commit-tree") {
-                return Some(
-                    "Vestige Security Gate [OP-GIT-BYPASS]: Plumbing `git commit-tree` bypasses commit-msg and pre-commit provenance hooks; use `git commit`."
-                        .to_string(),
-                );
-            }
-            if matches!(
-                subcmd.to_ascii_lowercase().as_str(),
-                "commit" | "merge" | "cherry-pick" | "push" | "am"
-            ) {
-                for &arg in words.get(idx..).unwrap_or(&[]) {
-                    let ca = arg.trim_matches(|c| c == '"' || c == '\'');
-                    if ca == "--" {
-                        break;
-                    }
-                    if ca == "--no-verify" || (subcmd.eq_ignore_ascii_case("commit") && ca == "-n")
-                    {
-                        return Some(
-                            "Vestige Security Gate [OP-GIT-BYPASS]: `--no-verify` / `-n` is forbidden on git commands."
-                                .to_string(),
-                        );
-                    }
-                }
-            }
-        }
-    }
-    None
+    super::shell_ast::detect_git_or_control_bypass_ast(command)
 }
 fn receipt_present(v: &Value) -> bool {
     if v.get("nodeId")
@@ -3962,8 +4052,14 @@ fn is_prove(inp: &Input) -> bool {
     (leaf == "causal_walk" || leaf == "prove") && action == "prove"
 }
 
-fn is_causal_walk_only(inp: &Input) -> bool {
-    matches!(tool_leaf(&inp.tool), "causal_walk" | "prove")
+fn is_causal_walk_fence(inp: &Input) -> bool {
+    if tool_leaf(&inp.tool) != "causal_walk" {
+        return false;
+    }
+    inp.tool_input
+        .get("action")
+        .and_then(Value::as_str)
+        .is_some_and(|a| a.eq_ignore_ascii_case("fence"))
 }
 
 fn is_recall_or_walk(inp: &Input) -> bool {
@@ -4052,9 +4148,7 @@ fn extract_cli_binary(command: &str) -> Option<String> {
 }
 
 fn is_cli_help_command(command: &str) -> bool {
-    let stripped = command.split('#').next().unwrap_or(command);
-    let lower = stripped.to_ascii_lowercase();
-    lower.contains(" --help") || lower.contains(" -h") || lower.trim_end().ends_with(" help")
+    super::shell_ast::is_pure_cli_help_ast(command)
 }
 
 fn is_invalid_cli_flag_error(stderr: &str, err: &str) -> bool {
@@ -4515,32 +4609,7 @@ fn tool_leaf(tool: &str) -> &str {
 }
 
 fn is_git_commit(command: &str) -> bool {
-    let flat = command.replace("&&", "\n").replace("||", "\n");
-    for part in flat.split([';', '\n']) {
-        let words: Vec<&str> = part
-            .split_whitespace()
-            .skip_while(|w| w.contains('=') && !w.starts_with('-'))
-            .collect();
-        if words.first().copied() != Some("git") {
-            continue;
-        }
-        let mut i = 1;
-        while let Some(&w) = words.get(i) {
-            if matches!(w, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
-                i += 2;
-                continue;
-            }
-            if w.starts_with('-') {
-                i += 1;
-                continue;
-            }
-            if w == "commit" {
-                return true;
-            }
-            break;
-        }
-    }
-    false
+    super::shell_ast::is_git_commit_ast(command)
 }
 
 fn normalize_command(command: &str) -> String {

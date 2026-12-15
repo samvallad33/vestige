@@ -817,15 +817,25 @@ fn handle_resolution_payload(
             indexed_nodes.truncate(l);
         }
         let active_ids: Vec<String> = indexed_nodes.iter().map(|(_, id, _)| id.clone()).collect();
-        let nodes: Vec<Value> = indexed_nodes
+        let raw_nodes: Vec<KnowledgeNode> = indexed_nodes.into_iter().map(|(_, _, n)| n).collect();
+        let tier = super::wire_codec::DetailTier::parse(opts.detail_level);
+        let compact = super::wire_codec::build_compact_recall_packet(
+            &raw_nodes,
+            tier,
+            None,
+            &std::collections::BTreeSet::new(),
+        );
+        let nodes: Vec<Value> = raw_nodes
             .into_iter()
-            .map(|(_, _, n)| node_payload_with_detail(&n, detail_level))
+            .map(|n| node_payload_with_detail(&n, detail_level))
             .collect();
         let neighbors = one_hop_neighbors(storage, &active_ids, detail_level, scope);
         let mut out = serde_json::json!({
             "handle": handle,
             "kind": resolution.kind.as_str(),
             "exact": resolution.exact,
+            "etag": compact.etag,
+            "toon": compact.toon,
             "nodes": nodes,
             "neighbors": neighbors,
         });

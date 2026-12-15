@@ -109,10 +109,6 @@ pub fn detect_lesson<S: std::hash::BuildHasher>(
     })
 }
 
-/// Recorded cause → effect edges. `touched` and `anchored_to` point at
-/// files, not causes. Projections and supersession are not causal either.
-const CAUSAL_EDGE_TYPES: &[&str] = &["closed_by", "corrects", "derived_from", "evidence_of"];
-
 /// Hop cap for the backward walk. The failure is depth 0.
 const CAUSAL_WALK_MAX_DEPTH: u32 = 8;
 
@@ -133,7 +129,8 @@ struct WalkHit {
 }
 
 fn is_causal_edge(link_type: &str) -> bool {
-    CAUSAL_EDGE_TYPES.contains(&link_type)
+    vestige_core::causal::edge_rule(link_type)
+        .is_some_and(|rule| rule.is_causal && !rule.consumes_touch_budget)
 }
 
 /// A node recorded before the failure. Equal timestamps break on id, which
@@ -194,16 +191,13 @@ fn walk_recorded_causes(
                 if edge.source_id == edge.target_id || !is_causal_edge(&edge.link_type) {
                     return None;
                 }
-                let next = match edge.link_type.as_str() {
-                    "derived_from" | "corrects" if edge.source_id == frame.id => {
-                        edge.target_id.clone()
-                    }
-                    "corrects" if edge.target_id == frame.id => edge.source_id.clone(),
-                    "closed_by" | "evidence_of" if edge.target_id == frame.id => {
-                        edge.source_id.clone()
-                    }
-                    _ => return None,
-                };
+                let next = vestige_core::causal::upstream_end(
+                    &edge.link_type,
+                    &edge.source_id,
+                    &edge.target_id,
+                    &frame.id,
+                )?
+                .to_string();
                 Some((next, edge))
             })
             .collect();
@@ -237,8 +231,17 @@ fn walk_recorded_causes(
             // failure may be a revert whose target is the older commit.
             let id = node.id.clone();
             if is_earlier(&node, failure) {
+                // Bitemporal pre-failure FSRS retrievability at `failure.created_at`
+                // via `vestige_core::causal::retrievability_at_ms_q16`, so post-failure
+                // reviews never mask lessons that were forgotten when the failure happened.
+                let ret_q16 = vestige_core::causal::retrievability_at_ms_q16(
+                    node.stability,
+                    node.last_accessed.timestamp_millis(),
+                    failure.created_at.timestamp_millis(),
+                );
+                let retention = f64::from(ret_q16) / 65_536.0;
                 hits.push(WalkHit {
-                    retention: node.retrieval_strength,
+                    retention,
                     node,
                     path: path.clone(),
                 });

@@ -181,14 +181,22 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 
         let mut seen = std::collections::HashSet::new();
         let mut pairs = Vec::new();
+        let mut supersessions = Vec::new();
         for edge in edges {
-            if pairs.len() >= max_pairs {
+            if pairs.len() + supersessions.len() >= max_pairs {
                 break;
             }
-            if retired.contains(&edge.source_id) || retired.contains(&edge.target_id) {
+            if !tf.contains(&edge.source_id) && !tf.contains(&edge.target_id) {
                 continue;
             }
-            if !tf.contains(&edge.source_id) && !tf.contains(&edge.target_id) {
+            // Orthogonal separation: `supersedes` edges replace their target (so target is
+            // in `retired` by definition). Never self-cancel `supersedes`; report them under
+            // `supersessions` with HeadFull + DeltaPointer metadata, while keeping `contradictions`
+            // strictly for active, non-superseded intervals with overlapping valid time!
+            let is_supersedes = edge.link_type == "supersedes";
+            if !is_supersedes
+                && (retired.contains(&edge.source_id) || retired.contains(&edge.target_id))
+            {
                 continue;
             }
             if !cross_scope {
@@ -243,6 +251,17 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             )) {
                 continue;
             }
+            if is_supersedes {
+                supersessions.push(serde_json::json!({
+                    "head_id": source.id,
+                    "head_preview": source.content.chars().take(200).collect::<String>(),
+                    "superseded_id": target.id,
+                    "replaced_at": edge.created_at.to_rfc3339(),
+                    "relation": "supersedes",
+                    "tension_kind": "supersedes",
+                }));
+                continue;
+            }
             let (a, ta, b, tb) = if source.created_at <= target.created_at {
                 (&source, trust_src, &target, trust_tgt)
             } else {
@@ -263,6 +282,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 "trust_b": (tb * 100.0).round() / 100.0,
                 "strength": edge.strength.clamp(0.0, 1.0),
                 "relation": edge.link_type,
+                "tension_kind": "contradicts",
                 "source_id": edge.source_id,
                 "target_id": edge.target_id,
                 "recorded_at": edge.created_at.to_rfc3339(),
@@ -271,7 +291,9 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 
         return Ok(serde_json::json!({
             "contradictions": pairs,
+            "supersessions": supersessions,
             "total": pairs.len(),
+            "supersessions_total": supersessions.len(),
             "scope": if cross_scope { "all" } else { scope.as_str() },
             "source": "recorded_tension_edges",
         }));

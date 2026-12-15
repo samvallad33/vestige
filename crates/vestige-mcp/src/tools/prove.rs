@@ -246,6 +246,13 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
     });
     let envelope = statement.seal(actor.did(), |m| actor.sign(m));
     let text = bundle_text(&envelope);
+    let receipt_id_v7 = super::mmr_proof::new_receipt_id_v7();
+
+    // Update native BLAKE3 MMR + incremental `VerifiedTip` cache under `.vestige/proof/`.
+    let mut mmr = super::mmr_proof::Blake3Mmr::new();
+    mmr.append(text.as_bytes());
+    let mmr_root_hex = mmr.root_hex();
+    let now_ms = chrono::Utc::now().timestamp_millis();
 
     let mut written = json!({});
     if matches!(out, Out::File | Out::Both) {
@@ -253,10 +260,28 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
         std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {PROOF_DIR}: {e}"))?;
         let path = dir.join(bundle_file_name(&tree));
         std::fs::write(&path, &text).map_err(|e| format!("could not write the bundle: {e}"))?;
+        let log_seq = crate::strata_memory::read_store(storage.as_ref(), |store| {
+            store.log().head().last_acked_seq
+        })
+        .unwrap_or(1);
+        let tip = match super::mmr_proof::VerifiedTip::load(&dir) {
+            Some(existing) if existing.last_verified_seq < log_seq => existing
+                .advance_delta(&[(log_seq, text.as_bytes())], now_ms)
+                .unwrap_or_else(|_| {
+                    super::mmr_proof::VerifiedTip::from_mmr(&mmr, log_seq, now_ms)
+                }),
+            Some(existing) => existing,
+            None => super::mmr_proof::VerifiedTip::from_mmr(&mmr, log_seq, now_ms),
+        };
+        let _ = tip.save_atomic(&dir);
         if let Some(obj) = written.as_object_mut() {
             obj.insert(
                 "file".to_string(),
                 json!(format!("{PROOF_DIR}/{}", bundle_file_name(&tree))),
+            );
+            obj.insert(
+                "verifiedTip".to_string(),
+                json!(format!("{PROOF_DIR}/verified-tip.json")),
             );
         }
     }
@@ -272,9 +297,24 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
 
     let p = &statement.predicate;
     let count = |s: claims::Status| claims.iter().filter(|c| c.status == s).count();
+    let green_cnt = count(claims::Status::Green);
+    let red_cnt = count(claims::Status::Red);
+    let status_label = if all_proven { "proven" } else { "unproven" };
+    let proof_digest_v1 = super::wire_codec::format_proof_digest_v1(
+        &commit,
+        &tree,
+        &mmr_root_hex,
+        green_cnt,
+        red_cnt,
+        p.witnesses.len(),
+        status_label,
+    );
     Ok(json!({
         "action": "prove",
-        "status": if all_proven { "proven" } else { "unproven" },
+        "receiptId": receipt_id_v7,
+        "mmrRoot": mmr_root_hex,
+        "proofDigestV1": proof_digest_v1,
+        "status": status_label,
         "commit": commit,
         "tree": tree,
         "signer": actor.did(),

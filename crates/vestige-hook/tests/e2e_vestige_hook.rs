@@ -1023,6 +1023,8 @@ fn e2e_active_mem_rules_and_fake_test_tamper_defenses() {
         let mut child = Command::new(HOOK_BIN)
             .args(["gate", "--source", "claude", "--data-dir"])
             .arg(&data_dir)
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
             .env("OPERATOR_HOME", &op_home)
             .env("VESTIGE_DATA_DIR", &data_dir)
             .stdin(Stdio::piped())
@@ -1366,5 +1368,186 @@ fn help_exits_zero_and_malformed_stdin_windsurf_passport_and_unix_ipc_enforce_cl
         Some(0),
         "ReadOnly passport must allow Read: {}",
         String::from_utf8_lossy(&ro_allow.stderr)
+    );
+}
+
+#[test]
+fn gate_and_dispatch_emit_live_256b_udp_telemetry_packets() {
+    let env_dir = TempDir::new().expect("tempdir");
+    let op_home = env_dir.path().join(".operator");
+    let data_dir = env_dir.path().join(".vestige").join("store");
+    fs::create_dir_all(&data_dir).expect("create store dir");
+
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind localhost udp");
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .expect("set read timeout");
+    let udp_addr = sock.local_addr().expect("local addr").to_string();
+
+    // 1. `vestige-hook gate --source cursor` on a blocked command MUST emit a 256-byte
+    //    OperatorPreToolUse packet BEFORE exiting with status 2.
+    let target_cmd = "git push --force origin main";
+    let gate_payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": target_cmd },
+        "cwd": env_dir.path(),
+        "session_id": "cursor-live-sess-01"
+    })
+    .to_string();
+
+    let mut child = Command::new(HOOK_BIN)
+        .args(["gate", "--source", "cursor"])
+        .env("HOME", env_dir.path())
+        .env("USERPROFILE", env_dir.path())
+        .env("OPERATOR_HOME", &op_home)
+        .env("VESTIGE_DATA_DIR", &data_dir)
+        .env("VESTIGE_TELEMETRY_ADDR", &udp_addr)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vestige-hook gate --source cursor");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(gate_payload.as_bytes())
+        .expect("write gate payload");
+    let out = child.wait_with_output().expect("wait gate");
+    assert_eq!(out.status.code(), Some(2), "OP-004 must block with exit 2");
+
+    let mut buf = [0u8; 512];
+    let (n, _) = sock.recv_from(&mut buf).expect("recv gate UDP frame");
+    assert_eq!(n, vestige_telemetry::TELEMETRY_FRAME_BYTES);
+    let frame = vestige_telemetry::TelemetryFrame::from_bytes(&buf[..n]).expect("valid VEST frame");
+    assert_eq!(
+        frame.kind(),
+        vestige_telemetry::EventKind::OperatorPreToolUse
+    );
+    let pre = frame.as_pre_tool_use().expect("OperatorPreToolUsePayload");
+    assert_eq!(pre.runtime_id, vestige_telemetry::RuntimeKind::Cursor as u8);
+    assert_eq!(pre.verdict, vestige_telemetry::GateVerdict::Block as u8);
+    assert_eq!(
+        pre.block_reason,
+        vestige_telemetry::BlockReason::VestigeRules as u8
+    );
+    assert_eq!(&pre.tool_label[..usize::from(pre.tool_label_len)], b"Bash");
+    assert_eq!(
+        pre.session_hash,
+        vestige_telemetry::fnv1a_64(b"cursor-live-sess-01")
+    );
+    assert_eq!(&pre.rule_id[..usize::from(pre.rule_id_len)], b"OP-004");
+    assert_eq!(&pre.owasp_asi[..usize::from(pre.owasp_asi_len)], b"ASI04");
+    let (preview_flat, preview_len) = pre.target_preview_flat();
+    assert_eq!(&preview_flat[..preview_len], target_cmd.as_bytes());
+
+    let receipts = read_all_receipts(&op_home);
+    assert_eq!(receipts.len(), 1);
+    let digest_hex = receipts[0]["digest"].as_str().expect("receipt digest hex");
+    let expected_digest = vestige_telemetry::decode_hex_32(digest_hex);
+    assert_ne!(expected_digest, [0u8; 32]);
+    assert_eq!(pre.receipt_digest, expected_digest);
+
+    // 2. `vestige-hook dispatch windsurf PreToolUse` + `PostToolUse` (stderr fallback when stdout empty)
+    let dispatch_pre_payload = json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": "git status -sb" },
+        "cwd": env_dir.path(),
+        "session_id": "windsurf-sess-02"
+    })
+    .to_string();
+    let mut pre_child = Command::new(HOOK_BIN)
+        .args(["dispatch", "windsurf", "PreToolUse", "--data-dir"])
+        .arg(&data_dir)
+        .env("HOME", env_dir.path())
+        .env("OPERATOR_HOME", &op_home)
+        .env("VESTIGE_TELEMETRY_ADDR", &udp_addr)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dispatch PreToolUse");
+    pre_child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(dispatch_pre_payload.as_bytes())
+        .expect("write dispatch pre");
+    let pre_out = pre_child.wait_with_output().expect("wait dispatch pre");
+    assert!(pre_out.status.success());
+
+    let (n2, _) = sock
+        .recv_from(&mut buf)
+        .expect("recv dispatch PreToolUse UDP");
+    assert_eq!(n2, vestige_telemetry::TELEMETRY_FRAME_BYTES);
+    let f2 = vestige_telemetry::TelemetryFrame::from_bytes(&buf[..n2]).expect("valid frame 2");
+    let p2 = f2.as_pre_tool_use().expect("pre payload 2");
+    assert_eq!(
+        p2.runtime_id,
+        vestige_telemetry::RuntimeKind::Windsurf as u8
+    );
+    assert_eq!(p2.verdict, vestige_telemetry::GateVerdict::Pass as u8);
+    let (pv2, pl2) = p2.target_preview_flat();
+    assert_eq!(&pv2[..pl2], b"git status -sb");
+    let receipts2 = read_all_receipts(&op_home);
+    assert_eq!(receipts2.len(), 2);
+    assert_eq!(
+        p2.receipt_digest,
+        vestige_telemetry::decode_hex_32(receipts2[1]["digest"].as_str().expect("digest 2"))
+    );
+
+    let dispatch_post_payload = json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo check" },
+        "tool_response": {
+            "stdout": "",
+            "stderr": "error[E0382]: borrow of moved value",
+            "exit_code": 101
+        },
+        "session_id": "windsurf-sess-02"
+    })
+    .to_string();
+    let mut post_child = Command::new(HOOK_BIN)
+        .args(["dispatch", "windsurf", "PostToolUse", "--data-dir"])
+        .arg(&data_dir)
+        .env("HOME", env_dir.path())
+        .env("OPERATOR_HOME", &op_home)
+        .env("VESTIGE_TELEMETRY_ADDR", &udp_addr)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dispatch PostToolUse");
+    post_child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(dispatch_post_payload.as_bytes())
+        .expect("write dispatch post");
+    let post_out = post_child.wait_with_output().expect("wait dispatch post");
+    assert!(post_out.status.success());
+
+    let (n3, _) = sock
+        .recv_from(&mut buf)
+        .expect("recv dispatch PostToolUse UDP");
+    assert_eq!(n3, vestige_telemetry::TELEMETRY_FRAME_BYTES);
+    let f3 = vestige_telemetry::TelemetryFrame::from_bytes(&buf[..n3]).expect("valid frame 3");
+    let post = f3.as_post_tool_use().expect("post payload");
+    assert_eq!(
+        post.runtime_id,
+        vestige_telemetry::RuntimeKind::Windsurf as u8
+    );
+    assert_eq!(post.exit_code, 101);
+    assert_eq!(
+        post.session_hash,
+        vestige_telemetry::fnv1a_64(b"windsurf-sess-02")
+    );
+    assert_eq!(
+        &post.tool_label[..usize::from(post.tool_label_len)],
+        b"Bash"
+    );
+    assert_eq!(
+        &post.stdout_diff_slice[..usize::from(post.slice_len)],
+        b"error[E0382]: borrow of moved value"
     );
 }

@@ -12,7 +12,7 @@
 //! guard test in `server.rs` fails the build when a schema change pushes
 //! the catalog over.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -88,6 +88,7 @@ const UNION_OWN_KEYWORDS: &[&str] = &[
     "required",
     "additionalProperties",
     "items",
+    "prefixItems",
     "enum",
     "description",
     "minimum",
@@ -121,7 +122,13 @@ fn json_type(value: &Value) -> &'static str {
 /// with `const` (the discriminator: `action`, `kind`, `view`, ...) becomes an
 /// enum of those values. Which field goes with which variant stays
 /// full-schema detail, one call deeper.
-fn compact_union(map: &Map<String, Value>, depth: usize, keep_desc: bool) -> Value {
+fn compact_union(
+    map: &Map<String, Value>,
+    depth: usize,
+    keep_desc: bool,
+    defs: Option<&Map<String, Value>>,
+    visited: &mut HashSet<String>,
+) -> Value {
     let variants: Vec<Value> = map
         .get("oneOf")
         .or_else(|| map.get("anyOf"))
@@ -159,7 +166,7 @@ fn compact_union(map: &Map<String, Value>, depth: usize, keep_desc: bool) -> Val
     // compilers reject the whole tool.
     let mut own = map.clone();
     own.retain(|key, _| UNION_OWN_KEYWORDS.contains(&key.as_str()));
-    let mut out = match compact(&Value::Object(own), depth, keep_desc) {
+    let mut out = match compact(&Value::Object(own), depth, keep_desc, defs, visited) {
         Value::Object(out) => out,
         _ => Map::new(),
     };
@@ -200,7 +207,7 @@ fn compact_union(map: &Map<String, Value>, depth: usize, keep_desc: bool) -> Val
     }
     for (name, schema) in variant_fields {
         if !props.contains_key(&name) {
-            props.insert(name, compact(&schema, depth + 1, false));
+            props.insert(name, compact(&schema, depth + 1, false, defs, visited));
         }
     }
 
@@ -232,9 +239,29 @@ fn compact_union(map: &Map<String, Value>, depth: usize, keep_desc: bool) -> Val
     Value::Object(out)
 }
 
-fn compact(node: &Value, depth: usize, keep_desc: bool) -> Value {
+fn compact(
+    node: &Value,
+    depth: usize,
+    keep_desc: bool,
+    defs: Option<&Map<String, Value>>,
+    visited: &mut HashSet<String>,
+) -> Value {
     match node {
         Value::Object(map) => {
+            if let Some(ref_str) = map.get("$ref").and_then(Value::as_str) {
+                let target_name = ref_str
+                    .strip_prefix("#/$defs/")
+                    .or_else(|| ref_str.strip_prefix("#/definitions/"));
+                if let Some(name) = target_name
+                    && let Some(target_schema) = defs.and_then(|d| d.get(name))
+                    && visited.insert(ref_str.to_string())
+                {
+                    let resolved = compact(target_schema, depth, keep_desc, defs, visited);
+                    visited.remove(ref_str);
+                    return resolved;
+                }
+                return json!({ "type": "object" });
+            }
             if depth >= OBJECT_FLATTEN_DEPTH
                 && (map.contains_key("properties")
                     || map.contains_key("oneOf")
@@ -243,7 +270,7 @@ fn compact(node: &Value, depth: usize, keep_desc: bool) -> Value {
                 return json!({ "type": "object" });
             }
             if map.contains_key("oneOf") || map.contains_key("anyOf") {
-                return compact_union(map, depth, keep_desc);
+                return compact_union(map, depth, keep_desc, defs, visited);
             }
             let mut out = Map::new();
             for (key, value) in map {
@@ -281,19 +308,46 @@ fn compact(node: &Value, depth: usize, keep_desc: bool) -> Value {
                         out.insert("type".into(), json!("object"));
                     }
                     "properties" if depth == 0 => {
-                        out.insert(key.clone(), compact_root_properties(value));
+                        out.insert(
+                            key.clone(),
+                            compact_root_properties(value, defs, visited),
+                        );
                     }
                     "items" if depth >= ITEMS_FLATTEN_DEPTH => {
-                        let item_type = value
+                        let resolved = if value.get("$ref").is_some() {
+                            compact(value, depth + 1, false, defs, visited)
+                        } else {
+                            value.clone()
+                        };
+                        let item_type = resolved
                             .get("type")
                             .cloned()
                             .unwrap_or_else(|| json!("object"));
-                        out.insert(key.clone(), json!({ "type": item_type }));
+                        if item_type == json!("array") {
+                            let nested_items = resolved.get("items").map_or_else(
+                                || json!({ "type": "object" }),
+                                |sub| compact(sub, depth + 2, false, defs, visited),
+                            );
+                            out.insert(
+                                key.clone(),
+                                json!({ "type": "array", "items": nested_items }),
+                            );
+                        } else {
+                            let mut item_obj = Map::new();
+                            item_obj.insert("type".to_string(), item_type);
+                            if let Some(en) = resolved.get("enum") {
+                                item_obj.insert("enum".to_string(), en.clone());
+                            }
+                            out.insert(key.clone(), Value::Object(item_obj));
+                        }
                     }
                     _ => {
                         let child_keeps =
                             keep_desc && matches!(key.as_str(), "action" | "view" | "mode");
-                        out.insert(key.clone(), compact(value, depth + 1, child_keeps));
+                        out.insert(
+                            key.clone(),
+                            compact(value, depth + 1, child_keeps, defs, visited),
+                        );
                     }
                 }
             }
@@ -302,7 +356,7 @@ fn compact(node: &Value, depth: usize, keep_desc: bool) -> Value {
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| compact(item, depth + 1, keep_desc))
+                .map(|item| compact(item, depth + 1, keep_desc, defs, visited))
                 .collect(),
         ),
         other => other.clone(),
@@ -312,21 +366,23 @@ fn compact(node: &Value, depth: usize, keep_desc: bool) -> Value {
 /// Root `properties` get the #212 fold: the long tail of investigation
 /// filters moves into grouped objects, everything else compacts in place
 /// with descriptions kept only on discriminators.
-fn compact_root_properties(properties: &Value) -> Value {
+fn compact_root_properties(
+    properties: &Value,
+    defs: Option<&Map<String, Value>>,
+    visited: &mut HashSet<String>,
+) -> Value {
     let Value::Object(props) = properties else {
-        return compact(properties, 1, false);
+        return compact(properties, 1, false, defs, visited);
     };
     let mut out = Map::new();
     let mut groups: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for (name, schema) in props {
         let mut placed = false;
         for (group, members) in FOLD_GROUPS {
-            if members.contains(&name.as_str()) {
-                // Type only: a 60-character cut of the field's prose read as
-                // noise, and the full description is one call deeper.
-                let entry = json!({
-                    "type": schema.get("type").cloned().unwrap_or_else(|| json!("string")),
-                });
+            if !props.contains_key(*group) && members.contains(&name.as_str()) {
+                // Preserve complete array `items` / `prefixItems` / `enum` contracts
+                // while stripping field prose (`keep_desc = false` at depth 2).
+                let entry = compact(schema, 2, false, defs, visited);
                 groups
                     .entry((*group).to_string())
                     .or_default()
@@ -337,7 +393,7 @@ fn compact_root_properties(properties: &Value) -> Value {
         }
         if !placed {
             let is_selector = matches!(name.as_str(), "action" | "view" | "mode");
-            out.insert(name.clone(), compact(schema, 1, is_selector));
+            out.insert(name.clone(), compact(schema, 1, is_selector, defs, visited));
         }
     }
     // A group's name says what it holds (`filters`, `source`); every member
@@ -357,7 +413,12 @@ fn compact_root_properties(properties: &Value) -> Value {
 /// Compact one full tool schema for the `tools/list` wire. Idempotent on
 /// already-compact input; the full schema passed in is never mutated.
 pub fn of(full: &Value) -> Value {
-    let mut compacted = compact(full, 0, true);
+    let defs = full
+        .get("$defs")
+        .or_else(|| full.get("definitions"))
+        .and_then(Value::as_object);
+    let mut visited = HashSet::new();
+    let mut compacted = compact(full, 0, true, defs, &mut visited);
     // A `required` entry that named a field now living inside a fold group
     // would make the compact schema unsatisfiable. Prune to what the compact
     // root still declares.
@@ -369,6 +430,18 @@ pub fn of(full: &Value) -> Value {
         required.retain(|entry| root_props.iter().any(|prop| prop == entry));
     }
     compacted
+}
+
+fn merge_unfolded_field(obj: &mut Map<String, Value>, name: String, value: Value) {
+    if value.is_null() {
+        return;
+    }
+    match obj.get(&name) {
+        Some(existing) if !existing.is_null() => {}
+        _ => {
+            obj.insert(name, value);
+        }
+    }
 }
 
 /// Undo the #212 fold on an incoming call. `tools/list` advertises the long
@@ -404,7 +477,7 @@ pub fn unfold_arguments(tool: &str, args: &mut Value) {
         let mut left = Map::new();
         for (name, value) in inner {
             if members.contains(&name.as_str()) && root.contains_key(&name) {
-                obj.entry(name).or_insert(value);
+                merge_unfolded_field(obj, name, value);
             } else {
                 left.insert(name, value);
             }
@@ -452,6 +525,7 @@ pub fn full_schema(name: &str) -> Option<Value> {
         "forgotten_lesson" => forgotten_lesson::schema(),
         "precedent" => precedent::schema(),
         "gather" => gather::schema(),
+        "graph" => super::graph_unified::schema(),
         "purge" => memory_unified::purge_schema(),
         _ => return None,
     })

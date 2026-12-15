@@ -246,10 +246,7 @@ fn record_canonical_tool_event(
 
 // Migration audit only: never persist arguments, prompts, or credentials.
 // Separate from Strata evidence receipts; these operational receipts are unsigned.
-fn audit_legacy_call(storage: &Storage, name: &str) {
-    if CANONICAL_TOOLS.contains(&name) {
-        return;
-    }
+fn audit_legacy_call_blocking(data_dir: &std::path::Path, name: &str) {
     let receipt = serde_json::json!({
         "receipt_id":format!("legacy-{}", uuid::Uuid::new_v4()),
         "timestamp":Utc::now().to_rfc3339(), "pid":std::process::id(),
@@ -268,7 +265,7 @@ fn audit_legacy_call(storage: &Storage, name: &str) {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(storage.data_dir().join("legacy-tool-calls.jsonl"))?;
+        let mut file = options.open(data_dir.join("legacy-tool-calls.jsonl"))?;
         writeln!(file, "{receipt}")?;
         file.sync_data()
     })();
@@ -277,6 +274,19 @@ fn audit_legacy_call(storage: &Storage, name: &str) {
             warn!(tool = name, receipt_id = %receipt.get("receipt_id").unwrap_or(&serde_json::Value::Null), "Legacy MCP tripwire");
         }
         Err(error) => warn!(tool = name, %error, "Legacy MCP tripwire persistence failed"),
+    }
+}
+
+fn audit_legacy_call(storage: &Storage, name: &str) {
+    if CANONICAL_TOOLS.contains(&name) {
+        return;
+    }
+    let data_dir = storage.data_dir().to_path_buf();
+    let tool_name = name.to_owned();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(move || audit_legacy_call_blocking(&data_dir, &tool_name)));
+    } else {
+        audit_legacy_call_blocking(&data_dir, &tool_name);
     }
 }
 
@@ -1013,6 +1023,13 @@ pub enum SessionAuthority {
     ControlPlane,
 }
 
+/// Wire tool surface exposed to a connected client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSurface {
+    Agent3Tool,
+    ControlPlane,
+}
+
 /// MCP Server implementation
 pub struct McpServer {
     storage: Arc<Storage>,
@@ -1148,6 +1165,13 @@ impl McpServer {
 
     pub fn is_control_plane(&self) -> bool {
         self.authority == SessionAuthority::ControlPlane
+    }
+
+    pub fn tool_surface(&self) -> ToolSurface {
+        match self.authority {
+            SessionAuthority::Agent => ToolSurface::Agent3Tool,
+            SessionAuthority::ControlPlane => ToolSurface::ControlPlane,
+        }
     }
 
     /// The process actor did:key, ONLY when it is actually bound to the
@@ -1502,6 +1526,12 @@ impl McpServer {
                 output_schema: Some(serde_json::json!({
                     "type": "object",
                     "properties": {
+                        "handle": {"type": "string"},
+                        "kind": {"type": "string"},
+                        "exact": {"type": "boolean"},
+                        "nodes": {"type": "array"},
+                        "neighbors": {"type": "array"},
+                        "candidates": {"type": "array"},
                         "results": {"type": "array"},
                         "query": {"type": "string"},
                         "discovered_handles": {"type": "array"}
@@ -1578,6 +1608,12 @@ impl McpServer {
                 output_schema: Some(serde_json::json!({
                     "type": "object",
                     "properties": {
+                        "handle": {"type": "string"},
+                        "kind": {"type": "string"},
+                        "exact": {"type": "boolean"},
+                        "nodes": {"type": "array"},
+                        "neighbors": {"type": "array"},
+                        "candidates": {"type": "array"},
                         "results": {"type": "array"},
                         "query": {"type": "string"},
                         "discovered_handles": {"type": "array"}
@@ -1826,7 +1862,6 @@ impl McpServer {
         // Runs before Reflex and withheld-call early returns and with tracing off.
         audit_legacy_call(self.storage.as_ref(), &request.name);
         let operation_name = operation.name.clone();
-        let operation_args = operation.arguments.clone();
         let call_started = std::time::Instant::now();
 
         // Hook-only: `reflex` answers hooks in hook JSON. It skips the trace
@@ -1857,47 +1892,30 @@ impl McpServer {
                 .map_err(|e| JsonRpcError::internal_error(&e.to_string()));
         }
 
-        // Centralized Invisible Unicode Concealment & Trojan Source Firewall:
-        // inspect every state-mutating MCP call (remember, curate, session,
-        // intention, memory, ghostlink, project, backfill, smart_ingest, ingest)
-        // before it can write bytes into Strata or project into rule files.
-        // hardcode-scan: protocol — state-mutating MCP operation names
-        if matches!(
-            operation_name.as_str(),
-            "remember"
-                | "curate"
-                | "session"
-                | "intention"
-                | "memory"
-                | "graph"
-                | "maintain"
-                | "ghostlink"
-                | "project"
-                | "backfill"
-                | "smart_ingest"
-                | "ingest"
-                | "session_checkpoint"
-                | "codebase"
-                | "remember_pattern"
-                | "remember_decision"
-                | "suppress"
-                | "dedup"
-        ) && let Some(ref args_val) = operation_args
-            && let Err(msg) =
-                tools::remember_unified::scan_value_for_concealed_unicode(args_val, "")
-        {
-            let error_content = serde_json::json!({ "error": msg });
-            let call_result = CallToolResult {
-                content: vec![crate::protocol::messages::ToolResultContent {
-                    content_type: "text".to_string(),
-                    text: error_content.to_string(),
-                }],
-                structured_content: Some(error_content),
-                is_error: Some(true),
-            };
-            return serde_json::to_value(call_result)
-                .map_err(|e| JsonRpcError::internal_error(&e.to_string()));
+        // Wait for reflex above: hook payloads embed raw terminal stderr/stdout.
+        // Every other tool passes unconditionally through SanitizedArgs.
+        let mut operation = operation;
+        if let Some(args_val) = operation.arguments.take() {
+            match crate::unicode_firewall::SanitizedArgs::parse(args_val) {
+                Ok(sanitized) => {
+                    operation.arguments = Some(sanitized.into_inner());
+                }
+                Err(msg) => {
+                    let error_content = serde_json::json!({ "error": msg });
+                    let call_result = CallToolResult {
+                        content: vec![crate::protocol::messages::ToolResultContent {
+                            content_type: "text".to_string(),
+                            text: error_content.to_string(),
+                        }],
+                        structured_content: Some(error_content),
+                        is_error: Some(true),
+                    };
+                    return serde_json::to_value(call_result)
+                        .map_err(|e| JsonRpcError::internal_error(&e.to_string()));
+                }
+            }
         }
+        let operation_args = operation.arguments.clone();
 
         // 4.0: erasure-class calls are withheld on a Strata log. Refuse before
         // tracing and before the Memory-PR review gate, so a withheld call
@@ -1928,7 +1946,7 @@ impl McpServer {
         // consumes request.arguments. The Black Box must populate even in pure
         // stdio mode (no dashboard socket), so this is NOT gated on event_tx —
         // only the WebSocket broadcast inside record()/emit is.
-        let saved_args = request.arguments.clone();
+        let saved_args = operation_args.clone();
         // Backfill previews promise zero durable writes, including the generic
         // call/result recorder. A normal run keeps its trace and own receipts.
         let backfill_preview = operation_name == "backfill"
@@ -2117,20 +2135,11 @@ impl McpServer {
                         obj.insert("receipt".to_string(), receipt);
                     }
                 }
+            }
 
-                // Memory PR gate: classify the writes this tool just made under
-                // the active ReviewMode and, for risky ones, quarantine the new
-                // node and open a Memory PR. `gate_writes` no-ops for non-write
-                // tools, and `classify_write` auto-commits everything in Fast
-                // mode, so this is safe on every call.
-                //
-                // This closes the dead seam: the gate and its tests existed but
-                // it had no production caller, so `ReviewMode` was inert and
-                // nothing ever landed in `memory_prs` outside tests.
-                //
-                // Note this rides on `trace_enabled()` with the rest of the black
-                // box: a Memory PR is an auditable trace artifact and is reviewed
-                // through the same surfaces, so disabling tracing disables gating.
+            // Memory PR gate MUST run even when VESTIGE_TRACE=0 so disabling tracing
+            // never bypasses ReviewMode quarantine or destructive-write auditing.
+            if !backfill_preview {
                 let mode = crate::trace_recorder::read_review_mode(&self.storage);
                 let opened = crate::trace_recorder::gate_writes(
                     &self.storage,

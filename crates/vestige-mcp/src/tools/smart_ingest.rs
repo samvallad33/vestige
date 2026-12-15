@@ -271,6 +271,11 @@ fn personal_metadata(args: Option<Value>) -> Result<Option<Value>, String> {
                     {
                         return Err("unsupported explicit entity kind".into());
                     }
+                    if crate::provenance::is_reserved_provenance_claim(text, false) {
+                        return Err(format!(
+                            "PROVENANCE_CLAIM_REJECTED: reserved system/authority claim '{text}' in '{field}' cannot be minted."
+                        ));
+                    }
                     metadata.push(Value::String(text.to_string()));
                 }
             }
@@ -681,8 +686,12 @@ pub async fn execute(
     let (args, links) = take_links(storage, args)?;
     let (args, intents) = take_intent_ids(args)?;
     let mut value = execute_verbose(storage, cognitive, args, &intents).await?;
-    write_links(storage, &mut value, &links);
-    auto_connect_saved(storage, &mut value);
+    let is_no_write = value.get("replayed").and_then(Value::as_bool) == Some(true)
+        || value.get("decision").and_then(Value::as_str) == Some("preflight");
+    if !is_no_write {
+        write_links(storage, &mut value, &links);
+        auto_connect_saved(storage, &mut value);
+    }
     lean_response(&mut value);
     if compact_profile {
         compact_proof_response(&mut value);

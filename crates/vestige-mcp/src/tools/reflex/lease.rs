@@ -141,6 +141,8 @@ pub struct PreToolCheck<'a> {
     pub is_edit: bool,
     pub is_shell: bool,
     pub file: &'a str,
+    pub extra_files: &'a [String],
+    pub has_dynamic_write: bool,
     pub command: &'a str,
     pub tool_calls_this_turn: u32,
     pub last_fail_key: &'a str,
@@ -513,34 +515,53 @@ pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
     }
 
     // 4. File-scope lock (`denied_paths` then `allowed_paths`).
-    if ctx.is_edit && !ctx.file.trim().is_empty() {
-        let norm = normalize_path_key(ctx.file);
-        for denied in &lease.denied_paths {
-            if path_matches_rule(&norm, denied) {
+    if !lease.denied_paths.is_empty() || !lease.allowed_paths.is_empty() {
+        if ctx.is_shell && ctx.has_dynamic_write {
+            return LeaseVerdict {
+                deny_reason: Some(format!(
+                    "Vestige Execution Lease [SCOPE-DYNAMIC {}]: dynamic or unparseable shell write target is forbidden while path scope rules are active.",
+                    lease.id
+                )),
+                halt_loop: false,
+            };
+        }
+        let mut scope_targets: Vec<&str> = Vec::new();
+        if ctx.is_edit && !ctx.file.trim().is_empty() {
+            scope_targets.push(ctx.file);
+        }
+        for extra in ctx.extra_files {
+            if !extra.trim().is_empty() {
+                scope_targets.push(extra.as_str());
+            }
+        }
+        for raw_target in scope_targets {
+            let norm = normalize_path_key(raw_target);
+            for denied in &lease.denied_paths {
+                if path_matches_rule(&norm, denied) {
+                    return LeaseVerdict {
+                        deny_reason: Some(format!(
+                            "Vestige Execution Lease [SCOPE-DENY {}]: writing `{raw_target}` is forbidden by protected path rule `{denied}`.",
+                            lease.id
+                        )),
+                        halt_loop: false,
+                    };
+                }
+            }
+            if !lease.allowed_paths.is_empty()
+                && !lease
+                    .allowed_paths
+                    .iter()
+                    .any(|allowed| path_matches_rule(&norm, allowed))
+            {
                 return LeaseVerdict {
                     deny_reason: Some(format!(
-                        "Vestige Execution Lease [SCOPE-DENY {}]: editing `{}` is forbidden by protected path rule `{denied}`.",
-                        lease.id, ctx.file
+                        "Vestige Execution Lease [SCOPE-LOCK {}]: writing `{raw_target}` is outside allowed scope [{}].",
+                        lease.id,
+                        lease.allowed_paths.join(", ")
                     )),
                     halt_loop: false,
                 };
             }
-        }
-        if !lease.allowed_paths.is_empty()
-            && !lease
-                .allowed_paths
-                .iter()
-                .any(|allowed| path_matches_rule(&norm, allowed))
-        {
-            return LeaseVerdict {
-                deny_reason: Some(format!(
-                    "Vestige Execution Lease [SCOPE-LOCK {}]: editing `{}` is outside allowed scope [{}].",
-                    lease.id,
-                    ctx.file,
-                    lease.allowed_paths.join(", ")
-                )),
-                halt_loop: false,
-            };
         }
     }
 

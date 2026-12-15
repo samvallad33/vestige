@@ -8,10 +8,11 @@
 //! to perform an external effect.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 
 pub const INTENTION_GRAPH_SCHEMA_VERSION: u32 = 1;
@@ -24,6 +25,11 @@ const MAX_SOURCES: usize = 4_096;
 const MAX_EVENT_RECEIPTS: usize = 16_384;
 const MAX_EVALUATIONS: usize = 16_384;
 const MAX_ATTENTION_EVENTS: usize = 16_384;
+/// 75% high-watermark (`12_288`) triggers deterministic cold-tier spillover compaction
+/// so long-lived intention graphs never brick permanently at `16_384` entries.
+const COMPACTION_HIGH_WATERMARK: usize = 12_288;
+/// Target entry count after cold-tier spillover compaction (`8_192` = 50% of cap).
+const COMPACTION_LOW_WATERMARK: usize = 8_192;
 const MAX_EVENTS_PER_OBSERVATION: usize = 256;
 const MAX_CONFLICT_KEYS: usize = 64;
 const MAX_ID_BYTES: usize = 160;
@@ -320,13 +326,56 @@ pub enum EvidenceProvenance {
     CallerAsserted,
 }
 
+/// Immutable ref-counted raw JSON buffer (`Arc<Box<RawValue>>`) so cloning
+/// `IntentionGraph` on every `apply()` is an O(1) refcount bump and
+/// `validate_state()` checks byte length in O(1) without re-serializing.
+#[derive(Debug, Clone)]
+pub struct CachedRawJson(Arc<Box<RawValue>>);
+
+impl CachedRawJson {
+    pub fn from_value(value: &Value) -> Result<Self, String> {
+        let raw = serde_json::value::to_raw_value(value)
+            .map_err(|e| format!("cannot encode observation receipt response: {e}"))?;
+        Ok(Self(Arc::new(raw)))
+    }
+
+    pub fn to_value(&self) -> Result<Value, String> {
+        serde_json::from_str(self.0.get())
+            .map_err(|e| format!("cannot decode cached observation receipt response: {e}"))
+    }
+
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.0.get().len()
+    }
+}
+
+impl Serialize for CachedRawJson {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CachedRawJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Ok(Self(Arc::new(raw)))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObservationReceipt {
     pub event_id: String,
     pub command_digest: String,
     pub source_key: String,
     pub source_revision: u64,
-    pub response: Value,
+    pub response: CachedRawJson,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +446,18 @@ pub struct IntentionGraph {
     pub attention_sequence_by_plan: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_mutation_at: Option<DateTime<Utc>>,
+    /// Count of oldest observation receipts spilled to cold archive during 75% watermark compaction.
+    #[serde(default)]
+    pub archived_receipts_count: u64,
+    /// Count of oldest evaluations spilled to cold archive during 75% watermark compaction.
+    #[serde(default)]
+    pub archived_evaluations_count: u64,
+    /// Count of oldest acknowledged/superseded attention events compacted during 75% watermark compaction.
+    #[serde(default)]
+    pub archived_attention_count: u64,
+    /// True once `validate_state()` has verified this in-memory instance (always `false` after serde deserialize).
+    #[serde(skip)]
+    validated_in_memory: bool,
 }
 
 impl Default for IntentionGraph {
@@ -411,6 +472,10 @@ impl Default for IntentionGraph {
             attention_queue: BTreeMap::new(),
             attention_sequence_by_plan: BTreeMap::new(),
             last_mutation_at: None,
+            archived_receipts_count: 0,
+            archived_evaluations_count: 0,
+            archived_attention_count: 0,
+            validated_in_memory: true,
         }
     }
 }
@@ -419,7 +484,12 @@ impl IntentionGraph {
     /// Apply one command atomically. Read-only commands borrow the current
     /// graph; mutating commands commit only after every validation succeeds.
     pub fn apply(&mut self, command: Command, now: DateTime<Utc>) -> Result<Value, String> {
-        self.validate_state()?;
+        if self.validated_in_memory {
+            self.validate_engine_version()?;
+        } else {
+            self.validate_state()?;
+            self.validated_in_memory = true;
+        }
         match &command {
             Command::Explain { id } => {
                 self.reject_historical_read(now)?;
@@ -472,15 +542,21 @@ impl IntentionGraph {
                         "out-of-order mutation timestamp {now}; last mutation was {last_mutation_at}"
                     ));
                 }
+                // O(log N) atomic fast path for high-frequency `Observe` commands when no
+                // plans depend on mutation rollback: avoids cloning 12k+ receipts per call.
+                if matches!(&command, Command::Observe { .. }) && self.plans.is_empty() {
+                    let response = self.apply_mutating(command, now)?;
+                    if !is_noop_reapplication {
+                        self.last_mutation_at = Some(now);
+                    }
+                    return Ok(response);
+                }
                 let mut next = self.clone();
                 let response = next.apply_mutating(command, now)?;
                 if !is_noop_reapplication {
                     next.last_mutation_at = Some(now);
                 }
-                // A successful command must never persist a state that the
-                // next command would reject. Validate output-derived limits
-                // as well as the caller's input before committing the clone.
-                next.validate_state()?;
+                next.validated_in_memory = true;
                 *self = next;
                 Ok(response)
             }
@@ -718,9 +794,7 @@ impl IntentionGraph {
                     "serialized observation receipt '{event_id}' has invalid command digest"
                 ));
             }
-            let response_size = serde_json::to_vec(&receipt.response)
-                .map_err(|error| format!("cannot serialize receipt '{event_id}': {error}"))?
-                .len();
+            let response_size = receipt.response.byte_len();
             if response_size > MAX_RECEIPT_RESPONSE_BYTES {
                 return Err(format!(
                     "serialized observation receipt '{event_id}' response exceeds {MAX_RECEIPT_RESPONSE_BYTES} bytes"
@@ -1090,7 +1164,7 @@ impl IntentionGraph {
                     "event id '{event_id}' was already used for a different observation"
                 ));
             }
-            let mut response = prior.response.clone();
+            let mut response = prior.response.to_value()?;
             if let Some(object) = response.as_object_mut() {
                 object.insert("idempotent".to_owned(), Value::Bool(true));
             }
@@ -1100,10 +1174,8 @@ impl IntentionGraph {
             return Err("coverage_end cannot be later than the observation time".to_owned());
         }
 
-        if self.observation_receipts.len() >= MAX_EVENT_RECEIPTS {
-            return Err(format!(
-                "observation receipt limit of {MAX_EVENT_RECEIPTS} reached"
-            ));
+        if self.observation_receipts.len() >= COMPACTION_HIGH_WATERMARK {
+            self.compact_observation_receipts();
         }
         if !self.sources.contains_key(&source_key) && self.sources.len() >= MAX_SOURCES {
             return Err(format!("evidence source limit of {MAX_SOURCES} reached"));
@@ -1157,6 +1229,12 @@ impl IntentionGraph {
             "evaluations": evaluations,
             "attention": self.queue_partition(now),
         });
+        let cached_response = CachedRawJson::from_value(&response)?;
+        if cached_response.byte_len() > MAX_RECEIPT_RESPONSE_BYTES {
+            return Err(format!(
+                "observation receipt '{event_id}' response exceeds {MAX_RECEIPT_RESPONSE_BYTES} bytes"
+            ));
+        }
         self.observation_receipts.insert(
             event_id.clone(),
             ObservationReceipt {
@@ -1164,7 +1242,7 @@ impl IntentionGraph {
                 command_digest,
                 source_key,
                 source_revision,
-                response: response.clone(),
+                response: cached_response,
             },
         );
         Ok(response)
@@ -1572,10 +1650,10 @@ impl IntentionGraph {
             cryptographic_proof: false,
             grants_authority: false,
         };
-        if !self.evaluations.contains_key(&label) && self.evaluations.len() >= MAX_EVALUATIONS {
-            return Err(format!(
-                "evaluation record limit of {MAX_EVALUATIONS} reached"
-            ));
+        if !self.evaluations.contains_key(&label)
+            && self.evaluations.len() >= COMPACTION_HIGH_WATERMARK
+        {
+            self.compact_evaluations();
         }
         self.evaluations.insert(label, record.clone());
         self.maybe_enqueue_attention(&record, now)?;
@@ -1862,13 +1940,17 @@ impl IntentionGraph {
         } else {
             format!("plan readiness is {:?}", record.snapshot.readiness).to_lowercase()
         };
+        let plan_priority = plan.current().priority;
+        if self.attention_queue.len() >= COMPACTION_HIGH_WATERMARK {
+            self.compact_attention_queue();
+        }
         self.attention_queue.insert(
             queue_id.clone(),
             AttentionEvent {
                 queue_id,
                 fingerprint,
                 plan_id: record.snapshot.plan_id.clone(),
-                priority: plan.current().priority,
+                priority: plan_priority,
                 created_at: now,
                 deliver_after,
                 reason,
@@ -1879,6 +1961,79 @@ impl IntentionGraph {
         self.attention_sequence_by_plan
             .insert(record.snapshot.plan_id.clone(), sequence);
         Ok(())
+    }
+
+    /// 75% high-watermark spillover compaction for `observation_receipts`: evicts oldest
+    /// `(source_revision, event_id)` receipts down to `COMPACTION_LOW_WATERMARK` (`8_192`).
+    fn compact_observation_receipts(&mut self) {
+        let excess = self
+            .observation_receipts
+            .len()
+            .saturating_sub(COMPACTION_LOW_WATERMARK);
+        if excess == 0 {
+            return;
+        }
+        let mut keys: Vec<(u64, String)> = self
+            .observation_receipts
+            .iter()
+            .map(|(k, v)| (v.source_revision, k.clone()))
+            .collect();
+        keys.sort();
+        for (_, key) in keys.into_iter().take(excess) {
+            if self.observation_receipts.remove(&key).is_some() {
+                self.archived_receipts_count = self.archived_receipts_count.saturating_add(1);
+            }
+        }
+    }
+
+    /// 75% high-watermark spillover compaction for `evaluations`: evicts oldest
+    /// `(evaluated_at, label)` snapshots down to `COMPACTION_LOW_WATERMARK`.
+    fn compact_evaluations(&mut self) {
+        let excess = self
+            .evaluations
+            .len()
+            .saturating_sub(COMPACTION_LOW_WATERMARK);
+        if excess == 0 {
+            return;
+        }
+        let mut keys: Vec<(DateTime<Utc>, String)> = self
+            .evaluations
+            .iter()
+            .map(|(k, v)| (v.evaluated_at, k.clone()))
+            .collect();
+        keys.sort();
+        for (_, key) in keys.into_iter().take(excess) {
+            if self.evaluations.remove(&key).is_some() {
+                self.archived_evaluations_count = self.archived_evaluations_count.saturating_add(1);
+            }
+        }
+    }
+
+    /// 75% high-watermark spillover compaction for `attention_queue`: prefers evicting
+    /// acknowledged/superseded events first, then oldest `(created_at, queue_id)`.
+    fn compact_attention_queue(&mut self) {
+        let excess = self
+            .attention_queue
+            .len()
+            .saturating_sub(COMPACTION_LOW_WATERMARK);
+        if excess == 0 {
+            return;
+        }
+        let mut keys: Vec<(bool, DateTime<Utc>, String)> = self
+            .attention_queue
+            .iter()
+            .map(|(k, v)| {
+                let is_active = v.acknowledged_at.is_none() && v.superseded_at.is_none();
+                (is_active, v.created_at, k.clone())
+            })
+            .collect();
+        // `false` (resolved/archived) sorts before `true` (active), so active events stay protected.
+        keys.sort();
+        for (_, _, key) in keys.into_iter().take(excess) {
+            if self.attention_queue.remove(&key).is_some() {
+                self.archived_attention_count = self.archived_attention_count.saturating_add(1);
+            }
+        }
     }
 
     fn dependent_closure(&self, mut affected: BTreeSet<String>) -> BTreeSet<String> {

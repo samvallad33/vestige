@@ -33,7 +33,7 @@
 //! id whose response is dropped, so the client keeps its session.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -65,8 +65,21 @@ pub const ENDPOINT_FILE: &str = ".serve.endpoint";
 pub const CONTROL_FILE: &str = ".serve.control";
 /// The owner's Unix socket, in the data directory.
 pub const SOCKET_FILE: &str = ".serve.sock";
+/// Distinct role-scoped socket filenames and leader lock under `run/`.
+pub const AGENT_SOCKET_FILE: &str = "agent.sock";
+pub const ADMIN_SOCKET_FILE: &str = "admin.sock";
+pub const LEADER_LOCK_FILE: &str = "leader.lock";
 /// The canonical reflex IPC socket for hooks and CLI commands.
 pub const REFLEX_SOCKET_FILE: &str = "reflex.sock";
+
+/// Authority role advertised by an attach endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointRole {
+    /// Strict 3-tool agent surface; control-plane IPC is permanently disabled.
+    Agent,
+    /// Privileged control-plane owner capable of admitting `.serve.control` sessions.
+    Admin,
+}
 /// A socket address holds 104 bytes on macOS and 108 on Linux, NUL
 /// included. A longer socket path falls back to loopback TCP.
 #[cfg(unix)]
@@ -131,11 +144,64 @@ pub fn try_serve_lock(data_dir: &Path) -> io::Result<Option<File>> {
         owner_only(&path, 0o600);
         owner_only(data_dir, 0o700);
     }
-    match file.try_lock() {
+    match fs4::FileExt::try_lock(&file) {
         Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(err)) => Err(err),
+        Err(fs4::TryLockError::WouldBlock) => Ok(None),
+        Err(fs4::TryLockError::Error(err)) => Err(err),
     }
+}
+
+/// Take `run/leader.lock` without waiting. `None` when another leader holds it.
+pub fn try_leader_lock(data_dir: &Path) -> io::Result<Option<File>> {
+    let run_dir = data_dir.join("run");
+    fs::create_dir_all(&run_dir)?;
+    #[cfg(unix)]
+    owner_only(&run_dir, 0o700);
+    let path = run_dir.join(LEADER_LOCK_FILE);
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path)?;
+    #[cfg(unix)]
+    owner_only(&path, 0o600);
+    match fs4::FileExt::try_lock(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(fs4::TryLockError::WouldBlock) => Ok(None),
+        Err(fs4::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// Remove a stale socket path only after verifying it is an actual socket and not a symlink.
+pub fn safe_remove_stale_socket(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to unlink non-socket path {}", path.display()),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to unlink non-socket path {}", path.display()),
+            ));
+        }
+    }
+    fs::remove_file(path)
 }
 
 /// Drop group and other permission bits from a path this user owns. Never
@@ -276,7 +342,7 @@ impl Listener {
         #[cfg(unix)]
         if let Some(path) = socket_path(data_dir) {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::remove_file(&path);
+            safe_remove_stale_socket(&path)?;
             let listener = UnixListener::bind(&path)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
             return Ok((Self::Unix(listener), Addr::Unix));
@@ -577,13 +643,15 @@ fn publish_control_token(data_dir: &Path, control_token: &str) -> io::Result<()>
 /// Remove the endpoint file while it still names `endpoint`, and this
 /// owner's socket. The caller holds the lock, so no other owner can have
 /// published in between.
-fn retire_endpoint(data_dir: &Path, endpoint: &Endpoint) {
+fn retire_endpoint(data_dir: &Path, endpoint: &Endpoint, retire_control: bool) {
     if read_endpoint(data_dir).as_ref() == Some(endpoint) {
         let _ = fs::remove_file(data_dir.join(ENDPOINT_FILE));
-        let _ = fs::remove_file(data_dir.join(CONTROL_FILE));
+        if retire_control {
+            let _ = fs::remove_file(data_dir.join(CONTROL_FILE));
+        }
     }
     if endpoint.addr == Addr::Unix {
-        let _ = fs::remove_file(data_dir.join(SOCKET_FILE));
+        let _ = safe_remove_stale_socket(&data_dir.join(SOCKET_FILE));
         let _ = fs::remove_file(data_dir.join(REFLEX_SOCKET_FILE));
         let is_default_dir =
             vestige_core::data_dir::default_data_dir().is_some_and(|def| def == data_dir);
@@ -704,6 +772,8 @@ struct Services {
 pub struct AttachPoint {
     data_dir: PathBuf,
     endpoint: Endpoint,
+    role: EndpointRole,
+    _leader_lock: File,
     gate: Arc<Gate>,
     accept: JoinHandle<()>,
 }
@@ -721,20 +791,45 @@ impl AttachPoint {
     where
         F: Fn() -> McpServer + Send + Sync + 'static,
     {
+        Self::open_with_role(data_dir, make_server, dashboard, EndpointRole::Admin).await
+    }
+
+    /// Open an attach endpoint scoped to `role`. `EndpointRole::Agent` never
+    /// publishes `.serve.control` and permanently refuses `Request::ControlSession`.
+    pub async fn open_with_role<F>(
+        data_dir: &Path,
+        make_server: F,
+        dashboard: Option<DashboardStarter>,
+        role: EndpointRole,
+    ) -> io::Result<Self>
+    where
+        F: Fn() -> McpServer + Send + Sync + 'static,
+    {
+        let leader_lock = try_leader_lock(data_dir)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "run/leader.lock is held by another owner",
+            )
+        })?;
         let (listener, addr) = Listener::bind(data_dir).await?;
         let endpoint = Endpoint {
             addr,
             token: new_token()?,
             pid: std::process::id(),
         };
-        let control_token = new_token()?;
-        publish_control_token(data_dir, &control_token)?;
+        let control_token: Option<Arc<str>> = if role == EndpointRole::Admin {
+            let tok = new_token()?;
+            publish_control_token(data_dir, &tok)?;
+            Some(Arc::from(tok.as_str()))
+        } else {
+            None
+        };
         publish_endpoint(data_dir, &endpoint)?;
         let gate = Arc::new(Gate::default());
         let accept = tokio::spawn(accept_loop(
             listener,
             Arc::from(endpoint.token.as_str()),
-            Arc::from(control_token.as_str()),
+            control_token,
             Arc::clone(&gate),
             Arc::new(Services {
                 make_server: Box::new(make_server),
@@ -743,11 +838,14 @@ impl AttachPoint {
         ));
         info!(
             endpoint = ?endpoint.addr,
+            ?role,
             "other Vestige clients on this machine attach to this server"
         );
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             endpoint,
+            role,
+            _leader_lock: leader_lock,
             gate,
             accept,
         })
@@ -778,7 +876,11 @@ impl Drop for AttachPoint {
     /// long-running CLI command drops its attach point without closing it.
     fn drop(&mut self) {
         self.accept.abort();
-        retire_endpoint(&self.data_dir, &self.endpoint);
+        retire_endpoint(
+            &self.data_dir,
+            &self.endpoint,
+            self.role == EndpointRole::Admin,
+        );
     }
 }
 
@@ -788,7 +890,7 @@ type PendingHandshakes = Arc<Mutex<VecDeque<(u64, Arc<Notify>)>>>;
 async fn accept_loop(
     mut listener: Listener,
     token: Arc<str>,
-    control_token: Arc<str>,
+    control_token: Option<Arc<str>>,
     gate: Arc<Gate>,
     services: Arc<Services>,
 ) {
@@ -821,12 +923,12 @@ async fn accept_loop(
         }
         let pending = Arc::clone(&pending);
         let token = Arc::clone(&token);
-        let control_token = Arc::clone(&control_token);
+        let control_token = control_token.clone();
         let gate = Arc::clone(&gate);
         let services = Arc::clone(&services);
         tokio::spawn(async move {
             let admitted = tokio::select! {
-                admitted = admit(read, write, &token, &control_token, &gate) => admitted,
+                admitted = admit(read, write, &token, control_token.as_deref(), &gate) => admitted,
                 () = evict.notified() => None,
             };
             pending
@@ -919,7 +1021,7 @@ async fn admit(
     read: ReadHalf,
     writer: WriteHalf,
     token: &str,
-    control_token: &str,
+    control_token: Option<&str>,
     gate: &Arc<Gate>,
 ) -> Option<Admitted> {
     let mut reader = BufReader::new(read);
@@ -939,7 +1041,11 @@ async fn admit(
     let request = match (words.next(), words.next(), words.next()) {
         (None, _, _) => Request::Session,
         (Some("control"), Some(presented_ctrl), None) => {
-            if !bool::from(presented_ctrl.as_bytes().ct_eq(control_token.as_bytes())) {
+            let Some(expected) = control_token else {
+                debug!("attach refused: control-plane disabled on this endpoint");
+                return None;
+            };
+            if !bool::from(presented_ctrl.as_bytes().ct_eq(expected.as_bytes())) {
                 debug!("attach refused: invalid control-plane token");
                 return None;
             }
@@ -1030,7 +1136,7 @@ async fn attach(data_dir: &Path) -> Option<Attachment> {
     })
 }
 
-async fn attach_control(data_dir: &Path) -> Option<Attachment> {
+pub async fn attach_control(data_dir: &Path) -> Option<Attachment> {
     let ctrl = read_control_token(data_dir)?;
     let req = format!(" control {ctrl}");
     let (reader, writer, welcome, endpoint) = greet(data_dir, &req, HANDSHAKE_TIMEOUT).await?;
@@ -1160,6 +1266,10 @@ impl ClientSession {
 }
 
 /// How a proxied session ended.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "ProxyEnd is returned once per attach session exit; avoiding heap indirection keeps the API direct"
+)]
 pub enum ProxyEnd {
     /// The client closed stdin (or stopped reading stdout).
     Closed,

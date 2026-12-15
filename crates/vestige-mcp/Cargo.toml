@@ -62,6 +62,7 @@ path = "tests/upgrade.rs"
 required-features = ["migrate-to-strata"]
 
 [dependencies]
+vestige-telemetry = { workspace = true }
 # ============================================================================
 # VESTIGE CORE - The cognitive science engine
 # ============================================================================
@@ -117,6 +118,29 @@ ed25519-dalek = "3"
 
 # Constant-time comparison for auth tokens (prevents timing side-channels)
 subtle = "2"
+zeroize = { workspace = true }
+
+# Phase P1 Frontier Security, AST, Unicode & Confinement
+anstyle-parse = { workspace = true }
+emojis = { workspace = true }
+icu_properties = { workspace = true }
+unicode-segmentation = { workspace = true }
+fs4 = { workspace = true }
+cap-std = { workspace = true }
+strict-path = { workspace = true }
+brush-parser = { workspace = true }
+
+# Phase P3 Pure-Rust Git, OS-Sandboxed Ablation & Cryptographic Proofs
+dunce = { workspace = true }
+gix = { workspace = true }
+process-wrap = { workspace = true }
+serde_json_canonicalizer = { workspace = true }
+base64 = { workspace = true }
+
+# Phase P4 Maximum Token-Compression Wire Stack
+toon-format = { workspace = true }
+bpe = { workspace = true }
+bpe-openai = { workspace = true }
 
 # Attach tokens for the local serve endpoint (OS CSPRNG).
 getrandom = "0.4"
@@ -154,6 +178,14 @@ tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+process-wrap = { version = "11.0.0", features = ["process-group"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = { workspace = true }
+seccompiler = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { version = "11.0.0", features = ["job-object"] }
 
 [dev-dependencies]
 blake3 = "1"
@@ -164,6 +196,7 @@ ctor = "0.4"
 sha2 = "0.11"
 tempfile = "3"
 serde_json = "1"
+jsonschema = { version = "0.29", default-features = false }
 
 # Integration tests drive the Storage-backed server/tools; the e2e binary
 # test also reads the SQLite file directly (backup WAL). Skipped in a

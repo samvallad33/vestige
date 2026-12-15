@@ -8,7 +8,7 @@
 //! Implements the **Sanhedrin 2.0 Cognitive Sandwich** before tool execution:
 //! 1. Lock-free Tier-0 Ring-0 canonical & path/Unicode anomaly detection (`U+E0000`
 //!    smuggling, GuardFall obfuscation, hidden DOM directives, symlink traversal) plus
-//!    compiled `O(1)` Strata rule enforcement via [`vestige_rules`].
+//!    compiled `O(1)` Strata rule enforcement via [`vestige_hook::rules`].
 //! 2. Full Strata Store hydration — queries active owner intentions, `pinned` directives,
 //!    Strata antibodies/waivers, and exact `file:<path>` causal edges (`reopened`,
 //!    `closed_by`, `supersedes`, `corrects`) either over attach loopback IPC (when the

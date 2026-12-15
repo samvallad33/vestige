@@ -61,6 +61,7 @@ mod compaction;
 mod enforce;
 pub mod lease;
 pub mod pairing;
+pub mod shell_ast;
 mod stale;
 mod witness;
 
@@ -1421,16 +1422,107 @@ struct Global {
     bg_running: bool,
 }
 
+use subtle::ConstantTimeEq as _;
+
+fn acquire_state_lock(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(".state.lock");
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    fs4::FileExt::lock(&file)?;
+    Ok(file)
+}
+
+fn write_enveloped_atomic<T: Serialize>(
+    dir: &Path,
+    filename: &str,
+    payload: &T,
+) -> std::io::Result<()> {
+    let payload_val = serde_json::to_value(payload).map_err(std::io::Error::other)?;
+    let canonical = serde_json::to_string(&payload_val).map_err(std::io::Error::other)?;
+    let digest = blake3::hash(canonical.as_bytes()).to_hex().to_string();
+    let envelope = json!({
+        "v": 1u8,
+        "blake3": digest,
+        "payload": payload_val,
+    });
+    let encoded = serde_json::to_vec(&envelope).map_err(std::io::Error::other)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(&encoded)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dir.join(filename))
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(crate) fn load_enveloped_state<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let val: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    if let Some(obj) = val.as_object()
+        && obj.contains_key("v")
+        && obj.contains_key("blake3")
+        && obj.contains_key("payload")
+    {
+        let ver = obj.get("v").and_then(Value::as_u64);
+        if ver != Some(1) {
+            return Err("STATE_ENVELOPE_TAMPERED: unsupported state envelope version".to_string());
+        }
+        let stored_hash = obj
+            .get("blake3")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "STATE_ENVELOPE_TAMPERED: missing blake3 digest".to_string())?;
+        let payload = obj
+            .get("payload")
+            .ok_or_else(|| "STATE_ENVELOPE_TAMPERED: missing payload".to_string())?;
+        let canonical = serde_json::to_string(payload)
+            .map_err(|e| format!("serialize payload: {e}"))?;
+        let computed = blake3::hash(canonical.as_bytes()).to_hex().to_string();
+        if !bool::from(stored_hash.as_bytes().ct_eq(computed.as_bytes())) {
+            return Err(format!(
+                "STATE_ENVELOPE_TAMPERED: BLAKE3 integrity check failed on {}",
+                path.display()
+            ));
+        }
+        let parsed = serde_json::from_value(payload.clone())
+            .map_err(|e| format!("decode payload {}: {e}", path.display()))?;
+        return Ok(Some(parsed));
+    }
+    serde_json::from_value(val)
+        .map(Some)
+        .map_err(|e| format!("decode legacy {}: {e}", path.display()))
+}
+
+/// Verify integrity of persisted reflex state files under `<data_dir>/reflex/`.
+pub fn verify_reflex_state_integrity(data_dir: &Path) -> Result<(), String> {
+    let dir = data_dir.join("reflex");
+    let _lock = acquire_state_lock(&dir).map_err(|e| format!("lock: {e}"))?;
+    let _p: Option<Persisted> = load_enveloped_state(&dir.join("state.json"))?;
+    let _s: Option<HashMap<String, SavedSession>> =
+        load_enveloped_state(&dir.join("sessions.json"))?;
+    Ok(())
+}
+
 impl Global {
     fn load(dir: PathBuf) -> Global {
-        let p = std::fs::read_to_string(dir.join("state.json"))
+        let _lock = acquire_state_lock(&dir).ok();
+        let p = load_enveloped_state::<Persisted>(&dir.join("state.json"))
             .ok()
-            .and_then(|t| serde_json::from_str::<Persisted>(&t).ok())
+            .flatten()
             .unwrap_or_default();
         let saved: HashMap<String, SavedSession> =
-            std::fs::read_to_string(dir.join("sessions.json"))
+            load_enveloped_state::<HashMap<String, SavedSession>>(&dir.join("sessions.json"))
                 .ok()
-                .and_then(|t| serde_json::from_str(&t).ok())
+                .flatten()
                 .unwrap_or_default();
         let sessions = saved
             .into_iter()
@@ -1485,19 +1577,11 @@ impl Global {
     }
 
     fn persist(&mut self, force: bool) {
-        static PERSIST_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let now = Utc::now().timestamp();
         if !(force || (self.dirty && now - self.last_persist >= PERSIST_EVERY_SECS)) {
             return;
         }
-        if std::fs::create_dir_all(&self.dir).is_err() {
-            return;
-        }
-        let p_nonce = PERSIST_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = self
-            .dir
-            .join(format!("state.json.tmp.{}.{p_nonce}", std::process::id()));
-        let Ok(text) = serde_json::to_string(&self.p) else {
+        let Ok(_lock) = acquire_state_lock(&self.dir) else {
             return;
         };
         let saved: HashMap<&String, SavedSession> = self
@@ -1540,18 +1624,8 @@ impl Global {
                 )
             })
             .collect();
-        let sessions_tmp = self.dir.join(format!(
-            "sessions.json.tmp.{}.{p_nonce}",
-            std::process::id()
-        ));
-        if let Ok(t) = serde_json::to_string(&saved)
-            && std::fs::write(&sessions_tmp, t).is_ok()
-        {
-            let _ = std::fs::rename(&sessions_tmp, self.dir.join("sessions.json"));
-        }
-        if std::fs::write(&tmp, text).is_ok()
-            && std::fs::rename(&tmp, self.dir.join("state.json")).is_ok()
-        {
+        let _ = write_enveloped_atomic(&self.dir, "sessions.json", &saved);
+        if write_enveloped_atomic(&self.dir, "state.json", &self.p).is_ok() {
             self.dirty = false;
             self.last_persist = now;
         }

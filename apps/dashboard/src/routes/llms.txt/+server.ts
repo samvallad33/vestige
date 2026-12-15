@@ -5,7 +5,7 @@ export const prerender = true;
 export function GET() {
 	const text = `# Vestige
 
-> Vestige stops AI coding agents from running destructive commands, leaking secrets, or forgetting yesterday's architecture decisions. It runs locally in Rust as an MCP server, command guardrail, signed audit log, and cross-session memory engine for Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity.
+> Vestige stops AI coding agents from running destructive commands, leaking secrets, or forgetting yesterday's architecture decisions. It runs locally in Rust as an MCP server, pre-execution authority, deterministic execution gate, signed audit log, and cross-session memory engine for Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity.
 
 ## Core Pages
 
@@ -20,7 +20,7 @@ export function GET() {
 - [Vestige vs Zep and Graphiti](${SITE_URL}/vs/zep/): Single local Rust binary comparison against Zep Cloud and Neo4j-backed Graphiti.
 - [Vestige vs Supermemory](${SITE_URL}/vs/supermemory/): Uncapped local disk storage at $0.00 runtime cost compared against metered hosted cloud context APIs.
 - [Vestige vs Letta and MemGPT](${SITE_URL}/vs/letta/): Editor-native MCP server and sub-10ms Rust hooks compared against standalone Python and Postgres agent servers.
-- [Vestige vs MCP Security Scanners](${SITE_URL}/vs/mcp-security/): Runtime PreToolUse command firewall and DSSE PR proofs compared against nono, Skylos, Snyk agent-scan, and Guardrails AI.
+- [Vestige vs MCP Security Scanners](${SITE_URL}/vs/mcp-security/): Runtime PreToolUse command firewall and DSSE PR proofs compared against nono, Skylos, and Snyk agent-scan.
 - [Native Rust Hooks](${SITE_URL}/hooks/): PreToolUse command blocking across 102 safety rules, automatic standing-rule saves, and git commit receipts.
 - [Proof-Carrying PRs](${SITE_URL}/proof-carrying-pr/): Offline in-toto Statement v1 DSSE verification in GitHub Actions.
 - [Audit Logs for Cursor and Claude Code](${SITE_URL}/audit-log/): Tamper-evident BLAKE3 audit trails for SOC 2 and EU AI Act readiness.

@@ -716,14 +716,25 @@ fn shares_provenance(
     if star_bit != 0 && (ctx.t_mask[cand] & star_bit) != 0 {
         return true;
     }
-    let shared_topical = ctx.t_mask[cand] & ctx.t_mask[t0] & topical_mask;
-    if shared_topical != 0 {
+    let mut shared_mask = crate::retrieval::materialized_view::GroupMask::from_u64(
+        ctx.t_mask[cand] & ctx.t_mask[t0] & topical_mask,
+    );
+    // Preserve high-index groups (`gi >= 62`) using `GroupMask` overflow so long queries never truncate.
+    for qt in &ctx.plan.terms {
+        if let Some(gi) = qt.group
+            && gi >= 62
+            && tr0.content.contains(&qt.id)
+            && trc.content.contains(&qt.id)
+        {
+            shared_mask.set(gi);
+        }
+    }
+    if !shared_mask.is_empty() {
         // Require at least one corpus-selective shared topical group (`df <= max(3, ns/5)`)
         // so generic ambient nouns like "project" never bridge unrelated topics.
         let sel_df_cap = ((ctx.ns / 5) as u32).max(3);
         let has_selective_shared = ctx.plan.terms.iter().any(|qt| {
-            qt.group
-                .is_some_and(|gi| gi < 62 && (shared_topical & (1u64 << gi)) != 0)
+            qt.group.is_some_and(|gi| shared_mask.contains(gi))
                 && ctx.ix.s_stats.df.get(&qt.id).copied().unwrap_or(u32::MAX) <= sel_df_cap
         });
         if has_selective_shared || ctx.ns < 8 {
@@ -784,11 +795,12 @@ fn apply_forward_supersession_chain(ctx: &mut RankCtx<'_>, topical_mask: u64, st
     let t0_stale = has_initial_or_stale_cue(&tr0.body_for_headers);
     let t0_topical_cnt = (ctx.t_mask[t0] & topical_mask).count_ones();
 
+    let topical_group_mask =
+        crate::retrieval::materialized_view::GroupMask::from_u64(topical_mask);
     let mut query_topical_tids: Vec<u32> = Vec::new();
     for qt in &ctx.plan.terms {
         if let Some(gi) = qt.group
-            && gi < 62
-            && (topical_mask & (1u64 << gi)) != 0
+            && (topical_group_mask.contains(gi) || gi >= 62)
             && !query_topical_tids.contains(&qt.id)
         {
             query_topical_tids.push(qt.id);

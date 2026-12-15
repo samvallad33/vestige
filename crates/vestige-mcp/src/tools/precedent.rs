@@ -627,12 +627,64 @@ fn build_item(rec: &Value, permits: &[Value]) -> Value {
                 obj.insert(k.to_string(), v.clone());
             }
         }
+        for k in [
+            "owasp_asi",
+            "latency_us",
+            "event",
+            "target",
+            "command",
+            "call",
+            "provider_id",
+            "runtime",
+        ] {
+            if let Some(v) = rec.get(k) {
+                obj.insert(k.to_string(), v.clone());
+            }
+        }
+        let has_runtime = obj
+            .get("runtime")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || obj
+                .get("runtime")
+                .is_some_and(|v| !v.is_null() && !v.is_string());
+        if !has_runtime
+            && let Some(rt) = derive_runtime(rec)
+        {
+            obj.insert("runtime".to_string(), json!(rt));
+        }
         if let Some(p) = find_permit(permits, rec) {
             obj.insert("permit".to_string(), p.clone());
         }
     }
     mask_value(&mut item);
     item
+}
+
+fn derive_runtime(rec: &Value) -> Option<String> {
+    for key in ["source", "via"] {
+        if let Some(raw) = rec.get(key).and_then(Value::as_str).map(str::trim)
+            && !raw.is_empty()
+        {
+            if key == "via" && raw.eq_ignore_ascii_case("permit") {
+                continue;
+            }
+            let cleaned = raw
+                .strip_prefix("vestige-hook:")
+                .or_else(|| raw.strip_prefix("hook:"))
+                .unwrap_or(raw)
+                .trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    if let Some(via) = rec.get("via").and_then(Value::as_str).map(str::trim)
+        && !via.is_empty()
+    {
+        return Some(via.to_string());
+    }
+    None
 }
 
 pub(crate) fn mask_secrets(s: &str) -> String {
@@ -981,4 +1033,14 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 pub fn execute_wide(args: Option<Value>, max_limit: usize) -> Result<Value, String> {
     let q = parse_query_capped(args, max_limit)?;
     Ok(run(&operator_home(), &q))
+}
+
+/// Same wider dashboard reader parameterized over an explicit `OPERATOR_HOME` directory.
+pub fn execute_wide_in_home(
+    home: &Path,
+    args: Option<Value>,
+    max_limit: usize,
+) -> Result<Value, String> {
+    let q = parse_query_capped(args, max_limit)?;
+    Ok(run(home, &q))
 }

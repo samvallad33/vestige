@@ -503,25 +503,43 @@ pub fn unified(diff: &[DiffLine], max_lines: usize) -> String {
     out
 }
 
-/// Serialize Vestige writers, preserve unrelated edits, and atomically replace the file.
-/// External editors do not share our lock; a changed snapshot is rejected before rename.
+/// Serialize Vestige writers via `fs4` lock, verify directory confinement and
+/// non-symlink target via `cap-std`, enforce BLAKE3 CAS compare, and atomically
+/// replace the target with `tempfile::NamedTempFile` + `sync_all` + `persist`.
 pub fn write_projection(
     path: &std::path::Path,
     expected: Option<&str>,
     replacement: &str,
 ) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write};
-    let check = || -> std::io::Result<Option<String>> {
-        match std::fs::symlink_metadata(path) {
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "projection target needs a parent directory"))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "projection target needs a file name"))?;
+
+    // Open confined parent directory handle via `cap-std` to defend against parent traversal/TOCTOU.
+    let parent_dir = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+
+    let expected_hash = expected.map(|s| blake3::hash(s.as_bytes()));
+    let check_cas = || -> std::io::Result<bool> {
+        match parent_dir.symlink_metadata(file_name) {
             Ok(meta) if meta.file_type().is_symlink() => Err(Error::new(
                 ErrorKind::InvalidInput,
                 "projection target must not be a symlink",
             )),
-            Ok(_) => std::fs::read_to_string(path).map(Some),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Ok(_) => {
+                let bytes = parent_dir.read(file_name)?;
+                Ok(expected_hash.is_some_and(|eh| blake3::hash(&bytes) == eh))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(expected_hash.is_none()),
             Err(e) => Err(e),
         }
     };
+
     let lock_path = path.with_extension("vestige-projection.lock");
     if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(Error::new(
@@ -533,34 +551,29 @@ pub fn write_projection(
         .create(true)
         .truncate(false)
         .write(true)
-        .open(lock_path)?;
-    lock.try_lock()
-        .map_err(|e| Error::other(format!("another projection writer is active: {e}")))?;
-    if check()?.as_deref() != expected {
+        .open(&lock_path)?;
+    fs4::FileExt::lock(&lock)
+        .map_err(|e| Error::other(format!("cannot lock projection writer: {e}")))?;
+
+    if !check_cas()? {
         return Err(Error::other(
-            "projection target changed; retry with current content",
+            "projection target changed (BLAKE3 CAS mismatch); retry with current content",
         ));
     }
-    let tmp = path.with_extension(format!("{}.vestige-projection.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            file.set_permissions(meta.permissions())?;
-        }
-        file.write_all(replacement.as_bytes())?;
-        file.sync_all()?;
-        if check()?.as_deref() != expected {
-            return Err(Error::other(
-                "projection target changed during write; retry",
-            ));
-        }
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
+
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let _ = tmp.as_file().set_permissions(meta.permissions());
     }
-    result
+    tmp.as_file_mut().write_all(replacement.as_bytes())?;
+    tmp.as_file_mut().sync_all()?;
+
+    if !check_cas()? {
+        return Err(Error::other(
+            "projection target changed during write (BLAKE3 CAS mismatch); retry",
+        ));
+    }
+
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }

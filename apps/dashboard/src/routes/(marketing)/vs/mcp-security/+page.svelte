@@ -14,7 +14,7 @@
 			baseSoftwareSchema(),
 			{
 				'@type': 'TechArticle',
-				headline: 'Vestige vs nono, Skylos, Snyk agent-scan, and Guardrails AI: Runtime PreToolUse Safety Kernel',
+				headline: 'Vestige vs nono, Skylos, and Snyk agent-scan: Runtime PreToolUse Safety Kernel',
 				datePublished: RELEASE_DATE,
 				dateModified: RELEASE_DATE,
 				proficiencyLevel: 'Expert',
@@ -47,14 +47,14 @@
 
 <HubShell
 	title="Vestige vs nono, Skylos, and Snyk agent-scan | Runtime PreToolUse MCP Firewall"
-	description="Compare Vestige against nono, Skylos, Snyk agent-scan, and Guardrails AI for stopping destructive Claude Code and Cursor commands, secret leaks, and unverified pull requests."
+	description="Compare Vestige against nono, Skylos, and Snyk agent-scan for stopping destructive Claude Code and Cursor commands, secret leaks, and unverified pull requests."
 	path="/vs/mcp-security/"
 	{jsonLd}
 >
 	<article class="space-y-8">
 		<header class="space-y-4 border-b border-[#243836] pb-8">
 			<p class="text-xs font-semibold uppercase tracking-widest text-[#29F2A9]">
-				MCP Security and Command Guardrail Comparison
+				MCP Security and Pre-Execution Authority Comparison
 			</p>
 			<h1 class="text-3xl font-bold text-white md:text-4xl">
 				How to stop coding agents from running destructive commands, leaking secrets, or shipping unverified PRs
@@ -72,7 +72,7 @@
 						<tr>
 							<th class="px-4 py-3">Dimension</th>
 							<th class="px-4 py-3">Vestige v{RELEASE_VERSION}</th>
-							<th class="px-4 py-3">nono / Skylos / agent-scan / Guardrails AI</th>
+							<th class="px-4 py-3">nono / Skylos / Snyk agent-scan</th>
 						</tr>
 					</thead>
 					<tbody class="divide-y divide-[#243836]">

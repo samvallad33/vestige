@@ -20,7 +20,7 @@
 
 <HubShell
 	title="Vestige vs Zep and Graphiti | Local Rust Temporal Memory Without Neo4j"
-	description="Compare Vestige against Zep Cloud and Graphiti across LongMemEval-S, temporal reasoning, Neo4j or FalkorDB dependencies, data privacy, and native editor guardrails."
+	description="Compare Vestige against Zep Cloud and Graphiti across LongMemEval-S, temporal reasoning, Neo4j or FalkorDB dependencies, data privacy, and native editor pre-execution authority."
 	path="/vs/zep/"
 	{jsonLd}
 >

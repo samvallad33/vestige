@@ -1159,6 +1159,8 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
     .to_string();
     let mut gate_child = Command::new(&vestige_cli)
         .args(["gate", "hook", "--source", "claude", "--no-receipt"])
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
         .env("VESTIGE_DATA_DIR", &data_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1193,6 +1195,8 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
     .to_string();
     let mut pass_child = Command::new(&vestige_cli)
         .args(["gate", "hook", "--source", "claude", "--no-receipt"])
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
         .env("VESTIGE_DATA_DIR", &data_dir)
         .env("VESTIGE_REQUIRE_PASSPORT", "1")
         .env_remove("VESTIGE_PASSPORT")

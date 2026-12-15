@@ -39,7 +39,7 @@
 
 <HubShell
 	title="Vestige vs Supermemory | Unlimited Local Rust Memory With Zero Cloud Egress"
-	description="Compare Vestige and Supermemory across local data residency, uncapped disk storage, $0.00 CPU retrieval, 102 PreToolUse command guardrails, and SOC 2 BLAKE3 audit receipts."
+	description="Compare Vestige and Supermemory across local data residency, uncapped disk storage, $0.00 CPU retrieval, 102 PreToolUse deterministic execution gates, and SOC 2 BLAKE3 audit receipts."
 	path="/vs/supermemory/"
 	{jsonLd}
 >
@@ -52,7 +52,7 @@
 				Vestige vs Supermemory: keep every architectural decision local, uncapped, and cryptographically signed
 			</h1>
 			<p class="text-sm leading-relaxed text-[#c6deda]">
-				Hosted context APIs send developer prompts and repository context to external servers under monthly token or document quotas. Vestige runs completely on your workstation in native Rust with uncapped local Strata storage, zero runtime API cost, 102 pre-execution command guardrails, and offline verifiable audit trails.
+				Hosted context APIs send developer prompts and repository context to external servers under monthly token or document quotas. Vestige runs completely on your workstation in native Rust with uncapped local Strata storage, zero runtime API cost, 102 pre-execution deterministic execution gates, and offline verifiable audit trails.
 			</p>
 		</header>
 

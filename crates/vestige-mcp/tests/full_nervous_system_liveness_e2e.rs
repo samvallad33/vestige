@@ -17,6 +17,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -30,6 +31,7 @@ struct StdioMcpClient {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: Receiver<String>,
+    stderr_log: Arc<Mutex<String>>,
     next_id: u64,
 }
 
@@ -38,6 +40,7 @@ impl StdioMcpClient {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .env("HOME", home)
+            .env("USERPROFILE", home)
             .env("VESTIGE_DATA_DIR", data_dir)
             .env("VESTIGE_STORES_REGISTRY", home.join(".vestige/stores.json"))
             .env("VESTIGE_DASHBOARD_ENABLED", "false")
@@ -50,7 +53,20 @@ impl StdioMcpClient {
         let mut child = cmd.spawn().expect("spawn stdio MCP process");
         let stdin = child.stdin.take().expect("stdin");
         let raw_stdout = child.stdout.take().expect("stdout");
+        let raw_stderr = child.stderr.take().expect("stderr");
         let (tx, stdout) = channel();
+        let stderr_log = Arc::new(Mutex::new(String::new()));
+        let stderr_buf = Arc::clone(&stderr_log);
+        std::thread::spawn(move || {
+            for line in BufReader::new(raw_stderr).lines().map_while(Result::ok) {
+                if let Ok(mut guard) = stderr_buf.lock() {
+                    if guard.len() < 16_384 {
+                        guard.push_str(&line);
+                        guard.push('\n');
+                    }
+                }
+            }
+        });
         std::thread::spawn(move || {
             for line in BufReader::new(raw_stdout).lines().map_while(Result::ok) {
                 if tx.send(line).is_err() {
@@ -62,6 +78,7 @@ impl StdioMcpClient {
             child,
             stdin: Some(stdin),
             stdout,
+            stderr_log,
             next_id: 0,
         }
     }
@@ -105,10 +122,24 @@ impl StdioMcpClient {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    panic!("timed out waiting for JSON-RPC response id={id} method={method}");
+                    let err_txt = self
+                        .stderr_log
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    panic!(
+                        "timed out waiting for JSON-RPC response id={id} method={method}; stderr={err_txt}"
+                    );
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    panic!("stdout disconnected before JSON-RPC response id={id} method={method}");
+                    let err_txt = self
+                        .stderr_log
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    panic!(
+                        "stdout disconnected before JSON-RPC response id={id} method={method}; stderr={err_txt}"
+                    );
                 }
             }
         }
@@ -216,8 +247,16 @@ fn four_crate_workspace_and_shipped_binaries_are_alive() {
     dirs.sort();
     assert_eq!(
         dirs,
-        vec!["strata", "vestige-core", "vestige-hook", "vestige-mcp"],
-        "workspace must be consolidated to strictly 4 load-bearing crates"
+        vec![
+            "strata",
+            "vestige-audio",
+            "vestige-core",
+            "vestige-hook",
+            "vestige-mcp",
+            "vestige-observatory",
+            "vestige-telemetry"
+        ],
+        "workspace must match the 7 stacked load-bearing crates"
     );
 
     for bin in [
@@ -752,28 +791,60 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
     drop(mcp);
 
     // 4. Exercise `vestige proxy` wrapping a downstream stdio MCP responder.
-    let mock_mcp = tmp.path().join("mock_mcp.py");
+    // Compile a tiny zero-dependency Rust stdio mock so this test works on every
+    // OS (including Windows hosts without `python3` installed).
+    let mock_mcp_rs = tmp.path().join("mock_mcp.rs");
+    let mock_mcp_bin = tmp
+        .path()
+        .join(if cfg!(windows) { "mock_mcp.exe" } else { "mock_mcp" });
     std::fs::write(
-        &mock_mcp,
-        r#"import sys, json
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    mid = msg.get("id")
-    if mid is None:
-        continue
-    method = msg.get("method")
-    if method == "initialize":
-        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1.0"}}}
-    else:
-        resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "downstream-ok"}]}}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#,
+        &mock_mcp_rs,
+        r##"use std::io::{BufRead, Write};
+fn main() {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let t = line.trim();
+        if t.is_empty() || !t.contains("\"id\"") {
+            continue;
+        }
+        let id = t
+            .split("\"id\":")
+            .nth(1)
+            .and_then(|s| s.split([',', '}']).next())
+            .unwrap_or("1")
+            .trim();
+        let resp = if t.contains("\"initialize\"") {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"2025-03-26","capabilities":{{}},"serverInfo":{{"name":"mock","version":"1.0"}}}}}}"#
+            )
+        } else {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"downstream-ok"}}]}}}}"#
+            )
+        };
+        let _ = writeln!(stdout, "{resp}");
+        let _ = stdout.flush();
+    }
+}
+"##,
     )
-    .expect("write mock_mcp.py");
+    .expect("write mock_mcp.rs");
+    let rustc_bin = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let rustc_out = Command::new(&rustc_bin)
+        .args([
+            "--edition=2024",
+            mock_mcp_rs.to_str().unwrap(),
+            "-o",
+            mock_mcp_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile mock_mcp.rs with rustc");
+    assert!(
+        rustc_out.status.success(),
+        "rustc mock_mcp failed: {}",
+        String::from_utf8_lossy(&rustc_out.stderr)
+    );
 
     let mut proxy = StdioMcpClient::spawn(
         Path::new(env!("CARGO_BIN_EXE_vestige")),
@@ -782,8 +853,7 @@ for line in sys.stdin:
             "--data-dir",
             data_dir.to_str().unwrap(),
             "--",
-            "python3",
-            mock_mcp.to_str().unwrap(),
+            mock_mcp_bin.to_str().unwrap(),
         ],
         &data_dir,
         &home,

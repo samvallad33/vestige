@@ -81,6 +81,8 @@
 /// Actor provenance (#252 Phase A): process did:key identity, the
 /// operator-controlled versioned role policy, and neutral resolution.
 pub mod actor;
+/// Canonical Strata causal graph engine, `EDGE_RULES`, 6-tier `why_not`, and bitemporal `evaluate_forgotten_at`.
+pub mod causal;
 /// Receipt-frame names (`SignedWriterFrame`, `fold_writer_chains`) the mesh
 /// fold in `strata-store` does not expose. See `chain_fold` module docs.
 pub mod chain_fold;

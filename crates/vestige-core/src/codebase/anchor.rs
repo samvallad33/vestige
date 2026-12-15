@@ -85,6 +85,9 @@ pub const MAX_SPAN_LINES: usize = 400;
 /// an honest [`AnchorStatus::Unverifiable`] rather than a guessed verdict.
 const MAX_RELOCATION_WINDOWS: usize = 50_000;
 
+/// Strict wall-clock budget for Tier-3 relocation scanning (5 ms).
+const RELOCATION_BUDGET_MS: u64 = 5;
+
 /// How many lines after a definition line to keep looking for the opening
 /// brace of its block (a wrapped signature).
 const BRACE_LOOKAHEAD: usize = 6;
@@ -473,9 +476,95 @@ fn indent_width(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
+/// Count real code `{` and `}` on `line`, ignoring braces inside string literals
+/// (`"..."`, `'...'` with backslash escapes), line comments (`//...`), and
+/// multi-line block comments (`/* ... */`). Returns `(opens, closes, saw_close)`.
+fn count_code_braces(line: &str, in_block_comment: &mut bool) -> (i32, i32, bool) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut opens = 0i32;
+    let mut closes = 0i32;
+    let mut saw_close = false;
+    let mut in_double = false;
+    let mut in_single = false;
+
+    while i < bytes.len() {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        let next = bytes.get(i + 1).copied().unwrap_or(0);
+
+        if *in_block_comment {
+            if b == b'*' && next == b'/' {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'/' && next == b'/' {
+            break;
+        }
+        if b == b'/' && next == b'*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            // Distinguish Rust lifetimes (`'a`, `'static`) from char/string literals (`'{'`, `'a'`).
+            let is_char_or_str = bytes.get(i + 1).is_some_and(|&c1| {
+                (c1 == b'\\' && bytes.get(i + 3) == Some(&b'\''))
+                    || (c1 != b'\\' && bytes.get(i + 2) == Some(&b'\''))
+                    || (c1 == b'\'')
+            });
+            if is_char_or_str {
+                in_single = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            opens = opens.saturating_add(1);
+        } else if b == b'}' {
+            closes = closes.saturating_add(1);
+            saw_close = true;
+        }
+        i += 1;
+    }
+
+    (opens, closes, saw_close)
+}
+
 /// Find the last line (1-based, inclusive) of the block that starts at
-/// `def_line`. Braces first (Rust/TS/Go/Java/C/...), indentation second
-/// (Python/Ruby/YAML), and the definition line alone as the floor.
+/// `def_line`. String/comment-aware braces first (Rust/TS/Go/Java/C/...),
+/// indentation second (Python/Ruby/YAML), and the definition line alone as floor.
 fn block_end(lines: &[&str], def_line: u32) -> u32 {
     let def_idx = (def_line as usize).saturating_sub(1);
     if def_idx >= lines.len() {
@@ -483,19 +572,23 @@ fn block_end(lines: &[&str], def_line: u32) -> u32 {
     }
     let hard_cap = (def_idx + MAX_SPAN_LINES).min(lines.len());
 
-    // Brace matching. Start counting from the first line at/after the
-    // definition that contains an opening brace, to tolerate a wrapped
-    // signature spilling the `{` onto a later line.
-    let brace_start = (def_idx..(def_idx + BRACE_LOOKAHEAD).min(lines.len()))
-        .find(|&i| lines.get(i).is_some_and(|line| line.contains('{')));
+    // String/comment-aware brace matching. Start counting from the first line at/after
+    // the definition that contains a real code `{`.
+    let brace_start = (def_idx..(def_idx + BRACE_LOOKAHEAD).min(lines.len())).find(|&i| {
+        lines.get(i).is_some_and(|line| {
+            let mut in_bc = false;
+            count_code_braces(line, &mut in_bc).0 > 0
+        })
+    });
     if let Some(start) = brace_start
         && let Some(span) = lines.get(start..hard_cap)
     {
         let mut depth: i32 = 0;
+        let mut in_block_comment = false;
         for (offset, line) in span.iter().enumerate() {
-            depth += i32::try_from(line.matches('{').count()).unwrap_or(i32::MAX);
-            depth -= i32::try_from(line.matches('}').count()).unwrap_or(i32::MAX);
-            if depth <= 0 && line.contains('}') {
+            let (opens, closes, saw_close) = count_code_braces(line, &mut in_block_comment);
+            depth = depth.saturating_add(opens).saturating_sub(closes);
+            if depth <= 0 && saw_close {
                 return u32::try_from(start + offset + 1).unwrap_or(u32::MAX);
             }
         }
@@ -737,31 +830,59 @@ fn resolve_span(source: &str, draft: &AnchorDraft) -> Option<(u32, u32)> {
 // CAPTURE
 // ============================================================================
 
-/// Resolve an anchor path against the repository root. Absolute paths are used
-/// as given (a user may legitimately record one).
-fn resolve_path(repo_root: &Path, file_path: &str) -> PathBuf {
+/// Resolve and strictly confine `file_path` inside `repo_root` using `strict-path`.
+/// Rejects `..` escapes, symlinks pointing outside `repo_root`, and out-of-repo absolute paths.
+fn confine_anchor_path(repo_root: &Path, file_path: &str) -> Result<PathBuf, String> {
+    let boundary = strict_path::PathBoundary::<()>::try_new(repo_root)
+        .map_err(|e| format!("repository root confinement failed: {e}"))?;
     let candidate = Path::new(file_path);
-    if candidate.is_absolute() {
-        candidate.to_path_buf()
+    let rel = if candidate.is_absolute() {
+        let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        if let Ok(stripped) = candidate.strip_prefix(repo_root) {
+            stripped.to_path_buf()
+        } else if let Ok(stripped) = candidate.strip_prefix(&canon_root) {
+            stripped.to_path_buf()
+        } else {
+            return Err("anchor path escapes repository root".to_string());
+        }
     } else {
-        repo_root.join(candidate)
-    }
+        candidate.to_path_buf()
+    };
+    let confined = boundary
+        .strict_join(&rel)
+        .map_err(|e| format!("anchor path escapes repository root: {e}"))?;
+    Ok(PathBuf::from(confined.interop_path()))
 }
 
-/// Read a file for anchoring, refusing anything too large or not valid UTF-8.
-fn read_anchor_file(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat file: {e}"))?;
-    if !meta.is_file() {
+/// Read a confined file inside `repo_root` via `cap-std`, refusing symlinks,
+/// non-regular files, files above `MAX_ANCHORED_FILE_BYTES`, or invalid UTF-8.
+fn read_confined_anchor_file(repo_root: &Path, file_path: &str) -> Result<String, String> {
+    let confined = confine_anchor_path(repo_root, file_path)?;
+    let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let rel = confined
+        .strip_prefix(&canon_root)
+        .or_else(|_| confined.strip_prefix(repo_root))
+        .map_err(|_| "anchor path escapes repository root".to_string())?;
+    let dir = cap_std::fs::Dir::open_ambient_dir(&canon_root, cap_std::ambient_authority())
+        .map_err(|e| format!("cannot open repository root: {e}"))?;
+    let sym_meta = dir
+        .symlink_metadata(rel)
+        .map_err(|e| format!("cannot stat file: {e}"))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("anchored path must not be a symlink".to_string());
+    }
+    if !sym_meta.is_file() {
         return Err("path is not a regular file".to_string());
     }
-    if meta.len() > MAX_ANCHORED_FILE_BYTES {
+    if sym_meta.len() > MAX_ANCHORED_FILE_BYTES {
         return Err(format!(
             "file is {} bytes, above the {} byte anchoring limit",
-            meta.len(),
+            sym_meta.len(),
             MAX_ANCHORED_FILE_BYTES
         ));
     }
-    std::fs::read_to_string(path).map_err(|e| format!("cannot read file as UTF-8 text: {e}"))
+    dir.read_to_string(rel)
+        .map_err(|e| format!("cannot read file as UTF-8 text: {e}"))
 }
 
 /// Turn a draft into a stored anchor by hashing what it points at *today*.
@@ -788,8 +909,7 @@ pub fn capture_anchor(node_id: &str, repo_root: &Path, draft: &AnchorDraft) -> C
         last_status: None,
     };
 
-    let path = resolve_path(repo_root, &draft.file_path);
-    let Ok(source) = read_anchor_file(&path) else {
+    let Ok(source) = read_confined_anchor_file(repo_root, &draft.file_path) else {
         return anchor;
     };
     let Some((start, end)) = resolve_span(&source, draft) else {
@@ -866,7 +986,17 @@ pub fn verify_anchor(anchor: &CodeAnchor, repo_root: &Path) -> AnchorVerificatio
             None,
         );
     }
-    let path = resolve_path(repo_root, &anchor.file_path);
+    let path = match confine_anchor_path(repo_root, &anchor.file_path) {
+        Ok(p) => p,
+        Err(reason) => {
+            return verdict(
+                anchor,
+                AnchorStatus::Unverifiable,
+                format!("`{}` rejected by repo confinement: {reason}.", anchor.file_path),
+                None,
+            );
+        }
+    };
 
     let Ok(exists) = path.try_exists() else {
         return verdict(
@@ -889,7 +1019,7 @@ pub fn verify_anchor(anchor: &CodeAnchor, repo_root: &Path) -> AnchorVerificatio
         );
     }
 
-    let source = match read_anchor_file(&path) {
+    let source = match read_confined_anchor_file(repo_root, &anchor.file_path) {
         Ok(text) => text,
         Err(reason) => {
             return verdict(
@@ -958,10 +1088,44 @@ pub fn verify_anchor(anchor: &CodeAnchor, repo_root: &Path) -> AnchorVerificatio
             );
         }
 
-        // Relocation scan: the same content may simply have moved.
+        // Tier 2: Direct symbol-definition jump (O(1) hash check before any scan).
+        if let Some(symbol) = anchor.symbol.as_deref()
+            && let Some(sym_line) = find_symbol_definition(&source, symbol)
+            && let Some(idx) = normalized.iter().position(|(line, _)| *line == sym_line)
+            && let Some(window) = texts.get(idx..idx + span_len)
+            && hash_normalized(window) == expected
+        {
+            return verdict(
+                anchor,
+                AnchorStatus::Moved,
+                format!(
+                    "Anchored symbol `{symbol}` moved from line {} to line {sym_line} in `{}` with identical v2 content fingerprint.",
+                    anchor
+                        .start_line
+                        .map_or_else(|| "?".to_string(), |l| l.to_string()),
+                    anchor.file_path
+                ),
+                Some(sym_line),
+            );
+        }
+
+        // Tier 3: Bounded relocation scan with strict 5ms wall-clock budget cap.
         let windows = texts.len() - span_len + 1;
         if windows <= MAX_RELOCATION_WINDOWS {
+            let started = std::time::Instant::now();
+            let budget = std::time::Duration::from_millis(RELOCATION_BUDGET_MS);
             for start in 0..windows {
+                if start.trailing_zeros() >= 8 && started.elapsed() >= budget {
+                    return verdict(
+                        anchor,
+                        AnchorStatus::Unverifiable,
+                        format!(
+                            "`{}` relocation scan exceeded {RELOCATION_BUDGET_MS}ms budget after {start}/{windows} windows; leaving anchor unverifiable.",
+                            anchor.file_path
+                        ),
+                        None,
+                    );
+                }
                 if texts
                     .get(start..start + span_len)
                     .is_some_and(|window| hash_normalized(window) == expected)

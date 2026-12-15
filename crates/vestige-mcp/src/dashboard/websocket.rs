@@ -1,7 +1,10 @@
 //! WebSocket handler for real-time event streaming.
 //!
-//! Clients connect to `/ws` and receive all VestigeEvents as JSON.
-//! Also sends heartbeats every 5 seconds with system stats.
+//! Clients connect to `/ws` and receive:
+//! 1. Immediate replay of buffered binary `TelemetryFrame`s (256-byte `#[repr(C)]` frames)
+//! 2. Live binary `TelemetryFrame`s from `vestige-hook`, `Operator`, `RSB`, `Strata`, and `Passport`
+//! 3. JSON `VestigeEvent`s and 5-second heartbeats for backwards compatibility
+//! 4. Explicit `EventsDropped` markers (both binary and JSON) if backpressure occurs
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -11,6 +14,7 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
+use vestige_telemetry::{EventsDroppedPayload, TelemetryFrame};
 
 use super::events::VestigeEvent;
 use super::state::AppState;
@@ -22,8 +26,6 @@ pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    // Validate Origin header (browsers always send it for WebSocket upgrades).
-    // Non-browser clients (curl, wscat) won't have Origin — allowed since localhost-only.
     match headers.get("origin").and_then(|v| v.to_str().ok()) {
         Some(origin) => {
             let allowed =
@@ -49,10 +51,11 @@ pub async fn ws_handler(
 async fn handle_socket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
     let mut event_rx: broadcast::Receiver<VestigeEvent> = state.subscribe();
+    let mut telemetry_rx: broadcast::Receiver<TelemetryFrame> = state.subscribe_telemetry();
 
     debug!("WebSocket client connected");
 
-    // Send initial connection event
+    // 1. Send initial JSON connection event
     let welcome = serde_json::json!({
         "type": "Connected",
         "data": {
@@ -68,18 +71,31 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         return;
     }
 
+    // 2. Replay bounded in-memory telemetry ring buffer immediately so mid-session
+    // dashboard opens have zero silent gaps.
+    let replay_frames = state.replay_telemetry();
+    let mut last_replayed_seq = 0u64;
+    for frame in replay_frames {
+        last_replayed_seq = last_replayed_seq.max(frame.header.seq);
+        if sender
+            .send(Message::Binary(frame.as_bytes().to_vec().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
     // Heartbeat interval
     let heartbeat_state = state.clone();
     let (heartbeat_tx, mut heartbeat_rx) = tokio::sync::mpsc::channel::<String>(16);
 
-    // Heartbeat task
     let heartbeat_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             interval.tick().await;
             let uptime = heartbeat_state.start_time.elapsed().as_secs();
 
-            // Get live stats
             let (memory_count, avg_retention) =
                 heartbeat_state.storage.get_stats().map_or((0, 0.0), |s| {
                     (
@@ -88,7 +104,6 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     )
                 });
 
-            // v2.0.5: live count of memories being actively forgotten
             let suppressed_count = heartbeat_state.storage.count_suppressed().unwrap_or(0);
 
             let event = VestigeEvent::Heartbeat {
@@ -105,18 +120,61 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     });
 
-    // Main loop: forward events + heartbeats to client, handle incoming messages
     let stopped = state.stopped();
     tokio::pin!(stopped);
     loop {
         tokio::select! {
-            // The dashboard stopped serving (its last `vestige dashboard`
-            // lease closed): end the socket with the listener.
             () = &mut stopped => {
                 let _ = sender.send(Message::Close(None)).await;
                 break;
             }
-            // Broadcast event from cognitive engine
+            // Binary telemetry stream (RsbHydration, OperatorPreToolUse, OperatorPostToolUse, StrataCommit, PassportLifecycle)
+            t_recv = telemetry_rx.recv() => {
+                match t_recv {
+                    Ok(frame) => {
+                        if frame.header.seq <= last_replayed_seq {
+                            continue;
+                        }
+                        if sender
+                            .send(Message::Binary(frame.as_bytes().to_vec().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        warn!(missed, "WebSocket binary telemetry subscriber lagged; events dropped");
+                        let dropped_frame = TelemetryFrame::from_events_dropped(
+                            state.next_telemetry_seq(),
+                            AppState::now_us(),
+                            &EventsDroppedPayload {
+                                missed_count: missed,
+                                oldest_lost_seq: last_replayed_seq.saturating_add(1),
+                            },
+                        );
+                        if sender
+                            .send(Message::Binary(dropped_frame.as_bytes().to_vec().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let gap = serde_json::json!({
+                            "type": "EventsDropped",
+                            "data": {
+                                "missed": missed,
+                                "timestamp": Utc::now().to_rfc3339(),
+                            }
+                        });
+                        if sender.send(Message::Text(gap.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            // Legacy JSON cognitive events
             received = event_rx.recv() => {
                 match received {
                     Ok(event) => {
@@ -125,10 +183,6 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             break;
                         }
                     }
-                    // The broadcast channel is bounded; a subscriber that
-                    // falls behind loses the oldest events. Never resume
-                    // silently: tell the client how many it missed so it can
-                    // refetch state instead of trusting a stream with a hole.
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
                         warn!(missed, "WebSocket subscriber lagged; events dropped");
                         let gap = serde_json::json!({
@@ -151,12 +205,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     break;
                 }
             }
-            // Client message (ping/pong, close, or commands)
+            // Client message
             msg = receiver.next() => {
                 match msg {
                     Some(Ok(Message::Close(_))) | None => break,
-                    // Match guards can't move out of the bound `data` (Bytes is
-                    // not Copy), so the nested `if` is required here.
                     #[allow(
                         clippy::collapsible_match,
                         clippy::collapsible_if,
@@ -168,7 +220,6 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
-                        // Future: handle client commands (trigger dream, etc.)
                         debug!("WebSocket received: {}", text);
                     }
                     Some(Err(e)) => {

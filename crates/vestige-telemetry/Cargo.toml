@@ -1,0 +1,21 @@
+[package]
+name = "vestige-telemetry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Deterministic Q16.16 repr(C) binary telemetry schema for Vestige hook, Operator, RSB, Strata, and WebGPU Observatory"
+
+[dependencies]
+bytemuck = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[features]
+default = ["json"]
+json = ["dep:serde", "dep:serde_json"]
+
+[lints]
+workspace = true

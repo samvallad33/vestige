@@ -6,13 +6,72 @@ use crate::retrieval::*;
 pub(in crate::retrieval) type RawStandingRule =
     (String, usize, usize, i64, bool, Vec<String>, Vec<String>);
 
+/// Closed-class Snowball/Porter morphophonology check: is `word` an inflected
+/// regular past-tense `-ed` verb (e.g. `"pushed"`, `"walked"`) rather than a
+/// base-form verb whose stem ends in `-ed` (e.g. `"embed"`, `"shed"`, `"need"`,
+/// `"seed"`, `"feed"`, `"bleed"`, `"breed"`, `"speed"`, `"proceed"`, `"succeed"`),
+/// with strictly zero open-domain wordlists?
+fn is_inflected_past_ed(word: &str) -> bool {
+    let Some(stem) = word.strip_suffix("ed") else {
+        return false;
+    };
+    if stem.len() < 2 {
+        return false;
+    }
+    // Strip closed-class Latinate/Germanic verbal prefixes (`em-`, `en-`, `im-`,
+    // `in-`, `re-`, `un-`, `de-`, `pre-`, `pro-`, `ex-`, `suc-`, `sub-`, `mis-`,
+    // `dis-`, `over-`, `out-`) before measuring the stem vowel/R1 structure.
+    // E.g. `"embed"` -> prefix `"em"` + root `"b"` (no vowel in root -> base verb, NOT past!).
+    // E.g. `"pushed"` -> no prefix, stem `"push"` has vowel `'u'` followed by coda `"sh"` -> past!
+    // hardcode-scan: closed-class (derivational verbal prefixes)
+    const VERBAL_PREFIXES: &[&str] = &[
+        "over", "pre", "pro", "mis", "dis", "out", "sub", "suc", "em", "en", "im", "in", "re",
+        "un", "de", "ex",
+    ];
+    let root = VERBAL_PREFIXES
+        .iter()
+        .find_map(|p| stem.strip_prefix(p).filter(|r| !r.is_empty()))
+        .unwrap_or(stem);
+
+    // Porter/Snowball `*v*` condition: the root before `-ed` must contain a vowel
+    // (a, e, i, o, u, or non-initial y) AND must not end in a long `-ee` digraph
+    // (`"need"`, `"seed"`, `"feed"`, `"proceed"`, `"succeed"` all have root ending in `'e'`).
+    if root.ends_with('e') {
+        return false;
+    }
+    let is_vowel = |b: u8, idx: usize| {
+        matches!(b, b'a' | b'e' | b'i' | b'o' | b'u') || (b == b'y' && idx > 0)
+    };
+    let bytes = root.as_bytes();
+    let has_vowel = bytes.iter().enumerate().any(|(i, &b)| is_vowel(b, i));
+    if !has_vowel {
+        return false;
+    }
+    // Snowball R1 check: after the first vowel in `root`, there must be at least one
+    // consonant (so bare CV roots like `"sh"` or `"b"` never trigger).
+    let first_v = bytes.iter().enumerate().find(|&(i, &b)| is_vowel(b, i)).map(|(i, _)| i);
+    first_v.is_some_and(|vi| {
+        bytes
+            .get(vi + 1..)
+            .is_some_and(|tail| tail.iter().enumerate().any(|(j, &b)| !is_vowel(b, vi + 1 + j)))
+    })
+}
+
+/// Closed-class prepositions/particles that license phrasal-verb standing imperatives
+/// (e.g. `"Never push to main"`, `"Always log in via SSO"`, `"Do not write into /etc"`).
+// hardcode-scan: closed-class (phrasal verb particles and prepositions)
+const PHRASAL_COMPLEMENT_PREPS: &[&str] = &[
+    "to", "into", "onto", "from", "on", "in", "at", "by", "for", "with", "without", "via",
+    "over", "under", "through", "up", "down", "out", "off", "back", "away",
+];
+
 /// Standing-policy shape from closed-class grammar only: a declarative (not a
 /// question) whose first clause opens, after an optional "please", with a
 /// frequency adverb or negated imperative ("always", "never", "don't",
-/// "do not") followed by a base-form verb. The verb test is morphology (no
-/// `-ed` past form), not a verb list; the verb must be followed by a noun
-/// phrase, and the clause must carry at least two content tokens, so a bare
-/// "never mind" or "don't know where" is not a rule.
+/// "do not") followed by a base-form verb. Uses closed-class Snowball/Porter
+/// `*v*`/R1 morphophonology + verbal prefix stripping (no open-domain verb list)
+/// and accepts both direct NP objects and phrasal-verb prepositional complements
+/// (`V + prep + NP`, e.g. `"Never push to main"`).
 pub fn utterance_is_standing_policy(text: &str) -> bool {
     let prose = text.split("```").next().unwrap_or(text).trim();
     if prose.is_empty() || prose.ends_with('?') {
@@ -77,17 +136,24 @@ pub fn utterance_is_standing_policy(text: &str) -> bool {
     let Some(verb) = words.first() else {
         return false;
     };
-    if verb.len() > 4 && verb.ends_with("ed") {
+    if is_inflected_past_ed(verb) {
         return false;
     }
-    // The verb must take a direct object: the next token opens a noun phrase
-    // (a content word or a determiner), not a preposition, wh-word or subject
-    // pronoun ("don't worry about", "don't know where", "don't think we").
+    // The verb must take either:
+    // 1. A direct object NP (`next` is a content token or determiner), OR
+    // 2. A phrasal/prepositional complement (`next` is a closed-class preposition/particle
+    //    followed by a content token or determiner, e.g. `"Never push to main"`).
+    // Rejects wh-words / subject pronouns (`"don't know where"`, `"don't think we"`,
+    // `"don't worry about"` because `"about"` is not in `PHRASAL_COMPLEMENT_PREPS`).
     let Some(next) = words.get(1) else {
         return false;
     };
-    let opens_np = is_content(next) || DETERMINERS.contains(&next.as_str());
-    opens_np && words.iter().filter(|w| is_content(w)).count() >= 2
+    let opens_direct_np = is_content(next) || DETERMINERS.contains(&next.as_str());
+    let opens_phrasal_np = PHRASAL_COMPLEMENT_PREPS.contains(&next.as_str())
+        && words
+            .get(2)
+            .is_some_and(|w| is_content(w) || DETERMINERS.contains(&w.as_str()));
+    (opens_direct_np || opens_phrasal_np) && words.iter().filter(|w| is_content(w)).count() >= 2
 }
 
 // hardcode-scan: closed-class (compound personal preference modal grammar)

@@ -6,12 +6,23 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 use vestige_core::advanced::retroactive_backfill::{
     self, SalienceChange, SalienceMemory, plan_salience,
 };
 use vestige_core::{KnowledgeNode, Storage};
+
+type BackfillWatermarkKey = ([u8; 16], String, String);
+type BackfillWatermarkMap = Mutex<BTreeMap<BackfillWatermarkKey, u64>>;
+
+/// Process-local monotonic Strata `LogSeq` watermark keyed by `(segment_id, scope, trigger_id)`
+/// so repeated non-dry-run backfill passes over unchanged log sequences skip O(N) scans
+/// without ever colliding across distinct Strata stores in the same process.
+fn backfill_watermarks() -> &'static BackfillWatermarkMap {
+    static MAP: OnceLock<BackfillWatermarkMap> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
 
 pub fn schema() -> Value {
     json!({"type":"object","properties":{
@@ -136,6 +147,32 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
             "ranking_signal":"bounded_salience_from_exact_shared_entities"}),
         );
     }
+    let head_info = crate::strata_memory::read_store(storage, |store| {
+        let head = store.log().head();
+        (head.segment_id, head.last_acked_seq)
+    });
+    let current_log_seq = head_info.map(|(_, seq)| seq);
+    let wm_key = head_info.map(|(seg_id, _)| (seg_id, scope.to_string(), trigger_id.to_string()));
+    if !dry_run
+        && let (Some(seq), Some(key)) = (current_log_seq, wm_key.as_ref())
+        && let Ok(guard) = backfill_watermarks().lock()
+        && guard.get(key).copied().is_some_and(|prev| prev >= seq)
+    {
+        return Ok(json!({
+            "trigger_id": trigger_id,
+            "scope": scope,
+            "dry_run": false,
+            "changes": [],
+            "changed": 0,
+            "would_change": 0,
+            "scanned": 0,
+            "truncated": false,
+            "watermark_seq": seq,
+            "skipped_by_watermark": true,
+            "causality_verified": false,
+            "ranking_signal": "bounded_salience_from_exact_shared_entities"
+        }));
+    }
     let receipts = storage.salience_receipts().map_err(|e| e.to_string())?;
     let used: HashSet<String> = receipts
         .iter()
@@ -147,12 +184,14 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
         super::causal_walk::salience_candidate_ids(storage, scope, trigger_id, limit)?
             .into_iter()
             .collect();
-    let mut predecessors = if let Some(candidate_ids) =
+    // Deduplicate, sort deterministically, and truncate to `limit` (<= 500) BEFORE
+    // issuing `storage.get_node` fetches to eliminate N+1 over-fetching.
+    let (predecessors, truncated) = if let Some((candidate_ids, was_truncated)) =
         crate::strata_memory::read_store(storage, |store| {
             let trigger_ms = trigger.created_at.timestamp_millis();
             let lookback_ms = lookback.saturating_mul(86_400_000);
-            let mut seen = HashSet::new();
-            let mut matched = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut matched: Vec<(bool, i64, String)> = Vec::new();
             for &tag in &identities {
                 for id in store.live_node_ids_with_tag(tag) {
                     if id == trigger_id || used.contains(&id) || !seen.insert(id.clone()) {
@@ -166,11 +205,19 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
                     }
                     let age_ms = trigger_ms - rec.created_at_ms;
                     if age_ms > 0 && age_ms / 86_400_000 <= lookback && lookback_ms >= 0 {
-                        matched.push(id);
+                        matched.push((walked.contains(&id), rec.created_at_ms, id));
                     }
                 }
             }
-            matched
+            matched.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let was_truncated = matched.len() > limit;
+            matched.truncate(limit);
+            let bounded_ids: Vec<String> = matched.into_iter().map(|(_, _, id)| id).collect();
+            (bounded_ids, was_truncated)
         }) {
         let mut nodes = Vec::with_capacity(candidate_ids.len());
         for id in candidate_ids {
@@ -181,7 +228,7 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
                 }
             }
         }
-        nodes
+        (nodes, was_truncated)
     } else {
         let mut all = storage
             .get_all_nodes_in_scope(scope, i32::MAX, 0)
@@ -197,17 +244,17 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
                     .iter()
                     .any(|tag| identities.contains(tag.as_str()))
         });
-        all
+        all.sort_by(|a, b| {
+            walked
+                .contains(&b.id)
+                .cmp(&walked.contains(&a.id))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let was_truncated = all.len() > limit;
+        all.truncate(limit);
+        (all, was_truncated)
     };
-    predecessors.sort_by(|a, b| {
-        walked
-            .contains(&b.id)
-            .cmp(&walked.contains(&a.id))
-            .then_with(|| b.created_at.cmp(&a.created_at))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let truncated = predecessors.len() > limit;
-    predecessors.truncate(limit);
     let candidates: Vec<_> = predecessors.iter().map(salience_view).collect();
     // Validate candidates independently: one malformed old record cannot
     // silence valid neighbors. Consumed pairs were removed before this cap,
@@ -235,10 +282,19 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
             rows.push(receipt);
         }
     }
+    let final_log_seq =
+        crate::strata_memory::read_store(storage, |store| store.log().head().last_acked_seq);
+    if !dry_run
+        && let (Some(seq), Some(key)) = (final_log_seq.or(current_log_seq), wm_key)
+        && let Ok(mut guard) = backfill_watermarks().lock()
+    {
+        guard.insert(key, seq);
+    }
     Ok(
         json!({"trigger_id":trigger_id,"scope":scope,"dry_run":dry_run,
         "changes":rows,"changed":if dry_run {0} else {rows.len()},
         "would_change":rows.len(),"scanned":candidates.len(),"truncated":truncated,
+        "watermark_seq":final_log_seq.or(current_log_seq),
         "change_budget_reached":changes.len()==retroactive_backfill::MAX_PLANNED_SALIENCE_CHANGES,
         "causality_verified":false,"ranking_signal":"bounded_salience_from_exact_shared_entities"}),
     )

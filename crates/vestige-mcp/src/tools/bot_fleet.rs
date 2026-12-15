@@ -58,42 +58,7 @@ fn git_stdout(repo: &Path, args: &[&str]) -> Result<String, String> {
 // Bot #4: Concealment & Biba Integrity Shield (+ remember_unified Firewall)
 // ---------------------------------------------------------------------------
 
-/// A single byte-exact invisible-Unicode concealment finding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ConcealmentHit {
-    pub kind: &'static str,
-    pub codepoint: String,
-    pub char_offset: usize,
-}
-
-/// Scan `text` for invisible Unicode concealment / Trojan Source attacks:
-/// - Unicode TAG-block smuggling (`U+E0000..=U+E007F`) — hidden MCP prompt injection
-/// - Trojan Source Bidi overrides (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E`, `U+200F`)
-/// - Stealth zero-width characters (`U+200B`, `U+200C`, `U+200D`, `U+2060`, mid-text `U+FEFF`)
-pub fn scan_concealed_unicode(text: &str) -> Vec<ConcealmentHit> {
-    let mut hits = Vec::new();
-    for (idx, ch) in text.chars().enumerate() {
-        let cp = ch as u32;
-        let kind = match cp {
-            0xE0000..=0xE007F => Some("UNICODE_TAG_SMUGGLING"),
-            0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F => Some("BIDI_OVERRIDE_TROJAN"),
-            0x200B | 0x200C | 0x200D | 0x2060 => Some("ZERO_WIDTH_STEALTH"),
-            0xFEFF if idx > 0 => Some("ZERO_WIDTH_STEALTH"),
-            _ => None,
-        };
-        if let Some(k) = kind {
-            hits.push(ConcealmentHit {
-                kind: k,
-                codepoint: format!("U+{cp:04X}"),
-                char_offset: idx,
-            });
-            if hits.len() >= 32 {
-                break;
-            }
-        }
-    }
-    hits
-}
+pub use crate::unicode_firewall::{ConcealmentHit, scan_concealed_unicode};
 
 /// Returns true for high-integrity control-plane files under a Biba integrity lattice.
 fn is_biba_high_integrity_path(path: &str) -> bool {

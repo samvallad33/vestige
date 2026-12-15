@@ -52,6 +52,7 @@ use self::fusion::*;
 pub use self::graph::ghostcurrent_mdl_q16::query_is_negated;
 pub use self::graph::ghostlink_dgs::{integer_sqrt, ochiai_divergence_q16};
 use self::graph::*;
+pub mod materialized_view;
 pub use self::index::*;
 use self::lexical::*;
 pub use self::query::*;

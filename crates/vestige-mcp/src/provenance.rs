@@ -1,0 +1,165 @@
+//! Cryptographic provenance binding, reserved authority claim rejection,
+//! and pre-commit monotonic clock / gate verification.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use serde_json::Value;
+use strata::gate::{BirthCertificate, ProvenanceInput, ProvenanceOutcome, verify_or_autobind};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+static BOOT_KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
+static SESSION_CLOCKS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn boot_key() -> &'static Zeroizing<[u8; 32]> {
+    BOOT_KEY.get_or_init(|| {
+        let mut buf = [0u8; 32];
+        if getrandom::fill(&mut buf).is_err() {
+            let pid = std::process::id().to_le_bytes();
+            let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0).to_le_bytes();
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"vestige.v1.fallback-boot-entropy");
+            hasher.update(&pid);
+            hasher.update(&now);
+            buf = *hasher.finalize().as_bytes();
+        }
+        Zeroizing::new(buf)
+    })
+}
+
+fn derived_mac_key() -> [u8; 32] {
+    blake3::derive_key("vestige.v1.hook-mac", boot_key().as_slice())
+}
+
+/// Sign an internal hook witness payload with the per-boot derived BLAKE3 MAC key.
+pub fn sign_hook_witness(payload: &[u8]) -> [u8; 32] {
+    let key = derived_mac_key();
+    *blake3::keyed_hash(&key, payload).as_bytes()
+}
+
+/// Verify an internal hook witness MAC in constant time.
+pub fn verify_hook_witness(payload: &[u8], tag: &[u8; 32]) -> bool {
+    let expected = sign_hook_witness(payload);
+    bool::from(expected.as_slice().ct_eq(tag.as_slice()))
+}
+
+/// Sealed in-memory hook witness; intentionally omits `Deserialize` so
+/// untrusted JSON inputs can never mint a witness.
+#[derive(Debug, Clone)]
+pub struct ProvenanceWitness {
+    pub payload_hash: [u8; 32],
+    pub mac: [u8; 32],
+}
+
+impl ProvenanceWitness {
+    pub fn mint(payload: &[u8]) -> Self {
+        Self {
+            payload_hash: *blake3::hash(payload).as_bytes(),
+            mac: sign_hook_witness(payload),
+        }
+    }
+
+    pub fn verify(&self, payload: &[u8]) -> bool {
+        let digest = *blake3::hash(payload).as_bytes();
+        let digest_ok = bool::from(digest.as_slice().ct_eq(self.payload_hash.as_slice()));
+        digest_ok && verify_hook_witness(payload, &self.mac)
+    }
+}
+
+/// Sealed pre-commit proof returned exclusively by [`verify_pre_commit_gate`].
+/// Intentionally omits `Deserialize` so forged JSON cannot construct it.
+#[derive(Debug, Clone)]
+pub struct BoundGateProof {
+    pub certificate: BirthCertificate,
+}
+
+/// Enforce monotonic session timestamps and cryptographic birth-certificate binding
+/// before any write commits to Strata. Fails closed on backward clock jumps or
+/// missing provenance anchors.
+pub fn verify_pre_commit_gate(mut input: ProvenanceInput) -> Result<BoundGateProof, String> {
+    let clocks = SESSION_CLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = clocks.lock().unwrap_or_else(PoisonError::into_inner);
+    if input.prev_session_ts.is_none() {
+        input.prev_session_ts = guard.get(&input.session_id).copied();
+    }
+    match verify_or_autobind(input) {
+        ProvenanceOutcome::Admitted(cert) => {
+            let entry = guard.entry(cert.session_id.clone()).or_insert(cert.session_ts);
+            if cert.session_ts > *entry {
+                *entry = cert.session_ts;
+            }
+            Ok(BoundGateProof { certificate: cert })
+        }
+        ProvenanceOutcome::ClockSpoofRejected(spoof) => Err(format!(
+            "CLOCK_SPOOF_REJECTED: session '{}' attempted_ts={} < prev_ts={}",
+            spoof.session_id, spoof.attempted_ts, spoof.prev_ts
+        )),
+        ProvenanceOutcome::Quarantined(q) => {
+            Err(format!("PROVENANCE_QUARANTINED ({}): {}", q.code, q.reason))
+        }
+    }
+}
+
+/// True when `claim` names a reserved system or authority handle that cannot be
+/// forged through public MCP `tags`, `attributes`, or `entities`.
+pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: bool) -> bool {
+    let low = claim.trim().to_ascii_lowercase();
+    // hardcode-scan: protocol — reserved authority and machine-receipt provenance claims
+    if matches!(
+        low.as_str(),
+        "owner-waiver"
+            | "waiver"
+            | "reflex-witness"
+            | "operator-stop"
+            | "operator-rule"
+            | "owner-directive"
+            | "auto-reflex-directive"
+    ) {
+        return true;
+    }
+    if low.starts_with("actor:") || low.starts_with("receipt:") {
+        return true;
+    }
+    !allow_verified_commit_receipt
+        && matches!(low.as_str(), "commit-receipt" | "commit-receipt-auto")
+}
+
+fn check_object_claims(
+    obj: &serde_json::Map<String, Value>,
+    allow_verified_commit_receipt: bool,
+) -> Result<(), String> {
+    for field in ["tags", "attributes", "entities"] {
+        if let Some(arr) = obj.get(field).and_then(Value::as_array) {
+            for val in arr {
+                if let Some(claim) = val.as_str()
+                    && is_reserved_provenance_claim(claim, allow_verified_commit_receipt)
+                {
+                    return Err(format!(
+                        "PROVENANCE_CLAIM_REJECTED: reserved system/authority claim '{claim}' in '{field}' cannot be minted via public MCP remember."
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject reserved authority/provenance claims across `tags`, `attributes`, and
+/// `entities` at top-level and inside every item of batch `items`.
+pub fn reject_reserved_provenance_claims(
+    raw_args: &Value,
+    allow_verified_commit_receipt: bool,
+) -> Result<(), String> {
+    if let Some(obj) = raw_args.as_object() {
+        check_object_claims(obj, allow_verified_commit_receipt)?;
+    }
+    if let Some(items) = raw_args.get("items").and_then(Value::as_array) {
+        for item in items {
+            if let Some(item_obj) = item.as_object() {
+                check_object_claims(item_obj, false)?;
+            }
+        }
+    }
+    Ok(())
+}

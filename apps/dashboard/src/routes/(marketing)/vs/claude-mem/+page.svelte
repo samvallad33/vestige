@@ -28,7 +28,7 @@
 						name: 'How does Vestige compare to claude-mem for Claude Code and Cursor?',
 						acceptedAnswer: {
 							'@type': 'Answer',
-							text: 'While claude-mem compresses session observations with an LLM worker into SQLite and Chroma vectors, Vestige runs in native Rust with exact code handles, 102 PreToolUse destructive-command blocks, BLAKE3 audit logs, and full Cursor, Codex, Windsurf, and Antigravity support.'
+							text: 'While claude-mem compresses session observations with an LLM worker into local relational tables and Chroma vectors, Vestige runs in native Rust with exact code handles, 102 PreToolUse destructive-command blocks, BLAKE3 audit logs, and full Cursor, Codex, Windsurf, and Antigravity support.'
 						}
 					},
 					{
@@ -46,7 +46,7 @@
 </script>
 
 <HubShell
-	title="Vestige vs claude-mem | Native Rust Guardrails and Exact Handles vs Vector Compression"
+	title="Vestige vs claude-mem | Native Rust Pre-Execution Authority and Exact Handles vs Vector Compression"
 	description="Compare Vestige and claude-mem across exact identifier preservation, Chroma vector overhead, 102 PreToolUse command blocks, Chesterton Fence protection, and multi-editor support."
 	path="/vs/claude-mem/"
 	{jsonLd}
@@ -60,7 +60,7 @@
 				Vestige vs claude-mem: exact code-anchored receipts or lossy LLM vector compression?
 			</h1>
 			<p class="text-sm leading-relaxed text-[#c6deda]">
-				Developers adopt <code class="text-white">claude-mem</code> to compress past Claude Code sessions into SQLite and Chroma embeddings. Vestige goes further in a single native Rust binary: it preserves exact file paths, UUIDs, and commit SHAs without lossy rewriting, blocks 102 classes of destructive shell commands in under 10 milliseconds, and works across Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity.
+				Developers adopt <code class="text-white">claude-mem</code> to compress past Claude Code sessions into local relational tables and Chroma embeddings. Vestige goes further in a single native Rust binary: it preserves exact file paths, UUIDs, and commit SHAs without lossy rewriting, blocks 102 classes of destructive shell commands in under 10 milliseconds, and works across Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity.
 			</p>
 		</header>
 
