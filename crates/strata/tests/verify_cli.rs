@@ -37,6 +37,7 @@ impl Fx {
             vec!["config", "user.email", "test@example.com"],
             vec!["config", "user.name", "Test"],
             vec!["config", "commit.gpgsign", "false"],
+            vec!["config", "core.autocrlf", "false"],
         ] {
             sh(repo.path(), &args);
         }
@@ -341,6 +342,8 @@ fn the_action_script_passes_a_proven_head_and_fails_an_untested_or_self_signed_o
     let ws_path = ws.path().join("checkout");
     let cloned = Command::new("git")
         .args([
+            "-c",
+            "core.autocrlf=false",
             "clone",
             "-q",
             origin.path().to_str().unwrap(),
@@ -349,16 +352,47 @@ fn the_action_script_passes_a_proven_head_and_fails_an_untested_or_self_signed_o
         .output()
         .unwrap();
     assert!(cloned.status.success(), "{cloned:?}");
+    let bash_bin = if cfg!(windows) {
+        [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .find(|candidate| candidate.is_file())
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|raw| {
+                std::env::split_paths(&raw)
+                    .map(|dir| dir.join("bash.exe"))
+                    .find(|candidate| {
+                        let low = candidate.to_string_lossy().to_ascii_lowercase();
+                        candidate.is_file()
+                            && !low.contains("system32")
+                            && !low.contains("windowsapps")
+                    })
+            })
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("bash"))
+    } else {
+        std::path::PathBuf::from("bash")
+    };
     let action = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../actions/proof-carrying-pr");
-    let run = |head: &str| -> (i32, String, String) {
+    let run = |head: &str| -> (i32, String, String, String) {
         sh(&ws_path, &["fetch", "-q", "origin", "feature"]);
         sh(&ws_path, &["checkout", "-q", "--detach", head]);
         let output = ws.path().join("github_output");
         let summary = ws.path().join("step_summary.md");
         let _ = std::fs::remove_file(&output);
         let _ = std::fs::remove_file(&summary);
-        let o = Command::new("bash")
+        let o = Command::new(&bash_bin)
             .arg(action.join("run.sh"))
+            .env_remove("INPUT_COMMIT")
+            .env_remove("INPUT_BASE")
+            .env_remove("INPUT_TRUSTED_KEYS")
+            .env_remove("INPUT_REQUIRE")
+            .env_remove("INPUT_STRICT")
+            .env_remove("GITHUB_SHA")
+            .env_remove("GITHUB_BASE_REF")
             .env("GITHUB_WORKSPACE", &ws_path)
             .env("GITHUB_ACTION_PATH", &action)
             .env(
@@ -376,11 +410,12 @@ fn the_action_script_passes_a_proven_head_and_fails_an_untested_or_self_signed_o
             o.status.code().unwrap(),
             std::fs::read_to_string(&output).unwrap_or_default(),
             std::fs::read_to_string(&summary).unwrap_or_default(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
         )
     };
 
-    let (code, outputs, summary) = run(&proven);
-    assert_eq!(code, 0, "{outputs}\n{summary}");
+    let (code, outputs, summary, stderr) = run(&proven);
+    assert_eq!(code, 0, "{outputs}\n{summary}\n{stderr}");
     assert!(outputs.contains("verified=true"), "{outputs}");
     let (_, tree) = {
         sh(repo, &["checkout", "-q", &proven]);
@@ -402,7 +437,7 @@ fn the_action_script_passes_a_proven_head_and_fails_an_untested_or_self_signed_o
     sh(repo, &["commit", "-qam", "untested change"]);
     sh(repo, &["push", "-q", "origin", "feature"]);
     let untested = sh(repo, &["rev-parse", "HEAD"]);
-    let (code, outputs, _) = run(&untested);
+    let (code, outputs, _, _) = run(&untested);
     assert_eq!(code, 1);
     assert!(outputs.contains("verified=false"), "{outputs}");
 
@@ -417,7 +452,7 @@ fn the_action_script_passes_a_proven_head_and_fails_an_untested_or_self_signed_o
     sh(repo, &["commit", "-q", "-m", "self-signed proof"]);
     sh(repo, &["push", "-q", "origin", "feature"]);
     let self_signed = sh(repo, &["rev-parse", "HEAD"]);
-    let (code, outputs, summary) = run(&self_signed);
+    let (code, outputs, summary, _) = run(&self_signed);
     assert_eq!(code, 1, "{summary}");
     assert!(outputs.contains("verified=false"), "{outputs}");
 }

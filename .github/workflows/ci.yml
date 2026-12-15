@@ -268,8 +268,8 @@ jobs:
           path: vestige-mcp-aarch64-linux-android.tar.gz
 
   release-build:
-    name: Release Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    name: Release Build (aarch64-apple-darwin)
+    runs-on: macos-latest
     # Run on main pushes AND on PRs that touch workflows, Cargo manifests, or
     # crate sources — so Intel Mac / Linux release targets are validated
     # before merge, not after.
@@ -279,19 +279,6 @@ jobs:
       github.event_name == 'pull_request' ||
       github.event_name == 'merge_group'
     needs: [test]
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            cargo_flags: ""
-          # 4.0 has no ONNX runtime: Intel Mac builds the default features,
-          # the same set release.yml ships.
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            cargo_flags: ""
     steps:
       - uses: actions/checkout@v4
 
@@ -299,14 +286,10 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin
 
-      # rust-toolchain.toml pins the toolchain, so cargo runs the pinned version
-      # rather than the stable one the action installed. Add the cross-compile
-      # target to the pinned toolchain too, or the build fails with
-      # "can't find crate for `core`".
       - name: Add target to the pinned toolchain
-        run: rustup target add ${{ matrix.target }}
+        run: rustup target add aarch64-apple-darwin
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -316,23 +299,70 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-aarch64-apple-darwin-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build release
         run: |
-          cargo build --release --target ${{ matrix.target }} -p vestige-mcp ${{ matrix.cargo_flags }}
-          cargo build --release --target ${{ matrix.target }} -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade
+          cargo build --release --target aarch64-apple-darwin -p vestige-mcp
+          cargo build --release --target aarch64-apple-darwin -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade
 
       - name: Package
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../vestige-mcp-${{ matrix.target }}.tar.gz vestige-mcp vestige vestige-restore vestige-upgrade
+          cd target/aarch64-apple-darwin/release
+          tar czf ../../../vestige-mcp-aarch64-apple-darwin.tar.gz vestige-mcp vestige vestige-restore vestige-upgrade
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vestige-mcp-${{ matrix.target }}
-          path: vestige-mcp-${{ matrix.target }}.tar.gz
+          name: vestige-mcp-aarch64-apple-darwin
+          path: vestige-mcp-aarch64-apple-darwin.tar.gz
+
+  release-build-intel-mac:
+    name: Release Build (x86_64-apple-darwin)
+    runs-on: macos-latest
+    if: |
+      github.ref == 'refs/heads/main' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group'
+    needs: [release-build]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-apple-darwin
+
+      - name: Add target to the pinned toolchain
+        run: rustup target add x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-x86_64-apple-darwin-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build release
+        run: |
+          cargo build --release --target x86_64-apple-darwin -p vestige-mcp
+          cargo build --release --target x86_64-apple-darwin -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade
+
+      - name: Package
+        run: |
+          cd target/x86_64-apple-darwin/release
+          tar czf ../../../vestige-mcp-x86_64-apple-darwin.tar.gz vestige-mcp vestige vestige-restore vestige-upgrade
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vestige-mcp-x86_64-apple-darwin
+          path: vestige-mcp-x86_64-apple-darwin.tar.gz
 
   # Windows is otherwise compiled only by release.yml when a tag is cut, so an
   # MSVC-only break (usearch 2.24.0 referencing POSIX MAP_FAILED, #93 before it)
@@ -382,8 +412,7 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-x86_64-pc-windows-msvc-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-x86_64-pc-windows-msvc-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build release
         run: |
