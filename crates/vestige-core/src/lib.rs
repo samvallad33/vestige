@@ -21,6 +21,7 @@ pub mod data_dir;
 pub mod focusing;
 pub mod fsrs;
 pub mod geonames;
+pub mod hypervector_tropical;
 pub mod intention_graph;
 pub mod memory;
 pub mod neuroscience;

@@ -36,6 +36,8 @@ pub use sync::failpoints;
 extern crate self as strata;
 
 pub mod causal_math;
+pub mod causal_topology;
+pub mod crypto_frontier;
 pub mod episodic;
 pub mod gate;
 pub mod hyperast_lzend;
@@ -44,6 +46,7 @@ pub mod kernel;
 #[cfg(feature = "mesh")]
 pub mod mesh;
 pub mod migrate;
+pub mod prolly_frost;
 pub mod proof;
 pub mod redaction_vault;
 pub mod runtime;
