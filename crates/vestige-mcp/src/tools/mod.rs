@@ -146,6 +146,7 @@ pub mod tagging;
 /// Evidence-aware intention command adapter.
 pub mod intention_graph;
 
+pub mod ast_topo_voi;
 pub mod bot_fleet;
 pub mod causal_frontier;
 pub mod distribution;
@@ -155,4 +156,5 @@ pub mod project;
 pub mod proof_card;
 pub mod prove;
 pub mod viral_cli;
+pub mod vwc2_wire;
 pub mod wire_codec;

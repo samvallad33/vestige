@@ -4,6 +4,7 @@
 pub mod automaton;
 pub mod compiler;
 pub mod mission;
+pub mod robdd;
 pub mod store;
 
 use std::collections::VecDeque;
