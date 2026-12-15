@@ -18,6 +18,7 @@
 
 pub mod cubecl_kernels;
 pub mod gpu_types;
+pub mod hyperbolic_h3;
 pub mod live_bridge;
 pub mod renderer;
 
@@ -154,6 +155,26 @@ pub(crate) mod wasm_api {
     #[wasm_bindgen]
     pub fn solve_strata_layout(iterations: u32) {
         BRIDGE.with(|b| b.borrow_mut().solve_strata_layout(iterations));
+    }
+
+    #[wasm_bindgen]
+    pub fn solve_causal_layout(iterations: u32) {
+        BRIDGE.with(|b| b.borrow_mut().solve_strata_layout(iterations));
+    }
+
+    #[wasm_bindgen]
+    pub fn node_count() -> u32 {
+        BRIDGE.with(|b| b.borrow().node_count())
+    }
+
+    #[wasm_bindgen]
+    pub fn edge_count() -> u32 {
+        BRIDGE.with(|b| b.borrow().edge_count())
+    }
+
+    #[wasm_bindgen]
+    pub fn node_kind_at(idx: u32) -> u32 {
+        BRIDGE.with(|b| b.borrow().node_kind_at(idx))
     }
 
     #[wasm_bindgen]

@@ -1986,7 +1986,9 @@ export class ObservatoryHost {
 				uidLo: matchedNode?.uidLo,
 				uidHi: matchedNode?.uidHi
 			};
-			this.pushAudioTrigger(3, 0.25, 0.1, 0.992);
+			if (!this.wasm) {
+				this.pushAudioTrigger(2, 0.25, 0.1, 0.992);
+			}
 		} else if (kind === 2) {
 			const pre = decodePreToolUseFrame(bytes);
 			if (pre) {
@@ -2017,13 +2019,13 @@ export class ObservatoryHost {
 				if (isBlock) {
 					this.blockCount += 1;
 					this.triggerRailFlash('block');
-					this.pushAudioTrigger(2, 0.4, -0.1, 0.95);
+					if (!this.wasm) this.pushAudioTrigger(1, 0.4, -0.1, 0.95);
 				} else if (isWarn) {
 					this.warnCount += 1;
-					this.pushAudioTrigger(1, 0.1, 0.1, 0.7);
+					if (!this.wasm) this.pushAudioTrigger(3, 0.1, 0.1, 0.7);
 				} else {
 					this.passCount += 1;
-					this.pushAudioTrigger(1, -0.35, 0.05, 0.45);
+					if (!this.wasm) this.pushAudioTrigger(3, -0.35, 0.05, 0.45);
 				}
 
 				const targetNode = this.nodes.find(
@@ -2152,7 +2154,9 @@ export class ObservatoryHost {
 				uidLo: nodeLo,
 				uidHi: nodeHi
 			};
-			this.pushAudioTrigger(3, -0.2, 0.25, 0.996);
+			if (!this.wasm) {
+				this.pushAudioTrigger(2, -0.2, 0.25, 0.996);
+			}
 			void this.syncBootstrap(true);
 		} else if (kind === 5) {
 			const pKind = bytes[24];
@@ -2187,6 +2191,8 @@ export class ObservatoryHost {
 		} else if (kind === 6) {
 			const missed = Number(view.getBigUint64(24, true));
 			this.eventsDropped += missed;
+		} else if (kind === 7) {
+			this.connected = true;
 		}
 
 		if (entry) {

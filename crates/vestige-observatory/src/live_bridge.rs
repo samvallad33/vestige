@@ -1641,6 +1641,14 @@ impl LiveBridge {
         &self.edges[..self.edge_count]
     }
 
+    /// Returns the packed node kind for the node at `idx` or `0` if out of bounds.
+    #[must_use]
+    pub fn node_kind_at(&self, idx: u32) -> u32 {
+        self.nodes
+            .get(idx as usize)
+            .map_or(0, GpuStrataNode::node_kind)
+    }
+
     #[must_use]
     pub fn events_dropped(&self) -> u64 {
         self.events_dropped

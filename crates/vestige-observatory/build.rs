@@ -6,6 +6,7 @@
 
 use std::env;
 use std::error::Error;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -35,6 +36,7 @@ fn find_slangc() -> PathBuf {
 fn main() -> Result<(), Box<dyn Error>> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let shader_dir = manifest_dir.join("shaders");
+    let prebuilt_dir = shader_dir.join("prebuilt");
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
     println!(
@@ -46,10 +48,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     for name in ENTRY_SHADERS {
         let src = shader_dir.join(format!("{name}.slang"));
+        let prebuilt = prebuilt_dir.join(format!("{name}.wgsl"));
         let dst = out_dir.join(format!("{name}.wgsl"));
         println!("cargo:rerun-if-changed={}", src.display());
+        println!("cargo:rerun-if-changed={}", prebuilt.display());
 
-        let output = Command::new(&slangc)
+        let slang_ok = Command::new(&slangc)
             .arg(&src)
             .arg("-I")
             .arg(&shader_dir)
@@ -58,11 +62,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             .arg("-o")
             .arg(&dst)
             .output()
-            .map_err(|e| format!("failed to invoke slangc for {name}.slang: {e}"))?;
+            .is_ok_and(|out| out.status.success());
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("slangc failed for {name}.slang:\n{stderr}").into());
+        if !slang_ok {
+            fs::copy(&prebuilt, &dst).map_err(|e| {
+                format!(
+                    "slangc unavailable and prebuilt WGSL fallback failed for {}: {e}",
+                    prebuilt.display()
+                )
+            })?;
         }
     }
     Ok(())
