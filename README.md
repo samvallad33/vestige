@@ -79,16 +79,17 @@ Vestige exposes strictly 3 MCP tools to agents while session boot, pre-execution
 
 ## Benchmarks
 
-All results below were measured on `v7.1.0` running purely on a local CPU with no paid API calls.
+Every result below runs locally on a single CPU in pure Q16.16 fixed-point Rust at `$0.00` runtime cost without external language models, vector embeddings, or neural networks, and passes the zero-hardcoding audit across all ten pinned CC0 and public-domain lexicons. The top five suites reflect Max-Retrieval Ratchet Wave 5 `639c761`, while the full `LongMemEval-S` and `ConvoMem` rows retain their `v7.1.0` baseline measurements.
 
 | Benchmark | Metric | Score |
 | :--- | :--- | :--- |
-| **InMind** (125 queries) | Implicit Turn R@1 / R@5 | **97.6%** / **97.6%** |
-| **LongMemEval-S** (470 queries) | Session Any@5 / Any@10 | **97.66%** / **99.57%** |
-| **LoCoMo-10** (1,982 queries) | Session R@5 / Turn Exact R@5 | **93.95%** / **83.35%** |
-| **BEAM 100K** (355 queries) | Session Any@5 / Any@10 | **80.56%** / **88.45%** |
-| **STATE-Bench** (86 episodes) | Turn Exact R@5 / R@10 | **95.35%** / **100.0%** |
-| **ConvoMem** (100 queries) | Turn Exact R@5 / Sess@5 | **93.0%** / **100.0%** |
+| **InMind** · 125 queries | Implicit Turn R@1 / R@5 / R@10 · Direct R@1 | **100.0%** / **100.0%** / **100.0%** · **99.2%** [MRR 1.000 / 0.992] |
+| **STATE-Bench** · 86 episodes | Turn Exact R@1 / R@5 / R@10 | **96.51%** / **100.0%** / **100.0%** [MRR 0.9777] |
+| **LongMemEval Temporal** · 211 queries | Session Any@1 / Any@5 · Knowledge-Update Any@1 / Any@5 / All@5 | **90.52%** / **98.58%** · **93.6%** / **100.0%** / **96.2%** |
+| **BEAM 100K** · 355 queries | Packet Any@5 / Any@10 / Any@1 · Contradiction Any@1 / Any@10 | **79.44%** / **88.17%** / **48.73%** · **75.0%** / **100.0%** |
+| **LoCoMo-10** · 1,982 queries | All / Blind Convs 6-10 Session R@1 | **78.25%** / **77.36%** [0.00% drift] |
+| **LongMemEval-S** · 470 queries · v7.1.0 | Session Any@5 / Any@10 | **97.66%** / **99.57%** |
+| **ConvoMem** · 100 queries · v7.1.0 | Turn Exact R@5 / Sess@5 | **93.0%** / **100.0%** |
 
 You can reproduce every number locally with `bash benchmarks/run_all.sh`, read the full tables in [benchmarks/README.md](benchmarks/README.md), browse the [Benchmark and Documentation Site](https://samvallad33.github.io/vestige/), or explore the [Live WebGPU Demo](https://stara-companion.pages.dev/?v=pro-reset).
 
