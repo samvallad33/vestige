@@ -17,5 +17,6 @@ pub(in crate::retrieval) mod vcg_slate_q16;
 
 pub(in crate::retrieval) use self::kemeny::*;
 
+pub(in crate::retrieval) mod adahedge_schulze_q16;
 pub(in crate::retrieval) mod hypergraph_mes_q16;
 pub(in crate::retrieval) mod itcc_zmsam_pid_q16;

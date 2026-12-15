@@ -23,6 +23,9 @@ mod rank;
 mod seating;
 
 // Flatten core pipeline modules into `retrieval::` while preserving exact crate visibility for all 8 stage submodules and their children (`seating::c2`, `rank::stage*`, `index::rsb`, etc.).
+pub use self::fusion::adahedge_schulze_q16::{
+    AdaHedgeState, SlateCandidate, rank_slate_adahedge_schulze_q16, schulze_beatpath_rank_q16,
+};
 pub use self::fusion::hogbom_clean_vcg_q16::{div_q16, mul_q16};
 pub use self::fusion::hypergraph_mes_q16::{
     hypergraph_s2_centrality_q16, method_of_equal_shares_q16,

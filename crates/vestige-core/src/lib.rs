@@ -7,6 +7,7 @@ pub mod actor;
 pub mod advanced;
 /// Canonical Strata causal graph engine, `EDGE_RULES`, 6-tier `why_not`, and bitemporal `evaluate_forgotten_at`.
 pub mod causal;
+pub mod causal_algebra;
 /// Receipt-frame names (`SignedWriterFrame`, `fold_writer_chains`) the mesh
 /// fold in `strata-store` does not expose. See `chain_fold` module docs.
 pub mod chain_fold;

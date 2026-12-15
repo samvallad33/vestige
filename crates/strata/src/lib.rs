@@ -38,12 +38,14 @@ extern crate self as strata;
 pub mod causal_math;
 pub mod episodic;
 pub mod gate;
+pub mod hyperast_lzend;
 pub mod import;
 pub mod kernel;
 #[cfg(feature = "mesh")]
 pub mod mesh;
 pub mod migrate;
 pub mod proof;
+pub mod redaction_vault;
 pub mod runtime;
 pub mod simd;
 pub mod store;
