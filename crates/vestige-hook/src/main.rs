@@ -12,7 +12,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -2888,10 +2887,14 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         }
         if let Some(payload) = req.new_text.as_deref() {
             let bytes = payload.as_bytes();
-            let looks_binary_exec = bytes.starts_with(b"\x7fELF")
-                || bytes.starts_with(b"MZ")
-                || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
-                || bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE]);
+            let looks_binary_exec = [
+                b"\x7fELF".as_slice(),
+                b"MZ".as_slice(),
+                &[0xFE, 0xED, 0xFA, 0xCF],
+                &[0xCF, 0xFA, 0xED, 0xFE],
+            ]
+            .iter()
+            .any(|magic| bytes.starts_with(magic));
             if looks_binary_exec {
                 let report = vestige_hook::binary_forensics::inspect_binary_bytes(bytes);
                 if report.blocked {
@@ -3938,11 +3941,6 @@ fn fast_ipc_ring() -> &'static Mutex<FastIpcRing> {
     RING.get_or_init(|| Mutex::new(FastIpcRing::with_capacity(64)))
 }
 
-fn next_fast_ipc_seq() -> u64 {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
 fn try_daemon_tool_call(
     data_dir: &Path,
     opcode: u16,
@@ -3976,8 +3974,7 @@ fn try_daemon_tool_call(
 
     // Frame and checksum the IPC envelope through the zero-alloc 128-byte FastIpcRing.
     let frame_tag = format!("{tool_name}:{pid_part}");
-    let seq = next_fast_ipc_seq();
-    let frame = FastIpcFrame::new(seq, opcode, frame_tag.as_bytes());
+    let frame = FastIpcFrame::new(u64::from(opcode), opcode, frame_tag.as_bytes());
     let encoded = frame.encode_bytes();
     if let Ok(verified) = FastIpcFrame::decode_bytes(&encoded)
         && let Ok(mut ring) = fast_ipc_ring().lock()

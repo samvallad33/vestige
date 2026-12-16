@@ -1622,3 +1622,480 @@ fn forbid_command_pattern_enforces_token_boundaries_and_allows_substrings() {
         );
     }
 }
+
+#[test]
+fn binary_forensics_and_egraph_var_unwrap_gate_tests() {
+    let dir = TempDir::new().unwrap();
+    let op_home = dir.path().join("operator");
+    let data_dir = dir.path().join("store");
+    fs::create_dir_all(&op_home).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let run_gate_payload = |payload: Value| {
+        let mut child = Command::new(HOOK_BIN)
+            .args(["gate", "--source", "claude", "--data-dir"])
+            .arg(&data_dir)
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("OPERATOR_HOME", &op_home)
+            .env("VESTIGE_DATA_DIR", &data_dir)
+            .env("VESTIGE_MISSIONS_DIR", dir.path().join("missions"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn vestige-hook gate");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .expect("write gate payload");
+        child.wait_with_output().unwrap()
+    };
+
+    for packed_hdr in ["\x7fELF____UPX!", "MZ____LD_PRELOAD"] {
+        let out = run_gate_payload(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": dir.path().join("payload.bin").to_string_lossy().to_string(),
+                "content": packed_hdr
+            },
+            "session_id": "bin-forensics-1"
+        }));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "packed binary header must be blocked by OP-BINARY-FORENSICS: {stderr}"
+        );
+        assert!(stderr.contains("OP-BINARY-FORENSICS"), "{stderr}");
+    }
+
+    let safe_write = run_gate_payload(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": dir.path().join("note.txt").to_string_lossy().to_string(),
+            "content": "fn main() {}\n"
+        },
+        "session_id": "bin-forensics-safe"
+    }));
+    assert_eq!(safe_write.status.code(), Some(0));
+
+    let egraph_bypass = run_gate_payload(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "X=git; $X push --force origin main" },
+        "session_id": "egraph-var-1"
+    }));
+    assert_eq!(
+        egraph_bypass.status.code(),
+        Some(2),
+        "egraph variable unwrap must expose force push to OP-004: {}",
+        String::from_utf8_lossy(&egraph_bypass.stderr)
+    );
+}
+
+#[test]
+fn rules_subcommand_respects_data_dir_and_prints_json() {
+    let dir = TempDir::new().unwrap();
+    let home_dir = dir.path().join("home");
+    let custom_data = dir.path().join("custom_store");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(custom_data.join("rules")).unwrap();
+
+    vestige_hook::rules::upsert_memory_rules(
+        &custom_data,
+        "mem-000000000000cafe",
+        "RULE: forbid-command dangerous_cli",
+        "rule",
+        &["owner-directive".into(), "pinned".into()],
+        "user",
+        1_700_000_000_000,
+    )
+    .unwrap();
+
+    let out = Command::new(HOOK_BIN)
+        .args(["rules", "--ignored", "wrong_dir", "--data-dir"])
+        .arg(&custom_data)
+        .env("HOME", &home_dir)
+        .env("USERPROFILE", &home_dir)
+        .env("VESTIGE_DATA_DIR", home_dir.join("default_store"))
+        .output()
+        .expect("run vestige-hook rules");
+    assert_eq!(out.status.code(), Some(0));
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid rules json");
+    assert!(parsed["count"].as_u64().unwrap_or(0) >= 1, "{parsed}");
+    let serialized = parsed["rules"].to_string();
+    assert!(serialized.contains("mem-000000000000cafe"), "{parsed}");
+}
+
+#[test]
+fn dispatch_live_daemon_covers_runtimes_memory_clipping_and_enforce_flags() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let op_home = dir.path().join("operator");
+    let data_dir = dir.path().join("store");
+    let missions_dir = dir.path().join("missions");
+    fs::create_dir_all(&op_home).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&missions_dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock daemon");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let hdr = "Vestige memory pointers (call recall(handle='<id>') for full text):";
+    let exact220 = "a".repeat(220);
+    let clip221 = "b".repeat(221);
+    let line1_len = "\n- mem-exact220: ".len() + exact220.len();
+    let id2_len = 1200 - hdr.len() - line1_len - "\n- ".len() - ": ".len() - 220;
+    let exact_fit_id = "m".repeat(id2_len);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_flag);
+    let exact220_bg = exact220.clone();
+    let clip221_bg = clip221.clone();
+    let exact_fit_id_bg = exact_fit_id;
+
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut hello = String::new();
+                    if reader.read_line(&mut hello).is_err() || hello.is_empty() {
+                        continue;
+                    }
+                    let _ = stream.write_all(b"vestige-attached/1 424242\n");
+                    let _ = stream.flush();
+
+                    let mut call_line = String::new();
+                    if reader.read_line(&mut call_line).is_err() || call_line.is_empty() {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_str(call_line.trim()).unwrap_or(Value::Null);
+                    let args = &req["params"]["arguments"];
+                    let action = args["action"].as_str().unwrap_or("");
+                    let structured = match action {
+                        "reflex" => {
+                            let ev = args["params"]["event"].as_str().unwrap_or("");
+                            match ev {
+                                "UserPromptSubmit" => {
+                                    let p = args["params"]["prompt"].as_str().unwrap_or("");
+                                    if p.contains("test-bounds") {
+                                        json!({ "hookSpecificOutput": { "additionalContext": "   " } })
+                                    } else if p.contains("test-reflex-banner") {
+                                        json!({ "hookSpecificOutput": { "additionalContext": "REFLEX_BANNER" } })
+                                    } else {
+                                        json!({})
+                                    }
+                                }
+                                "Stop" => json!({
+                                    "decision": "block",
+                                    "reason": "Stop reflex blocked"
+                                }),
+                                "SubagentStop" => {
+                                    let cmd =
+                                        args["params"]["tool_input"]["flag"].as_str().unwrap_or("");
+                                    if cmd == "allow" {
+                                        json!({
+                                            "decision": "allow",
+                                            "hookSpecificOutput": { "additionalContext": "SUB_CTX" }
+                                        })
+                                    } else {
+                                        json!({
+                                            "decision": "block",
+                                            "reason": "Quarantine hold"
+                                        })
+                                    }
+                                }
+                                "PostToolUse" => json!({
+                                    "decision": "block",
+                                    "hookSpecificOutput": { "additionalContext": "POST_CTX" }
+                                }),
+                                "PreToolUse" => json!({
+                                    "hookSpecificOutput": {
+                                        "permissionDecision": "deny",
+                                        "permissionDecisionReason": "Reflex live deny"
+                                    }
+                                }),
+                                _ => json!({}),
+                            }
+                        }
+                        "start" => {
+                            let p = args["memory_hook"]["prompt"].as_str().unwrap_or("");
+                            if p.contains("test-bounds") {
+                                json!({
+                                    "memories": [
+                                        { "id": "mem-exact220", "content": exact220_bg },
+                                        { "id": exact_fit_id_bg, "content": clip221_bg },
+                                        { "id": "mem-row3", "content": "overflow" }
+                                    ]
+                                })
+                            } else {
+                                json!({
+                                    "memories": [
+                                        { "id": "mem-empty-only", "content": "   " }
+                                    ]
+                                })
+                            }
+                        }
+                        _ => json!({}),
+                    };
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "structuredContent": structured }
+                    });
+                    let _ = stream.write_all(format!("{resp}\n").as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    fs::write(
+        data_dir.join(".serve.endpoint"),
+        format!("{port} tok-test 424242"),
+    )
+    .unwrap();
+    fs::write(data_dir.join(".serve.control"), "ctrl-test").unwrap();
+
+    let run_dispatch = |runtime: &str, event: &str, extra_flags: &[&str], body: Value| {
+        let mut cmd = Command::new(HOOK_BIN);
+        cmd.arg("dispatch")
+            .arg(runtime)
+            .arg(event)
+            .arg("--data-dir")
+            .arg(&data_dir);
+        for fl in extra_flags {
+            cmd.arg(fl);
+        }
+        let mut child = cmd
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("OPERATOR_HOME", &op_home)
+            .env("VESTIGE_DATA_DIR", &data_dir)
+            .env("VESTIGE_MISSIONS_DIR", &missions_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn dispatch");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // Without --with-reflex, PreInvocation never queries the daemon or emits stdout context.
+    let no_reflex = run_dispatch(
+        "claude",
+        "PreInvocation",
+        &[],
+        json!({ "session_id": "s-live-1", "prompt": "test-reflex-banner" }),
+    );
+    assert_eq!(no_reflex.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&no_reflex.stdout).trim(),
+        "",
+        "expected empty stdout without --with-reflex"
+    );
+
+    // Exact 220/221 clipping, max_chars=1200 budget, blank reflex trim filtering, and empty-prompt guard.
+    let bounds_out = run_dispatch(
+        "claude",
+        "PreInvocation",
+        &["--with-reflex"],
+        json!({ "session_id": "s-live-1", "prompt": "explain test-bounds architecture please" }),
+    );
+    assert_eq!(bounds_out.status.code(), Some(0));
+    let bounds_json: Value = serde_json::from_slice(&bounds_out.stdout).expect("claude JSON");
+    assert_eq!(
+        bounds_json["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    let ctx = bounds_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext");
+    assert!(
+        !ctx.starts_with("\n\n"),
+        "blank reflex must be filtered out: {ctx}"
+    );
+    assert!(
+        ctx.contains(&format!("- mem-exact220: {exact220}\n")),
+        "{ctx}"
+    );
+    let clipped_expected = format!("{}...", "b".repeat(217));
+    assert!(ctx.contains(&clipped_expected), "{ctx}");
+    assert!(!ctx.contains(&clip221), "221 chars must be clipped");
+    assert!(
+        !ctx.contains("mem-row3"),
+        "row exceeding 1200 budget must drop"
+    );
+    assert_eq!(ctx.len(), 1200);
+
+    // Non-empty reflex + empty-content memories must omit memory pointers header.
+    for (rt, check) in [
+        (
+            "claude",
+            Box::new(|v: &Value| v["hookSpecificOutput"]["additionalContext"] == "REFLEX_BANNER")
+                as Box<dyn Fn(&Value) -> bool>,
+        ),
+        (
+            "cline",
+            Box::new(|v: &Value| v["contextModification"] == "REFLEX_BANNER"),
+        ),
+        (
+            "copilot",
+            Box::new(|v: &Value| v["additionalContext"] == "REFLEX_BANNER"),
+        ),
+        (
+            "cursor",
+            Box::new(|v: &Value| v["additional_context"] == "REFLEX_BANNER"),
+        ),
+        (
+            "antigravity",
+            Box::new(|v: &Value| {
+                v["injectSteps"][0]["systemMessage"]["systemMessage"] == "REFLEX_BANNER"
+            }),
+        ),
+    ] {
+        let out = run_dispatch(
+            rt,
+            "PreInvocation",
+            &["--with-reflex"],
+            json!({ "session_id": "s-live-1", "prompt": "show test-reflex-banner details now" }),
+        );
+        assert_eq!(out.status.code(), Some(0), "runtime {rt}");
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "runtime {rt} bad JSON ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert!(check(&parsed), "runtime {rt} mismatch: {parsed}");
+    }
+
+    let windsurf_out = run_dispatch(
+        "windsurf",
+        "PreInvocation",
+        &["--with-reflex"],
+        json!({ "session_id": "s-live-1", "prompt": "show test-reflex-banner details now" }),
+    );
+    assert_eq!(windsurf_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&windsurf_out.stdout).trim(), "");
+
+    let blank_prompt_out = run_dispatch(
+        "claude",
+        "PreInvocation",
+        &["--with-reflex"],
+        json!({ "session_id": "s-live-1", "prompt": "   " }),
+    );
+    assert_eq!(blank_prompt_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&blank_prompt_out.stdout).trim(), "");
+
+    // Stop enforce vs --no-enforce
+    let stop_block = run_dispatch(
+        "claude",
+        "Stop",
+        &["--with-reflex"],
+        json!({ "session_id": "s-stop-1" }),
+    );
+    assert_eq!(stop_block.status.code(), Some(0));
+    let stop_json: Value = serde_json::from_slice(&stop_block.stdout).expect("stop block JSON");
+    assert_eq!(stop_json["decision"], "block");
+    assert_eq!(stop_json["reason"], "Stop reflex blocked");
+
+    let stop_no_enforce = run_dispatch(
+        "claude",
+        "Stop",
+        &["--with-reflex", "--no-enforce"],
+        json!({ "session_id": "s-stop-2" }),
+    );
+    assert_eq!(stop_no_enforce.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&stop_no_enforce.stdout).trim(), "");
+
+    // SubagentStop enforce vs --no-enforce vs non-blocking additionalContext, and PostToolUse
+    let sub_block = run_dispatch(
+        "claude",
+        "SubagentStop",
+        &["--with-reflex"],
+        json!({ "session_id": "s-sub-1" }),
+    );
+    assert_eq!(sub_block.status.code(), Some(0));
+    let sub_json: Value = serde_json::from_slice(&sub_block.stdout).expect("subagent stop JSON");
+    assert_eq!(sub_json["decision"], "block");
+    assert_eq!(sub_json["reason"], "Quarantine hold");
+
+    let sub_no_enforce = run_dispatch(
+        "claude",
+        "SubagentStop",
+        &["--with-reflex", "--no-enforce"],
+        json!({ "session_id": "s-sub-2" }),
+    );
+    assert_eq!(sub_no_enforce.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&sub_no_enforce.stdout).trim(), "");
+
+    let sub_allow = run_dispatch(
+        "claude",
+        "SubagentStop",
+        &["--with-reflex"],
+        json!({ "session_id": "s-sub-3", "tool_input": { "flag": "allow" } }),
+    );
+    assert_eq!(sub_allow.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&sub_allow.stdout).contains("SUB_CTX"));
+
+    let post_out = run_dispatch(
+        "claude",
+        "PostToolUse",
+        &["--with-reflex"],
+        json!({ "session_id": "s-post-1", "tool_name": "Bash", "tool_input": { "command": "git status" } }),
+    );
+    assert_eq!(post_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&post_out.stdout).contains("POST_CTX"));
+
+    // PreToolUse live reflex deny vs --no-enforce
+    let pre_deny = run_dispatch(
+        "claude",
+        "PreToolUse",
+        &["--with-reflex"],
+        json!({ "session_id": "s-pre-1", "tool_name": "Bash", "tool_input": { "command": "git status" } }),
+    );
+    assert_eq!(pre_deny.status.code(), Some(0));
+    let pre_json: Value = serde_json::from_slice(&pre_deny.stdout).expect("pre deny JSON");
+    assert_eq!(pre_json["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        pre_json["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Reflex live deny")
+    );
+
+    let pre_no_enforce = run_dispatch(
+        "claude",
+        "PreToolUse",
+        &["--with-reflex", "--no-enforce"],
+        json!({ "session_id": "s-pre-2", "tool_name": "Bash", "tool_input": { "command": "git status" } }),
+    );
+    assert_eq!(pre_no_enforce.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&pre_no_enforce.stdout).trim(), "");
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = server.join();
+}

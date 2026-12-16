@@ -521,12 +521,21 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
           'Walk the causal history of the latest failing test or commit',
         ],
       }), 'register Antigravity plugin manifest');
-      let agyHooksContent = fs.readFileSync(agyHooksSrc, 'utf8');
-      if (resolvedHookBin) {
+      const agyHooksObj = JSON.parse(fs.readFileSync(agyHooksSrc, 'utf8'));
+      if (resolvedHookBin && agyHooksObj && typeof agyHooksObj.vestige === 'object') {
         const nativeHookCmd = (ev) => `${quote(resolvedHookBin, platform)} dispatch antigravity ${ev} --data-dir ${quote(agyDataDir, platform)} --with-reflex`;
-        agyHooksContent = agyHooksContent.replace(/node bridge\/agy-bridge\.cjs --event ([A-Za-z]+)/g, (_, ev) => nativeHookCmd(ev));
+        const rewriteHookCmd = (entry) => {
+          if (!entry || typeof entry !== 'object') return;
+          if (typeof entry.command === 'string') {
+            entry.command = entry.command.replace(/^node bridge\/agy-bridge\.cjs --event ([A-Za-z]+)$/, (_, ev) => nativeHookCmd(ev));
+          }
+          if (Array.isArray(entry.hooks)) entry.hooks.forEach(rewriteHookCmd);
+        };
+        for (const entries of Object.values(agyHooksObj.vestige)) {
+          if (Array.isArray(entries)) entries.forEach(rewriteHookCmd);
+        }
       }
-      setRaw(path.join(agyRoot, 'hooks.json'), agyHooksContent, 'install Antigravity 6-event lifecycle hooks');
+      setRaw(path.join(agyRoot, 'hooks.json'), json(agyHooksObj), 'install Antigravity 6-event lifecycle hooks');
       setRaw(path.join(agyRoot, 'mcp_config.json'), json({ mcpServers: { vestige: { command: found, args: ['--data-dir', agyDataDir] } } }), 'install Antigravity plugin MCP server config');
       for (const relAsset of ['rules/AGENTS.md', 'skills/vestige-protocol/SKILL.md', 'assets/logo.svg']) {
         const assetSrc = path.join(agyPluginAssets, relAsset);
