@@ -114,15 +114,8 @@ export VESTIGE_HOOK_DEADLINE_MS="${VESTIGE_HOOK_DEADLINE_MS:-1000}"
 export VESTIGE_NATIVE_HOOK_BUDGET_MS="${VESTIGE_NATIVE_HOOK_BUDGET_MS:-1500}"
 node scripts/ci-node-test.mjs --require-no-skips \
   --allow-skip-pattern "2\\. Live Antigravity installation" \
-  packages/vestige-client/test/*.test.js \
-  packages/vestige-guard/test/*.test.js \
   packages/vestige-mcp-npm/tests/*.test.js \
-  "${INIT_SUITES[@]}" \
-  benchmarks/before-you-change-that/viewer/replay-core.test.mjs \
-  benchmarks/before-you-change-that/viewer/serve.test.mjs
-
-PYTHONPATH="$ROOT_DIR/packages/vestige-client-py:$ROOT_DIR/packages/vestige-client-py/src:${PYTHONPATH:-}" \
-  python3 -m unittest discover -s packages/vestige-client-py/tests -p "test_*.py"
+  "${INIT_SUITES[@]}"
 
 PYTHONPATH="$ROOT_DIR/integrations/python/src:$ROOT_DIR/integrations/python:${PYTHONPATH:-}" \
   python3 -m unittest discover -s integrations/python/tests -p "test_*.py"

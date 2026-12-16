@@ -17,7 +17,7 @@ const config = {
 			pages: 'build',
 			assets: 'build',
 			fallback: isPublicSite ? '404.html' : 'index.html',
-			precompress: true,
+			precompress: false,
 			strict: false
 		}),
 		paths: {

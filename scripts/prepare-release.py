@@ -30,8 +30,7 @@ MAX_BINARY_BYTES = 256 * 1024 * 1024
 JSON_MANIFESTS = [
     "package.json", "apps/dashboard/package.json", "packages/vestige-init/package.json",
     "packages/vestige-mcp-npm/package.json", "packages/vestige-mcpb/manifest.json",
-    "server.json", "plugins/vestige-strata/package.json",
-    "plugins/vestige-strata/openclaw.plugin.json",
+    "server.json",
     "hooks/runtimes/antigravity/plugin.json",
     "hooks/runtimes/gemini-cli/gemini-extension.json",
     "hooks/runtimes/openclaw/openclaw.plugin.json",
