@@ -1705,3 +1705,155 @@ pub fn all_pos_gloss_concepts(word: &str, max_out: usize) -> Vec<String> {
     }
     out
 }
+
+#[derive(Default)]
+struct DerivationalTable {
+    links: HashMap<String, Vec<String>>,
+}
+
+fn pos_tag_byte(pos: &str) -> Option<u8> {
+    match pos {
+        "n" => Some(b'n'),
+        "v" => Some(b'v'),
+        "a" | "s" => Some(b'a'),
+        "r" => Some(b'r'),
+        _ => None,
+    }
+}
+
+fn derivational_table() -> &'static DerivationalTable {
+    static T: OnceLock<DerivationalTable> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut syn_lemmas: HashMap<(u8, u32), Vec<String>> = HashMap::new();
+        let mut raw_edges: Vec<((u8, u32), (u8, u32))> = Vec::new();
+        for (pos_byte, data) in [
+            (b'n', DATA_NOUN),
+            (b'v', DATA_VERB),
+            (b'a', DATA_ADJ),
+            (b'r', DATA_ADV),
+        ] {
+            for line in data.lines() {
+                if !line.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    continue;
+                }
+                let head = line.split_once(" | ").map_or(line, |(h, _)| h);
+                let f: Vec<&str> = head.split_ascii_whitespace().collect();
+                let Some(own) = f.first().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let Some(w_cnt) = f.get(3).and_then(|s| usize::from_str_radix(s, 16).ok()) else {
+                    continue;
+                };
+                let mut lems = Vec::new();
+                for i in 0..w_cnt {
+                    let Some(raw) = f.get(4 + 2 * i) else { break };
+                    let clean = raw.split('(').next().unwrap_or(raw).to_ascii_lowercase();
+                    if clean.len() >= 3
+                        && !clean.contains('_')
+                        && clean.bytes().all(|b| b.is_ascii_alphabetic())
+                    {
+                        push_unique(&mut lems, clean);
+                    }
+                }
+                if lems.is_empty() {
+                    continue;
+                }
+                syn_lemmas.insert((pos_byte, own), lems);
+                let p_at = 4 + 2 * w_cnt;
+                let Some(p_cnt) = f.get(p_at).and_then(|s| s.parse::<usize>().ok()) else {
+                    continue;
+                };
+                for k in 0..p_cnt {
+                    let b = p_at + 1 + 4 * k;
+                    let (Some(&sym), Some(off), Some(&pos)) =
+                        (f.get(b), f.get(b + 1), f.get(b + 2))
+                    else {
+                        break;
+                    };
+                    if sym == "+"
+                        && let Some(tpos) = pos_tag_byte(pos)
+                        && let Ok(o) = off.parse::<u32>()
+                    {
+                        raw_edges.push(((pos_byte, own), (tpos, o)));
+                    }
+                }
+            }
+        }
+        let mut out = DerivationalTable::default();
+        for (src_key, dst_key) in raw_edges {
+            let (Some(src_lems), Some(dst_lems)) =
+                (syn_lemmas.get(&src_key), syn_lemmas.get(&dst_key))
+            else {
+                continue;
+            };
+            for a in src_lems {
+                let entry = out.links.entry(a.clone()).or_default();
+                for b in dst_lems {
+                    if a != b && entry.len() < 8 {
+                        push_unique(entry, b.clone());
+                    }
+                }
+            }
+            for b in dst_lems {
+                let entry = out.links.entry(b.clone()).or_default();
+                for a in src_lems {
+                    if a != b && entry.len() < 8 {
+                        push_unique(entry, a.clone());
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Additive 4-POS WordNet 3.1 `+` derivational morphology relatives (`distribute` <-> `distribution`,
+/// `migrate` <-> `migration`, `authenticate` <-> `authentication`), leaving noun `table()` untouched.
+pub fn derivational_relatives(word: &str, max_out: usize) -> Vec<String> {
+    // hardcode-scan: closed-class (English inflectional morphology suffix detachment)
+    const INFLECT: &[(&str, &str)] = &[
+        ("ing", ""),
+        ("ing", "e"),
+        ("ed", ""),
+        ("ed", "e"),
+        ("ies", "y"),
+        ("es", ""),
+        ("s", ""),
+    ];
+    if word.len() < 3 || max_out == 0 {
+        return Vec::new();
+    }
+    let lower = word.to_ascii_lowercase();
+    if !lower.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Vec::new();
+    }
+    let tbl = derivational_table();
+    let mut keys: Vec<String> = Vec::new();
+    if tbl.links.contains_key(&lower) {
+        keys.push(lower.clone());
+    }
+    for &(suf, rep) in INFLECT {
+        if let Some(base) = lower.strip_suffix(suf)
+            && base.len() >= 3
+        {
+            let cand = format!("{base}{rep}");
+            if tbl.links.contains_key(&cand) && !keys.contains(&cand) {
+                keys.push(cand);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for key in keys {
+        if let Some(relatives) = tbl.links.get(&key) {
+            for rel in relatives {
+                if rel != &lower && !out.contains(rel) {
+                    out.push(rel.clone());
+                    if out.len() >= max_out {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}

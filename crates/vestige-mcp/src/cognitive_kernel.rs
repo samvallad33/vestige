@@ -1910,37 +1910,45 @@ pub fn induce_standing_laws(
 }
 
 fn synthesize_galperin_standing_rule(closure: &[String]) -> Option<String> {
+    use vestige_core::cognitive::v11_activity::{GalperinObaCard, ObaStage};
     for attr in closure {
         if let Some(tok) = attr.strip_prefix("forbid:")
             && !tok.trim().is_empty()
         {
-            return Some(format!("RULE: never use {}", tok.trim()));
+            let mut card = GalperinObaCard::new(format!("forbid:{}", tok.trim()), 1);
+            if card.record_verification(true) == ObaStage::AbbreviatedO1Rule {
+                return Some(format!("RULE: never use {}", tok.trim()));
+            }
         }
     }
-    closure
-        .iter()
-        .any(|a| {
-            a.starts_with("file:")
-                || matches!(
-                    a.as_str(),
-                    "tool:edit"
-                        | "tool:edit_file"
-                        | "tool:write"
-                        | "tool:write_file"
-                        | "tool:multi_edit"
-                        | "tool:apply_patch"
-                )
-        })
+    let has_edit_scope = closure.iter().any(|a| {
+        a.starts_with("file:")
+            || matches!(
+                a.as_str(),
+                "tool:edit"
+                    | "tool:edit_file"
+                    | "tool:write"
+                    | "tool:write_file"
+                    | "tool:multi_edit"
+                    | "tool:apply_patch"
+            )
+    });
+    if !has_edit_scope {
+        return None;
+    }
+    let mut card = GalperinObaCard::new("fence:causal_walk_before_edit".to_string(), 1);
+    (card.record_verification(true) == ObaStage::AbbreviatedO1Rule)
         .then(|| "RULE: require-tool causal_walk before edit".to_string())
 }
 
-/// Organ 2 (Matzinger Danger Model): Two-Signal Immune Co-Stimulation.
+/// Organ 2 (Matzinger Danger Model): Two-Signal Immune Co-Stimulation (`V11-04`).
 pub fn evaluate_danger_costimulation(
     storage: &Storage,
     target_file: &str,
     cwd: Option<&Path>,
     has_open_danger_signal: bool,
 ) -> Option<String> {
+    use vestige_core::cognitive::v11_activity::{DangerCoStimulator, DangerSignals};
     if !has_open_danger_signal {
         return None;
     }
@@ -1957,7 +1965,16 @@ pub fn evaluate_danger_costimulation(
         .filter(|id| conflict_holds.iter().any(|(a, b)| a == *id || b == *id))
         .cloned()
         .collect();
-    if blast.labile_drifted_memories.is_empty() && anchored_conflicts.is_empty() {
+    let verdict = DangerCoStimulator::evaluate(
+        has_open_danger_signal,
+        &DangerSignals {
+            assertion_drop: false,
+            labile_drift_count: blast.labile_drifted_memories.len(),
+            sensitive_path_touched: false,
+            unclosed_failure_burst: anchored_conflicts.len(),
+        },
+    );
+    if !verdict.revoked {
         return None;
     }
     let mut signals = Vec::new();
@@ -1971,7 +1988,8 @@ pub fn evaluate_danger_costimulation(
         signals.push(format!("conflict=[{}]", anchored_conflicts.join(", ")));
     }
     Some(format!(
-        "Vestige Immune Co-Stimulation [MATZINGER-DANGER]: mutating `{target_file}` while active failure/quarantine danger co-occurs with unstable tissue signals ({}) is blocked. Run `causal_walk(action=\"fence\", ...)` on `{target_file}` first.",
+        "Vestige Immune Co-Stimulation [MATZINGER-DANGER V11-04 damp={}]: mutating `{target_file}` while active failure/quarantine danger co-occurs with unstable tissue signals ({}) is blocked. Run `causal_walk(action=\"fence\", ...)` on `{target_file}` first.",
+        verdict.damp_score,
         signals.join("; ")
     ))
 }

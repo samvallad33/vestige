@@ -20,6 +20,8 @@ use crate::native_gate::{
 #[serde(rename_all = "PascalCase")]
 pub enum CanonicalEvent {
     SessionStart,
+    SubagentStart,
+    SubagentStop,
     UserPromptSubmit,
     PreToolUse,
     PostToolUse,
@@ -35,6 +37,8 @@ impl CanonicalEvent {
             "sessionstart" | "session_start" | "session" | "agentspawn" | "taskstart" => {
                 Self::SessionStart
             }
+            "subagentstart" | "subagent_start" => Self::SubagentStart,
+            "subagentstop" | "subagent_stop" => Self::SubagentStop,
             "userpromptsubmit"
             | "userpromptsubmitted"
             | "beforesubmitprompt"
@@ -61,6 +65,8 @@ impl CanonicalEvent {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SessionStart => "SessionStart",
+            Self::SubagentStart => "SubagentStart",
+            Self::SubagentStop => "SubagentStop",
             Self::UserPromptSubmit => "UserPromptSubmit",
             Self::PreToolUse => "PreToolUse",
             Self::PostToolUse => "PostToolUse",
@@ -333,6 +339,12 @@ pub fn dispatch_native_hook(
             }
             format_host_response(runtime, event, None, None)
         }
-        _ => format_host_response(runtime, event, None, None),
+        CanonicalEvent::SessionStart
+        | CanonicalEvent::SubagentStart
+        | CanonicalEvent::SubagentStop
+        | CanonicalEvent::PostToolUse
+        | CanonicalEvent::PostToolUseFailure
+        | CanonicalEvent::PreCompact
+        | CanonicalEvent::SessionEnd => format_host_response(runtime, event, None, None),
     }
 }

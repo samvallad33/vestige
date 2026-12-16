@@ -185,11 +185,11 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
     let mut changed = Vec::new();
     let mut retired = Vec::new();
     for record in store.nodes() {
-        if record.tags.iter().any(|tag| tag == rulebook::OWNER_TAG) && keep(&record.id) {
-            owner.push(record.content.clone());
-        }
         if !in_scope(&record.scope, &request.scope) {
             continue;
+        }
+        if record.tags.iter().any(|tag| tag == rulebook::OWNER_TAG) && keep(&record.id) {
+            owner.push(record.content.clone());
         }
         if !record.is_live() {
             if let Some(bound) = since
@@ -254,7 +254,7 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
     }
 
     let dropped = if request.source == "compact" {
-        dropped_lines(store)
+        dropped_lines(store, &request.scope)
     } else {
         Vec::new()
     };
@@ -350,11 +350,15 @@ fn anchor_line(
     )
 }
 
-fn dropped_lines(store: &strata::store::StrataStore) -> Vec<String> {
+fn dropped_lines(store: &strata::store::StrataStore, scope: &str) -> Vec<String> {
     let nodes = store.nodes();
     let Some(audit) = nodes
         .iter()
-        .filter(|r| r.is_live() && r.tags.iter().any(|tag| tag == "compaction-audit"))
+        .filter(|r| {
+            r.is_live()
+                && in_scope(&r.scope, scope)
+                && r.tags.iter().any(|tag| tag == "compaction-audit")
+        })
         .max_by(|a, b| a.id.cmp(&b.id))
     else {
         return Vec::new();

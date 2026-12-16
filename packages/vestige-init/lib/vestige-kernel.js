@@ -195,8 +195,18 @@ const STOP_MEMORY_EVENTS = ['PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionS
 const STOP_MEMORY_MATCHERS = { PostToolUse: '*', SessionStart: RULES_MATCHER };
 const stopMemorySource = () => path.join(__dirname, '..', 'hooks', 'operator-stop-memory.py');
 const stopMemoryTarget = (home = os.homedir()) => path.join(home, '.vestige', 'hooks', 'operator-stop-memory.py');
-const isStopMemoryHook = (cmd) => typeof cmd === 'string' && /operator-stop-memory\.py/.test(cmd);
+const isStopMemoryHook = (cmd) => typeof cmd === 'string' && (/operator-stop-memory\.py/.test(cmd) || /vestige-hook(?:\.exe)?["']?\s+dispatch\s+claude\b/.test(cmd));
 const stopMemoryCommand = (hookPath, mcpBin, platform = os.platform()) => `${platform === 'win32' ? 'python' : 'python3'} ${shellQuote(hookPath)} --mcp ${shellQuote(mcpBin)}`;
+
+function resolveNativeHookForMcp(mcpBin, home = os.homedir(), platform = os.platform()) {
+  const name = platform === 'win32' ? 'vestige-hook.exe' : 'vestige-hook';
+  const candidates = [
+    process.env.VESTIGE_HOOK_BIN,
+    mcpBin ? path.join(path.dirname(mcpBin), name) : null,
+    path.join(home, '.vestige', 'bin', name),
+  ].filter(Boolean);
+  return candidates.find((p) => fs.existsSync(p)) || null;
+}
 
 function hookVersion(file) {
   try { const m = /^VERSION = "(\d+\.\d+\.\d+)"/m.exec(fs.readFileSync(file, 'utf8')); return m ? parseVersion(m[1]) : null; }
@@ -206,17 +216,22 @@ function hookVersion(file) {
 function wireStopMemoryHook(mcpBin, { home = os.homedir(), dryRun = false, writeJson, source = stopMemorySource(), platform = os.platform() } = {}) {
   if (!hasClaudeCode(home)) return { status: 'skipped', reason: 'Claude Code is not installed here' };
   if (!mcpBin || (!dryRun && !fs.existsSync(mcpBin))) return { status: 'skipped', reason: 'vestige-mcp was not found' };
-  if (!fs.existsSync(source)) return { status: 'skipped', reason: 'the stop-memory hook did not come with this package' };
+  const nativeHook = resolveNativeHookForMcp(mcpBin, home, platform);
+  if (!nativeHook && !fs.existsSync(source)) return { status: 'skipped', reason: 'the stop-memory hook did not come with this package' };
   const settingsPath = path.join(home, '.claude', 'settings.json');
   const { settings, review } = readSettings(settingsPath);
   if (review) return review;
   const hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {};
   const events = STOP_MEMORY_EVENTS.filter((ev) => !(Array.isArray(hooks[ev]) && hooks[ev].some((g) => Array.isArray(g && g.hooks) && g.hooks.some((h) => isStopMemoryHook(h && h.command)))));
 
-  const target = stopMemoryTarget(home);
-  const command = stopMemoryCommand(target, mcpBin, platform);
-  const srcVer = hookVersion(source), tgtVer = hookVersion(target);
-  const copy = !tgtVer || Boolean(srcVer && compareVersions(srcVer, tgtVer) > 0);
+  const target = nativeHook || stopMemoryTarget(home);
+  const cmdForEvent = (ev) => nativeHook
+    ? `${shellQuote(nativeHook)} dispatch claude ${ev} --with-reflex`
+    : stopMemoryCommand(target, mcpBin, platform);
+  const command = cmdForEvent('Stop');
+  const srcVer = nativeHook ? null : hookVersion(source);
+  const tgtVer = nativeHook ? null : hookVersion(target);
+  const copy = !nativeHook && (!tgtVer || Boolean(srcVer && compareVersions(srcVer, tgtVer) > 0));
   if (dryRun) return { status: 'planned', settingsPath, command, target, events, copy };
 
   if (copy) { fs.mkdirSync(path.dirname(target), { recursive: true }); placeFile(source, target); }
@@ -224,7 +239,7 @@ function wireStopMemoryHook(mcpBin, { home = os.homedir(), dryRun = false, write
   settings.hooks = hooks;
   for (const ev of events) {
     const groups = Array.isArray(hooks[ev]) ? hooks[ev] : [];
-    const entry = { type: 'command', command, timeout: 30 };
+    const entry = { type: 'command', command: cmdForEvent(ev), timeout: nativeHook ? 12 : 30 };
     groups.push(STOP_MEMORY_MATCHERS[ev] ? { matcher: STOP_MEMORY_MATCHERS[ev], hooks: [entry] } : { hooks: [entry] });
     hooks[ev] = groups;
   }

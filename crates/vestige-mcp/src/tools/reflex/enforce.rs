@@ -2168,7 +2168,30 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     &candidate,
                     cwd_path,
                 );
-                if !report.labile_drifted_memories.is_empty() || fence_line.is_some() {
+                let has_local_instability =
+                    !report.labile_drifted_memories.is_empty() || fence_line.is_some();
+                let gov_report = crate::cognitive_kernel::evaluate_cognitive_governors(
+                    &vestige_core::cognitive::CognitiveSuiteInput {
+                        expected_min_tests: 0,
+                        executed_tests: 0,
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        open_failures: usize::from(has_open_danger && has_local_instability),
+                        drifted_fences: report.labile_drifted_memories.len(),
+                        target_out_degree: report.anchored_memories.len(),
+                        has_walk_proof: already_fenced,
+                        signal2_damage_active: has_open_danger
+                            && !report.labile_drifted_memories.is_empty(),
+                        falsified_streak: 0,
+                    },
+                );
+                if has_local_instability
+                    || matches!(
+                        gov_report.highest_decision,
+                        vestige_core::cognitive::CognitiveDecision::Block
+                            | vestige_core::cognitive::CognitiveDecision::Quarantine
+                    )
+                {
                     let mut detail = Vec::new();
                     if let Some(f) = fence_line {
                         detail.push(f);
@@ -2178,6 +2201,14 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                             "Labile/drifted anchored memories: [{}]",
                             report.labile_drifted_memories.join(", ")
                         ));
+                    }
+                    if !gov_report.receipts.is_empty() {
+                        let codes: Vec<&str> = gov_report
+                            .receipts
+                            .iter()
+                            .map(|r| r.governor_code)
+                            .collect();
+                        detail.push(format!("governors=[{}]", codes.join(",")));
                     }
                     d.deny_pre_tool(format!(
                         "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call `causal_walk(action=\"fence\", ...)` on `{norm_file}` before editing.",
