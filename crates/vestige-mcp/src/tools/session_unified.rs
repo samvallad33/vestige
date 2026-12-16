@@ -123,7 +123,7 @@ pub fn schema() -> Value {
             .and_then(|m| m.get_mut("properties"))
             .and_then(Value::as_object_mut)
         {
-            for field in ["session", "host", "event", "source"] {
+            for field in ["session", "host", "event", "source", "cwd"] {
                 hook_props.insert(field.to_string(), json!({"type": "string"}));
             }
         }

@@ -500,8 +500,11 @@ function shouldRecallForPrompt(rawPrompt) {
   if (/https?:\/\/|[\\/][\w.-]+\.[a-z]{1,6}\b|\b[\w-]+\.(?:rs|js|cjs|mjs|ts|tsx|py|json|toml|md|yml|yaml|sql|sh)\b/i.test(clean)) return true;
   if (/`[^`]+`|\b[a-z]+_[a-z0-9_]+\b|\b[a-z]+[A-Z][a-zA-Z0-9]+\b/.test(clean)) return true;
   if (/\b(?:remember|recall|last time|earlier|previous|what did we|why did we|history|decision|invariant|architectur|benchmark|strata|reflex|operator|vestige|plugin|hook|hooks|doctor|backfill|mutex|deadlock|settlement|colab|gguf|seed)\b/i.test(clean)) return true;
-  const tokens = clean.toLowerCase().replace(/[^a-z0-9_-]+/g, ' ').trim().split(/\s+/).filter(Boolean);
-  return tokens.some(tok => tok.length >= 3 && !CONVERSATIONAL_STOPWORDS.has(tok));
+  const domain = [...new Set(
+    clean.toLowerCase().replace(/[^a-z0-9_-]+/g, ' ').trim().split(/\s+/)
+      .filter(tok => tok.length >= 4 && !/^\d+$/.test(tok) && !CONVERSATIONAL_STOPWORDS.has(tok))
+  )];
+  return domain.length >= 2 || domain.some(tok => tok.length >= 6);
 }
 
 function buildActiveLawHeader(snap, maxChars = 500) {
