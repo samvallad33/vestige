@@ -1384,11 +1384,6 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         let turns = subset_engine.turns_indexed();
         (subset_engine.query(&query, tr_pool), turns)
     };
-    let matched_by_id: HashMap<&str, usize> = rank_res
-        .turns
-        .iter()
-        .map(|t| (t.id.as_str(), t.matched.len()))
-        .collect();
     let pos_by_id = snapshot.pos_by_id.as_ref();
     let reranker = vestige_core::active_rerank_provider();
     let mut rerank_latency_us = 0u64;
@@ -1533,7 +1528,6 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         let score_micro = (mono_score * 1_000_000.0).round() as i64;
         let exact_entity = node_has_matched_entity(node);
         let lex_overlap = node_has_lexical_overlap(node);
-        let engine_matched = matched_by_id.get(id.as_str()).copied().unwrap_or(0) > 0;
         let is_standing = standing_rule_indexes.contains(&index);
         let confident = if exact_entity || is_standing {
             *raw_score > 0.0 || is_standing
@@ -1541,10 +1535,6 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             *raw_score >= min_lex_raw_score && (raw_top <= 0.0 || *raw_score >= raw_top * 0.15)
         } else if !has_topic_terms {
             *raw_score >= MIN_ZERO_OVERLAP_RAW_SCORE
-        } else if engine_matched {
-            *raw_score >= MIN_ZERO_OVERLAP_RAW_SCORE
-                && raw_top > 0.0
-                && *raw_score >= raw_top * 0.35
         } else {
             false
         };
