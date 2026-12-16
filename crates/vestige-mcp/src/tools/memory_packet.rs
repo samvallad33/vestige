@@ -6,9 +6,9 @@ use rapidhash::HashMapExt;
 use rapidhash::fast::RapidHashMap;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use vestige_core::retrieval::{Params, Query, RetrievalEngine, Session, Turn, TurnLink};
+use vestige_core::retrieval::{Params, Query, RetrievalEngine, Session, Turn, TurnLink, stem};
 use vestige_core::{KnowledgeNode, RerankCandidate, RerankProvider, RerankRequest, Storage};
 
 use super::lexical::{self, HOOK_CHAR_BUDGET};
@@ -16,6 +16,8 @@ use super::lexical::{self, HOOK_CHAR_BUDGET};
 const FULL_ENGINE_NODE_CAP: usize = 256;
 const PREFILTER_CANDIDATE_CAP: usize = 160;
 const LARGE_STORE_TURN_CHAR_CAP: usize = 1_600;
+const MIN_PACKET_RAW_SCORE: f64 = 0.25;
+const MIN_ZERO_OVERLAP_RAW_SCORE: f64 = 1.0;
 const IDENTITY_PREFIXES: &[&str] = &["person:", "place:", "food:", "file:", "service:", "symbol:"];
 const MONTHS: [&str; 12] = [
     "january",
@@ -142,6 +144,20 @@ fn is_auto_hook_prose(node: &KnowledgeNode) -> bool {
             .any(|t| t == "pinned" || t == "owner-directive")
 }
 
+fn push_prefilter_token(cur: &mut String, out: &mut Vec<String>) {
+    if cur.len() >= 2 && !is_prefilter_stopword(cur) {
+        let raw = std::mem::take(cur);
+        let stemmed = stem(&raw);
+        if stemmed.len() >= 2 && !is_prefilter_stopword(&stemmed) {
+            out.push(stemmed);
+        } else {
+            out.push(raw);
+        }
+    } else {
+        cur.clear();
+    }
+}
+
 fn tokenize_for_prefilter(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -149,17 +165,240 @@ fn tokenize_for_prefilter(text: &str) -> Vec<String> {
         if ch.is_alphanumeric() || ch == '_' {
             cur.extend(ch.to_lowercase());
         } else if !cur.is_empty() {
-            if cur.len() >= 2 && !is_prefilter_stopword(&cur) {
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
+            push_prefilter_token(&mut cur, &mut out);
+        }
+    }
+    if !cur.is_empty() {
+        push_prefilter_token(&mut cur, &mut out);
+    }
+    out
+}
+
+#[derive(Default)]
+struct ActiveWorkspace {
+    repo_names: BTreeSet<String>,
+    norm_paths: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceRelation {
+    SameRepo,
+    Global,
+    ExplicitlyRequested,
+    ForeignRepo,
+}
+
+fn is_owner_or_pinned(node: &KnowledgeNode) -> bool {
+    node.tags
+        .iter()
+        .any(|t| t == "owner-directive" || t == "pinned" || t.starts_with("forbid:"))
+}
+
+fn normalize_ws_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+fn is_generic_path_segment(seg: &str) -> bool {
+    // hardcode-scan: closed-class (OS filesystem path roots)
+    matches!(
+        seg,
+        "users"
+            | "home"
+            | "worktrees"
+            | "documents"
+            | "projects"
+            | "repos"
+            | "src"
+            | "tmp"
+            | "temp"
+            | "desktop"
+            | "downloads"
+            | "bridge"
+    )
+}
+
+fn extract_path_repo_names(norm_path: &str, out: &mut Vec<String>) {
+    let segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return;
+    }
+    // User home directories (e.g. /Users/sam, /home/sam, c:/users/sam) are not repo roots.
+    if segs.len() >= 2
+        && segs
+            .get(segs.len() - 2)
+            .is_some_and(|p| *p == "users" || *p == "home")
+    {
+        return;
+    }
+    if let Some(&leaf) = segs.last()
+        && leaf.len() >= 3
+        && !is_generic_path_segment(leaf)
+        && !out.iter().any(|x| x == leaf)
+    {
+        out.push(leaf.to_string());
+    }
+    for (i, &seg) in segs.iter().enumerate() {
+        if seg == "worktrees"
+            && let Some(&repo_seg) = segs.get(i + 1)
+            && repo_seg.len() >= 3
+            && !is_generic_path_segment(repo_seg)
+            && !out.iter().any(|x| x == repo_seg)
+        {
+            out.push(repo_seg.to_string());
+        }
+    }
+}
+
+fn resolve_worktree_parent_repo(cwd: &str, ws: &mut ActiveWorkspace) {
+    let dot_git = Path::new(cwd).join(".git");
+    let Ok(meta) = std::fs::metadata(&dot_git) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() > 1024 {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&dot_git) else {
+        return;
+    };
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("gitdir:") else {
+            continue;
+        };
+        let norm = normalize_ws_path(rest);
+        if let Some((repo_root, _)) = norm.split_once("/.git/worktrees/") {
+            let root = repo_root.trim_end_matches('/');
+            if !root.is_empty() {
+                ws.norm_paths.insert(root.to_string());
+                let mut names = Vec::new();
+                extract_path_repo_names(root, &mut names);
+                ws.repo_names.extend(names);
             }
         }
     }
-    if cur.len() >= 2 && !is_prefilter_stopword(&cur) {
-        out.push(cur);
+}
+
+fn resolve_active_workspace(cwd_opt: Option<&str>, prompt: &str) -> ActiveWorkspace {
+    let mut ws = ActiveWorkspace::default();
+    if let Some(cwd) = cwd_opt {
+        let norm = normalize_ws_path(cwd);
+        if !norm.is_empty() {
+            let mut names = Vec::new();
+            extract_path_repo_names(&norm, &mut names);
+            if !names.is_empty() {
+                ws.norm_paths.insert(norm);
+                ws.repo_names.extend(names);
+            }
+            resolve_worktree_parent_repo(cwd, &mut ws);
+        }
     }
-    out
+    for raw in prompt.split_whitespace() {
+        if let Some(repo) = raw.strip_prefix("repo:") {
+            let low = repo
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                .to_ascii_lowercase();
+            if low.len() >= 3 && !is_generic_path_segment(&low) {
+                ws.repo_names.insert(low);
+            }
+        }
+    }
+    ws
+}
+
+fn node_repo_anchors(node: &KnowledgeNode) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut paths = Vec::new();
+    for tag in &node.tags {
+        if let Some(v) = tag
+            .strip_prefix("codebase:")
+            .or_else(|| tag.strip_prefix("project:"))
+        {
+            let low = v.trim().to_ascii_lowercase();
+            if low.len() >= 2 && !names.iter().any(|x| x == &low) {
+                names.push(low);
+            }
+        } else if let Some(v) = tag
+            .strip_prefix("git-root:")
+            .or_else(|| tag.strip_prefix("repo:"))
+        {
+            let norm = normalize_ws_path(v);
+            if !norm.is_empty() {
+                if !paths.iter().any(|x| x == &norm) {
+                    paths.push(norm.clone());
+                }
+                extract_path_repo_names(&norm, &mut names);
+                if !norm.contains('/') && norm.len() >= 2 && !names.iter().any(|x| x == &norm) {
+                    names.push(norm);
+                }
+            }
+        }
+    }
+    (names, paths)
+}
+
+fn prompt_mentions_word(prompt_lower: &str, needle: &str) -> bool {
+    if needle.len() < 3 {
+        return false;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let mut start = 0;
+    while let Some(rel) = prompt_lower.get(start..).and_then(|s| s.find(needle)) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let before_ok = prompt_lower
+            .get(..pos)
+            .and_then(|s| s.chars().next_back())
+            .is_none_or(|c| !is_word(c));
+        let after_ok = prompt_lower
+            .get(end..)
+            .and_then(|s| s.chars().next())
+            .is_none_or(|c| !is_word(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos.saturating_add(1);
+    }
+    false
+}
+
+fn workspace_relation(
+    node: &KnowledgeNode,
+    ws: &ActiveWorkspace,
+    prompt_lower: &str,
+) -> WorkspaceRelation {
+    if ws.repo_names.is_empty() && ws.norm_paths.is_empty() {
+        return WorkspaceRelation::Global;
+    }
+    let (anchor_names, anchor_paths) = node_repo_anchors(node);
+    if anchor_names.is_empty() && anchor_paths.is_empty() {
+        let tag_hit = node.tags.iter().any(|t| {
+            let tl = t.to_ascii_lowercase();
+            ws.repo_names.contains(&tl)
+        });
+        return if tag_hit {
+            WorkspaceRelation::SameRepo
+        } else {
+            WorkspaceRelation::Global
+        };
+    }
+    if anchor_paths.iter().any(|p| ws.norm_paths.contains(p))
+        || anchor_names.iter().any(|n| ws.repo_names.contains(n))
+    {
+        return WorkspaceRelation::SameRepo;
+    }
+    if anchor_names
+        .iter()
+        .any(|n| prompt_mentions_word(prompt_lower, n))
+    {
+        return WorkspaceRelation::ExplicitlyRequested;
+    }
+    WorkspaceRelation::ForeignRepo
 }
 
 #[allow(
@@ -263,6 +502,8 @@ fn build_retrieval_engine_subset(
 fn select_prefilter_candidates(
     snapshot: &PacketSnapshot,
     prompt: &str,
+    prompt_lower: &str,
+    active_ws: &ActiveWorkspace,
     entities: &BTreeSet<String>,
     index_hits: &BTreeSet<String>,
     _has_day_hits: bool,
@@ -272,6 +513,13 @@ fn select_prefilter_candidates(
     let q_terms: HashSet<String> = tokenize_for_prefilter(prompt).into_iter().collect();
     let n_f = usize_to_f32(n.max(1));
     let avg_dl = snapshot.avg_dl.max(1.0);
+    let node_allowed = |idx: usize| {
+        snapshot.nodes.get(idx).is_some_and(|node| {
+            !is_auto_hook_prose(node)
+                && workspace_relation(node, active_ws, prompt_lower)
+                    != WorkspaceRelation::ForeignRepo
+        })
+    };
     for term in &q_terms {
         let Some(post) = snapshot.postings.get(term) else {
             continue;
@@ -286,6 +534,9 @@ fn select_prefilter_candidates(
         let idf = ((n_f - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
         for &(doc_u32, tf_u16) in post {
             let idx = usize::try_from(doc_u32).unwrap_or(usize::MAX);
+            if !node_allowed(idx) {
+                continue;
+            }
             let tf = f32::from(tf_u16);
             let dl = u32_to_f32(snapshot.doc_len.get(idx).copied().unwrap_or(1));
             *bm25.entry(idx).or_insert(0.0) +=
@@ -293,7 +544,7 @@ fn select_prefilter_candidates(
         }
     }
 
-    let mut ranked_bm25: Vec<(usize, f32)> = bm25.into_iter().collect();
+    let mut ranked_bm25: Vec<(usize, f32)> = bm25.iter().map(|(&k, &v)| (k, v)).collect();
     let bm25_cmp =
         |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     if ranked_bm25.len() > 96 {
@@ -309,13 +560,7 @@ fn select_prefilter_candidates(
     let mut chosen: Vec<usize> = Vec::with_capacity(PREFILTER_CANDIDATE_CAP);
     let mut seen: HashSet<usize> = HashSet::with_capacity(PREFILTER_CANDIDATE_CAP * 2);
     let mut push = |idx: usize| -> bool {
-        if snapshot
-            .nodes
-            .get(idx)
-            .is_some_and(|node| !is_auto_hook_prose(node))
-            && chosen.len() < PREFILTER_CANDIDATE_CAP
-            && seen.insert(idx)
-        {
+        if node_allowed(idx) && chosen.len() < PREFILTER_CANDIDATE_CAP && seen.insert(idx) {
             chosen.push(idx);
         }
         chosen.len() >= PREFILTER_CANDIDATE_CAP
@@ -346,11 +591,34 @@ fn select_prefilter_candidates(
             }
         }
     }
-    for &idx in snapshot.standing_idx.iter().take(24) {
-        push(idx);
-    }
-    for idx in 0..n.min(24) {
-        push(idx);
+    // Prioritize active-repo, global owner/pinned, and BM25-matching standing directives instead of raw oldest-first truncation.
+    let mut prioritized_standing: Vec<((bool, bool, bool, i64), usize)> = snapshot
+        .standing_idx
+        .iter()
+        .copied()
+        .filter_map(|idx| {
+            let node = snapshot.nodes.get(idx)?;
+            if is_auto_hook_prose(node) {
+                return None;
+            }
+            let rel = workspace_relation(node, active_ws, prompt_lower);
+            if rel == WorkspaceRelation::ForeignRepo {
+                return None;
+            }
+            let has_bm25 = bm25.get(&idx).is_some_and(|&s| s > 0.0);
+            let same_repo = rel == WorkspaceRelation::SameRepo;
+            let owner_pin = is_owner_or_pinned(node);
+            Some((
+                (has_bm25, same_repo, owner_pin, node.created_at.timestamp()),
+                idx,
+            ))
+        })
+        .collect();
+    prioritized_standing.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, idx) in prioritized_standing.into_iter().take(32) {
+        if push(idx) {
+            break;
+        }
     }
     chosen
 }
@@ -1030,6 +1298,10 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     )
     .unwrap_or(8);
     let prompt_lower = prompt.to_lowercase();
+    let active_ws = resolve_active_workspace(args.get("cwd").and_then(Value::as_str), prompt);
+    let is_foreign_repo = |node: &KnowledgeNode| {
+        workspace_relation(node, &active_ws, &prompt_lower) == WorkspaceRelation::ForeignRepo
+    };
     let mut named: BTreeSet<String> = BTreeSet::new();
     let mut entities: BTreeSet<String> = BTreeSet::new();
     if let Some(ac) = snapshot.entity_ac.as_ref() {
@@ -1094,8 +1366,15 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     let (rank_res, turns_indexed) = if let Some(full) = snapshot.full_retrieval.as_ref() {
         (full.query(&query, tr_pool), full.turns_indexed())
     } else {
-        let candidate_indices =
-            select_prefilter_candidates(&snapshot, prompt, &entities, &index_hits, has_day_hits);
+        let candidate_indices = select_prefilter_candidates(
+            &snapshot,
+            prompt,
+            &prompt_lower,
+            &active_ws,
+            &entities,
+            &index_hits,
+            has_day_hits,
+        );
         let subset_engine = build_retrieval_engine_subset(
             nodes,
             &candidate_indices,
@@ -1162,12 +1441,36 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     });
     let q_content_terms: HashSet<String> = tokenize_for_prefilter(prompt).into_iter().collect();
     let has_topic_terms = !q_content_terms.is_empty();
+    let n_docs = nodes.len();
+    let informative_q_terms: HashSet<String> = q_content_terms
+        .iter()
+        .filter(|term| {
+            if n_docs < 6 {
+                return true;
+            }
+            snapshot.postings.get(term.as_str()).is_some_and(|post| {
+                super::wire_codec::corpus_shannon_ic_q16(post.len(), n_docs)
+                    >= super::wire_codec::PREFILTER_MIN_IC_Q16
+            })
+        })
+        .cloned()
+        .collect();
+    let active_q_terms: &HashSet<String> = if !informative_q_terms.is_empty() {
+        &informative_q_terms
+    } else if n_docs <= 32 {
+        &q_content_terms
+    } else {
+        &informative_q_terms
+    };
     let node_has_lexical_overlap = |node: &KnowledgeNode| -> bool {
-        !q_content_terms.is_empty()
+        !active_q_terms.is_empty()
             && (tokenize_for_prefilter(&node.content)
                 .into_iter()
                 .chain(node.tags.iter().flat_map(|tg| tokenize_for_prefilter(tg)))
-                .any(|w| w.len() >= 3 && q_content_terms.contains(&w)))
+                .any(|w| w.len() >= 3 && active_q_terms.contains(&w)))
+    };
+    let node_has_matched_entity = |node: &KnowledgeNode| -> bool {
+        !entities.is_empty() && node.tags.iter().any(|tag| entities.contains(tag))
     };
     let standing_rule_indexes: HashSet<usize> = rank_res
         .standing_rules
@@ -1177,40 +1480,27 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             nodes.get(idx).is_some_and(|node| {
                 is_valid_now(node)
                     && !is_auto_hook_prose(node)
-                    && (entities.iter().any(|e| node.tags.contains(e))
-                        || node_has_lexical_overlap(node))
+                    && !is_foreign_repo(node)
+                    && (node_has_matched_entity(node) || node_has_lexical_overlap(node))
             })
         })
         .collect();
     let mut hits: Vec<lexical::LexicalHit> = Vec::new();
     let mut seen_idx: HashSet<usize> = HashSet::new();
-    let top_raw = ranked_turns
+    let raw_top = ranked_turns
         .iter()
-        .map(|(_, s)| *s)
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
-    let q_stem4: HashSet<[u8; 4]> = q_content_terms
-        .iter()
-        .filter(|q| q.len() >= 4 && q.is_char_boundary(4))
-        .filter_map(|q| {
-            q.as_bytes()
-                .get(..4)
-                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .filter_map(|(id, s)| {
+            let idx = *pos_by_id.get(id.as_str())?;
+            let node = nodes.get(idx)?;
+            (is_valid_now(node) && !is_auto_hook_prose(node) && !is_foreign_repo(node))
+                .then_some(*s)
         })
-        .collect();
-    let node_has_stem_overlap = |node: &KnowledgeNode| -> bool {
-        !q_stem4.is_empty()
-            && tokenize_for_prefilter(&node.content)
-                .into_iter()
-                .chain(node.tags.iter().flat_map(|tg| tokenize_for_prefilter(tg)))
-                .any(|w| {
-                    w.len() >= 4
-                        && w.is_char_boundary(4)
-                        && w.as_bytes()
-                            .get(..4)
-                            .and_then(|b| <[u8; 4]>::try_from(b).ok())
-                            .is_some_and(|pref| q_stem4.contains(&pref))
-                })
+        .fold(0.0_f64, f64::max);
+    let top_raw = raw_top.max(1.0);
+    let min_lex_raw_score = if n_docs > 32 {
+        MIN_PACKET_RAW_SCORE
+    } else {
+        0.01
     };
     for (rk, (id, raw_score)) in ranked_turns.iter().enumerate() {
         let Some(&index) = pos_by_id.get(id.as_str()) else {
@@ -1219,7 +1509,11 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         let Some(node) = nodes.get(index) else {
             continue;
         };
-        if !is_valid_now(node) || is_auto_hook_prose(node) || !seen_idx.insert(index) {
+        if !is_valid_now(node)
+            || is_auto_hook_prose(node)
+            || is_foreign_repo(node)
+            || !seen_idx.insert(index)
+        {
             continue;
         }
         let mono_score = if *raw_score > 0.0 {
@@ -1232,11 +1526,19 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             reason = "score_micro is a bounded non-negative micro-score scaled by 1e6"
         )]
         let score_micro = (mono_score * 1_000_000.0).round() as i64;
-        let has_overlap = !has_topic_terms
-            || !entities.is_empty()
-            || node_has_lexical_overlap(node)
-            || node_has_stem_overlap(node);
-        if (score_micro > 0 && has_overlap) || standing_rule_indexes.contains(&index) {
+        let exact_entity = node_has_matched_entity(node);
+        let lex_overlap = node_has_lexical_overlap(node);
+        let is_standing = standing_rule_indexes.contains(&index);
+        let confident = if exact_entity || is_standing {
+            *raw_score > 0.0 || is_standing
+        } else if lex_overlap {
+            *raw_score >= min_lex_raw_score && (raw_top <= 0.0 || *raw_score >= raw_top * 0.15)
+        } else if !has_topic_terms {
+            *raw_score >= MIN_ZERO_OVERLAP_RAW_SCORE
+        } else {
+            false
+        };
+        if (score_micro > 0 && confident) || is_standing {
             hits.push(lexical::LexicalHit {
                 index,
                 score_micro: score_micro.max(1),
@@ -1252,6 +1554,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         };
         if is_valid_now(node)
             && !is_auto_hook_prose(node)
+            && !is_foreign_repo(node)
             && seen_idx.insert(index)
             && standing_rule_indexes.contains(&index)
         {
@@ -1288,7 +1591,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         .filter(|index| {
             nodes
                 .get(*index)
-                .is_some_and(|n| lexical::allows_person(n, &named))
+                .is_some_and(|n| !is_foreign_repo(n) && lexical::allows_person(n, &named))
         })
         .collect();
     let mut seen_out: HashSet<usize> = indexes.iter().copied().collect();
@@ -1299,6 +1602,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                     && let Some(node) = nodes.get(index)
                     && is_valid_now(node)
                     && !is_auto_hook_prose(node)
+                    && !is_foreign_repo(node)
                     && lexical::allows_person(node, &named)
                 {
                     indexes.push(index);
@@ -1326,6 +1630,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                 && !seen_out.contains(&index)
                 && is_valid_now(node)
                 && !is_auto_hook_prose(node)
+                && !is_foreign_repo(node)
                 && lexical::allows_person(node, &named)
             {
                 let strong_index =
@@ -1357,40 +1662,6 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             })
         })
     };
-    let ws_tokens: Vec<String> = {
-        let mut toks = Vec::new();
-        if let Some(cwd) = args.get("cwd").and_then(Value::as_str)
-            && let Some(leaf) = cwd.replace('\\', "/").split('/').rfind(|s| !s.is_empty())
-        {
-            let low = leaf.trim().to_ascii_lowercase();
-            if low.len() >= 3
-                && !matches!(
-                    low.as_str(),
-                    "users"
-                        | "home"
-                        | "worktrees"
-                        | "documents"
-                        | "vestige"
-                        | "projects"
-                        | "repos"
-                        | "src"
-                )
-            {
-                toks.push(low);
-            }
-        }
-        for raw in prompt.split_whitespace() {
-            if let Some(repo) = raw.strip_prefix("repo:") {
-                let low = repo
-                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-                    .to_ascii_lowercase();
-                if low.len() >= 3 && low != "vestige" && !toks.contains(&low) {
-                    toks.push(low);
-                }
-            }
-        }
-        toks
-    };
     let mut keyed: Vec<_> = indexes
         .into_iter()
         .map(|idx| {
@@ -1403,24 +1674,22 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                         || n.tags.iter().any(|tag| entities.contains(tag))
                 });
             let lowered = node.is_some_and(|n| tie(n) < 0);
+            let ws_match = node.is_some_and(|n| {
+                workspace_relation(n, &active_ws, &prompt_lower) == WorkspaceRelation::SameRepo
+            });
+            let owner_pin_on_target = node.is_some_and(is_owner_or_pinned) && on_target(idx);
             let raised = node.is_some_and(|n| tie(n) > 0) && on_target(idx);
             let sc = score_of(id_str);
-            let ws_match = !ws_tokens.is_empty()
-                && node.is_some_and(|n| {
-                    n.tags.iter().any(|t| {
-                        let tl = t.to_ascii_lowercase();
-                        ws_tokens.iter().any(|w| tl.contains(w))
-                    })
-                });
             (
                 (
                     is_guarded,
                     exact_or_guarded,
                     !lowered,
+                    ws_match,
+                    owner_pin_on_target,
                     raised,
                     sc > 0,
                     sc,
-                    ws_match,
                 ),
                 idx,
             )
@@ -1446,7 +1715,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     let selection = if !entities.is_empty() {
         "exact_recorded_entities"
     } else if hits.is_empty() {
-        "top_salience"
+        "abstained_below_floor"
     } else {
         "stara_total_recall_v2"
     };
@@ -1458,7 +1727,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         fast_bridges(nodes, snapshot.nodes_by_entity.as_ref(), &seed_indexes, 4)
             .iter()
             .filter_map(|b| {
-                nodes.get(b.index).map(
+                nodes.get(b.index).filter(|n| !is_foreign_repo(n)).map(
                     |n| json!({ "id": n.id, "content": n.content, "tags": n.tags, "path": b.path }),
                 )
             })
