@@ -394,7 +394,7 @@ async function main() {
     assert(JSON.stringify(claudeSettingsAfter.hooks.Stop).includes('echo user-custom-hook'), 'echo user-custom-hook must survive install');
     const preToolUseSerialized = JSON.stringify(claudeSettingsAfter.hooks.PreToolUse || []);
     assert(
-      preToolUseSerialized.includes('guard.cjs') || /vestige-hook(?:\.exe)?["']?\s+gate\s+--source\s+claude/.test(preToolUseSerialized),
+      preToolUseSerialized.includes('guard.cjs') || /vestige-hook(?:\.exe)?["']?\s+["']?gate["']?\s+["']?--source["']?\s+["']?claude["']?/.test(preToolUseSerialized),
       `PreToolUse guard.cjs or native vestige-hook gate must be wired: ${preToolUseSerialized}`,
     );
     logStep('3/6', `Installed @vestige/init (${installReport.written} files written for [${installReport.clients.join(', ')}])`);
