@@ -20,6 +20,7 @@ use crate::store_registry::register_store;
 #[derive(Debug, Clone)]
 pub struct NativeInitOptions {
     pub home_dir: PathBuf,
+    pub explicit_home: bool,
     pub data_dir: PathBuf,
     pub requested_runtimes: Vec<String>,
     pub guard: bool,
@@ -151,7 +152,7 @@ pub fn has_jsonc_comments(raw: &str) -> bool {
     false
 }
 
-fn build_catalog(home: &Path) -> Vec<RuntimeSpec> {
+fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec> {
     const CLAUDE_FULL: &[&str] = &[
         "SessionStart",
         "UserPromptSubmit",
@@ -264,21 +265,22 @@ fn build_catalog(home: &Path) -> Vec<RuntimeSpec> {
         "stop",
     ];
 
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| home.join(".config"), PathBuf::from);
+    let scoped_env_dir = |var: &str, default_rel: &str| -> PathBuf {
+        std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| !explicit_home || p.starts_with(home))
+            .unwrap_or_else(|| home.join(default_rel))
+    };
+    let xdg = scoped_env_dir("XDG_CONFIG_HOME", ".config");
     let app_support = if cfg!(target_os = "macos") {
         home.join("Library/Application Support")
     } else if cfg!(windows) {
-        std::env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| home.join("AppData/Roaming"), PathBuf::from)
+        scoped_env_dir("APPDATA", "AppData/Roaming")
     } else {
         xdg.clone()
     };
-    let copilot = std::env::var_os("COPILOT_HOME")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| home.join(".copilot"), PathBuf::from);
+    let copilot = scoped_env_dir("COPILOT_HOME", ".copilot");
 
     let rt = |id: &'static str,
               marker_rel: Option<&'static str>,
@@ -887,7 +889,7 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
     let hook_bin = find_sibling_or_installed_binary("vestige-hook", &opts.home_dir);
     let vestige_bin = find_sibling_or_installed_binary("vestige", &opts.home_dir);
 
-    let catalog = build_catalog(&opts.home_dir);
+    let catalog = build_catalog(&opts.home_dir, opts.explicit_home);
     let requested_norm: Vec<String> = opts
         .requested_runtimes
         .iter()

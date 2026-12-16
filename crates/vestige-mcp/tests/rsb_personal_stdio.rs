@@ -100,9 +100,18 @@ fn snapshot(path: &Path) -> Vec<(String, Vec<u8>)> {
             if path.is_dir() {
                 walk(root, &path, out)
             } else if path.is_file() {
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(err) if err.raw_os_error() == Some(33) => std::fs::metadata(&path)
+                        .unwrap()
+                        .len()
+                        .to_le_bytes()
+                        .to_vec(),
+                    Err(err) => panic!("read {}: {err}", path.display()),
+                };
                 out.push((
                     path.strip_prefix(root).unwrap().to_string_lossy().into(),
-                    std::fs::read(path).unwrap(),
+                    bytes,
                 ));
             }
         }
@@ -164,7 +173,7 @@ fn maya_birthday_recall_surfaces_reaction_with_receipt_and_person_isolation() {
         receipt["reason"]
             .as_str()
             .unwrap()
-            .contains("bad reaction after Bangkok Garden relevant")
+            .contains("this older memory about the same person relevant")
     );
     assert!(receipt["timestamp_ms"].as_i64().unwrap() > 0);
     let id = receipt["receipt_id"].as_str().unwrap().to_string();

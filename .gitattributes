@@ -3,4 +3,4 @@
 apps/dashboard/build/** -whitespace linguist-generated=true
 
 # Shell entrypoints must retain LF when checked out by Git for Windows.
-scripts/*.sh text eol=lf
+*.sh text eol=lf

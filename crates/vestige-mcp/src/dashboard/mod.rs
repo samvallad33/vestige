@@ -557,8 +557,19 @@ impl DashboardOnDemand {
         cognitive: Arc<Mutex<CognitiveEngine>>,
         event_tx: tokio::sync::broadcast::Sender<events::VestigeEvent>,
     ) -> Self {
+        Self::new_with_early_udp(storage, cognitive, event_tx, true)
+    }
+
+    pub fn new_with_early_udp(
+        storage: Arc<Storage>,
+        cognitive: Arc<Mutex<CognitiveEngine>>,
+        event_tx: tokio::sync::broadcast::Sender<events::VestigeEvent>,
+        bind_udp_now: bool,
+    ) -> Self {
         let telemetry_state = AppState::with_event_tx(storage, Some(cognitive), event_tx);
-        spawn_telemetry_udp_listener(telemetry_state.clone());
+        if bind_udp_now {
+            spawn_telemetry_udp_listener(telemetry_state.clone());
+        }
         Self {
             running: Arc::new(Mutex::new(None)),
             generations: Arc::new(AtomicU64::new(0)),

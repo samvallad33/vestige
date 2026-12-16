@@ -192,7 +192,11 @@ fn build_retrieval_engine_subset(
     links_by_source: &HashMap<String, Vec<TurnLink>>,
     char_cap: Option<usize>,
 ) -> RetrievalEngine {
-    let mut by_day: BTreeMap<String, (i64, Vec<Turn>)> = BTreeMap::new();
+    struct DayBucket {
+        timestamp: i64,
+        turns: Vec<(chrono::DateTime<Utc>, Turn)>,
+    }
+    let mut by_day: BTreeMap<String, DayBucket> = BTreeMap::new();
     for &idx in indices {
         let Some(node) = nodes.get(idx) else {
             continue;
@@ -222,23 +226,35 @@ fn build_retrieval_engine_subset(
         } else {
             format!("{base_text} [{}]", node.tags.join(" "))
         };
-        let entry = by_day.entry(day).or_insert_with(|| (ts, Vec::new()));
-        entry.0 = entry.0.max(ts);
-        entry.1.push(Turn {
-            id: node.id.clone(),
-            role,
-            content,
-            links: links_by_source.get(&node.id).cloned().unwrap_or_default(),
-            stability: f64_to_f32(node.stability),
+        let entry = by_day.entry(day).or_insert_with(|| DayBucket {
+            timestamp: ts,
+            turns: Vec::new(),
         });
+        entry.timestamp = entry.timestamp.max(ts);
+        entry.turns.push((
+            node.created_at,
+            Turn {
+                id: node.id.clone(),
+                role,
+                content,
+                links: links_by_source.get(&node.id).cloned().unwrap_or_default(),
+                stability: f64_to_f32(node.stability),
+            },
+        ));
     }
     let sessions: Vec<Session> = by_day
         .into_iter()
-        .map(|(day, (timestamp, turns))| Session {
-            id: format!("day:{day}"),
-            date: day,
-            timestamp,
-            turns,
+        .map(|(day, mut bucket)| {
+            bucket
+                .turns
+                .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+            let turns = bucket.turns.into_iter().map(|(_, turn)| turn).collect();
+            Session {
+                id: format!("day:{day}"),
+                date: day,
+                timestamp: bucket.timestamp,
+                turns,
+            }
         })
         .collect();
     RetrievalEngine::new(&sessions, Params::default())

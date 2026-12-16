@@ -9,8 +9,10 @@ use strata::gate::{BirthCertificate, ProvenanceInput, ProvenanceOutcome, verify_
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+type SessionClockKey = (Option<[u8; 16]>, String);
+
 static BOOT_KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
-static SESSION_CLOCKS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+static SESSION_CLOCKS: OnceLock<Mutex<HashMap<SessionClockKey, u64>>> = OnceLock::new();
 
 fn boot_key() -> &'static Zeroizing<[u8; 32]> {
     BOOT_KEY.get_or_init(|| {
@@ -80,17 +82,42 @@ pub struct BoundGateProof {
 /// Enforce monotonic session timestamps and cryptographic birth-certificate binding
 /// before any write commits to Strata. Fails closed on backward clock jumps or
 /// missing provenance anchors.
-pub fn verify_pre_commit_gate(mut input: ProvenanceInput) -> Result<BoundGateProof, String> {
+pub fn verify_pre_commit_gate(input: ProvenanceInput) -> Result<BoundGateProof, String> {
+    verify_pre_commit_gate_for_store(None, true, None, input)
+}
+
+/// Store-scoped variant of [`verify_pre_commit_gate`]: isolates session clocks per
+/// Strata `segment_id` and samples implicit server timestamps under the session-clock
+/// mutex so concurrent writes never false-trip `CLOCK_SPOOF_REJECTED`, while still
+/// rejecting explicit backward `session_ts` jumps fail-closed.
+pub fn verify_pre_commit_gate_for_store(
+    store_segment: Option<[u8; 16]>,
+    explicit_ts: bool,
+    receipt_seed: Option<&str>,
+    mut input: ProvenanceInput,
+) -> Result<BoundGateProof, String> {
     let clocks = SESSION_CLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = clocks.lock().unwrap_or_else(PoisonError::into_inner);
+    let clock_key = (store_segment, input.session_id.clone());
     if input.prev_session_ts.is_none() {
-        input.prev_session_ts = guard.get(&input.session_id).copied();
+        input.prev_session_ts = guard.get(&clock_key).copied();
+    }
+    if !explicit_ts {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0).cast_unsigned();
+        input.session_ts = now_ms.max(input.prev_session_ts.unwrap_or(0));
+        if let Some(seed) = receipt_seed {
+            input.active_tool_receipt = Some(
+                *blake3::hash(
+                    format!("precommit:{}:{}:{seed}", input.session_id, input.session_ts)
+                        .as_bytes(),
+                )
+                .as_bytes(),
+            );
+        }
     }
     match verify_or_autobind(input) {
         ProvenanceOutcome::Admitted(cert) => {
-            let entry = guard
-                .entry(cert.session_id.clone())
-                .or_insert(cert.session_ts);
+            let entry = guard.entry(clock_key).or_insert(cert.session_ts);
             if cert.session_ts > *entry {
                 *entry = cert.session_ts;
             }

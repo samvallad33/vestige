@@ -97,7 +97,7 @@ jobs:
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -110,6 +110,7 @@ jobs:
           cargo test -p vestige-observatory --tests
           cargo test -p vestige-core --features connectors,codebase-git --tests
           cargo test -p vestige-hook --tests
+          cargo build -p vestige-mcp --bin vestige-mcp --bin vestige
           cargo test -p strata --all-features --tests
 
   mcp-tests:
@@ -162,17 +163,17 @@ jobs:
             --test intention_stdio \
             --test dedup_policy_stdio \
             --test dream_compile_stdio \
-            --test reviewed_at_stdio \
             --test cli_strata \
             --test cli_sandwich_install \
             --test rules_hook_cli \
             --test closed_loop_cognitive_kernel \
             --test gendlin_focusing_stdio \
             --test prove_stdio
-          cargo test -p vestige-mcp --features migrate-to-strata --test upgrade
+          cargo test -p vestige-mcp --features migrate-to-strata --test upgrade --test reviewed_at_stdio
 
   antigravity-hooks-e2e:
     name: Antigravity 6-Tool E2E Hooks (${{ matrix.os }})
+    needs: [native-rust-gate]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:

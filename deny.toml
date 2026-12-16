@@ -24,6 +24,7 @@ ignore = [
     { id = "RUSTSEC-2026-0649", reason = "Vestige does not deserialize RawValue from maps; serde_json bump to >=1.0.157 scheduled post-v7.2.0" },
     { id = "RUSTSEC-2026-0650", reason = "serde_json bump to >=1.0.157 scheduled post-v7.2.0 while release Cargo.lock stays frozen" },
     { id = "RUSTSEC-2026-0659", reason = "serde_json bump to >=1.0.156 scheduled post-v7.2.0 while release Cargo.lock stays frozen" },
+    { id = "RUSTSEC-2026-0682", reason = "fips204 theoretical 32-bit sum overflow has no known trigger and release builds enable overflow-checks = true while release Cargo.lock stays frozen" },
 ]
 
 [licenses]

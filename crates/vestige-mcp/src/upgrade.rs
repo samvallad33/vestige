@@ -552,6 +552,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
+    // SAFETY: GetDiskFreeSpaceExW matches the documented Win32 kernel32 ABI signature.
     unsafe extern "system" {
         fn GetDiskFreeSpaceExW(
             directory_name: *const u16,
@@ -567,6 +568,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     }
     wide.push(0);
     let (mut avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is a non-empty NUL-terminated UTF-16 buffer and all three out-pointers reference valid stack-allocated u64 variables.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),

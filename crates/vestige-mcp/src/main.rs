@@ -582,10 +582,11 @@ async fn serve() {
         event_tx.clone(),
     );
 
-    let dashboard = vestige_mcp::dashboard::DashboardOnDemand::new(
+    let dashboard = vestige_mcp::dashboard::DashboardOnDemand::new_with_early_udp(
         Arc::clone(&storage),
         Arc::clone(&cognitive),
         event_tx.clone(),
+        config.dashboard_enabled || std::env::var_os("VESTIGE_TELEMETRY_UDP").is_some(),
     );
     if config.dashboard_enabled {
         let dashboard_port = std::env::var("VESTIGE_DASHBOARD_PORT")

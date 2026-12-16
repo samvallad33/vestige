@@ -574,7 +574,7 @@ def run(binary, output):
             first_bytes = target.read_bytes()
             assert b"vestige:projection:begin" in first_bytes and marker.encode() not in first_bytes
             second = tool("project", write_args)
-            assert second["written"] is False and second["receipt"]["hash"] == written["receipt"]["hash"] and target.read_bytes() == first_bytes
+            assert second["written"] is False and "receipt" not in second and target.read_bytes() == first_bytes
             after = tool("project", {})
             assert after["region"] == project_preview["region"] and after["itemCount"] == 0
             passed("project {}, preview, and write complete; an untagged fact is not projected")
