@@ -334,6 +334,7 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
   const qCmd = (...parts) => parts.map((p) => quote(p, platform)).join(' ');
   const siblingVestigeBin = path.join(path.dirname(found), platform === 'win32' ? 'vestige.exe' : 'vestige');
   const siblingHookBin = path.join(path.dirname(found), platform === 'win32' ? 'vestige-hook.exe' : 'vestige-hook');
+  const resolvedHookBin = fs.existsSync(siblingHookBin) ? siblingHookBin : (executable('vestige-hook', home, platform, env) || '');
 
   for (const client of detected) {
     if (client.id === 'codex') {
@@ -353,7 +354,28 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
 
     if (!client.hookFile) continue;
     const bridgeSpec = BRIDGE_DIALECT_EVENTS[client.dialect];
-    if (EVENTS[client.dialect]) {
+    if (EVENTS[client.dialect] && resolvedHookBin) {
+      const nativeShim = qCmd(resolvedHookBin, 'dispatch', client.dialect);
+      const nativeCmd = (ev) => `${nativeShim} ${quote(ev, platform)} --data-dir ${quote(defaultPlatformDataDir(home, platform, env), platform)} --with-reflex${enforce ? '' : ' --no-enforce'}`;
+      if (client.dialect === 'cursor') add(client.hookFile, ['version'], 1, 'merge memory hooks');
+      for (const [eventName] of Object.entries(EVENTS[client.dialect])) {
+        const command = nativeCmd(eventName);
+        const entry = client.dialect === 'cursor'
+          ? { command, timeout: 10, failClosed: false }
+          : { hooks: [{ type: 'command', command, timeout: client.dialect === 'gemini' ? 15000 : 10 }] };
+        add(client.hookFile, ['hooks', eventName], entry, 'merge native vestige-hook dispatch', true);
+      }
+      for (const [eventName, matcher] of (REFLEX_EVENTS[client.dialect] || [])) {
+        const command = nativeCmd(eventName);
+        const entry = client.dialect === 'cursor'
+          ? { command, timeout: 12, failClosed: enforce && CURSOR_FAIL_CLOSED.has(eventName) }
+          : { ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command, timeout: client.dialect === 'gemini' ? 15000 : 12 }] };
+        add(client.hookFile, ['hooks', eventName], entry, 'merge native vestige-hook reflex dispatch', true);
+      }
+      if (client.dialect === 'claude' && enforce) {
+        add(client.hookFile, ['hooks', 'PermissionRequest'], { matcher: '*', hooks: [{ type: 'command', command: nativeCmd('PermissionRequest'), timeout: 12, onFailure: 'block' }] }, 'merge native vestige-hook permission dispatch', true);
+      }
+    } else if (EVENTS[client.dialect]) {
       const shimCommand = qCmd(node, path.join(base, 'hooks', 'reflex.cjs'), '--config', path.join(base, 'config.json'), '--client', client.dialect);
       migrateReflex(client.hookFile, shimCommand);
       if (client.dialect === 'cursor') add(client.hookFile, ['version'], 1, 'merge memory hooks');
@@ -372,7 +394,9 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
       const bridgeScript = path.join(base, 'hooks', 'vestige-bridge.cjs');
       const bridgeCfg = path.join(base, 'bridge.json');
       const enfArgs = enforce ? [] : ['--no-enforce'];
-      const mkArgs = (ev) => [node, bridgeScript, '--runtime', client.id, '--event', ev, '--config', bridgeCfg, ...enfArgs];
+      const mkArgs = (ev) => resolvedHookBin
+        ? [resolvedHookBin, 'dispatch', client.id, ev, '--data-dir', defaultPlatformDataDir(home, platform, env), '--with-reflex', ...enfArgs]
+        : [node, bridgeScript, '--runtime', client.id, '--event', ev, '--config', bridgeCfg, ...enfArgs];
       if (bridgeSpec.schema === 'copilot' || bridgeSpec.schema === 'cursor') add(client.hookFile, ['version'], 1, `configure ${client.name} Vestige hooks`);
       else if (bridgeSpec.schema === 'crush') add(client.hookFile, ['$schema'], 'https://charm.land/crush.json', `configure ${client.name} schema`);
       else if (bridgeSpec.schema === 'kiro') add(client.hookFile, ['version'], 'v1', `configure ${client.name} hooks version`);
@@ -442,7 +466,6 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
   const sharedBridgeCfg = change(path.join(base, 'bridge.json'), 'shared multi-runtime hook bridge configuration');
   const prevBridgeCfg = parsePrevObj(sharedBridgeCfg.before);
   const resolvedVestigeBin = fs.existsSync(siblingVestigeBin) ? siblingVestigeBin : (executable('vestige', home, platform, env) || siblingVestigeBin);
-  const resolvedHookBin = fs.existsSync(siblingHookBin) ? siblingHookBin : (executable('vestige-hook', home, platform, env) || '');
   sharedBridgeCfg.after = json({
     ...prevBridgeCfg,
     gate: guard ? 'native' : (prevBridgeCfg.gate || ''),
@@ -469,7 +492,9 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
       const event = client.dialect === 'cursor' ? 'preToolUse' : client.dialect === 'gemini' ? 'BeforeTool' : 'PreToolUse';
       const current = change(client.hookFile, 'merge optional pre-tool guard');
       if (nativeGuardRegistered(JSON.parse(current.after || '{}').hooks?.[event], legacyGate, client.dialect)) continue;
-      const command = qCmd(node, adapter.file, '--config', authority.file, '--client', client.dialect);
+      const command = resolvedHookBin
+        ? qCmd(resolvedHookBin, 'gate', '--source', client.dialect)
+        : qCmd(node, adapter.file, '--config', authority.file, '--client', client.dialect);
       const entry = client.dialect === 'cursor' ? { command, timeout: 12, failClosed: true } : { matcher: '*', hooks: [{ type: 'command', command, timeout: 12 }] };
       add(client.hookFile, ['hooks', event], entry, 'merge optional pre-tool guard', true);
     }
@@ -496,7 +521,21 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
           'Walk the causal history of the latest failing test or commit',
         ],
       }), 'register Antigravity plugin manifest');
-      setRaw(path.join(agyRoot, 'hooks.json'), fs.readFileSync(agyHooksSrc, 'utf8'), 'install Antigravity 6-event lifecycle hooks');
+      const agyHooksObj = JSON.parse(fs.readFileSync(agyHooksSrc, 'utf8'));
+      if (resolvedHookBin && agyHooksObj && typeof agyHooksObj.vestige === 'object') {
+        const nativeHookCmd = (ev) => `${quote(resolvedHookBin, platform)} dispatch antigravity ${ev} --data-dir ${quote(agyDataDir, platform)} --with-reflex`;
+        const rewriteHookCmd = (entry) => {
+          if (!entry || typeof entry !== 'object') return;
+          if (typeof entry.command === 'string') {
+            entry.command = entry.command.replace(/^node bridge\/agy-bridge\.cjs --event ([A-Za-z]+)$/, (_, ev) => nativeHookCmd(ev));
+          }
+          if (Array.isArray(entry.hooks)) entry.hooks.forEach(rewriteHookCmd);
+        };
+        for (const entries of Object.values(agyHooksObj.vestige)) {
+          if (Array.isArray(entries)) entries.forEach(rewriteHookCmd);
+        }
+      }
+      setRaw(path.join(agyRoot, 'hooks.json'), json(agyHooksObj), 'install Antigravity 6-event lifecycle hooks');
       setRaw(path.join(agyRoot, 'mcp_config.json'), json({ mcpServers: { vestige: { command: found, args: ['--data-dir', agyDataDir] } } }), 'install Antigravity plugin MCP server config');
       for (const relAsset of ['rules/AGENTS.md', 'skills/vestige-protocol/SKILL.md', 'assets/logo.svg']) {
         const assetSrc = path.join(agyPluginAssets, relAsset);

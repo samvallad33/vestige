@@ -104,8 +104,24 @@ function forge(log, index, { field = 'decision', value = 'PASS' } = {}) {
 }
 
 function ruleCatalog(home = operatorHome(), { python = process.env.OPERATOR_PYTHON || 'python3', timeoutMs = 5000 } = {}) {
-  const catalog = new Map(), gate = path.join(home, 'gate', 'operator-gate.py');
-  if (fs.existsSync(gate)) {
+  const catalog = new Map();
+  const hookBinName = process.platform === 'win32' ? 'vestige-hook.exe' : 'vestige-hook';
+  const nativeHook = [process.env.VESTIGE_HOOK_BIN, path.join(os.homedir(), '.vestige', 'bin', hookBinName)].find((p) => p && fs.existsSync(p));
+  if (nativeHook) {
+    try {
+      const run = spawnSync(nativeHook, ['rules'], { encoding: 'utf8', timeout: timeoutMs, env: { ...process.env, OPERATOR_HOME: home }, windowsHide: true });
+      if (run.status === 0 && run.stdout) {
+        const parsed = JSON.parse(run.stdout);
+        for (const r of parsed.rules || []) {
+          if (r && typeof r.rule_id === 'string') {
+            catalog.set(r.rule_id, { id: r.rule_id, mode: 'STOP', name: r.source_memory_id || r.rule_id, text: String(r.summary || '').trim() });
+          }
+        }
+      }
+    } catch {}
+  }
+  const gate = path.join(home, 'gate', 'operator-gate.py');
+  if (catalog.size === 0 && fs.existsSync(gate)) {
     const run = spawnSync(python, [gate, 'status', '--rules'], { encoding: 'utf8', timeout: timeoutMs, env: { ...process.env, OPERATOR_HOME: home } });
     for (const line of String(run.stdout || '').split('\n')) {
       const m = line.match(/^\s+(OP-[A-Z0-9]+)\s+(STOP|SHADOW)\s+(\S+)\s+(.+)$/);

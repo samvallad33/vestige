@@ -1305,12 +1305,14 @@ export class ObservatoryHost {
 			const srcEnt = this.entitiesByKey.get(srcKey);
 			const dstEnt = this.entitiesByKey.get(dstKey);
 			if (srcEnt && dstEnt) {
-				const isContra = edgeKindFromType(e.edgeType) === 2;
-				this.fallback2dEdges.push({
-					fromKey: srcKey,
-					toKey: dstKey,
-					tone: isContra ? 'amber' : 'cyan'
-				});
+				if (!this.wasm) {
+					const isContra = edgeKindFromType(e.edgeType) === 2;
+					this.fallback2dEdges.push({
+						fromKey: srcKey,
+						toKey: dstKey,
+						tone: isContra ? 'amber' : 'cyan'
+					});
+				}
 				if (this.wasm && srcEnt.gpuIdx >= 0 && dstEnt.gpuIdx >= 0) {
 					const wQ16 = Math.max(1024, Math.round((e.weight || 0.5) * 65536));
 					validEdgeQuads.push(

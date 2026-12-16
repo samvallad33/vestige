@@ -8,13 +8,14 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use vestige_core::retrieval::materialized_view::{MaterializedRetrievalView, ViewDelta};
 use vestige_core::retrieval::{Params, Query, RetrievalEngine, Session, Turn, TurnLink, stem};
 use vestige_core::{KnowledgeNode, RerankCandidate, RerankProvider, RerankRequest, Storage};
 
 use super::lexical::{self, HOOK_CHAR_BUDGET};
 
-const FULL_ENGINE_NODE_CAP: usize = 256;
-const PREFILTER_CANDIDATE_CAP: usize = 160;
+const FULL_ENGINE_NODE_CAP: usize = 2048;
+const PREFILTER_CANDIDATE_CAP: usize = 512;
 const LARGE_STORE_TURN_CHAR_CAP: usize = 1_600;
 const MIN_PACKET_RAW_SCORE: f64 = 0.25;
 const MIN_ZERO_OVERLAP_RAW_SCORE: f64 = 1.0;
@@ -53,8 +54,7 @@ struct PacketSnapshot {
     nodes_by_entity: Arc<HashMap<String, Vec<usize>>>,
     index_tag_postings: Arc<RapidHashMap<String, Vec<usize>>>,
     postings: Arc<HashMap<String, Vec<(u32, u16)>>>,
-    doc_len: Arc<Vec<u32>>,
-    avg_dl: f32,
+    bmw_view: Option<Arc<Mutex<MaterializedRetrievalView>>>,
     standing_idx: Arc<Vec<usize>>,
     full_retrieval: Option<Arc<RetrievalEngine>>,
 }
@@ -409,22 +409,6 @@ fn f64_to_f32(v: f64) -> f32 {
     v as f32
 }
 
-fn u32_to_f32(v: u32) -> f32 {
-    let hi = u16::try_from(v >> 16).unwrap_or(0);
-    let lo = u16::try_from(v & 0xFFFF).unwrap_or(0);
-    f32::from(hi) * 65_536.0 + f32::from(lo)
-}
-
-fn usize_to_f32(v: usize) -> f32 {
-    u32_to_f32(u32::try_from(v).unwrap_or(u32::MAX))
-}
-
-fn u64_to_f32(v: u64) -> f32 {
-    let hi = u32::try_from(v >> 32).unwrap_or(u32::MAX);
-    let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
-    u32_to_f32(hi) * 4_294_967_296.0 + u32_to_f32(lo)
-}
-
 fn build_retrieval_engine_subset(
     nodes: &[KnowledgeNode],
     indices: &[usize],
@@ -499,20 +483,49 @@ fn build_retrieval_engine_subset(
     RetrievalEngine::new(&sessions, Params::default())
 }
 
+fn tokenize_query_with_derivations(prompt: &str) -> HashSet<String> {
+    let mut terms: HashSet<String> = tokenize_for_prefilter(prompt).into_iter().collect();
+    let mut extras = Vec::new();
+    for raw in prompt.split(|c: char| !c.is_ascii_alphabetic()) {
+        if raw.len() >= 4 {
+            let low = raw.to_ascii_lowercase();
+            if !is_prefilter_stopword(&low) {
+                for rel in vestige_core::wordnet::derivational_relatives(&low, 4) {
+                    let s = stem(&rel);
+                    if s.len() >= 3 && !is_prefilter_stopword(&s) {
+                        extras.push(s);
+                    }
+                }
+            }
+        }
+    }
+    terms.extend(extras);
+    terms
+}
+
 fn select_prefilter_candidates(
     snapshot: &PacketSnapshot,
+    scope: &str,
     prompt: &str,
     prompt_lower: &str,
     active_ws: &ActiveWorkspace,
     entities: &BTreeSet<String>,
     index_hits: &BTreeSet<String>,
-    _has_day_hits: bool,
 ) -> Vec<usize> {
     let n = snapshot.nodes.len();
-    let mut bm25: HashMap<usize, f32> = HashMap::new();
-    let q_terms: HashSet<String> = tokenize_for_prefilter(prompt).into_iter().collect();
-    let n_f = usize_to_f32(n.max(1));
-    let avg_dl = snapshot.avg_dl.max(1.0);
+    let q_terms = tokenize_query_with_derivations(prompt);
+    let informative_terms: Vec<String> = q_terms
+        .iter()
+        .filter(|term| {
+            let Some(post) = snapshot.postings.get(term.as_str()) else {
+                return false;
+            };
+            n < 6
+                || super::wire_codec::corpus_shannon_ic_q16(post.len(), n)
+                    >= super::wire_codec::PREFILTER_MIN_IC_Q16
+        })
+        .cloned()
+        .collect();
     let node_allowed = |idx: usize| {
         snapshot.nodes.get(idx).is_some_and(|node| {
             !is_auto_hook_prose(node)
@@ -520,41 +533,23 @@ fn select_prefilter_candidates(
                     != WorkspaceRelation::ForeignRepo
         })
     };
-    for term in &q_terms {
-        let Some(post) = snapshot.postings.get(term) else {
-            continue;
-        };
-        if n >= 6
-            && super::wire_codec::corpus_shannon_ic_q16(post.len(), n)
-                < super::wire_codec::PREFILTER_MIN_IC_Q16
-        {
-            continue;
-        }
-        let df = usize_to_f32(post.len());
-        let idf = ((n_f - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
-        for &(doc_u32, tf_u16) in post {
-            let idx = usize::try_from(doc_u32).unwrap_or(usize::MAX);
-            if !node_allowed(idx) {
-                continue;
-            }
-            let tf = f32::from(tf_u16);
-            let dl = u32_to_f32(snapshot.doc_len.get(idx).copied().unwrap_or(1));
-            *bm25.entry(idx).or_insert(0.0) +=
-                idf * (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * (dl / avg_dl)));
-        }
-    }
 
-    let mut ranked_bm25: Vec<(usize, f32)> = bm25.iter().map(|(&k, &v)| (k, v)).collect();
-    let bm25_cmp =
-        |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
-    if ranked_bm25.len() > 96 {
-        ranked_bm25.select_nth_unstable_by(96, bm25_cmp);
-        if let Some(top) = ranked_bm25.get_mut(..96) {
-            top.sort_by(bm25_cmp);
+    // Execute pure Q16.16 128-doc Block-Max WAND via MaterializedRetrievalView.
+    let mut bmw_hits: HashMap<usize, i64> = HashMap::new();
+    let mut ranked_bmw: Vec<(usize, i64)> = Vec::new();
+    if !informative_terms.is_empty()
+        && let Some(view_arc) = snapshot.bmw_view.as_ref()
+        && let Ok(mut view) = view_arc.lock()
+    {
+        let scored = view.search_bmw(scope, &informative_terms, PREFILTER_CANDIDATE_CAP);
+        for doc in scored {
+            if let Some(&idx) = snapshot.pos_by_id.get(&doc.doc_id)
+                && node_allowed(idx)
+            {
+                bmw_hits.insert(idx, doc.score_q16);
+                ranked_bmw.push((idx, doc.score_q16));
+            }
         }
-        ranked_bm25.truncate(96);
-    } else {
-        ranked_bm25.sort_by(bm25_cmp);
     }
 
     let mut chosen: Vec<usize> = Vec::with_capacity(PREFILTER_CANDIDATE_CAP);
@@ -573,7 +568,7 @@ fn select_prefilter_candidates(
             }
         }
     }
-    for (idx, _) in ranked_bm25 {
+    for (idx, _) in ranked_bmw {
         push(idx);
     }
     if !index_hits.is_empty() {
@@ -591,7 +586,7 @@ fn select_prefilter_candidates(
             }
         }
     }
-    // Prioritize active-repo, global owner/pinned, and BM25-matching standing directives instead of raw oldest-first truncation.
+    // Prioritize active-repo, global owner/pinned, and Q16.16 BMW-matching standing directives.
     let mut prioritized_standing: Vec<((bool, bool, bool, i64), usize)> = snapshot
         .standing_idx
         .iter()
@@ -605,11 +600,11 @@ fn select_prefilter_candidates(
             if rel == WorkspaceRelation::ForeignRepo {
                 return None;
             }
-            let has_bm25 = bm25.get(&idx).is_some_and(|&s| s > 0.0);
+            let has_bmw = bmw_hits.get(&idx).is_some_and(|&s| s > 0);
             let same_repo = rel == WorkspaceRelation::SameRepo;
             let owner_pin = is_owner_or_pinned(node);
             Some((
-                (has_bm25, same_repo, owner_pin, node.created_at.timestamp()),
+                (has_bmw, same_repo, owner_pin, node.created_at.timestamp()),
                 idx,
             ))
         })
@@ -766,9 +761,10 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
     let mut nodes_by_entity: HashMap<String, Vec<usize>> = HashMap::new();
     let mut index_tag_postings: RapidHashMap<String, Vec<usize>> = RapidHashMap::new();
     let mut postings: HashMap<String, Vec<(u32, u16)>> = HashMap::new();
-    let mut doc_len: Vec<u32> = Vec::with_capacity(live_nodes.len());
-    let mut total_tokens: u64 = 0;
     let mut standing_idx: Vec<usize> = Vec::new();
+    let use_bmw_view = live_nodes.len() > FULL_ENGINE_NODE_CAP;
+    let mut bmw_builder = use_bmw_view.then(MaterializedRetrievalView::new);
+    let mut bmw_lsn = 0u64;
 
     for (idx, node) in live_nodes.iter().enumerate() {
         pos_by_id.insert(node.id.clone(), idx);
@@ -836,31 +832,41 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
             .content
             .get(..node.content.floor_char_boundary(4096))
             .unwrap_or(&node.content);
-        let mut dl = 0u32;
+        let mut bmw_tokens: Vec<String> = Vec::new();
         for tok in tokenize_for_prefilter(slice) {
-            dl = dl.saturating_add(1);
+            if use_bmw_view {
+                bmw_tokens.push(tok.clone());
+            }
             let e = tf.entry(tok).or_insert(0);
             *e = e.saturating_add(1);
         }
         for tag in &node.tags {
             for tok in tokenize_for_prefilter(tag) {
-                dl = dl.saturating_add(1);
+                if use_bmw_view {
+                    bmw_tokens.push(tok.clone());
+                    bmw_tokens.push(tok.clone());
+                }
                 let e = tf.entry(tok).or_insert(0);
                 *e = e.saturating_add(2);
             }
         }
-        doc_len.push(dl);
-        total_tokens = total_tokens.saturating_add(u64::from(dl));
+        if let Some(view) = bmw_builder.as_mut() {
+            bmw_lsn = bmw_lsn.saturating_add(1);
+            let _ = view.apply_delta(
+                bmw_lsn,
+                ViewDelta::Upsert {
+                    doc_id: node.id.clone(),
+                    scope: scope.to_string(),
+                    tokens: bmw_tokens,
+                    created_at_ms: node.created_at.timestamp_millis(),
+                },
+            );
+        }
         let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
         for (tok, count) in tf {
             postings.entry(tok).or_default().push((idx_u32, count));
         }
     }
-    let avg_dl = if live_nodes.is_empty() {
-        1.0
-    } else {
-        (u64_to_f32(total_tokens) / usize_to_f32(live_nodes.len())).max(1.0)
-    };
 
     let (entity_ac, surface_entities, surface_persons) = {
         type PatState<'a> = (
@@ -951,8 +957,7 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
         nodes_by_entity: Arc::new(nodes_by_entity),
         index_tag_postings: Arc::new(index_tag_postings),
         postings: Arc::new(postings),
-        doc_len: Arc::new(doc_len),
-        avg_dl,
+        bmw_view: bmw_builder.map(|v| Arc::new(Mutex::new(v))),
         standing_idx: Arc::new(standing_idx),
         full_retrieval,
     };
@@ -1368,12 +1373,12 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     } else {
         let candidate_indices = select_prefilter_candidates(
             &snapshot,
+            scope,
             prompt,
             &prompt_lower,
             &active_ws,
             &entities,
             &index_hits,
-            has_day_hits,
         );
         let subset_engine = build_retrieval_engine_subset(
             nodes,
@@ -1439,7 +1444,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         "rerank_latency_us": rerank_latency_us,
         "rerank_used_reasoning": rerank_used_reasoning,
     });
-    let q_content_terms: HashSet<String> = tokenize_for_prefilter(prompt).into_iter().collect();
+    let q_content_terms: HashSet<String> = tokenize_query_with_derivations(prompt);
     let has_topic_terms = !q_content_terms.is_empty();
     let n_docs = nodes.len();
     let informative_q_terms: HashSet<String> = q_content_terms
@@ -1496,7 +1501,6 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                 .then_some(*s)
         })
         .fold(0.0_f64, f64::max);
-    let top_raw = raw_top.max(1.0);
     let min_lex_raw_score = if n_docs > 32 {
         MIN_PACKET_RAW_SCORE
     } else {
@@ -1516,8 +1520,11 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         {
             continue;
         }
-        let mono_score = if *raw_score > 0.0 {
-            top_raw / (1.0 + 0.05 * f64::from(u32::try_from(rk).unwrap_or(u32::MAX)))
+        // Preserve Wave 5's exact calibrated seating rank `rk` (supersession/temporal slot 0)
+        // for admitted hits while gating admission strictly on un-inflated `raw_score`.
+        let seated_score = if *raw_score > 0.0 && raw_top > 0.0 {
+            raw_top.min(1_000_000.0)
+                / (1.0 + 0.05 * f64::from(u32::try_from(rk).unwrap_or(u32::MAX)))
         } else {
             0.0
         };
@@ -1525,7 +1532,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             clippy::cast_possible_truncation,
             reason = "score_micro is a bounded non-negative micro-score scaled by 1e6"
         )]
-        let score_micro = (mono_score * 1_000_000.0).round() as i64;
+        let score_micro = (seated_score * 1_000_000.0).round() as i64;
         let exact_entity = node_has_matched_entity(node);
         let lex_overlap = node_has_lexical_overlap(node);
         let is_standing = standing_rule_indexes.contains(&index);

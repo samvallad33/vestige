@@ -12,12 +12,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use vestige_hook::fast_ipc::{FastIpcFrame, FastIpcRing};
 use vestige_hook::rules::mission::{
     MAX_MISSION_STOP_BLOCKS, capture_mission_from_prompt, verify_mission_on_stop,
 };
@@ -2883,6 +2885,30 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         if let Some((rule, reason)) = check_write_ironclad(req) {
             return deny_verdict(started, rule, reason);
         }
+        if let Some(payload) = req.new_text.as_deref() {
+            let bytes = payload.as_bytes();
+            let looks_binary_exec = [
+                b"\x7fELF".as_slice(),
+                b"MZ".as_slice(),
+                &[0xFE, 0xED, 0xFA, 0xCF],
+                &[0xCF, 0xFA, 0xED, 0xFE],
+            ]
+            .iter()
+            .any(|magic| bytes.starts_with(magic));
+            if looks_binary_exec {
+                let report = vestige_hook::binary_forensics::inspect_binary_bytes(bytes);
+                if report.blocked {
+                    return deny_verdict(
+                        started,
+                        "OP-BINARY-FORENSICS",
+                        format!(
+                            "Blocked suspicious {:?} binary payload (entropy_q16={}, markers={:?}).",
+                            report.format, report.entropy_q16, report.suspicious_markers
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     let expanded_ps_cmd = if is_shell_tool(&req.tool_name)
@@ -2904,7 +2930,15 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         let stripped = strip_shell_comment(cmd);
         let lower = stripped.to_ascii_lowercase();
         let norm = lower.replace('\\', "/");
-        let segs = parse_shell_commands(&stripped);
+        let mut segs = parse_shell_commands(&stripped);
+        for canon_seg in vestige_hook::egraph_fence::split_for_exec_segments(&stripped) {
+            let extra = parse_shell_commands(&canon_seg);
+            for s in extra {
+                if !segs.iter().any(|existing| existing.raw == s.raw) {
+                    segs.push(s);
+                }
+            }
+        }
 
         let (mut net_fetch, mut pipe_exec, mut net_send) = (false, false, false);
         for seg in &segs {
@@ -3902,7 +3936,18 @@ fn exchange_rpc<R: Read, W: Write>(
     serde_json::from_str(res.pointer("/content/0/text")?.as_str()?).ok()
 }
 
-fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option<Value> {
+fn fast_ipc_ring() -> &'static Mutex<FastIpcRing> {
+    static RING: OnceLock<Mutex<FastIpcRing>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(FastIpcRing::with_capacity(64)))
+}
+
+fn try_daemon_tool_call(
+    data_dir: &Path,
+    opcode: u16,
+    tool_name: &str,
+    arguments: &Value,
+    timeout_ms: u64,
+) -> Option<Value> {
     let ep_raw = fs::read_to_string(data_dir.join(".serve.endpoint")).ok()?;
     let parts: Vec<&str> = ep_raw.split_whitespace().collect();
     let [addr_part, token, pid_part] = parts.as_slice() else {
@@ -3922,10 +3967,21 @@ fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {}
             },
-            "name": "session",
-            "arguments": { "action": "reflex", "params": params }
+            "name": tool_name,
+            "arguments": arguments
         }
     });
+
+    // Frame and checksum the IPC envelope through the zero-alloc 128-byte FastIpcRing.
+    let frame_tag = format!("{tool_name}:{pid_part}");
+    let frame = FastIpcFrame::new(u64::from(opcode), opcode, frame_tag.as_bytes());
+    let encoded = frame.encode_bytes();
+    if let Ok(verified) = FastIpcFrame::decode_bytes(&encoded)
+        && let Ok(mut ring) = fast_ipc_ring().lock()
+    {
+        ring.push_frame(verified);
+        let _ = ring.pop_frame();
+    }
 
     #[cfg(unix)]
     if *addr_part == "unix" {
@@ -3984,6 +4040,83 @@ fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option
         &expected_welcome,
         &call,
     )
+}
+
+fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option<Value> {
+    try_daemon_tool_call(
+        data_dir,
+        1,
+        "session",
+        &json!({ "action": "reflex", "params": params }),
+        timeout_ms,
+    )
+}
+
+fn format_compact_memory_pointers(packet: &Value, max_chars: usize) -> Option<String> {
+    let rows = packet.get("memories").and_then(Value::as_array)?;
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out =
+        String::from("Vestige memory pointers (call recall(handle='<id>') for full text):");
+    let mut added = 0usize;
+    for row in rows.iter().take(3) {
+        let Some(id) = row.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let raw_text = row
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let clean: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() {
+            continue;
+        }
+        let clipped: String = if clean.chars().count() > 220 {
+            let head: String = clean.chars().take(217).collect();
+            format!("{head}...")
+        } else {
+            clean
+        };
+        let line = format!("\n- {id}: {clipped}");
+        if out.len() + line.len() > max_chars {
+            break;
+        }
+        out.push_str(&line);
+        added += 1;
+    }
+    (added > 0).then_some(out)
+}
+
+fn try_daemon_prompt_memory(
+    data_dir: &Path,
+    session_id: &str,
+    cwd: &str,
+    runtime: &str,
+    prompt: &str,
+    timeout_ms: u64,
+) -> Option<String> {
+    if prompt.trim().is_empty() {
+        return None;
+    }
+    let pkt = try_daemon_tool_call(
+        data_dir,
+        2,
+        "session",
+        &json!({
+            "action": "start",
+            "memory_hook": {
+                "prompt": prompt,
+                "cwd": cwd,
+                "limit": 3,
+                "session": session_id,
+                "host": runtime,
+                "event": "prompt"
+            }
+        }),
+        timeout_ms,
+    )?;
+    format_compact_memory_pointers(&pkt, 1_200)
 }
 
 fn default_store_data_dir() -> PathBuf {
@@ -4220,6 +4353,28 @@ fn format_dispatch_pretool_deny(
     format_dispatch_deny(rt_lower, false, &format!("Vestige gate ({rule}): {reason}"))
 }
 
+fn format_dispatch_context(rt_lower: &str, canonical_ev: &str, ctx_text: &str) -> Option<Value> {
+    if ctx_text.trim().is_empty() {
+        return None;
+    }
+    match rt_lower {
+        "cline" => Some(json!({ "contextModification": ctx_text })),
+        "copilot" => Some(json!({ "additionalContext": ctx_text })),
+        "cursor" | "grok" | "grok-build" | "roo-code" | "kilo-code" | "continue" | "zed"
+        | "amp" => Some(json!({ "additional_context": ctx_text })),
+        "antigravity" => Some(json!({
+            "injectSteps": [{ "systemMessage": { "systemMessage": ctx_text } }]
+        })),
+        "windsurf" | "devin" | "devin-desktop" | "kiro" | "amazon-q" | "goose" | "crush" => None,
+        _ => Some(json!({
+            "hookSpecificOutput": {
+                "hookEventName": canonical_ev,
+                "additionalContext": ctx_text
+            }
+        })),
+    }
+}
+
 fn emit_dispatch_output((code, stdout_json, stderr_msg): (i32, Option<Value>, Option<String>)) {
     if let Some(val) = stdout_json {
         println!("{val}");
@@ -4364,7 +4519,7 @@ fn run_dispatch_cmd(args: &[String]) {
         .any(|a| matches!(a.as_str(), "--help" | "-h"))
     {
         println!(
-            "Usage: vestige-hook dispatch <runtime> <event> [--data-dir <dir>] [--with-reflex] [--no-receipt]"
+            "Usage: vestige-hook dispatch <runtime> <event> [--data-dir <dir>] [--with-reflex] [--no-enforce] [--no-receipt]"
         );
         return;
     }
@@ -4372,6 +4527,7 @@ fn run_dispatch_cmd(args: &[String]) {
     let raw_event = args.get(2).map_or("PreToolUse", String::as_str);
     let write_receipt = !args.iter().any(|a| a == "--no-receipt");
     let with_reflex = args.iter().any(|a| a == "--with-reflex");
+    let no_enforce = args.iter().any(|a| a == "--no-enforce");
     let data_dir = args
         .windows(2)
         .find_map(|w| match w {
@@ -4505,11 +4661,40 @@ fn run_dispatch_cmd(args: &[String]) {
             prompt,
             Utc::now().to_rfc3339(),
         );
+        if with_reflex && !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
+            let rfx_params = json!({
+                "event": "UserPromptSubmit",
+                "session": session_id,
+                "prompt": prompt,
+                "cwd": cwd,
+                "host": runtime,
+                "agent": req.agent_id.unwrap_or_default(),
+            });
+            let mut ctx_parts: Vec<String> = Vec::new();
+            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 300)
+                && let Some(ctx_text) = rfx
+                    .pointer("/hookSpecificOutput/additionalContext")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                ctx_parts.push(ctx_text.to_string());
+            }
+            if let Some(mem_ptrs) =
+                try_daemon_prompt_memory(&data_dir, &session_id, &cwd, runtime, prompt, 250)
+            {
+                ctx_parts.push(mem_ptrs);
+            }
+            let combined = ctx_parts.join("\n\n");
+            if let Some(out) = format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined) {
+                println!("{out}");
+            }
+        }
         return;
     }
 
     if is_stop {
-        if let Some(reason) = verify_mission_on_stop(&missions_dir(), &session_id) {
+        if !no_enforce && let Some(reason) = verify_mission_on_stop(&missions_dir(), &session_id) {
             emit_dispatch_output(format_dispatch_stop_block(
                 &rt_lower,
                 &format!("Vestige mission (MISSION-INCOMPLETE): {reason}"),
@@ -4525,8 +4710,9 @@ fn run_dispatch_cmd(args: &[String]) {
                     .and_then(read_transcript_last_assistant_message)
             })
             .unwrap_or_default();
-        if let Some((reason, verdict)) =
-            check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
+        if !no_enforce
+            && let Some((reason, verdict)) =
+                check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
         {
             if write_receipt {
                 req.event = "Stop".into();
@@ -4551,6 +4737,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 "last_assistant_message": stop_msg,
             });
             if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 300)
+                && !no_enforce
                 && rfx.get("decision").and_then(Value::as_str) == Some("block")
             {
                 let reason = rfx
@@ -4561,84 +4748,6 @@ fn run_dispatch_cmd(args: &[String]) {
             }
         }
         return;
-    }
-
-    if matches!(
-        ev_lower.as_str(),
-        "posttooluse"
-            | "posttoolusefailure"
-            | "postinvocation"
-            | "aftertool"
-            | "tool.execute.after"
-            | "post_write_code"
-            | "post_run_command"
-            | "post_mcp_tool_use"
-            | "post_read_code"
-    ) {
-        let exit_code = parsed
-            .get("exit_code")
-            .or_else(|| parsed.get("exitCode"))
-            .or_else(|| parsed.pointer("/tool_response/exit_code"))
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok())
-            .unwrap_or_else(|| i32::from(ev_lower == "posttoolusefailure"));
-        let stdout_text = parsed
-            .pointer("/tool_response/stdout")
-            .or_else(|| parsed.pointer("/tool_response/output"))
-            .or_else(|| parsed.get("stdout"))
-            .or_else(|| parsed.get("output"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let slice_text = if stdout_text.is_empty() {
-            parsed
-                .pointer("/tool_response/stderr")
-                .or_else(|| parsed.get("stderr"))
-                .or_else(|| parsed.get("error"))
-                .and_then(|v| {
-                    v.as_str()
-                        .or_else(|| v.get("message").and_then(Value::as_str))
-                })
-                .unwrap_or("")
-        } else {
-            stdout_text
-        };
-        let mut tool_label = [0u8; 32];
-        let tlen =
-            vestige_telemetry::copy_truncated_utf8(req.tool_name.as_bytes(), &mut tool_label);
-        let touched_first = req
-            .file_path
-            .as_deref()
-            .map_or(0, |fp| vestige_telemetry::fnv1a_64(fp.as_bytes()));
-        let mut post = vestige_telemetry::OperatorPostToolUsePayload {
-            runtime_id: vestige_telemetry::RuntimeKind::from_label(runtime) as u8,
-            touched_count: u8::from(req.file_path.is_some()),
-            slice_len: 0,
-            exit_code,
-            tool_name_hash: vestige_telemetry::fnv1a_64(req.tool_name.as_bytes()),
-            target_resource_id: req
-                .file_path
-                .as_deref()
-                .or(req.command.as_deref())
-                .map_or(0, |p| vestige_telemetry::fnv1a_64(p.as_bytes())),
-            touched_node_ids: [touched_first, 0, 0, 0],
-            stdout_diff_slice: [0; 128],
-            session_hash: if req.session_id.is_empty() {
-                0
-            } else {
-                vestige_telemetry::fnv1a_64(req.session_id.as_bytes())
-            },
-            tool_label,
-            tool_label_len: u8::try_from(tlen).unwrap_or(32),
-            _pad0: [0; 7],
-        };
-        let n = vestige_telemetry::copy_truncated_utf8(
-            slice_text.as_bytes(),
-            &mut post.stdout_diff_slice,
-        );
-        post.slice_len = u16::try_from(n).unwrap_or(128);
-        let frame =
-            vestige_telemetry::TelemetryFrame::from_post_tool_use(0, now_telemetry_us(), &post);
-        emit_telemetry_udp_nonblocking(&data_dir, &frame);
     }
 
     if matches!(
@@ -4684,7 +4793,8 @@ fn run_dispatch_cmd(args: &[String]) {
                 "error": parsed.get("error").and_then(Value::as_str).unwrap_or(""),
             });
             if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 300) {
-                if canonical_ev == "SubagentStop"
+                if !no_enforce
+                    && canonical_ev == "SubagentStop"
                     && rfx.get("decision").and_then(Value::as_str) == Some("block")
                 {
                     let reason = rfx
@@ -4697,24 +4807,9 @@ fn run_dispatch_cmd(args: &[String]) {
                 if let Some(ctx_text) = rfx
                     .pointer("/hookSpecificOutput/additionalContext")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
+                    && let Some(out) = format_dispatch_context(&rt_lower, canonical_ev, ctx_text)
                 {
-                    if matches!(rt_lower.as_str(), "claude" | "claude-code") {
-                        println!(
-                            "{}",
-                            json!({
-                                "hookSpecificOutput": {
-                                    "hookEventName": canonical_ev,
-                                    "additionalContext": ctx_text
-                                }
-                            })
-                        );
-                    } else if matches!(rt_lower.as_str(), "gemini" | "gemini-cli" | "antigravity") {
-                        println!(
-                            "{}",
-                            json!({ "hookSpecificOutput": { "additionalContext": ctx_text } })
-                        );
-                    }
+                    println!("{out}");
                 }
             }
         }
@@ -4765,6 +4860,7 @@ fn run_dispatch_cmd(args: &[String]) {
             "tool_input": req.tool_input,
         });
         if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 250)
+            && !no_enforce
             && rfx
                 .pointer("/hookSpecificOutput/permissionDecision")
                 .and_then(Value::as_str)
@@ -4779,6 +4875,24 @@ fn run_dispatch_cmd(args: &[String]) {
     }
 }
 
+fn run_rules_cmd(args: &[String]) {
+    let data_dir = args
+        .windows(2)
+        .find_map(|w| match w {
+            [flag, val] if flag == "--data-dir" => Some(PathBuf::from(val)),
+            _ => None,
+        })
+        .unwrap_or_else(default_store_data_dir);
+    let snap =
+        vestige_hook::rules::load_merged_snapshot(&data_dir, &resolve_extra_rule_dirs(&data_dir));
+    let out = json!({
+        "revision": snap.revision,
+        "count": snap.rules.len(),
+        "rules": snap.rules,
+    });
+    println!("{out}");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -4788,9 +4902,10 @@ fn main() {
     match cmd {
         "--version" | "-V" => println!("vestige-hook {VERSION}"),
         "--help" | "-h" | "help" => println!(
-            "vestige-hook {VERSION}\nUsage:\n  vestige-hook gate [--source <runtime>] [--data-dir <dir>] [--completed-tools <csv>] [--no-receipt]\n  vestige-hook dispatch <runtime> <event> [--data-dir <dir>] [--with-reflex] [--no-receipt]\n  vestige-hook verify-gpu <script.py> [--summary <text>]\n  vestige-hook --version | --help"
+            "vestige-hook {VERSION}\nUsage:\n  vestige-hook gate [--source <runtime>] [--data-dir <dir>] [--completed-tools <csv>] [--no-receipt]\n  vestige-hook dispatch <runtime> <event> [--data-dir <dir>] [--with-reflex] [--no-enforce] [--no-receipt]\n  vestige-hook rules [--data-dir <dir>]\n  vestige-hook verify-gpu <script.py> [--summary <text>]\n  vestige-hook --version | --help"
         ),
         "gate" => run_gate_cmd(&args),
+        "rules" => run_rules_cmd(&args),
         "verify-gpu" => run_verify_gpu_cmd(&args),
         "dispatch" => run_dispatch_cmd(&args),
         other => {

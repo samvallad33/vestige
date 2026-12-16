@@ -392,7 +392,11 @@ async function main() {
     assert(claudeMcpAfter.mcpServers.vestige && claudeMcpAfter.mcpServers['other-server'], '.claude.json MCP servers mismatch');
     assert(cursorMcpAfter.mcpServers.vestige && cursorMcpAfter.mcpServers['other-server'], '.cursor/mcp.json MCP servers mismatch');
     assert(JSON.stringify(claudeSettingsAfter.hooks.Stop).includes('echo user-custom-hook'), 'echo user-custom-hook must survive install');
-    assert(JSON.stringify(claudeSettingsAfter.hooks.PreToolUse || []).includes('guard.cjs'), 'PreToolUse guard.cjs must be wired');
+    const preToolUseSerialized = JSON.stringify(claudeSettingsAfter.hooks.PreToolUse || []);
+    assert(
+      preToolUseSerialized.includes('guard.cjs') || /vestige-hook(?:\.exe)?["']?\s+["']?gate["']?\s+["']?--source["']?\s+["']?claude["']?/.test(preToolUseSerialized),
+      `PreToolUse guard.cjs or native vestige-hook gate must be wired: ${preToolUseSerialized}`,
+    );
     logStep('3/6', `Installed @vestige/init (${installReport.written} files written for [${installReport.clients.join(', ')}])`);
 
     const guardScript = path.join(cleanHome, '.operator', 'state', 'vestige-memory', 'guard.cjs');

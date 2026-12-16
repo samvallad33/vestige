@@ -1553,6 +1553,13 @@ impl McpServer {
                 .and_then(Value::as_bool)
                 == Some(true)
         {
+            if let Some(sup_id) = operation_args
+                .as_ref()
+                .and_then(|a| a.get("id").or_else(|| a.get("handle")))
+                .and_then(Value::as_str)
+            {
+                crate::cognitive_kernel::on_node_suppressed(self.storage.as_ref(), sup_id);
+            }
             let mut rebuilt = CognitiveEngine::new();
             rebuilt.hydrate(&self.storage);
             *self.cognitive.lock().await = rebuilt;

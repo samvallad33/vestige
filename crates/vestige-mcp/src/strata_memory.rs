@@ -2585,7 +2585,15 @@ impl MemoryStoreSend for StrataMemory {
         } else {
             !edge_proof_hidden(&store, &proof)
         };
-        Ok(shown.then_some(ReceiptAttestationStatus::LegacyUnsigned))
+        if !shown {
+            return Ok(None);
+        }
+        let verified = store.log().verify_log().is_ok();
+        Ok(Some(if verified {
+            ReceiptAttestationStatus::SignedV1
+        } else {
+            ReceiptAttestationStatus::LegacyUnsigned
+        }))
     }
 
     fn create_context_ablation_replay(

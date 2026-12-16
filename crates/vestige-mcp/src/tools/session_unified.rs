@@ -270,14 +270,26 @@ pub async fn execute(
             let effective_cwd = cwd_path
                 .or(fallback.as_deref())
                 .unwrap_or_else(|| Path::new("."));
+            let start_scope = raw_args
+                .as_ref()
+                .and_then(|v| v.get("scope"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let tags = crate::rules_hook::rule_tags(effective_cwd, args.repo_tag);
             let mut resolved = Vec::with_capacity(tags.len());
             for tag in &tags {
+                let mut recall_args = json!({"handle": tag});
+                if let Some(sc) = start_scope
+                    && let Some(obj) = recall_args.as_object_mut()
+                {
+                    obj.insert("scope".to_string(), json!(sc));
+                }
                 let val = tools::recall::execute(
                     storage,
                     cognitive,
                     &OutputConfig::default(),
-                    Some(json!({"handle": tag})),
+                    Some(recall_args),
                 )
                 .await
                 .unwrap_or_default();
@@ -293,12 +305,6 @@ pub async fn execute(
                     max_bytes: crate::rules_hook::DEFAULT_MAX_BYTES,
                 },
             );
-            let start_scope = raw_args
-                .as_ref()
-                .and_then(|v| v.get("scope"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
             let mut out = json!({
                 "action": "start",
                 "cwd": effective_cwd.display().to_string(),

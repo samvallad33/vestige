@@ -210,6 +210,7 @@ pub struct RuleNode {
     pub node_type: String,
     pub content: String,
     pub created_at: Option<String>,
+    pub tags: Vec<String>,
 }
 
 pub fn nodes_from_recall(value: &Value) -> Vec<RuleNode> {
@@ -223,6 +224,15 @@ pub fn nodes_from_recall(value: &Value) -> Vec<RuleNode> {
         .flatten()
         .filter(|node| !is_uncompiled_auto_reflex_noise(node))
         .filter_map(|node| {
+            let tags = node
+                .get("tags")
+                .and_then(Value::as_array)
+                .map_or_else(Vec::new, |arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                });
             Some(RuleNode {
                 id: node.get("id")?.as_str()?.to_string(),
                 node_type: node
@@ -239,6 +249,7 @@ pub fn nodes_from_recall(value: &Value) -> Vec<RuleNode> {
                     .get("createdAt")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                tags,
             })
         })
         .collect()
@@ -325,14 +336,39 @@ pub fn render_context(
     if by_id.is_empty() {
         return None;
     }
+    let requested_non_pin: Vec<String> = resolved
+        .iter()
+        .map(|(tag, _)| tag.to_ascii_lowercase())
+        .filter(|tag| tag != PINNED_TAG)
+        .collect();
     let mut keyed_rules: Vec<_> = by_id
         .into_values()
         .map(|(node, matched)| {
-            let p = if matched
+            let is_owner = matched
                 .iter()
-                .any(|t| t == "owner-directive" || t.starts_with("forbid:"))
-            {
+                .chain(node.tags.iter())
+                .any(|t| t == "owner-directive" || t.starts_with("forbid:"));
+            let matches_active_repo = !requested_non_pin.is_empty()
+                && matched.iter().chain(node.tags.iter()).any(|t| {
+                    let tl = t.to_ascii_lowercase();
+                    let stripped = tl
+                        .strip_prefix("codebase:")
+                        .or_else(|| tl.strip_prefix("project:"))
+                        .unwrap_or(&tl);
+                    requested_non_pin.iter().any(|r| r == &tl || r == stripped)
+                });
+            let has_foreign_repo_anchor = !requested_non_pin.is_empty()
+                && !matches_active_repo
+                && node.tags.iter().any(|t| {
+                    let tl = t.to_ascii_lowercase();
+                    tl.starts_with("codebase:") || tl.starts_with("project:")
+                });
+            let p = if is_owner {
+                3
+            } else if matches_active_repo {
                 2
+            } else if has_foreign_repo_anchor {
+                -1
             } else {
                 i32::from(node.node_type == "correction")
             };
@@ -366,7 +402,7 @@ pub fn render_context(
          correction memories recorded under the exact tags [{}], newest first. They were \
          resolved by exact tag through recall(handle=...), not by search or similarity. \
          Each line starts with its memory id; recall(handle='<id>') returns the full memory \
-         and receipt(action='get', receipt_id='<id>') its receipt on the hash-chained log.{compact_note}",
+         and recall(handle='op-receipt-<id>') or causal_walk(from_handle='<id>') its receipt on the hash-chained log.{compact_note}",
         tags.join(", "),
     );
     let reserve = 240;

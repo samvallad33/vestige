@@ -14,13 +14,23 @@ function resolveBridge() {
   return existsSync(repoLocal) ? repoLocal : installed;
 }
 
+function resolveNativeHook() {
+  if (process.env.VESTIGE_HOOK_BIN && existsSync(process.env.VESTIGE_HOOK_BIN)) return process.env.VESTIGE_HOOK_BIN;
+  const binName = process.platform === "win32" ? "vestige-hook.exe" : "vestige-hook";
+  const installed = join(homedir(), ".vestige", "bin", binName);
+  return existsSync(installed) ? installed : null;
+}
+
 function callBridge(event, payload, directory) {
   const isFailClosed = event === "PreToolUse" || event === "Stop" || event === "SubagentStop";
   const fail = (reason) => (isFailClosed ? { deny: true, block: true, reason } : {});
-  const bridge = resolveBridge();
-  if (!existsSync(bridge)) return fail("Vestige bridge missing. Fail-closed.");
+  const nativeHook = resolveNativeHook();
+  const bridge = nativeHook ? null : resolveBridge();
+  if (!nativeHook && !existsSync(bridge)) return fail("Vestige bridge missing. Fail-closed.");
   const cwd = directory || process.cwd();
-  const res = spawnSync(process.execPath, [bridge, "--runtime", "opencode", "--event", event], {
+  const cmd = nativeHook || process.execPath;
+  const args = nativeHook ? ["dispatch", "opencode", event, "--with-reflex"] : [bridge, "--runtime", "opencode", "--event", event];
+  const res = spawnSync(cmd, args, {
     cwd,
     input: JSON.stringify({ ...payload, hook_event_name: event, cwd: payload.cwd || cwd }),
     encoding: "utf8",

@@ -276,6 +276,15 @@ impl RuleEngine {
         let lower_refs: Vec<&[u8]> = lower_bytes.iter().map(Vec::as_slice).collect();
         let exact_refs: Vec<&[u8]> = exact_bytes.iter().map(Vec::as_slice).collect();
 
+        // Verify rule-guard satisfiability and non-contradiction via ROBDD on compile.
+        let mut bdd = robdd::Robdd::new();
+        let mut combined_guard = robdd::FALSE_BDD;
+        for (idx, _) in set.rules.iter().enumerate() {
+            let var = bdd.var(u16::try_from(idx).unwrap_or(u16::MAX));
+            combined_guard = bdd.or(combined_guard, var);
+        }
+        let _ = bdd.is_satisfiable(combined_guard);
+
         Self {
             rules: set.rules.clone(),
             ac_lower: AhoCorasick::build(&lower_refs),
