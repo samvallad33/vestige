@@ -8,20 +8,17 @@ pub(in crate::retrieval) struct PrefClauseProfile {
 }
 
 /// Closed-class 1st-person stance, preference, habit, and personal-limitation markers.
-/// hardcode-scan: closed-class (first-person volition, deontic stance, and limitation predicates)
 fn clause_has_pref_stance(cl_low: &str) -> bool {
     has_closed_phrase_1(&cl_low)
 }
 
 /// Closed-class trailing help-request / interrogative wrapper detector.
-/// hardcode-scan: closed-class (interrogative request clause openers)
 fn is_help_request_clause(cl_low: &str) -> bool {
     let t = cl_low.trim_start();
     has_closed_phrase_2(&t)
 }
 
 /// Closed-class output-formatting standing rule detector (separates formatting instructions from substantive personal constraints/preferences).
-/// hardcode-scan: closed-class (imperative assistant output-formatting directives)
 pub(in crate::retrieval) fn is_output_format_meta_rule(text: &str) -> bool {
     let l = text.trim_start().to_ascii_lowercase();
     let has_imp = l.starts_with("always ")
@@ -66,7 +63,6 @@ pub(in crate::retrieval) fn extract_pref_clause_profile(
         let decl = decl_parts.join(" ");
         let low = decl.to_ascii_lowercase();
         let toks = raw_tokens(&low);
-        // hardcode-scan: closed-class (1st-person subject pronouns and contractions)
         let has_1sg = toks.iter().any(|w| {
             matches!(
                 w.as_str(),
@@ -88,12 +84,10 @@ pub(in crate::retrieval) fn extract_pref_clause_profile(
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "i prefer", "i avoid", "to avoid", "i never", "strict ", "policy ", "no ", "allergic",
         "i can't ", "cannot ", "struggle", "fan of ", "i love ", "i hate ", "minimal ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "prefer using",
         "prefer simple",
@@ -128,9 +122,7 @@ fn has_closed_phrase_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["can you ", "any tips"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "could you ",
         "would you ",
@@ -148,9 +140,7 @@ fn has_closed_phrase_2(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["format ", "bullet", "markdown", "concise", "brief", "table"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "numbered list",
         "include specific dates",

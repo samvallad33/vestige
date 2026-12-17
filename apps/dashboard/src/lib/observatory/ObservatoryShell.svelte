@@ -144,6 +144,7 @@
 	let verifyDropdownOpen = $state(false);
 	let verifyBusy = $state(false);
 	let strataVerifyReport = $state<StrataVerifyResponse | null>(null);
+	let verifyTransportError = $state<string | null>(null);
 	let copiedSealCli = $state(false);
 
 	// On-Selection Right Forensic WHY & REMEDIATION Drawer state (ONLY open when explicitly selected!)
@@ -354,6 +355,9 @@
 			{
 				memory_id: ev.relatedNodeId,
 				stop_digest: ev.receiptDigest || undefined,
+				decision: ev.verdict,
+				uid_lo: ev.uidLo !== undefined ? String(ev.uidLo) : undefined,
+				uid_hi: ev.uidHi !== undefined ? String(ev.uidHi) : undefined,
 				session: ev.sessionKey || undefined,
 				file: ev.fileAnchor ?? undefined,
 				rule: ev.ruleId || undefined,
@@ -394,6 +398,14 @@
 		}
 		await openWhyForQuery({
 			stop_digest: ent.stopDigest,
+			decision:
+				ent.tone === 'crimson'
+					? 'STOPPED'
+					: ent.entityKind === 'gate' || ent.entityKind === 'agent'
+						? 'ALLOWED'
+						: 'RECALLED',
+			uid_lo: ent.uidLo ? String(ent.uidLo) : undefined,
+			uid_hi: ent.uidHi ? String(ent.uidHi) : undefined,
 			rule: ent.ruleId,
 			file: ent.fileAnchor ?? undefined,
 			target: ent.headline
@@ -619,7 +631,12 @@
 	}
 
 	async function runStrataVerification(toggleIfAlreadyVerified = true): Promise<void> {
-		if (toggleIfAlreadyVerified && verifyDropdownOpen && strataVerifyReport) {
+		if (
+			toggleIfAlreadyVerified &&
+			verifyDropdownOpen &&
+			strataVerifyReport &&
+			!verifyTransportError
+		) {
 			verifyDropdownOpen = false;
 			return;
 		}
@@ -627,20 +644,13 @@
 		if (verifyBusy) return;
 		verifyBusy = true;
 		try {
-			strataVerifyReport = await verifyStrataLog();
+			const report = await verifyStrataLog();
+			verifyTransportError = null;
+			strataVerifyReport = report;
 		} catch (err) {
-			strataVerifyReport = {
-				verified: false,
-				error: err instanceof Error ? err.message : 'Unable to reach Strata daemon',
-				segments: strata.segments ?? 0,
-				sealedSegments: 0,
-				frames: strata.frames ?? 0,
-				headSeq: strata.headSeq,
-				headFrameHash: strata.headFrameHash,
-				prevSegmentHash: strata.prevSegmentHash,
-				meshDigest: strata.meshDigest,
-				proofHeader: strata.proofHeader
-			};
+			// Separate transient HTTP fetch/network errors from cryptographic tamper faults!
+			verifyTransportError =
+				err instanceof Error ? err.message : 'Unable to reach Strata daemon';
 		} finally {
 			verifyBusy = false;
 		}
@@ -1014,13 +1024,15 @@
 				{#if verifyDropdownOpen}
 					<div class="v-seal-popover" role="dialog" aria-label="Strata cryptographic verification">
 						<div class="v-seal-pop-head">
-							<span class="v-seal-pop-status" data-ok={strataVerifyReport?.verified !== false ? 'true' : 'false'}>
+							<span class="v-seal-pop-status" data-ok={strataVerifyReport?.verified === false ? 'false' : 'true'}>
 								<span class="v-seal-diamond"></span>
 								{#if verifyBusy}
 									Re-hashing Strata log…
+								{:else if verifyTransportError}
+									Daemon Unreachable (Retry)
 								{:else if strataVerifyReport?.verified}
 									BLAKE3 + Ed25519 Verified
-								{:else if strataVerifyReport?.error}
+								{:else if strataVerifyReport?.verified === false}
 									Verification Fault
 								{:else}
 									Strata Head Ready
@@ -1036,7 +1048,9 @@
 							</button>
 						</div>
 
-						{#if strataVerifyReport?.error}
+						{#if verifyTransportError}
+							<div class="v-seal-err">{verifyTransportError}</div>
+						{:else if strataVerifyReport?.error}
 							<div class="v-seal-err">{strataVerifyReport.error}</div>
 						{/if}
 

@@ -46,8 +46,8 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
     q_text: &str,
     plan: &QueryPlan,
     candidate_order: &[usize],
-    s_score: &[f32],
-    bridge_boost: &[f32],
+    s_score: crate::retrieval::rank::context::Q16Scores<'_>,
+    bridge_boost: crate::retrieval::rank::context::Q16Scores<'_>,
     target_k: usize,
 ) -> Option<MetroChainResult> {
     let ns = ix.session_turns.len();
@@ -66,7 +66,6 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
     };
 
     // Extract topic query IDs (excluding closed-class ordering/meta framing words).
-    // hardcode-scan: closed-class (chronological ordering and meta-conversational framing tokens)
     let is_order_frame = |w: &str| in_closed_set_1(w);
 
     let mut topic_ids: Vec<(u32, u64)> = Vec::new();
@@ -117,17 +116,18 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
 
     let max_sight = candidate_order
         .iter()
-        .map(|&si| (s_score[si] + bridge_boost[si]).max(0.0))
-        .fold(0.0f32, f32::max)
-        .max(1e-6);
+        .map(|&si| s_score.sum_at_u64(bridge_boost, si))
+        .max()
+        .unwrap_or(1)
+        .max(1);
 
     for (rank_i, &si) in candidate_order.iter().enumerate() {
         let Some(uti) = opening_user_turn(si) else {
             continue;
         };
         let ep = (ix.session_epoch.get(si).copied().unwrap_or(0) as usize).min(n_epochs - 1);
-        let sight_q16 =
-            (((s_score[si] + bridge_boost[si]).max(0.0) / max_sight) * Q16 as f32) as u64;
+        let sight_q16 = (((s_score.sum_at_u64(bridge_boost, si) as u128) * (Q16 as u128))
+            / (max_sight as u128)) as u64;
         let mut incipit_ic = 0u64;
         for &(tid, ic) in &topic_ids {
             if ix.turns[uti].content.contains(&tid) {
@@ -205,8 +205,8 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
 
         let inc_norm = ((incipit_ic as u128 * Q16 as u128) / max_topic_ic as u128) as u64;
         let inc_sq = ((inc_norm as u128 * inc_norm as u128) >> 16) as u64;
-        let sight_q16 =
-            (((s_score[si] + bridge_boost[si]).max(0.0) / max_sight) * Q16 as f32) as u64;
+        let sight_q16 = (((s_score.sum_at_u64(bridge_boost, si) as u128) * (Q16 as u128))
+            / (max_sight as u128)) as u64;
         let nov_q16 = ix.session_novelty_q16.get(si).copied().unwrap_or(Q16 >> 1);
         let is_init = opening_user_turn(si).is_some_and(|ti| ix.turns[ti].is_initiative);
         let pot = inc_sq
@@ -414,12 +414,10 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "across", "aspects", "brought", "earliest", "events", "first", "last", "latest", "list",
         "mention", "order", "phases", "sequence", "specific", "steps", "timeline", "topics",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &[
         "chronological",
         "conversation",

@@ -35,7 +35,6 @@ pub(in crate::retrieval) fn reduce_lambek_qud_type(tr: &TurnIx) -> LambekQudType
 }
 
 /// Horn Closed-Class Quantitative/Frequency Scale Rank (`0` = none, `1` = weak existential/rare, `2` = mid/plural, `3` = strong universal `all/every/always`, `-1` = negative universal `none/never`).
-/// hardcode-scan: closed-class (Horn quantifier and frequency scales `<all, most, some>`, `<always, usually, sometimes>`).
 fn horn_scalar_grade(text: &str) -> i8 {
     let toks = raw_tokens(text);
     for w in &toks {
@@ -63,7 +62,6 @@ fn horn_scalar_grade(text: &str) -> i8 {
         }
     }
     for w in &toks {
-        // hardcode-scan: closed-class (Horn existential frequency quantifiers)
         if matches!(
             w.as_str(),
             "sometimes" | "occasionally" | "rarely" | "seldom" | "once"

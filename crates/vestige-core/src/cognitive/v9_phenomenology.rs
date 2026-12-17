@@ -9,7 +9,7 @@ use crate::cognitive::shannon_entropy_q16;
 pub struct ProtentionalEnvelope {
     /// Expected minimum non-vacuous test / assertion executions.
     pub expected_min_tests: u32,
-    /// Minimum Shannon entropy in `Q16.16` bits per byte (`65_536` = 1 bit/byte).
+    /// Retained telemetry field (raw stdout entropy gating removed per `FP-59` so `-q` dot output never blocks).
     pub min_entropy_q16: u64,
     /// Minimum touched files / witness artifacts expected.
     pub min_fanout: usize,
@@ -22,26 +22,8 @@ pub struct ProtentionalOutcome {
     pub ruptured: bool,
     /// Machine reason classifying the rupture.
     pub reason: &'static str,
-    /// Measured Shannon entropy of stdout in `Q16.16`.
+    /// Measured Shannon entropy of stdout in `Q16.16` (informational only; never used to rupture).
     pub observed_entropy_q16: u64,
-}
-
-fn contains_bytes_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
-        return false;
-    }
-    let digit_start = needle_lower.first().is_some_and(u8::is_ascii_digit);
-    haystack
-        .windows(needle_lower.len())
-        .enumerate()
-        .any(|(idx, win)| {
-            if digit_start && idx > 0 && haystack.get(idx - 1).is_some_and(u8::is_ascii_digit) {
-                return false;
-            }
-            win.iter()
-                .zip(needle_lower.iter())
-                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
-        })
 }
 
 impl ProtentionalEnvelope {
@@ -55,7 +37,10 @@ impl ProtentionalEnvelope {
         }
     }
 
-    /// Evaluates exit-0 verification outputs against projected test, entropy, and fanout bounds.
+    /// Evaluates exit-0 verification outputs against projected test count and fanout bounds.
+    /// Fires `vacuous_zero_tests_executed` strictly when `expected_min_tests > 0 && executed_tests == 0`
+    /// in total (never from one binary/doctest crate printing `0 passed; 0 failed` alongside passing
+    /// tests, and never from compact `pytest -q` / `cargo test -q` `"......."` dot output).
     #[must_use]
     pub fn evaluate(
         &self,
@@ -73,9 +58,7 @@ impl ProtentionalEnvelope {
             };
         }
 
-        let vacuous_text = contains_bytes_ci(stdout, b"0 passed; 0 failed")
-            || contains_bytes_ci(stdout, b"running 0 tests");
-        if vacuous_text || (self.expected_min_tests > 0 && executed_tests == 0) {
+        if self.expected_min_tests > 0 && executed_tests == 0 {
             return ProtentionalOutcome {
                 ruptured: true,
                 reason: "vacuous_zero_tests_executed",
@@ -86,13 +69,6 @@ impl ProtentionalEnvelope {
             return ProtentionalOutcome {
                 ruptured: true,
                 reason: "assertion_count_below_horizon",
-                observed_entropy_q16,
-            };
-        }
-        if !stdout.is_empty() && observed_entropy_q16 < self.min_entropy_q16 {
-            return ProtentionalOutcome {
-                ruptured: true,
-                reason: "stdout_entropy_collapse",
                 observed_entropy_q16,
             };
         }

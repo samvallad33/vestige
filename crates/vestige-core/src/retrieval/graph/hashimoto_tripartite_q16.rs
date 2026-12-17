@@ -35,7 +35,6 @@ pub(in crate::retrieval) fn pigeonhole_corpus_split_mh(
 
 /// Closed-class plural WH (`what`/`which` + `>=4`-char plural word ending in `s`, excluding closed-class auxiliaries/determiners) OR closed-class collective quantifiers (`both`/`common`/`shared`/`together`).
 pub(in crate::retrieval) fn closed_class_plural_or_collective_mh(q_toks_eff: &[String]) -> bool {
-    // hardcode-scan: closed-class (WH interrogatives + closed-class auxiliaries/determiners)
     let plural_wh = q_toks_eff.windows(2).any(|p| {
         (p[0] == "what" || p[0] == "which")
             && p[1].len() >= 4
@@ -48,7 +47,6 @@ pub(in crate::retrieval) fn closed_class_plural_or_collective_mh(q_toks_eff: &[S
                 "was" | "does" | "has" | "this" | "is" | "kind" | "sort" | "else" | "most"
             )
     });
-    // hardcode-scan: closed-class (collective/conjunctive quantifiers)
     let collective = q_toks_eff
         .iter()
         .any(|w| matches!(w.as_str(), "both" | "common" | "shared" | "together"));

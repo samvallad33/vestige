@@ -11,7 +11,6 @@ fn norm_modal_token(w: &str) -> String {
 }
 
 /// Strict closed-class epistemic inferential query gate (`would/wouldn't/could/couldn't/ might/mightn't/likely/potentially/probably`).
-/// hardcode-scan: closed-class (epistemic modals and likelihood adverbs only; zero topic words).
 pub(in crate::retrieval) fn is_strict_epistemic_inferential(tokens: &[&str]) -> bool {
     if tokens.len() < 3 {
         return false;
@@ -37,7 +36,6 @@ pub(in crate::retrieval) fn is_strict_epistemic_inferential(tokens: &[&str]) -> 
 }
 
 /// Closed-class open-domain inferential query shape gate.
-/// hardcode-scan: closed-class (interrogatives, modals, and copulas only; zero topic words).
 pub(in crate::retrieval) fn is_open_domain_inferential_shape(tokens: &[&str]) -> bool {
     if tokens.len() < 3 {
         return false;

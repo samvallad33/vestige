@@ -57,7 +57,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     // Compound/prepositional task wording (" and ", "first ", "before ") must not drop the standing-policy floor.
     let policy_blocked = it.sniper_how_many || eff_it.is_event_sequence;
     let mut standing_rules =
-        rank_standing_rules(ix, &q.text, &plan, &eff_it, episodic_user_quote, &t_mask, k);
+        rank_standing_rules(ix, q, &plan, &eff_it, episodic_user_quote, &t_mask, k);
     // Decouple Standing-Policy Register from literal token overlap on live project/preference consultations:
     if (eff_it.task_under_rules || eff_it.preference)
         && !policy_blocked
@@ -65,8 +65,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && !past_cue_eff
         && has_compact_rule_register
     {
+        let q_scope = q.scope();
+        let is_code_q = is_technical_code_query(&q.text, q_scope);
         for sr_entry in ix.standing_rules.iter().rev() {
             if turn_is_superseded(ix, sr_entry.turn) {
+                continue;
+            }
+            let rule_scope = ix.turns[sr_entry.turn].scope.as_str();
+            if (!q_scope.is_empty() || !rule_scope.is_empty()) && rule_scope != q_scope {
                 continue;
             }
             let tid = &ix.turns[sr_entry.turn].id;
@@ -76,6 +82,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     .iter()
                     .filter(|&&sid| plan.terms.iter().any(|qt| qt.id == sid))
                     .count();
+                if !sr_entry.condition_words.is_empty()
+                    && !cond_rule_turns.contains(&sr_entry.turn)
+                {
+                    continue;
+                }
+                if scope_hits == 0 && is_code_q {
+                    continue;
+                }
                 let syn_sc = if scope_hits > 0 {
                     2.5 + (scope_hits as f32) * 1.5
                 } else if sr_entry.has_explicit_scope {
@@ -181,7 +195,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     };
     if eff_it.is_event_sequence {
         // Wave 3.3: Causal Multi-Resolution Haar Wavelet Innovation Energy + VisuShrink onset boost.
-        crate::retrieval::graph::haar_onset_q16::apply_stage04_haar_onset_q16(&mut s_score);
+        crate::retrieval::graph::haar_onset_q16::apply_stage04_haar_onset_q16(crate::retrieval::rank::context::Q16ScoresMut(&mut s_score));
         let _ = raise_floor(&mut s_score, lexical_smax, 0.42, |si| {
             ix.session_turns[si]
                 .iter()
@@ -772,7 +786,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             ix,
             plan,
             s_exact_mask,
-            &s_score,
+            crate::retrieval::rank::context::Q16Scores(&s_score),
             &s_ord_base,
             top0,
             top0_ceiling_q16,
@@ -854,7 +868,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 &mut bethe_lifts,
             );
         }
-        // hardcode-scan: closed-class (retrospective causal interrogatives)
         let q_low_hn = q.text.to_ascii_lowercase();
         let hn_forward = !(q_low_hn.starts_with("why ")
             || q_low_hn.contains(" why ")
@@ -959,7 +972,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
             let q_toks_d = raw_tokens(&q.text);
             let q_refs_d: Vec<&str> = q_toks_d.iter().map(String::as_str).collect();
-            // hardcode-scan: closed-class (epistemic modals & disjunctive binary-choice grammar)
             is_strict_inferential_od = q_toks_d.iter().any(|w| {
                 matches!(
                     w.as_str(),
@@ -1008,7 +1020,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             .saturating_mul(Q16_ONE >> 5))
                         .min(Q16_ONE >> 1);
                         let body_lc = tr.body_for_headers.to_ascii_lowercase();
-                        // hardcode-scan: closed-class (1SG self-predication autobiographical frames)
                         let self_desc = [
                             "i'm ",
                             "i am ",
@@ -1167,7 +1178,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             }
                             if vword.starts_with(pref) && vword.len().abs_diff(w.len()) <= 4 {
                                 push_nbr(vword.as_str(), 84);
-                            } else if wb.len() >= 6 && vword.len() == wb.len() {
+                            } else if wb.len() >= 8 && crate::wordnet::senses(w).is_empty() && vword.len() == wb.len() {
                                 let diffs = wb
                                     .iter()
                                     .zip(vword.as_bytes())
@@ -1179,36 +1190,46 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             }
                         }
                     }
-                    for (lemma, rel_w) in crate::roget::conceptual_neighbors(w, 64) {
-                        push_nbr(lemma, rel_w);
-                    }
-                    for (lemma, rel_w) in crate::geonames::geo_neighbors(w) {
-                        push_nbr(lemma, rel_w);
-                    }
-                    for cont in crate::wikidata::upward_containers(w, 2)
-                        .into_iter()
-                        .chain(crate::wikidata::direct_instances_of(w, 10))
-                    {
-                        for part in cont.split_ascii_whitespace() {
-                            if part.len() >= 3 {
-                                push_nbr(part, 76);
+                    let w_in_corpus = ix
+                        .vocab
+                        .get(w)
+                        .and_then(|id| ix.s_stats.df.get(&id).copied())
+                        .unwrap_or(0)
+                        > 0;
+                    if !w_in_corpus && !is_technical_code_query(&q.text, q.scope()) {
+                        for (lemma, rel_w) in crate::roget::conceptual_neighbors(w, 64) {
+                            push_nbr(lemma, rel_w);
+                        }
+                        for (lemma, rel_w) in crate::geonames::geo_neighbors(w) {
+                            push_nbr(lemma, rel_w);
+                        }
+                        for cont in crate::wikidata::upward_containers(w, 2)
+                            .into_iter()
+                            .chain(crate::wikidata::direct_instances_of(w, 10))
+                        {
+                            for part in cont.split_ascii_whitespace() {
+                                if part.len() >= 3 {
+                                    push_nbr(part, 76);
+                                }
                             }
                         }
-                    }
-                    // Reciprocal-link filter FIRST at full weight, then residual ConceptNet 2-hop at 0.65x so Open-Domain keeps both high precision (Turn R@1) and Session R@1 recall.
-                    let mut cn_seen: BTreeSet<&'static str> = BTreeSet::new();
-                    for (cn_lemma, cn_w) in crate::conceptnet::reciprocal_two_hop_neighbors(w, 10) {
-                        cn_seen.insert(cn_lemma);
-                        let scaled_w = ((u32::from(cn_w.min(200)) * 85) / 200).clamp(40, 85) as u16;
-                        push_nbr(cn_lemma, scaled_w);
-                    }
-                    for (cn_lemma, cn_w) in crate::conceptnet::two_hop_neighbors(w, 12) {
-                        if cn_seen.contains(cn_lemma) {
-                            continue;
+                        let mut cn_seen: BTreeSet<&'static str> = BTreeSet::new();
+                        for (cn_lemma, cn_w) in
+                            crate::conceptnet::reciprocal_two_hop_neighbors(w, 10)
+                        {
+                            cn_seen.insert(cn_lemma);
+                            let scaled_w =
+                                ((u32::from(cn_w.min(200)) * 85) / 200).clamp(40, 85) as u16;
+                            push_nbr(cn_lemma, scaled_w);
                         }
-                        let scaled_w =
-                            (((u32::from(cn_w.min(200)) * 55) / 200).clamp(28, 55)) as u16;
-                        push_nbr(cn_lemma, scaled_w);
+                        for (cn_lemma, cn_w) in crate::conceptnet::two_hop_neighbors(w, 12) {
+                            if cn_seen.contains(cn_lemma) {
+                                continue;
+                            }
+                            let scaled_w =
+                                (((u32::from(cn_w.min(200)) * 55) / 200).clamp(28, 55)) as u16;
+                            push_nbr(cn_lemma, scaled_w);
+                        }
                     }
                     // T53: 1-hop corpus PPMI associative translation for in-corpus predicates.
                     if let Some(qid_v) = ix.vocab.get(w) {

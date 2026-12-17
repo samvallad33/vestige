@@ -9,9 +9,7 @@
 #   inflectional suffix rules, JSON-schema keys and enum names, and the
 #   bundled Princeton WordNet data file (crates/vestige-core/data/wordnet-3.1/).
 #   A word-literal array is allowed only when its const name is a closed-class
-#   set below, or the line above it carries `hardcode-scan: closed-class` or
-#   `hardcode-scan: protocol` with the reason (wire/schema names, programming
-#   language keywords, unit symbols). Every such mark is listed in SKEPTIC_AUDIT.md.
+#   set below. Comment self-exemptions are forbidden by Gate 1 (vestige-ast-audit).
 #
 # Exit 0 = clean, 1 = findings.
 set -euo pipefail

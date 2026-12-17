@@ -37,7 +37,6 @@ pub fn schema() -> Value {
                 json!("[graph] Evidence-aware plan/revise/observe/evaluate/explain/portfolio/complete/cancel/acknowledge. replay checks committed history. memory_snapshot reads a scoped content digest; refresh_memory observes it using memory_id,event_id,source_revision. No external actions or fact verification."),
             );
             if let Some(variants) = cmd_obj.get_mut("oneOf").and_then(Value::as_array_mut) {
-                // hardcode-scan: protocol (JSON-RPC / JSON-schema keys)
                 variants.extend([
                     json!({"type":"object","properties":{"action":{"const":"replay"}},"required":["action"],"additionalProperties":false}),
                     json!({"type":"object","properties":{"action":{"const":"memory_snapshot"},"memory_id":{"type":"string"}},"required":["action","memory_id"],"additionalProperties":false}),

@@ -1,7 +1,6 @@
 //! Backend-neutral GhostLink composition arithmetic and Q16.16 conductance multipliers.
 
 /// Canonical composition outcome identifiers.
-// hardcode-scan: protocol
 pub const OUTCOME_TYPES: &[&str] = &[
     "helpful",
     "dead_end",
@@ -21,7 +20,6 @@ pub const OUTCOME_TYPES: &[&str] = &[
 ];
 
 /// Outcome identifiers that close an investigative lane.
-// hardcode-scan: protocol
 pub const CLOSED_OUTCOMES: &[&str] = &[
     "dead_end",
     "rejected",

@@ -91,7 +91,7 @@ class ReleasePreparationTests(unittest.TestCase):
         before = manifest.read_bytes()
         staging = self.root / "npm"
         RELEASE.stage_npm(VERSION, self.assets, staging)
-        for package in ("vestige-mcp-npm", "vestige-init"):
+        for package in ("vestige-mcp-npm",):
             spec = json.loads((staging / package / "package.json").read_text())
             self.assertEqual(len(spec["optionalDependencies"]), 5)
             self.assertEqual(set(spec["optionalDependencies"].values()), {VERSION})

@@ -8,6 +8,8 @@ members = [
     "crates/vestige-telemetry",
     "crates/vestige-audio",
     "crates/vestige-observatory",
+    "crates/vestige-ast-audit",
+    "crates/vestige-wiring-audit",
 ]
 default-members = [
     "crates/strata",
@@ -16,6 +18,9 @@ default-members = [
     "crates/vestige-mcp",
     "crates/vestige-telemetry",
     "crates/vestige-audio",
+    "crates/vestige-observatory",
+    "crates/vestige-ast-audit",
+    "crates/vestige-wiring-audit",
 ]
 
 [workspace.package]
@@ -59,8 +64,6 @@ dunce = "1.0.5"
 gix = { version = "0.90.0", default-features = false, features = ["sha1", "revision", "blob-diff", "blame", "index", "attributes"] }
 process-wrap = { version = "11.0.0", features = ["std"] }
 serde_json_canonicalizer = "0.4"
-landlock = "0.4.8"
-seccompiler = "0.5"
 # Phase P4 Maximum Token-Compression Wire Stack
 toon-format = { version = "0.7.0", default-features = false }
 bpe = "0.2.3"

@@ -15,21 +15,12 @@
 //!    second-hop facets in Top-5 multi-hop / multi-session slates.
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
-use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
 use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::{DetHashSet, TurnIx, is_content, raw_tokens, stem, stem_term};
 
 /// Fixed-point unit `1.0` in `Q16.16`.
 const Q16_ONE: i64 = 65_536;
 
-#[inline]
-fn score_to_q16(v: f32) -> i64 {
-    if v <= 0.0 || !v.is_finite() {
-        0
-    } else {
-        ieee754_bits_to_q16(v.to_bits()).min(i64::MAX as u64) as i64
-    }
-}
 
 /// Build 64-bit typed hyperedge bitmask for a turn:
 /// - Bits `0..44`: query focal stem/entity matches
@@ -94,12 +85,15 @@ pub fn method_of_equal_shares_q16(
     }
     let nf = num_facets.min(60);
     let mut budget = vec![Q16_ONE; nf];
-    // Cost of seating 1 slate slot = `(nf * Q16_ONE) / k` so `k` slots exhaust total budget.
-    let slot_cost =
-        Q16_ONE.min(((nf as i64).saturating_mul(Q16_ONE) / (k.max(1) as i64)).max(Q16_ONE / 4));
+    // Cost of seating 1 slate slot = `(nf * Q16_ONE) / k` so `k` slots exhaust total budget
+    // without letting a `k`-facet majority sweep all `k` seats when `nf > k`.
+    let nf_i64 = i64::try_from(nf).unwrap_or(60);
+    let k_i64 = i64::try_from(k.max(1)).unwrap_or(1);
+    let slot_cost = (nf_i64.saturating_mul(Q16_ONE) / k_i64).max(Q16_ONE / 4);
     let mut chosen: Vec<usize> = Vec::with_capacity(k);
     let mut used = vec![false; cand_masks.len()];
 
+    // Phase 1: exact Peters-Skowron rho-minimizing Equal Shares while supporters afford `slot_cost`.
     for _ in 0..k {
         let mut best: Option<(usize, i64, i64)> = None; // (cand_idx, rho_q16, base_q16)
         for (c, &mask) in cand_masks.iter().enumerate() {
@@ -153,6 +147,47 @@ pub fn method_of_equal_shares_q16(
         for (f, b) in budget.iter_mut().enumerate().take(nf) {
             if (mask & (1u64 << f)) != 0 {
                 *b = b.saturating_sub(win_rho).max(0);
+            }
+        }
+    }
+
+    // Phase 2: standard MES remaining-budget completion for unfilled seats (< k) so disjoint
+    // minority facets with unspent budget win remaining committee slots over spent coalitions.
+    while chosen.len() < k {
+        let mut best_rem: Option<(usize, i64, i64)> = None; // (cand_idx, avail_q16, base_q16)
+        for (c, &mask) in cand_masks.iter().enumerate() {
+            if used[c] || mask == 0 {
+                continue;
+            }
+            let mut total_avail = 0i64;
+            for (f, &b) in budget.iter().enumerate().take(nf) {
+                if (mask & (1u64 << f)) != 0 && b > 0 {
+                    total_avail = total_avail.saturating_add(b);
+                }
+            }
+            if total_avail <= 0 {
+                continue;
+            }
+            let base = cand_base_q16[c];
+            match best_rem {
+                None => best_rem = Some((c, total_avail, base)),
+                Some((_, bavail, bbase))
+                    if total_avail > bavail || (total_avail == bavail && base > bbase) =>
+                {
+                    best_rem = Some((c, total_avail, base));
+                }
+                _ => {}
+            }
+        }
+        let Some((win_c, _, _)) = best_rem else {
+            break;
+        };
+        used[win_c] = true;
+        chosen.push(win_c);
+        let mask = cand_masks[win_c];
+        for (f, b) in budget.iter_mut().enumerate().take(nf) {
+            if (mask & (1u64 << f)) != 0 {
+                *b = 0;
             }
         }
     }
@@ -237,8 +272,8 @@ pub(in crate::retrieval) fn apply_hypergraph_mes_q16(ctx: &mut RankCtx<'_>) {
                     .map(|i| (edges[i] & ((1u64 << 44) - 1)).count_ones())
                     .unwrap_or(0);
                 let best_q_bits = (edges[best_idx] & ((1u64 << 44) - 1)).count_ones();
-                let head_scene = score_to_q16(ctx.t_scene.get(head_ti).copied().unwrap_or(0.0));
-                let best_scene = score_to_q16(ctx.t_scene.get(best_ti).copied().unwrap_or(0.0));
+                let head_scene = ctx.t_scene_q16(head_ti);
+                let best_scene = ctx.t_scene_q16(best_ti);
                 let temp_clash = ctx.eff_it.temporal
                     && ctx.ix.turns[head_ti].has_temporal
                     && !ctx.ix.turns[best_ti].has_temporal;
@@ -286,10 +321,7 @@ pub(in crate::retrieval) fn apply_hypergraph_mes_q16(ctx: &mut RankCtx<'_>) {
                 }
             }
         }
-        let sc = score_to_q16(
-            ctx.s_score.get(si).copied().unwrap_or(0.0)
-                + ctx.bridge_boost.get(si).copied().unwrap_or(0.0),
-        );
+        let sc = ctx.s_total_q16(si);
         cand_masks.push(mask);
         cand_base.push(sc);
     }

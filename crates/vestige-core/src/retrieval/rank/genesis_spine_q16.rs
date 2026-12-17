@@ -52,12 +52,11 @@ pub(in crate::retrieval) struct KuMutationCtx<'a> {
     pub(in crate::retrieval) plan: &'a QueryPlan,
     pub(in crate::retrieval) eff_it: &'a QueryIntent,
     pub(in crate::retrieval) t_exact_mask: &'a [u64],
-    pub(in crate::retrieval) t_scene: &'a [f32],
+    pub(in crate::retrieval) t_scene: crate::retrieval::rank::context::Q16Scores<'a>,
     pub(in crate::retrieval) star_bit: u64,
 }
 
 /// Classify query temporal / mutation polarity using closed-class temporal & aspect cues only.
-/// hardcode-scan: closed-class (temporal adverbs, auxiliaries, and sequence markers only).
 pub(in crate::retrieval) fn detect_temporal_query_polarity(
     query: &str,
     eff_it: &QueryIntent,
@@ -103,7 +102,6 @@ pub(in crate::retrieval) fn detect_temporal_query_polarity(
 }
 
 /// Inspect closed-class state-mutation vs. stale/anteriority polarity on turn `ti`.
-/// hardcode-scan: closed-class (aspectual transition verbs, negation, and temporal adverbs only).
 pub(in crate::retrieval) fn analyze_turn_mutation_polarity_q16(
     ix: &Index,
     ti: usize,
@@ -204,7 +202,7 @@ fn compute_asymmetric_prefix_idf_q16(ix: &Index) -> Vec<u64> {
 pub(in crate::retrieval) fn compute_chronological_genesis_spine_q16(
     ix: &Index,
     cand_sessions: &[usize],
-    s_score: &[f32],
+    s_score: crate::retrieval::rank::context::Q16Scores<'_>,
     s_exact_mask: &[u64],
     k: usize,
     prefer_genesis_slot0: bool,
@@ -219,23 +217,20 @@ pub(in crate::retrieval) fn compute_chronological_genesis_spine_q16(
     };
     let pool = &cand_sessions[..pool_cap];
 
-    let max_sc = pool
-        .iter()
-        .map(|&si| s_score.get(si).copied().unwrap_or(0.0))
-        .fold(0.0f32, f32::max);
-    if max_sc <= 0.0 {
+    let max_sc = pool.iter().map(|&si| s_score.at_u64(si)).max().unwrap_or(0);
+    if max_sc == 0 {
         return cand_sessions.to_vec();
     }
 
     let any_exact = pool
         .iter()
         .any(|&si| s_exact_mask.get(si).copied().unwrap_or(0) != 0);
-    let min_sc_ratio = if prefer_genesis_slot0 { 0.36 } else { 0.42 };
+    let min_sc_pct: u128 = if prefer_genesis_slot0 { 36 } else { 42 };
     let mut qualified: Vec<usize> = pool
         .iter()
         .copied()
         .filter(|&si| {
-            let sc = s_score.get(si).copied().unwrap_or(0.0);
+            let sc = s_score.at_u64(si);
             let ex = s_exact_mask.get(si).copied().unwrap_or(0);
             let has_user_init = ix.session_turns.get(si).is_some_and(|m| {
                 m.iter().any(|&ti| {
@@ -244,7 +239,9 @@ pub(in crate::retrieval) fn compute_chronological_genesis_spine_q16(
                         && !ix.turns[ti].is_standing_policy
                 })
             });
-            sc >= min_sc_ratio * max_sc && (!any_exact || ex != 0) && has_user_init
+            (sc as u128) * 100 >= min_sc_pct * (max_sc as u128)
+                && (!any_exact || ex != 0)
+                && has_user_init
         })
         .collect();
 
@@ -281,9 +278,9 @@ pub(in crate::retrieval) fn compute_chronological_genesis_spine_q16(
                     .filter(|si| !spine.contains(si))
                     .max_by(|&a, &b| {
                         let rel_a =
-                            ((s_score.get(a).copied().unwrap_or(0.0) / max_sc) * 65_536.0) as u64;
+                            (((s_score.at_u64(a) as u128) << 16) / (max_sc as u128)) as u64;
                         let rel_b =
-                            ((s_score.get(b).copied().unwrap_or(0.0) / max_sc) * 65_536.0) as u64;
+                            (((s_score.at_u64(b) as u128) << 16) / (max_sc as u128)) as u64;
                         let nov_a = (((prefix_nov.get(a).copied().unwrap_or(0) as u128) << 16)
                             / (max_nov as u128)) as u64;
                         let nov_b = (((prefix_nov.get(b).copied().unwrap_or(0) as u128) << 16)
@@ -363,7 +360,7 @@ pub(in crate::retrieval) fn select_ku_mutation_winner_q16(
         .get(ix.turns[t0].session)
         .copied()
         .unwrap_or(0);
-    let t0_scene = kctx.t_scene.get(t0).copied().unwrap_or(0.0);
+    let t0_scene = kctx.t_scene.at_u64(t0);
     let n_groups = kctx.plan.groups.len().min(64);
     let full_mask = if n_groups == 64 {
         u64::MAX
@@ -399,8 +396,11 @@ pub(in crate::retrieval) fn select_ku_mutation_winner_q16(
         if ex_m.count_ones() < t0_ex_cnt && !explicitly_supersedes_t0 {
             continue;
         }
-        let sc = kctx.t_scene.get(ti).copied().unwrap_or(0.0);
-        if t0_scene > 0.0 && sc < 0.65 * t0_scene && !explicitly_supersedes_t0 {
+        let sc = kctx.t_scene.at_u64(ti);
+        if t0_scene > 0
+            && (sc as u128) * 100 < 65 * (t0_scene as u128)
+            && !explicitly_supersedes_t0
+        {
             continue;
         }
 
@@ -482,7 +482,7 @@ pub(in crate::retrieval) fn apply_genesis_spine_and_ku_polarity(ctx: &mut RankCt
             let spined = compute_chronological_genesis_spine_q16(
                 ctx.ix,
                 &ctx.final_session_indices,
-                &ctx.s_score,
+                ctx.s_score_scores_q16(),
                 &ctx.s_exact_mask,
                 ctx.k.max(5),
                 false,
@@ -515,7 +515,7 @@ pub(in crate::retrieval) fn apply_genesis_spine_and_ku_polarity(ctx: &mut RankCt
                 plan: &ctx.plan,
                 eff_it: &ctx.eff_it,
                 t_exact_mask: &ctx.t_exact_mask,
-                t_scene: &ctx.t_scene,
+                t_scene: ctx.t_scene_scores_q16(),
                 star_bit,
             };
             if let Some(win_ti) = select_ku_mutation_winner_q16(&kctx, &ctx.final_turn_indices) {
@@ -574,7 +574,6 @@ pub(in crate::retrieval) fn apply_genesis_spine_and_ku_polarity(ctx: &mut RankCt
 
 #[inline]
 fn match_closed_chain_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "switched to ",
         "switching to ",

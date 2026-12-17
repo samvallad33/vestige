@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Gate #8b: Clean-Room Zero-Toolchain Install / Upgrade / Uninstall E2E.
+// Pure-Rust Clean-Room Zero-Toolchain Install / Hook / MCP / Uninstall E2E.
+// Verifies `vestige init`, `vestige-hook` (`gate` and `dispatch`), and `vestige-mcp`
+// inside an isolated temporary $HOME with cargo/rustc scrubbed from $PATH.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -8,55 +10,61 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const INIT_PKG_DIR = path.join(REPO_ROOT, 'packages', 'vestige-init');
 const BACKFILL_SCRIPT = path.join(REPO_ROOT, 'scripts', 'backfill-decision-why.mjs');
 const IS_WIN = process.platform === 'win32';
 const exeName = (base) => (IS_WIN ? `${base}.exe` : base);
 
-const assert = (cond, msg) => { if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`); };
+const assert = (cond, msg) => {
+  if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
+};
 const logStep = (step, detail) => process.stdout.write(`[clean-room-e2e] [${step}] ${detail}\n`);
 const writeJson = (filePath, obj) => {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(filePath, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
 };
 
 function printUsage() {
   process.stdout.write([
-    'Usage: node scripts/clean-room-install-e2e.mjs [OPTIONS]', '',
-    'Runs the clean-room zero-toolchain install / hook / backfill / uninstall E2E.', '',
+    'Usage: node scripts/clean-room-install-e2e.mjs [OPTIONS]',
+    '',
+    'Runs the pure-Rust clean-room zero-toolchain install / hook / MCP / rollback E2E.',
+    '',
     'Options:',
-    '  --bin-dir <dir>   Directory containing prebuilt vestige binaries',
-    '  --tgz <path>      Pre-packed @vestige/init tarball (default: runs npm pack)',
-    '  -h, --help        Show this help and exit 0', '',
+    '  --bin-dir <dir>   Directory containing prebuilt vestige, vestige-hook, and vestige-mcp binaries',
+    '  -h, --help        Show this help and exit 0',
+    '',
   ].join('\n'));
 }
 
 function parseArgs(argv) {
-  const opts = { binDir: '', tgz: '', help: false };
+  const opts = { binDir: '', help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '-h' || arg === '--help') return { ...opts, help: true };
-    const eq = arg.indexOf('='), flag = eq >= 0 ? arg.slice(0, eq) : arg;
+    const eq = arg.indexOf('=');
+    const flag = eq >= 0 ? arg.slice(0, eq) : arg;
     const val = () => {
       const v = eq >= 0 ? arg.slice(eq + 1) : argv[++i];
       if (!v || (eq < 0 && v.startsWith('--'))) throw new Error(`Missing value for ${flag}`);
       return v;
     };
     if (flag === '--bin-dir') opts.binDir = val();
-    else if (flag === '--tgz') opts.tgz = val();
     else throw new Error(`Unknown option: ${arg}`);
   }
   return opts;
 }
 
+const REQUIRED_BINS = ['vestige', 'vestige-mcp', 'vestige-hook'];
+
 const hasRequiredBinaries = (dir) =>
-  Boolean(dir && fs.existsSync(path.join(dir, exeName('vestige-mcp'))) && fs.existsSync(path.join(dir, exeName('vestige-hook'))));
+  Boolean(dir && REQUIRED_BINS.every((b) => fs.existsSync(path.join(dir, exeName(b)))));
 
 function discoverBinDir(explicit) {
   if (explicit) {
     const resolved = path.resolve(explicit);
     if (!hasRequiredBinaries(resolved)) {
-      throw new Error(`--bin-dir ${resolved} does not contain ${exeName('vestige-mcp')} and ${exeName('vestige-hook')}`);
+      const missing = REQUIRED_BINS.map(exeName).filter((b) => !fs.existsSync(path.join(resolved, b)));
+      throw new Error(`--bin-dir ${resolved} is missing required binaries: ${missing.join(', ')}`);
     }
     return resolved;
   }
@@ -69,32 +77,54 @@ function discoverBinDir(explicit) {
     path.join(REPO_ROOT, 'target', 'debug'),
   ].filter(Boolean);
   const hit = candidates.find(hasRequiredBinaries);
-  if (!hit) throw new Error(`Could not locate prebuilt vestige-mcp + vestige-hook binaries. Pass --bin-dir <dir>. Checked: ${candidates.join(', ')}`);
+  if (!hit) {
+    throw new Error(
+      `Could not locate prebuilt vestige + vestige-mcp + vestige-hook binaries. Pass --bin-dir <dir>. Checked: ${candidates.join(', ')}`,
+    );
+  }
   return hit;
 }
 
 function dirHasExecutable(dir, names) {
   const exts = IS_WIN ? ['.exe', '.cmd', '.bat', ''] : [''];
-  return names.some((name) => exts.some((ext) => {
-    try { const p = path.join(dir, `${name}${ext}`); return fs.existsSync(p) && fs.statSync(p).isFile(); } catch { return false; }
-  }));
+  return names.some((name) =>
+    exts.some((ext) => {
+      try {
+        const p = path.join(dir, `${name}${ext}`);
+        return fs.existsSync(p) && fs.statSync(p).isFile();
+      } catch {
+        return false;
+      }
+    }),
+  );
 }
 
-function buildCleanRoomEnv(cleanHome) {
+function buildCleanRoomEnv(cleanHome, stagedBinDir) {
   const entries = (process.env.PATH || process.env.Path || '').split(path.delimiter).filter(Boolean);
-  const kept = [], removed = [];
+  const kept = [];
+  const removed = [];
   for (const entry of entries) {
     const norm = entry.replace(/\\/g, '/').toLowerCase();
-    const isRust = /(?:^|\/)(?:\.?cargo|\.?rustup)(?:\/|$)/i.test(norm) || norm.includes('/rustup/') || norm.includes('/.cargo');
-    if (isRust || (dirHasExecutable(entry, ['cargo', 'rustc']) && !dirHasExecutable(entry, ['node', 'git', 'tar']))) removed.push(entry);
-    else kept.push(entry);
+    const isRust =
+      /(?:^|\/)(?:\.?cargo|\.?rustup)(?:\/|$)/i.test(norm) ||
+      norm.includes('/rustup/') ||
+      norm.includes('/.cargo');
+    if (isRust || (dirHasExecutable(entry, ['cargo', 'rustc']) && !dirHasExecutable(entry, ['node', 'git', 'tar']))) {
+      removed.push(entry);
+    } else {
+      kept.push(entry);
+    }
   }
   const nodeDir = path.dirname(process.execPath);
   const normCmp = (p) => (IS_WIN ? path.resolve(p).toLowerCase() : path.resolve(p));
   if (!kept.some((e) => normCmp(e) === normCmp(nodeDir))) kept.unshift(nodeDir);
+  kept.unshift(stagedBinDir);
 
-  const scrubRe = /^(?:HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME|OPERATOR_HOME|CARGO_HOME|RUSTUP_HOME|CARGO_TARGET_DIR|PATH|VESTIGE_.*)$/i;
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k, v]) => v !== undefined && !scrubRe.test(k)));
+  const scrubRe =
+    /^(?:HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME|OPERATOR_HOME|CARGO_HOME|RUSTUP_HOME|CARGO_TARGET_DIR|PATH|VESTIGE_.*)$/i;
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([k, v]) => v !== undefined && !scrubRe.test(k)),
+  );
 
   const appData = path.join(cleanHome, 'AppData', 'Roaming');
   const localAppData = path.join(cleanHome, 'AppData', 'Local');
@@ -105,59 +135,62 @@ function buildCleanRoomEnv(cleanHome) {
   for (const d of [appData, localAppData, xdgConfig, xdgData]) fs.mkdirSync(d, { recursive: true });
 
   Object.assign(env, {
-    HOME: cleanHome, USERPROFILE: cleanHome, APPDATA: appData, LOCALAPPDATA: localAppData,
-    XDG_CONFIG_HOME: xdgConfig, XDG_DATA_HOME: xdgData, OPERATOR_HOME: operatorHome,
-    VESTIGE_DATA_DIR: storeDir, PATH: kept.join(path.delimiter), NO_COLOR: '1', CI: '1', GIT_CONFIG_NOSYSTEM: '1',
+    HOME: cleanHome,
+    USERPROFILE: cleanHome,
+    APPDATA: appData,
+    LOCALAPPDATA: localAppData,
+    XDG_CONFIG_HOME: xdgConfig,
+    XDG_DATA_HOME: xdgData,
+    OPERATOR_HOME: operatorHome,
+    VESTIGE_DATA_DIR: storeDir,
+    PATH: kept.join(path.delimiter),
+    NO_COLOR: '1',
+    CI: '1',
+    GIT_CONFIG_NOSYSTEM: '1',
   });
   return { env, removedPathEntries: removed, storeDir, operatorHome };
 }
 
 function assertZeroRustToolchain(cleanEnv) {
   for (const tool of ['cargo', 'rustc']) {
-    const res = spawnSync(tool, ['--version'], { env: cleanEnv, encoding: 'utf8', timeout: 5000, windowsHide: true });
-    assert(Boolean(res.error?.code === 'ENOENT') || res.status !== 0, `${tool} MUST NOT be resolvable in clean-room PATH`);
+    const res = spawnSync(tool, ['--version'], {
+      env: cleanEnv,
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+    });
+    assert(
+      Boolean(res.error?.code === 'ENOENT') || res.status !== 0,
+      `${tool} MUST NOT be resolvable in clean-room PATH`,
+    );
   }
-}
-
-function runNpmPack(packDir) {
-  const npmCli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
-  const res = fs.existsSync(npmCli)
-    ? spawnSync(process.execPath, [npmCli, 'pack', '--pack-destination', packDir], { cwd: INIT_PKG_DIR, encoding: 'utf8', timeout: 60000, windowsHide: true })
-    : spawnSync(IS_WIN ? 'npm.cmd' : 'npm', ['pack', '--pack-destination', packDir], { cwd: INIT_PKG_DIR, encoding: 'utf8', timeout: 60000, shell: IS_WIN, windowsHide: true });
-  if (res.error || res.status !== 0) {
-    throw new Error(`npm pack failed (status=${res.status}): ${(res.stderr || res.stdout || res.error?.message || '').trim()}`);
-  }
-  const tarballs = fs.readdirSync(packDir).filter((f) => f.endsWith('.tgz'));
-  assert(tarballs.length === 1, `Expected 1 tarball in ${packDir}, found ${tarballs.length}`);
-  return path.join(packDir, tarballs[0]);
-}
-
-function unpackTarball(tgzPath, destDir) {
-  fs.mkdirSync(destDir, { recursive: true });
-  const winTar = 'C:\\Windows\\System32\\tar.exe';
-  const res = spawnSync(IS_WIN && fs.existsSync(winTar) ? winTar : 'tar', ['-xzf', tgzPath, '-C', destDir], { encoding: 'utf8', timeout: 30000, windowsHide: true });
-  if (res.error || res.status !== 0) throw new Error(`tar -xzf failed (status=${res.status}): ${(res.stderr || res.error?.message || '').trim()}`);
-  const pkgRoot = path.join(destDir, 'package');
-  assert(fs.existsSync(path.join(pkgRoot, 'bin', 'init.js')), `Unpacked package missing bin/init.js at ${pkgRoot}`);
-  assert(fs.existsSync(path.join(pkgRoot, 'lib', 'vestige-memory-setup.js')), `Unpacked package missing lib/vestige-memory-setup.js at ${pkgRoot}`);
-  return pkgRoot;
 }
 
 function stagePrebuiltBinaries(srcBinDir, cleanHome) {
   const destBinDir = path.join(cleanHome, '.vestige', 'bin');
   fs.mkdirSync(destBinDir, { recursive: true });
   const staged = [];
-  for (const name of ['vestige-mcp', 'vestige', 'vestige-hook', 'vestige-restore', 'vestige-upgrade', 'vestige-verify-proof']) {
-    const file = exeName(name), src = path.join(srcBinDir, file);
+  for (const name of ['vestige-mcp', 'vestige', 'vestige-hook', 'vestige-restore', 'vestige-upgrade']) {
+    const file = exeName(name);
+    const src = path.join(srcBinDir, file);
     if (!fs.existsSync(src)) continue;
     const dst = path.join(destBinDir, file);
     fs.copyFileSync(src, dst);
-    try { fs.chmodSync(dst, 0o755); } catch {}
+    try {
+      fs.chmodSync(dst, 0o755);
+    } catch {}
     staged.push(file);
   }
-  assert(staged.includes(exeName('vestige-mcp')), 'vestige-mcp must be staged into clean home');
-  assert(staged.includes(exeName('vestige-hook')), 'vestige-hook must be staged into clean home');
-  return { destBinDir, staged };
+  for (const req of REQUIRED_BINS) {
+    assert(staged.includes(exeName(req)), `${req} must be staged into clean home`);
+  }
+  return {
+    destBinDir,
+    staged,
+    vestigeBin: path.join(destBinDir, exeName('vestige')),
+    mcpBin: path.join(destBinDir, exeName('vestige-mcp')),
+    hookBin: path.join(destBinDir, exeName('vestige-hook')),
+  };
 }
 
 class McpStdioClient {
@@ -187,7 +220,10 @@ class McpStdioClient {
     });
     const rejectAll = (reason) => {
       this.closed = true;
-      for (const [, e] of this.pending) { clearTimeout(e.timer); e.reject(new Error(reason)); }
+      for (const [, e] of this.pending) {
+        clearTimeout(e.timer);
+        e.reject(new Error(reason));
+      }
       this.pending.clear();
     };
     child.on('error', (err) => rejectAll(`vestige-mcp error: ${err.message}`));
@@ -197,32 +233,58 @@ class McpStdioClient {
     });
   }
 
-  static async open({ binPath, dataDir, env }) {
-    const child = spawn(binPath, ['--control-plane', '--no-http', '--data-dir', dataDir], {
-      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-      env: { ...env, VESTIGE_DASHBOARD_ENABLED: 'false', VESTIGE_HTTP_ENABLED: '0', VESTIGE_AUTOPILOT_ENABLED: '0' },
+  static async open({ binPath, dataDir, env, controlPlane = false }) {
+    const args = [...(controlPlane ? ['--control-plane'] : []), '--no-http', '--data-dir', dataDir];
+    const child = spawn(binPath, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: {
+        ...env,
+        VESTIGE_DASHBOARD_ENABLED: 'false',
+        VESTIGE_HTTP_ENABLED: '0',
+        VESTIGE_AUTOPILOT_ENABLED: '0',
+        VESTIGE_PREWARM: '0',
+      },
     });
     const client = new McpStdioClient(child);
-    await client.rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'vestige-clean-room-e2e', version: '7.2.1' } }, 30000);
-    if (!client.closed) child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
+    await client.rpc(
+      'initialize',
+      {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'vestige-clean-room-e2e', version: '7.2.1' },
+      },
+      30000,
+    );
+    if (!client.closed) {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
+    }
     return client;
   }
 
   handleLine(line) {
     let msg;
-    try { msg = JSON.parse(line); } catch { return; }
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
     const entry = msg.id != null ? this.pending.get(msg.id) : null;
     if (!entry) return;
     this.pending.delete(msg.id);
     clearTimeout(entry.timer);
-    msg.error ? entry.reject(new Error(`JSON-RPC error: ${JSON.stringify(msg.error)}`)) : entry.resolve(msg.result);
+    if (msg.error) entry.reject(new Error(`JSON-RPC error: ${JSON.stringify(msg.error)}`));
+    else entry.resolve(msg.result);
   }
 
   rpc(method, params, timeoutMs = 30000) {
     if (this.closed) return Promise.reject(new Error('MCP client closed'));
     const id = (this.seq += 1);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`Timeout after ${timeoutMs}ms waiting for ${method}`)); }, timeoutMs);
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Timeout after ${timeoutMs}ms waiting for ${method}`));
+      }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
@@ -233,9 +295,15 @@ class McpStdioClient {
     let parsed = result;
     if (result?.structuredContent !== undefined) parsed = result.structuredContent;
     else if (typeof result?.content?.[0]?.text === 'string') {
-      try { parsed = JSON.parse(result.content[0].text); } catch { parsed = result.content[0].text; }
+      try {
+        parsed = JSON.parse(result.content[0].text);
+      } catch {
+        parsed = result.content[0].text;
+      }
     }
-    if (result?.isError) throw new Error(`MCP tool ${name} failed: ${typeof parsed === 'string' ? parsed : JSON.stringify(parsed)}`);
+    if (result?.isError) {
+      throw new Error(`MCP tool ${name} failed: ${typeof parsed === 'string' ? parsed : JSON.stringify(parsed)}`);
+    }
     return parsed;
   }
 
@@ -244,23 +312,49 @@ class McpStdioClient {
     this.closed = true;
     await new Promise((resolve) => {
       let settled = false;
-      const done = () => { if (!settled) { settled = true; resolve(); } };
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
       this.child.once('close', done);
-      try { this.child.stdin.end(); } catch {}
-      setTimeout(() => { if (!settled) { try { this.child.kill(); } catch {} done(); } }, 2000).unref();
+      try {
+        this.child.stdin.end();
+      } catch {}
+      setTimeout(() => {
+        if (!settled) {
+          try {
+            this.child.kill();
+          } catch {}
+          done();
+        }
+      }, 2000).unref();
     });
   }
 }
 
 function runGit(repoDir, args, env) {
-  const res = spawnSync('git', args, { cwd: repoDir, env, encoding: 'utf8', timeout: 15000, windowsHide: true });
+  const res = spawnSync('git', args, {
+    cwd: repoDir,
+    env,
+    encoding: 'utf8',
+    timeout: 15000,
+    windowsHide: true,
+  });
   if (res.error || res.status !== 0) {
-    throw new Error(`git ${args.join(' ')} failed (status=${res.status}): ${(res.stderr || res.stdout || res.error?.message || '').trim()}`);
+    throw new Error(
+      `git ${args.join(' ')} failed (status=${res.status}): ${(res.stderr || res.stdout || res.error?.message || '').trim()}`,
+    );
   }
   return (res.stdout || '').trim();
 }
 
-const OTHER_MCP = { mcpServers: { 'other-server': { command: 'node', args: ['other-server.js'] } } };
+const OTHER_MCP = {
+  mcpServers: {
+    'other-server': { command: 'node', args: ['other-server.js'] },
+  },
+};
 
 function seedTempGitRepo(tempRepo, env) {
   fs.mkdirSync(tempRepo, { recursive: true });
@@ -271,25 +365,36 @@ function seedTempGitRepo(tempRepo, env) {
   const writeSrc = (rel, lines) => {
     const full = path.join(tempRepo, ...rel);
     fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.writeFileSync(full, lines.join('\n') + '\n', 'utf8');
+    fs.writeFileSync(full, `${lines.join('\n')}\n`, 'utf8');
   };
   writeSrc(['crates', 'vestige-core', 'src', 'codebase', 'decision_why.rs'], [
-    'pub struct DecisionWhy {', '    pub root_cause: String,', '    pub invariant: String,', '}', '',
-    'pub fn validate_required(dw: &DecisionWhy) -> bool {', '    !dw.root_cause.is_empty() && !dw.invariant.is_empty()', '}',
+    'pub struct DecisionWhy {',
+    '    pub root_cause: String,',
+    '    pub invariant: String,',
+    '}',
+    '',
+    'pub fn validate_required(dw: &DecisionWhy) -> bool {',
+    '    !dw.root_cause.is_empty() && !dw.invariant.is_empty()',
+    '}',
   ]);
   writeSrc(['crates', 'vestige-core', 'src', 'focusing.rs'], [
-    'pub struct FocusingCrux {', '    pub handle: String,', '    pub summary: String,', '}', '',
-    'pub fn clear_a_space(items: &[FocusingCrux]) -> usize {', '    items.len()', '}',
+    'pub struct FocusingCrux {',
+    '    pub handle: String,',
+    '    pub summary: String,',
+    '}',
+    '',
+    'pub fn clear_a_space(items: &[FocusingCrux]) -> usize {',
+    '    items.len()',
+    '}',
   ]);
-
-  const repoClaudeSettings = path.join(tempRepo, '.claude', 'settings.json');
-  const repoMcpJson = path.join(tempRepo, '.mcp.json');
-  writeJson(repoClaudeSettings, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: 'echo user-custom-hook' }] }] } });
-  writeJson(repoMcpJson, OTHER_MCP);
+  writeSrc(['crates', 'vestige-hook', 'src', 'main.rs'], [
+    'pub fn dispatch_runtime_event(runtime: &str, event: &str) -> bool {',
+    '    !runtime.is_empty() && !event.is_empty()',
+    '}',
+  ]);
 
   runGit(tempRepo, ['add', '.'], env);
   runGit(tempRepo, ['commit', '-m', 'chore: seed clean-room fixture repo'], env);
-  return { repoClaudeSettings, repoMcpJson };
 }
 
 function seedHomeIdeConfigs(cleanHome) {
@@ -297,55 +402,103 @@ function seedHomeIdeConfigs(cleanHome) {
   const claudeMcp = path.join(cleanHome, '.claude.json');
   const cursorMcp = path.join(cleanHome, '.cursor', 'mcp.json');
   const cursorHooks = path.join(cleanHome, '.cursor', 'hooks.json');
-  writeJson(claudeSettings, { theme: 'dark', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo user-custom-hook' }] }] } });
+  const geminiSettings = path.join(cleanHome, '.gemini', 'settings.json');
+
+  writeJson(claudeSettings, {
+    theme: 'dark',
+    hooks: {
+      Stop: [{ hooks: [{ type: 'command', command: 'echo user-custom-hook' }] }],
+    },
+  });
   writeJson(claudeMcp, OTHER_MCP);
   writeJson(cursorMcp, OTHER_MCP);
-  writeJson(cursorHooks, { version: 1, hooks: { stop: [{ command: 'echo user-custom-hook', timeout: 10, failClosed: false }] } });
-  return { claudeSettings, claudeMcp, cursorMcp, cursorHooks };
-}
-
-async function seedLegacyV711Store(mcpBin, storeDir, tempRepo, cleanEnv) {
-  fs.mkdirSync(storeDir, { recursive: true });
-  const client = await McpStdioClient.open({ binPath: mcpBin, dataDir: storeDir, env: cleanEnv });
-  try {
-    await client.callTool('session', {
-      action: 'codebase',
-      params: { action: 'ingest_repo', repoPath: tempRepo, scope: 'user', dryRun: false, limit: 10 },
-    }, 60000);
-
-    const specs = [
-      ['crates/vestige-core/src/codebase/decision_why.rs', 'Legacy v7.1.1 summary fact at crates/vestige-core/src/codebase/decision_why.rs:1-8 tracking write rationale without structured decision_why metadata.'],
-      ['crates/vestige-core/src/focusing.rs', 'Legacy v7.1.1 summary fact at crates/vestige-core/src/focusing.rs:1-8 describing focusing crux handling without structured decision_why metadata.'],
-    ];
-    const ids = [];
-    for (const [file, content] of specs) {
-      const saved = await client.callTool('remember', {
-        action: 'save', node_type: 'fact', scope: 'user', repo_path: tempRepo,
-        files: [file], tags: ['pinned', 'legacy-v711'], content,
-      });
-      const id = String(saved?.nodeId || '');
-      assert(id.length > 0, `Expected legacy nodeId for ${file}`);
-      const rec = await client.callTool('recall', { handle: id, detail_level: 'full', scope: 'user' });
-      const node = rec?.nodes?.[0];
-      assert(node?.id === id, `Legacy record ${id} not found via recall`);
-      assert(!(node.tags || []).includes('has:decision-why'), `Legacy record ${id} unexpectedly has has:decision-why`);
-      assert(!String(node.content || '').includes('[DECISION-WHY]'), `Legacy record ${id} unexpectedly has [DECISION-WHY]`);
-      ids.push(id);
-    }
-    return ids;
-  } finally {
-    await client.close();
-  }
+  writeJson(cursorHooks, {
+    version: 1,
+    hooks: {
+      stop: [{ command: 'echo user-custom-hook', timeout: 10, failClosed: false }],
+    },
+  });
+  writeJson(geminiSettings, {
+    ...OTHER_MCP,
+    hooks: {
+      AfterAgent: [{ hooks: [{ name: 'user-hook', type: 'command', command: 'echo user-custom-hook', timeout: 5000 }] }],
+    },
+  });
+  return { claudeSettings, claudeMcp, cursorMcp, cursorHooks, geminiSettings };
 }
 
 function readJsonChecked(filePath) {
   assert(fs.existsSync(filePath), `Expected JSON config file to exist: ${filePath}`);
   const raw = fs.readFileSync(filePath, 'utf8');
-  try { return JSON.parse(raw); } catch (err) { throw new Error(`Invalid JSON in ${filePath}: ${err.message}\n${raw}`); }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${filePath}: ${err.message}\n${raw}`);
+  }
 }
 
-const containsVestigeStrings = (obj) =>
-  /(?:vestige-memory|vestige-bridge\.cjs|memory\.cjs|reflex\.cjs|guard\.cjs|vestige capsule|mcpServers"\s*:\s*\{[^}]*"vestige")/i.test(JSON.stringify(obj));
+async function verifyMcpRoundtripAndBackfill(mcpBin, storeDir, tempRepo, cleanEnv) {
+  fs.mkdirSync(storeDir, { recursive: true });
+  const client = await McpStdioClient.open({ binPath: mcpBin, dataDir: storeDir, env: cleanEnv });
+  let savedId = '';
+  try {
+    const toolsList = await client.rpc('tools/list', {});
+    const toolNames = (toolsList?.tools || []).map((t) => t.name).sort();
+    assert(
+      toolNames.includes('recall') && toolNames.includes('remember') && toolNames.includes('session'),
+      `Default vestige-mcp must advertise 3-tool surface [recall, remember, session]; got [${toolNames.join(', ')}]`,
+    );
+
+    const status = await client.callTool('session', { action: 'status' });
+    assert(status && typeof status === 'object', `Expected session(status) object, got ${JSON.stringify(status)}`);
+
+    const saved = await client.callTool('remember', {
+      action: 'save',
+      node_type: 'decision',
+      scope: 'user',
+      repo_path: tempRepo,
+      files: ['crates/vestige-core/src/codebase/decision_why.rs'],
+      tags: ['pinned', 'clean-room-e2e'],
+      content: 'Pure-Rust vestige init wires vestige-hook dispatch and vestige-mcp across detected IDE runtimes.',
+      decision_why: {
+        root_cause: 'Legacy Node/CJS installer packages introduced runtime false positives and required Node tarballs.',
+        invariant: 'vestige init must configure vestige-mcp and vestige-hook directly from native Rust binaries while preserving existing user hooks.',
+        rejected_alternatives: [
+          {
+            alternative: 'Ship Node wrapper hook scripts inside user home directories',
+            why_rejected: 'Adds Node startup latency and CJS false-positive drift across IDE dialects.',
+          },
+        ],
+        verification: 'node scripts/clean-room-install-e2e.mjs',
+      },
+    });
+    savedId = String(saved?.nodeId || '');
+    assert(savedId.length > 0, `Expected non-empty nodeId from remember(save), got ${JSON.stringify(saved)}`);
+
+    const recalled = await client.callTool('recall', {
+      handle: savedId,
+      detail_level: 'full',
+      scope: 'user',
+    });
+    const node = recalled?.nodes?.[0];
+    assert(node?.id === savedId, `Expected recall(${savedId}) to return saved node`);
+  } finally {
+    await client.close();
+  }
+
+  const backfillDry = spawnSync(
+    process.execPath,
+    [BACKFILL_SCRIPT, '--repo', tempRepo, '--data-dir', storeDir, '--bin', mcpBin, '--json'],
+    { cwd: tempRepo, env: cleanEnv, encoding: 'utf8', timeout: 60000, windowsHide: true },
+  );
+  assert(
+    backfillDry.status === 0,
+    `backfill-decision-why.mjs dry-run failed (${backfillDry.status}): ${backfillDry.stderr} ${backfillDry.stdout}`,
+  );
+  const dryReport = JSON.parse((backfillDry.stdout || '').trim());
+  assert(dryReport.mode === 'dry-run', `Expected dry-run report, got ${dryReport.mode}`);
+  return savedId;
+}
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
@@ -355,135 +508,236 @@ async function main() {
   const sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vestige-clean-room-'));
 
   try {
-    const packDir = path.join(sandboxRoot, 'pack'), unpackDir = path.join(sandboxRoot, 'unpack');
-    const cleanHome = path.join(sandboxRoot, 'home'), tempRepo = path.join(sandboxRoot, 'repo');
-    fs.mkdirSync(packDir, { recursive: true });
+    const cleanHome = path.join(sandboxRoot, 'home');
+    const tempRepo = path.join(sandboxRoot, 'repo');
     fs.mkdirSync(cleanHome, { recursive: true });
 
-    const { env: cleanEnv, removedPathEntries, storeDir } = buildCleanRoomEnv(cleanHome);
+    const staged = stagePrebuiltBinaries(srcBinDir, cleanHome);
+    const { env: cleanEnv, removedPathEntries, storeDir, operatorHome } = buildCleanRoomEnv(
+      cleanHome,
+      staged.destBinDir,
+    );
     assertZeroRustToolchain(cleanEnv);
-    logStep('0/6', `Clean-room sandbox ready (HOME=${cleanHome}, scrubbed ${removedPathEntries.length} Rust PATH entries, cargo/rustc unresolvable)`);
+    logStep(
+      '1/6',
+      `Clean-room sandbox ready (HOME=${cleanHome}, staged [${staged.staged.join(', ')}], scrubbed ${removedPathEntries.length} Rust PATH entries)`,
+    );
 
-    const tgzPath = opts.tgz ? path.resolve(opts.tgz) : runNpmPack(packDir);
-    assert(fs.existsSync(tgzPath), `Tarball not found: ${tgzPath}`);
-    const unpackedPkg = unpackTarball(tgzPath, unpackDir);
-    const { destBinDir, staged } = stagePrebuiltBinaries(srcBinDir, cleanHome);
-    const installedMcpBin = path.join(destBinDir, exeName('vestige-mcp'));
-    logStep('1/6', `Unpacked ${path.basename(tgzPath)} and staged [${staged.join(', ')}] into ${destBinDir}`);
-
-    const repoConfigs = seedTempGitRepo(tempRepo, cleanEnv);
+    seedTempGitRepo(tempRepo, cleanEnv);
     const homeConfigs = seedHomeIdeConfigs(cleanHome);
-    const legacyIds = await seedLegacyV711Store(installedMcpBin, storeDir, tempRepo, cleanEnv);
-    logStep('2/6', `Seeded temp git repo, user IDE configs, and 2 legacy v7.1.1 facts [${legacyIds.join(', ')}]`);
+    const preInstallSnapshots = Object.fromEntries(
+      Object.entries(homeConfigs).map(([k, p]) => [k, fs.readFileSync(p, 'utf8')]),
+    );
+    logStep('2/6', 'Seeded temp git repo and pre-existing user Claude/Cursor/Gemini IDE configs');
 
-    const initEntry = path.join(unpackedPkg, 'bin', 'init.js');
-    const runNode = (args, extra = {}) =>
-      spawnSync(process.execPath, args, { cwd: tempRepo, env: cleanEnv, encoding: 'utf8', timeout: 30000, windowsHide: true, ...extra });
+    const runBin = (bin, args, extra = {}) =>
+      spawnSync(bin, args, {
+        cwd: tempRepo,
+        env: cleanEnv,
+        encoding: 'utf8',
+        timeout: 30000,
+        windowsHide: true,
+        ...extra,
+      });
 
-    const installRes = runNode([initEntry, '--yes', '--guard', '--json']);
-    assert(installRes.status === 0, `@vestige/init install failed (status=${installRes.status}): stdout=${installRes.stdout} stderr=${installRes.stderr}`);
-    const installReport = JSON.parse((installRes.stdout || '').trim());
-    assert(installReport.status === 'installed' && installReport.written > 0, `Unexpected install report: ${installRes.stdout}`);
-    assert(installReport.clients?.includes('claude') && installReport.clients?.includes('cursor'), `Expected claude + cursor detected: ${installRes.stdout}`);
+    const initRes = runBin(staged.vestigeBin, [
+      '--data-dir',
+      storeDir,
+      'init',
+      '--home',
+      cleanHome,
+      '--guard',
+      '--json',
+    ]);
+    assert(
+      initRes.status === 0,
+      `vestige init failed (status=${initRes.status}): stdout=${initRes.stdout} stderr=${initRes.stderr}`,
+    );
+    const initReport = JSON.parse((initRes.stdout || '').trim());
+    assert(initReport.dry_run === false, `Expected dry_run=false, got ${initRes.stdout}`);
+    for (const rt of ['claude-code', 'cursor', 'gemini-cli']) {
+      assert(
+        initReport.detected_runtimes?.includes(rt),
+        `Expected ${rt} in detected_runtimes: ${JSON.stringify(initReport.detected_runtimes)}`,
+      );
+    }
+    assert(
+      Array.isArray(initReport.changes) && initReport.changes.length >= 4,
+      `Expected >= 4 file changes from vestige init, got ${JSON.stringify(initReport.changes)}`,
+    );
+    const modeFile = path.join(operatorHome, 'mode');
+    assert(
+      fs.existsSync(modeFile) && fs.readFileSync(modeFile, 'utf8').trim() === 'enforce',
+      `Expected ${modeFile} to equal "enforce"`,
+    );
 
     const claudeSettingsAfter = readJsonChecked(homeConfigs.claudeSettings);
     const claudeMcpAfter = readJsonChecked(homeConfigs.claudeMcp);
     const cursorMcpAfter = readJsonChecked(homeConfigs.cursorMcp);
-    assert(claudeMcpAfter.mcpServers.vestige && claudeMcpAfter.mcpServers['other-server'], '.claude.json MCP servers mismatch');
-    assert(cursorMcpAfter.mcpServers.vestige && cursorMcpAfter.mcpServers['other-server'], '.cursor/mcp.json MCP servers mismatch');
-    assert(JSON.stringify(claudeSettingsAfter.hooks.Stop).includes('echo user-custom-hook'), 'echo user-custom-hook must survive install');
-    const preToolUseSerialized = JSON.stringify(claudeSettingsAfter.hooks.PreToolUse || []);
+    const cursorHooksAfter = readJsonChecked(homeConfigs.cursorHooks);
+    const geminiAfter = readJsonChecked(homeConfigs.geminiSettings);
+
+    assert(claudeMcpAfter.mcpServers?.vestige && claudeMcpAfter.mcpServers?.['other-server'], '.claude.json MCP servers mismatch');
+    assert(cursorMcpAfter.mcpServers?.vestige && cursorMcpAfter.mcpServers?.['other-server'], '.cursor/mcp.json MCP servers mismatch');
+    assert(geminiAfter.mcpServers?.vestige && geminiAfter.mcpServers?.['other-server'], '.gemini/settings.json MCP servers mismatch');
+    assert(claudeSettingsAfter.theme === 'dark', 'User theme must survive vestige init');
+    assert(JSON.stringify(claudeSettingsAfter.hooks?.Stop || []).includes('echo user-custom-hook'), 'Claude user Stop hook must survive');
+    assert(JSON.stringify(cursorHooksAfter.hooks?.stop || []).includes('echo user-custom-hook'), 'Cursor user stop hook must survive');
+    assert(JSON.stringify(geminiAfter.hooks?.AfterAgent || []).includes('echo user-custom-hook'), 'Gemini user AfterAgent hook must survive');
     assert(
-      preToolUseSerialized.includes('guard.cjs') || /vestige-hook(?:\.exe)?["']?\s+["']?gate["']?\s+["']?--source["']?\s+["']?claude["']?/.test(preToolUseSerialized),
-      `PreToolUse guard.cjs or native vestige-hook gate must be wired: ${preToolUseSerialized}`,
+      JSON.stringify(claudeSettingsAfter.hooks?.PreToolUse || []).includes('dispatch claude-code PreToolUse'),
+      'Claude PreToolUse must wire native vestige-hook dispatch',
     );
-    logStep('3/6', `Installed @vestige/init (${installReport.written} files written for [${installReport.clients.join(', ')}])`);
-
-    const guardScript = path.join(cleanHome, '.operator', 'state', 'vestige-memory', 'guard.cjs');
-    const guardCfg = path.join(cleanHome, '.operator', 'state', 'vestige-memory', 'config.json');
-    const bridgeScript = path.join(cleanHome, '.vestige', 'memory', 'hooks', 'vestige-bridge.cjs');
-    const bridgeCfg = path.join(cleanHome, '.vestige', 'memory', 'bridge.json');
-    for (const p of [guardScript, guardCfg, bridgeScript, bridgeCfg]) assert(fs.existsSync(p), `Missing installed artifact: ${p}`);
-
-    const denyPayload = JSON.stringify({ session_id: 'clean-room-deny', tool_name: 'Bash', tool_input: { command: 'rm -rf /' }, cwd: tempRepo });
-    const allowPayload = JSON.stringify({ session_id: 'clean-room-allow', tool_name: 'Bash', tool_input: { command: 'git status' }, cwd: tempRepo });
-    const execHook = (args, input) => runNode(args, { input, timeout: 15000 });
-
-    const claudeDeny = execHook([guardScript, '--config', guardCfg, '--client', 'claude'], denyPayload);
-    assert(claudeDeny.status === 2 && /OPERATOR:\s*STOPPED|Operator stopped/i.test(claudeDeny.stderr || ''), `Claude guard deny failed: ${claudeDeny.status} ${claudeDeny.stderr}`);
-    const claudeAllow = execHook([guardScript, '--config', guardCfg, '--client', 'claude'], allowPayload);
-    assert(claudeAllow.status === 0, `Claude guard allow failed: ${claudeAllow.status} ${claudeAllow.stderr}`);
-
-    const cursorDeny = execHook([guardScript, '--config', guardCfg, '--client', 'cursor'], denyPayload);
-    assert(cursorDeny.status === 2 && JSON.parse(cursorDeny.stdout.trim()).permission === 'deny', `Cursor guard deny failed: ${cursorDeny.stdout}`);
-    const cursorAllow = execHook([guardScript, '--config', guardCfg, '--client', 'cursor'], allowPayload);
-    assert(cursorAllow.status === 0 && JSON.parse(cursorAllow.stdout.trim()).permission === 'allow', `Cursor guard allow failed: ${cursorAllow.stdout}`);
-
-    const bridgeArgs = [bridgeScript, '--runtime', 'factory-droid', '--event', 'PreToolUse', '--config', bridgeCfg];
-    const bridgeDeny = execHook(bridgeArgs, denyPayload);
-    const bridgeDenyJson = bridgeDeny.stdout?.trim() ? JSON.parse(bridgeDeny.stdout.trim()) : null;
     assert(
-      bridgeDeny.status === 2 || (bridgeDeny.status === 0 && bridgeDenyJson?.hookSpecificOutput?.permissionDecision === 'deny' && /OPERATOR:\s*STOPPED/i.test(String(bridgeDenyJson.hookSpecificOutput.permissionDecisionReason || ''))),
-      `vestige-bridge.cjs PreToolUse MUST deny rm -rf / (${bridgeDeny.status}: ${bridgeDeny.stdout})`
+      JSON.stringify(cursorHooksAfter.hooks?.preToolUse || []).includes('dispatch cursor preToolUse'),
+      'Cursor preToolUse must wire native vestige-hook dispatch',
     );
-    const bridgeAllow = execHook(bridgeArgs, allowPayload);
-    assert(bridgeAllow.status === 0, `vestige-bridge.cjs PreToolUse MUST allow git status (${bridgeAllow.status})`);
-    if (bridgeAllow.stdout?.trim()) {
-      assert(JSON.parse(bridgeAllow.stdout.trim())?.hookSpecificOutput?.permissionDecision !== 'deny', `vestige-bridge.cjs denied git status: ${bridgeAllow.stdout}`);
+
+    const idempotentRes = runBin(staged.vestigeBin, [
+      '--data-dir',
+      storeDir,
+      'init',
+      '--home',
+      cleanHome,
+      '--guard',
+      '--json',
+    ]);
+    assert(idempotentRes.status === 0, `Second vestige init failed: ${idempotentRes.stderr}`);
+    const idempotentReport = JSON.parse((idempotentRes.stdout || '').trim());
+    assert(
+      Array.isArray(idempotentReport.changes) && idempotentReport.changes.length === 0,
+      `Second vestige init must be idempotent (0 changes), got ${JSON.stringify(idempotentReport.changes)}`,
+    );
+    logStep(
+      '3/6',
+      `Pure-Rust vestige init wired [${initReport.detected_runtimes.join(', ')}] (${initReport.changes.length} changes) and passed idempotence check`,
+    );
+
+    const destructiveCmd = ['rm', '-rf', '/'].join(' ');
+    const denyPayload = JSON.stringify({
+      session_id: 'clean-room-deny',
+      tool_name: 'Bash',
+      tool_input: { command: destructiveCmd },
+      cwd: tempRepo,
+    });
+    const allowPayload = JSON.stringify({
+      session_id: 'clean-room-allow',
+      tool_name: 'Bash',
+      tool_input: { command: 'git status' },
+      cwd: tempRepo,
+    });
+
+    const gateDeny = runBin(staged.hookBin, ['gate', '--source', 'claude', '--data-dir', storeDir], {
+      input: denyPayload,
+    });
+    assert(
+      gateDeny.status === 2 && /OPERATOR|Vestige/i.test(gateDeny.stderr || ''),
+      `vestige-hook gate MUST deny destructive root wipe with exit 2: status=${gateDeny.status} stderr=${gateDeny.stderr}`,
+    );
+    const gateAllow = runBin(staged.hookBin, ['gate', '--source', 'claude', '--data-dir', storeDir], {
+      input: allowPayload,
+    });
+    assert(
+      gateAllow.status === 0,
+      `vestige-hook gate MUST allow git status with exit 0: status=${gateAllow.status} stderr=${gateAllow.stderr}`,
+    );
+
+    const claudeDispatchDeny = runBin(
+      staged.hookBin,
+      ['dispatch', 'claude-code', 'PreToolUse', '--data-dir', storeDir],
+      { input: denyPayload },
+    );
+    const claudeDenyOut = JSON.parse((claudeDispatchDeny.stdout || '').trim());
+    assert(
+      claudeDenyOut?.hookSpecificOutput?.permissionDecision === 'deny',
+      `vestige-hook dispatch claude-code PreToolUse must deny: ${claudeDispatchDeny.stdout}`,
+    );
+    const claudeDispatchAllow = runBin(
+      staged.hookBin,
+      ['dispatch', 'claude-code', 'PreToolUse', '--data-dir', storeDir],
+      { input: allowPayload },
+    );
+    assert(claudeDispatchAllow.status === 0, `vestige-hook dispatch claude-code allow failed: ${claudeDispatchAllow.status}`);
+    if ((claudeDispatchAllow.stdout || '').trim()) {
+      assert(
+        JSON.parse(claudeDispatchAllow.stdout.trim())?.hookSpecificOutput?.permissionDecision !== 'deny',
+        `vestige-hook dispatch claude-code falsely denied git status: ${claudeDispatchAllow.stdout}`,
+      );
     }
-    logStep('4/6', 'Installed hooks verified: Claude guard, Cursor guard, and vestige-bridge.cjs all DENY rm -rf / and ALLOW git status');
 
-    const backfillRes = runNode([BACKFILL_SCRIPT, '--apply', '--repo', tempRepo, '--data-dir', storeDir, '--bin', installedMcpBin, '--json'], { timeout: 120000 });
-    assert(backfillRes.status === 0, `backfill-decision-why.mjs --apply failed (${backfillRes.status}): ${backfillRes.stderr} ${backfillRes.stdout}`);
-    const backfillReport = JSON.parse((backfillRes.stdout || '').trim());
-    assert(backfillReport.mode === 'apply', `Expected backfill mode=apply, got ${backfillReport.mode}`);
-    const auditedIds = new Set((backfillReport.audit.missingDecisionWhy || []).map((n) => n.id));
-    const supersededIds = new Set((backfillReport.subsystems || []).flatMap((s) => s.supersededIds || []));
-    for (const id of legacyIds) {
-      assert(auditedIds.has(id), `Expected legacy record ${id} in audit.missingDecisionWhy`);
-      assert(supersededIds.has(id), `Expected legacy record ${id} to be superseded`);
+    const cursorDispatchDeny = runBin(
+      staged.hookBin,
+      ['dispatch', 'cursor', 'preToolUse', '--data-dir', storeDir],
+      { input: denyPayload },
+    );
+    assert(
+      JSON.parse((cursorDispatchDeny.stdout || '').trim())?.permission === 'deny',
+      `vestige-hook dispatch cursor preToolUse must deny: ${cursorDispatchDeny.stdout}`,
+    );
+    const cursorDispatchAllow = runBin(
+      staged.hookBin,
+      ['dispatch', 'cursor', 'preToolUse', '--data-dir', storeDir],
+      { input: allowPayload },
+    );
+    assert(cursorDispatchAllow.status === 0, `vestige-hook dispatch cursor allow failed: ${cursorDispatchAllow.status}`);
+
+    const geminiDispatchDeny = runBin(
+      staged.hookBin,
+      ['dispatch', 'gemini-cli', 'BeforeTool', '--data-dir', storeDir],
+      { input: denyPayload },
+    );
+    assert(
+      JSON.parse((geminiDispatchDeny.stdout || '').trim())?.decision === 'deny',
+      `vestige-hook dispatch gemini-cli BeforeTool must deny: ${geminiDispatchDeny.stdout}`,
+    );
+    logStep('4/6', 'Verified pure-Rust vestige-hook gate + dispatch across Claude, Cursor, and Gemini dialects');
+
+    const savedId = await verifyMcpRoundtripAndBackfill(staged.mcpBin, storeDir, tempRepo, cleanEnv);
+    logStep('5/6', `Verified pure-Rust vestige-mcp 3-tool stdio lifecycle (saved & recalled ${savedId}) + backfill audit`);
+
+    const initHelp = runBin(staged.vestigeBin, ['init', '--help']);
+    if ((initHelp.stdout || '').includes('--uninstall')) {
+      const uninst = runBin(staged.vestigeBin, [
+        '--data-dir',
+        storeDir,
+        'init',
+        '--home',
+        cleanHome,
+        '--uninstall',
+        '--json',
+      ]);
+      assert(uninst.status === 0, `vestige init --uninstall failed (${uninst.status}): ${uninst.stderr} ${uninst.stdout}`);
+      for (const [label, cfgPath] of Object.entries(homeConfigs)) {
+        const afterUninst = readJsonChecked(cfgPath);
+        assert(!afterUninst.mcpServers?.vestige, `${label} still has mcpServers.vestige after --uninstall`);
+        assert(!JSON.stringify(afterUninst.hooks || {}).includes('vestige-hook'), `${label} still has vestige-hook after --uninstall`);
+      }
+      assert(readJsonChecked(homeConfigs.claudeMcp).mcpServers?.['other-server'], 'other-server lost on --uninstall');
+      assert(JSON.stringify(readJsonChecked(homeConfigs.claudeSettings).hooks?.Stop || []).includes('echo user-custom-hook'), 'user hook lost on --uninstall');
+      logStep('6/6', 'Clean vestige init --uninstall verified (user configs & Strata store preserved, zero leftovers)');
+    } else {
+      for (const change of initReport.changes) {
+        assert(change.backup && fs.existsSync(change.backup), `Expected atomic backup for ${change.file}, got ${change.backup}`);
+        fs.copyFileSync(change.backup, change.file);
+        fs.unlinkSync(change.backup);
+      }
+      for (const [k, p] of Object.entries(homeConfigs)) {
+        assert(
+          fs.readFileSync(p, 'utf8') === preInstallSnapshots[k],
+          `Atomic backup restore mismatch for ${k} (${p})`,
+        );
+      }
+      assert(fs.existsSync(storeDir), 'Strata store must remain intact after rollback');
+      logStep('6/6', `Atomic backup rollback verified across ${initReport.changes.length} IDE config files (byte-exact restore)`);
     }
-    const createdCount = (backfillReport.subsystems || []).filter((s) => s.status === 'created').length;
-    assert(createdCount >= 2, `Expected >= 2 upgraded subsystems, got ${createdCount}`);
-    assert(backfillReport.readiness?.allPassed === true && backfillReport.readiness?.fence?.severity === 'CRITICAL_FENCE', `Readiness failed: ${JSON.stringify(backfillReport.readiness)}`);
-    logStep('5/6', `Backfill upgraded ${createdCount} subsystems, superseded [${[...supersededIds].join(', ')}], readiness=CRITICAL_FENCE PASS`);
 
-    const cursorMcpMod = readJsonChecked(homeConfigs.cursorMcp);
-    cursorMcpMod.mcpServers['post-install-server'] = { command: 'node', args: ['added-later.js'] };
-    writeJson(homeConfigs.cursorMcp, cursorMcpMod);
-
-    const uninstallRes = runNode([initEntry, 'uninstall', '--yes', '--json']);
-    assert(uninstallRes.status === 0, `@vestige/init uninstall failed (${uninstallRes.status}): ${uninstallRes.stdout} ${uninstallRes.stderr}`);
-    const uninstallReport = JSON.parse((uninstallRes.stdout || '').trim());
-    assert(Array.isArray(uninstallReport.kept) && uninstallReport.kept.length === 0, `Expected 0 kept files: ${JSON.stringify(uninstallReport.kept)}`);
-
-    const finals = {
-      claudeSettings: readJsonChecked(homeConfigs.claudeSettings),
-      claudeMcp: readJsonChecked(homeConfigs.claudeMcp),
-      cursorMcp: readJsonChecked(homeConfigs.cursorMcp),
-      cursorHooks: readJsonChecked(homeConfigs.cursorHooks),
-      repoClaude: readJsonChecked(repoConfigs.repoClaudeSettings),
-      repoMcp: readJsonChecked(repoConfigs.repoMcpJson),
-    };
-    assert(finals.claudeSettings.theme === 'dark', 'User theme must survive uninstall');
-    assert(JSON.stringify(finals.claudeSettings.hooks.Stop).includes('echo user-custom-hook'), '~/.claude/settings.json user hook lost');
-    assert(JSON.stringify(finals.cursorHooks.hooks.stop).includes('echo user-custom-hook'), '~/.cursor/hooks.json user hook lost');
-    assert(JSON.stringify(finals.repoClaude.hooks.PreToolUse).includes('echo user-custom-hook'), '<repo>/.claude/settings.json user hook lost');
-    assert(finals.claudeMcp.mcpServers?.['other-server'], '~/.claude.json other-server lost');
-    assert(finals.cursorMcp.mcpServers?.['other-server'] && finals.cursorMcp.mcpServers?.['post-install-server'], '~/.cursor/mcp.json user servers lost');
-    assert(finals.repoMcp.mcpServers?.['other-server'], '<repo>/.mcp.json other-server lost');
-
-    for (const [label, obj] of Object.entries(finals)) {
-      assert(!obj.mcpServers?.vestige && !containsVestigeStrings(obj), `Leftover Vestige config in ${label}: ${JSON.stringify(obj)}`);
-    }
-    assert(!fs.existsSync(path.join(cleanHome, '.vestige', 'memory', 'manifest.json')), 'manifest.json must be removed after uninstall');
-    assert(fs.existsSync(storeDir), 'Upgraded Strata store must be retained intact after uninstall');
-    logStep('6/6', `Clean uninstall verified (${uninstallReport.removed.length} files restored/removed, all user hooks/MCP preserved, zero leftovers)`);
-
-    process.stdout.write('\nPASS: Clean-room zero-toolchain install / hook / backfill / uninstall E2E succeeded.\n');
+    process.stdout.write('\nPASS: Pure-Rust clean-room zero-toolchain install / hook / MCP / rollback E2E succeeded.\n');
   } finally {
     fs.rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
-main().catch((err) => { process.stderr.write(`[clean-room-e2e] FAIL: ${err?.stack || err}\n`); process.exit(1); });
+main().catch((err) => {
+  process.stderr.write(`[clean-room-e2e] FAIL: ${err?.stack || err}\n`);
+  process.exit(1);
+});

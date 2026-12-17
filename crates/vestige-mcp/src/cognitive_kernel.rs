@@ -116,8 +116,16 @@ struct SynapticTagEntry {
 #[derive(Clone)]
 struct LabileRecord {
     file_path: String,
+    #[expect(dead_code, reason = "retained for diagnostic inspection of labile window sequence")]
     observed_at_seq: u64,
     alerted: bool,
+}
+
+#[derive(Clone)]
+struct WatchedAnchorEntry {
+    repo_root: Option<PathBuf>,
+    rel_path: String,
+    full_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -128,6 +136,16 @@ struct PersistedKernelRuntime {
     subagent_produced: HashMap<String, Vec<String>>,
     #[serde(default)]
     focusing_processes: HashMap<String, vestige_core::focusing::FocusingProcess>,
+    #[serde(default)]
+    conflict_holds: HashMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    untangled_pairs: BTreeSet<(String, String)>,
+    #[serde(default)]
+    slot_values: HashMap<String, String>,
+    #[serde(default)]
+    facet_crossings: HashMap<String, Vec<vestige_core::focusing::FacetCrossing>>,
+    #[serde(default)]
+    galperin_verifications: HashMap<String, BTreeSet<String>>,
 }
 
 struct KernelState {
@@ -136,8 +154,10 @@ struct KernelState {
     seq: u64,
     slots: ExclusiveSlotRegister,
     slot_provenance: HashMap<String, ProvenanceRecord>,
+    slot_values: HashMap<String, String>,
     anchor_watch: AnchorWatchRegistry,
-    watched_paths: HashMap<String, PathBuf>,
+    watched_paths: HashMap<String, WatchedAnchorEntry>,
+    pending_edit_drifts: Vec<StaleAnchorAlert>,
     labile_anchors: HashMap<String, LabileRecord>,
     pending_anchor_alerts: Vec<StaleAnchorAlert>,
     synaptic_tags: Vec<SynapticTagEntry>,
@@ -148,7 +168,10 @@ struct KernelState {
     due_intentions: Vec<(String, String)>,
     announced_due: HashSet<String>,
     conflict_holds: HashMap<String, BTreeSet<String>>,
+    untangled_pairs: BTreeSet<(String, String)>,
     focusing_processes: HashMap<String, vestige_core::focusing::FocusingProcess>,
+    facet_crossings: HashMap<String, Vec<vestige_core::focusing::FacetCrossing>>,
+    galperin_verifications: HashMap<String, BTreeSet<String>>,
 }
 
 impl Default for KernelState {
@@ -161,8 +184,10 @@ impl Default for KernelState {
             seq: 0,
             slots: ExclusiveSlotRegister::default(),
             slot_provenance: HashMap::new(),
+            slot_values: HashMap::new(),
             anchor_watch: AnchorWatchRegistry::default(),
             watched_paths: HashMap::new(),
+            pending_edit_drifts: Vec::new(),
             labile_anchors: HashMap::new(),
             pending_anchor_alerts: Vec::new(),
             synaptic_tags: Vec::new(),
@@ -173,13 +198,46 @@ impl Default for KernelState {
             due_intentions: Vec::new(),
             announced_due: HashSet::new(),
             conflict_holds: HashMap::new(),
+            untangled_pairs: BTreeSet::new(),
             focusing_processes: HashMap::new(),
+            facet_crossings: HashMap::new(),
+            galperin_verifications: HashMap::new(),
         }
     }
 }
 
 fn kernel_runtime_path(data_dir: &Path) -> PathBuf {
     data_dir.join("reflex").join("kernel-runtime.json")
+}
+
+fn canonical_pair(a: &str, b: &str) -> (String, String) {
+    if a <= b {
+        (a.to_string(), b.to_string())
+    } else {
+        (b.to_string(), a.to_string())
+    }
+}
+
+fn scoped_process_key(scope: &str, key: &str) -> String {
+    let sc = if scope.trim().is_empty() {
+        vestige_core::DEFAULT_MEMORY_SCOPE
+    } else {
+        scope.trim()
+    };
+    format!("{sc}::{key}")
+}
+
+fn unscope_process_key<'a>(scope: Option<&str>, stored_key: &'a str) -> Option<&'a str> {
+    match scope.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => stored_key
+            .split_once("::")
+            .and_then(|(k_sc, rest)| (k_sc == sc).then_some(rest)),
+        None => Some(
+            stored_key
+                .split_once("::")
+                .map_or(stored_key, |(_, rest)| rest),
+        ),
+    }
 }
 
 fn load_persisted_runtime_locked(data_dir: &Path, k: &mut KernelState) {
@@ -208,12 +266,21 @@ fn load_persisted_runtime_locked(data_dir: &Path, k: &mut KernelState) {
     for (agent, items) in snap.subagent_produced {
         k.subagent_produced.entry(agent).or_insert(items);
     }
-    for (key, proc) in snap.focusing_processes {
-        k.focusing_processes.entry(key).or_insert(proc);
+    k.focusing_processes = snap.focusing_processes;
+    k.conflict_holds = snap.conflict_holds;
+    k.untangled_pairs = snap.untangled_pairs;
+    for (slot_k, slot_v) in snap.slot_values {
+        k.slot_values.entry(slot_k).or_insert(slot_v);
+    }
+    for (fk, fvals) in snap.facet_crossings {
+        k.facet_crossings.entry(fk).or_insert(fvals);
+    }
+    for (gk, gset) in snap.galperin_verifications {
+        k.galperin_verifications.entry(gk).or_default().extend(gset);
     }
 }
 
-fn persist_runtime_locked(data_dir: &Path, k: &KernelState) {
+fn persist_runtime_locked(data_dir: &Path, k: &mut KernelState) {
     let dir = data_dir.join("reflex");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
@@ -222,6 +289,11 @@ fn persist_runtime_locked(data_dir: &Path, k: &KernelState) {
         passports: k.passports.clone(),
         subagent_produced: k.subagent_produced.clone(),
         focusing_processes: k.focusing_processes.clone(),
+        conflict_holds: k.conflict_holds.clone(),
+        untangled_pairs: k.untangled_pairs.clone(),
+        slot_values: k.slot_values.clone(),
+        facet_crossings: k.facet_crossings.clone(),
+        galperin_verifications: k.galperin_verifications.clone(),
     };
     let Ok(bytes) = serde_json::to_vec(&snap) else {
         return;
@@ -232,6 +304,7 @@ fn persist_runtime_locked(data_dir: &Path, k: &KernelState) {
         let _ = std::fs::write(&target, &bytes);
         let _ = std::fs::remove_file(&tmp);
     }
+    k.runtime_mtime = std::fs::metadata(&target).and_then(|m| m.modified()).ok();
 }
 
 fn kernel_registry() -> &'static Mutex<HashMap<PathBuf, KernelState>> {
@@ -271,7 +344,7 @@ fn has_episode_failure_tag(tags: &[String]) -> bool {
     tags.iter().any(|t| {
         matches!(
             t.as_str(),
-            "operator-stop" | "failure" | "bug" | "regression"
+            "reflex-failure" | "operator-stop" | "failure" | "bug" | "regression"
         )
     })
 }
@@ -354,20 +427,180 @@ fn edge_tension_partner<'a>(
     }
 }
 
-fn resolve_watch_file(raw_file: &str, base_dir: Option<&Path>) -> Option<(String, PathBuf)> {
+fn normalize_rel_watch_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    replaced.trim_start_matches("./").to_string()
+}
+
+fn watch_entry_key(repo_root: Option<&Path>, rel_path: &str) -> String {
+    let root_key = repo_root.map_or_else(String::new, |p| {
+        p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_string()
+    });
+    format!("{root_key}::{rel_path}")
+}
+
+fn resolve_watch_file(
+    raw_file: &str,
+    base_dir: Option<&Path>,
+) -> Option<(String, String, Option<PathBuf>, PathBuf)> {
     let clean = raw_file.split('#').next().unwrap_or(raw_file).trim();
     if clean.is_empty() {
         return None;
     }
-    let norm = clean.replace('\\', "/");
-    let full_path = if Path::new(clean).is_absolute() {
-        PathBuf::from(clean)
+    let rel_norm = normalize_rel_watch_path(clean);
+    if rel_norm.is_empty() {
+        return None;
+    }
+    let (repo_root, full_path) = if Path::new(clean).is_absolute() {
+        (None, PathBuf::from(clean))
     } else if let Some(base) = base_dir {
-        base.join(clean)
+        (Some(base.to_path_buf()), base.join(&rel_norm))
     } else {
-        PathBuf::from(clean)
+        (None, PathBuf::from(&rel_norm))
     };
-    Some((norm, full_path))
+    let key = watch_entry_key(repo_root.as_deref(), &rel_norm);
+    Some((key, rel_norm, repo_root, full_path))
+}
+
+fn paths_match_component_boundary(entry: &WatchedAnchorEntry, touched_raw: &str) -> bool {
+    let touched = normalize_rel_watch_path(touched_raw);
+    if touched.is_empty() {
+        return false;
+    }
+    if Path::new(&touched).is_absolute() {
+        let full_norm = entry
+            .full_path
+            .to_string_lossy()
+            .replace('\\', "/");
+        if full_norm == touched {
+            return true;
+        }
+        if let Some(root) = &entry.repo_root {
+            let root_norm = root
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_string();
+            if let Some(rest) = touched.strip_prefix(&root_norm)
+                && let Some(stripped) = rest.strip_prefix('/')
+            {
+                return stripped == entry.rel_path;
+            }
+        }
+        return false;
+    }
+    entry.rel_path == touched
+}
+
+#[derive(Debug, Clone)]
+struct TypedSlotDecl {
+    scope: String,
+    subj: String,
+    attr: String,
+    val: String,
+    binding: ChiralRoleBinding,
+}
+
+fn parse_one_typed_slot(raw: &str, default_scope: &str) -> Option<TypedSlotDecl> {
+    let trimmed = raw.trim();
+    let after_prefix = trimmed.strip_prefix("slot:")?;
+    if after_prefix.contains("==")
+        || after_prefix.contains("!=")
+        || after_prefix.contains("<=")
+        || after_prefix.contains(">=")
+        || after_prefix.contains("=>")
+    {
+        return None;
+    }
+    let (lhs_raw, rhs_raw) = after_prefix.split_once('=')?;
+    let lhs = lhs_raw.trim();
+    let val = rhs_raw.trim().trim_end_matches(['.', ';', ',']).trim().to_string();
+    if lhs.is_empty() || val.is_empty() || lhs.len() > 128 || val.len() > 160 {
+        return None;
+    }
+    let parts: Vec<&str> = lhs.split(':').map(str::trim).collect();
+    if parts.iter().any(|p| {
+        p.is_empty()
+            || !p
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+    }) {
+        return None;
+    }
+    let fallback_scope = if default_scope.trim().is_empty() {
+        vestige_core::DEFAULT_MEMORY_SCOPE
+    } else {
+        default_scope.trim()
+    };
+    let (scope, subj, attr) = match parts.as_slice() {
+        [s_part, a_part] => (
+            fallback_scope.to_string(),
+            s_part.to_ascii_lowercase(),
+            a_part.to_ascii_lowercase(),
+        ),
+        [sc_part, s_part, rest @ ..] if !rest.is_empty() => (
+            (*sc_part).to_string(),
+            s_part.to_ascii_lowercase(),
+            rest.join(":").to_ascii_lowercase(),
+        ),
+        _ => return None,
+    };
+    Some(TypedSlotDecl {
+        scope,
+        subj: subj.clone(),
+        attr: attr.clone(),
+        val: val.clone(),
+        binding: ChiralRoleBinding {
+            subject: subj,
+            predicate: format!("sets:{attr}"),
+            object: val,
+        },
+    })
+}
+
+fn extract_typed_slots(
+    content: &str,
+    tags: &[String],
+    default_scope: &str,
+) -> Vec<TypedSlotDecl> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for tag in tags {
+        if let Some(decl) = parse_one_typed_slot(tag, default_scope)
+            && seen.insert(format!("{}:{}:{}", decl.scope, decl.subj, decl.attr))
+        {
+            out.push(decl);
+        }
+    }
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with("slot:") {
+            continue;
+        }
+        if let Some(decl) = parse_one_typed_slot(line, default_scope)
+            && seen.insert(format!("{}:{}:{}", decl.scope, decl.subj, decl.attr))
+        {
+            out.push(decl);
+        }
+    }
+    out
+}
+
+fn node_scope_in_storage(storage: &Storage, node_id: &str) -> String {
+    crate::strata_memory::read_store(storage, |store| {
+        store
+            .node_map()
+            .get(node_id)
+            .map(|r| {
+                if r.scope.trim().is_empty() {
+                    vestige_core::DEFAULT_MEMORY_SCOPE.to_string()
+                } else {
+                    r.scope.clone()
+                }
+            })
+    })
+    .flatten()
+    .unwrap_or_else(|| vestige_core::DEFAULT_MEMORY_SCOPE.to_string())
 }
 
 fn hydrate_kernel_state_locked(storage: &Storage, k: &mut KernelState) {
@@ -408,40 +641,62 @@ fn hydrate_kernel_state_locked(storage: &Storage, k: &mut KernelState) {
         }
     }
 
+    // Prune any persisted conflict holds referencing retired or closed nodes.
+    k.conflict_holds.retain(|held_id, partners| {
+        partners.retain(|p| {
+            live_ids.contains(p)
+                && !closed_ids.contains(p)
+                && !k.untangled_pairs.contains(&canonical_pair(held_id, p))
+        });
+        live_ids.contains(held_id) && !closed_ids.contains(held_id) && !partners.is_empty()
+    });
+
     for node in &nodes {
         if retired.contains(&node.id) || closed_ids.contains(&node.id) {
             continue;
         }
+        let n_scope = node_scope_in_storage(storage, &node.id);
         let is_owner = is_owner_tagged(&node.tags);
         let voice = if is_owner {
             VoiceRole::Owner
         } else {
             VoiceRole::Agent
         };
-        for (subj, attr, _val, _binding) in extract_exclusive_slots(&node.content) {
-            if let Some(prev_id) = k.slots.current(&subj, &attr).map(str::to_string)
+        for decl in extract_typed_slots(&node.content, &node.tags, &n_scope) {
+            let reg_subj = format!("{}::{}", decl.scope, decl.subj);
+            let val_key = format!("{reg_subj}::{}", decl.attr);
+            if let Some(prev_id) = k.slots.current(&reg_subj, &decl.attr).map(str::to_string)
                 && prev_id != node.id
             {
+                if k.slot_values.get(&val_key).is_some_and(|pv| pv == &decl.val) {
+                    continue;
+                }
                 let prev_prov = k.slot_provenance.get(&prev_id).cloned().unwrap_or_else(|| {
-                    ProvenanceRecord::new(prev_id.clone(), "store", VoiceRole::Agent)
+                    ProvenanceRecord::new(prev_id.clone(), &decl.scope, VoiceRole::Agent)
                 });
                 if verify_supersession(&prev_prov, voice, is_owner).is_ok() {
-                    k.slots.assign(&subj, &attr, &node.id);
+                    k.slots.assign(&reg_subj, &decl.attr, &node.id);
+                    k.slot_values.insert(val_key, decl.val);
                     k.slot_provenance.insert(
                         node.id.clone(),
-                        ProvenanceRecord::new(node.id.clone(), "store", voice),
+                        ProvenanceRecord::new(node.id.clone(), &decl.scope, voice),
                     );
-                } else {
+                    k.conflict_holds.retain(|held_id, partners| {
+                        partners.remove(&prev_id);
+                        held_id != &prev_id && !partners.is_empty()
+                    });
+                } else if !k.untangled_pairs.contains(&canonical_pair(&node.id, &prev_id)) {
                     k.conflict_holds
                         .entry(node.id.clone())
                         .or_default()
                         .insert(prev_id);
                 }
             } else {
-                k.slots.assign(&subj, &attr, &node.id);
+                k.slots.assign(&reg_subj, &decl.attr, &node.id);
+                k.slot_values.insert(val_key, decl.val);
                 k.slot_provenance.insert(
                     node.id.clone(),
-                    ProvenanceRecord::new(node.id.clone(), "store", voice),
+                    ProvenanceRecord::new(node.id.clone(), &decl.scope, voice),
                 );
             }
         }
@@ -449,6 +704,7 @@ fn hydrate_kernel_state_locked(storage: &Storage, k: &mut KernelState) {
             if let Some(partner) = edge_tension_partner(&node.id, e, &non_tangle_ids)
                 && live_ids.contains(partner)
                 && !closed_ids.contains(partner)
+                && !k.untangled_pairs.contains(&canonical_pair(&node.id, partner))
             {
                 k.conflict_holds
                     .entry(node.id.clone())
@@ -461,24 +717,33 @@ fn hydrate_kernel_state_locked(storage: &Storage, k: &mut KernelState) {
                 && !partner.is_empty()
                 && live_ids.contains(partner)
                 && !closed_ids.contains(partner)
+                && !k.untangled_pairs.contains(&canonical_pair(&node.id, partner))
             {
                 k.conflict_holds
                     .entry(node.id.clone())
                     .or_default()
                     .insert(partner.to_string());
             } else if let Some(raw_file) = tag.strip_prefix("file:")
-                && let Some((norm, full_path)) = resolve_watch_file(raw_file, base_dir.as_deref())
-                && !k.watched_paths.contains_key(&norm)
+                && let Some((wkey, rel_norm, repo_root, full_path)) =
+                    resolve_watch_file(raw_file, base_dir.as_deref())
+                && !k.watched_paths.contains_key(&wkey)
                 && let Ok(bytes) = std::fs::read(&full_path)
             {
-                k.anchor_watch.watch(&node.id, norm.clone(), &bytes);
-                k.watched_paths.insert(norm, full_path);
+                k.anchor_watch.watch(&node.id, wkey.clone(), &bytes);
+                k.watched_paths.insert(
+                    wkey,
+                    WatchedAnchorEntry {
+                        repo_root,
+                        rel_path: rel_norm,
+                        full_path,
+                    },
+                );
             }
         }
     }
 }
 
-/// Immediately evict a suppressed node from active conflict holds, exclusive slots,
+/// Immediately evict a suppressed or closed node from active conflict holds, exclusive slots,
 /// labile anchors, and active Focusing processes so `[FOCUSING-TANGLE]` never deadlocks.
 pub fn on_node_suppressed(storage: &Storage, suppressed_id: &str) {
     let trimmed = suppressed_id.trim();
@@ -491,6 +756,7 @@ pub fn on_node_suppressed(storage: &Storage, suppressed_id: &str) {
             held_id != trimmed && !partners.is_empty()
         });
         k.labile_anchors.remove(trimmed);
+        k.pending_edit_drifts.retain(|a| a.decision_id != trimmed);
         k.pending_anchor_alerts.retain(|a| a.decision_id != trimmed);
         k.focusing_processes.retain(|_, proc| {
             proc.referent.referent_handle != trimmed
@@ -501,27 +767,37 @@ pub fn on_node_suppressed(storage: &Storage, suppressed_id: &str) {
         });
         k.slots = ExclusiveSlotRegister::default();
         k.slot_provenance.clear();
+        k.slot_values.clear();
         k.hydrated = false;
         hydrate_kernel_state_locked(storage, k);
     });
 }
 
-fn collect_active_conflict_holds(
+fn collect_active_conflict_holds_scoped(
     storage: &Storage,
     retired: &BTreeSet<String>,
+    scope_filter: Option<&str>,
 ) -> Vec<(String, String)> {
-    let mut pairs: BTreeSet<(String, String)> = with_kernel(storage, true, false, |_, k| {
-        k.conflict_holds
-            .iter()
-            .flat_map(|(held_id, partners)| {
-                partners
-                    .iter()
-                    .map(move |partner_id| (held_id.clone(), partner_id.clone()))
-            })
-            .collect()
-    });
+    type PairSet = BTreeSet<(String, String)>;
+    let (mut pairs, untangled): (PairSet, PairSet) =
+        with_kernel(storage, true, false, |_, k| {
+            let p = k
+                .conflict_holds
+                .iter()
+                .flat_map(|(held_id, partners)| {
+                    partners
+                        .iter()
+                        .map(move |partner_id| (held_id.clone(), partner_id.clone()))
+                })
+                .collect();
+            (p, k.untangled_pairs.clone())
+        });
 
-    if let Ok(nodes) = storage.get_all_nodes(i32::MAX, 0) {
+    let nodes_res = match scope_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => storage.get_all_nodes_in_scope(sc, i32::MAX, 0),
+        None => storage.get_all_nodes(i32::MAX, 0),
+    };
+    if let Ok(nodes) = nodes_res {
         let edge_index = build_edge_index(storage.get_all_connections().unwrap_or_default());
         let non_tangle_ids: HashSet<String> = nodes
             .iter()
@@ -535,6 +811,7 @@ fn collect_active_conflict_holds(
             for e in edges_of(&edge_index, &node.id) {
                 if let Some(partner) = edge_tension_partner(&node.id, e, &non_tangle_ids)
                     && !retired.contains(partner)
+                    && !untangled.contains(&canonical_pair(&node.id, partner))
                 {
                     pairs.insert((node.id.clone(), partner.to_string()));
                 }
@@ -543,6 +820,7 @@ fn collect_active_conflict_holds(
                 if let Some(partner) = tag.strip_prefix("conflict:")
                     && !partner.is_empty()
                     && !retired.contains(partner)
+                    && !untangled.contains(&canonical_pair(&node.id, partner))
                 {
                     pairs.insert((node.id.clone(), partner.to_string()));
                 }
@@ -550,8 +828,15 @@ fn collect_active_conflict_holds(
         }
     }
 
+    let in_requested_scope = |id: &str| -> bool {
+        match scope_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sc) => storage.node_is_in_scope(id, sc).unwrap_or(false),
+            None => true,
+        }
+    };
     let is_pole_live = |id: &str| {
         !retired.contains(id)
+            && in_requested_scope(id)
             && storage.get_node(id).ok().flatten().is_some()
             && !is_node_closed(
                 id,
@@ -560,8 +845,19 @@ fn collect_active_conflict_holds(
     };
     pairs
         .into_iter()
-        .filter(|(held_id, partner_id)| is_pole_live(held_id) && is_pole_live(partner_id))
+        .filter(|(held_id, partner_id)| {
+            !untangled.contains(&canonical_pair(held_id, partner_id))
+                && is_pole_live(held_id)
+                && is_pole_live(partner_id)
+        })
         .collect()
+}
+
+fn collect_active_conflict_holds(
+    storage: &Storage,
+    retired: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    collect_active_conflict_holds_scoped(storage, retired, None)
 }
 
 fn store_root_secret(storage: &Storage) -> [u8; 32] {
@@ -579,102 +875,13 @@ pub fn labile_memory_ids(storage: &Storage) -> HashSet<String> {
         .map_or_default(|k| k.labile_anchors.keys().cloned().collect())
 }
 
-/// Extract canonical `(subject, slot_key, value)` + `ChiralRoleBinding` from a memory text
-/// deterministically (zero LLM, pure structural patterns).
+/// Extract canonical `(subject, slot_key, value)` + `ChiralRoleBinding` from explicit typed
+/// `slot:[<scope>:]<subject>:<attr>=<value>` lines only (never prose `=`, `" is now "`, or `" changed from "`).
 pub fn extract_exclusive_slots(content: &str) -> Vec<(String, String, String, ChiralRoleBinding)> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.len() > 280 {
-            continue;
-        }
-        if let Some((lhs, rhs)) = line.split_once('=').or_else(|| line.split_once(" is now ")) {
-            let lhs_clean = lhs
-                .trim()
-                .trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '-')
-                .to_ascii_lowercase();
-            let rhs_clean = rhs.trim().trim_end_matches(['.', ';', ',']).to_string();
-            if !lhs_clean.is_empty()
-                && lhs_clean.len() <= 64
-                && lhs_clean.split_whitespace().count() <= 3
-                && !rhs_clean.is_empty()
-                && rhs_clean.len() <= 120
-            {
-                let (subj, attr) = if let Some((s, a)) = lhs_clean.split_once('.') {
-                    (s.to_string(), a.to_string())
-                } else {
-                    let parts: Vec<&str> = lhs_clean.split_whitespace().collect();
-                    if let [first, rest @ ..] = parts.as_slice()
-                        && !rest.is_empty()
-                    {
-                        ((*first).to_string(), rest.join("_"))
-                    } else {
-                        ("config".to_string(), lhs_clean.clone())
-                    }
-                };
-                if seen.insert(format!("{subj}:{attr}")) {
-                    out.push((
-                        subj.clone(),
-                        attr.clone(),
-                        rhs_clean.clone(),
-                        ChiralRoleBinding {
-                            subject: subj,
-                            predicate: format!("sets:{attr}"),
-                            object: rhs_clean,
-                        },
-                    ));
-                }
-            }
-        }
-        let low = line.to_ascii_lowercase();
-        for verb in [" moved from ", " changed from ", " switched from "] {
-            let Some(pos) = low.find(verb) else {
-                continue;
-            };
-            let (Some(subj_raw), Some(tail)) =
-                (line.get(..pos).map(str::trim), line.get(pos + verb.len()..))
-            else {
-                continue;
-            };
-            let Some(new_val) = tail
-                .to_ascii_lowercase()
-                .find(" to ")
-                .and_then(|to_pos| tail.get(to_pos + 4..))
-                .map(|s| s.trim().trim_end_matches(['.', ';', ',']).to_string())
-            else {
-                continue;
-            };
-            let words: Vec<&str> = subj_raw
-                .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                .filter(|w| w.len() >= 2)
-                .collect();
-            if let [first, rest @ ..] = words.as_slice()
-                && !new_val.is_empty()
-            {
-                let subj = first.to_ascii_lowercase();
-                let attr = if rest.is_empty() {
-                    "value".to_string()
-                } else {
-                    rest.join("_").to_ascii_lowercase()
-                };
-                if seen.insert(format!("{subj}:{attr}")) {
-                    out.push((
-                        subj.clone(),
-                        attr.clone(),
-                        new_val.clone(),
-                        ChiralRoleBinding {
-                            subject: subj,
-                            predicate: format!("transitioned:{attr}"),
-                            object: new_val,
-                        },
-                    ));
-                }
-            }
-        }
-    }
-    out
+    extract_typed_slots(content, &[], vestige_core::DEFAULT_MEMORY_SCOPE)
+        .into_iter()
+        .map(|d| (d.subj, d.attr, d.val, d.binding))
+        .collect()
 }
 
 /// Structured write-time request passed to [`compile_ingest_write`].
@@ -702,6 +909,13 @@ pub fn compile_ingest_write(
         repo_path,
         files,
     } = *req;
+    let eff_scope = if scope.trim().is_empty() {
+        vestige_core::DEFAULT_MEMORY_SCOPE
+    } else {
+        scope.trim()
+    };
+    let repo_key = repo_path.map_or_default(|p| p.trim().replace('\\', "/"));
+
     let report = with_kernel(storage, true, false, |dir, k| {
         k.seq += 1;
         let is_owner = is_owner_tagged(tags);
@@ -719,33 +933,56 @@ pub fn compile_ingest_write(
         let mut carried_forward = Vec::new();
         let mut runtime_dirty = false;
 
-        for (subj, attr, val, binding) in extract_exclusive_slots(content) {
-            let slot_label = format!("slot:{subj}:{attr}");
+        for decl in extract_typed_slots(content, tags, eff_scope) {
+            let slot_scope = &decl.scope;
+            let subj = &decl.subj;
+            let attr = &decl.attr;
+            let val = &decl.val;
+            let reg_subj = if repo_key.is_empty() {
+                format!("{slot_scope}::{subj}")
+            } else {
+                format!("{slot_scope}::{repo_key}::{subj}")
+            };
+            let val_key = format!("{reg_subj}::{attr}");
+            let slot_label = format!("slot:{slot_scope}:{subj}:{attr}");
+            let proc_storage_key = scoped_process_key(slot_scope, &slot_label);
+
             extracted_slots.push(slot_label.clone());
             chiral_bindings.push(format!(
                 "{} --[{}]--> {}",
-                binding.subject, binding.predicate, binding.object
+                decl.binding.subject, decl.binding.predicate, decl.binding.object
             ));
 
-            if let Some(prev_id) = k.slots.current(&subj, &attr).map(str::to_string)
+            if let Some(prev_id) = k.slots.current(&reg_subj, attr).map(str::to_string)
                 && prev_id != node_id
             {
+                // Short-circuit idempotent same-value writes without firing HoldConflict or superseding.
+                if k.slot_values.get(&val_key).is_some_and(|pv| pv == val) {
+                    continue;
+                }
                 let prev_prov = k.slot_provenance.get(&prev_id).cloned().unwrap_or_else(|| {
-                    ProvenanceRecord::new(prev_id.clone(), "store", VoiceRole::Agent)
+                    ProvenanceRecord::new(prev_id.clone(), slot_scope, VoiceRole::Agent)
                 });
                 match verify_supersession(&prev_prov, voice, is_owner) {
                     Ok(()) => {
-                        k.slots.assign(&subj, &attr, node_id);
+                        k.slots.assign(&reg_subj, attr, node_id);
+                        k.slot_values.insert(val_key, val.clone());
                         k.slot_provenance.insert(
                             node_id.to_string(),
-                            ProvenanceRecord::new(node_id, scope, voice),
+                            ProvenanceRecord::new(node_id, slot_scope, voice),
                         );
+                        k.labile_anchors.remove(&prev_id);
+                        k.pending_edit_drifts.retain(|a| a.decision_id != prev_id);
                         k.conflict_holds.retain(|held_id, partners| {
                             partners.remove(&prev_id);
                             partners.remove(node_id);
                             held_id != &prev_id && held_id != node_id && !partners.is_empty()
                         });
-                        if let Some(mut proc) = k.focusing_processes.remove(&slot_label) {
+                        if let Some(mut proc) = k
+                            .focusing_processes
+                            .remove(&proc_storage_key)
+                            .or_else(|| k.focusing_processes.remove(&slot_label))
+                        {
                             if proc.active_handle.is_some() {
                                 proc.reject_active_handle(format!(
                                     "Superseded by authorized {voice:?} write {node_id} on {slot_label}"
@@ -783,12 +1020,18 @@ pub fn compile_ingest_write(
                             ) {
                                 carried_forward.push(outcome);
                             }
-                            runtime_dirty = true;
                         }
+                        runtime_dirty = true;
                         if storage
                             .save_connection(&make_edge(node_id, &prev_id, "supersedes", 1.0))
                             .is_ok()
                         {
+                            let _ = storage.save_connection(&make_edge(
+                                node_id,
+                                &prev_id,
+                                "derived_from",
+                                0.95,
+                            ));
                             auto_superseded_ids.push(prev_id);
                         }
                     }
@@ -798,12 +1041,15 @@ pub fn compile_ingest_write(
                             (node_id.to_string(), false),
                         ]);
                         if matches!(admit, Some(PacketAdmission::HoldConflict { .. })) {
+                            k.untangled_pairs.remove(&canonical_pair(node_id, &prev_id));
                             k.conflict_holds
                                 .entry(node_id.to_string())
                                 .or_default()
                                 .insert(prev_id.clone());
-                            let mut proc =
-                                k.focusing_processes.remove(&slot_label).unwrap_or_else(|| {
+                            let mut proc = k
+                                .focusing_processes
+                                .remove(&proc_storage_key)
+                                .unwrap_or_else(|| {
                                     let space_report = vestige_core::focusing::clear_a_space(
                                         &[vestige_core::focusing::SpaceCandidate {
                                             handle: node_id.to_string(),
@@ -849,18 +1095,23 @@ pub fn compile_ingest_write(
                                 supports: true,
                                 reconciled: true,
                             };
-                            facet_crossings.push(vestige_core::focusing::cross_facets(
+                            let crossing = vestige_core::focusing::cross_facets(
                                 &challenger_facet,
                                 &incumbent_facet,
                                 format!("Exclusive slot collision on {slot_label}"),
                                 format!(
                                     "Requires Owner scoping or supersession across {node_id} and {prev_id}"
                                 ),
-                            ));
+                            );
+                            k.facet_crossings
+                                .entry(proc_storage_key.clone())
+                                .or_default()
+                                .push(crossing.clone());
+                            facet_crossings.push(crossing);
                             proc.attach_facet(incumbent_facet);
                             proc.attach_facet(challenger_facet);
                             let _ = proc.check_resonance();
-                            k.focusing_processes.insert(slot_label.clone(), proc);
+                            k.focusing_processes.insert(proc_storage_key, proc);
                             runtime_dirty = true;
 
                             conflict_holds.push(format!("{slot_label}:{prev_id}({reason})"));
@@ -870,11 +1121,13 @@ pub fn compile_ingest_write(
                     }
                 }
             } else {
-                k.slots.assign(&subj, &attr, node_id);
+                k.slots.assign(&reg_subj, attr, node_id);
+                k.slot_values.insert(val_key, val.clone());
                 k.slot_provenance.insert(
                     node_id.to_string(),
-                    ProvenanceRecord::new(node_id, scope, voice),
+                    ProvenanceRecord::new(node_id, slot_scope, voice),
                 );
+                runtime_dirty = true;
             }
         }
 
@@ -888,17 +1141,27 @@ pub fn compile_ingest_write(
             .map(String::as_str)
             .chain(tags.iter().filter_map(|t| t.strip_prefix("file:")))
         {
-            let Some((norm, full_path)) = resolve_watch_file(raw_file, base_dir.as_deref()) else {
+            let Some((wkey, rel_norm, repo_root, full_path)) =
+                resolve_watch_file(raw_file, base_dir.as_deref())
+            else {
                 continue;
             };
-            if seen_anchors.insert(norm.clone())
+            if seen_anchors.insert(wkey.clone())
                 && let Ok(bytes) = std::fs::read(&full_path)
             {
-                k.anchor_watch.watch(node_id, norm.clone(), &bytes);
-                k.watched_paths.insert(norm.clone(), full_path);
+                k.anchor_watch.watch(node_id, wkey.clone(), &bytes);
+                k.watched_paths.insert(
+                    wkey,
+                    WatchedAnchorEntry {
+                        repo_root,
+                        rel_path: rel_norm.clone(),
+                        full_path,
+                    },
+                );
                 k.labile_anchors.remove(node_id);
+                k.pending_edit_drifts.retain(|a| a.decision_id != node_id);
                 k.pending_anchor_alerts.retain(|a| a.decision_id != node_id);
-                anchored_files.push(norm);
+                anchored_files.push(rel_norm);
             }
         }
 
@@ -919,7 +1182,7 @@ pub fn compile_ingest_write(
                 .synaptic_tags
                 .iter()
                 .rev()
-                .filter(|e| e.scope == scope && e.id != node_id)
+                .filter(|e| e.scope == eff_scope && e.id != node_id)
                 .map(|e| e.id.clone())
                 .take(SYNAPTIC_MAX_CAPTURES)
                 .collect();
@@ -934,7 +1197,7 @@ pub fn compile_ingest_write(
         }
         k.synaptic_tags.push(SynapticTagEntry {
             id: node_id.to_string(),
-            scope: scope.to_string(),
+            scope: eff_scope.to_string(),
             ts: now,
         });
         if k.synaptic_tags.len() > 256 {
@@ -964,37 +1227,52 @@ pub fn compile_ingest_write(
     report
 }
 
-/// Autonomous Anchor Watch (`#524`) + Reconsolidation Gate (`#558`).
-pub fn sweep_anchor_watch(storage: &Storage, touched_file: Option<&str>) -> Vec<StaleAnchorAlert> {
+fn sweep_anchor_watch_internal(
+    storage: &Storage,
+    touched_file: Option<&str>,
+    failure_after_recall: bool,
+) -> Vec<StaleAnchorAlert> {
     let fresh_alerts = with_kernel(storage, true, false, |_, k| {
         k.seq += 1;
         let seq_now = k.seq;
-        let targets: Vec<(String, PathBuf)> = match touched_file {
-            Some(f) if !f.trim().is_empty() => {
-                let norm = f.replace('\\', "/");
-                k.watched_paths
-                    .iter()
-                    .filter(|(k_path, full)| {
-                        *k_path == &norm
-                            || norm.ends_with(k_path.as_str())
-                            || full.to_string_lossy().replace('\\', "/").ends_with(&norm)
-                    })
-                    .map(|(k_path, full)| (k_path.clone(), full.clone()))
-                    .collect()
-            }
+        let targets: Vec<(String, String, PathBuf)> = match touched_file {
+            Some(f) if !f.trim().is_empty() => k
+                .watched_paths
+                .iter()
+                .filter(|(_, entry)| paths_match_component_boundary(entry, f))
+                .map(|(wkey, entry)| {
+                    (wkey.clone(), entry.rel_path.clone(), entry.full_path.clone())
+                })
+                .collect(),
             _ => k
                 .watched_paths
                 .iter()
-                .map(|(k_path, full)| (k_path.clone(), full.clone()))
+                .map(|(wkey, entry)| {
+                    (wkey.clone(), entry.rel_path.clone(), entry.full_path.clone())
+                })
                 .collect(),
         };
 
         let mut fresh = Vec::new();
-        for (norm, full_path) in targets {
+        for (wkey, rel_path, full_path) in targets {
             let Ok(bytes) = std::fs::read(&full_path) else {
                 continue;
             };
-            for alert in k.anchor_watch.on_file_changed(&norm, &bytes) {
+            for mut alert in k.anchor_watch.on_file_changed(&wkey, &bytes) {
+                alert.file_path.clone_from(&rel_path);
+                let recon_gate = ReconsolidationGate {
+                    recalled_at_seq: Some(seq_now),
+                    failure_after_recall,
+                    window_seqs: 64,
+                };
+                if !recon_gate.may_reconsolidate(seq_now) {
+                    if !k.pending_edit_drifts.iter().any(|p| {
+                        p.decision_id == alert.decision_id && p.file_path == alert.file_path
+                    }) {
+                        k.pending_edit_drifts.push(alert);
+                    }
+                    continue;
+                }
                 let entry = k
                     .labile_anchors
                     .entry(alert.decision_id.clone())
@@ -1003,12 +1281,7 @@ pub fn sweep_anchor_watch(storage: &Storage, touched_file: Option<&str>) -> Vec<
                         observed_at_seq: seq_now,
                         alerted: false,
                     });
-                let recon_gate = ReconsolidationGate {
-                    recalled_at_seq: Some(entry.observed_at_seq),
-                    failure_after_recall: true,
-                    window_seqs: 64,
-                };
-                if !entry.alerted && recon_gate.may_reconsolidate(seq_now) {
+                if !entry.alerted {
                     entry.alerted = true;
                     if !k.pending_anchor_alerts.iter().any(|p| {
                         p.decision_id == alert.decision_id && p.file_path == alert.file_path
@@ -1028,9 +1301,50 @@ pub fn sweep_anchor_watch(storage: &Storage, touched_file: Option<&str>) -> Vec<
     fresh_alerts
 }
 
-/// Format fresh Anchor Watch drift alerts as concise Reflex ledger notices.
+/// Autonomous Anchor Watch (`#524`) + Reconsolidation Gate (`#558`) on in-turn file edits:
+/// sets `failure_after_recall: false` so editing a watched file never immediately marks its memory
+/// Labile unless a subsequent command/test failure occurs (`FP-50`).
+pub fn sweep_anchor_watch(storage: &Storage, touched_file: Option<&str>) -> Vec<StaleAnchorAlert> {
+    sweep_anchor_watch_internal(storage, touched_file, false)
+}
+
+/// Promote any pending edited watched-file anchors to `Labile` after a real post-edit command/test failure.
+pub fn note_post_edit_failure_for_anchors(storage: &Storage) -> Vec<StaleAnchorAlert> {
+    let promoted = with_kernel(storage, false, false, |_, k| {
+        k.seq += 1;
+        let seq_now = k.seq;
+        let pending = std::mem::take(&mut k.pending_edit_drifts);
+        let mut out = Vec::new();
+        for alert in pending {
+            let entry = k
+                .labile_anchors
+                .entry(alert.decision_id.clone())
+                .or_insert_with(|| LabileRecord {
+                    file_path: alert.file_path.clone(),
+                    observed_at_seq: seq_now,
+                    alerted: false,
+                });
+            if !entry.alerted {
+                entry.alerted = true;
+                if !k.pending_anchor_alerts.iter().any(|p| {
+                    p.decision_id == alert.decision_id && p.file_path == alert.file_path
+                }) {
+                    k.pending_anchor_alerts.push(alert.clone());
+                }
+                out.push(alert);
+            }
+        }
+        out
+    });
+    for alert in &promoted {
+        crate::circuit_index::mark_zset_delta(storage, &alert.decision_id, -1);
+    }
+    promoted
+}
+
+/// Format fresh out-of-band Anchor Watch disk drift alerts as concise Reflex ledger notices.
 pub fn anchor_watch_lines(storage: &Storage, touched_file: Option<&str>) -> Vec<String> {
-    let _ = sweep_anchor_watch(storage, touched_file);
+    let _ = sweep_anchor_watch_internal(storage, touched_file, true);
     let mut reg = kernel_registry()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -1088,22 +1402,28 @@ pub fn issue_subagent_passport(
     if !ns.is_empty() {
         passport = passport.attenuate(Caveat::AllowNamespacePrefix(ns.to_string()));
     }
-    let role_low = [
-        "role",
-        "subagent_type",
-        "agent_type",
-        "subagentType",
-        "description",
-    ]
-    .into_iter()
-    .find_map(|k| tool_input.get(k).and_then(Value::as_str))
-    .unwrap_or("")
-    .to_ascii_lowercase();
-    if matches!(tool_input.get("read_only"), Some(Value::Bool(true)))
-        || matches!(role_low.as_str(), "explore" | "plan")
-        || ["research", "read-only", "readonly", "auditor", "examiner"]
-            .iter()
-            .any(|kw| role_low.contains(kw))
+    let role_low = ["role", "subagent_type", "agent_type", "subagentType"]
+        .into_iter()
+        .find_map(|k| tool_input.get(k).and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let explicit_readonly_bool = matches!(
+        tool_input.get("read_only").or_else(|| tool_input.get("readonly")),
+        Some(Value::Bool(true))
+    );
+    if explicit_readonly_bool
+        || matches!(
+            role_low.as_str(),
+            "explore"
+                | "plan"
+                | "research"
+                | "researcher"
+                | "read-only"
+                | "readonly"
+                | "auditor"
+                | "examiner"
+        )
     {
         passport = passport.attenuate(Caveat::ReadOnly);
     }
@@ -1440,7 +1760,8 @@ pub fn simulate_edit_blast_radius(
     let mut historical_failures = Vec::new();
     let (mut ef, mut ep, mut nf) = (0u64, 0u64, 0u64);
 
-    let mut eval_node = |id: &String, tags: &[String], node_type: &str, content: &str| {
+    let has_dir_sep = norm.contains('/');
+    let mut eval_node = |id: &String, tags: &[String], _node_type: &str, _content: &str| {
         if retired.contains(id) {
             return;
         }
@@ -1452,10 +1773,10 @@ pub fn simulate_edit_blast_radius(
             };
             t_norm == file_tag
                 || t_norm.ends_with(&suffix_norm)
-                || (specific_leaf && t_norm.ends_with(&suffix_leaf))
-        }) || (specific_leaf && content.contains(leaf));
+                || (!has_dir_sep && specific_leaf && t_norm.ends_with(&suffix_leaf))
+        });
 
-        let is_failure = has_episode_failure_tag(tags) || node_type == "event";
+        let is_failure = has_episode_failure_tag(tags);
         if touches_file {
             if is_failure {
                 ef += 1;
@@ -1497,7 +1818,7 @@ pub fn simulate_edit_blast_radius(
         .take(4)
         .collect();
 
-    anchored_memories.truncate(6);
+    anchored_memories.truncate(32);
     historical_failures.truncate(4);
     labile_drifted_memories.truncate(4);
 
@@ -1642,23 +1963,69 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
             })
         });
 
-    match verify_post_generation(draft_answer, premises_covered, &overruled) {
-        ReflexPostVerdict::Valid => {}
-        ReflexPostVerdict::OverruledCitationRejected(id) => {
-            reasons.push(format!(
-                "Output Operator blocked: cited overruled/labile memory {id} as active truth."
-            ));
+    let contains_token_bounded = |haystack: &str, needle: &str| -> bool {
+        if needle.is_empty() {
+            return false;
         }
-        ReflexPostVerdict::FalseAbstentionRejected => {
-            let sample: Vec<String> = held_ids.iter().take(4).cloned().collect();
-            reasons.push(format!(
-                "Output Operator blocked: false abstention while grounded memories [{}] are already held in context.",
-                sample.join(", ")
-            ));
+        let is_handle_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+        let h_bytes = haystack.as_bytes();
+        let n_len = needle.len();
+        for (idx, _) in haystack.match_indices(needle) {
+            let left_ok = idx == 0 || !h_bytes.get(idx - 1).copied().is_some_and(is_handle_byte);
+            let right_ok = !h_bytes
+                .get(idx + n_len)
+                .copied()
+                .is_some_and(is_handle_byte);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        false
+    };
+
+    let _ = premises_covered;
+    match verify_post_generation(draft_answer, false, &overruled) {
+        ReflexPostVerdict::Valid | ReflexPostVerdict::FalseAbstentionRejected => {}
+        ReflexPostVerdict::OverruledCitationRejected(id) => {
+            if contains_token_bounded(draft_answer, &id) {
+                reasons.push(format!(
+                    "Output Operator blocked: cited overruled/labile memory {id} as active truth."
+                ));
+            }
         }
     }
 
     let low = draft_answer.to_ascii_lowercase();
+    let has_affirmative_pass_claim = |text: &str, phrase: &str| -> bool {
+        for (pos, _) in text.match_indices(phrase) {
+            let window_start = text.floor_char_boundary(pos.saturating_sub(36));
+            let prefix = text.get(window_start..pos).unwrap_or("");
+            let clause = prefix
+                .rsplit(['.', '!', '?', ';', '\n'])
+                .next()
+                .unwrap_or(prefix);
+            let negated = [
+                "not ",
+                "n't ",
+                "no ",
+                "never ",
+                "without ",
+                "whether ",
+                "if ",
+                "check ",
+                "checked ",
+                "verify ",
+                "until ",
+                "before ",
+            ]
+            .iter()
+            .any(|neg| clause.contains(neg));
+            if !negated {
+                return true;
+            }
+        }
+        false
+    };
     let claims_verified_pass = [
         "all tests pass",
         "tests passed",
@@ -1668,7 +2035,7 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         "verified passing",
     ]
     .iter()
-    .any(|p| low.contains(p));
+    .any(|p| has_affirmative_pass_claim(&low, p));
     if !edited_files.is_empty()
         && claims_verified_pass
         && passed_gates.is_empty()
@@ -1826,7 +2193,7 @@ pub fn induce_standing_laws(
 
         let mut saved_proposal_id = None;
         let mut crystallized_rules_count = 0usize;
-        let synthesized_rule = synthesize_galperin_standing_rule(&closure);
+        let synthesized_rule = synthesize_galperin_standing_rule(storage, &closure, witnesses);
         if persist_proposals {
             if let Some(existing) = nodes
                 .iter()
@@ -1909,36 +2276,44 @@ pub fn induce_standing_laws(
     Ok(proposals)
 }
 
-fn synthesize_galperin_standing_rule(closure: &[String]) -> Option<String> {
+fn synthesize_galperin_standing_rule(
+    storage: &Storage,
+    closure: &[String],
+    witnesses: &[String],
+) -> Option<String> {
     use vestige_core::cognitive::v11_activity::{GalperinObaCard, ObaStage};
+    const GALPERIN_PROMOTE_THRESHOLD: u32 = 3;
+
+    let distinct_verifications = |rule_key: &str| -> usize {
+        with_kernel(storage, false, true, |_, k| {
+            let entry = k
+                .galperin_verifications
+                .entry(rule_key.to_string())
+                .or_default();
+            for wid in witnesses {
+                entry.insert(wid.clone());
+            }
+            entry.len()
+        })
+    };
+
     for attr in closure {
         if let Some(tok) = attr.strip_prefix("forbid:")
             && !tok.trim().is_empty()
         {
-            let mut card = GalperinObaCard::new(format!("forbid:{}", tok.trim()), 1);
-            if card.record_verification(true) == ObaStage::AbbreviatedO1Rule {
+            let key = format!("forbid:{}", tok.trim());
+            let verified_count = distinct_verifications(&key);
+            let mut card = GalperinObaCard::new(key, GALPERIN_PROMOTE_THRESHOLD);
+            let mut stage = card.stage;
+            for _ in 0..verified_count {
+                stage = card.record_verification(true);
+            }
+            if stage == ObaStage::AbbreviatedO1Rule {
                 return Some(format!("RULE: never use {}", tok.trim()));
             }
         }
     }
-    let has_edit_scope = closure.iter().any(|a| {
-        a.starts_with("file:")
-            || matches!(
-                a.as_str(),
-                "tool:edit"
-                    | "tool:edit_file"
-                    | "tool:write"
-                    | "tool:write_file"
-                    | "tool:multi_edit"
-                    | "tool:apply_patch"
-            )
-    });
-    if !has_edit_scope {
-        return None;
-    }
-    let mut card = GalperinObaCard::new("fence:causal_walk_before_edit".to_string(), 1);
-    (card.record_verification(true) == ObaStage::AbbreviatedO1Rule)
-        .then(|| "RULE: require-tool causal_walk before edit".to_string())
+    None
 }
 
 /// Organ 2 (Matzinger Danger Model): Two-Signal Immune Co-Stimulation (`V11-04`).
@@ -2023,12 +2398,15 @@ pub fn build_focusing_inventory(
     };
     let retired = storage.superseded_node_ids().map_err(|e| e.to_string())?;
 
-    let (labile_ids, conflict_hold_partners, active_focusing_processes) =
+    let (labile_ids, conflict_hold_partners, untangled_pairs, active_focusing_processes) =
         with_kernel(storage, true, false, |_, k| {
             let procs: BTreeMap<String, _> = k
                 .focusing_processes
                 .iter()
-                .map(|(key, proc)| (key.clone(), proc.summary()))
+                .filter_map(|(key, proc)| {
+                    unscope_process_key(scope, key)
+                        .map(|clean_k| (clean_k.to_string(), proc.summary()))
+                })
                 .collect();
             (
                 k.labile_anchors
@@ -2036,6 +2414,7 @@ pub fn build_focusing_inventory(
                     .cloned()
                     .collect::<HashSet<String>>(),
                 k.conflict_holds.clone(),
+                k.untangled_pairs.clone(),
                 procs,
             )
         });
@@ -2125,10 +2504,16 @@ pub fn build_focusing_inventory(
                 .any(|t| matches!(t.as_str(), "OVERDUE" | "operator-stop" | "enforcement-gap"))
     });
 
-    let is_partner_live = |other: &str| -> bool {
+    let scoped_query = scope.map(str::trim).filter(|s| !s.is_empty());
+    let is_partner_live = |self_id: &str, other: &str| -> bool {
         !retired.contains(other)
             && !closed_ids.contains(other)
-            && (live_ids.contains(other) || storage.get_node(other).ok().flatten().is_some())
+            && !untangled_pairs.contains(&canonical_pair(self_id, other))
+            && if scoped_query.is_some() {
+                live_ids.contains(other)
+            } else {
+                live_ids.contains(other) || storage.get_node(other).ok().flatten().is_some()
+            }
     };
 
     live_nodes.sort_by(|a, b| {
@@ -2141,14 +2526,14 @@ pub fn build_focusing_inventory(
         )|
          -> u8 {
             let has_live_tension_edge = edges.iter().any(|e| {
-                edge_tension_partner(&n.id, e, &non_tangle_ids).is_some_and(&is_partner_live)
+                edge_tension_partner(&n.id, e, &non_tangle_ids).is_some_and(|other| is_partner_live(&n.id, other))
             });
             let is_active_stoppage = (*is_fail && !*closed)
                 || labile_ids.contains(&n.id)
                 || reopened_fix_ids.contains(&n.id)
                 || conflict_hold_partners
                     .get(&n.id)
-                    .is_some_and(|partners| partners.iter().any(|other| is_partner_live(other)))
+                    .is_some_and(|partners| partners.iter().any(|other| is_partner_live(&n.id, other)))
                 || (!*closed
                     && (has_live_tension_edge
                         || n.node_type == "hypothesis"
@@ -2156,7 +2541,7 @@ pub fn build_focusing_inventory(
                             t == "hold-conflict"
                                 || t == "ghostlink-hypothesis"
                                 || t.strip_prefix("conflict:")
-                                    .is_some_and(|other| other.is_empty() || is_partner_live(other))
+                                    .is_some_and(|other| other.is_empty() || is_partner_live(&n.id, other))
                         })));
             if is_active_stoppage {
                 return 0;
@@ -2220,13 +2605,13 @@ pub fn build_focusing_inventory(
             .and_then(|partners| {
                 partners
                     .iter()
-                    .find(|other| is_partner_live(other))
+                    .find(|other| is_partner_live(&node.id, other))
                     .cloned()
             })
             .or_else(|| {
                 edges.iter().find_map(|e| {
                     edge_tension_partner(&node.id, e, &non_tangle_ids)
-                        .filter(|p| is_partner_live(p))
+                        .filter(|p| is_partner_live(&node.id, p))
                         .map(str::to_string)
                 })
             });
@@ -2234,7 +2619,7 @@ pub fn build_focusing_inventory(
             || node.tags.iter().any(|t| {
                 t == "hold-conflict"
                     || t.strip_prefix("conflict:")
-                        .is_some_and(|other| other.is_empty() || is_partner_live(other))
+                        .is_some_and(|other| other.is_empty() || is_partner_live(&node.id, other))
             });
         let is_open_hypothesis = (node.node_type == "hypothesis"
             || node.tags.iter().any(|t| t == "ghostlink-hypothesis"))
@@ -2485,6 +2870,15 @@ pub fn execute_focusing_movement(
         if pole_a.is_empty() || pole_b.is_empty() {
             return Err("focus mode='untangle' requires pole_a_handle and pole_b_handle".into());
         }
+        for pole in [pole_a, pole_b] {
+            if storage.get_node(pole).ok().flatten().is_some()
+                && !storage.node_is_in_scope(pole, scope).unwrap_or(false)
+            {
+                return Err(format!(
+                    "Focusing untangle blocked: pole '{pole}' is outside scope '{scope}'"
+                ));
+            }
+        }
         let resolve_pole =
             |pole: &str, concern_key: &str, scope_key: &str, def_c: &str, def_s: &str| {
                 let c_raw = jstr(params, concern_key);
@@ -2526,6 +2920,33 @@ pub fn execute_focusing_movement(
             protective_concern_b: concern_b,
             scope_b,
         });
+        with_kernel(storage, true, true, |_, k| {
+            k.untangled_pairs.insert(canonical_pair(pole_a, pole_b));
+            if let Some(partners) = k.conflict_holds.get_mut(pole_a) {
+                partners.remove(pole_b);
+                if partners.is_empty() {
+                    k.conflict_holds.remove(pole_a);
+                }
+            }
+            if let Some(partners) = k.conflict_holds.get_mut(pole_b) {
+                partners.remove(pole_a);
+                if partners.is_empty() {
+                    k.conflict_holds.remove(pole_b);
+                }
+            }
+            let scope_prefix = format!("{scope}::");
+            k.focusing_processes.retain(|pkey, proc| {
+                if !pkey.starts_with(&scope_prefix) {
+                    return true;
+                }
+                let matches_tangle = (proc.referent.referent_handle == pole_a
+                    || proc.referent.referent_handle == pole_b)
+                    && proc.active_handle.as_ref().is_some_and(|h| {
+                        h.candidate_id == pole_a || h.candidate_id == pole_b
+                    });
+                !matches_tangle
+            });
+        });
         return Ok(json!({ "action": "focus", "mode": "untangle", "stance": stance }));
     }
 
@@ -2536,6 +2957,7 @@ pub fn execute_focusing_movement(
     } else {
         raw_key.to_string()
     };
+    let scoped_key = scoped_process_key(scope, &process_key);
 
     if mode == "status" {
         return with_kernel(storage, false, false, |_, k| {
@@ -2543,14 +2965,17 @@ pub fn execute_focusing_movement(
                 let all: BTreeMap<String, _> = k
                     .focusing_processes
                     .iter()
-                    .map(|(id, p)| (id.clone(), p.summary()))
+                    .filter_map(|(id, p)| {
+                        unscope_process_key(Some(scope), id)
+                            .map(|clean_id| (clean_id.to_string(), p.summary()))
+                    })
                     .collect();
                 return Ok(json!({ "action": "focus", "mode": "status", "processes": all }));
             }
             let proc = k
                 .focusing_processes
-                .get(&process_key)
-                .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
+                .get(&scoped_key)
+                .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}' in scope '{scope}'"))?;
             Ok(json!({
                 "action": "focus",
                 "mode": "status",
@@ -2569,6 +2994,15 @@ pub fn execute_focusing_movement(
     if mode == "open" {
         if referent_handle.is_empty() {
             return Err("focus mode='open' requires non-empty 'referent_handle'".into());
+        }
+        if storage.get_node(&referent_handle).ok().flatten().is_some()
+            && !storage
+                .node_is_in_scope(&referent_handle, scope)
+                .unwrap_or(false)
+        {
+            return Err(format!(
+                "focus mode='open' blocked: referent '{referent_handle}' is outside scope '{scope}'"
+            ));
         }
         let inv = build_focusing_inventory(storage, Some(scope), 8)?;
         let report: ClearingSpaceReport =
@@ -2592,7 +3026,7 @@ pub fn execute_focusing_movement(
         proc.focus_referent();
         let summary = proc.summary();
         with_kernel(storage, false, true, |_, k| {
-            k.focusing_processes.insert(process_key.clone(), proc);
+            k.focusing_processes.insert(scoped_key.clone(), proc);
         });
         return Ok(json!({
             "action": "focus",
@@ -2606,8 +3040,8 @@ pub fn execute_focusing_movement(
         "propose_handle" => with_kernel(storage, true, true, |_, k| {
             let proc = k
                 .focusing_processes
-                .get_mut(&process_key)
-                .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
+                .get_mut(&scoped_key)
+                .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}' in scope '{scope}'"))?;
             let res = proc.propose_handle(HandleCandidate {
                 candidate_id: params
                     .get("candidate_id")
@@ -2639,8 +3073,8 @@ pub fn execute_focusing_movement(
             }
             let (ref_handle, rejected_phrasing, summary) =
                 with_kernel(storage, true, false, |dir, k| {
-                    let proc = k.focusing_processes.get_mut(&process_key).ok_or_else(|| {
-                        format!("No active FocusingProcess for key '{process_key}'")
+                    let proc = k.focusing_processes.get_mut(&scoped_key).ok_or_else(|| {
+                        format!("No active FocusingProcess for key '{process_key}' in scope '{scope}'")
                     })?;
                     let prev_phrasing = proc
                         .active_handle
@@ -2696,8 +3130,8 @@ pub fn execute_focusing_movement(
         "attach_facet" => with_kernel(storage, true, false, |dir, k| {
             let proc = k
                 .focusing_processes
-                .get_mut(&process_key)
-                .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
+                .get_mut(&scoped_key)
+                .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}' in scope '{scope}'"))?;
             let facet_id = jstr(params, "facet_id").to_string();
             let observation = jstr(params, "observation").to_string();
             if facet_id.is_empty() || observation.is_empty() {
@@ -2732,11 +3166,11 @@ pub fn execute_focusing_movement(
                 "process": summary,
             }))
         }),
-        "cross_facets" => with_kernel(storage, true, false, |_, k| {
+        "cross_facets" => with_kernel(storage, true, true, |_, k| {
             let proc = k
                 .focusing_processes
-                .get(&process_key)
-                .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
+                .get(&scoped_key)
+                .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}' in scope '{scope}'"))?;
             let primary_id = jstr(params, "primary_facet_id");
             let lens_id = jstr(params, "lens_facet_id");
             let primary = proc
@@ -2757,11 +3191,16 @@ pub fn execute_focusing_movement(
                 .get("emergent_pattern")
                 .and_then(Value::as_str)
                 .unwrap_or("crossed invariant boundary");
+            let crossing = cross_facets(primary, lens, inherent_link, emergent_pattern);
+            k.facet_crossings
+                .entry(scoped_key.clone())
+                .or_default()
+                .push(crossing.clone());
             Ok(json!({
                 "action": "focus",
                 "mode": "cross_facets",
                 "process_key": process_key,
-                "crossing": cross_facets(primary, lens, inherent_link, emergent_pattern),
+                "crossing": crossing,
             }))
         }),
         "carry_forward" => {
@@ -2781,10 +3220,10 @@ pub fn execute_focusing_movement(
                 |dir, k| {
                     let referent_for_scope = k
                         .focusing_processes
-                        .get(&process_key)
+                        .get(&scoped_key)
                         .map(|p| p.referent.referent_handle.clone())
                         .ok_or_else(|| {
-                            format!("No active FocusingProcess for key '{process_key}'")
+                            format!("No active FocusingProcess for key '{process_key}' in scope '{scope}'")
                         })?;
                     let referent_node = storage.get_node(&referent_for_scope).ok().flatten();
                     if referent_node.is_some()
@@ -2798,13 +3237,13 @@ pub fn execute_focusing_movement(
                     }
                     let receipt_verified = !receipt.is_empty()
                         && receipt != referent_for_scope
+                        && storage.node_is_in_scope(&receipt, scope).unwrap_or(false)
                         && (storage
                             .receipt_attestation_status(&receipt)
                             .ok()
                             .flatten()
                             .is_some()
-                            || (storage.node_is_in_scope(&receipt, scope).unwrap_or(false)
-                                && storage.get_node(&receipt).ok().flatten().is_some_and(
+                            || storage.get_node(&receipt).ok().flatten().is_some_and(
                                     |rnode| {
                                         !rnode.tags.iter().any(|t| {
                                             t.starts_with("fail-") || t == "unverified-receipt"
@@ -2816,12 +3255,18 @@ pub fn execute_focusing_movement(
                                                     | "reflex-witness"
                                                     | "commit-receipt"
                                                     | "commit-receipt-auto"
+                                                    | "verified"
                                             ) || t.starts_with("tree-")
                                         })
                                     },
-                                )));
-                    let proc = k.focusing_processes.get_mut(&process_key).ok_or_else(|| {
-                        format!("No active FocusingProcess for key '{process_key}'")
+                                ));
+                    if !receipt_verified {
+                        return Err(format!(
+                            "Focusing carry_forward rejected: execution_receipt '{receipt}' is unverified or outside scope '{scope}'"
+                        ));
+                    }
+                    let proc = k.focusing_processes.get_mut(&scoped_key).ok_or_else(|| {
+                        format!("No active FocusingProcess for key '{process_key}' in scope '{scope}'")
                     })?;
                     let out = match proc.carry_forward(receipt, statement, affected) {
                         Ok(o) => o,
@@ -2871,7 +3316,8 @@ pub fn execute_focusing_movement(
                     partners.remove(ref_id);
                     held_id != ref_id && !partners.is_empty()
                 });
-                k.focusing_processes.remove(&process_key);
+                k.focusing_processes.remove(&scoped_key);
+                k.facet_crossings.remove(&scoped_key);
             });
 
             let mut closed_targets = Vec::new();

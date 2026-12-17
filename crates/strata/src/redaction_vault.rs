@@ -9,13 +9,15 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 const VAULT_COMMIT_DOMAIN: &[u8] = b"vestige:chet:leaf-commit:v1";
 const VAULT_ADAPT_DOMAIN: &[u8] = b"vestige:chet:adapt-payload:v1";
 const BFE_INDEX_DOMAIN: &[u8] = b"vestige:bfe:slot-index:v1";
+const BFE_EPOCH_SEED_DOMAIN: &[u8] = b"vestige:bfe:epoch-seed:v1";
 const BFE_WRAP_DOMAIN: &[u8] = b"vestige:bfe:slot-wrap:v1";
 const BFE_STREAM_DOMAIN: &[u8] = b"vestige:bfe:keystream:v1";
 const BFE_MAC_DOMAIN: &[u8] = b"vestige:bfe:mac:v1";
 const BFE_NONCE_LEN: usize = 16;
+const BFE_MAX_RETIRED_EPOCHS: usize = 3;
 
-/// Fixed Bloom slot count for `BloomFilterEncryption` (`16 KiB` total, zero growth across punctures).
-pub const BFE_SLOT_COUNT: usize = 512;
+/// Fixed Bloom slot count per epoch for `BloomFilterEncryption` (`65_536` slots, zero growth within epoch).
+pub const BFE_SLOT_COUNT: usize = 65_536;
 
 /// Number of keyed Bloom slots punctured per capability token (`O(k)` per operation).
 pub const BFE_K_SLOTS: usize = 5;
@@ -30,6 +32,12 @@ fn wipe_slice(buf: &mut [u8]) {
 
 fn wipe_bytes_32(buf: &mut [u8; 32]) {
     wipe_slice(buf);
+}
+
+fn wipe_slots(slots: &mut [[u8; 32]]) {
+    for slot in slots {
+        wipe_bytes_32(slot);
+    }
 }
 
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -50,6 +58,26 @@ fn fill_random_16() -> Result<[u8; 16], &'static str> {
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| "entropy_unavailable")?;
     Ok(nonce)
+}
+
+fn generate_epoch_slots(epoch: u32) -> Result<Vec<[u8; 32]>, &'static str> {
+    let mut seed = fill_random_32()?;
+    let mut xof = blake3::Hasher::new_keyed(&seed);
+    xof.update(BFE_EPOCH_SEED_DOMAIN);
+    xof.update(&epoch.to_le_bytes());
+    let mut reader = xof.finalize_xof();
+    wipe_bytes_32(&mut seed);
+
+    let mut key_slots = Vec::with_capacity(BFE_SLOT_COUNT);
+    for _ in 0..BFE_SLOT_COUNT {
+        let mut slot = [0_u8; 32];
+        reader.fill(&mut slot);
+        if slot == [0_u8; 32] {
+            slot[0] = 1;
+        }
+        key_slots.push(slot);
+    }
+    Ok(key_slots)
 }
 
 /// Authority keypair governing `CHET` leaf commitments and authorized tombstone adaptation.
@@ -332,19 +360,24 @@ impl ChetMerkleTree {
     }
 }
 
-/// Fixed-memory `O(k)` puncturable Bloom Filter Encryption (`BFE`) engine for single-use capability tokens.
+/// Fixed-memory `O(k)` puncturable Bloom Filter Encryption (`BFE`) engine for single-use capability tokens
+/// with automatic epoch rollover before Bloom saturation.
 ///
-/// Key storage stays fixed at `BFE_SLOT_COUNT * 32` bytes regardless of how many tags are punctured.
+/// Active key storage stays fixed at `BFE_SLOT_COUNT * 32` bytes regardless of how many tags are punctured.
 #[derive(Clone, Debug)]
 pub struct BloomFilterEncryption {
+    epoch: u32,
     key_slots: Vec<[u8; 32]>,
+    zeroed_slots: usize,
+    retired_epochs: Vec<(u32, Vec<[u8; 32]>)>,
     puncture_count: u64,
 }
 
 impl Drop for BloomFilterEncryption {
     fn drop(&mut self) {
-        for slot in &mut self.key_slots {
-            wipe_bytes_32(slot);
+        wipe_slots(&mut self.key_slots);
+        for (_, retired) in &mut self.retired_epochs {
+            wipe_slots(retired);
         }
     }
 }
@@ -383,53 +416,73 @@ fn bfe_fill_stream(master_key: &[u8; 32], nonce: &[u8; BFE_NONCE_LEN], tag: &[u8
 }
 
 impl BloomFilterEncryption {
-    /// Initializes a fixed `512`-slot `BFE` vault populated with OS entropy.
+    /// Initializes a fixed `65_536`-slot `BFE` vault populated with CSPRNG entropy.
     pub fn new() -> Result<Self, &'static str> {
-        let mut key_slots = Vec::with_capacity(BFE_SLOT_COUNT);
-        for _ in 0..BFE_SLOT_COUNT {
-            let mut slot = fill_random_32()?;
-            if slot == [0_u8; 32] {
-                slot[0] = 1;
-            }
-            key_slots.push(slot);
-        }
+        let key_slots = generate_epoch_slots(0)?;
         Ok(Self {
+            epoch: 0,
             key_slots,
+            zeroed_slots: 0,
+            retired_epochs: Vec::new(),
             puncture_count: 0,
         })
     }
 
-    /// Physical secret key size in bytes (invariant across arbitrarily many punctures).
+    /// Physical active secret key size in bytes (invariant across arbitrarily many punctures).
     pub fn key_byte_size(&self) -> usize {
         self.key_slots.len() * 32
     }
 
-    /// Number of tag punctures performed.
+    /// Number of tag punctures performed across all epochs.
     pub fn puncture_count(&self) -> u64 {
         self.puncture_count
     }
 
-    fn tag_indices(tag: &[u8]) -> [usize; BFE_K_SLOTS] {
+    /// Active minting epoch index (`0`-based, increments on saturation rollover).
+    pub fn current_epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// Rotates active `BFE_SLOT_COUNT` slots into the bounded retired ring and mints fresh epoch slots.
+    /// Existing unrevoked tokens sealed in recent epochs continue to decrypt until punctured.
+    pub fn rollover_epoch(&mut self) -> Result<u32, &'static str> {
+        let next_epoch = self.epoch.checked_add(1).ok_or("bfe_epoch_overflow")?;
+        let fresh_slots = generate_epoch_slots(next_epoch)?;
+        let prev_slots = std::mem::replace(&mut self.key_slots, fresh_slots);
+        self.retired_epochs.push((self.epoch, prev_slots));
+        while self.retired_epochs.len() > BFE_MAX_RETIRED_EPOCHS {
+            let mut evicted = self.retired_epochs.remove(0);
+            wipe_slots(&mut evicted.1);
+        }
+        self.epoch = next_epoch;
+        self.zeroed_slots = 0;
+        Ok(self.epoch)
+    }
+
+    fn tag_indices_for_epoch(epoch: u32, tag: &[u8]) -> [usize; BFE_K_SLOTS] {
         let mut out = [0_usize; BFE_K_SLOTS];
-        let mut used = [false; BFE_SLOT_COUNT];
         let mut nonce: u64 = 0;
         let mut found = 0_usize;
         while found < BFE_K_SLOTS {
             let mut h = blake3::Hasher::new();
             h.update(BFE_INDEX_DOMAIN);
+            if epoch > 0 {
+                h.update(b":epoch:");
+                h.update(&epoch.to_le_bytes());
+            }
             h.update(tag);
             h.update(&nonce.to_le_bytes());
             let d = h.finalize();
             let bytes = d.as_bytes();
-            let lo = u16::from_le_bytes([
+            let word = u32::from_le_bytes([
                 bytes.first().copied().unwrap_or(0),
                 bytes.get(1).copied().unwrap_or(0),
+                bytes.get(2).copied().unwrap_or(0),
+                bytes.get(3).copied().unwrap_or(0),
             ]);
-            let idx = usize::from(lo) % BFE_SLOT_COUNT;
-            if let Some(is_used) = used.get_mut(idx)
-                && !*is_used
-            {
-                *is_used = true;
+            let idx = usize::try_from(word).unwrap_or(0) % BFE_SLOT_COUNT;
+            let already_picked = out.get(..found).is_some_and(|picked| picked.contains(&idx));
+            if !already_picked {
                 if let Some(slot) = out.get_mut(found) {
                     *slot = idx;
                 }
@@ -440,10 +493,48 @@ impl BloomFilterEncryption {
         out
     }
 
+    fn try_recover_with_slots(
+        slots: &[[u8; 32]],
+        epoch: u32,
+        tag: &[u8],
+        nonce: &[u8; BFE_NONCE_LEN],
+        wrapped_slots: &[u8],
+        ct: &[u8],
+        provided_mac: &[u8; 32],
+    ) -> Option<[u8; 32]> {
+        let indices = Self::tag_indices_for_epoch(epoch, tag);
+        for (slot_pos, &slot_idx) in indices.iter().enumerate() {
+            let Some(slot) = slots.get(slot_idx) else {
+                continue;
+            };
+            if *slot == [0_u8; 32] {
+                continue;
+            }
+            let off = slot_pos * 32;
+            let Some(wrapped_slice) = wrapped_slots.get(off..off + 32) else {
+                continue;
+            };
+            let mask = bfe_slot_wrap_mask(slot, nonce, tag);
+            let mut cand_key = [0_u8; 32];
+            for (dst, (&w, &m)) in cand_key
+                .iter_mut()
+                .zip(wrapped_slice.iter().zip(mask.iter()))
+            {
+                *dst = w ^ m;
+            }
+            let expected_mac = bfe_mac_tag(&cand_key, nonce, tag, wrapped_slots, ct);
+            if ct_eq_32(&expected_mac, provided_mac) {
+                return Some(cand_key);
+            }
+            wipe_bytes_32(&mut cand_key);
+        }
+        None
+    }
+
     /// Encrypts and authenticates a capability payload under `tag` with OR-slot encapsulation:
     /// decryption succeeds while at least one of the `BFE_K_SLOTS` slots remains non-zero.
     pub fn encrypt_for_tag(&self, tag: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
-        let indices = Self::tag_indices(tag);
+        let indices = Self::tag_indices_for_epoch(self.epoch, tag);
         let has_live_slot = indices
             .iter()
             .any(|&idx| self.key_slots.get(idx).is_some_and(|s| *s != [0_u8; 32]));
@@ -516,33 +607,30 @@ impl BloomFilterEncryption {
             *dst = *src;
         }
 
-        let indices = Self::tag_indices(tag);
-        let mut recovered_key: Option<[u8; 32]> = None;
-        for (slot_pos, &slot_idx) in indices.iter().enumerate() {
-            let Some(slot) = self.key_slots.get(slot_idx) else {
-                continue;
-            };
-            if *slot == [0_u8; 32] {
-                continue;
+        let mut recovered_key = Self::try_recover_with_slots(
+            &self.key_slots,
+            self.epoch,
+            tag,
+            &nonce,
+            wrapped_slots,
+            ct,
+            &provided_mac,
+        );
+        if recovered_key.is_none() {
+            for (ret_epoch, ret_slots) in self.retired_epochs.iter().rev() {
+                recovered_key = Self::try_recover_with_slots(
+                    ret_slots,
+                    *ret_epoch,
+                    tag,
+                    &nonce,
+                    wrapped_slots,
+                    ct,
+                    &provided_mac,
+                );
+                if recovered_key.is_some() {
+                    break;
+                }
             }
-            let off = slot_pos * 32;
-            let Some(wrapped_slice) = wrapped_slots.get(off..off + 32) else {
-                continue;
-            };
-            let mask = bfe_slot_wrap_mask(slot, &nonce, tag);
-            let mut cand_key = [0_u8; 32];
-            for (dst, (&w, &m)) in cand_key
-                .iter_mut()
-                .zip(wrapped_slice.iter().zip(mask.iter()))
-            {
-                *dst = w ^ m;
-            }
-            let expected_mac = bfe_mac_tag(&cand_key, &nonce, tag, wrapped_slots, ct);
-            if ct_eq_32(&expected_mac, &provided_mac) {
-                recovered_key = Some(cand_key);
-                break;
-            }
-            wipe_bytes_32(&mut cand_key);
         }
 
         let Some(mut master_key) = recovered_key else {
@@ -556,14 +644,29 @@ impl BloomFilterEncryption {
         Ok(plaintext)
     }
 
-    /// Punctures `BFE_K_SLOTS` slots for `tag` in `O(k)` time with zero key growth.
+    /// Punctures `BFE_K_SLOTS` slots for `tag` in `O(k)` time across the active and retired epochs,
+    /// triggering automatic epoch rollover if slot occupancy reaches 50%.
     pub fn puncture(&mut self, tag: &[u8]) {
-        let indices = Self::tag_indices(tag);
+        let indices = Self::tag_indices_for_epoch(self.epoch, tag);
         for idx in indices {
-            if let Some(slot) = self.key_slots.get_mut(idx) {
+            if let Some(slot) = self.key_slots.get_mut(idx)
+                && *slot != [0_u8; 32]
+            {
                 wipe_bytes_32(slot);
+                self.zeroed_slots = self.zeroed_slots.saturating_add(1);
+            }
+        }
+        for (ret_epoch, ret_slots) in &mut self.retired_epochs {
+            let ret_indices = Self::tag_indices_for_epoch(*ret_epoch, tag);
+            for idx in ret_indices {
+                if let Some(slot) = ret_slots.get_mut(idx) {
+                    wipe_bytes_32(slot);
+                }
             }
         }
         self.puncture_count = self.puncture_count.saturating_add(1);
+        if self.zeroed_slots.saturating_mul(2) >= BFE_SLOT_COUNT {
+            let _ = self.rollover_epoch();
+        }
     }
 }

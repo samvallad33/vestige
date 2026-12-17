@@ -46,10 +46,10 @@ fn adversarial_clone_injection_preserves_condorcet_winner_under_1ms() {
         candidates.push(SlateCandidate {
             id: 100 + clone_idx,
             signals_q16: [
-                49_000 + (clone_idx as i64 * 10),
-                47_000 + (clone_idx as i64 * 10),
-                20_000 + (clone_idx as i64 * 10),
-                21_000 + (clone_idx as i64 * 10),
+                49_000 + (clone_idx.cast_signed() * 10),
+                47_000 + (clone_idx.cast_signed() * 10),
+                20_000 + (clone_idx.cast_signed() * 10),
+                21_000 + (clone_idx.cast_signed() * 10),
                 40_000,
                 40_000,
             ],
@@ -69,8 +69,7 @@ fn adversarial_clone_injection_preserves_condorcet_winner_under_1ms() {
     );
     assert!(
         elapsed.as_micros() < 1_000,
-        "Schulze Beatpath ranking exceeded 1ms budget: {:?}",
-        elapsed
+        "Schulze Beatpath ranking exceeded 1ms budget: {elapsed:?}"
     );
 
     let ranked_repeat = schulze_beatpath_rank_q16(&candidates, &state.weights_q16);
@@ -80,7 +79,7 @@ fn adversarial_clone_injection_preserves_condorcet_winner_under_1ms() {
 #[test]
 fn schulze_beatpath_handles_empty_and_singleton_slates() {
     let state = AdaHedgeState::new();
-    assert!(rank_slate_adahedge_schulze_q16(&[], &state).is_empty());
+    assert_eq!(rank_slate_adahedge_schulze_q16(&[], &state).len(), 0);
     let single = [SlateCandidate {
         id: 99,
         signals_q16: [10_000; 6],

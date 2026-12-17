@@ -1,0 +1,150 @@
+name: Iron Wall PR Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iron-wall-pr-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  referee-and-static-gates:
+    name: Gates 1-2 (AST & Wiring Audit) + Clippy + Supply Chain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Gate 1 — Rust & workspace AST zero-hardcode audit
+        run: cargo run --locked -p vestige-ast-audit -- --workspace-root .
+
+      - name: Gate 2 — Zero-island symbol wiring & banned-dependency audit
+        run: cargo run --locked -p vestige-wiring-audit -- --workspace-root .
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Clippy Iron Wall (--workspace --all-targets --all-features -D warnings)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Supply-chain & license gate (cargo-deny)
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo deny check
+
+      - name: Private-cloud & zero-reqwest release guards
+        run: |
+          bash scripts/check-no-private-cloud.sh
+          bash scripts/check-release-no-reqwest.sh
+
+      - name: Verify Python release & no-reqwest unit suites
+        run: python3 -B -m unittest discover -s tests -p "test_*.py"
+
+  full-workspace-nextest-and-clean-room:
+    name: Dynamic Workspace Nextest (Gates 3-10) + Lavapipe WebGPU + Clean-Room E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Mesa Lavapipe software Vulkan ICD for headless WebGPU Observatory
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers \
+            libvulkan1 \
+            vulkan-tools \
+            binutils
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Run 100% dynamic workspace test binaries (Gates 3-10, all targets & features)
+        env:
+          WGPU_BACKEND: vulkan
+        run: |
+          cargo nextest run --profile ci --workspace --all-targets --all-features
+          python3 scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+
+      - name: Build default unstripped release binaries & verify Strata-only symbol table
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: |
+          set -euo pipefail
+          cargo tree -p vestige-mcp --locked -e features > /tmp/vestige-default-features.txt
+          if grep -E -i 'rusqlite|libsqlite|legacy-sqlite|bundled-sqlite|sqlite3_|reqwest' /tmp/vestige-default-features.txt; then
+            echo "::error::Default vestige-mcp feature graph links forbidden SQLite or reqwest crates"
+            exit 1
+          fi
+          cargo build --locked --release -p vestige-hook --bin vestige-hook
+          cargo build --locked --release -p vestige-mcp --bin vestige --bin vestige-mcp --bin vestige-restore
+          for bin in vestige vestige-mcp vestige-restore vestige-hook; do
+            if nm -a "target/release/$bin" | grep -E 'sqlite3_|rusqlite|SqliteMemoryStore|libsqlite'; then
+              echo "::error::Default release binary $bin contains forbidden SQLite symbols"
+              exit 1
+            fi
+          done
+
+      - name: Run pure-Rust Clean-Room Zero-Toolchain Install / Hook / MCP E2E
+        run: node scripts/clean-room-install-e2e.mjs --bin-dir "$PWD/target/release"
+
+      - name: Run Node & Python client SDK contract tests (zero skips)
+        run: |
+          node scripts/ci-node-test.mjs --require-no-skips \
+            packages/vestige-client/test/*.test.js \
+            packages/vestige-mcp-npm/tests/*.test.js
+          PYTHONPATH="$PWD/packages/vestige-client-py:$PWD/packages/vestige-client-py/src" \
+            python3 -m unittest discover -s packages/vestige-client-py/tests -p "test_*.py"

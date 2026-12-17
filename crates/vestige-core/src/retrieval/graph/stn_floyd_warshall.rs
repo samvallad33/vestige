@@ -14,7 +14,6 @@ pub(in crate::retrieval) struct StnSolution {
     pub(in crate::retrieval) endpoint_pair: Option<(usize, usize, i64)>,
 }
 
-/// hardcode-scan: closed-class (cardinal number words only).
 fn parse_metric_qty(tok: &str) -> Option<i64> {
     if let Ok(v) = tok.parse::<i64>() {
         return (1..=3650).contains(&v).then_some(v);
@@ -37,7 +36,6 @@ fn parse_metric_qty(tok: &str) -> Option<i64> {
     }
 }
 
-/// hardcode-scan: closed-class (temporal units and deictic direction prepositions only).
 pub(in crate::retrieval) fn extract_relative_day_offset(tokens: &[String]) -> Option<i64> {
     for (i, tok) in tokens.iter().enumerate() {
         let w = tok.as_str();
@@ -78,7 +76,6 @@ pub(in crate::retrieval) fn extract_relative_day_offset(tokens: &[String]) -> Op
     None
 }
 
-/// hardcode-scan: closed-class (metric temporal WH-interrogatives and interval prepositions only).
 pub(in crate::retrieval) fn is_metric_interval_query(q_text: &str) -> bool {
     let ql = q_text.to_ascii_lowercase();
     let asks_span = ql.starts_with("how many days")

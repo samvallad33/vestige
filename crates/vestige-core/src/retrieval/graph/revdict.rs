@@ -80,7 +80,6 @@ const STAR_COVERED_CAP_Q16: i64 = 22_938;
 /// Full tie-break ceiling (`0.65 * max_bm25`) when exact lexical overlap is zero.
 const ZERO_OVERLAP_CAP_Q16: i64 = 42_598;
 
-// hardcode-scan: closed-class (English derivational prefixes verified strictly against WordNet senses)
 const DERIV_PREFIXES: &[&str] = &[
     "un", "re", "non", "pre", "post", "over", "under", "sub", "inter", "anti", "mis", "dis", "co",
     "auto", "semi", "out",

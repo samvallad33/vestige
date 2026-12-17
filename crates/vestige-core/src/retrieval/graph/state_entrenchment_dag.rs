@@ -14,7 +14,6 @@ pub(in crate::retrieval) const ENTRENCH_PERMANENT: u8 = 3;
 const MAX_DERIVATION_HOPS: u8 = 6;
 
 /// Classify a turn's AGM Epistemic Entrenchment rank $\mathcal{E}(t) \in \{0..=3\}$ strictly from structural flags and closed-class temporal/deontic grammar.
-/// hardcode-scan: closed-class (ephemeral vs permanent temporal/deontic markers only).
 pub(in crate::retrieval) fn classify_agm_entrenchment(ix: &Index, ti: usize) -> u8 {
     let tr = &ix.turns[ti];
     if tr.is_question || (tr.modality_mask & 0x04) != 0 {
@@ -47,7 +46,6 @@ pub(in crate::retrieval) fn classify_agm_entrenchment(ix: &Index, ti: usize) -> 
 }
 
 /// Closed-class permanent revocation cue allowing a newer turn to contract an entrenched belief.
-/// hardcode-scan: closed-class (explicit belief-revocation markers only).
 fn has_explicit_permanent_revocation(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     has_closed_phrase_2(&low)
@@ -214,7 +212,6 @@ pub(in crate::retrieval) fn apply_agm_entrenchment_demotion(
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "for today",
         "just today",
@@ -233,9 +230,7 @@ fn has_closed_phrase_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["anymore"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "no longer",
         "not anymore",

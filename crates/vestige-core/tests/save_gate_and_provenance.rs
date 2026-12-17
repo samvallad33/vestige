@@ -180,7 +180,7 @@ fn test_flipped_signature_byte_causes_prove_causal_chain_to_fail() {
     // 2. Folding also rejects f1 and quarantines downstream f2, leaving prove_causal_chain empty.
     let folded = fold_writer_chains(&[f0, f1, f2.clone()]);
     let folded_proof = prove_causal_chain(&folded.admitted_frames, f2.frame_digest);
-    assert!(folded_proof.is_empty());
+    assert_eq!(folded_proof.len(), 0);
 }
 
 fn sign_payload(sk: &SigningKey, payload: &[u8]) -> SignedWriterFrame {
@@ -218,7 +218,7 @@ fn orphan_memory_is_quarantined_under_missing_provenance_receipt() {
     let view = project_provenance_bodies(&[body]);
     assert_eq!(view.quarantined.len(), 1);
     assert_eq!(view.quarantined[0].receipt, receipt);
-    assert!(view.released.is_empty());
+    assert_eq!(view.released.len(), 0);
     assert_eq!(view.retained.len(), 1);
 }
 
@@ -227,8 +227,8 @@ fn appended_release_frame_frees_the_quarantine_and_keeps_the_record() {
     let (body, receipt) = quarantine_body("", "orphan memory with no anchor").expect("body");
     let anchor = [11u8; 32];
     let release = release_body(receipt.receipt_digest, anchor);
-    let view = project_provenance_bodies(&[body.clone(), release]);
-    assert!(view.quarantined.is_empty());
+    let view = project_provenance_bodies(&[body, release]);
+    assert_eq!(view.quarantined.len(), 0);
     assert_eq!(view.retained.len(), 1);
     assert_eq!(view.retained[0].summary, "orphan memory with no anchor");
     assert_eq!(view.released.len(), 1);

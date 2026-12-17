@@ -9,6 +9,12 @@ pub const FOCUSING_PROTOCOL_VERSION: &str = "gendlin-focusing-v1";
 /// Honest epistemic boundary attached to structural Focusing diagnostics.
 pub const FOCUSING_CLAIM_BOUNDARY: &str = "Focusing inventories and EXP stage assessments classify recorded graph handles, labile anchors, conflict slots, and execution receipts deterministically. They identify unresolved blockages and ungrounded claims without embeddings, LLMs, or causal certainty claims.";
 
+/// Rational diminishing-returns half-saturation constant for workspace burden scaling (`FP-61`).
+/// At `B = 3_600` (e.g. 9 stopped items), `clear_space_ratio_bps = 5_000` (not saturated);
+/// 3 stopped items (`B = 1_200`) retain `7_500` bps (`75%` clear space), and saturation
+/// (`< 4_000` bps) occurs strictly when total pre-truncation burden `B > 5_400`.
+pub const BURDEN_HALF_SATURATION: u64 = 3_600;
+
 /// Category of unresolved concern inventoried during *Clearing a Space*.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +84,9 @@ pub struct ClearingSpaceReport {
 }
 
 /// Deterministically park unresolved concerns outside immediate attention up to `titration_cap`.
+/// Sums workspace burden **before** `truncate(titration_cap)` using monotonic diminishing-returns
+/// rational scaling (`10_000 * K / (K + burden)`) so raising `titration_cap` never flips
+/// `space_saturated` and 3 stopped items never prematurely saturate the workspace (`FP-61`).
 #[must_use]
 pub fn clear_a_space(candidates: &[SpaceCandidate], titration_cap: usize) -> ClearingSpaceReport {
     let cap = titration_cap.max(1);
@@ -175,6 +184,16 @@ pub fn clear_a_space(candidates: &[SpaceCandidate], titration_cap: usize) -> Cle
             .then_with(|| a.handle.cmp(&b.handle))
     });
 
+    // Compute total active burden across ALL unresolved non-dormant items BEFORE `truncate(cap)`.
+    let weighted_burden: u64 = ranked
+        .iter()
+        .filter(|p| p.kind != ConcernKind::DormantIntention)
+        .map(|p| u64::from(p.priority_score))
+        .fold(0_u64, u64::saturating_add);
+    let denom = BURDEN_HALF_SATURATION.saturating_add(weighted_burden).max(1);
+    let ratio_u64 = (10_000_u64.saturating_mul(BURDEN_HALF_SATURATION)) / denom;
+    let clear_space_ratio_bps = u32::try_from(ratio_u64.min(10_000)).unwrap_or(10_000);
+
     let lead_crux = ranked
         .iter()
         .find(|p| p.kind != ConcernKind::DormantIntention)
@@ -183,15 +202,6 @@ pub fn clear_a_space(candidates: &[SpaceCandidate], titration_cap: usize) -> Cle
     let total_unresolved = ranked.len();
     let deferred_count = total_unresolved.saturating_sub(cap);
     ranked.truncate(cap);
-
-    let weighted_burden: u64 = ranked
-        .iter()
-        .filter(|p| p.kind != ConcernKind::DormantIntention)
-        .map(|p| u64::from(p.priority_score))
-        .fold(0_u64, u64::saturating_add);
-    let penalty_u32 =
-        u32::try_from((weighted_burden.saturating_mul(5)).min(10_000)).unwrap_or(10_000);
-    let clear_space_ratio_bps = 10_000_u32.saturating_sub(penalty_u32);
 
     ClearingSpaceReport {
         total_unresolved,
@@ -416,17 +426,16 @@ impl FocusingProcess {
             });
         }
 
+        // Re-proposing the identical already-active unrejected handle is idempotent (`FP-61`):
+        // return `Ok(())` without incrementing `stagnant_probe_count` or locking into `StructureBoundLoop`.
         if let Some(prev) = self.active_handle.as_ref()
             && normalize_phrasing(&prev.phrasing) == normalized
         {
-            self.stagnant_probe_count = self.stagnant_probe_count.saturating_add(1);
-            if self.stagnant_probe_count >= 2 {
-                self.state = MovementState::StructureBoundLoop;
-            }
-        } else {
-            self.stagnant_probe_count = 0;
-            self.state = MovementState::HandleProbing;
+            return Ok(());
         }
+
+        self.stagnant_probe_count = 0;
+        self.state = MovementState::HandleProbing;
         self.active_handle = Some(candidate);
         Ok(())
     }
@@ -767,12 +776,12 @@ pub struct ExpAssessment {
 }
 
 /// Deterministically classify process depth on the Gendlin / Klein EXP 1-7 scale.
+/// `premature_closure_risk` is gated strictly on `ev.closure_claimed == true` (`FP-61`)
+/// so turn-1 read-only queries never emit false premature-closure alarms.
 #[must_use]
 pub fn assess_exp_stage(ev: &StructuralProcessEvidence) -> ExpAssessment {
     let structure_bound_loop = ev.stopped_repeat_count >= 2 && !ev.execution_receipt_present;
     let enforcement_gap_risk = ev.audit_verdict_ignored;
-    let unverified_closure_claim =
-        ev.closure_claimed && (!ev.execution_receipt_present || !ev.talk_back_resolved);
 
     let stage =
         if ev.anchored_handles_count == 0 && !ev.crux_defined && ev.failure_handles_count == 0 {
@@ -803,11 +812,9 @@ pub fn assess_exp_stage(ev: &StructuralProcessEvidence) -> ExpAssessment {
             ExpStage::Stage2Intellectualized
         };
 
-    let premature_closure_risk = unverified_closure_claim
-        || (stage.level() <= 2
-            && !ev.execution_receipt_present
-            && !ev.talk_back_resolved
-            && !ev.crux_defined);
+    let unverified_closure_claim = ev.closure_claimed
+        && (!ev.execution_receipt_present || !ev.talk_back_resolved || stage.level() <= 2);
+    let premature_closure_risk = unverified_closure_claim;
     let focusing_alpha_present = stage.level() >= 5 && !unverified_closure_claim;
 
     let target = ev.handle.as_deref().unwrap_or("<target-handle>");

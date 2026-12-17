@@ -39,6 +39,16 @@ impl RuleSurface {
         self == target
             || (self == RuleSurface::AllOutput && matches!(target, RuleSurface::PublicCopy))
     }
+
+    const fn bdd_var_index(self) -> u16 {
+        match self {
+            Self::AllOutput => 0,
+            Self::PublicCopy => 1,
+            Self::ToolShell => 2,
+            Self::ToolFileWrite => 3,
+            Self::ToolOrder => 4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +157,35 @@ fn extend_unique_violations(dst: &mut Vec<RuleViolation>, extra: Vec<RuleViolati
     }
 }
 
+fn predicate_is_non_vacuous(pred: &CompiledPredicate) -> bool {
+    match pred {
+        CompiledPredicate::ForbidLiteral { needle, .. } => !needle.trim().is_empty(),
+        CompiledPredicate::ForbidPunctuation { .. }
+        | CompiledPredicate::ForbidParentheticalProse => true,
+        CompiledPredicate::ForbidPronounSet { pronouns } => {
+            pronouns.iter().any(|p| !p.trim().is_empty())
+        }
+        CompiledPredicate::ForbidCommandPattern { tokens, .. } => {
+            tokens.iter().any(|t| !t.trim().is_empty())
+        }
+        CompiledPredicate::ForbidPathPrefix { path_fragment } => !path_fragment.trim().is_empty(),
+        CompiledPredicate::NumericFloor { min_value, .. } => min_value.is_finite(),
+        CompiledPredicate::NumericCeiling { max_value, .. } => max_value.is_finite(),
+        CompiledPredicate::RequireToolBefore {
+            required_tool,
+            gated_tools,
+            gated_shell_verbs,
+        } => {
+            !required_tool.trim().is_empty()
+                && (!gated_tools.is_empty() || !gated_shell_verbs.is_empty())
+        }
+        CompiledPredicate::ForbidToolUse {
+            tool_names,
+            shell_verbs,
+        } => !tool_names.is_empty() || !shell_verbs.is_empty(),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AcPatternEntry {
     rule_idx: usize,
@@ -157,6 +196,8 @@ struct AcPatternEntry {
 #[derive(Debug, Clone)]
 pub struct RuleEngine {
     rules: Vec<CompiledRule>,
+    guard_satisfiable: bool,
+    has_bound_conflict: bool,
     ac_lower: AhoCorasick,
     ac_lower_lens: Vec<usize>,
     ac_lower_entries: Vec<AcPatternEntry>,
@@ -243,6 +284,10 @@ impl RuleEngine {
             }
         };
 
+        let mut bdd = robdd::Robdd::new();
+        let mut combined_guard = robdd::FALSE_BDD;
+        let mut rule_bdds: Vec<robdd::BddId> = Vec::with_capacity(set.rules.len());
+
         for (rule_idx, rule) in set.rules.iter().enumerate() {
             match &rule.predicate {
                 CompiledPredicate::ForbidLiteral {
@@ -271,22 +316,71 @@ impl RuleEngine {
                 CompiledPredicate::RequireToolBefore { .. }
                 | CompiledPredicate::ForbidToolUse { .. } => tool_order_indices.push(rule_idx),
             }
+
+            let rule_guard = if predicate_is_non_vacuous(&rule.predicate) {
+                let surf_var = bdd.var(rule.surface.bdd_var_index());
+                let rule_var = bdd.var(
+                    u16::try_from(rule_idx.saturating_add(8)).unwrap_or(u16::MAX),
+                );
+                bdd.and(surf_var, rule_var)
+            } else {
+                robdd::FALSE_BDD
+            };
+            rule_bdds.push(rule_guard);
+            combined_guard = bdd.or(combined_guard, rule_guard);
+        }
+
+        // Check ROBDD satisfiability across active rule guards and detect contradictory numeric bounds.
+        let guard_satisfiable = bdd.is_satisfiable(combined_guard);
+        let mut has_bound_conflict = false;
+        for (i_pos, &i_idx) in numeric_indices.iter().enumerate() {
+            for &j_idx in numeric_indices.iter().skip(i_pos + 1) {
+                if let (Some(ri), Some(rj)) = (set.rules.get(i_idx), set.rules.get(j_idx))
+                    && ri.scope == rj.scope
+                    && ri.surface.matches_surface(rj.surface)
+                    && let (
+                        CompiledPredicate::NumericFloor {
+                            subject_terms: s1,
+                            min_value,
+                            unit: u1,
+                        },
+                        CompiledPredicate::NumericCeiling {
+                            subject_terms: s2,
+                            max_value,
+                            unit: u2,
+                        },
+                    )
+                    | (
+                        CompiledPredicate::NumericCeiling {
+                            subject_terms: s2,
+                            max_value,
+                            unit: u2,
+                        },
+                        CompiledPredicate::NumericFloor {
+                            subject_terms: s1,
+                            min_value,
+                            unit: u1,
+                        },
+                    ) = (&ri.predicate, &rj.predicate)
+                    && u1.eq_ignore_ascii_case(u2)
+                    && s1 == s2
+                    && min_value > max_value
+                    && let (Some(&bi), Some(&bj)) = (rule_bdds.get(i_idx), rule_bdds.get(j_idx))
+                {
+                    let surf_guard = bdd.var(ri.surface.bdd_var_index());
+                    let pair_guard = bdd.and(bi, bj);
+                    has_bound_conflict |= bdd.rules_conflict(surf_guard, pair_guard);
+                }
+            }
         }
 
         let lower_refs: Vec<&[u8]> = lower_bytes.iter().map(Vec::as_slice).collect();
         let exact_refs: Vec<&[u8]> = exact_bytes.iter().map(Vec::as_slice).collect();
 
-        // Verify rule-guard satisfiability and non-contradiction via ROBDD on compile.
-        let mut bdd = robdd::Robdd::new();
-        let mut combined_guard = robdd::FALSE_BDD;
-        for (idx, _) in set.rules.iter().enumerate() {
-            let var = bdd.var(u16::try_from(idx).unwrap_or(u16::MAX));
-            combined_guard = bdd.or(combined_guard, var);
-        }
-        let _ = bdd.is_satisfiable(combined_guard);
-
         Self {
             rules: set.rules.clone(),
+            guard_satisfiable,
+            has_bound_conflict,
             ac_lower: AhoCorasick::build(&lower_refs),
             ac_lower_lens: lower_lens,
             ac_lower_entries: lower_entries,
@@ -306,8 +400,18 @@ impl RuleEngine {
         self.rules.is_empty()
     }
 
+    /// True iff the compiled rule set contains at least one ROBDD-satisfiable active rule guard.
+    pub fn is_satisfiable(&self) -> bool {
+        self.guard_satisfiable
+    }
+
+    /// True iff ROBDD analysis detected contradictory floor/ceiling numeric bounds on identical scope & subject.
+    pub fn has_bound_conflict(&self) -> bool {
+        self.has_bound_conflict
+    }
+
     pub fn evaluate_text(&self, text: &str, surface: RuleSurface) -> Vec<RuleViolation> {
-        if self.rules.is_empty() || text.trim().is_empty() {
+        if !self.guard_satisfiable || self.rules.is_empty() || text.trim().is_empty() {
             return Vec::new();
         }
         let (mut violations, mut hit_rules) = (Vec::new(), Vec::new());
@@ -495,6 +599,9 @@ impl RuleEngine {
     }
 
     pub fn evaluate_stop_message(&self, message: &str) -> Vec<RuleViolation> {
+        if !self.guard_satisfiable {
+            return Vec::new();
+        }
         let mut violations = self.evaluate_text(message, RuleSurface::AllOutput);
         let draft_blocks = extract_fenced_draft_blocks(message);
         if !draft_blocks.trim().is_empty() {
@@ -514,31 +621,28 @@ impl RuleEngine {
         command: Option<&str>,
         cwd: Option<&Path>,
     ) -> Vec<RuleViolation> {
-        if self.rules.is_empty() || is_vestige_control_tool(tool_name) {
+        if !self.guard_satisfiable || self.rules.is_empty() || is_vestige_control_tool(tool_name) {
             return Vec::new();
         }
         let mut violations = Vec::new();
         let family = canonical_tool_family(tool_name);
         if matches!(family, "edit" | "write") {
             if let Some(fp) = file_path {
-                let norm_fp = lexical_normalize_path(fp, cwd).to_ascii_lowercase();
                 for &idx in &self.path_indices {
                     if let Some(rule) = self.rules.get(idx)
                         && let CompiledPredicate::ForbidPathPrefix { path_fragment } =
                             &rule.predicate
+                        && path_matches_anchored_prefix(fp, path_fragment, cwd)
                     {
-                        let frag = lexical_normalize_path(path_fragment, None).to_ascii_lowercase();
-                        if !frag.is_empty() && norm_fp.contains(&frag) {
-                            violations.push(make_violation(
-                                rule,
-                                rule.surface,
-                                fp,
-                                format!(
-                                    "Do not write `{fp}` per active path rule {}.",
-                                    rule.source_memory_id
-                                ),
-                            ));
-                        }
+                        violations.push(make_violation(
+                            rule,
+                            rule.surface,
+                            fp,
+                            format!(
+                                "Do not write `{fp}` per active path rule {}.",
+                                rule.source_memory_id
+                            ),
+                        ));
                     }
                 }
             }
@@ -561,7 +665,6 @@ impl RuleEngine {
         if family == "shell"
             && let Some(cmd) = command
         {
-            let norm_cmd = normalize_for_scan(cmd, true);
             for &idx in &self.command_indices {
                 if let Some(rule) = self.rules.get(idx)
                     && let CompiledPredicate::ForbidCommandPattern { tokens, exact_only } =
@@ -570,11 +673,7 @@ impl RuleEngine {
                     let matched = if *exact_only {
                         matches_exact_command_segment(cmd, tokens)
                     } else {
-                        !tokens.is_empty()
-                            && tokens.iter().all(|t| {
-                                let tl = t.to_ascii_lowercase();
-                                contains_command_token(&norm_cmd, &tl)
-                            })
+                        matches_ast_command_pattern(cmd, tokens)
                     };
                     if matched {
                         violations.push(make_violation(
@@ -602,7 +701,8 @@ impl RuleEngine {
         command: Option<&str>,
         completed_tools: &[String],
     ) -> Vec<RuleViolation> {
-        if self.tool_order_indices.is_empty()
+        if !self.guard_satisfiable
+            || self.tool_order_indices.is_empty()
             || is_vestige_control_tool(tool_name)
             || is_cli_help_inspection(tool_name, command)
         {
@@ -667,24 +767,278 @@ impl RuleEngine {
     }
 }
 
-fn contains_command_token(haystack: &str, needle: &str) -> bool {
-    !needle.is_empty()
-        && haystack
-            .match_indices(needle)
-            .any(|(start, _)| is_word_boundary(haystack, start, start + needle.len()))
+/// Anchors `ForbidPathPrefix` strictly to the repo-relative root (or canonical absolute root if
+/// `path_fragment` is absolute), so `"build"` matches `"build/Form.tsx"` and symlink escapes into
+/// `"build/..."`, while NEVER false-blocking mid-path `"src/components/build/Form.tsx"`.
+fn path_matches_anchored_prefix(fp: &str, path_fragment: &str, cwd: Option<&Path>) -> bool {
+    let raw_frag = path_fragment.trim().replace('\\', "/");
+    let frag_clean = raw_frag
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if frag_clean.is_empty() {
+        return false;
+    }
+
+    let norm_fp = lexical_normalize_path(fp, cwd).to_ascii_lowercase();
+    let frag_is_abs = raw_frag.starts_with('/') || has_drive_prefix(&raw_frag);
+    if frag_is_abs {
+        let norm_frag = lexical_normalize_path(&raw_frag, cwd)
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        return !norm_frag.is_empty()
+            && (norm_fp == norm_frag || norm_fp.starts_with(&format!("{norm_frag}/")));
+    }
+
+    let repo_rel = if let Some(base) = cwd {
+        let norm_base = lexical_normalize_path(&base.to_string_lossy(), None)
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if let Some(stripped) = norm_fp.strip_prefix(&format!("{norm_base}/")) {
+            stripped.to_string()
+        } else if norm_fp == norm_base {
+            String::new()
+        } else {
+            return false;
+        }
+    } else {
+        lexical_normalize_path(fp, None)
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_ascii_lowercase()
+    };
+
+    repo_rel == frag_clean || repo_rel.starts_with(&format!("{frag_clean}/"))
+}
+
+#[derive(Clone, Debug)]
+struct QuotedWord {
+    text: String,
+    quoted: bool,
+}
+
+fn tokenize_segment_with_quotes(seg: &str) -> Vec<QuotedWord> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut saw_quote = false;
+    let chars: Vec<char> = seg.chars().collect();
+    let mut i = 0usize;
+    while let Some(&ch) = chars.get(i) {
+        if ch == '\\'
+            && !in_single
+            && let Some(&nx) = chars.get(i + 1)
+        {
+            cur.push(nx);
+            i += 2;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            saw_quote = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            saw_quote = true;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if !cur.is_empty() || saw_quote {
+                out.push(QuotedWord {
+                    text: std::mem::take(&mut cur),
+                    quoted: saw_quote,
+                });
+                saw_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    if !cur.is_empty() || saw_quote {
+        out.push(QuotedWord {
+            text: cur,
+            quoted: saw_quote,
+        });
+    }
+    out
+}
+
+fn exe_base_lower(tok: &str) -> String {
+    let norm = tok.replace('\\', "/");
+    let leaf = norm.rsplit('/').next().unwrap_or(&norm);
+    leaf.strip_suffix(".exe")
+        .unwrap_or(leaf)
+        .to_ascii_lowercase()
+}
+
+fn is_env_var_assign(tok: &str) -> bool {
+    tok.split_once('=').is_some_and(|(lhs, _)| {
+        !lhs.is_empty()
+            && !lhs.starts_with('-')
+            && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+fn unwrap_leading_command_wrappers(words: &[QuotedWord]) -> &[QuotedWord] {
+    let mut idx = 0usize;
+    while let Some(w) = words.get(idx) {
+        if !w.quoted && is_env_var_assign(&w.text) {
+            idx += 1;
+            continue;
+        }
+        let base = exe_base_lower(&w.text);
+        if base == "command" {
+            let has_v = words
+                .iter()
+                .skip(idx + 1)
+                .take_while(|a| a.text.starts_with('-') && a.text != "--")
+                .any(|a| a.text.contains('v') || a.text.contains('V'));
+            if has_v {
+                break;
+            }
+        }
+        if matches!(
+            base.as_str(),
+            "env" | "time" | "nice" | "command" | "builtin" | "nohup" | "sudo" | "stdbuf" | "exec"
+        ) {
+            idx += 1;
+            while let Some(arg) = words.get(idx) {
+                if arg.text == "--" {
+                    idx += 1;
+                    break;
+                }
+                if !arg.quoted && base == "env" && is_env_var_assign(&arg.text) {
+                    idx += 1;
+                    continue;
+                }
+                if !arg.text.starts_with('-') {
+                    break;
+                }
+                let takes_val = matches!(
+                    (base.as_str(), arg.text.as_str()),
+                    ("nice", "-n")
+                        | ("sudo", "-u" | "-g" | "-C")
+                        | ("env", "-u" | "-C" | "--chdir" | "--unset")
+                        | ("stdbuf", "-i" | "-o" | "-e")
+                );
+                idx += if takes_val { 2 } else { 1 };
+            }
+            continue;
+        }
+        if base == "timeout" {
+            idx += 1;
+            while let Some(arg) = words.get(idx) {
+                if !arg.text.starts_with('-') {
+                    idx += 1;
+                    break;
+                }
+                idx += if matches!(
+                    arg.text.as_str(),
+                    "-k" | "-s" | "--kill-after" | "--signal"
+                ) {
+                    2
+                } else {
+                    1
+                };
+            }
+            continue;
+        }
+        break;
+    }
+    words.get(idx..).unwrap_or(&[])
+}
+
+fn expand_all_command_segments(cmd: &str) -> Vec<Vec<QuotedWord>> {
+    let norm = normalize_for_scan(cmd, false);
+    let mut queue: VecDeque<String> = split_shell_segments(&norm).into();
+    let mut out = Vec::new();
+    for _ in 0..256 {
+        let Some(seg) = queue.pop_front() else {
+            break;
+        };
+        let words = tokenize_segment_with_quotes(&seg);
+        let unwrapped = unwrap_leading_command_wrappers(&words);
+        if unwrapped.is_empty() {
+            continue;
+        }
+        for inner in extract_shell_wrapper_bodies(unwrapped, &seg) {
+            for sub in split_shell_segments(&inner) {
+                queue.push_back(sub);
+            }
+        }
+        out.push(unwrapped.to_vec());
+    }
+    out
 }
 
 fn matches_exact_command_segment(cmd: &str, forbidden_tokens: &[String]) -> bool {
-    let norm_toks = |iter: Box<dyn Iterator<Item = &str> + '_>| -> Vec<String> {
-        iter.map(|t| t.trim_matches(['"', '\'']).to_ascii_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect()
+    let expected: Vec<String> = forbidden_tokens
+        .iter()
+        .map(|t| t.trim_matches(['"', '\'']).to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if expected.is_empty() {
+        return false;
+    }
+    expand_all_command_segments(cmd).iter().any(|words| {
+        if words.len() != expected.len() {
+            return false;
+        }
+        words.iter().enumerate().all(|(i, w)| {
+            let Some(exp) = expected.get(i) else {
+                return false;
+            };
+            if i == 0 {
+                exe_base_lower(&w.text) == exe_base_lower(exp)
+            } else {
+                !w.quoted && w.text.to_ascii_lowercase() == *exp
+            }
+        })
+    })
+}
+
+/// Evaluates `ForbidCommandPattern` strictly against parsed AST command heads and unquoted
+/// command/flag tokens — never matching quoted commit messages or `echo "..."` string literals!
+fn matches_ast_command_pattern(cmd: &str, forbidden_tokens: &[String]) -> bool {
+    let expected: Vec<String> = forbidden_tokens
+        .iter()
+        .map(|t| t.trim_matches(['"', '\'']).to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let Some(exp_head) = expected.first() else {
+        return false;
     };
-    let expected = norm_toks(Box::new(forbidden_tokens.iter().map(String::as_str)));
-    !expected.is_empty()
-        && split_shell_segments(cmd)
-            .iter()
-            .any(|seg| norm_toks(Box::new(seg.split_whitespace())) == expected)
+    let exp_head_base = exe_base_lower(exp_head);
+
+    expand_all_command_segments(cmd).iter().any(|words| {
+        let Some(actual_head) = words.first() else {
+            return false;
+        };
+        if exe_base_lower(&actual_head.text) != exp_head_base {
+            return false;
+        }
+        let mut cursor = 1usize;
+        for req_tok in expected.iter().skip(1) {
+            let mut found = false;
+            while let Some(w) = words.get(cursor) {
+                cursor += 1;
+                if !w.quoted && w.text.to_ascii_lowercase() == *req_tok {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 fn split_shell_segments(cmd: &str) -> Vec<String> {
@@ -693,6 +1047,15 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0usize;
     while let Some(&ch) = chars.get(i) {
+        if ch == '\\'
+            && !in_single
+            && let Some(&nx) = chars.get(i + 1)
+        {
+            cur.push(ch);
+            cur.push(nx);
+            i += 2;
+            continue;
+        }
         if ch == '\'' && !in_double {
             in_single = !in_single;
             cur.push(ch);
@@ -701,13 +1064,33 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
             cur.push(ch);
         } else if !in_single && !in_double {
             let next = chars.get(i + 1).copied();
-            if (ch == '&' && next == Some('&')) || (ch == '|' && next == Some('|')) {
-                segments.push(std::mem::take(&mut cur));
+            if (ch == '>' || ch == '<') && next == Some('&') {
+                cur.push(ch);
+                cur.push('&');
                 i += 2;
                 continue;
             }
-            if matches!(ch, ';' | '|' | '\n' | '\r') {
-                segments.push(std::mem::take(&mut cur));
+            if ch == '&' && next == Some('>') {
+                cur.push('&');
+                cur.push('>');
+                i += 2;
+                continue;
+            }
+            if (ch == '&' && next == Some('&')) || (ch == '|' && next == Some('|')) {
+                if cur.trim().is_empty() {
+                    cur.clear();
+                } else {
+                    segments.push(std::mem::take(&mut cur));
+                }
+                i += 2;
+                continue;
+            }
+            if matches!(ch, ';' | '|' | '&' | '\n' | '\r' | '(' | ')') {
+                if cur.trim().is_empty() {
+                    cur.clear();
+                } else {
+                    segments.push(std::mem::take(&mut cur));
+                }
                 i += 1;
                 continue;
             }
@@ -904,51 +1287,36 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&Path>) -> String {
     lex
 }
 
+/// Matches forbidden/gated shell verbs strictly at the unwrapped command head (`FP-43`),
+/// never on non-command arguments (`cargo test rg` or `git commit -m "grep"`).
 fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
     if verbs.is_empty() {
         return None;
     }
-    let mut queue: VecDeque<String> = split_shell_segments(cmd).into();
-    for _ in 0..512 {
-        let Some(seg) = queue.pop_front() else {
-            break;
-        };
-        let tokens: Vec<String> = seg
-            .split_whitespace()
-            .map(|t| {
-                t.trim_matches(['"', '\'', ';', ',', '(', ')', '{', '}', '`', '$'])
-                    .to_ascii_lowercase()
-            })
-            .filter(|t| !t.is_empty())
-            .collect();
-        if tokens.is_empty() {
+    for words in expand_all_command_segments(cmd) {
+        let Some(head_word) = words.first() else {
             continue;
-        }
-        for inner in extract_shell_wrapper_bodies(&seg) {
-            queue.extend(split_shell_segments(&inner));
-        }
+        };
+        let head_base = exe_base_lower(&head_word.text);
+        let head_no_sh = head_base.strip_suffix(".sh").unwrap_or(&head_base);
         for verb in verbs {
             let v_low = verb.trim().to_ascii_lowercase();
             let v_words: Vec<&str> = v_low.split_whitespace().collect();
-            if v_words.is_empty() {
+            let Some(&first_target) = v_words.first() else {
+                continue;
+            };
+            if head_base != first_target && head_no_sh != first_target {
                 continue;
             }
-            if let [target] = v_words.as_slice() {
-                if tokens.iter().take(4).any(|t| {
-                    let tb = t
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or(t)
-                        .trim_end_matches(".exe");
-                    tb == *target || tb.strip_suffix(".sh") == Some(*target)
-                }) {
-                    return Some(verb.clone());
-                }
-            } else if tokens.windows(v_words.len()).any(|w| {
-                w.iter()
-                    .zip(&v_words)
-                    .all(|(tok, target)| tok.rsplit(['/', '\\']).next().unwrap_or(tok) == *target)
-            }) {
+            if v_words.len() == 1 {
+                return Some(verb.clone());
+            }
+            let tail_matches = v_words.iter().skip(1).enumerate().all(|(offset, &target)| {
+                words
+                    .get(offset + 1)
+                    .is_some_and(|w| !w.quoted && exe_base_lower(&w.text) == target)
+            });
+            if tail_matches {
                 return Some(verb.clone());
             }
         }
@@ -956,77 +1324,99 @@ fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
     None
 }
 
-fn extract_shell_wrapper_bodies(seg: &str) -> Vec<String> {
+fn extract_shell_wrapper_bodies(unwrapped: &[QuotedWord], raw_seg: &str) -> Vec<String> {
     let mut bodies = Vec::new();
-    let low = seg.to_ascii_lowercase();
-    for marker in [
-        " -command ",
-        " -lc ",
-        " -c ",
-        " /c ",
-        " -s ",
-        " --split-string ",
-    ] {
-        if let Some(pos) = low.find(marker) {
-            let clean = seg
-                .get(pos + marker.len()..)
-                .unwrap_or("")
-                .trim()
-                .trim_matches(['"', '\'']);
-            if !clean.is_empty() {
-                bodies.push(clean.to_string());
+    if let Some(head) = unwrapped.first() {
+        let base = exe_base_lower(&head.text);
+        if base == "eval" && unwrapped.len() >= 2 {
+            let joined = unwrapped
+                .iter()
+                .skip(1)
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !joined.trim().is_empty() {
+                bodies.push(joined);
+            }
+        } else if matches!(
+            base.as_str(),
+            "sh" | "bash" | "zsh" | "dash" | "pwsh" | "powershell" | "cmd"
+        ) {
+            for (idx, w) in unwrapped.iter().enumerate().skip(1) {
+                let low = w.text.to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "-c" | "-lc" | "-ic" | "-xc" | "-command" | "/c" | "/k" | "/r"
+                ) {
+                    if let Some(script) = unwrapped.get(idx + 1)
+                        && !script.text.trim().is_empty()
+                    {
+                        bodies.push(script.text.clone());
+                    }
+                    break;
+                }
+            }
+        } else if base == "env" {
+            for (idx, w) in unwrapped.iter().enumerate().skip(1) {
+                if matches!(w.text.as_str(), "-S" | "--split-string")
+                    && let Some(script) = unwrapped.get(idx + 1)
+                {
+                    bodies.push(script.text.clone());
+                }
             }
         }
     }
-    let trimmed = seg.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("eval ")
-        .or_else(|| trimmed.strip_prefix("EVAL "))
-    {
-        let clean = rest.trim().trim_matches(['"', '\'']);
-        if !clean.is_empty() {
-            bodies.push(clean.to_string());
+
+    // Also extract command substitutions `$(...)` and backticks outside single quotes.
+    let chars: Vec<char> = raw_seg.chars().collect();
+    let mut in_single = false;
+    let mut i = 0usize;
+    while let Some(&c) = chars.get(i) {
+        if c == '\\' && !in_single {
+            i += 2;
+            continue;
         }
-    }
-    let mut rest = seg;
-    for _ in 0..16 {
-        let Some(pos) = rest.find("$(") else {
-            break;
-        };
-        let after = rest.get(pos + 2..).unwrap_or("");
-        let (mut depth, mut end) = (1usize, None);
-        for (idx, b) in after.bytes().enumerate() {
-            match b {
-                b'(' => depth += 1,
-                b')' => {
+        if c == '\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && c == '$' && chars.get(i + 1) == Some(&'(') {
+            let (mut depth, mut j, mut inner) = (1usize, i + 2, String::new());
+            while let Some(&ch) = chars.get(j) {
+                if ch == '(' {
+                    depth += 1;
+                } else if ch == ')' {
                     depth -= 1;
                     if depth == 0 {
-                        end = Some(idx);
                         break;
                     }
                 }
-                _ => {}
+                inner.push(ch);
+                j += 1;
             }
+            if !inner.trim().is_empty() {
+                bodies.push(inner.trim().to_string());
+            }
+            i = j + 1;
+            continue;
         }
-        let Some(end_idx) = end else {
-            break;
-        };
-        let inner = after.get(..end_idx).unwrap_or("").trim();
-        if !inner.is_empty() {
-            bodies.push(inner.to_string());
+        if !in_single && c == '`' {
+            let (mut j, mut inner) = (i + 1, String::new());
+            while let Some(&ch) = chars.get(j) {
+                if ch == '`' {
+                    break;
+                }
+                inner.push(ch);
+                j += 1;
+            }
+            if !inner.trim().is_empty() {
+                bodies.push(inner.trim().to_string());
+            }
+            i = j + 1;
+            continue;
         }
-        rest = after
-            .get(end_idx..)
-            .and_then(|s| s.strip_prefix(')'))
-            .unwrap_or("");
-    }
-    let mut bt = seg.split('`');
-    let _ = bt.next();
-    while let Some(inner) = bt.next() {
-        let _ = bt.next();
-        if !inner.trim().is_empty() {
-            bodies.push(inner.trim().to_string());
-        }
+        i += 1;
     }
     bodies
 }

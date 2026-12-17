@@ -9,7 +9,8 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use crate::error::StrataError;
 use crate::format::{
     self, Frame, FrameRecord, GENESIS_PREV_SEGMENT_HASH, HEADER_WIRE_SIZE, SEGMENT_MAGIC,
-    SEGMENT_VERSION, SegmentHeader, SegmentTrailer, TRAILER_WIRE_SIZE, frame_hash, payload_blake3,
+    SEGMENT_VERSION, SegmentHeader, SegmentTrailer, TRAILER_MAGIC, TRAILER_WIRE_SIZE, frame_hash,
+    payload_blake3,
 };
 use crate::lockfile::DirLock;
 use crate::log::{
@@ -26,7 +27,6 @@ type ExtendStep = (u64, Option<(u64, [u8; 32])>, bool);
 /// One writer's chain, verified under a pinned public key.
 pub struct ReplicaLog {
     dir: PathBuf,
-    _lock: DirLock,
     verifying: VerifyingKey,
 }
 
@@ -39,11 +39,12 @@ impl ReplicaLog {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         refuse_signing_seed(&dir)?;
-        let lock = DirLock::acquire(&dir)?;
-        pin_writer_key(&dir, &writer_verifying_key)?;
+        {
+            let _lock = DirLock::acquire(&dir)?;
+            pin_writer_key(&dir, &writer_verifying_key)?;
+        }
         let replica = Self {
             dir,
-            _lock: lock,
             verifying: writer_verifying_key,
         };
         let _ = replica.read_frames()?;
@@ -72,6 +73,11 @@ impl ReplicaLog {
 
     /// Start a segment with the peer's header.
     pub fn begin_segment(&mut self, header: &SegmentHeader) -> Result<(), StrataError> {
+        let _lock = DirLock::acquire(&self.dir)?;
+        self.begin_segment_locked(header)
+    }
+
+    fn begin_segment_locked(&self, header: &SegmentHeader) -> Result<(), StrataError> {
         if header.magic != SEGMENT_MAGIC || header.version != SEGMENT_VERSION {
             return Err(StrataError::Corrupt(
                 "replica refused a segment header with a bad magic or version".into(),
@@ -114,6 +120,11 @@ impl ReplicaLog {
 
     /// Append one verified frame extending the active unsealed segment tail.
     pub fn append_frame(&mut self, frame: &Frame) -> Result<SeqAck, StrataError> {
+        let _lock = DirLock::acquire(&self.dir)?;
+        self.append_frame_locked(frame)
+    }
+
+    fn append_frame_locked(&self, frame: &Frame) -> Result<SeqAck, StrataError> {
         if frame.payload_blake3 != payload_blake3(frame.kind, &frame.payload) {
             return Err(StrataError::Corrupt(
                 "replica refused a frame whose payload_blake3 does not recompute".into(),
@@ -147,6 +158,11 @@ impl ReplicaLog {
 
     /// Append a verified signed trailer to the active segment.
     pub fn append_trailer(&mut self, trailer: &SegmentTrailer) -> Result<(), StrataError> {
+        let _lock = DirLock::acquire(&self.dir)?;
+        self.append_trailer_locked(trailer)
+    }
+
+    fn append_trailer_locked(&self, trailer: &SegmentTrailer) -> Result<(), StrataError> {
         let (path, bytes) = self.active_unsealed()?;
         let header = parse_header(&bytes).ok_or_else(|| {
             StrataError::Corrupt("replica active segment header does not decode".into())
@@ -173,6 +189,11 @@ impl ReplicaLog {
 
     /// Verify `bytes` as a complete segment and persist it byte-for-byte.
     pub fn ingest_segment(&mut self, bytes: &[u8]) -> Result<u64, StrataError> {
+        let _lock = DirLock::acquire(&self.dir)?;
+        self.ingest_segment_locked(bytes)
+    }
+
+    fn ingest_segment_locked(&self, bytes: &[u8]) -> Result<u64, StrataError> {
         let header = parse_header(bytes).ok_or_else(|| {
             StrataError::Corrupt("replica refused a segment whose header does not decode".into())
         })?;
@@ -240,6 +261,7 @@ impl ReplicaLog {
 
     /// Bring this replica up to the segment files in `src`.
     pub fn sync_from_dir(&mut self, src: &Path) -> Result<(), StrataError> {
+        let _lock = DirLock::acquire(&self.dir)?;
         let sources = seg_files(src)?;
         let locals = list_segments(&self.dir).unwrap_or_default();
         if sources.len() < locals.len() {
@@ -269,7 +291,7 @@ impl ReplicaLog {
             ));
         }
         for source in sources.iter().skip(locals.len()) {
-            self.ingest_segment(&fs::read(source)?)?;
+            self.ingest_segment_locked(&fs::read(source)?)?;
         }
         Ok(())
     }
@@ -280,6 +302,7 @@ impl ReplicaLog {
         src: &Path,
         max_new_frames: u64,
     ) -> Result<ReplicaStep, StrataError> {
+        let _lock = DirLock::acquire(&self.dir)?;
         if max_new_frames == 0 {
             return Ok(ReplicaStep {
                 frames_added: 0,
@@ -320,7 +343,7 @@ impl ReplicaLog {
                             "replica refused a segment whose header does not decode".into(),
                         )
                     })?;
-                    self.begin_segment(&header)?;
+                    self.begin_segment_locked(&header)?;
                 }
                 None => {
                     return Err(StrataError::Corrupt(
@@ -349,7 +372,7 @@ impl ReplicaLog {
         })
     }
 
-    fn extend_budget(&mut self, incoming: &[u8], budget: u64) -> Result<ExtendStep, StrataError> {
+    fn extend_budget(&self, incoming: &[u8], budget: u64) -> Result<ExtendStep, StrataError> {
         let header = parse_header(incoming).ok_or_else(|| {
             StrataError::Corrupt("replica extension header does not decode".into())
         })?;
@@ -382,7 +405,7 @@ impl ReplicaLog {
             if added >= budget {
                 return Ok((added, last, false));
             }
-            let ack = self.append_frame(&frame)?;
+            let ack = self.append_frame_locked(&frame)?;
             last = Some((ack.seq, ack.frame_hash));
             added += 1;
         }
@@ -395,7 +418,7 @@ impl ReplicaLog {
                         .is_ok_and(|bytes| matches!(stop_of(&bytes), TailStop::Trailer { .. }))
                 });
             if !sealed {
-                self.append_trailer(&trailer)?;
+                self.append_trailer_locked(&trailer)?;
             }
         }
         Ok((added, last, true))
@@ -456,6 +479,9 @@ fn check_trailer(
     header: &SegmentHeader,
     key: &VerifyingKey,
 ) -> Result<(), String> {
+    if trailer.magic != TRAILER_MAGIC {
+        return Err("bad trailer magic".into());
+    }
     if trailer.frame_count != state.frame_count {
         return Err(format!(
             "frame_count {} != scanned {}",

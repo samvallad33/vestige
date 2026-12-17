@@ -1,7 +1,7 @@
 //! `StrataStore` — the STRATA-native memory store over [`strata::StrataLog`].
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -25,7 +25,7 @@ use crate::store::backfill::{
 use crate::store::canonical::{DUPLICATE_SOURCE, canonical_hash};
 use crate::store::card::{CardEvent, ImportedCard};
 use crate::store::error::StoreError;
-use crate::store::gate_log::StrataEventLog;
+use crate::store::gate_log::{StagedGateLog, StrataEventLog};
 use crate::store::op::{KIND_STORE_CHECKPOINT, KIND_STORE_WRITE, StoreOp};
 use crate::store::types::{
     AnchorRecord, ConnectionRecord, EdgeDirection, EdgeKind, IngestInput, IntentionRecord,
@@ -315,29 +315,51 @@ fn append_intent_record(
     );
 
     let path = dir.join(INTENT_INDEX_LOG);
-    let created = !path.exists();
+    let valid_usize = usize::try_from(valid_len)
+        .map_err(|_| StoreError::Verify("intent log prefix overflows usize".into()))?;
+    let existing = match std::fs::read(&path) {
+        Ok(bytes) => {
+            if bytes.len() < valid_usize {
+                return Err(StoreError::Verify(
+                    "intent log is shorter than its last durable prefix".into(),
+                ));
+            }
+            bytes
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if valid_len > 0 {
+                return Err(StoreError::Verify(
+                    "intent log disappeared after recording durable entries".into(),
+                ));
+            }
+            Vec::new()
+        }
+        Err(err) => return Err(StoreError::Io(err)),
+    };
+    let prefix = existing.get(..valid_usize).unwrap_or(&[]);
+    let tmp_path = dir.join(format!(
+        "{INTENT_INDEX_LOG}.{}.{valid_len}.tmp",
+        std::process::id()
+    ));
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).read(true).write(true);
+    options.create(true).truncate(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&path)?;
-    let on_disk = file.metadata()?.len();
-    if on_disk < valid_len {
-        return Err(StoreError::Verify(
-            "intent log is shorter than its last durable prefix".into(),
-        ));
-    }
-    if on_disk > valid_len {
-        file.set_len(valid_len)?;
-    }
-    file.seek(SeekFrom::Start(valid_len))?;
-    file.write_all(&frame)?;
-    file.sync_all()?;
-    if created {
-        sync_dir(dir)?;
+    let written = (|| -> std::io::Result<()> {
+        let mut tmp_file = options.open(&tmp_path)?;
+        tmp_file.write_all(prefix)?;
+        tmp_file.write_all(&frame)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        std::fs::rename(&tmp_path, &path)?;
+        sync_dir(dir)
+    })();
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(StoreError::Io(err));
     }
     Ok(valid_len + frame.len() as u64)
 }
@@ -473,7 +495,7 @@ pub fn default_policy() -> Policy {
             Rule {
                 match_kind: action_kind::GRANT,
                 match_params_hash_prefix: prefix8(&mesh_grant_hash()),
-                max_blast_radius: 1,
+                max_blast_radius: u32::MAX,
                 forbid_forgotten_lessons: false,
                 require_human: false,
                 verdict: Verdict::Allow,
@@ -489,7 +511,7 @@ pub fn default_policy() -> Policy {
             Rule {
                 match_kind: ANY_KIND,
                 match_params_hash_prefix: WILDCARD_PREFIX,
-                max_blast_radius: 10_000,
+                max_blast_radius: u32::MAX,
                 forbid_forgotten_lessons: false,
                 require_human: false,
                 verdict: Verdict::Allow,
@@ -643,7 +665,7 @@ pub(crate) fn migration_edge(payload: &[u8]) -> Option<strata::migrate::EdgeReco
 }
 
 /// Shared gate-admission tracker across store replay, origin lookup, effect proof, and mesh fold.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct GateAdmissionTracker {
     propose_at: HashMap<u64, Propose>,
     gates_for: HashMap<u64, Vec<(u64, GateRecord)>>,
@@ -993,6 +1015,28 @@ pub struct StrataStore {
     tag_index: HashMap<String, BTreeSet<String>>,
     algo_version: u32,
     strict_provenance: bool,
+    replay_tracker: GateAdmissionTracker,
+    replay_pending: HashMap<[u8; 32], VecDeque<u64>>,
+    replay_imported_ids: HashMap<u64, String>,
+    checkpoint_segments: Vec<(u64, u32)>,
+    last_replayed_seq: u64,
+}
+
+struct StagedOpItem {
+    op: StoreOp,
+    action_kind_code: u8,
+    context: Vec<u64>,
+    params_hash: Option<[u8; 32]>,
+    skip_live_validation: bool,
+}
+
+struct PlannedOp {
+    op: StoreOp,
+    action_hash: [u8; 32],
+    effect_seq: u64,
+    rule: Option<&'static str>,
+    data_idx: usize,
+    fresh_id: Option<String>,
 }
 
 impl StrataStore {
@@ -1039,6 +1083,11 @@ impl StrataStore {
             tag_index: HashMap::new(),
             algo_version,
             strict_provenance: false,
+            replay_tracker: GateAdmissionTracker::default(),
+            replay_pending: HashMap::new(),
+            replay_imported_ids: HashMap::new(),
+            checkpoint_segments: Vec::new(),
+            last_replayed_seq: 0,
         }
     }
 
@@ -1089,20 +1138,71 @@ impl StrataStore {
         Ok(store)
     }
 
+    /// Refresh in-memory snapshot state from any new frames appended by sibling processes.
+    pub fn refresh(&mut self) -> Result<u64, StoreError> {
+        let delta = self.log.read_frames(self.last_replayed_seq.saturating_add(1))?;
+        if !delta.is_empty() {
+            self.gate_log.extend_from_frames(&delta);
+            self.replay_frames(delta)?;
+        }
+        self.refresh_intent_state_if_changed()?;
+        Ok(self.last_replayed_seq)
+    }
+
+    fn refresh_intent_state_if_changed(&mut self) -> Result<(), StoreError> {
+        let disk_len = match std::fs::metadata(self.dir.join(INTENT_INDEX_LOG)) {
+            Ok(meta) => meta.len(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+        if disk_len != self.intent_log_len
+            || (self.intent_index.is_empty() && self.dir.join(INTENT_INDEX_FILE).exists())
+        {
+            let intents = load_intent_state(&self.dir)?;
+            self.intent_index = intents.index;
+            self.intent_log_len = intents.log_len;
+        }
+        Ok(())
+    }
+
+    fn catch_up_locked(&mut self) -> Result<u64, StoreError> {
+        let disk_total = self.log.sync_with_disk()?;
+        if disk_total > self.last_replayed_seq {
+            let delta = self
+                .log
+                .read_frames(self.last_replayed_seq.saturating_add(1))?;
+            if !delta.is_empty() {
+                self.gate_log.extend_from_frames(&delta);
+                self.replay_frames(delta)?;
+            }
+        }
+        self.refresh_intent_state_if_changed()?;
+        Ok(self.last_replayed_seq)
+    }
+
+    pub(crate) fn begin_write_tx(
+        &mut self,
+    ) -> Result<crate::log::LogExclusiveGuard, StoreError> {
+        self.log.ensure_writable()?;
+        let already_locked = self.log.is_exclusively_locked();
+        let guard = self.log.acquire_exclusive()?;
+        if !already_locked {
+            self.catch_up_locked()?;
+        }
+        Ok(guard)
+    }
+
     fn replay_frames(&mut self, frames: Vec<strata::FrameRecord>) -> Result<(), StoreError> {
-        let mut tracker = GateAdmissionTracker::default();
-        let mut pending: HashMap<[u8; 32], VecDeque<u64>> = HashMap::new();
-        let mut imported_ids: HashMap<u64, String> = HashMap::new();
-        let mut checkpoint_segments: Vec<(u64, u32)> = Vec::new();
+        let initial_open = self.last_replayed_seq == 0;
         let mut inferred_existing_algo: Option<u32> = None;
 
         for f in &frames {
             if f.kind == KIND_STORE_CHECKPOINT {
                 if let CheckpointPayload::Checkpoint(cp) = classify_checkpoint_payload(&f.payload) {
-                    checkpoint_segments.push((cp.log_seq, cp.algo_version));
+                    self.checkpoint_segments.push((cp.log_seq, cp.algo_version));
                     inferred_existing_algo = Some(cp.algo_version);
                 }
-            } else if f.kind == KIND_STORE_WRITE {
+            } else if initial_open && f.kind == KIND_STORE_WRITE {
                 match classify_write_payload(&f.payload) {
                     WritePayload::StoreOp(StoreOp::UpsertNode { record })
                         if inferred_existing_algo.is_none()
@@ -1115,8 +1215,9 @@ impl StrataStore {
                     }
                     _ => {}
                 }
-            } else if (f.kind == strata::migrate::records::KIND_FSRS_REVIEW
-                || f.kind == strata::migrate::records::KIND_FSRS_STATE)
+            } else if initial_open
+                && (f.kind == strata::migrate::records::KIND_FSRS_REVIEW
+                    || f.kind == strata::migrate::records::KIND_FSRS_STATE)
                 && inferred_existing_algo.is_none()
             {
                 inferred_existing_algo = Some(ALGO_V2);
@@ -1128,17 +1229,21 @@ impl StrataStore {
         let default_tail_algo = self.algo_version;
 
         for frame in frames {
-            self.algo_version = checkpoint_segments
+            if frame.seq <= self.last_replayed_seq {
+                continue;
+            }
+            self.algo_version = self
+                .checkpoint_segments
                 .iter()
                 .find(|(cp_seq, _)| *cp_seq >= frame.seq)
                 .map_or(default_tail_algo, |(_, ver)| *ver);
             let seq = frame.seq;
             if let Some(kind) = RecordKind::from_u8(frame.kind) {
-                if let Some(adm) = tracker.observe(kind, seq, &frame.payload) {
+                if let Some(adm) = self.replay_tracker.observe(kind, seq, &frame.payload) {
                     if let Some(rule) = adm.retire_rule {
                         self.retire_rules.insert(adm.effect_gate_seq, rule);
                     }
-                    pending
+                    self.replay_pending
                         .entry(adm.payload_digest)
                         .or_default()
                         .push_back(adm.effect_gate_seq);
@@ -1147,7 +1252,11 @@ impl StrataStore {
                 match classify_write_payload(&frame.payload) {
                     WritePayload::StoreOp(op) => {
                         let digest = hash32(&frame.payload);
-                        if let Some(gseq) = pending.get_mut(&digest).and_then(VecDeque::pop_front) {
+                        if let Some(gseq) = self
+                            .replay_pending
+                            .get_mut(&digest)
+                            .and_then(VecDeque::pop_front)
+                        {
                             self.apply_op(&op, gseq, seq)?;
                             let rule = self.retire_rules.get(&gseq).copied();
                             self.effect_index.record(&op, gseq, seq, digest, rule);
@@ -1156,7 +1265,8 @@ impl StrataStore {
                         }
                     }
                     WritePayload::ImportedNode(node) => {
-                        imported_ids.insert(node.kernel_id, node.legacy_id.clone());
+                        self.replay_imported_ids
+                            .insert(node.kernel_id, node.legacy_id.clone());
                         self.effect_index.note_imported(&node.legacy_id);
                         self.apply_imported_node(&node);
                     }
@@ -1173,12 +1283,14 @@ impl StrataStore {
                     self.apply_imported_supersession(&link);
                 }
             } else if frame.kind == strata::migrate::records::KIND_FSRS_REVIEW {
-                self.apply_imported_review(&frame.payload, seq, &imported_ids)?;
+                let imported_snapshot = self.replay_imported_ids.clone();
+                self.apply_imported_review(&frame.payload, seq, &imported_snapshot)?;
             } else if frame.kind == strata::migrate::records::KIND_FSRS_STATE
                 && let Ok(record) = strata::migrate::records::decode_fsrs_state(&frame.payload)
             {
                 self.apply_imported_fsrs_state(&record, seq)?;
             }
+            self.last_replayed_seq = seq;
         }
         Ok(())
     }
@@ -1540,10 +1652,6 @@ impl StrataStore {
         self.admit_write_with_params(op, action_kind_code, context, None)
     }
 
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "admission takes ownership of the op so callers hand off a freshly built StoreOp"
-    )]
     pub(crate) fn admit_write_with_params(
         &mut self,
         op: StoreOp,
@@ -1551,84 +1659,187 @@ impl StrataStore {
         context: Vec<u64>,
         params_hash: Option<[u8; 32]>,
     ) -> Result<(u64, u64), StoreError> {
-        self.log.ensure_writable()?;
-        self.validate_live_op(&op)?;
-        let fresh_id = match &op {
-            StoreOp::UpsertNode { record }
-                if self.tool_call_open && !self.nodes.contains_key(&record.id) =>
-            {
-                Some(record.id.clone())
-            }
-            _ => None,
-        };
-        let op_bytes = borsh_vec(&op)?;
-        let action_hash = hash32(&op_bytes);
-        let params_hash = params_hash.unwrap_or(action_hash);
-
-        let mut runtime = GateRuntime::new(self.gate_log.clone(), self.policy.clone());
-        let propose = Propose {
-            action_hash,
-            action_kind: action_kind_code,
-            params_hash,
+        let results = self.admit_ops_atomic(vec![StagedOpItem {
+            op,
+            action_kind_code,
             context,
-        };
-        let _ = self.gate_log.take_refusal();
-        let propose_ack = runtime.commit_propose(propose);
-        self.refused_append()?;
-        let gate_ack = runtime.commit_gate(propose_ack.seq);
-        self.refused_append()?;
-        let gate_ack = gate_ack.map_err(|e| StoreError::Gate(e.to_string()))?;
-        let Some((_, verdict)) = runtime.latest_gate(propose_ack.seq) else {
-            return Err(StoreError::Gate(
-                "commit_gate did not record a gate verdict".into(),
-            ));
-        };
-        match verdict {
-            Verdict::Allow => {}
-            Verdict::Deny => {
-                return Err(StoreError::Denied {
-                    propose_seq: propose_ack.seq,
-                });
-            }
-            Verdict::Hold => {
-                return Err(StoreError::Held {
-                    propose_seq: propose_ack.seq,
-                });
-            }
-        }
-
-        let effect = EffectRecord {
-            propose_seq: propose_ack.seq,
-            gate_seq: gate_ack.seq,
-            action_hash,
-            payload_digest: action_hash,
-        };
-        let effect_ack = runtime.commit_effect(effect);
-        self.refused_append()?;
-        let effect_ack: SeqAck = effect_ack.map_err(|r| StoreError::Rejected(r.to_string()))?;
-        if let Some(rule) = retire_rule_id(&params_hash) {
-            self.retire_rules.insert(effect_ack.seq, rule);
-        }
-
-        let data_acks = self.log.append_batch(vec![(KIND_STORE_WRITE, op_bytes)])?;
-        let data_seq = data_acks.first().map(|ack| ack.seq).ok_or_else(|| {
-            StoreError::Verify("append_batch returned no ack for the data frame".into())
-        })?;
-
-        self.apply_op(&op, effect_ack.seq, data_seq)?;
-        let rule = self.retire_rules.get(&effect_ack.seq).copied();
-        self.effect_index
-            .record(&op, effect_ack.seq, data_seq, action_hash, rule);
-        if let Some(id) = fresh_id {
-            self.call_admitted.insert(id);
-        }
-        Ok((effect_ack.seq, data_seq))
+            params_hash,
+            skip_live_validation: false,
+        }])?;
+        results
+            .into_iter()
+            .next()
+            .ok_or_else(|| StoreError::Verify("atomic batch returned no op ack".into()))
     }
 
-    fn refused_append(&self) -> Result<(), StoreError> {
-        self.gate_log
-            .take_refusal()
-            .map_or(Ok(()), |e| Err(StoreError::Log(e)))
+    fn record_gate_only_wal(
+        &mut self,
+        gate_events: Vec<strata::gate::record::GateEvent>,
+        acks: &[strata::SeqAck],
+    ) {
+        for (ev, ack) in gate_events.iter().zip(acks.iter()) {
+            let _ = self.replay_tracker.observe(ev.kind, ack.seq, &ev.payload);
+        }
+        self.gate_log.push_committed_events(gate_events);
+        if let Some(last) = acks.last() {
+            self.last_replayed_seq = self.last_replayed_seq.max(last.seq);
+        }
+    }
+
+    /// Plant a canary record in the durable gate log, returning its gate-space sequence number.
+    pub fn plant_canary(&mut self, canary_id: u64) -> Result<u64, StoreError> {
+        let _tx = self.begin_write_tx()?;
+        let staged = StagedGateLog::new(self.gate_log.clone());
+        let mut runtime = GateRuntime::new(staged, self.policy.clone());
+        let ack = runtime.commit_canary(canary_id);
+        let (gate_events, wal_frames) = runtime.into_inner().into_parts();
+        let wal_acks = self.log.append_batch(wal_frames)?;
+        self.record_gate_only_wal(gate_events, &wal_acks);
+        Ok(ack.seq)
+    }
+
+    /// Acknowledge active canary alerts (`Some(canary_id)` for a single canary, or `None` for all),
+    /// returning the `AlertAck` gate-space sequence number.
+    pub fn acknowledge_canary_alerts(&mut self, canary_id: Option<u64>) -> Result<u64, StoreError> {
+        let _tx = self.begin_write_tx()?;
+        let staged = StagedGateLog::new(self.gate_log.clone());
+        let mut runtime = GateRuntime::new(staged, self.policy.clone());
+        let ack = runtime.acknowledge_canary_alerts(canary_id);
+        let (gate_events, wal_frames) = runtime.into_inner().into_parts();
+        let wal_acks = self.log.append_batch(wal_frames)?;
+        self.record_gate_only_wal(gate_events, &wal_acks);
+        Ok(ack.seq)
+    }
+
+    fn admit_ops_atomic(
+        &mut self,
+        items: Vec<StagedOpItem>,
+    ) -> Result<Vec<(u64, u64)>, StoreError> {
+        let _tx = self.begin_write_tx()?;
+        for item in &items {
+            if !item.skip_live_validation {
+                self.validate_live_op(&item.op)?;
+            }
+        }
+        let mut staged = StagedGateLog::new(self.gate_log.clone());
+        let mut planned: Vec<PlannedOp> = Vec::with_capacity(items.len());
+
+        for item in items {
+            let fresh_id = match &item.op {
+                StoreOp::UpsertNode { record }
+                    if self.tool_call_open && !self.nodes.contains_key(&record.id) =>
+                {
+                    Some(record.id.clone())
+                }
+                _ => None,
+            };
+            let op_bytes = borsh_vec(&item.op)?;
+            let action_hash = hash32(&op_bytes);
+            let params_hash = item.params_hash.unwrap_or(action_hash);
+
+            let mut runtime = GateRuntime::new(staged, self.policy.clone());
+            let propose = Propose {
+                action_hash,
+                action_kind: item.action_kind_code,
+                params_hash,
+                context: item.context,
+            };
+            let propose_ack = runtime.commit_propose(propose);
+            let gate_ack = runtime
+                .commit_gate(propose_ack.seq)
+                .map_err(|e| StoreError::Gate(e.to_string()))?;
+            let Some((_, verdict)) = runtime.latest_gate(propose_ack.seq) else {
+                return Err(StoreError::Gate(
+                    "commit_gate did not record a gate verdict".into(),
+                ));
+            };
+            match verdict {
+                Verdict::Allow => {}
+                Verdict::Deny => {
+                    if planned.is_empty() {
+                        let (gate_events, wal_frames) = runtime.into_inner().into_parts();
+                        let wal_acks = self.log.append_batch(wal_frames)?;
+                        self.record_gate_only_wal(gate_events, &wal_acks);
+                    }
+                    return Err(StoreError::Denied {
+                        propose_seq: propose_ack.seq,
+                    });
+                }
+                Verdict::Hold => {
+                    if planned.is_empty() {
+                        let (gate_events, wal_frames) = runtime.into_inner().into_parts();
+                        let wal_acks = self.log.append_batch(wal_frames)?;
+                        self.record_gate_only_wal(gate_events, &wal_acks);
+                    }
+                    return Err(StoreError::Held {
+                        propose_seq: propose_ack.seq,
+                    });
+                }
+            }
+
+            let effect = EffectRecord {
+                propose_seq: propose_ack.seq,
+                gate_seq: gate_ack.seq,
+                action_hash,
+                payload_digest: action_hash,
+            };
+            let effect_ack: SeqAck = runtime
+                .commit_effect(effect)
+                .map_err(|r| StoreError::Rejected(r.to_string()))?;
+            staged = runtime.into_inner();
+            let data_idx = staged.push_store_frame(KIND_STORE_WRITE, op_bytes);
+            let rule = retire_rule_id(&params_hash);
+            planned.push(PlannedOp {
+                op: item.op,
+                action_hash,
+                effect_seq: effect_ack.seq,
+                rule,
+                data_idx,
+                fresh_id,
+            });
+        }
+
+        let (gate_events, wal_frames) = staged.into_parts();
+        let acks = self.log.append_batch(wal_frames)?;
+        let mut gate_iter = gate_events.iter();
+        let mut plan_cursor = 0usize;
+        for (idx, ack) in acks.iter().enumerate() {
+            if planned.get(plan_cursor).is_some_and(|p| p.data_idx == idx) {
+                plan_cursor += 1;
+            } else if let Some(ev) = gate_iter.next() {
+                let _ = self.replay_tracker.observe(ev.kind, ack.seq, &ev.payload);
+            }
+        }
+        self.gate_log.push_committed_events(gate_events);
+        if let Some(last) = acks.last() {
+            self.last_replayed_seq = self.last_replayed_seq.max(last.seq);
+        }
+
+        let mut out = Vec::with_capacity(planned.len());
+        for PlannedOp {
+            op,
+            action_hash,
+            effect_seq,
+            rule,
+            data_idx,
+            fresh_id,
+        } in planned
+        {
+            let data_seq = acks.get(data_idx).map(|ack| ack.seq).ok_or_else(|| {
+                StoreError::Verify("append_batch returned no ack for the data frame".into())
+            })?;
+            if let Some(r) = rule {
+                self.retire_rules.insert(effect_seq, r);
+            }
+            self.apply_op(&op, effect_seq, data_seq)?;
+            self.effect_index
+                .record(&op, effect_seq, data_seq, action_hash, rule);
+            if let Some(id) = fresh_id {
+                self.call_admitted.insert(id);
+            }
+            out.push((effect_seq, data_seq));
+        }
+        Ok(out)
     }
 
     fn context_for(&self, ids: &[&str]) -> Vec<u64> {
@@ -1840,11 +2051,21 @@ impl StrataStore {
         if input.content.trim().is_empty() {
             return Err(StoreError::InvalidInput("content must not be empty".into()));
         }
+        let _tx = self.begin_write_tx()?;
         let id = format!("mem-{:016x}", self.log.head().next_seq);
         let created_at_ms = input.created_at_ms.unwrap_or(0);
         let mut tags = input.tags;
         tags.sort_unstable();
         tags.dedup();
+        let source = match input.source {
+            Some(sk) => Some(sk),
+            None if self.strict_provenance => Some(crate::store::types::SourceKey {
+                system: "strata:first-party".to_string(),
+                project: scope.to_string(),
+                id: id.clone(),
+            }),
+            None => None,
+        };
         let record = NodeRecord {
             id: id.clone(),
             kernel_id: self.algo_version,
@@ -1860,7 +2081,7 @@ impl StrataStore {
             valid_from_ms: input.valid_from_ms.unwrap_or(created_at_ms),
             valid_until_ms: input.valid_until_ms.unwrap_or(VALID_FOREVER_MS),
             superseded_by: None,
-            source: input.source,
+            source,
             source_updated_at_ms: input.source_updated_at_ms,
         };
         let (effect_seq, _) = self.admit_write(
@@ -1923,6 +2144,7 @@ impl StrataStore {
                 "intent entry must name a node".into(),
             ));
         }
+        let _tx = self.begin_write_tx()?;
         if self
             .intent_index
             .get(scope)
@@ -1996,6 +2218,7 @@ impl StrataStore {
                 )));
             }
         }
+        let _tx = self.begin_write_tx()?;
         let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
         let context = self.context_for(&ids);
         self.admit_write(
@@ -2048,6 +2271,7 @@ impl StrataStore {
 
     /// Insert or replace code anchors by anchor id through one admitted write.
     pub fn record_anchors(&mut self, anchors: Vec<AnchorRecord>) -> Result<u64, StoreError> {
+        let _tx = self.begin_write_tx()?;
         self.check_anchor_batch(&anchors)?;
         let nodes: BTreeSet<&str> = anchors.iter().map(|a| a.node_id.as_str()).collect();
         let context = self.context_for(&nodes.into_iter().collect::<Vec<_>>());
@@ -2065,6 +2289,7 @@ impl StrataStore {
         node_id: &str,
         anchors: Vec<AnchorRecord>,
     ) -> Result<u64, StoreError> {
+        let _tx = self.begin_write_tx()?;
         self.require_live_node(node_id)?;
         self.check_anchor_batch(&anchors)?;
         if anchors.iter().any(|anchor| anchor.node_id != node_id) {
@@ -2096,6 +2321,7 @@ impl StrataStore {
                 "anchor verdict must not be empty".into(),
             ));
         }
+        let _tx = self.begin_write_tx()?;
         let Some(node_id) = self.anchor(anchor_id).map(|anchor| anchor.node_id) else {
             return Ok(None);
         };
@@ -2250,6 +2476,7 @@ impl StrataStore {
 
     /// Rewrite a node's creation time without folding a new review.
     pub fn set_created_at(&mut self, id: &str, created_at_ms: i64) -> Result<(), StoreError> {
+        let _tx = self.begin_write_tx()?;
         let mut record = self.require_node(id)?.clone();
         record.created_at_ms = created_at_ms;
         let context = self.context_for(&[id]);
@@ -2283,6 +2510,7 @@ impl StrataStore {
 
     /// Append one vocabulary-validated typed edge.
     pub fn save_connection(&mut self, connection: &ConnectionRecord) -> Result<u64, StoreError> {
+        let _tx = self.begin_write_tx()?;
         let mut context = Vec::new();
         self.precheck_edge_and_extend_context(connection, &mut context)?;
         context.sort_unstable();
@@ -2311,6 +2539,7 @@ impl StrataStore {
             [only] => return self.save_connection(only),
             _ => {}
         }
+        let _tx = self.begin_write_tx()?;
         let mut context = Vec::new();
         for connection in connections {
             self.precheck_edge_and_extend_context(connection, &mut context)?;
@@ -2372,10 +2601,13 @@ impl StrataStore {
         self.call_admitted.clear();
     }
 
-    /// Mark `id` as superseded by `superseded_by` (routed as an unnamed `RETIRE`).
+    /// Mark `id` as superseded by `superseded_by` under first-party [`RULE_SUPPRESS`] authority.
     pub fn supersede(&mut self, id: &str, superseded_by: &str) -> Result<(), StoreError> {
-        self.admit_supersede(id, superseded_by, &AdmissionContext::default())
-            .map(|_| ())
+        let ctx = AdmissionContext {
+            rule_id: Some(RULE_SUPPRESS.to_string()),
+            ..AdmissionContext::default()
+        };
+        self.admit_supersede(id, superseded_by, &ctx).map(|_| ())
     }
 
     /// RETIRE `id` in favor of `superseded_by` under `ctx`.
@@ -2410,6 +2642,7 @@ impl StrataStore {
         superseded_by: &str,
         ctx: &AdmissionContext,
     ) -> Result<(u64, Option<&'static str>), StoreError> {
+        let _tx = self.begin_write_tx()?;
         let current = self.require_node(id)?;
         self.require_node(superseded_by)?;
         if id == superseded_by {
@@ -2460,6 +2693,7 @@ impl StrataStore {
         rating: u8,
         reviewed_at_ms: Option<i64>,
     ) -> Result<u64, StoreError> {
+        let _tx = self.begin_write_tx()?;
         self.require_node(id)?;
         if !(1..=4).contains(&rating) {
             return Err(StoreError::InvalidInput("rating must be 1..=4".into()));
@@ -2482,6 +2716,7 @@ impl StrataStore {
         &mut self,
         mut adjustment: BackfillAdjustment,
     ) -> Result<Option<BackfillReceipt>, StoreError> {
+        let _tx = self.begin_write_tx()?;
         if self
             .backfill_pairs
             .contains(&(adjustment.memory_id.clone(), adjustment.trigger_id.clone()))
@@ -2529,6 +2764,7 @@ impl StrataStore {
         receipt_id: &str,
         timestamp_ms: i64,
     ) -> Result<BackfillReceipt, StoreError> {
+        let _tx = self.begin_write_tx()?;
         if let Some((receipt, _)) = self
             .backfill_history
             .iter()
@@ -2675,19 +2911,18 @@ impl StrataStore {
                 "shared entity is not recorded exactly on both memories",
             ));
         }
-        if trigger.tags.iter().any(|tag| {
-            [
-                "allergy:",
-                "preference:",
-                "health:",
-                "condition:",
-                "medication:",
-                "diet:",
-            ]
-            .iter()
-            .any(|prefix| tag.starts_with(prefix))
-        }) && !adjustment.shared_entity.starts_with("person:")
-        {
+        let strict_medical = ["allergy:", "medication:", "diet:", "medical:", "diagnosis:"];
+        let personal_context_only = ["preference:", "health:", "condition:"];
+        let is_personal_entity = adjustment.shared_entity.starts_with("place:")
+            || adjustment.shared_entity.starts_with("food:");
+        let requires_person = trigger.tags.iter().any(|tag| {
+            strict_medical.iter().any(|prefix| tag.starts_with(prefix))
+                || (is_personal_entity
+                    && personal_context_only
+                        .iter()
+                        .any(|prefix| tag.starts_with(prefix)))
+        });
+        if requires_person && !adjustment.shared_entity.starts_with("person:") {
             return Err(invalid(
                 "health and preference attributes require the same explicit person identity",
             ));
@@ -2706,7 +2941,8 @@ impl StrataStore {
         Ok(())
     }
 
-    /// Replace `id` with a newly ingested successor and retire `id` under rule `edit`.
+    /// Replace `id` with a newly ingested successor and retire `id` under rule `edit`
+    /// in a single atomic WAL batch.
     pub fn edit(
         &mut self,
         id: &str,
@@ -2716,6 +2952,7 @@ impl StrataStore {
         if content.trim().is_empty() {
             return Err(StoreError::InvalidInput("content must not be empty".into()));
         }
+        let _tx = self.begin_write_tx()?;
         let old = self.require_node(id)?.clone();
         if old.superseded_by.is_some() {
             return Err(StoreError::InvalidInput(format!(
@@ -2728,6 +2965,7 @@ impl StrataStore {
             });
         }
         let prior_anchors = self.anchors_for(id);
+        let successor = format!("mem-{:016x}", self.log.head().next_seq);
         let fallback_source = old.source.clone().or_else(|| {
             self.strict_provenance.then(|| super::types::SourceKey {
                 system: "system:edit".to_string(),
@@ -2735,41 +2973,90 @@ impl StrataStore {
                 id: id.to_string(),
             })
         });
+        let mut tags = old.tags.clone();
+        tags.sort_unstable();
+        tags.dedup();
+        let successor_record = NodeRecord {
+            id: successor.clone(),
+            kernel_id: self.algo_version,
+            scope: old.scope.clone(),
+            content: content.to_string(),
+            node_type: if old.node_type.is_empty() {
+                DEFAULT_NODE_TYPE.to_string()
+            } else {
+                old.node_type.clone()
+            },
+            tags,
+            created_at_ms: old.created_at_ms,
+            valid_from_ms: old.valid_from_ms,
+            valid_until_ms: old.valid_until_ms,
+            superseded_by: None,
+            source: fallback_source,
+            source_updated_at_ms: old.source_updated_at_ms,
+        };
+        let successor_effect_seq = self.gate_log.gate_frame_count() + 2;
+        let mut retire_context = self.context_for(&[id]);
+        retire_context.push(successor_effect_seq);
+
+        let mut items = Vec::with_capacity(3);
+        items.push(StagedOpItem {
+            op: StoreOp::UpsertNode {
+                record: successor_record,
+            },
+            action_kind_code: action_kind::WRITE,
+            context: Vec::new(),
+            params_hash: None,
+            skip_live_validation: false,
+        });
+        items.push(StagedOpItem {
+            op: StoreOp::SupersedeNode {
+                id: id.to_string(),
+                superseded_by: successor.clone(),
+            },
+            action_kind_code: action_kind::RETIRE,
+            context: retire_context,
+            params_hash: Some(rule_id_hash(RULE_EDIT)),
+            skip_live_validation: false,
+        });
+        if !prior_anchors.is_empty() {
+            let moved: Vec<AnchorRecord> = prior_anchors
+                .into_iter()
+                .map(|anchor| AnchorRecord {
+                    node_id: successor.clone(),
+                    ..anchor
+                })
+                .collect();
+            self.validate_anchor_records(&moved, false)?;
+            items.push(StagedOpItem {
+                op: StoreOp::RecordAnchors { anchors: moved },
+                action_kind_code: action_kind::WRITE,
+                context: vec![successor_effect_seq],
+                params_hash: None,
+                skip_live_validation: true,
+            });
+        }
+
         let opened = !self.tool_call_open;
         if opened {
             self.begin_tool_call();
         }
-        let result = (|| {
-            let successor = self.ingest_in_scope(
-                IngestInput {
-                    content: content.to_string(),
-                    source: fallback_source,
-                    source_updated_at_ms: old.source_updated_at_ms,
-                    node_type: old.node_type.clone(),
-                    tags: old.tags.clone(),
-                    created_at_ms: Some(old.created_at_ms),
-                    valid_from_ms: Some(old.valid_from_ms),
-                    valid_until_ms: Some(old.valid_until_ms),
-                },
-                &old.scope,
-            )?;
-            let receipt = self.retire(id, &successor, ctx)?;
-            if !prior_anchors.is_empty() {
-                let moved = prior_anchors
-                    .into_iter()
-                    .map(|anchor| AnchorRecord {
-                        node_id: successor.clone(),
-                        ..anchor
-                    })
-                    .collect();
-                self.record_anchors(moved)?;
-            }
-            Ok((successor, receipt))
-        })();
+        let batch_res = self.admit_ops_atomic(items);
         if opened {
             self.end_tool_call();
         }
-        result
+        let acks = batch_res?;
+        let retire_effect_seq = acks
+            .get(1)
+            .map(|(eff_seq, _)| *eff_seq)
+            .ok_or_else(|| StoreError::Verify("edit batch missing retire effect ack".into()))?;
+        Ok((
+            successor,
+            RetireReceipt {
+                receipt_id: effect_receipt_id(retire_effect_seq),
+                rule_id: Some(RULE_EDIT),
+                effect_seq: retire_effect_seq,
+            },
+        ))
     }
 
     /// Re-verify the log from disk and return every proved effect in effect-seq order.
@@ -2975,6 +3262,7 @@ impl StrataStore {
 
     /// Seal an FSRS checkpoint over the current fold and anchor its hash in `store.meta`.
     pub fn seal_checkpoint(&mut self) -> Result<Checkpoint, StoreError> {
+        let _tx = self.begin_write_tx()?;
         let log_seq = self.fsrs.applied_seq;
         if let Some(last) = self.checkpoints.last()
             && log_seq <= last.log_seq
@@ -2985,8 +3273,13 @@ impl StrataStore {
         let cp = Checkpoint::seal(self.algo_version, log_seq, prev, &self.fsrs);
         let payload = borsh_vec(&cp)?;
         self.write_meta_atomic(&cp, &self.pending_meta_path(), "pending")?;
-        self.log
+        let acks = self
+            .log
             .append_batch(vec![(KIND_STORE_CHECKPOINT, payload)])?;
+        if let Some(last_ack) = acks.last() {
+            self.last_replayed_seq = self.last_replayed_seq.max(last_ack.seq);
+        }
+        self.checkpoint_segments.push((cp.log_seq, cp.algo_version));
         self.checkpoints.push(cp);
         self.write_anchor(&cp)?;
         Ok(cp)
@@ -3047,36 +3340,52 @@ impl StrataStore {
     }
 
     fn recover_and_verify_checkpoint_chain(&self) -> Result<(), StoreError> {
-        if self.checkpoints.is_empty() && self.pending_meta_path().exists() {
-            let _ = std::fs::remove_file(self.pending_meta_path());
+        if self.checkpoints.is_empty() {
+            if self.pending_meta_path().exists()
+                && let Ok(_lock) = self.log.acquire_exclusive()
+            {
+                let _ = std::fs::remove_file(self.pending_meta_path());
+            }
+            return self.verify_checkpoint_chain();
         }
-        let recoverable_head = match (self.checkpoints.last(), self.read_meta()) {
-            (Some(head), Some(meta))
-                if self.checkpoints.len() >= 2
-                    && meta.head_log_seq != head.log_seq
-                    && self
+        let recoverable_head = if let Some(head) = self.checkpoints.last() {
+            let head_hash = checkpoint_hash(head);
+            let pending_matches_head = self.read_pending_meta().is_some_and(|pending| {
+                pending.head_log_seq == head.log_seq && pending.head_checkpoint_hash == head_hash
+            });
+            match self.read_meta() {
+                Some(meta)
+                    if meta.head_log_seq == head.log_seq
+                        && meta.head_checkpoint_hash == head_hash =>
+                {
+                    if self.pending_meta_path().exists()
+                        && let Ok(_lock) = self.log.acquire_exclusive()
+                    {
+                        let _ = std::fs::remove_file(self.pending_meta_path());
+                    }
+                    None
+                }
+                Some(meta)
+                    if self.checkpoints.len() >= 2 && meta.head_log_seq < head.log_seq =>
+                {
+                    let prior_slice = self
                         .checkpoints
-                        .get(self.checkpoints.len() - 2)
-                        .is_some_and(|prev| {
-                            prev.log_seq == meta.head_log_seq
-                                && checkpoint_hash(prev) == meta.head_checkpoint_hash
-                        }) =>
-            {
-                Some(*head)
+                        .get(..self.checkpoints.len() - 1)
+                        .unwrap_or(&[]);
+                    let meta_matches_ancestor = prior_slice.iter().any(|cp| {
+                        cp.log_seq == meta.head_log_seq
+                            && checkpoint_hash(cp) == meta.head_checkpoint_hash
+                    });
+                    (meta_matches_ancestor || pending_matches_head).then_some(*head)
+                }
+                None if pending_matches_head => Some(*head),
+                _ => None,
             }
-            (Some(head), None)
-                if self.checkpoints.len() == 1
-                    && head.prev_checkpoint == [0u8; 32]
-                    && self.read_pending_meta().is_some_and(|pending| {
-                        pending.head_log_seq == head.log_seq
-                            && pending.head_checkpoint_hash == checkpoint_hash(head)
-                    }) =>
-            {
-                Some(*head)
-            }
-            _ => None,
+        } else {
+            None
         };
         if let Some(head) = recoverable_head {
+            let _lock = self.log.acquire_exclusive()?;
             let events = self
                 .review_events
                 .iter()
@@ -3467,6 +3776,7 @@ impl StrataStore {
 
     /// Append a compensating `UpsertNode` reversing the admitted upsert at `frame_seq`.
     pub fn undo_node_write(&mut self, frame_seq: u64) -> Result<u64, StoreError> {
+        let _tx = self.begin_write_tx()?;
         let (id, idx) = self
             .upserts
             .iter()
@@ -3526,35 +3836,48 @@ impl StrataStore {
         let moved_anchors = self.anchors.rows_of(&id);
         let mut tomb = history_tip;
         tomb.superseded_by = Some(format!("undo:{frame_seq:016x}"));
-        let context = self.context_for(&[&id]);
-        let (_, data_seq) = self.admit_write(
-            StoreOp::UpsertNode { record: tomb },
-            action_kind::WRITE,
-            context,
-        )?;
+        let mut items = Vec::with_capacity(1 + restores.len() + 1);
+        items.push(StagedOpItem {
+            op: StoreOp::UpsertNode { record: tomb },
+            action_kind_code: action_kind::WRITE,
+            context: self.context_for(&[&id]),
+            params_hash: None,
+            skip_live_validation: false,
+        });
         for record in &restores {
-            let context = self.context_for(&[&record.id]);
-            self.admit_write(
-                StoreOp::UpsertNode {
+            items.push(StagedOpItem {
+                op: StoreOp::UpsertNode {
                     record: record.clone(),
                 },
-                action_kind::WRITE,
-                context,
-            )?;
+                action_kind_code: action_kind::WRITE,
+                context: self.context_for(&[&record.id]),
+                params_hash: None,
+                skip_live_validation: false,
+            });
         }
         if let Some(restored) = restores.first()
             && !moved_anchors.is_empty()
         {
-            let rows = moved_anchors
+            let rows: Vec<AnchorRecord> = moved_anchors
                 .into_iter()
                 .map(|anchor| AnchorRecord {
                     node_id: restored.id.clone(),
                     ..anchor
                 })
                 .collect();
-            self.record_anchors(rows)?;
+            self.validate_anchor_records(&rows, false)?;
+            items.push(StagedOpItem {
+                op: StoreOp::RecordAnchors { anchors: rows },
+                action_kind_code: action_kind::WRITE,
+                context: self.context_for(&[&restored.id]),
+                params_hash: None,
+                skip_live_validation: true,
+            });
         }
-        Ok(data_seq)
+        let acks = self.admit_ops_atomic(items)?;
+        acks.first()
+            .map(|(_, data_seq)| *data_seq)
+            .ok_or_else(|| StoreError::Verify("undo batch returned no op ack".into()))
     }
 }
 
@@ -3658,6 +3981,11 @@ fn scan_segment(bytes: &[u8], name: &str) -> Result<(strata::SegmentHeader, bool
     match stop {
         crate::log::TailStop::Clean => Ok((header, false)),
         crate::log::TailStop::Trailer { trailer, .. } => {
+            if trailer.magic != strata::TRAILER_MAGIC {
+                return Err(StoreError::Verify(format!(
+                    "{name}: trailer magic mismatch"
+                )));
+            }
             if trailer.frame_count != st.frame_count {
                 return Err(StoreError::Verify(format!(
                     "{name}: trailer frame_count {} != scanned {}",

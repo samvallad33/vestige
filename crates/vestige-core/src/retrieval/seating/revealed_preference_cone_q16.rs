@@ -26,7 +26,6 @@ pub(in crate::retrieval) struct RevealedPrefCandidate {
 }
 
 /// Closed-class detector for factual past-tense / retrospective lookup queries where recommendation-style revealed-preference lifting must NEVER fire.
-/// hardcode-scan: closed-class (English past-tense auxiliaries and WH-interrogative frames only).
 pub(in crate::retrieval) fn is_factual_past_lookup_query(query: &str) -> bool {
     let ql = query.trim().to_ascii_lowercase();
     ql.contains("did i ")
@@ -45,7 +44,6 @@ pub(in crate::retrieval) fn is_factual_past_lookup_query(query: &str) -> bool {
 }
 
 /// Closed-class detector for recommendation / personalization request queries.
-/// hardcode-scan: closed-class (modal advice, recommendation, and request-framing auxiliaries only).
 pub(in crate::retrieval) fn is_recommendation_request_query(query: &str, pref_on: bool) -> bool {
     if is_factual_past_lookup_query(query) {
         return false;
@@ -80,7 +78,6 @@ pub(in crate::retrieval) fn is_recommendation_request_query(query: &str, pref_on
 }
 
 /// Closed-class detector for 1st-person self-disclosure / ownership / learning / aspiration frames on a user turn — fires EVEN WHEN the turn ends with a question (`tr.is_question == true`).
-/// hardcode-scan: closed-class (1st-person pronouns, progressive/optative auxiliaries, and possessive cues only).
 pub(in crate::retrieval) fn self_disclosure_strength_q16(ix: &Index, ti: usize) -> u64 {
     let Some(tr) = ix.turns.get(ti) else {
         return 0;
@@ -110,7 +107,6 @@ pub(in crate::retrieval) fn self_disclosure_strength_q16(ix: &Index, ti: usize) 
     }
 
     // 2. Closed-class 1st-person learning, upgrade, aspiration, ownership, and bouletic frames that routinely appear inside user questions (revealed preference evidence!).
-    // hardcode-scan: closed-class (1st-person progressive/bouletic/possessive grammatical frames only)
     const REVEALED_PREF_FRAMES: &[&str] = &[
         "i'm trying to ",
         "i\u{2019}m trying to ",

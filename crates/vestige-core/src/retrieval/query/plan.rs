@@ -14,7 +14,6 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     // Strip trailing closed-class output-formatting constraints ("Mention ONLY and ONLY five items.") so constraint words/cardinalities never pollute lexical BM25 groups on ordering/summary queries.
     let plan_text: &str = {
         let low_full = q.text.to_ascii_lowercase();
-        // hardcode-scan: closed-class (trailing output-formatting instruction clauses)
         let cut = ["mention only", "list only", "give only", "return only"]
             .iter()
             .filter_map(|pat| low_full.rfind(pat))
@@ -45,7 +44,6 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         })
         .collect();
     // Closed-class exclusion prepositions ("other than <NP>", "besides <NP>", "apart from <NP>", "except for <NP>", "except <NP>"): capture the governed NP tokens up to comma/clause/aux/WH boundary so excluded items never receive positive exact/focal credit.
-    // hardcode-scan: closed-class (exclusion prepositions and clause/auxiliary boundaries)
     let mut excluded_words: DetHashSet<String> = DetHashSet::default();
     let q_is_wh_excl = wh_slots(plan_text) != 0
         || q_low_plan.starts_with("other than ")
@@ -205,7 +203,6 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     let corpus_df = |id: u32| ix.t_own_stats.df.get(&id).copied().unwrap_or(0);
 
     // Porphyry Genus Discount (`porphyry_scene_discount`): Syntactic WH-determined head noun in `["what"|"which", <head>, <closed_aux_or_prep>, ...]` (or `[<prep>, "what"|"which", <head>, <closed_aux_or_prep>, ...]`) denotes the queried category rather than the instance value in the document.
-    // hardcode-scan: closed-class (WH-determiner + auxiliary/preposition syntactic slot)
     let wh_det_pos: Option<usize> =
         if matches!(raw_q.first().map(String::as_str), Some("what" | "which")) {
             Some(0)
@@ -225,10 +222,8 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         let clean = orig.trim_matches(|c: char| !c.is_alphanumeric());
         clean.len() >= 2 && clean.chars().next().is_some_and(char::is_uppercase)
     });
-    // hardcode-scan: closed-class (WH-determiner auxiliary/preposition syntactic slot)
     let is_closed_post_head = |tok: &str| -> bool { in_closed_set_2(tok) };
     // Closed-class epistemic/hypothetical modal query framing (`"Would X likely..."`, `"What might X..."`):
-    // hardcode-scan: closed-class (epistemic modal interrogative markers)
     let is_hypothetical_modal_q = matches!(raw_q.first().map(String::as_str), Some("would"))
         || raw_q.windows(2).any(|p| {
             (matches!(p[0].as_str(), "what" | "which" | "who" | "where" | "how")
@@ -259,7 +254,6 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         }
         true
     };
-    // hardcode-scan: closed-class (first-person pronouns exclude personal attribute nouns from ontological genus discount)
     let has_first_person_q = raw_q.iter().any(|w| {
         matches!(
             w.as_str(),
@@ -290,7 +284,6 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 "kind" | "kinds" | "type" | "types" | "sort" | "sorts"
             )
         {
-            // hardcode-scan: closed-class (taxonomic WH classifier nouns in "what kind/type/sort of")
             taxonomic_drop_mask |= 1u64 << (wi + 1);
         } else if (is_closed_post_head(w2) || has_later_cap_entity)
             && is_discountable_genus_word(h1)
@@ -333,7 +326,6 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         if !seen_toks.insert(w.clone()) {
             continue;
         }
-        // hardcode-scan: closed-class (epistemic/modal framing modifiers on hypothetical queries)
         let is_hyp_scaffold = is_hypothetical_modal_q
             && (matches!(w.as_str(), "likely" | "potentially")
                 || (has_later_cap_entity
@@ -386,7 +378,6 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
             || intent.is_event_sequence
             || q_low_plan.contains("order in which")
             || q_low_plan.contains("walk me through");
-        // hardcode-scan: closed-class (meta-task and ordering/enumeration scaffold operators)
         let is_meta_task_framing =
             can_demote_framing && is_order_or_sum_q && in_closed_set_3(w.as_str());
         let is_frame = (can_demote_framing && frame_token(w)) || is_meta_task_framing;
@@ -662,7 +653,8 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     } else {
         crate::zero_overlap::ounis_zero_overlap_gate(terms.iter().map(|t| corpus_df(t.id)))
     };
-    if p.enable_hypernyms && gate_open {
+    let is_code_query_plan = is_technical_code_query(&q.text, q.scope());
+    if p.enable_hypernyms && gate_open && !is_code_query_plan {
         for (w, g) in &expandable {
             let mut morph_cands: Vec<String> = vec![w.clone()];
             if let Some(sing) = w.strip_suffix("es").or_else(|| w.strip_suffix('s')) {
@@ -722,7 +714,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
 
     // Phase 3 Steps 7 & 8: Full Human-Knowledge Lexicon (Princeton WordNet 3.1 4-POS + Roget's 1911 Thesaurus + GeoNames Gazetteer + ConceptNet 5.7), strictly IC-weighted and STRICTLY gated to OOV / vocabulary-mismatch query groups (`!group_has_corpus_hit`), NEVER diluting in-corpus Single-Hop / Adversarial exact matches or modifying `t_own`/`t_raw`.
     let ns_plan = ix.session_turns.len();
-    if p.enable_hypernyms && !gate_open && ns_plan >= 8 {
+    if p.enable_hypernyms && !gate_open && !is_code_query_plan && ns_plan >= 8 {
         use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
 
         let ns_u32 = ns_plan as u32;
@@ -1022,7 +1014,7 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     }
 
     // Exact technical handles in the query (`Url`, `Email`, `CommitSha`, `IssueRef`, `Version`, `FilePath`).
-    for h_str in extract_exact_technical_handles(&q.text) {
+    for h_str in extract_exact_technical_handles_scoped(&q.text, q.scope()) {
         if let Some(id) = ix.vocab.get(&h_str) {
             terms.push(QTerm {
                 id,
@@ -1172,10 +1164,10 @@ pub(crate) fn find_unique_typo_fallback(vocab_names: &[String], w: &str) -> Opti
         if !cb.iter().all(|b| b.is_ascii_lowercase()) {
             continue;
         }
-        let is_adj_swap = cb.len() == wb.len()
+        let is_adj_swap = allow_edit1 && cb.len() == wb.len()
             && damerau_lev_1(wb, cb)
             && wb.iter().zip(cb).filter(|(x, y)| x != y).count() == 2;
-        let is_bounded_typo = allow_edit1 && damerau_lev_1(wb, cb);
+        let is_bounded_typo = allow_edit1 && wb.len() >= 8 && cb.len() >= 8 && damerau_lev_1(wb, cb);
         if is_adj_swap || is_bounded_typo {
             let cst = stem(cand);
             if let Some((_, ref prev_st)) = found {
@@ -1275,7 +1267,7 @@ pub(in crate::retrieval) fn step9_push_typo_fallback(
     // 2. Lowercase `len >= 6` unique DL-1 / prefix-abbrev OR `>= 8x` DF-dominant DL-1 snap:
     let typo_opt = find_unique_typo_fallback(&ix.vocab.names, w).or_else(|| {
         let wb = w.as_bytes();
-        if wb.len() < 6 || !wb.iter().all(|b| b.is_ascii_lowercase()) {
+        if wb.len() < 8 || !wb.iter().all(|b| b.is_ascii_lowercase()) {
             return None;
         }
         if !crate::wordnet::senses(w).is_empty() {
@@ -1332,7 +1324,6 @@ pub(in crate::retrieval) fn step9_push_typo_fallback(
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "about", "after", "are", "at", "before", "by", "can", "could", "did", "do", "does",
         "during", "for", "from", "had", "has", "have", "how", "in", "is", "may", "might", "on",
@@ -1344,7 +1335,6 @@ fn in_closed_set_1(k: impl AsRef<str>) -> bool {
 
 #[inline]
 fn in_closed_set_2(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "are", "at", "by", "can", "could", "did", "do", "does", "for", "from", "had", "has",
         "have", "in", "is", "may", "might", "of", "on", "should", "that", "to", "was", "were",
@@ -1355,12 +1345,10 @@ fn in_closed_set_2(k: impl AsRef<str>) -> bool {
 
 #[inline]
 fn in_closed_set_3(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "across", "aspects", "brought", "give", "items", "order", "overview", "provide", "related",
         "summary", "timeline", "various", "walk",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &[
         "comprehensive",
         "conversations",
@@ -1376,7 +1364,6 @@ fn in_closed_set_3(k: impl AsRef<str>) -> bool {
 
 #[inline]
 fn in_closed_set_4(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "a", "an", "are", "could", "did", "do", "does", "had", "has", "have", "is", "kind", "may",
         "might", "of", "should", "sort", "the", "type", "was", "were", "would",

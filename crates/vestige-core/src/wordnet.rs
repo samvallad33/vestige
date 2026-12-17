@@ -4,7 +4,7 @@
 //! `scripts/hardcode_scan.sh` and unit tests) with zero open-class word lists.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 const DATA_NOUN: &str = include_str!("../data/wordnet-3.1/data.noun");
@@ -41,6 +41,9 @@ struct Tables {
     instance_surnames: HashMap<String, Vec<u32>>,
     gloss_to_synsets: HashMap<String, Vec<u32>>,
     synset_lex_filenum: HashMap<u32, u8>,
+    topic_domains: HashMap<u32, Vec<u32>>,
+    proper_locations: HashSet<String>,
+    lowercase_non_locations: HashSet<String>,
 }
 
 fn push_unique<T: PartialEq>(v: &mut Vec<T>, x: T) {
@@ -116,7 +119,8 @@ fn parse(data: &str) -> Tables {
         let Some(own) = f.first().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
-        if let Some(lf) = f.get(1).and_then(|s| s.parse::<u8>().ok())
+        let syn_lf = f.get(1).and_then(|s| s.parse::<u8>().ok());
+        if let Some(lf) = syn_lf
             && lf < 64
         {
             out.synset_lex_filenum.insert(own, lf);
@@ -152,6 +156,9 @@ fn parse(data: &str) -> Tables {
                 "!" => {
                     push_unique(out.antonyms.entry(own).or_default(), o);
                     push_unique(out.antonyms.entry(o).or_default(), own);
+                }
+                ";c" => {
+                    push_unique(out.topic_domains.entry(own).or_default(), o);
                 }
                 _ => {}
             }
@@ -205,6 +212,11 @@ fn parse(data: &str) -> Tables {
                 continue;
             }
             let key = lemma.to_lowercase();
+            if syn_lf == Some(15) && lemma.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
+                out.proper_locations.insert(key.clone());
+            } else if syn_lf != Some(15) && lemma.bytes().all(|b| !b.is_ascii_uppercase()) {
+                out.lowercase_non_locations.insert(key.clone());
+            }
             push_unique(out.senses.entry(key.clone()).or_default(), own);
             push_unique(out.lemmas.entry(own).or_default(), key);
         }
@@ -410,7 +422,6 @@ fn parse(data: &str) -> Tables {
                 if let Some(st) = neg_start {
                     let mut seg: Vec<&str> = Vec::new();
                     for &w in words.iter().skip(st).take(10) {
-                        // hardcode-scan: closed-class (conjunctions, determiners, prepositions)
                         if matches!(w, "or" | "and" | "nor") {
                             record_neg_seg(
                                 &seg,
@@ -422,7 +433,6 @@ fn parse(data: &str) -> Tables {
                             seg.clear();
                             continue;
                         }
-                        // hardcode-scan: closed-class (prepositional/quantifier boundary markers)
                         if matches!(
                             w,
                             "at" | "in"
@@ -439,7 +449,6 @@ fn parse(data: &str) -> Tables {
                         ) {
                             break;
                         }
-                        // hardcode-scan: closed-class (indefinite quantifiers/articles)
                         if matches!(w, "any" | "all" | "other" | "a" | "an" | "the") {
                             continue;
                         }
@@ -955,7 +964,6 @@ pub fn opposite_cardinal_direction(word: &str) -> Option<&'static str> {
     table().cardinal_opposite.get(word).map(String::as_str)
 }
 
-// hardcode-scan: closed-class (derivational adjectival-to-nominal suffixes `-ant -> -ance`, `-ent -> -ence`)
 const ADJ_NOMINAL_DETACH: &[(&str, &str)] = &[("ant", "ance"), ("ent", "ence"), ("ic", "ia")];
 
 fn normalize_nominal_phrase(term: &str) -> Option<String> {
@@ -1155,7 +1163,6 @@ fn full_table() -> &'static FullLexicon {
     FULL.get_or_init(parse_full_wordnet)
 }
 
-// hardcode-scan: closed-class (English inflectional morphology stripping for WordNet lemma lookup)
 const FULL_MORPH_DETACH: &[(&str, &str)] = &[
     ("ies", "y"),
     ("ied", "y"),
@@ -1191,50 +1198,6 @@ fn full_senses_of<'a>(lex: &'a FullLexicon, word: &str) -> &'a [u32] {
     &[]
 }
 
-fn is_typo_distance_one(wb: &[u8], kb: &[u8]) -> bool {
-    if kb.len() == wb.len() {
-        let mut prev_mismatch: Option<(usize, u8, u8)> = None;
-        let mut transposed = false;
-        let mut dc = 0usize;
-        for (i, (&w_byte, &k_byte)) in wb.iter().zip(kb.iter()).enumerate() {
-            if w_byte != k_byte {
-                dc += 1;
-                if dc == 1 {
-                    prev_mismatch = Some((i, w_byte, k_byte));
-                } else if dc == 2
-                    && let Some((pi, pw, pk)) = prev_mismatch
-                    && pi + 1 == i
-                    && pw == k_byte
-                    && pk == w_byte
-                {
-                    transposed = true;
-                } else {
-                    return false;
-                }
-            }
-        }
-        dc == 1 || (dc == 2 && transposed)
-    } else {
-        let (s, l) = if wb.len() < kb.len() {
-            (wb, kb)
-        } else {
-            (kb, wb)
-        };
-        let (mut i, mut j, mut skip) = (0usize, 0usize, false);
-        while let (Some(&sb), Some(&lb)) = (s.get(i), l.get(j)) {
-            if sb == lb {
-                i += 1;
-                j += 1;
-            } else if skip {
-                return false;
-            } else {
-                skip = true;
-                j += 1;
-            }
-        }
-        true
-    }
-}
 
 fn bump_score(scores: &mut HashMap<&'static str, u16>, cand: &'static str, key: &str, w: u16) {
     if cand != key {
@@ -1258,33 +1221,7 @@ pub fn full_lexicon_neighbors(word: &str) -> Vec<(&'static str, u16)> {
     let lex = full_table();
     let noun_tbl = table();
     let mut scores: HashMap<&'static str, u16> = HashMap::new();
-    let direct_ss = full_senses_of(lex, &key);
-    let ss: &[u32] = if !direct_ss.is_empty() {
-        direct_ss
-    } else if let Some(&first) = key.as_bytes().first()
-        && key.len() >= 6
-    {
-        let wb = key.as_bytes();
-        let mut best_fix: Option<&'static str> = None;
-        for k in lex.senses.keys() {
-            let kb = k.as_bytes();
-            if kb.first().copied() == Some(first)
-                && kb.len().abs_diff(wb.len()) <= 1
-                && is_typo_distance_one(wb, kb)
-                && best_fix.is_none_or(|b| k.as_str() < b)
-            {
-                best_fix = Some(k.as_str());
-            }
-        }
-        if let Some(fixed) = best_fix {
-            scores.insert(fixed, 100);
-            full_senses_of(lex, fixed)
-        } else {
-            &[]
-        }
-    } else {
-        &[]
-    };
+    let ss: &[u32] = full_senses_of(lex, &key);
 
     for &s in ss.iter().take(6) {
         for l in slice_of(&lex.lemmas, s) {
@@ -1810,7 +1747,6 @@ fn derivational_table() -> &'static DerivationalTable {
 /// Additive 4-POS WordNet 3.1 `+` derivational morphology relatives (`distribute` <-> `distribution`,
 /// `migrate` <-> `migration`, `authenticate` <-> `authentication`), leaving noun `table()` untouched.
 pub fn derivational_relatives(word: &str, max_out: usize) -> Vec<String> {
-    // hardcode-scan: closed-class (English inflectional morphology suffix detachment)
     const INFLECT: &[(&str, &str)] = &[
         ("ing", ""),
         ("ing", "e"),
@@ -1856,4 +1792,73 @@ pub fn derivational_relatives(word: &str, max_out: usize) -> Vec<String> {
         }
     }
     out
+}
+
+/// Official WordNet 3.1 `data.noun` synset offsets for computing / programming taxonomy:
+/// `06138021` (`computer_science`), `03086983` (`computer`), `06578068` (`software`),
+/// `06911128` (`programming_language`), `05736438` (`data_structure`),
+/// `06521201` (`computer_file`), `06597067` (`command`).
+const COMPUTING_DOMAIN_ROOTS: &[u32] = &[
+    6_138_021, 3_086_983, 6_578_068, 6_911_128, 5_736_438, 6_521_201, 6_597_067,
+];
+
+/// True when any noun sense of `word` (or its morphological base) sits inside WordNet 3.1's
+/// computing/programming taxonomy via hypernym (`@`/`@i`) or topic-domain (`;c`) pointers.
+#[must_use]
+pub fn is_computing_lexicon_term(word: &str) -> bool {
+    let key = word.to_ascii_lowercase();
+    let t = table();
+    let Some(base) = norm_noun(&key, &t.senses) else {
+        return false;
+    };
+    let Some(seeds) = t.senses.get(&base) else {
+        return false;
+    };
+    let mut visited: Vec<u32> = seeds.clone();
+    let mut frontier: Vec<u32> = seeds.clone();
+    for _ in 0..=8 {
+        for &s in &frontier {
+            if COMPUTING_DOMAIN_ROOTS.contains(&s) {
+                return true;
+            }
+            for &td in slice_of(&t.topic_domains, s) {
+                if COMPUTING_DOMAIN_ROOTS.contains(&td) {
+                    return true;
+                }
+            }
+        }
+        let mut next = Vec::new();
+        for &s in &frontier {
+            for &p in slice_of(&t.parents, s)
+                .iter()
+                .chain(slice_of(&t.topic_domains, s))
+            {
+                if !visited.contains(&p) {
+                    visited.push(p);
+                    next.push(p);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    false
+}
+
+/// True when `word` is either an out-of-WordNet proper place name or a capitalized WordNet
+/// `noun.location` (`lex_filenum == 15`) without any lowercase non-location common-noun sense
+/// or computing-taxonomy membership.
+#[must_use]
+pub fn is_unambiguous_proper_location(word: &str) -> bool {
+    let key = word.to_ascii_lowercase();
+    if is_computing_lexicon_term(&key) {
+        return false;
+    }
+    let t = table();
+    if !t.senses.contains_key(&key) {
+        return true;
+    }
+    t.proper_locations.contains(&key) && !t.lowercase_non_locations.contains(&key)
 }

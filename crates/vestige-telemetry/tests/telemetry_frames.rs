@@ -26,7 +26,8 @@ fn frame_size_and_roundtrip() {
     pre.block_reason = BlockReason::VestigeRules as u8;
     pre.latency_us = 1_240;
     pre.session_hash = fnv1a_64(b"sess-live-01");
-    pre.tool_label_len = copy_truncated_utf8(b"Bash", &mut pre.tool_label) as u8;
+    pre.tool_label_len =
+        u8::try_from(copy_truncated_utf8(b"Bash", &mut pre.tool_label)).expect("label fits u8");
     pre.set_rule_id("OP-004");
     pre.set_owasp_asi("ASI01");
     pre.set_target_preview(b"git push --force origin main");
@@ -65,4 +66,27 @@ fn all_24_runtimes_roundtrip() {
         assert_ne!(rt, RuntimeKind::Unknown);
         assert_ne!(rt.display_name(), "Unknown");
     }
+}
+
+#[test]
+fn passport_lifecycle_binary_itc_hex_roundtrip() {
+    let binary_itc: [u8; 32] = [
+        0xFF, 0x80, 0xFE, 0xC0, 0xED, 0xA0, 0x80, 0x9F, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD,
+        0xEF, 0xF0, 0x90, 0x28, 0xBC, 0xE2, 0x28, 0xA1, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE,
+        0xBA, 0xBE,
+    ];
+    let payload = PassportLifecyclePayload {
+        lifecycle_kind: PassportEventKind::Fork as u8,
+        _pad: [0; 3],
+        status_code: 201,
+        branch_id: 0x99AA_BBCC_DDEE_FF01,
+        parent_branch_id: 0x1122_3344_5566_7788,
+        itc_pair_bytes: binary_itc,
+    };
+    let frame = TelemetryFrame::from_passport_lifecycle(7, 42_000, &payload);
+    let parsed = TelemetryFrame::from_bytes(frame.as_bytes()).expect("valid 256B frame");
+    let json_str = parsed.to_json_fallback();
+    assert!(!json_str.contains('\u{FFFD}'));
+    assert!(json_str.contains(&encode_hex_32(&binary_itc)));
+    assert!(json_str.contains("201"));
 }

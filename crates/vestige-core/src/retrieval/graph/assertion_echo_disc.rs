@@ -6,13 +6,11 @@ use crate::retrieval::seating::c2::common::eff_summary_request;
 use crate::retrieval::*;
 
 /// Closed-class secondary meta-reflection echo wrapper detector.
-/// hardcode-scan: closed-class (meta-cognitive reflection and presupposition wrappers)
 fn is_embedded_reflection(low: &str) -> bool {
     has_closed_phrase_1(&low)
 }
 
 /// Closed-class prospective planning frame detector.
-/// hardcode-scan: closed-class (prospective intention and planning modals)
 fn is_prospective_plan(low: &str) -> bool {
     has_closed_phrase_2(&low)
 }
@@ -21,7 +19,6 @@ fn is_prospective_plan(low: &str) -> bool {
 fn episodic_realization_q16(tr: &TurnIx) -> i32 {
     let low = tr.body_for_headers.to_ascii_lowercase();
     let toks = raw_tokens(&low);
-    // hardcode-scan: closed-class (first-person pronouns)
     let has_1sg = toks.iter().any(|w| {
         matches!(
             w.as_str(),
@@ -31,7 +28,6 @@ fn episodic_realization_q16(tr: &TurnIx) -> i32 {
     if !has_1sg {
         return -26_214; // -0.40 strong penalty for 3rd-person impersonal turns
     }
-    // hardcode-scan: closed-class (1SG past/perfective and irregular episodic verb markers)
     let has_1sg_past = has_closed_phrase_3(&low);
     let mut sc: i32 = 0;
     if has_1sg_past {
@@ -75,7 +71,6 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
         let tr0 = &ctx.ix.turns[t0];
         if tr0.field == 1 {
             let low0 = tr0.body_for_headers.trim_start().to_ascii_lowercase();
-            // hardcode-scan: closed-class (assistant polite recap / scaffolding lead-ins)
             let is_recap_lead = [
                 "certainly!",
                 "certainly,",
@@ -152,7 +147,6 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
         let mut best_pos_w: Option<(usize, u32, f32)> = None;
         let mut best_neg_w: Option<(usize, u32, f32)> = None;
 
-        // hardcode-scan: closed-class (conversational closing and gratitude wrappers)
         let is_closing_wrap = |l: &str| -> bool {
             let trimmed = l.trim_start();
             [
@@ -241,7 +235,6 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
     // Axis C: Intra-Top-5 1SG Episodic-Realization Grounding on autobiographical temporal queries.
     if (ctx.eff_it.temporal || ctx.eff_it.sniper_when) && !ctx.eff_it.assistant_attribution {
         let ql = ctx.q.text.to_ascii_lowercase();
-        // hardcode-scan: closed-class (first-person autobiographical query cues)
         let q_1sg = [" i ", " my ", " me ", "i've ", "i'm "]
             .iter()
             .any(|p| ql.contains(p));
@@ -281,7 +274,6 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "i feel weird that",
         "i feel a bit confused because",
@@ -301,7 +293,6 @@ fn has_closed_phrase_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "i'm considering ",
         "i am considering ",
@@ -320,13 +311,11 @@ fn has_closed_phrase_2(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "i just ", "i've ", "i have ", "i got ", "i went ", "i took ", "i made ", "i met ",
         "i had ", "i saw ", "i did ", "i gave ", "i came ", "i found ", "i ran ", "i sent ",
         "i wrote ", "i spent ", "i built ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "i recently ",
         "i already ",

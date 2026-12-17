@@ -64,7 +64,7 @@ const WITHHELD_CODES: [&str; 4] = [
     "embeddings_unavailable",
 ];
 const NOT_IMPLEMENTED_SUFFIX: &str = " is not implemented by this backend";
-const TENSION_EDGES: [&str; 4] = ["corrects", "supersedes", "contradicts", "closed_by"];
+const TENSION_EDGES: [&str; 2] = ["contradicts", "corrects"];
 
 fn find_withheld_code(message: &str) -> Option<(&'static str, &str)> {
     for code in WITHHELD_CODES {
@@ -1251,17 +1251,32 @@ fn connection_changelog_event(conn: &ConnectionRecord) -> Value {
 
 pub async fn health_check(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let stats = state.storage.get_stats().map_err(storage_error)?;
-    let status = if stats.total_nodes == 0 {
-        "empty"
-    } else if stats.average_retention < 0.3 {
-        "critical"
-    } else if stats.average_retention < 0.5 {
-        "degraded"
-    } else {
-        "healthy"
-    };
+    let (status, strata_verified, integrity_error) =
+        if crate::strata_memory::is_strata_backend(state.storage.as_ref()) {
+            let storage = Arc::clone(&state.storage);
+            let check =
+                tokio::task::spawn_blocking(move || crate::strata_memory::verify_log(storage.as_ref()))
+                    .await
+                    .map_err(|err| ApiError::internal(&err))?;
+            match check {
+                Ok(_) => ("healthy", Some(true), Value::Null),
+                Err(err) => {
+                    let lower = err.to_ascii_lowercase();
+                    let lvl = if lower.contains("busy") || lower.contains("lock") {
+                        "degraded"
+                    } else {
+                        "critical"
+                    };
+                    (lvl, Some(false), Value::String(err))
+                }
+            }
+        } else {
+            ("healthy", None, Value::Null)
+        };
     Ok(Json(json!({
         "status": status,
+        "strataVerified": strata_verified,
+        "integrityError": integrity_error,
         "totalMemories": stats.total_nodes,
         "averageRetention": stats.average_retention,
         "version": env!("CARGO_PKG_VERSION"),
@@ -2885,6 +2900,13 @@ pub async fn list_contradictions(
             .get_all_nodes(limit, 0)
             .map_err(storage_error)?
     };
+    let all_conns = state.storage.get_all_connections().unwrap_or_default();
+    let retired_or_closed = collect_retired_or_closed_ids(state.storage.as_ref(), &all_conns);
+    let now = Utc::now();
+    let memories: Vec<KnowledgeNode> = memories
+        .into_iter()
+        .filter(|m| is_node_live_for_conflict(m, &retired_or_closed, now))
+        .collect();
 
     let trusts: Vec<f64> = memories
         .iter()
@@ -2978,13 +3000,57 @@ pub async fn list_contradictions(
     })))
 }
 
+fn collect_retired_or_closed_ids(
+    storage: &Storage,
+    connections: &[ConnectionRecord],
+) -> HashSet<String> {
+    let mut retired = storage.superseded_node_ids().unwrap_or_default();
+    for edge in connections {
+        if matches!(edge.link_type.as_str(), "supersedes" | "corrects") {
+            retired.insert(edge.target_id.clone());
+        } else if edge.link_type == "closed_by" || edge.link_type.starts_with("closed_by_") {
+            retired.insert(edge.source_id.clone());
+        } else if edge.link_type == "closes" {
+            retired.insert(edge.target_id.clone());
+        }
+    }
+    retired
+}
+
+fn is_node_live_for_conflict(
+    node: &KnowledgeNode,
+    retired_or_closed: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> bool {
+    if retired_or_closed.contains(&node.id) || node.retention_strength <= 0.001 {
+        return false;
+    }
+    if node.valid_until.is_some_and(|until| until <= now) {
+        return false;
+    }
+    !node.tags.iter().any(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "suppressed" | "retired" | "closed" | "superseded"
+        )
+    })
+}
+
 fn recorded_tension_pairs(state: &AppState, limit: usize) -> Result<Json<Value>, ApiError> {
-    let mut recorded: Vec<_> = state
+    let all_connections = state
         .storage
         .get_all_connections()
-        .map_err(storage_error)?
+        .map_err(storage_error)?;
+    let retired_or_closed = collect_retired_or_closed_ids(state.storage.as_ref(), &all_connections);
+    let now = Utc::now();
+    let mut recorded: Vec<_> = all_connections
         .into_iter()
-        .filter(|e| TENSION_EDGES.contains(&e.link_type.as_str()) && e.source_id != e.target_id)
+        .filter(|e| {
+            TENSION_EDGES.contains(&e.link_type.as_str())
+                && e.source_id != e.target_id
+                && !retired_or_closed.contains(&e.source_id)
+                && !retired_or_closed.contains(&e.target_id)
+        })
         .collect();
     recorded.sort_by_key(|e| Reverse(e.created_at));
 
@@ -3006,6 +3072,11 @@ fn recorded_tension_pairs(state: &AppState, limit: usize) -> Result<Json<Value>,
         ) else {
             continue;
         };
+        if !is_node_live_for_conflict(&source, &retired_or_closed, now)
+            || !is_node_live_for_conflict(&target, &retired_or_closed, now)
+        {
+            continue;
+        }
         if !seen.insert((
             edge.source_id.clone(),
             edge.target_id.clone(),
@@ -3632,6 +3703,14 @@ fn read_active_reflex_sessions(data_dir: &FsPath) -> Vec<Value> {
 }
 
 async fn load_observatory_contradictions(state: &AppState) -> Vec<Value> {
+    if crate::strata_memory::is_strata_backend(state.storage.as_ref()) {
+        if let Ok(Json(val)) = recorded_tension_pairs(state, 30)
+            && let Some(arr) = val.get("contradictions").and_then(Value::as_array)
+        {
+            return arr.clone();
+        }
+        return Vec::new();
+    }
     let storage_clone = std::sync::Arc::clone(&state.storage);
     if let Ok(val) = crate::tools::contradictions::execute(
         &storage_clone,
@@ -3640,13 +3719,15 @@ async fn load_observatory_contradictions(state: &AppState) -> Vec<Value> {
     .await
         && let Some(arr) = val.get("contradictions").and_then(Value::as_array)
     {
-        return arr.clone();
-    }
-    if crate::strata_memory::is_strata_backend(state.storage.as_ref())
-        && let Ok(Json(val)) = recorded_tension_pairs(state, 30)
-        && let Some(arr) = val.get("contradictions").and_then(Value::as_array)
-    {
-        return arr.clone();
+        return arr
+            .iter()
+            .filter(|row| {
+                row.get("relation")
+                    .and_then(Value::as_str)
+                    .is_none_or(|rel| rel == "contradicts")
+            })
+            .cloned()
+            .collect();
     }
     Vec::new()
 }
@@ -3844,10 +3925,44 @@ pub struct ObservatoryWhyParams {
     pub memory_id: Option<String>,
     #[serde(alias = "stopDigest")]
     pub stop_digest: Option<String>,
+    #[serde(alias = "receiptId")]
+    pub receipt_id: Option<String>,
+    pub decision: Option<String>,
+    #[serde(alias = "uidLo")]
+    pub uid_lo: Option<u32>,
+    #[serde(alias = "uidHi")]
+    pub uid_hi: Option<u32>,
     pub session: Option<String>,
     pub file: Option<String>,
     pub rule: Option<String>,
     pub target: Option<String>,
+}
+
+fn is_non_stop_pseudo_rule(rule: &str) -> bool {
+    let lower = rule.trim().to_ascii_lowercase();
+    lower == "allow"
+        || lower == "allowed"
+        || lower == "pass"
+        || lower == "fork"
+        || lower == "join"
+        || lower == "exit"
+        || lower.starts_with("exit ")
+        || lower.starts_with("exit+")
+        || lower.starts_with("exit:")
+        || lower.starts_with("exit=")
+}
+
+fn classify_decision_token(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "STOP" | "STOPPED" | "BLOCK" | "BLOCKED" | "DENY" | "DENIED" | "QUARANTINE" => {
+            Some("stop")
+        }
+        "ALLOW" | "ALLOWED" | "PASS" | "PASSED" | "OK" => Some("allow"),
+        "RECALLED" | "SAVED" | "RECORDED" | "COMMITTED" | "SUPPRESSED" | "MEMORY" => {
+            Some("memory")
+        }
+        _ => None,
+    }
 }
 
 fn trimmed_opt(opt: Option<&str>) -> Option<&str> {
@@ -3905,6 +4020,7 @@ fn resolve_why_anchor_node(
     loaded_nodes: &[KnowledgeNode],
     strata_anchors: &std::collections::HashMap<String, (Option<String>, Option<String>)>,
     memory_id: Option<&str>,
+    uid_pair: Option<(u32, u32)>,
     file: Option<&str>,
 ) -> Option<KnowledgeNode> {
     if let Some(mid) = memory_id {
@@ -3924,6 +4040,31 @@ fn resolve_why_anchor_node(
         }
         if let Some(found) = loaded_nodes.iter().find(|n| n.id.starts_with(mid)) {
             return Some(found.clone());
+        }
+    }
+    if let Some((want_lo, want_hi)) = uid_pair {
+        if let Some(found) = loaded_nodes
+            .iter()
+            .find(|n| split_uid64(&n.id) == (want_lo, want_hi))
+        {
+            return Some(found.clone());
+        }
+        let mut offset = 200_i32;
+        while offset <= 5_200 {
+            let page = storage.get_all_nodes(500, offset).unwrap_or_default();
+            if page.is_empty() {
+                break;
+            }
+            if let Some(found) = page
+                .iter()
+                .find(|n| split_uid64(&n.id) == (want_lo, want_hi))
+            {
+                return Some(found.clone());
+            }
+            if page.len() < 500 {
+                break;
+            }
+            offset += 500;
         }
     }
     if let Some(target_file) = file {
@@ -3953,24 +4094,46 @@ pub async fn get_observatory_why(
 ) -> Result<Json<Value>, ApiError> {
     let mem_param = trimmed_opt(params.memory_id.as_deref());
     let digest_param = trimmed_opt(params.stop_digest.as_deref())
+        .or_else(|| trimmed_opt(params.receipt_id.as_deref()))
         .map(|d| d.strip_prefix("op-receipt-").unwrap_or(d));
+    let decision_param = trimmed_opt(params.decision.as_deref());
+    let decision_class = decision_param.and_then(classify_decision_token);
+    let uid_pair = match (params.uid_lo, params.uid_hi) {
+        (Some(lo), Some(hi)) if lo != 0 || hi != 0 => Some((lo, hi)),
+        _ => None,
+    };
     let session_param = trimmed_opt(params.session.as_deref());
     let file_param = trimmed_opt(params.file.as_deref());
     let rule_param = trimmed_opt(params.rule.as_deref());
+    let effective_rule_param = rule_param.filter(|r| !is_non_stop_pseudo_rule(r));
     let target_param = trimmed_opt(params.target.as_deref());
 
     let loaded_nodes = state.storage.get_all_nodes(200, 0).unwrap_or_default();
     let strata_anchors = collect_strata_anchors(state.storage.as_ref(), &loaded_nodes);
     let contradictions_all = load_observatory_contradictions(&state).await;
 
-    let is_stop_case = digest_param.is_some()
-        || (mem_param.is_none() && (rule_param.is_some() || target_param.is_some()));
+    let is_memory_event = decision_class == Some("memory")
+        || (mem_param.is_some()
+            && digest_param.is_none()
+            && effective_rule_param.is_none()
+            && !matches!(decision_class, Some("stop" | "allow")))
+        || (uid_pair.is_some()
+            && digest_param.is_none()
+            && effective_rule_param.is_none()
+            && !matches!(decision_class, Some("stop" | "allow"))
+            && rule_param.is_none());
 
-    if is_stop_case {
+    let is_execution_case = !is_memory_event
+        && (digest_param.is_some()
+            || matches!(decision_class, Some("stop" | "allow"))
+            || (mem_param.is_none() && (rule_param.is_some() || target_param.is_some())));
+
+    if is_execution_case {
         let digest_owned = digest_param.map(str::to_ascii_lowercase);
-        let rule_owned = rule_param.map(str::to_ascii_lowercase);
+        let rule_owned = effective_rule_param.map(str::to_ascii_lowercase);
         let target_owned = target_param.map(ToString::to_string);
         let session_owned = session_param.map(ToString::to_string);
+        let want_decision_class = decision_class;
 
         let matched_receipt = tokio::task::spawn_blocking(move || {
             let body = crate::tools::precedent::execute_wide(
@@ -3989,8 +4152,22 @@ pub async fn get_observatory_why(
             {
                 return Some(hit.clone());
             }
-            if (rule_owned.is_some() || target_owned.is_some())
+            // Never match an older historical STOP receipt on target/file substring alone
+            // when neither a blocking rule nor an explicit stop decision was queried.
+            let allow_fuzzy_search =
+                rule_owned.is_some() || matches!(want_decision_class, Some("stop" | "allow"));
+            if allow_fuzzy_search
+                && (rule_owned.is_some() || target_owned.is_some())
                 && let Some(hit) = items.iter().find(|it| {
+                    if let Some(want_cls) = want_decision_class {
+                        let item_cls = it
+                            .get("decision")
+                            .and_then(Value::as_str)
+                            .and_then(classify_decision_token);
+                        if item_cls != Some(want_cls) {
+                            return false;
+                        }
+                    }
                     let rule_ok = rule_owned.as_ref().is_none_or(|want_r| {
                         let r1 = it
                             .get("commitment")
@@ -4028,27 +4205,44 @@ pub async fn get_observatory_why(
         .ok()
         .flatten();
 
-        let decision = matched_receipt
+        let receipt_decision_str = matched_receipt
             .as_ref()
             .and_then(|r| r.get("decision"))
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| if rule_param.is_some() { "STOP" } else { "PASS" })
-            .to_string();
+            .filter(|s| !s.is_empty());
+
+        let is_stop_verdict = if let Some(rec_dec) = receipt_decision_str {
+            classify_decision_token(rec_dec) == Some("stop")
+        } else if let Some(cls) = decision_class {
+            cls == "stop"
+        } else {
+            digest_param.is_some() || effective_rule_param.is_some()
+        };
+
+        let decision = receipt_decision_str.map_or_else(
+            || {
+                if is_stop_verdict {
+                    "STOP".to_string()
+                } else {
+                    "ALLOW".to_string()
+                }
+            },
+            ToString::to_string,
+        );
 
         let rule_code = matched_receipt
             .as_ref()
             .and_then(|r| {
                 r.get("commitment")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.trim().is_empty() && !is_non_stop_pseudo_rule(s))
                     .or_else(|| {
                         r.get("rule")
                             .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
+                            .filter(|s| !s.trim().is_empty() && !is_non_stop_pseudo_rule(s))
                     })
             })
-            .or(rule_param)
+            .or(effective_rule_param)
             .map(ToString::to_string);
 
         let compiled_rule = rule_code.as_deref().and_then(|code| {
@@ -4066,11 +4260,28 @@ pub async fn get_observatory_why(
             .map(ToString::to_string)
             .or_else(|| compiled_rule.as_ref().map(|r| r.summary.clone()))
             .or_else(|| {
+                rule_param
+                    .filter(|r| is_non_stop_pseudo_rule(r))
+                    .map(|pseudo| {
+                        if pseudo.to_ascii_lowercase().starts_with("exit") {
+                            format!("Allowed execution completed ({pseudo})")
+                        } else {
+                            format!("Allowed Subagent Passport lifecycle ({pseudo})")
+                        }
+                    })
+            })
+            .or_else(|| {
                 rule_code
                     .as_ref()
                     .map(|code| format!("Evaluated deterministic enforcement rule {code}"))
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                if is_stop_verdict {
+                    "Blocked before tool process spawn".to_string()
+                } else {
+                    "Permitted by deterministic pre-execution gate".to_string()
+                }
+            });
 
         let action_preview = matched_receipt
             .as_ref()
@@ -4295,8 +4506,11 @@ pub async fn get_observatory_why(
             })
             .collect();
 
+        let exec_focus_kind = if is_stop_verdict { "stop" } else { "allow" };
+        let process_spawned = !is_stop_verdict;
+
         return Ok(Json(serde_json::json!({
-            "focusKind": "stop",
+            "focusKind": exec_focus_kind,
             "inputs": inputs,
             "intent": {
                 "runtime": runtime_val,
@@ -4309,7 +4523,7 @@ pub async fn get_observatory_why(
             "verdict": {
                 "decision": decision,
                 "latencyUs": latency_us,
-                "processSpawned": decision != "STOP",
+                "processSpawned": process_spawned,
                 "ruleId": rule_code,
                 "owaspAsi": owasp_asi,
                 "detail": detail,
@@ -4324,8 +4538,8 @@ pub async fn get_observatory_why(
         })));
     }
 
-    // Case B: `memory_id` or `file` provided (Strata memory slab or file filter).
-    let focus_kind = if mem_param.is_some() {
+    // Case B: `memory_id`, `(uid_lo, uid_hi)`, `RECALLED`/`SAVED` decision, or `file` filter.
+    let focus_kind = if mem_param.is_some() || uid_pair.is_some() || decision_class == Some("memory") {
         "memory"
     } else if file_param.is_some() {
         "file"
@@ -4338,9 +4552,15 @@ pub async fn get_observatory_why(
         &loaded_nodes,
         &strata_anchors,
         mem_param,
+        uid_pair,
         file_param,
     ) else {
         let fallback_files: Vec<String> = file_param.map_or_default(|f| vec![f.replace('\\', "/")]);
+        let (unanchored_dec, unanchored_detail) = if decision_class == Some("memory") {
+            ("RECORDED", "Hydrated from Strata causal memory store")
+        } else {
+            ("UNANCHORED", "No matching Strata memory found for requested handle")
+        };
         return Ok(Json(serde_json::json!({
             "focusKind": focus_kind,
             "inputs": [],
@@ -4348,12 +4568,12 @@ pub async fn get_observatory_why(
                 "source": Value::Null,
                 "createdAt": Value::Null,
                 "nodeType": Value::Null,
-                "headline": file_param.or(mem_param).unwrap_or_default(),
+                "headline": target_param.or(file_param).or(mem_param).unwrap_or_default(),
             },
             "verdict": {
-                "decision": "UNANCHORED",
+                "decision": unanchored_dec,
                 "processSpawned": false,
-                "detail": "No matching Strata memory found for requested handle",
+                "detail": unanchored_detail,
             },
             "blastRadius": {
                 "affectedFiles": fallback_files,

@@ -1,5 +1,6 @@
 //! Commit receipts: deterministic commit facts, pre-commit gates, and post-commit Strata receipts read from git plumbing.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -8,6 +9,7 @@ pub const RECEIPT_TAG: &str = "commit-receipt";
 pub const MAX_FILES: usize = 64;
 
 const HOOK_MARK: &str = "# vestige-git-hook v1";
+const ABANDONED_STOP_TTL_SECS: i64 = 300;
 const DIFF_CACHED_FLAGS: &[&str] = &[
     "-c",
     "diff.mnemonicPrefix=false",
@@ -61,11 +63,66 @@ fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parse `git diff -U0` output into per-file new-side ranges.
+fn parse_hunk_header_counts(line: &str) -> Option<(u32, u32, u32)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let (header_part, _) = rest.split_once(" @@")?;
+    let mut old_count: Option<u32> = None;
+    let mut new_start: Option<u32> = None;
+    let mut new_count: Option<u32> = None;
+    for token in header_part.split_whitespace() {
+        if let Some(old_spec) = token.strip_prefix('-') {
+            old_count = match old_spec.split_once(',') {
+                Some((_, c)) => c.parse::<u32>().ok(),
+                None => old_spec.parse::<u32>().ok().map(|_| 1),
+            };
+        } else if let Some(new_spec) = token.strip_prefix('+') {
+            if let Some((s, c)) = new_spec.split_once(',') {
+                new_start = s.parse::<u32>().ok();
+                new_count = c.parse::<u32>().ok();
+            } else {
+                new_start = new_spec.parse::<u32>().ok();
+                new_count = Some(1);
+            }
+        }
+    }
+    Some((old_count?, new_start?, new_count?))
+}
+
+/// Parse `git diff -U0` (or unified diff) output into per-file new-side ranges,
+/// tracking exact hunk line counts so added `++x` or deleted `-- sql` lines inside
+/// hunk bodies never masquerade as `+++ ` / `--- ` file headers.
 pub fn parse_unified_zero(diff: &str) -> Vec<FileRanges> {
     let mut files: Vec<FileRanges> = Vec::new();
     let mut minus_path: Option<String> = None;
+    let mut old_rem: u32 = 0;
+    let mut new_rem: u32 = 0;
+
     for line in diff.lines() {
+        if old_rem > 0 || new_rem > 0 {
+            if line.starts_with('\\') {
+                continue;
+            }
+            if old_rem > 0 && line.starts_with('-') {
+                old_rem -= 1;
+                continue;
+            }
+            if new_rem > 0 && line.starts_with('+') {
+                new_rem -= 1;
+                continue;
+            }
+            if old_rem > 0 && new_rem > 0 && (line.starts_with(' ') || line.is_empty()) {
+                old_rem -= 1;
+                new_rem -= 1;
+                continue;
+            }
+            old_rem = 0;
+            new_rem = 0;
+        }
+
+        if line.starts_with("diff --git ") {
+            minus_path = None;
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("--- ") {
             minus_path = rest.strip_prefix("a/").map(str::to_string);
             continue;
@@ -74,7 +131,7 @@ pub fn parse_unified_zero(diff: &str) -> Vec<FileRanges> {
             let path = rest
                 .strip_prefix("b/")
                 .map_or_else(|| minus_path.clone().unwrap_or_default(), str::to_string);
-            if !path.is_empty() {
+            if !path.is_empty() && path != "/dev/null" {
                 files.push(FileRanges {
                     path,
                     ranges: Vec::new(),
@@ -82,19 +139,13 @@ pub fn parse_unified_zero(diff: &str) -> Vec<FileRanges> {
             }
             continue;
         }
-        let Some(spec) = line
-            .strip_prefix("@@ ")
-            .and_then(|rest| rest.split_whitespace().find_map(|w| w.strip_prefix('+')))
-        else {
-            continue;
-        };
-        let (start, count) = match spec.split_once(',') {
-            Some((a, b)) => (a.parse::<u32>().ok(), b.parse::<u32>().ok()),
-            None => (spec.parse::<u32>().ok(), Some(1)),
-        };
-        if let (Some(start), Some(count), Some(file)) = (start, count, files.last_mut()) {
-            let end = start.saturating_add(count).saturating_sub(1);
-            file.ranges.push((start, end.max(start.saturating_sub(1))));
+        if let Some((old_c, start, count)) = parse_hunk_header_counts(line) {
+            old_rem = old_c;
+            new_rem = count;
+            if let Some(file) = files.last_mut() {
+                let end = start.saturating_add(count).saturating_sub(1);
+                file.ranges.push((start, end.max(start.saturating_sub(1))));
+            }
         }
     }
     files
@@ -202,7 +253,6 @@ fn cached_rustc_version() -> Option<&'static str> {
 }
 
 fn detect_actor_tag() -> &'static str {
-    // hardcode-scan: protocol (standard agent session marker env-var names for actor provenance)
     const AGENT_SESSION_VARS: &[&str] = &[
         "VESTIGE_AGENT_SESSION",
         "CLAUDE_SESSION_ID",
@@ -335,28 +385,59 @@ impl CommitFacts {
     }
 }
 
-/// Added lines of the staged change, per file, for the pre-commit secret scan.
+/// Added lines of the staged change, per file, for the pre-commit secret scan,
+/// respecting hunk line counts so added `++ foo` lines never overwrite the current file header.
 pub fn staged_added_lines(repo: &Path) -> Vec<(String, String)> {
     let mut args = DIFF_CACHED_FLAGS.to_vec();
     args.push("-U0");
     let diff = git(repo, &args).unwrap_or_default();
     let mut out: Vec<(String, String)> = Vec::new();
     let mut current = String::new();
+    let mut old_rem: u32 = 0;
+    let mut new_rem: u32 = 0;
+
     for line in diff.lines() {
+        if old_rem > 0 || new_rem > 0 {
+            if line.starts_with('\\') {
+                continue;
+            }
+            if old_rem > 0 && line.starts_with('-') {
+                old_rem -= 1;
+                continue;
+            }
+            if new_rem > 0 && let Some(added) = line.strip_prefix('+') {
+                new_rem -= 1;
+                if !current.is_empty() {
+                    match out.last_mut() {
+                        Some((p, body)) if *p == current => {
+                            body.push_str(added);
+                            body.push('\n');
+                        }
+                        _ => out.push((current.clone(), format!("{added}\n"))),
+                    }
+                }
+                continue;
+            }
+            if old_rem > 0 && new_rem > 0 && (line.starts_with(' ') || line.is_empty()) {
+                old_rem -= 1;
+                new_rem -= 1;
+                continue;
+            }
+            old_rem = 0;
+            new_rem = 0;
+        }
+
+        if line.starts_with("diff --git ") {
+            current.clear();
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("+++ ") {
             current = rest.strip_prefix("b/").unwrap_or("").to_string();
             continue;
         }
-        if let Some(added) = line.strip_prefix('+')
-            && !current.is_empty()
-        {
-            match out.last_mut() {
-                Some((p, body)) if *p == current => {
-                    body.push_str(added);
-                    body.push('\n');
-                }
-                _ => out.push((current.clone(), format!("{added}\n"))),
-            }
+        if let Some((old_c, _, new_c)) = parse_hunk_header_counts(line) {
+            old_rem = old_c;
+            new_rem = new_c;
         }
     }
     out
@@ -491,6 +572,16 @@ pub fn post_commit(
     Ok((facts, id))
 }
 
+fn parse_item_ts_secs(item: &serde_json::Value) -> Option<i64> {
+    if let Some(secs) = item.get("ts_unix").and_then(serde_json::Value::as_i64) {
+        return Some(secs);
+    }
+    let ts_str = item.get("ts").and_then(serde_json::Value::as_str)?;
+    chrono::DateTime::parse_from_rfc3339(ts_str)
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
 pub fn open_stops(repo: &Path, window: &str) -> Vec<String> {
     let cwd = repo.display().to_string();
     let out = match crate::tools::precedent::execute_wide(
@@ -509,9 +600,37 @@ pub fn open_stops(repo: &Path, window: &str) -> Vec<String> {
         .and_then(serde_json::Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let now_secs = chrono::Utc::now().timestamp();
     let mut seen: Vec<String> = Vec::new();
+    let mut sessions_with_newer_allow: HashSet<String> = HashSet::new();
+    let mut saw_any_newer_allow = false;
     let mut open = Vec::new();
+
     for item in items {
+        let decision = item
+            .get("decision")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let session = item
+            .get("session")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        if matches!(decision, "ALLOW" | "PASS") {
+            let preview = item
+                .get("action_preview")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if !preview.contains("git commit") {
+                saw_any_newer_allow = true;
+                if !session.is_empty() {
+                    sessions_with_newer_allow.insert(session.clone());
+                }
+            }
+        }
+
         let key = item
             .get("action_digest")
             .or_else(|| item.get("action_preview"))
@@ -522,7 +641,21 @@ pub fn open_stops(repo: &Path, window: &str) -> Vec<String> {
             continue;
         }
         seen.push(key);
-        if item.get("decision").and_then(serde_json::Value::as_str) == Some("STOP") {
+
+        if decision == "STOP" {
+            // Abandoned stopped commands: if the agent abandoned the blocked command and
+            // moved on to subsequent allowed actions in the session/repo, or the stop
+            // aged past the active turn TTL, do not lock git commit for 1 hour.
+            let superseded_by_progress = if session.is_empty() {
+                saw_any_newer_allow
+            } else {
+                sessions_with_newer_allow.contains(&session)
+            };
+            let expired = parse_item_ts_secs(&item)
+                .is_some_and(|ts| now_secs.saturating_sub(ts) > ABANDONED_STOP_TTL_SECS);
+            if superseded_by_progress || expired {
+                continue;
+            }
             let rule = item
                 .get("rule")
                 .and_then(serde_json::Value::as_str)
@@ -538,6 +671,63 @@ pub fn open_stops(repo: &Path, window: &str) -> Vec<String> {
         }
     }
     open
+}
+
+fn is_docs_or_non_code_path(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/");
+    if norm.is_empty() {
+        return true;
+    }
+    let lower = norm.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if matches!(
+        file_name,
+        "license"
+            | "notice"
+            | "authors"
+            | "contributors"
+            | "owners"
+            | "codeowners"
+            | ".gitignore"
+            | ".gitattributes"
+            | ".editorconfig"
+            | ".markdownlint.json"
+            | ".prettierrc"
+    ) || file_name.starts_with("license.")
+        || file_name.starts_with("readme.")
+        || file_name.starts_with("changelog.")
+    {
+        return true;
+    }
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("");
+    matches!(
+        ext,
+        "md" | "mdx"
+            | "markdown"
+            | "txt"
+            | "rst"
+            | "adoc"
+            | "asciidoc"
+            | "org"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "svg"
+            | "webp"
+            | "pdf"
+    )
+}
+
+fn staged_is_docs_only(repo: &Path) -> bool {
+    let Some(out) = git(repo, &["diff", "--cached", "--name-only"]) else {
+        return false;
+    };
+    let paths: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    paths.is_empty() || paths.into_iter().all(is_docs_or_non_code_path)
 }
 
 pub fn pre_commit(
@@ -583,7 +773,7 @@ pub fn pre_commit(
         }
     }
     let cfg = crate::tools::reflex::config_for(data_dir, Some(repo));
-    if !cfg.commands.is_empty() {
+    if !cfg.commands.is_empty() && !staged_is_docs_only(repo) {
         let tree = git_hex_rev(repo, &["write-tree"]);
         let witnessed = match (store, tree.as_deref()) {
             (Some(store), Some(t)) => !store.tag_ids(&format!("tree-{t}")).is_empty(),
@@ -627,6 +817,8 @@ pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
             trimmed_lines.push(t);
         }
     }
+    // Strip trailing RFC-822 git trailers only from lines after line 0 so single-line
+    // subjects like `ENG-1423: fix race` or `vestige-mcp: fix` are NEVER stripped.
     while trimmed_lines.len() > 1
         && trimmed_lines
             .last()
@@ -634,54 +826,38 @@ pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
     {
         trimmed_lines.pop();
     }
-    let meaningful_lines: Vec<&str> = trimmed_lines
-        .into_iter()
-        .filter(|line| !is_rfc822_git_trailer(line))
-        .collect();
-    let Some(&subject) = meaningful_lines.first() else {
+    let Some(&subject) = trimmed_lines.first() else {
         return vec!["empty commit message: explain what changed and why".to_string()];
     };
-    let git_dir = msg_file.parent();
-    let real_merge = subject.starts_with("Merge ")
-        && (git_dir.is_some_and(|d| d.join("MERGE_HEAD").is_file())
-            || subject.starts_with("Merge branch ")
-            || subject.starts_with("Merge pull request #")
-            || subject.starts_with("Merge remote-tracking branch "));
-    let real_revert = subject.starts_with("Revert ")
-        && (git_dir.is_some_and(|d| d.join("REVERT_HEAD").is_file())
-            || (subject.starts_with("Revert \"") && subject.ends_with('\"')));
-    if real_merge || real_revert {
-        return Vec::new();
+    if !subject.chars().any(char::is_alphanumeric) {
+        return vec!["empty commit message: subject must contain alphanumeric text".to_string()];
     }
-    if subject.starts_with("Merge ") {
-        return vec![format!(
-            "spoofed Merge commit subject `{subject}` without MERGE_HEAD or canonical branch/PR merge header"
-        )];
+    let is_real_merge = msg_file
+        .parent()
+        .is_some_and(|p| p.join("MERGE_HEAD").exists());
+    if !is_real_merge && subject.starts_with("Merge ") {
+        return vec!["fake merge commit message rejected: no MERGE_HEAD present".to_string()];
     }
-    let effective_subject = subject
-        .strip_prefix("fixup! ")
-        .or_else(|| subject.strip_prefix("squash! "))
-        .unwrap_or(subject)
-        .trim();
-    let body_text = meaningful_lines.join(" ");
-    let alnum_words = body_text
-        .split_whitespace()
-        .filter(|w| w.chars().any(char::is_alphanumeric))
-        .count();
-    let alnum_chars = effective_subject
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .count();
-    if alnum_chars < 8 || body_text.len() < 12 || alnum_words < 3 {
-        return vec![format!(
-            "commit message `{subject}` does not explain what changed and why (minimum 3 alphanumeric words and 12 characters)"
-        )];
+    let word_count: usize = trimmed_lines
+        .iter()
+        .map(|l| l.split_whitespace().count())
+        .sum();
+    if !is_real_merge && word_count < 3 {
+        return vec!["commit message too brief: explain what changed and why (at least 3 words after stripping trailers/scissors)".to_string()];
     }
     Vec::new()
 }
 
 fn hook_script(kind: &str, exe: &Path) -> String {
     let exe = exe.display().to_string().replace('\'', "'\\''");
+    let chain_pre_vestige = format!(
+        "PRE_VESTIGE=\"$(dirname \"$0\")/{kind}.pre-vestige\"\n\
+         if [ -x \"$PRE_VESTIGE\" ]; then\n\
+         \x20 \"$PRE_VESTIGE\" \"$@\" || exit $?\n\
+         elif [ -f \"$PRE_VESTIGE\" ]; then\n\
+         \x20 sh \"$PRE_VESTIGE\" \"$@\" || exit $?\n\
+         fi\n"
+    );
     let tail = match kind {
         "pre-commit" => {
             "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige pre-commit: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\" hook pre-commit --repo \"$(git rev-parse --show-toplevel)\"\n"
@@ -694,11 +870,11 @@ fn hook_script(kind: &str, exe: &Path) -> String {
         }
     };
     format!(
-        "#!/bin/sh\n{HOOK_MARK} ({kind}), installed by `vestige init --git-hooks`.\nVESTIGE_BIN='{exe}'\n{tail}"
+        "#!/bin/sh\n{HOOK_MARK} ({kind}), installed by `vestige init --git-hooks`.\n{chain_pre_vestige}VESTIGE_BIN='{exe}'\n{tail}"
     )
 }
 
-pub fn install_git_hooks(repo: &Path, exe: &Path, force: bool) -> Result<Vec<String>, String> {
+pub fn install_git_hooks(repo: &Path, exe: &Path, _force: bool) -> Result<Vec<String>, String> {
     let hooks = git(repo, &["rev-parse", "--git-path", "hooks"])
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
@@ -718,21 +894,15 @@ pub fn install_git_hooks(repo: &Path, exe: &Path, force: bool) -> Result<Vec<Str
         "post-rewrite",
     ] {
         let path = hooks.join(kind);
+        let backup = hooks.join(format!("{kind}.pre-vestige"));
         let body = hook_script(kind, exe);
         if let Ok(existing) = std::fs::read_to_string(&path) {
             if existing == body {
                 done.push(format!("{} unchanged", path.display()));
                 continue;
             }
-            if !existing.contains(HOOK_MARK) {
-                if !force {
-                    return Err(format!(
-                        "{} already exists and is not a Vestige hook; rerun with --force to move it to {kind}.pre-vestige",
-                        path.display()
-                    ));
-                }
-                std::fs::rename(&path, hooks.join(format!("{kind}.pre-vestige")))
-                    .map_err(|e| e.to_string())?;
+            if !existing.contains(HOOK_MARK) && !backup.exists() {
+                std::fs::rename(&path, &backup).map_err(|e| e.to_string())?;
             }
         }
         std::fs::write(&path, &body).map_err(|e| e.to_string())?;

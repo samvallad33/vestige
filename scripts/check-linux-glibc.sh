@@ -3,7 +3,7 @@
 # libstdc++ newer than GCC 12 / Ubuntu 22.04 (GLIBCXX_3.4.30).
 #
 # Debian 12 is glibc 2.36 / GLIBCXX_3.4.30, so the 22.04 ceiling is the
-# floor that covers both. Used by CI against the linux-gnu release binary.
+# floor that covers both. Supports native and cross-compiled x86_64/aarch64 ELFs.
 set -euo pipefail
 
 usage() {
@@ -15,21 +15,37 @@ usage() {
 BIN=$1
 [[ -f "$BIN" ]] || { echo "error: not a file: $BIN" >&2; exit 2; }
 
-if ! command -v objdump >/dev/null 2>&1; then
-  echo "error: objdump is required (binutils)" >&2
-  exit 2
+OBJDUMP_BIN=""
+if command -v readelf >/dev/null 2>&1 && readelf -h "$BIN" 2>/dev/null | grep -qE 'Machine:\s+AArch64'; then
+  if command -v aarch64-linux-gnu-objdump >/dev/null 2>&1; then
+    OBJDUMP_BIN="aarch64-linux-gnu-objdump"
+  elif command -v llvm-objdump >/dev/null 2>&1; then
+    OBJDUMP_BIN="llvm-objdump"
+  fi
+fi
+if [[ -z "$OBJDUMP_BIN" ]]; then
+  if command -v objdump >/dev/null 2>&1; then
+    OBJDUMP_BIN="objdump"
+  elif command -v llvm-objdump >/dev/null 2>&1; then
+    OBJDUMP_BIN="llvm-objdump"
+  else
+    echo "error: objdump or llvm-objdump is required (binutils)" >&2
+    exit 2
+  fi
 fi
 
 MAX_GLIBC=2.35
 MAX_GLIBCXX=3.4.30
 
 version_gt() {
-  # Return 0 if $1 > $2 using sort -V.
   local a=$1 b=$2
   [[ "$a" != "$b" && "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" == "$a" ]]
 }
 
-dynsyms=$(objdump -T "$BIN" 2>/dev/null || true)
+if ! dynsyms=$("$OBJDUMP_BIN" -T "$BIN"); then
+  echo "error: $OBJDUMP_BIN -T failed to inspect $BIN" >&2
+  exit 1
+fi
 
 glibc_versions=$(printf '%s\n' "$dynsyms" \
   | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
@@ -42,7 +58,7 @@ glibcxx_versions=$(printf '%s\n' "$dynsyms" \
 
 failed=0
 
-echo "glibc versions referenced by $(basename "$BIN"):"
+echo "glibc versions referenced by $(basename "$BIN") (via $OBJDUMP_BIN):"
 if [[ -z "$glibc_versions" ]]; then
   echo "  (none)"
 else
@@ -70,7 +86,7 @@ fi
 
 if [[ "$failed" -ne 0 ]]; then
   echo "dynamic NEEDED libraries:" >&2
-  objdump -p "$BIN" | awk '/NEEDED/ {print "  "$2}' >&2 || true
+  "$OBJDUMP_BIN" -p "$BIN" | awk '/NEEDED/ {print "  "$2}' >&2 || true
   exit 1
 fi
 

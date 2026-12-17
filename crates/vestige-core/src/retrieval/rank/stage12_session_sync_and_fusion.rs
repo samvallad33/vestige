@@ -1288,7 +1288,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             || q_low_pc.starts_with("do i usually ")
             || q_low_pc.starts_with("do i ever ");
         let is_did_i = q_low_pc.contains("did i ") || q_low_pc.contains("did we ");
-        // hardcode-scan: closed-class (retrospective assistant-recall & episodic cues)
         let is_did_you = match_closed_chain_1(&q_low_pc);
         // Match `"What <singular-slot-noun> should I aim for..."` (`c10 #2`) and `"What <NP> have I set..."` (`c20`),
         let is_what_sing_should_ku = q_toks_pc.first().is_some_and(|w| w == "what")
@@ -1298,7 +1297,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             && q_toks_pc.get(2).is_some_and(|w2| w2 == "should")
             && q_toks_pc.get(3).is_some_and(|w3| w3 == "i");
         // Token-level recommendation ask check (never match past-tense "recommended"/"suggested" or `is_did_you`).
-        // hardcode-scan: closed-class (modal recommendation & advice tokens)
         let is_rec_ask = !is_what_sing_should_ku
             && !is_did_you
             && (q_toks_pc.iter().any(|w| {
@@ -1489,7 +1487,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
         // ---- STEP 1a: Standing-Rule & Negation-Trap Cleanup ----
         let has_cal_rule_top = standing_rules.first().is_some_and(|sr| sr.score >= 10.0);
-        // hardcode-scan: closed-class (explicit temporal/date WH queries excluding personal itinerary "when am I")
         let is_when_date_q = !q_low_pc.starts_with("when am i ")
             && (q_low_pc.starts_with("when is ")
                 || q_low_pc.starts_with("when was ")
@@ -1607,7 +1604,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             ix.session_turns[si].iter().any(|&ti| {
                 ix.turns[ti].field == 0
                     && raw_tokens(&ix.turns[ti].body_for_headers).iter().any(|w| {
-                        // hardcode-scan: closed-class (negation adverbs/auxiliaries)
                         matches!(
                             w.as_str(),
                             "never" | "not" | "dont" | "didnt" | "havent" | "wont" | "cant" | "no"
@@ -2189,7 +2185,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     // Hobbs cross-clause pronominal anaphora: if Clause 2 contains a 3rd-person pronoun
                     let b_raw_toks = raw_tokens(b_raw);
                     let b_has_pron = b_raw_toks.iter().any(|w| {
-                        // hardcode-scan: closed-class (3rd-person personal pronouns)
                         matches!(w.as_str(), "her" | "him" | "them" | "she" | "he" | "they")
                     });
                     if b_has_pron {
@@ -3093,7 +3088,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     crate::retrieval::has_compound_preference_frame(&tr.body_for_headers);
                 let is_comparative_pref =
                     crate::retrieval::has_comparative_choice_frame(&tr.body_for_headers);
-                // hardcode-scan: closed-class (1st-person explicit preference markers vs 3rd-person mentions)
                 let is_first_person_prefer = body_low.contains("i prefer ")
                     || body_low.contains("i'd prefer ")
                     || body_low.contains("i would prefer ")
@@ -3299,9 +3293,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let single_dominant_sr = strat_top_turns.len() >= 2
                 && strat_top_turns[0].1 >= 24.0
                 && strat_top_turns[0].1 >= 2.5 * strat_top_turns[1].1;
-            // hardcode-scan: closed-class (genuine personal preference/advice openings vs general how-to rules)
             let is_genuine_pref_q = match_closed_chain_3(&q_low_pc);
-            // hardcode-scan: closed-class (1st-person request/walkthrough openings vs general impersonal how-to rules)
             let is_first_person_open_q = q_low_pc.starts_with("i'm ")
                 || q_low_pc.starts_with("i\u{2019}m ")
                 || q_low_pc.starts_with("i am ")
@@ -3400,7 +3392,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let pref_beats_rule_slot0 = is_pref_addressed_q
                     && best_top5_pref_ic > rule_exact_ic
                     && best_top5_pref_ic > 0;
-                // hardcode-scan: closed-class (personal 1st-person narrative asks where user preferences own ties)
                 let is_personal_pref_narrative = is_first_person_open_q
                     || q_low_pc.contains("prefer")
                     || q_low_pc.starts_with("how should i ")
@@ -3414,7 +3405,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             && st_sc >= 18.0));
                 // General non-personal how-to questions must not let unrelated preferences block `standing_rules[0]` from Slot 0,
                 let pref_protects_slot0 = is_genuine_pref_q && slot0_is_topical_pref;
-                // hardcode-scan: closed-class (simple "When is/was ..." date-formatting standing rule promotion)
                 let is_simple_when_date_promote = is_when_date_q
                     && !eff_it.sniper_how_many
                     && !is_between
@@ -3491,7 +3481,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
         // Active Slot-0 Standing-Rule Eviction Guard for `preference_following`
-        // hardcode-scan: closed-class (walkthrough, step-by-step, and personal preference openings)
         let is_walkthrough_pref_q = q_low_pc.starts_with("i'm ")
             || q_low_pc.starts_with("i\u{2019}m ")
             || q_low_pc.starts_with("i am ")
@@ -4118,8 +4107,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     &q.text,
                     &plan,
                     &final_session_indices,
-                    &s_score,
-                    &bridge_boost,
+                    crate::retrieval::rank::context::Q16Scores(&s_score),
+                    crate::retrieval::rank::context::Q16Scores(&bridge_boost),
                     target_k.max(10),
                 )
                 && metro.bottleneck_q16 > 0
@@ -4142,14 +4131,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     ix,
                     &q.text,
                     &final_session_indices,
-                    &s_score,
+                    crate::retrieval::rank::context::Q16Scores(&s_score),
                     target_k.max(16),
                     false,
                 );
         }
         // Progression/Development Summarization Earliest Foundational-Arc Anchor
         if is_sum_sync && final_session_indices.len() >= 2 {
-            // hardcode-scan: closed-class (chronological progression / overview summary openings)
             let q_sum_low = q.text.to_ascii_lowercase();
             let is_prog_sum = q_sum_low.contains("progressed")
                 || q_sum_low.contains("developed")
@@ -4160,7 +4148,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             if is_prog_sum {
                 let ns_sum = (ix.session_turns.len() as u32).max(1);
                 let max_sum_df = (ns_sum / 3).max(4);
-                // hardcode-scan: closed-class (meta-summary framing words excluded from head-topic count)
                 let is_sum_frame = |w: &str| in_closed_set_1(w);
                 let sum_head = q_sum_low
                     .split(" including ")
@@ -4249,7 +4236,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         };
         let smax_sync_d = s_score.iter().copied().fold(0.0f32, f32::max);
         if is_sum_sync {
-            // hardcode-scan: closed-class (chronological progression / overview summary openings)
             let q_sum_low2 = q.text.to_ascii_lowercase();
             let is_prog_sum_turn = q_sum_low2.contains("progressed")
                 || q_sum_low2.contains("developed")
@@ -4265,8 +4251,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let cmp_sil = |a: &usize, b: &usize| {
                     let ea = (t_exact_mask.get(*a).copied().unwrap_or(0) & qg_mask).count_ones();
                     let eb = (t_exact_mask.get(*b).copied().unwrap_or(0) & qg_mask).count_ones();
-                    let sa = crate::retrieval::fusion::summary_silhouette_q16::summary_turn_silhouette_score(ix, *a, t_scene, ea);
-                    let sb = crate::retrieval::fusion::summary_silhouette_q16::summary_turn_silhouette_score(ix, *b, t_scene, eb);
+                    let sa = crate::retrieval::fusion::summary_silhouette_q16::summary_turn_silhouette_score(ix, *a, crate::retrieval::rank::context::Q16Scores(t_scene), ea);
+                    let sb = crate::retrieval::fusion::summary_silhouette_q16::summary_turn_silhouette_score(ix, *b, crate::retrieval::rank::context::Q16Scores(t_scene), eb);
                     sa.cmp(&sb).then_with(|| b.cmp(a))
                 };
                 let best_user = members
@@ -4298,7 +4284,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         {
                             return false;
                         }
-                        // hardcode-scan: closed-class (assistant gratitude/closing pleasantry openings)
                         let al = ct.body_for_headers.trim_start().to_ascii_lowercase();
                         !(al.starts_with("you're welcome")
                             || al.starts_with("you're very welcome")
@@ -4329,7 +4314,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         .body_for_headers
                         .trim_start()
                         .to_ascii_lowercase();
-                    // hardcode-scan: closed-class (praise/acknowledgement reaction openings)
                     let user_is_ack_reaction = match_closed_chain_4(&u_low);
                     let force_u = force_user_slot0
                         && !user_is_ack_reaction
@@ -4360,7 +4344,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         ix,
                         &q.text,
                         si,
-                        &t_scene,
+                        crate::retrieval::rank::context::Q16Scores(&t_scene),
                         &t_exact_mask,
                         qg_mask,
                     )
@@ -4532,7 +4516,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     // Wave 7 Persistent User Preference Lattice: dedicated floor and seating for active constraints
     let q_low_pl = q.text.to_ascii_lowercase();
     let is_genuine_pref_pl = match_closed_chain_5(&q_low_pl);
-    // hardcode-scan: closed-class (1st-person request/walkthrough openings vs general impersonal how-to rules)
     let is_first_person_open_pl = q_low_pl.starts_with("i'm ")
         || q_low_pl.starts_with("i\u{2019}m ")
         || q_low_pl.starts_with("i am ")
@@ -4543,7 +4526,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         || (q_low_pl.starts_with("could you show me") && !q_low_pl.contains(" how to "))
         || (q_low_pl.starts_with("could you explain") && !q_low_pl.contains(" how to "));
     let is_pref_addressed_pl = is_genuine_pref_pl || is_first_person_open_pl;
-    // hardcode-scan: closed-class (multi-session, aggregation, and episodic recall openings excluded from rule Slot-0 dominance)
     let is_non_rule_frame_pl = q_low_pl.starts_with("considering ")
         || q_low_pl.contains(" across ")
         || q_low_pl.starts_with("how many ")
@@ -4625,8 +4607,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         let max_t_sc = t_scene.iter().copied().fold(0.0f32, f32::max).max(1e-6);
         let mut payoff_rc: Vec<Vec<i64>> = vec![vec![0i64; c_cap]; r_facets];
         let mut atom_masks: Vec<u64> = vec![0u64; c_cap];
-        let n_atoms = (n_grp + 8).min(64);
-        let atom_ic_q16: Vec<i64> = vec![65_536i64; n_atoms];
+        let atom_ic_q16: [i64; 64] = [65_536i64; 64];
 
         for (col, &ti) in cand_tis.iter().enumerate() {
             let tr = &ix.turns[ti];
@@ -4677,14 +4658,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         pref_on,
         &mut final_turn_indices,
         &mut final_session_indices,
-        &t_scene,
-        &t_own,
-        &ctx.t_turn_raw,
-        &ctx.t_bridge,
+        crate::retrieval::rank::context::Q16Scores(&t_scene),
+        crate::retrieval::rank::context::Q16Scores(&t_own),
+        crate::retrieval::rank::context::Q16Scores(&ctx.t_turn_raw),
+        crate::retrieval::rank::context::Q16Scores(&ctx.t_bridge),
         &ctx.t_mask,
         &t_exact_mask,
-        &s_score,
-        &bridge_boost,
+        crate::retrieval::rank::context::Q16Scores(&s_score),
+        crate::retrieval::rank::context::Q16Scores(&bridge_boost),
         k,
     );
 
@@ -4710,7 +4691,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 pref_on,
                 deficit_a: ctx.deficit_a,
                 res: &ctx.ghostcurrent,
-                t_own,
+                t_own: crate::retrieval::rank::context::Q16Scores(t_own),
                 t_mask: &ctx.t_mask,
                 t_exact_mask,
                 q_group_mask: ctx.q_group_mask,
@@ -4739,8 +4720,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             plan: &ctx.plan,
             eff_it: &ctx.eff_it,
             t_exact_mask: &ctx.t_exact_mask,
-            t_scene: &ctx.t_scene,
-            t_bridge: &ctx.t_bridge,
+            t_scene: crate::retrieval::rank::context::Q16Scores(&ctx.t_scene),
+            t_bridge: crate::retrieval::rank::context::Q16Scores(&ctx.t_bridge),
             k: ctx.k,
         };
         crate::retrieval::lexical::lambek_qud_q16::apply_lambek_qud_slot0_tiebreak(
@@ -4819,14 +4800,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             &ctx.q.text,
             &mut ctx.final_session_indices,
             &mut ctx.final_turn_indices,
-            &ctx.t_scene,
+            crate::retrieval::rank::context::Q16Scores(&ctx.t_scene),
             &ctx.t_exact_mask,
             ctx.q_group_mask,
             ctx.k,
         );
     }
     // Breakthrough #4A: Post-Gatekeeper Official Top-5 Standing-Rule Co-Seating.
-    // hardcode-scan: closed-class (past-episodic, aggregation, and pairwise comparison guards)
     let ql_sr = ctx.q.text.trim().to_ascii_lowercase();
     let top_sr_verified_cond = ctx.standing_rules.first().is_some_and(|sr| {
         sr.score >= 14.0
@@ -4938,7 +4918,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     }
     crate::retrieval::seating::corgi::apply_corgi_deontic_seating(ctx);
     // 1P Duration & Biographical Genesis Slot-4 Rescue (`information_extraction`, Slots 0..3 protected)
-    // hardcode-scan: closed-class (1P duration interrogatives, temporal units, and copular intro frames)
     if !ctx.has_named_speakers_eff
         && !ctx.is_monologue_corpus
         && !ctx.ix.has_tool_calls
@@ -5068,12 +5047,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "clear", "covered", "give", "issues", "over", "project", "provide", "resolved", "summary",
         "time", "various", "worked",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &[
         "approached",
         "comprehensive",
@@ -5089,9 +5066,7 @@ fn in_closed_set_1(k: impl AsRef<str>) -> bool {
 
 #[inline]
 fn match_closed_chain_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["did you "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "have you ",
         "remind me",
@@ -5113,7 +5088,6 @@ fn match_closed_chain_1(s: &str) -> bool {
 
 #[inline]
 fn match_closed_chain_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "i'm planning",
         "i'm looking",
@@ -5135,9 +5109,7 @@ fn match_closed_chain_2(s: &str) -> bool {
 
 #[inline]
 fn match_closed_chain_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["suggest", "prefer", "i'd like"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "recommend",
         "i would like",
@@ -5151,9 +5123,7 @@ fn match_closed_chain_3(s: &str) -> bool {
 
 #[inline]
 fn match_closed_chain_4(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["thanks", "got it", "awesome"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "this plan looks",
         "that looks ",
@@ -5166,9 +5136,7 @@ fn match_closed_chain_4(s: &str) -> bool {
 
 #[inline]
 fn match_closed_chain_5(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["suggest", "prefer", "i'd like"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "recommend",
         "i would like",

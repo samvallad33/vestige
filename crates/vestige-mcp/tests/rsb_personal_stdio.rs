@@ -1,4 +1,17 @@
 //! Real Strata/MCP acceptance for personal Backfill. All data is disposable.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -98,7 +111,7 @@ fn snapshot(path: &Path) -> Vec<(String, Vec<u8>)> {
             let entry = entry.unwrap();
             let path = entry.path();
             if path.is_dir() {
-                walk(root, &path, out)
+                walk(root, &path, out);
             } else if path.is_file() {
                 let bytes = match std::fs::read(&path) {
                     Ok(bytes) => bytes,

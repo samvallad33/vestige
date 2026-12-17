@@ -2,6 +2,19 @@
 //! settings file that cannot be parsed is never rewritten, and every rewrite
 //! of a parseable one is preceded by a fresh backup of its current contents.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -11,14 +24,23 @@ use tempfile::TempDir;
 const BACKUP_FIRST: &str = "settings.json.bak.pre-sandwich";
 const BACKUP_LATEST: &str = "settings.json.bak.last-sandwich";
 
-fn repo_source_root() -> &'static Path {
-    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+fn seed_sandwich_src() -> TempDir {
+    let src = TempDir::new().expect("sandwich src tempdir");
+    fs::create_dir_all(src.path().join("hooks")).unwrap();
+    fs::create_dir_all(src.path().join("agents")).unwrap();
+    fs::write(
+        src.path().join("hooks/settings.capsule.fragment.json"),
+        r#"{"hooks":{"SessionStart":[{"matcher":"startup|resume|clear|compact|fork","hooks":[{"type":"command","command":"vestige capsule --harness claude-code --event session-start","timeout":8}]}]}}"#,
+    )
+    .unwrap();
+    src
 }
 
 fn install(home: &Path) -> Output {
+    let src = seed_sandwich_src();
     Command::new(env!("CARGO_BIN_EXE_vestige"))
         .args(["sandwich", "install", "--src"])
-        .arg(repo_source_root())
+        .arg(src.path())
         .env("HOME", home)
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0")

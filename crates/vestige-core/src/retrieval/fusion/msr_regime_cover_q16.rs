@@ -39,7 +39,6 @@ pub(in crate::retrieval) fn detect_msr_regime(
         return MsrRegime::None;
     }
     let ql = q_text.to_ascii_lowercase();
-    // hardcode-scan: closed-class (cross-session quantification and aggregation frames)
     let is_m1 = has_closed_phrase_1(&ql)
         || ((ql.starts_with("how many ") || ql.starts_with("how much "))
             && (ql.contains("across ") || ql.contains("all ") || ql.contains("total")));
@@ -48,7 +47,6 @@ pub(in crate::retrieval) fn detect_msr_regime(
         return MsrRegime::PredicateInstanceM1;
     }
 
-    // hardcode-scan: closed-class (multi-clause comparison / synthesis lead-ins)
     let has_comp_frame = ql.starts_with("considering ")
         || ql.starts_with("comparing ")
         || ql.starts_with("between ")
@@ -70,8 +68,8 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
     plan: &QueryPlan,
     eff_it: &QueryIntent,
     s_ord_base: &[usize],
-    s_score: &[f32],
-    bridge_boost: &[f32],
+    s_score: crate::retrieval::rank::context::Q16Scores<'_>,
+    bridge_boost: crate::retrieval::rank::context::Q16Scores<'_>,
     s_exact_mask: &[u64],
     target_k: usize,
 ) -> Option<Vec<usize>> {
@@ -92,11 +90,11 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
     };
     let s0 = s_ord_base[0];
     let s1 = s_ord_base[1];
-    let sc0 = (s_score[s0] + bridge_boost[s0]).max(0.0);
-    let sc1 = (s_score[s1] + bridge_boost[s1]).max(0.0);
+    let sc0 = s_score.sum_at_u64(bridge_boost, s0);
+    let sc1 = s_score.sum_at_u64(bridge_boost, s1).max(1);
     let lock_s0 = full_mask != 0
         && (s_exact_mask.get(s0).copied().unwrap_or(0) & full_mask) == full_mask
-        && sc0 >= 1.55 * sc1.max(1e-6);
+        && (sc0 as u128) * 100 >= (sc1 as u128) * 155;
 
     let log_ns = log2_q16((ns as u64).saturating_add(1));
     let max_rare_df = ((ns / 3).max(3)) as u32;
@@ -113,7 +111,6 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
     match regime {
         MsrRegime::PredicateInstanceM1 => {
             // Core Predicate Set P_q: top-3 highest-IC exact query terms.
-            // hardcode-scan: closed-class (quantifier and meta-aggregation framing words)
             let is_quant_frame = |w: &str| in_closed_set_1(w);
             let mut pred_ids: Vec<(u32, u64)> = Vec::new();
             for qt in &plan.terms {
@@ -228,7 +225,7 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                         (0, 0)
                     };
                     let sight_tie =
-                        ((s_score[cands[ci]] + bridge_boost[cands[ci]]).max(0.0) * 1024.0) as u64;
+                        s_score.sum_at_u64(bridge_boost, cands[ci]) >> 6;
                     let gain = p_val
                         .saturating_add(inst_gain)
                         .saturating_add(ep_gain)
@@ -357,7 +354,7 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                             secondary.saturating_add(((quot[r] as u128 * cr as u128) >> 16) as u64);
                     }
                     let sight_tie =
-                        ((s_score[cands[ci]] + bridge_boost[cands[ci]]).max(0.0) * 512.0) as u64;
+                        s_score.sum_at_u64(bridge_boost, cands[ci]) >> 7;
                     let total = ((primary * 13) / 20)
                         .saturating_add((secondary * 7) / 20)
                         .saturating_add(sight_tie >> 2);
@@ -391,21 +388,17 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "across", "all", "combined", "many", "much", "new", "number", "request", "requests",
         "sessions", "total", "want", "wanted",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["conversations", "different", "throughout"];
     S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["in total"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "across my ",
         "across all ",

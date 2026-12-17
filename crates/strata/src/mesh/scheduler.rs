@@ -2,6 +2,9 @@
 
 use std::cmp::Ordering;
 
+use crate::format::header_hash;
+use crate::log::{parse_header, scan_frames_with};
+
 /// One missing contiguous range on a writer. Cost includes the prefix that
 /// has to arrive before the range can fold.
 #[derive(Debug, Clone)]
@@ -94,13 +97,27 @@ fn range_contains(range: &MissingRange, handle: &str) -> bool {
     handle.contains(&range.writer)
 }
 
-/// `true` when non-empty `handle` occurs in the segment payload bytes.
+/// `true` when non-empty `handle` occurs inside a verified Borsh frame payload of `segment`.
 pub fn segment_contains(segment: &[u8], handle: &str) -> bool {
     let needle = handle.as_bytes();
     if needle.is_empty() {
         return false;
     }
-    segment.windows(needle.len()).any(|window| window == needle)
+    let Some(header) = parse_header(segment) else {
+        return false;
+    };
+    let mut found = false;
+    let _ = scan_frames_with(segment, header_hash(&header), |frame, _| {
+        if !found
+            && frame
+                .payload
+                .windows(needle.len())
+                .any(|window| window == needle)
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 /// A hint that names a handle the segment does not contain.

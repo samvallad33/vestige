@@ -90,7 +90,7 @@ pub enum BehaviorZone {
     Migrations,
     /// Continuous integration workflows.
     CiWorkflows,
-    /// General library / feature workspace code.
+    /// General library / feature workspace code or documentation.
     GeneralCode,
 }
 
@@ -99,12 +99,25 @@ pub struct BehaviorSettingSynomorph;
 
 impl BehaviorSettingSynomorph {
     /// Classifies canonical repo path prefix deterministically into its Behavior Zone.
+    /// Excludes `.md` files and `docs/` documentation trees from schema/migration vetoes (`FP-62`).
     #[must_use]
     pub fn classify_path(path: &str) -> BehaviorZone {
         let replaced = path.replace('\\', "/");
         let mut norm = replaced.as_str();
         while let Some(rest) = norm.strip_prefix("./").or_else(|| norm.strip_prefix('/')) {
             norm = rest;
+        }
+        let norm_low = norm.to_ascii_lowercase();
+        let is_doc_ext = std::path::Path::new(norm)
+            .extension()
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("md")
+                    || ext.eq_ignore_ascii_case("mdx")
+                    || ext.eq_ignore_ascii_case("rst")
+                    || ext.eq_ignore_ascii_case("txt")
+            });
+        if norm_low.starts_with("docs/") || norm_low.contains("/docs/") || is_doc_ext {
+            return BehaviorZone::GeneralCode;
         }
         if norm.starts_with("crates/vestige-hook/") || norm.contains("native_gate.rs") {
             BehaviorZone::SecurityGate
@@ -330,32 +343,91 @@ impl DunckerRoleUnfixer {
 /// Sir Frederic Bartlett Non-Compressible Anomaly Pin extractor & guard (`V12-07`).
 pub struct BartlettAnomalyPin;
 
-fn is_hex_like(tok: &str) -> bool {
-    tok.len() >= 8 && tok.bytes().all(|b| b.is_ascii_hexdigit())
+/// True for genuine commit/BLAKE3 hex digests (`>= 12` hex chars containing both digits and
+/// hex letters, excluding `0x...` hex literals, repeated-digit masks, and 8-char words like `deadbeef`).
+fn is_sha_digest_pin(tok: &str) -> bool {
+    if tok.starts_with("0x") || tok.starts_with("0X") {
+        return false;
+    }
+    if !(12..=64).contains(&tok.len()) || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+    let has_alpha = tok
+        .bytes()
+        .any(|b| matches!(b.to_ascii_lowercase(), b'a'..=b'f'));
+    if !has_digit || !has_alpha {
+        return false;
+    }
+    // Reject trivial repeated-nibble test literals (`000000000000`, `deadbeefdeadbeef`).
+    let mut distinct = 0u32;
+    for b in tok.bytes() {
+        let nibble = match b.to_ascii_lowercase() {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => 0,
+        };
+        distinct |= 1u32 << nibble;
+    }
+    distinct.count_ones() >= 5
 }
 
+/// True for exact `OP-<CODE>` gate codes or compiler diagnostics (`E0502`), excluding
+/// cryptographic/encoding names (`Ed25519`, `SHA-256`, `UTF-8`, `ECDSA`, `ES2022`).
 fn is_error_or_op_code(tok: &str) -> bool {
-    (tok.starts_with("OP-") || tok.starts_with('E'))
-        && tok.len() >= 4
-        && tok.bytes().skip(1).any(|b| b.is_ascii_digit())
+    if let Some(rest) = tok.strip_prefix("OP-") {
+        return !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
+    }
+    if let Some(digits) = tok.strip_prefix('E') {
+        return (3..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// True for concrete repo file path handles (`crates/strata/src/log.rs`, `src/lib.rs`),
+/// excluding prose/acronym slash compounds (`CI/CD`, `and/or`, `I/O`, `read/write`).
+fn is_repo_file_path_pin(tok: &str) -> bool {
+    if tok.starts_with("http://") || tok.starts_with("https://") || !tok.contains('/') {
+        return false;
+    }
+    let segs: Vec<&str> = tok.split('/').collect();
+    if segs.len() < 2 || segs.iter().any(|s| s.is_empty()) {
+        return false;
+    }
+    let leaf_has_ext = segs.last().is_some_and(|leaf| {
+        leaf.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && (1..=8).contains(&ext.len())
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    });
+    leaf_has_ext || segs.len() >= 3
 }
 
 impl BartlettAnomalyPin {
-    /// Deterministically extracts non-compressible verbatim witness tokens (hex SHAs, OP/error codes, path handles).
+    /// Deterministically extracts non-compressible verbatim witness tokens (hex SHAs, OP/error codes,
+    /// repo file paths, and Rust symbol paths), excluding standard technical prose/encoding tokens
+    /// (`"CI/CD"`, `"and/or"`, `"Ed25519"`, `"SHA-256"`, `"UTF-8"`, `0x...` hex literals, `"deadbeef"`).
     #[must_use]
     pub fn extract_pins(text: &str) -> Vec<String> {
         let mut pins = BTreeSet::new();
         for raw in text
             .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']'))
         {
-            let tok = raw.trim_matches(|c: char| matches!(c, '.' | ':' | '\'' | '"'));
+            let tok = raw.trim_matches(|c: char| matches!(c, '.' | ':' | '\'' | '"' | '`'));
             if tok.is_empty() {
                 continue;
             }
-            if is_hex_like(tok)
+            if is_sha_digest_pin(tok)
                 || is_error_or_op_code(tok)
-                || tok.contains('/')
-                || tok.contains("::")
+                || is_repo_file_path_pin(tok)
+                || (tok.contains("::")
+                    && tok
+                        .split("::")
+                        .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_alphanumeric() || c == '_')))
             {
                 pins.insert(tok.to_string());
             }

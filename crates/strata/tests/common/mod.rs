@@ -45,6 +45,7 @@ pub struct BuiltStore {
 /// Drive `writes` gated WRITE proposals (propose -> gate -> effect) plus one
 /// RETIRE, and fold `reviews` ReviewEvents through the v1 kernel, sealing a
 /// genesis checkpoint and one checkpoint at the log tail.
+#[cfg(test)]
 pub fn build_store(writes: usize, reviews: &[(u64, u8)]) -> BuiltStore {
     let policy = permissive_policy();
     let mut runtime = GateRuntime::new(strata::gate::MemLog::new(), policy.clone());
@@ -54,8 +55,9 @@ pub fn build_store(writes: usize, reviews: &[(u64, u8)]) -> BuiltStore {
     let mut effect_seqs = Vec::new();
 
     for i in 0..writes as u64 {
+        let tag_byte = u8::try_from(i & 0xff).unwrap_or(0);
         let propose = Propose {
-            action_hash: [i as u8; 32],
+            action_hash: [tag_byte; 32],
             action_kind: strata::gate::ActionKindCode::WRITE,
             params_hash: [0xff; 32],
             context: vec![],
@@ -68,8 +70,8 @@ pub fn build_store(writes: usize, reviews: &[(u64, u8)]) -> BuiltStore {
             .commit_effect(EffectRecord {
                 propose_seq: ack.seq,
                 gate_seq: gate.seq,
-                action_hash: [i as u8; 32],
-                payload_digest: [i as u8; 32],
+                action_hash: [tag_byte; 32],
+                payload_digest: [tag_byte; 32],
             })
             .expect("admission must allow under the permissive policy");
         effect_seqs.push(effect.seq);
@@ -80,7 +82,7 @@ pub fn build_store(writes: usize, reviews: &[(u64, u8)]) -> BuiltStore {
         action_hash: [0xee; 32],
         action_kind: strata::gate::ActionKindCode::RETIRE,
         params_hash: [0xee; 32],
-        context: vec![effect_seqs[0]],
+        context: vec![effect_seqs.first().copied().unwrap_or(0)],
     };
     let ack = runtime.commit_propose(retire);
     propose_seqs.push(ack.seq);
@@ -116,7 +118,7 @@ pub fn build_store(writes: usize, reviews: &[(u64, u8)]) -> BuiltStore {
             payload,
         });
     }
-    let tail_seq = kernel_records.last().map(|r| r.seq).unwrap_or(0);
+    let tail_seq = kernel_records.last().map_or(0, |r| r.seq);
     let genesis = Checkpoint::genesis(ALGO_V1);
     let head = Checkpoint::seal(ALGO_V1, tail_seq, checkpoint_hash(&genesis), &state);
     let checkpoints = if tail_seq > 0 {
@@ -155,6 +157,7 @@ pub fn build_store(writes: usize, reviews: &[(u64, u8)]) -> BuiltStore {
 
 /// Materialize a built store into a fresh tempdir and return the path (the
 /// tempdir lives for the process; tests are short-lived).
+#[cfg(test)]
 pub fn materialize(built: &BuiltStore) -> std::path::PathBuf {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store");

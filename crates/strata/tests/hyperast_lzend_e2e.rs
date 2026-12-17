@@ -97,8 +97,7 @@ fn lzend_log_extracts_historical_slice_without_decompressing_from_byte_zero() {
     );
     assert!(
         elapsed.as_millis() < 25,
-        "random-access extraction took too long: {:?}",
-        elapsed
+        "random-access extraction took too long: {elapsed:?}"
     );
 
     // Audit regression: sealed log rejects post-seal appends and keeps total_uncompressed_bytes monotonic.

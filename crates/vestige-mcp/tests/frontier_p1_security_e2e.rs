@@ -1,4 +1,25 @@
 #![allow(
+    clippy::pedantic,
+    clippy::redundant_clone,
+    clippy::nonminimal_bool,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::unused_async,
+    clippy::unused_self,
+    clippy::used_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::map_unwrap_or,
+    clippy::redundant_closure,
+    clippy::manual_assert,
+    clippy::unnecessary_debug_formatting,
+    clippy::unreadable_literal,
+    clippy::needless_continue,
+    clippy::overly_complex_bool_expr,
+    dead_code,
+    reason = "integration test suite style allowances"
+)]
+#![allow(
     unsafe_code,
     clippy::expect_used,
     clippy::unwrap_used,
@@ -258,6 +279,7 @@ async fn p1_tool_surface_enforces_3tool_and_review_mode_survives_trace_zero() {
     // Verify VESTIGE_TRACE=0 disables trace recording while ReviewMode write-gate
     // execution path remains decoupled and active.
     let prev_trace = std::env::var("VESTIGE_TRACE").ok();
+    // SAFETY: integration test runs sequentially around env var mutation and restores prior value.
     unsafe {
         std::env::set_var("VESTIGE_TRACE", "0");
     }
@@ -279,8 +301,10 @@ async fn p1_tool_surface_enforces_3tool_and_review_mode_survives_trace_zero() {
     )
     .await;
     if let Some(prev) = prev_trace {
+        // SAFETY: restoring previous env var value at end of isolated test section.
         unsafe { std::env::set_var("VESTIGE_TRACE", prev) };
     } else {
+        // SAFETY: clearing temporary test env var at end of isolated test section.
         unsafe { std::env::remove_var("VESTIGE_TRACE") };
     }
     assert_ne!(

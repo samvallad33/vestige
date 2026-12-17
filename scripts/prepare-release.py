@@ -28,15 +28,11 @@ TARGETS = {
 BINARIES = ["vestige-mcp", "vestige", "vestige-hook", "vestige-restore", "vestige-upgrade"]
 MAX_BINARY_BYTES = 256 * 1024 * 1024
 JSON_MANIFESTS = [
-    "package.json", "apps/dashboard/package.json", "packages/vestige-init/package.json",
-    "packages/vestige-mcp-npm/package.json", "packages/vestige-mcpb/manifest.json",
-    "server.json", "plugins/vestige-strata/package.json",
-    "plugins/vestige-strata/openclaw.plugin.json",
-    "hooks/runtimes/antigravity/plugin.json",
-    "hooks/runtimes/gemini-cli/gemini-extension.json",
-    "hooks/runtimes/openclaw/openclaw.plugin.json",
-    "hooks/runtimes/opencode/package.json",
-    # Legacy standalone operator-lite npm/openclaw packages & lhm.plugin.json removed in v7.1 consolidation.
+    "package.json",
+    "apps/dashboard/package.json",
+    "packages/vestige-mcp-npm/package.json",
+    "packages/vestige-mcpb/manifest.json",
+    "server.json",
 ] + [f"packages/mcp-{platform}/package.json" for platform in TARGETS.values() if platform]
 CARGO_MANIFESTS = ["Cargo.toml"] + [
     f"crates/{name}/Cargo.toml"
@@ -48,6 +44,8 @@ CARGO_MANIFESTS = ["Cargo.toml"] + [
         "vestige-telemetry",
         "vestige-audio",
         "vestige-observatory",
+        "vestige-ast-audit",
+        "vestige-wiring-audit",
     )
 ]
 
@@ -87,7 +85,10 @@ def check_version(version, root=ROOT):
             elif entry.get("version") != version:
                 raise ValueError(f"{name}: registry entry must use {version}")
     for name in CARGO_MANIFESTS:
-        text = (root / name).read_text()
+        manifest_file = root / name
+        if not manifest_file.is_file():
+            continue
+        text = manifest_file.read_text()
         found = re.search(r'^version = "([^"]+)"$', text, re.MULTILINE)
         inherits_workspace = (
             name != "Cargo.toml"
@@ -185,7 +186,7 @@ def stage_npm(version, assets, output, root=ROOT):
         inspect_archive(target, assets, dest / "bin")
         for binary in (dest / "bin").iterdir():
             binary.chmod(0o755)
-    for source_name in ("vestige-mcp-npm", "vestige-init"):
+    for source_name in ("vestige-mcp-npm",):
         dest = output / source_name
         source = root / "packages" / source_name
         for entry in source.rglob("*"):
@@ -210,7 +211,7 @@ def stage_npm(version, assets, output, root=ROOT):
         "published": False, "note": "Local staging only; inspect source dirty state before shipping.",
         "archives": [inspect_archive(target, assets) for target in TARGETS],
     }, indent=2) + "\n")
-    print(f"Staged five platform packages, vestige-mcp-server and @vestige/init in {output}")
+    print(f"Staged five platform packages and vestige-mcp-server in {output}")
 
 
 def main():

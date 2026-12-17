@@ -222,7 +222,7 @@ pub(in crate::retrieval) fn apply_stage06_matroid_ir_seat(
     ix: &Index,
     plan: &QueryPlan,
     t_exact_mask: &[u64],
-    t_scene: &[f32],
+    t_scene: crate::retrieval::rank::context::Q16Scores<'_>,
     final_turn_indices: &mut Vec<usize>,
 ) {
     let n = final_turn_indices.len().min(MAX_ITEMS);
@@ -245,8 +245,8 @@ pub(in crate::retrieval) fn apply_stage06_matroid_ir_seat(
         return;
     }
 
-    let head_scene = t_scene.get(head_ti).copied().unwrap_or(0.0);
-    if head_scene <= 1e-6 {
+    let head_scene = t_scene.at_u64(head_ti);
+    if head_scene == 0 {
         return;
     }
 
@@ -276,8 +276,8 @@ pub(in crate::retrieval) fn apply_stage06_matroid_ir_seat(
                 ic_sum = ic_sum.saturating_add(facet_ic[g]);
             }
         }
-        let sc_q16 = ((t_scene.get(ti).copied().unwrap_or(0.0).max(0.0) / head_scene).min(2.0)
-            * (Q16_ONE as f32)) as i64;
+        let sc_q16 = (((t_scene.at_u64(ti) as u128) * (Q16_ONE as u128)) / (head_scene as u128))
+            .min((Q16_ONE as u128) * 2) as i64;
         let penalty = if tr.is_question || tr.is_backchannel {
             Q16_ONE as i64
         } else {
@@ -307,11 +307,11 @@ pub(in crate::retrieval) fn apply_stage06_matroid_ir_seat(
             continue;
         }
         let cov = items[pos].facet_mask.count_ones();
-        let sc = t_scene.get(ti).copied().unwrap_or(0.0);
+        let sc = t_scene.at_u64(ti);
         let beats_head = if head_tr.is_question {
-            cov >= head_cov.max(1) && sc >= head_scene * 0.72
+            cov >= head_cov.max(1) && (sc as u128) * 100 >= (head_scene as u128) * 72
         } else {
-            cov > head_cov && cov >= 2 && sc >= head_scene * 0.78
+            cov > head_cov && cov >= 2 && (sc as u128) * 100 >= (head_scene as u128) * 78
         };
         if beats_head && items[pos].weight_q16 > best_w {
             best_w = items[pos].weight_q16;

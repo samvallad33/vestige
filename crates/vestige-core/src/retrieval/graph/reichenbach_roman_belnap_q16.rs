@@ -23,7 +23,6 @@ pub(in crate::retrieval) enum DiplomaticAct {
 }
 
 /// Classifies a turn as an authoritative `Charta` vs a secondary `Vidimus` recap/echo using pure closed-class role and discourse-recap markers.
-/// hardcode-scan: closed-class (discourse recap, summary, and acknowledgment markers only).
 pub(in crate::retrieval) fn classify_diplomatic_act(tr: &TurnIx) -> DiplomaticAct {
     if tr.field == 1 || tr.is_backchannel || tr.is_pure_info_question {
         return DiplomaticAct::Vidimus;
@@ -43,7 +42,6 @@ pub(in crate::retrieval) fn classify_diplomatic_act(tr: &TurnIx) -> DiplomaticAc
 }
 
 /// Closed-class `Non-Obstante` explicit derogation detector (`"regardless of"`, `"override"`, `"even when"`, `"no matter what"`, `"ignore previous"`), required by Liber Sextus 5.12.34 for a later general statement to repeal an earlier scoped `Lex Specialis` rule.
-/// hardcode-scan: closed-class (explicit legal/deontic override and derogation markers only).
 pub(in crate::retrieval) fn has_non_obstante_derogation(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     [
@@ -62,7 +60,6 @@ pub(in crate::retrieval) fn has_non_obstante_derogation(text: &str) -> bool {
 }
 
 /// Shanahan Event Calculus `Clipped` temporary-override detector: Returns `true` when `t_later` is a bounded temporary exception (`"just for today"`, `"this week only"`) that clips a standing fluent locally without terminating its long-term inertia!.
-/// hardcode-scan: closed-class (bounded temporary duration adverbs only).
 pub(in crate::retrieval) fn is_shanahan_temporary_clip(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     [
@@ -111,7 +108,6 @@ pub(in crate::retrieval) fn roman_canon_allows_supersession(
 }
 
 /// Reichenbach `(S, R, E)` Pluperfect / Anaphoric Flashback Offset Estimator: Detects when a session narrates an event anchored strictly BEFORE its Speech Time `S` (`had + V-en`, `"years earlier"`, `"before moving"`, `"back when"`), returning a negative chronological offset so Allen + Harris stratigraphy places flashbacks before later events!.
-/// hardcode-scan: closed-class (Reichenbach pluperfect auxiliaries and anaphoric flashback shifters).
 pub(in crate::retrieval) fn estimate_reichenbach_flashback_shift_q16(ix: &Index, si: usize) -> i64 {
     let Some(members) = ix.session_turns.get(si) else {
         return 0;
@@ -127,7 +123,6 @@ pub(in crate::retrieval) fn estimate_reichenbach_flashback_shift_q16(ix: &Index,
         let has_had_participle = toks.windows(2).any(|w| {
             w[0] == "had"
                 && w[1].len() >= 4
-                // hardcode-scan: closed-class (past-perfect auxiliary morphology and temporal deictic shifts)
                 && (w[1].ends_with("ed") || w[1].ends_with("en") || matches!(w[1].as_str(), "been" | "gone" | "done" | "made" | "left" | "met"))
         });
         let low = tr.body_for_headers.to_ascii_lowercase();
@@ -140,7 +135,6 @@ pub(in crate::retrieval) fn estimate_reichenbach_flashback_shift_q16(ix: &Index,
         {
             retro_hits += 1;
         }
-        // hardcode-scan: closed-class (prospective temporal deictic adverbs)
         if low.contains("next month")
             || low.contains("next year")
             || low.contains("later on")
@@ -268,7 +262,6 @@ pub(in crate::retrieval) fn harris_allen_stratigraphic_order(
 
 /// Closed-class 1st-person polar verification interrogative classifier
 /// (e.g., "Have I ever mentioned...", "Did I ever say...", "Have we talked about...").
-/// hardcode-scan: closed-class (1st-person polar auxiliary verification frames).
 pub(in crate::retrieval) fn is_polar_1p_verification_query(q_text: &str) -> bool {
     let ql = q_text.trim().to_ascii_lowercase();
     let starts_polar = ql.starts_with("have i ")
@@ -288,7 +281,6 @@ pub(in crate::retrieval) fn is_polar_1p_verification_query(q_text: &str) -> bool
 }
 
 /// Closed-class negation / refusal / retraction polarity cue inside a `Charta` user turn.
-/// hardcode-scan: closed-class (negation particles and retraction auxiliaries).
 fn has_closed_class_negation_polarity(txt: &str) -> bool {
     let low = txt.to_ascii_lowercase();
     let toks = crate::retrieval::raw_tokens(&low);
@@ -337,7 +329,7 @@ pub(in crate::retrieval) fn coseat_belnap_bilattice_pair(
     q_text: &str,
     final_session_indices: &mut Vec<usize>,
     final_turn_indices: &mut Vec<usize>,
-    t_scene: &[f32],
+    t_scene: crate::retrieval::rank::context::Q16Scores<'_>,
     t_exact_mask: &[u64],
     q_group_mask: u64,
     k: usize,
@@ -380,9 +372,7 @@ pub(in crate::retrieval) fn coseat_belnap_bilattice_pair(
                 let ea = (t_exact_mask.get(a).copied().unwrap_or(0) & q_group_mask).count_ones();
                 let eb = (t_exact_mask.get(b).copied().unwrap_or(0) & q_group_mask).count_ones();
                 ea.cmp(&eb).then_with(|| {
-                    t_scene[a]
-                        .partial_cmp(&t_scene[b])
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    t_scene.at_u64(a).cmp(&t_scene.at_u64(b))
                 })
             })
         {
@@ -393,16 +383,16 @@ pub(in crate::retrieval) fn coseat_belnap_bilattice_pair(
     }
 
     // Score best positive `Charta` and best negated `Charta` from distinct sessions with exact query overlap.
-    let mut best_pos: Option<(usize, u32, f32)> = None;
-    let mut best_neg: Option<(usize, u32, f32)> = None;
+    let mut best_pos: Option<(usize, u32, u64)> = None;
+    let mut best_neg: Option<(usize, u32, u64)> = None;
     for &ti in &cand_turns {
         let tr = &ix.turns[ti];
         let ex = (t_exact_mask.get(ti).copied().unwrap_or(0) & q_group_mask).count_ones();
         if ex == 0 {
             continue;
         }
-        let sc = t_scene.get(ti).copied().unwrap_or(0.0).max(0.0);
-        if sc <= 0.0 {
+        let sc = t_scene.at_u64(ti);
+        if sc == 0 {
             continue;
         }
         let is_neg = has_closed_class_negation_polarity(&tr.body_for_headers);
@@ -418,8 +408,8 @@ pub(in crate::retrieval) fn coseat_belnap_bilattice_pair(
     if let (Some((t_neg, ex_n, sc_n)), Some((t_pos, ex_p, sc_p))) = (best_neg, best_pos) {
         let s_neg = ix.turns[t_neg].session;
         let s_pos = ix.turns[t_pos].session;
-        let s_max = sc_n.max(sc_p).max(1e-6);
-        let competitive = sc_n.min(sc_p) >= 0.45 * s_max;
+        let s_max = sc_n.max(sc_p).max(1);
+        let competitive = (sc_n.min(sc_p) as u128) * 100 >= 45 * (s_max as u128);
         let min_ex = if explicit_contra { 1 } else { 2 };
         if s_neg != s_pos && competitive && (ex_n >= min_ex && ex_p >= min_ex) {
             // Order the pair chronologically descending (most recent conflicting claim at Slot 0,
@@ -490,9 +480,7 @@ pub(in crate::retrieval) fn coseat_belnap_bilattice_pair(
                     && !ix.turns[ti].is_question
             })
             .max_by(|&a, &b| {
-                t_scene[a]
-                    .partial_cmp(&t_scene[b])
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                t_scene.at_u64(a).cmp(&t_scene.at_u64(b))
                     .then_with(|| b.cmp(&a))
             })
         {

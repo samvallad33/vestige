@@ -1,7 +1,7 @@
 //! Cryptographic provenance binding, reserved authority claim rejection,
 //! and pre-commit monotonic clock / gate verification.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use serde_json::Value;
@@ -11,8 +11,45 @@ use zeroize::Zeroizing;
 
 type SessionClockKey = (Option<[u8; 16]>, String);
 
+const HLC_SKEW_TOLERANCE_MS: u64 = 5_000;
+const MAX_SESSION_CLOCK_ENTRIES: usize = 1024;
+
+struct SessionClockTracker {
+    entries: HashMap<SessionClockKey, u64>,
+    lru: VecDeque<SessionClockKey>,
+}
+
+impl SessionClockTracker {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &SessionClockKey) -> Option<u64> {
+        self.entries.get(key).copied()
+    }
+
+    fn record(&mut self, key: SessionClockKey, ts: u64) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if ts > *existing {
+                *existing = ts;
+            }
+            return;
+        }
+        if self.entries.len() >= MAX_SESSION_CLOCK_ENTRIES
+            && let Some(evicted) = self.lru.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.lru.push_back(key.clone());
+        self.entries.insert(key, ts);
+    }
+}
+
 static BOOT_KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
-static SESSION_CLOCKS: OnceLock<Mutex<HashMap<SessionClockKey, u64>>> = OnceLock::new();
+static SESSION_CLOCKS: OnceLock<Mutex<SessionClockTracker>> = OnceLock::new();
 
 fn boot_key() -> &'static Zeroizing<[u8; 32]> {
     BOOT_KEY.get_or_init(|| {
@@ -80,30 +117,33 @@ pub struct BoundGateProof {
 }
 
 /// Enforce monotonic session timestamps and cryptographic birth-certificate binding
-/// before any write commits to Strata. Fails closed on backward clock jumps or
-/// missing provenance anchors.
+/// before any write commits to Strata. Fails closed on backward clock jumps beyond
+/// the 5-second HLC skew tolerance or missing provenance anchors.
 pub fn verify_pre_commit_gate(input: ProvenanceInput) -> Result<BoundGateProof, String> {
     verify_pre_commit_gate_for_store(None, true, None, input)
 }
 
 /// Store-scoped variant of [`verify_pre_commit_gate`]: isolates session clocks per
-/// Strata `segment_id` and samples implicit server timestamps under the session-clock
-/// mutex so concurrent writes never false-trip `CLOCK_SPOOF_REJECTED`, while still
-/// rejecting explicit backward `session_ts` jumps fail-closed.
+/// Strata `segment_id` with bounded LRU capacity and 5-second HLC skew tolerance so
+/// async/WSL2/NTP/multi-tab jitter never false-trips `CLOCK_SPOOF_REJECTED`, while
+/// still rejecting explicit backward `session_ts` jumps (> 5s) fail-closed.
 pub fn verify_pre_commit_gate_for_store(
     store_segment: Option<[u8; 16]>,
     explicit_ts: bool,
     receipt_seed: Option<&str>,
     mut input: ProvenanceInput,
 ) -> Result<BoundGateProof, String> {
-    let clocks = SESSION_CLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let clocks = SESSION_CLOCKS.get_or_init(|| Mutex::new(SessionClockTracker::new()));
     let mut guard = clocks.lock().unwrap_or_else(PoisonError::into_inner);
     let clock_key = (store_segment, input.session_id.clone());
     if input.prev_session_ts.is_none() {
-        input.prev_session_ts = guard.get(&clock_key).copied();
+        input.prev_session_ts = guard.get(&clock_key);
     }
     if !explicit_ts {
-        let now_ms = chrono::Utc::now().timestamp_millis().max(0).cast_unsigned();
+        let now_ms = chrono::Utc::now()
+            .timestamp_millis()
+            .max(1)
+            .cast_unsigned();
         input.session_ts = now_ms.max(input.prev_session_ts.unwrap_or(0));
         if let Some(seed) = receipt_seed {
             input.active_tool_receipt = Some(
@@ -114,13 +154,15 @@ pub fn verify_pre_commit_gate_for_store(
                 .as_bytes(),
             );
         }
+    } else if let Some(prev) = input.prev_session_ts
+        && input.session_ts < prev
+        && prev.saturating_sub(input.session_ts) <= HLC_SKEW_TOLERANCE_MS
+    {
+        input.session_ts = prev;
     }
     match verify_or_autobind(input) {
         ProvenanceOutcome::Admitted(cert) => {
-            let entry = guard.entry(clock_key).or_insert(cert.session_ts);
-            if cert.session_ts > *entry {
-                *entry = cert.session_ts;
-            }
+            guard.record(clock_key, cert.session_ts);
             Ok(BoundGateProof { certificate: cert })
         }
         ProvenanceOutcome::ClockSpoofRejected(spoof) => Err(format!(
@@ -133,28 +175,23 @@ pub fn verify_pre_commit_gate_for_store(
     }
 }
 
-/// True when `claim` names a reserved system or authority handle that cannot be
-/// forged through public MCP `tags`, `attributes`, or `entities`.
+/// True when `claim` names a reserved `vestige:*` namespace or `owner-waiver` authority
+/// claim that cannot be forged through public MCP `tags`, `attributes`, or `entities`.
+/// Domain tags such as `"actor:BillingActor"`, `"receipt:stripe"`, and `"waiver"` are permitted.
 pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: bool) -> bool {
     let low = claim.trim().to_ascii_lowercase();
-    // hardcode-scan: protocol — reserved authority and machine-receipt provenance claims
-    if matches!(
-        low.as_str(),
-        "owner-waiver"
-            | "waiver"
-            | "reflex-witness"
-            | "operator-stop"
-            | "operator-rule"
-            | "owner-directive"
-            | "auto-reflex-directive"
-    ) {
+    if low == "owner-waiver" {
         return true;
     }
-    if low.starts_with("actor:") || low.starts_with("receipt:") {
+    if let Some(suffix) = low.strip_prefix("vestige:") {
+        if allow_verified_commit_receipt
+            && matches!(suffix, "commit-receipt" | "commit-receipt-auto")
+        {
+            return false;
+        }
         return true;
     }
-    !allow_verified_commit_receipt
-        && matches!(low.as_str(), "commit-receipt" | "commit-receipt-auto")
+    false
 }
 
 fn check_object_claims(

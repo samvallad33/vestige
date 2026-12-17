@@ -221,7 +221,6 @@ pub(in crate::retrieval) enum QueryGroundingAct {
 }
 
 /// Classify a query into a closed-class conversational grounding act.
-/// hardcode-scan: closed-class (conversational grounding, verification, confirmation, and closure acts only).
 pub(in crate::retrieval) fn classify_query_grounding_act(query: &str) -> QueryGroundingAct {
     let low = normalize_lower(query);
     if low.is_empty() {
@@ -253,7 +252,6 @@ pub(in crate::retrieval) fn classify_query_grounding_act(query: &str) -> QueryGr
 }
 
 /// Detect whether an assistant turn presents a proposal, summary, or confirmation request.
-/// hardcode-scan: closed-class (assistant offer/confirmation discourse frames only).
 fn is_assistant_proposal_turn(low: &str, is_question: bool) -> bool {
     has_closed_cue_4(&low) || is_question
 }
@@ -597,9 +595,7 @@ fn effective_turn_ts(ix: &Index, ti: usize) -> i64 {
 }
 
 /// Detect closed-class aspectual revision / state-update cues in normalized text.
-/// hardcode-scan: closed-class (aspectual transition verbs and temporal revision adverbs only).
 fn has_closed_class_revision_cue(low: &str) -> bool {
-    // hardcode-scan: closed-class (state-transition and revision operators only)
     const REVISION_CUES: &[&str] = &[
         "switched to ",
         "switching to ",
@@ -679,7 +675,6 @@ fn extract_tool_kv_pairs(text: &str) -> Vec<(u64, u64)> {
 }
 
 /// Extract closed-class copula / assignment / revision `(slot_hash, value_hash)` bindings from tokens.
-/// hardcode-scan: closed-class (copulas, revision auxiliaries, negation, and polarity atoms only).
 fn extract_syntactic_slot_values(tokens: &[String]) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     let n = tokens.len();
@@ -1139,7 +1134,6 @@ fn epoch_secs_to_year(ts: i64) -> i32 {
 }
 
 /// Closed-class small English cardinal numeral parser.
-/// hardcode-scan: closed-class (cardinal number words only).
 fn parse_small_qty(tok: &str) -> Option<i64> {
     if let Ok(v) = tok.parse::<i64>() {
         return (1..=365).contains(&v).then_some(v);
@@ -1162,7 +1156,6 @@ fn parse_small_qty(tok: &str) -> Option<i64> {
 }
 
 /// Resolve `"past <N> <unit>"` / `"last <N> <unit>"` lookback window anchored at `anchor_ts`.
-/// hardcode-scan: closed-class (temporal span prepositions, numerals, and calendar units only).
 fn extract_past_span_window(tokens: &[String], anchor_ts: i64) -> Option<(i64, i64)> {
     if anchor_ts <= 0 {
         return None;
@@ -1262,7 +1255,6 @@ fn max_corpus_ts(ix: &Index, q_date: &str) -> i64 {
 }
 
 /// Extract query temporal constraint window `(q_l, q_u, rel)` anchored against `q_date` / corpus time.
-/// hardcode-scan: closed-class (Allen temporal prepositions only).
 fn extract_query_temporal_window(
     ix: &Index,
     q_text: &str,
@@ -1871,19 +1863,16 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "change", "changed", "increase", "keep", "kept", "lower", "lowered", "move", "moved",
         "raise", "raised", "reduce", "reduced", "set", "switch", "switched", "update", "updated",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["increased"];
     S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }
 
 #[inline]
 fn has_closed_cue_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "just to verify",
         "just verifying",
@@ -1904,9 +1893,7 @@ fn has_closed_cue_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_cue_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["all set", "all done"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "that's all",
         "thats all",
@@ -1927,9 +1914,7 @@ fn has_closed_cue_2(s: &str) -> bool {
 
 #[inline]
 fn has_closed_cue_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["go ahead"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "please proceed",
         "looks good, proceed",
@@ -1954,9 +1939,7 @@ fn has_closed_cue_3(s: &str) -> bool {
 
 #[inline]
 fn has_closed_cue_4(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["shall i "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "would you like me to",
         "should i ",
@@ -1981,9 +1964,7 @@ fn has_closed_cue_4(s: &str) -> bool {
 
 #[inline]
 fn match_closed_chain_5(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[" what ", " where ", " when ", " who ", " why ", " which "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[" how many ", " how much ", " how long "];
     S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

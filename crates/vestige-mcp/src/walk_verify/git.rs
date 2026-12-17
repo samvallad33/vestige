@@ -11,8 +11,6 @@ use anyhow::Context;
 
 use super::text::{head, stop, strip, write_stderr};
 
-pub(super) const CONFIG_ENV: &str = "GIT_CONFIG_PARAMETERS";
-
 pub(super) const REPO_ENV: [&str; 8] = [
     "GIT_DIR",
     "GIT_WORK_TREE",

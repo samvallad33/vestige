@@ -1,6 +1,6 @@
 //! GeoNames Geographical Gazetteer (CC BY 4.0, whole unedited official dump files).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 const COUNTRY_INFO: &str = include_str!("../data/geonames/countryInfo.txt");
@@ -16,6 +16,7 @@ pub const CITIES_15000_SHA256: &str =
 
 struct GeoTable {
     neighbors: HashMap<String, Vec<(String, u16)>>,
+    exact_single_countries: HashSet<String>,
     country_tokens: Vec<String>,
     state_tokens: Vec<String>,
     city_tokens: Vec<String>,
@@ -26,7 +27,6 @@ fn place_tokens(name: &str) -> Vec<String> {
     for raw in name.split(|c: char| !c.is_ascii_alphabetic()) {
         if raw.len() >= 3 {
             let w = raw.to_ascii_lowercase();
-            // hardcode-scan: closed-class (geographical prepositions/articles inside multiword place names)
             if !matches!(
                 w.as_str(),
                 "the" | "and" | "for" | "del" | "las" | "los" | "san" | "new" | "old"
@@ -65,6 +65,7 @@ fn add_edge(map: &mut HashMap<String, Vec<(String, u16)>>, a: &str, b: &str, w: 
 
 fn parse_geonames() -> GeoTable {
     let mut neighbors: HashMap<String, Vec<(String, u16)>> = HashMap::new();
+    let mut exact_single_countries: HashSet<String> = HashSet::new();
     let mut country_by_iso: HashMap<String, Vec<String>> = HashMap::new();
     let mut continent_by_iso: HashMap<String, &'static str> = HashMap::new();
     let mut country_tokens: Vec<String> = Vec::new();
@@ -82,7 +83,23 @@ fn parse_geonames() -> GeoTable {
             continue;
         };
         let iso = iso_raw.trim();
-        let c_toks = place_tokens(country_raw.trim());
+        let raw_c = place_tokens(country_raw.trim());
+        if raw_c.is_empty() {
+            continue;
+        }
+        if raw_c.len() == 1
+            && let Some(single_c) = raw_c.first()
+            && !crate::wordnet::is_computing_lexicon_term(single_c)
+        {
+            exact_single_countries.insert(single_c.clone());
+        }
+        let c_toks: Vec<String> = raw_c
+            .into_iter()
+            .filter(|t| {
+                exact_single_countries.contains(t)
+                    || crate::wordnet::is_unambiguous_proper_location(t)
+            })
+            .collect();
         if c_toks.is_empty() {
             continue;
         }
@@ -96,14 +113,17 @@ fn parse_geonames() -> GeoTable {
                 add_edge(&mut neighbors, cn, ct, 60);
             }
         }
-        for cap in &place_tokens(capital_raw.trim()) {
+        for cap in place_tokens(capital_raw.trim())
+            .into_iter()
+            .filter(|t| crate::wordnet::is_unambiguous_proper_location(t))
+        {
             city_tokens.push(cap.clone());
             for ct in &c_toks {
-                add_edge(&mut neighbors, cap, ct, 92);
-                add_edge(&mut neighbors, ct, cap, 84);
+                add_edge(&mut neighbors, &cap, ct, 92);
+                add_edge(&mut neighbors, ct, &cap, 84);
             }
             if let Some(cn) = cont_opt {
-                add_edge(&mut neighbors, cap, cn, 65);
+                add_edge(&mut neighbors, &cap, cn, 65);
             }
         }
     }
@@ -121,7 +141,10 @@ fn parse_geonames() -> GeoTable {
         let Some((iso, _)) = key.split_once('.') else {
             continue;
         };
-        let a_toks = place_tokens(name_raw.trim());
+        let a_toks: Vec<String> = place_tokens(name_raw.trim())
+            .into_iter()
+            .filter(|t| crate::wordnet::is_unambiguous_proper_location(t))
+            .collect();
         if a_toks.is_empty() {
             continue;
         }
@@ -156,19 +179,22 @@ fn parse_geonames() -> GeoTable {
         }
         let iso = iso_raw.trim();
         let akey = format!("{iso}.{}", adm1_raw.trim());
-        for ct in &place_tokens(name_raw.trim()) {
+        for ct in place_tokens(name_raw.trim())
+            .into_iter()
+            .filter(|t| crate::wordnet::is_unambiguous_proper_location(t))
+        {
             if pop >= 150_000 {
                 city_tokens.push(ct.clone());
             }
             if let Some(a_toks) = admin1_by_key.get(&akey) {
                 for at in a_toks {
-                    add_edge(&mut neighbors, ct, at, 90);
-                    add_edge(&mut neighbors, at, ct, 72);
+                    add_edge(&mut neighbors, &ct, at, 90);
+                    add_edge(&mut neighbors, at, &ct, 72);
                 }
             }
             if let Some(c_toks) = country_by_iso.get(iso) {
                 for country_t in c_toks {
-                    add_edge(&mut neighbors, ct, country_t, 86);
+                    add_edge(&mut neighbors, &ct, country_t, 86);
                 }
             }
         }
@@ -184,6 +210,7 @@ fn parse_geonames() -> GeoTable {
 
     GeoTable {
         neighbors,
+        exact_single_countries,
         country_tokens,
         state_tokens,
         city_tokens,
@@ -197,7 +224,8 @@ fn table() -> &'static GeoTable {
 
 type GeoCache = Mutex<HashMap<String, Vec<(&'static str, u16)>>>;
 
-/// Geographical containment/association neighbors `(place_token, weight_u16)` from GeoNames.
+/// Geographical containment/association neighbors `(place_token, weight_u16)` from GeoNames,
+/// guarded by WordNet 3.1 proper-location vs lowercase common-noun / computing disambiguation.
 pub fn geo_neighbors(word: &str) -> Vec<(&'static str, u16)> {
     static CACHE: OnceLock<GeoCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -208,6 +236,11 @@ pub fn geo_neighbors(word: &str) -> Vec<(&'static str, u16)> {
         return hit.clone();
     }
     let tbl = table();
+    if !tbl.exact_single_countries.contains(&key)
+        && !crate::wordnet::is_unambiguous_proper_location(&key)
+    {
+        return Vec::new();
+    }
     let mut acc: BTreeMap<&'static str, u16> = BTreeMap::new();
     if let Some(list) = tbl.neighbors.get(&key) {
         for (dst, w) in list {

@@ -1,8 +1,21 @@
-//! Real stdio: a capability this build lacks says so. It never returns an
-//! empty-looking success, and a success never carries a field that reads as a
-//! failure. Covers `maintain consolidate`, `dedup scan`, `maintain dream`,
-//! `maintain dream_compile` and `smart_ingest` on the real binary.
+//! Real stdio against default 3-tool `vestige-mcp`: a capability this build lacks says so.
+//! It never returns an empty-looking success, and a success never carries a field that reads as a
+//! failure. Covers `remember` single/batch saves on the 3-tool Agent surface plus `maintain consolidate`,
+//! `dedup scan`, `maintain dream`, `maintain dream_compile`, and `memory demote` via local owner IPC.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -12,6 +25,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 struct Server {
+    data_dir: PathBuf,
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: Receiver<String>,
@@ -23,7 +37,6 @@ impl Server {
     fn spawn(data_dir: &Path) -> Self {
         let binary = PathBuf::from(env!("CARGO_BIN_EXE_vestige-mcp"));
         let mut child = Command::new(&binary)
-            .arg("--control-plane")
             .env("VESTIGE_DATA_DIR", data_dir)
             .env("VESTIGE_DASHBOARD_ENABLED", "false")
             .env("VESTIGE_HTTP_ENABLED", "0")
@@ -51,6 +64,7 @@ impl Server {
             }
         });
         Self {
+            data_dir: data_dir.to_path_buf(),
             child,
             stdin: Some(stdin),
             stdout,
@@ -110,7 +124,6 @@ impl Server {
             .expect("notify");
     }
 
-    /// The whole tools/call result, errors included.
     fn call_raw(&mut self, name: &str, arguments: Value) -> Value {
         self.request(
             "tools/call",
@@ -118,15 +131,18 @@ impl Server {
         )
     }
 
-    /// The structured result of a call that must succeed.
-    fn call_tool(&mut self, name: &str, mut arguments: Value) -> Value {
-        // These checks read the full save report, which smart_ingest returns in its standard profile.
-        if name == "smart_ingest" && arguments.get("outputProfile").is_none() {
+    fn remember(&mut self, mut arguments: Value) -> Value {
+        if arguments.get("outputProfile").is_none() {
             arguments["outputProfile"] = json!("standard");
         }
-        let result = self.call_raw(name, arguments);
-        assert_ne!(result["isError"], true, "{name}: {result}");
+        let result = self.call_raw("remember", arguments);
+        assert_ne!(result["isError"], true, "remember: {result}");
         result["structuredContent"].clone()
+    }
+
+    fn admin_ipc(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        vestige_mcp::attach::call_tool_blocking(&self.data_dir, name, arguments)
+            .map_err(|e| e.to_string())
     }
 
     fn list_tools(&mut self) -> Vec<Value> {
@@ -158,26 +174,17 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// Seed probe memories. Each probe carries its own tag: an exact shared tag
-/// would auto-connect the pairs at save time, and the dream pass below
-/// asserts a store with no recorded edges. The probes share every word of
-/// their text (`probe memory`), which must not join them: auto-connect joins
-/// on exact identities only (its own coverage lives in auto_connect.rs and
-/// cli_strata.rs).
 fn seed(server: &mut Server, count: usize) {
     for i in 0..count {
-        server.call_tool(
-            "smart_ingest",
-            json!({"content": format!("probe memory {i}"), "node_type": "fact", "tags": [format!("probe-{i}")]}),
-        );
+        server.remember(json!({
+            "content": format!("Probe capability boundary observation number {i}"),
+            "node_type": "fact",
+            "source": format!("probe-suite:item-{i}"),
+            "evidence": "Recorded isolated memory without shared tags for edge-free scan.",
+            "implication": "Dream pass must report unavailable discovery when zero edges exist.",
+            "tags": [format!("probe-{i}")]
+        }));
     }
-}
-
-fn error_text(result: &Value) -> String {
-    result["structuredContent"]["error"]
-        .as_str()
-        .map(str::to_string)
-        .unwrap_or_else(|| result.to_string())
 }
 
 #[test]
@@ -187,63 +194,75 @@ fn consolidate_is_withheld_not_a_zero_success() {
     server.handshake();
     seed(&mut server, 4);
 
-    // The six-tool catalog does not advertise maintain. The call below still
-    // refuses consolidate with the stable code.
     let tools = server.list_tools();
-    let names: Vec<&str> = tools
+    let mut names: Vec<&str> = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["causal_walk", "recall", "remember"]);
+
+    // Agent stdio refuses `maintain` with TOOL_NOT_EXPOSED_TO_AGENT.
+    let agent_refused = server.call_raw("maintain", json!({"action": "consolidate"}));
+    assert_eq!(agent_refused["isError"], true, "{agent_refused}");
     assert!(
-        !names.contains(&"maintain") && !names.contains(&"consolidate"),
-        "{names:?}"
+        agent_refused
+            .to_string()
+            .contains("TOOL_NOT_EXPOSED_TO_AGENT"),
+        "{agent_refused}"
     );
 
-    // called anyway: refused with the stable code, and nothing that looks like a count
-    let refused = server.call_raw("maintain", json!({"action": "consolidate"}));
-    assert_eq!(refused["isError"], true, "{refused}");
-    let text = error_text(&refused);
-    assert!(text.starts_with("unavailable_in_4_0:"), "{text}");
+    // Control-plane IPC still refuses `consolidate` with `unavailable_in_4_0`.
+    let text = server
+        .admin_ipc("maintain", json!({"action": "consolidate"}))
+        .expect_err("consolidate must be withheld");
+    assert!(text.contains("unavailable_in_4_0:"), "{text}");
     assert!(text.contains("maintain action 'consolidate'"), "{text}");
     assert!(
         text.contains("maintain action='dream'"),
         "names what works: {text}"
     );
-    assert!(!refused.to_string().contains("nodesProcessed"), "{refused}");
+    assert!(!text.contains("nodesProcessed"), "{text}");
 
-    // the hidden pre-2.2 alias carries no `action`; it must say the same thing
-    let alias = server.call_raw("consolidate", json!({}));
-    assert_eq!(alias["isError"], true, "{alias}");
-    assert_eq!(error_text(&alias), text, "alias and tool agree");
-    assert!(!alias.to_string().contains("nodesProcessed"), "{alias}");
-
-    // a bad phase is still an argument error, not hidden behind the refusal
-    let bad_phase = server.call_raw("consolidate", json!({"phase": "embeddings"}));
-    assert_eq!(bad_phase["isError"], true);
+    let alias_text = server
+        .admin_ipc("consolidate", json!({}))
+        .expect_err("consolidate alias must be withheld");
     assert!(
-        error_text(&bad_phase).contains("phase must be"),
-        "{bad_phase}"
+        alias_text.contains("unavailable_in_4_0:") && alias_text.contains("maintain action 'consolidate'"),
+        "{alias_text}"
     );
 
-    println!("{}", server.transcript.join("\n"));
+    let bad_phase = server
+        .admin_ipc("consolidate", json!({"phase": "embeddings"}))
+        .expect_err("bad phase must fail");
+    assert!(bad_phase.contains("phase must be"), "{bad_phase}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn dedup_scan_keeps_the_real_report_and_marks_the_gated_one_unavailable() {
     let dir = temp_dir("dedup");
+    {
+        let storage = vestige_mcp::strata_memory::open(&dir).expect("open strata");
+        for _ in 0..2 {
+            storage
+                .ingest(vestige_core::IngestInput {
+                    content: "the exact same sentence for duplicate cluster scan".to_string(),
+                    node_type: "fact".to_string(),
+                    tags: vec!["dup-probe".to_string()],
+                    ..Default::default()
+                })
+                .expect("seed exact duplicate");
+        }
+    }
     let mut server = Server::spawn(&dir);
     server.handshake();
-    // two byte-identical memories: the exact-equality cluster is real work
-    for _ in 0..2 {
-        server.call_tool(
-            "smart_ingest",
-            json!({"content": "the exact same sentence", "node_type": "fact", "forceCreate": true}),
-        );
-    }
     seed(&mut server, 2);
 
-    let scan = server.call_tool("dedup", json!({"action": "scan"}));
+    let scan = server
+        .admin_ipc("dedup", json!({"action": "scan"}))
+        .expect("dedup scan");
     let merge = &scan["mergeCandidates"];
     assert_eq!(merge["status"], "unavailable", "{scan}");
     assert_eq!(merge["reason"], "embeddings_unavailable");
@@ -258,18 +277,15 @@ fn dedup_scan_keeps_the_real_report_and_marks_the_gated_one_unavailable() {
         "an empty candidates list reads as 'looked, found none': {merge}"
     );
 
-    // the part of the scan that works still works
     let clusters = &scan["duplicateClusters"];
     assert!(
         clusters["totalClusters"].as_u64().unwrap() >= 1,
         "exact duplicates are still found: {clusters}"
     );
 
-    // and the hint no longer sends the caller to actions this build refuses
     let next = scan["nextStep"].as_str().unwrap();
     assert!(!next.contains("Use action='plan_merge'"), "{next}");
     assert!(next.contains("duplicateClusters"), "{next}");
-    println!("{}", server.transcript.join("\n"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -280,9 +296,9 @@ fn dream_and_dream_compile_say_what_they_cannot_discover() {
     server.handshake();
     seed(&mut server, 9);
 
-    // no recorded edges: the zeros are explained, and the dashboard's
-    // numeric field is still a number
-    let dream = server.call_tool("maintain", json!({"action": "dream"}));
+    let dream = server
+        .admin_ipc("maintain", json!({"action": "dream"}))
+        .expect("maintain dream");
     assert_eq!(dream["status"], "completed");
     assert_eq!(dream["discovery"]["status"], "unavailable", "{dream}");
     assert_eq!(dream["discovery"]["reason"], "embeddings_unavailable");
@@ -296,7 +312,9 @@ fn dream_and_dream_compile_say_what_they_cannot_discover() {
         "{dream}"
     );
 
-    let compile = server.call_tool("maintain", json!({"action": "dream_compile"}));
+    let compile = server
+        .admin_ipc("maintain", json!({"action": "dream_compile"}))
+        .expect("maintain dream_compile");
     assert_eq!(compile["status"], "compiled");
     assert_eq!(compile["discovery"]["status"], "unavailable", "{compile}");
     assert!(compile["contradictionsFound"].is_number(), "{compile}");
@@ -307,20 +325,20 @@ fn dream_and_dream_compile_say_what_they_cannot_discover() {
             .contains("no recorded edge"),
         "{compile}"
     );
-    println!("{}", server.transcript.join("\n"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn dream_with_recorded_edges_does_not_claim_emptiness() {
     let dir = temp_dir("dream-edges");
-    // 4 memories joined by 3 recorded edges, written before the server starts
     vestige_mcp::tools::causal_walk::seed_recorded_cause(&dir).expect("seed strata log");
     let mut server = Server::spawn(&dir);
     server.handshake();
     seed(&mut server, 3);
 
-    let dream = server.call_tool("maintain", json!({"action": "dream"}));
+    let dream = server
+        .admin_ipc("maintain", json!({"action": "dream"}))
+        .expect("maintain dream");
     assert_eq!(dream["status"], "completed", "{dream}");
     assert!(
         dream["edgesConsidered"].as_u64().unwrap() >= 1,
@@ -330,17 +348,16 @@ fn dream_with_recorded_edges_does_not_claim_emptiness() {
         dream["emptyBecause"].is_null(),
         "it did real work, so it must not claim there was nothing: {dream}"
     );
-    // discovery is still unavailable: replaying recorded edges is not discovering new ones
     assert_eq!(dream["discovery"]["status"], "unavailable");
 
-    let compile = server.call_tool("maintain", json!({"action": "dream_compile"}));
+    let compile = server
+        .admin_ipc("maintain", json!({"action": "dream_compile"}))
+        .expect("maintain dream_compile");
     assert!(compile["emptyBecause"].is_null(), "{compile}");
     assert_eq!(compile["discovery"]["status"], "unavailable");
-    println!("{}", server.transcript.join("\n"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Collects every object key named `error` anywhere in `value`.
 fn error_keys(value: &Value, path: &str, out: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
@@ -367,13 +384,14 @@ fn a_successful_save_carries_no_error_shaped_field() {
     let mut server = Server::spawn(&dir);
     server.handshake();
 
-    // 4.1.0 answered every save with `success: true` beside
-    // `synapticCapture.error: "...not committed..."` and
-    // `tagSuggestionStatus.reason: "Initialization error: similarity_disabled..."`.
-    let saved = server.call_tool(
-        "smart_ingest",
-        json!({"content": "The checkout worker timeout is 8 seconds.", "node_type": "fact", "tags": ["checkout"]}),
-    );
+    let saved = server.remember(json!({
+        "content": "The checkout worker timeout is 8 seconds.",
+        "node_type": "fact",
+        "source": "service-config:checkout-worker",
+        "evidence": "Observed 8s deadline configured in checkout worker supervisor.",
+        "implication": "Upstream gateway timeouts must exceed 8 seconds.",
+        "tags": ["checkout"]
+    }));
     assert_eq!(saved["success"], true, "{saved}");
     assert!(saved["nodeId"].as_str().is_some(), "{saved}");
 
@@ -384,7 +402,6 @@ fn a_successful_save_carries_no_error_shaped_field() {
     assert!(!text.contains("Initialization error"), "{text}");
     assert!(!text.contains("not committed"), "{text}");
 
-    // What the store does not do is still said, as a typed part.
     let tags = &saved["tagSuggestionStatus"];
     assert_eq!(tags["status"], "unavailable", "{saved}");
     assert_eq!(tags["reason"], "similarity_disabled", "{saved}");
@@ -396,14 +413,23 @@ fn a_successful_save_carries_no_error_shaped_field() {
         assert_eq!(capture["durable"], false, "{saved}");
     }
 
-    // The batch path builds its items separately: same rule.
-    let batch = server.call_tool(
-        "smart_ingest",
-        json!({"items": [
-            {"content": "Batch item one.", "tags": ["checkout"]},
-            {"content": "Batch item two.", "tags": ["checkout"]}
-        ]}),
-    );
+    let batch = server.remember(json!({
+        "source": "service-config:checkout-batch",
+        "items": [
+            {
+                "content": "Batch checkout worker queue depth limit is 64.",
+                "evidence": "Verified bounded channel capacity in worker pool.",
+                "implication": "Backpressure triggers HTTP 429 above 64 concurrent jobs.",
+                "tags": ["checkout"]
+            },
+            {
+                "content": "Batch checkout retry backoff starts at 250 milliseconds.",
+                "evidence": "Verified jittered exponential backoff base interval.",
+                "implication": "Transient downstream spikes recover within 1 second.",
+                "tags": ["checkout"]
+            }
+        ]
+    }));
     assert_eq!(batch["success"], true, "{batch}");
     let mut batch_errors = Vec::new();
     error_keys(&batch, "", &mut batch_errors);
@@ -415,6 +441,7 @@ fn a_successful_save_carries_no_error_shaped_field() {
         !batch.to_string().contains("Initialization error"),
         "{batch}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -422,16 +449,19 @@ fn a_demote_explains_why_retrievability_reads_one() {
     let dir = temp_dir("review-shape");
     let mut server = Server::spawn(&dir);
     server.handshake();
-    let saved = server.call_tool(
-        "smart_ingest",
-        json!({"content": "A memory that turns out to be wrong.", "tags": ["review-shape"]}),
-    );
+    let saved = server.remember(json!({
+        "content": "A provisional hypothesis that turned out to be wrong.",
+        "node_type": "fact",
+        "source": "audit:review-shape",
+        "evidence": "Falsified during staging verification.",
+        "implication": "Demoting must lower FSRS stability without deleting history.",
+        "tags": ["review-shape"]
+    }));
     let id = saved["nodeId"].as_str().unwrap().to_string();
 
-    // A demote is an FSRS review rated again, and retrievability reads 1.0
-    // right after any review. 4.1.0 showed that 1.0 beside a note saying the
-    // memory "ranks lower", with nothing to connect the two.
-    let demoted = server.call_tool("memory", json!({"action": "demote", "id": id}));
+    let demoted = server
+        .admin_ipc("curate", json!({"action": "demote", "id": id}))
+        .expect("demote via curate");
     assert_eq!(demoted["success"], true, "{demoted}");
     let text = demoted.to_string();
     for stale in ["\"-0.30\"", "\"-0.15\"", "\"0.5x\"", "ranks lower"] {
@@ -457,4 +487,5 @@ fn a_demote_explains_why_retrievability_reads_one() {
         note.contains("Retrievability reads 1.0 right after any review"),
         "{note}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }

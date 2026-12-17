@@ -128,7 +128,6 @@ pub fn schema() -> Value {
             }
         }
     }
-    // hardcode-scan: protocol (JSON-RPC / JSON-schema keys)
     if let Some(root) = schema.as_object_mut() {
         let rules = [
             ("reflex", tools::reflex::schema()),
@@ -153,7 +152,6 @@ pub(crate) fn uses_context_packet(args: &Value) -> bool {
         "include_predictions",
         "queries",
         "token_budget",
-        "scope",
         "changed_files",
         "changedFiles",
     ]

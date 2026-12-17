@@ -1,17 +1,13 @@
-//! The strata-gate `EventLog` adapter over a `StrataLog`.
+//! The strata-gate `EventLog` adapter over a `StrataLog`, plus [`StagedGateLog`]
+//! for single-batch atomic WAL admission.
 //!
-//! The gate runtime sees ONLY gate-record frames (kinds 1..=7); store data
-//! frames (32/33) are invisible to it. Because store frames interleave with
-//! gate frames in the log, the adapter maintains its OWN dense, 0-based seq
-//! space over gate frames alone — exactly the contract `EventLog` documents
+//! The gate runtime sees ONLY gate-record frames (`RecordKind`, kinds 1..=8);
+//! store data frames (32/33) are invisible to it. Because store frames interleave
+//! with gate frames in the log, the adapter maintains its OWN dense, 0-based seq
+//! space over gate frames alone — matching the contract `EventLog` documents
 //! ("seqs are allocated densely in append order starting at 0"). All gate
 //! invariants (propose < gate < effect windows, blast-radius fact ids,
 //! `ReadNoReceipt` duty checks) are consistent within that space.
-//!
-//! The frame cache is shared across clones (single-writer v1), so a runtime
-//! constructed per mutation sees every prior append without re-reading the
-//! log. The cache is `Arc<Mutex>`-backed so `StrataStore` is `Send` and the
-//! MCP runtime can hold it. Callers still admit one write at a time.
 
 use std::sync::{Arc, Mutex};
 
@@ -46,7 +42,6 @@ impl StrataEventLog {
             .iter()
             .filter_map(|f| {
                 let kind = RecordKind::from_u8(f.kind)?;
-                // Log seqs are 1-based; gate seqs are dense from 0.
                 Some(GateEvent {
                     seq: 0,
                     kind,
@@ -54,8 +49,6 @@ impl StrataEventLog {
                 })
             })
             .collect::<Vec<_>>();
-        // Assign the dense gate seqs after filtering (store frames must not
-        // open holes in the gate seq space).
         for (idx, ev) in cache.iter_mut().enumerate() {
             ev.seq = idx as u64;
         }
@@ -74,6 +67,30 @@ impl StrataEventLog {
         self.cache
             .lock()
             .unwrap_or_else(|e| panic!("strata-store: gate cache poisoned: {e}"))
+    }
+
+    /// Append delta frames read from disk during multi-process catch-up.
+    pub(crate) fn extend_from_frames(&self, frames: &[strata::FrameRecord]) {
+        let mut cache = self.cache();
+        for f in frames {
+            if let Some(kind) = RecordKind::from_u8(f.kind) {
+                let seq = cache.len() as u64;
+                cache.push(GateEvent {
+                    seq,
+                    kind,
+                    payload: f.payload.clone(),
+                });
+            }
+        }
+    }
+
+    /// Commit staged gate events into the shared cache after durable WAL batch flush.
+    pub(crate) fn push_committed_events(&self, events: Vec<GateEvent>) {
+        let mut cache = self.cache();
+        for mut ev in events {
+            ev.seq = cache.len() as u64;
+            cache.push(ev);
+        }
     }
 
     /// Take the pending storage-full refusal, if an append was refused since
@@ -117,9 +134,6 @@ impl EventLog for StrataEventLog {
         let ack = match self.log.append(kind.to_u8(), &payload) {
             Ok(ack) => ack,
             Err(e) if e.is_storage_full() => {
-                // The log refused the frame and kept nothing of it. Park the
-                // error for the store, which stops the write before it uses
-                // this placeholder ack.
                 let mut slot = self
                     .refusal
                     .lock()
@@ -161,6 +175,91 @@ impl EventLog for StrataEventLog {
         for ev in cache.iter() {
             if ev.seq >= bound || !visitor(ev) {
                 break;
+            }
+        }
+    }
+}
+
+/// In-memory staging overlay over [`StrataEventLog`] so `[PROPOSE, (ALERT...), GATE, EFFECT, STORE_WRITE]`
+/// (and multi-step compound edits/undos) commit in a single atomic `StrataLog::append_batch`.
+pub(crate) struct StagedGateLog {
+    base: StrataEventLog,
+    base_len: u64,
+    staged_events: Vec<GateEvent>,
+    wal_frames: Vec<(u8, Vec<u8>)>,
+}
+
+impl StagedGateLog {
+    pub(crate) fn new(base: StrataEventLog) -> Self {
+        let base_len = base.gate_frame_count();
+        Self {
+            base,
+            base_len,
+            staged_events: Vec::with_capacity(4),
+            wal_frames: Vec::with_capacity(5),
+        }
+    }
+
+    /// Stage a store data frame (e.g. `KIND_STORE_WRITE`) in exact WAL order, returning its index.
+    pub(crate) fn push_store_frame(&mut self, kind: u8, payload: Vec<u8>) -> usize {
+        let idx = self.wal_frames.len();
+        self.wal_frames.push((kind, payload));
+        idx
+    }
+
+    /// Consume the overlay into `(staged_gate_events, wal_batch_frames)`.
+    pub(crate) fn into_parts(self) -> (Vec<GateEvent>, Vec<(u8, Vec<u8>)>) {
+        (self.staged_events, self.wal_frames)
+    }
+}
+
+impl EventLog for StagedGateLog {
+    fn events_before(&self, bound: u64) -> Vec<GateEvent> {
+        let mut out = self.base.events_before(bound.min(self.base_len));
+        if bound > self.base_len {
+            out.extend(
+                self.staged_events
+                    .iter()
+                    .take_while(|ev| ev.seq < bound)
+                    .cloned(),
+            );
+        }
+        out
+    }
+
+    fn append(&mut self, kind: RecordKind, payload: Vec<u8>) -> SeqAck {
+        let seq = self.base_len + self.staged_events.len() as u64;
+        let frame_hash = strata::payload_blake3(kind.to_u8(), &payload);
+        self.wal_frames.push((kind.to_u8(), payload.clone()));
+        self.staged_events.push(GateEvent { seq, kind, payload });
+        SeqAck { seq, frame_hash }
+    }
+
+    fn tip(&self) -> u64 {
+        self.base_len + self.staged_events.len() as u64
+    }
+
+    fn event_at(&self, seq: u64) -> Option<GateEvent> {
+        if seq < self.base_len {
+            return self.base.event_at(seq);
+        }
+        let rel = usize::try_from(seq - self.base_len).ok()?;
+        let ev = self.staged_events.get(rel)?;
+        (ev.seq == seq).then(|| ev.clone())
+    }
+
+    fn visit_events_before(&self, bound: u64, visitor: &mut dyn FnMut(&GateEvent) -> bool) {
+        let mut keep_going = true;
+        self.base
+            .visit_events_before(bound.min(self.base_len), &mut |ev| {
+                keep_going = visitor(ev);
+                keep_going
+            });
+        if keep_going && bound > self.base_len {
+            for ev in &self.staged_events {
+                if ev.seq >= bound || !visitor(ev) {
+                    break;
+                }
             }
         }
     }

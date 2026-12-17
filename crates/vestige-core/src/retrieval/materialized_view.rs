@@ -889,7 +889,18 @@ struct BmwBlock {
     postings: Vec<(u32, u32)>,
 }
 
-/// Strata-synced incremental retrieval view with exact Q16.16 BM25 and
+#[derive(Debug, Clone, Default)]
+struct ScopeBmwPartition {
+    doc_count: usize,
+    total_doc_len: u64,
+    /// Raw-TF ZSet keyed by `(term, doc_ord)` strictly within this scope.
+    postings_zset: ZSet<(String, u32)>,
+    /// Per-term postings sorted by `doc_ord` into 128-doc BMW blocks strictly within this scope.
+    term_blocks: BTreeMap<String, Vec<BmwBlock>>,
+    dirty_terms: BTreeSet<String>,
+}
+
+/// Strata-synced incremental retrieval view with exact per-scope Q16.16 BM25 and
 /// 128-document Block-Max WAND upper-bound skipping.
 #[derive(Debug, Clone, Default)]
 pub struct MaterializedRetrievalView {
@@ -897,12 +908,25 @@ pub struct MaterializedRetrievalView {
     next_ord: u32,
     id_to_ord: BTreeMap<String, u32>,
     docs: BTreeMap<u32, DocMeta>,
-    total_doc_len: u64,
-    /// Raw-TF ZSet keyed by `(term, doc_ord)` for incremental delta math.
-    postings_zset: ZSet<(String, u32)>,
-    /// Per-term postings sorted by `doc_ord` into 128-doc BMW blocks.
-    term_blocks: BTreeMap<String, Vec<BmwBlock>>,
-    dirty_terms: BTreeSet<String>,
+    scope_partitions: BTreeMap<String, ScopeBmwPartition>,
+}
+
+fn expand_qualified_tokens(raw_tok: &str, mut emit: impl FnMut(String)) {
+    let norm = raw_tok.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return;
+    }
+    if norm.contains("::") {
+        emit(norm.clone());
+        for seg in norm.split("::") {
+            let clean = seg.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            if !clean.is_empty() && clean != norm {
+                emit(clean.to_string());
+            }
+        }
+    } else {
+        emit(norm);
+    }
 }
 
 impl MaterializedRetrievalView {
@@ -919,6 +943,13 @@ impl MaterializedRetrievalView {
     #[must_use]
     pub fn doc_count(&self) -> usize {
         self.docs.len()
+    }
+
+    #[must_use]
+    pub fn doc_count_in_scope(&self, scope: &str) -> usize {
+        self.scope_partitions
+            .get(scope)
+            .map_or(0, |part| part.doc_count)
     }
 
     /// Apply a Strata mutation at `lsn`.
@@ -945,17 +976,19 @@ impl MaterializedRetrievalView {
 
                 let mut term_counts: BTreeMap<String, i32> = BTreeMap::new();
                 for tok in &tokens {
-                    let norm = tok.trim().to_ascii_lowercase();
-                    if !norm.is_empty() {
-                        *term_counts.entry(norm).or_insert(0) += 1;
-                    }
+                    expand_qualified_tokens(tok, |t| {
+                        let slot = term_counts.entry(t).or_insert(0);
+                        *slot = slot.saturating_add(1);
+                    });
                 }
                 let doc_len = u32::try_from(tokens.len()).unwrap_or(u32::MAX).max(1);
+                let part = self.scope_partitions.entry(scope.clone()).or_default();
+                part.doc_count = part.doc_count.saturating_add(1);
+                part.total_doc_len = part.total_doc_len.saturating_add(u64::from(doc_len));
                 for (term, &tf) in &term_counts {
-                    self.postings_zset.insert((term.clone(), ord), tf);
-                    self.dirty_terms.insert(term.clone());
+                    part.postings_zset.insert((term.clone(), ord), tf);
+                    part.dirty_terms.insert(term.clone());
                 }
-                self.total_doc_len = self.total_doc_len.saturating_add(u64::from(doc_len));
                 self.id_to_ord.insert(doc_id.clone(), ord);
                 self.docs.insert(
                     ord,
@@ -978,29 +1011,35 @@ impl MaterializedRetrievalView {
     }
 
     fn remove_ord(&mut self, ord: u32) {
-        if let Some(old) = self.docs.remove(&ord) {
-            self.total_doc_len = self.total_doc_len.saturating_sub(u64::from(old.doc_len));
+        if let Some(old) = self.docs.remove(&ord)
+            && let Some(part) = self.scope_partitions.get_mut(&old.scope)
+        {
+            part.doc_count = part.doc_count.saturating_sub(1);
+            part.total_doc_len = part.total_doc_len.saturating_sub(u64::from(old.doc_len));
             for (term, tf) in old.term_counts {
-                self.postings_zset.insert((term.clone(), ord), -tf);
-                self.dirty_terms.insert(term);
+                part.postings_zset.insert((term.clone(), ord), -tf);
+                part.dirty_terms.insert(term);
             }
         }
     }
 
-    fn rebuild_dirty_blocks(&mut self) {
-        if self.dirty_terms.is_empty() {
+    fn rebuild_dirty_blocks_for_scope(&mut self, scope: &str) {
+        let Some(part) = self.scope_partitions.get_mut(scope) else {
+            return;
+        };
+        if part.dirty_terms.is_empty() {
             return;
         }
-        let dirty: Vec<String> = std::mem::take(&mut self.dirty_terms).into_iter().collect();
+        let dirty: Vec<String> = std::mem::take(&mut part.dirty_terms).into_iter().collect();
         for term in dirty {
             let mut entries: Vec<(u32, u32)> = Vec::new();
-            for ((t, ord), &tf) in self.postings_zset.iter() {
+            for ((t, ord), &tf) in part.postings_zset.iter() {
                 if t == &term && tf > 0 {
                     entries.push((*ord, u32::try_from(tf).unwrap_or(u32::MAX)));
                 }
             }
             if entries.is_empty() {
-                self.term_blocks.remove(&term);
+                part.term_blocks.remove(&term);
                 continue;
             }
             entries.sort_by_key(|&(ord, _)| ord);
@@ -1023,8 +1062,29 @@ impl MaterializedRetrievalView {
                     postings: chunk.to_vec(),
                 });
             }
-            self.term_blocks.insert(term, blocks);
+            part.term_blocks.insert(term, blocks);
         }
+    }
+
+    fn resolve_query_terms(part: &ScopeBmwPartition, query_tokens: &[String]) -> BTreeSet<String> {
+        let mut unique_terms: BTreeSet<String> = BTreeSet::new();
+        for raw in query_tokens {
+            let norm = raw.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            if norm.contains("::") && !part.term_blocks.contains_key(&norm) {
+                for seg in norm.split("::") {
+                    let clean = seg.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                    if !clean.is_empty() {
+                        unique_terms.insert(clean.to_string());
+                    }
+                }
+            } else {
+                unique_terms.insert(norm);
+            }
+        }
+        unique_terms
     }
 
     /// Exact Q16.16 BM25 term contribution (`k1 = 1.2`, `b = 0.75`).
@@ -1035,8 +1095,6 @@ impl MaterializedRetrievalView {
         if tf == 0 {
             return 0;
         }
-        // k1 = 1.2 -> 78_643 in Q16.16; (k1 + 1) = 2.2 -> 144_179 in Q16.16
-        // b = 0.75 -> 49_152 in Q16.16; (1 - b) = 0.25 -> 16_384 in Q16.16
         const K1_Q16: u128 = 78_643;
         const K1_PLUS_1_Q16: u128 = 144_179;
         const ONE_MINUS_B_Q16: u128 = 16_384;
@@ -1047,9 +1105,7 @@ impl MaterializedRetrievalView {
         let dl_q16 = u128::from(doc_len.max(1)) << 16;
         let avg = u128::from(avgdl_q16.max(1));
 
-        // dl_ratio_q16 = (dl_q16 << 16) / avg
         let dl_ratio_q16 = (dl_q16 << 16) / avg;
-        // norm_q16 = (1 - b) + b * dl_ratio
         let norm_q16 = ONE_MINUS_B_Q16 + ((B_Q16 * dl_ratio_q16) >> 16);
         let denom_q16 = tf_q16 + ((K1_Q16 * norm_q16) >> 16);
         if denom_q16 == 0 {
@@ -1063,18 +1119,16 @@ impl MaterializedRetrievalView {
 
     #[must_use]
     fn idf_q16(n_docs: usize, df: usize) -> u64 {
-        // log2((N - df + 1) / (df + 1) + 1) in Q16.16 (strictly positive & deterministic).
         let n = (n_docs as u64).max(1);
         let d = (df as u64).min(n);
         let ratio_scaled = ((n.saturating_sub(d).saturating_add(1)) << 16) / (d.saturating_add(1));
-        // log2(1 + ratio) = log2((65536 + ratio_scaled)) - 16*65536
         let raw = log2_q16(65_536u64.saturating_add(ratio_scaled));
         raw.saturating_sub(16u64 << 16).max(1)
     }
 
-    /// Execute Block-Max WAND search in `scope`, returning top-`k` documents sorted
+    /// Execute Block-Max WAND search strictly in `scope`, returning top-`k` documents sorted
     /// deterministically by `(score_q16 DESC, doc_id ASC)`.
-    /// Guaranteed bit-identical to exhaustive BM25 scoring.
+    /// Guaranteed bit-identical to exhaustive per-scope BM25 scoring.
     pub fn search_bmw(
         &mut self,
         scope: &str,
@@ -1084,21 +1138,22 @@ impl MaterializedRetrievalView {
         if top_k == 0 || self.docs.is_empty() {
             return Vec::new();
         }
-        self.rebuild_dirty_blocks();
+        self.rebuild_dirty_blocks_for_scope(scope);
+        let Some(part) = self.scope_partitions.get(scope) else {
+            return Vec::new();
+        };
+        if part.doc_count == 0 {
+            return Vec::new();
+        }
 
-        let unique_terms: BTreeSet<String> = query_tokens
-            .iter()
-            .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
+        let unique_terms = Self::resolve_query_terms(part, query_tokens);
         if unique_terms.is_empty() {
             return Vec::new();
         }
 
-        let n_docs = self.docs.len();
-        let avgdl_q16 = ((self.total_doc_len << 16) / (n_docs as u64).max(1)).max(1);
+        let n_docs = part.doc_count;
+        let avgdl_q16 = ((part.total_doc_len << 16) / (n_docs as u64).max(1)).max(1);
 
-        // Build per-term block cursors and compute global term upper bounds.
         struct TermCursor<'a> {
             blocks: &'a [BmwBlock],
             idf_q16: u64,
@@ -1107,7 +1162,7 @@ impl MaterializedRetrievalView {
 
         let mut cursors: Vec<TermCursor<'_>> = Vec::new();
         for term in &unique_terms {
-            if let Some(blocks) = self.term_blocks.get(term) {
+            if let Some(blocks) = part.term_blocks.get(term) {
                 let df: usize = blocks.iter().map(|b| b.postings.len()).sum();
                 let idf_q16 = Self::idf_q16(n_docs, df);
                 let term_max_q16 = blocks
@@ -1126,12 +1181,9 @@ impl MaterializedRetrievalView {
             return Vec::new();
         }
 
-        // Partition doc_ord space by 128-doc blocks and skip any block range whose sum of
-        // active block upper bounds cannot beat the current top-k threshold.
         let mut block_scores: BTreeMap<u32, i64> = BTreeMap::new();
         let mut heap: BinaryHeap<Reverse<(i64, String)>> = BinaryHeap::new();
 
-        // Collect all candidate doc_ords sorted by block windows; compute admissible upper bound per window.
         let total_term_ub: i64 = cursors
             .iter()
             .fold(0i64, |acc, c| acc.saturating_add(c.term_max_q16));
@@ -1139,7 +1191,6 @@ impl MaterializedRetrievalView {
             return Vec::new();
         }
 
-        // Gather all block boundaries across active query terms.
         let mut max_ord_seen = 0u32;
         for c in &cursors {
             if let Some(last) = c.blocks.last() {
@@ -1147,8 +1198,6 @@ impl MaterializedRetrievalView {
             }
         }
 
-        // Evaluate block-by-block over `BMW_BLOCK_SIZE` ordinal windows so multi-term
-        // block upper bounds prune cold blocks without reading their postings!
         let window_stride = u32::try_from(BMW_BLOCK_SIZE).unwrap_or(128);
         let mut win_start: u32 = 0;
         let mut term_block_idx: Vec<usize> = vec![0; cursors.len()];
@@ -1161,7 +1210,6 @@ impl MaterializedRetrievalView {
                 0
             };
 
-            // Compute exact block upper bound across all terms overlapping `[win_start, win_end]`.
             let mut window_ub: i64 = 0;
             for (ci, cursor) in cursors.iter().enumerate() {
                 let mut bi = term_block_idx.get(ci).copied().unwrap_or(0);
@@ -1194,8 +1242,6 @@ impl MaterializedRetrievalView {
                 window_ub = window_ub.saturating_add(max_for_term_in_win);
             }
 
-            // Block-Max WAND prune: skip this entire 128-doc window if even the optimistic
-            // upper bound cannot tie or beat the k-th best score!
             if window_ub >= threshold && window_ub > 0 {
                 block_scores.clear();
                 for (ci, cursor) in cursors.iter().enumerate() {
@@ -1261,7 +1307,7 @@ impl MaterializedRetrievalView {
         results
     }
 
-    /// Reference exhaustive BM25 scorer (used by differential tests to prove 100%
+    /// Reference exhaustive per-scope BM25 scorer (used by differential tests to prove 100%
     /// Block-Max WAND parity).
     pub fn search_exhaustive(
         &mut self,
@@ -1272,18 +1318,20 @@ impl MaterializedRetrievalView {
         if top_k == 0 || self.docs.is_empty() {
             return Vec::new();
         }
-        self.rebuild_dirty_blocks();
-        let unique_terms: BTreeSet<String> = query_tokens
-            .iter()
-            .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-        let n_docs = self.docs.len();
-        let avgdl_q16 = ((self.total_doc_len << 16) / (n_docs as u64).max(1)).max(1);
+        self.rebuild_dirty_blocks_for_scope(scope);
+        let Some(part) = self.scope_partitions.get(scope) else {
+            return Vec::new();
+        };
+        if part.doc_count == 0 {
+            return Vec::new();
+        }
+        let unique_terms = Self::resolve_query_terms(part, query_tokens);
+        let n_docs = part.doc_count;
+        let avgdl_q16 = ((part.total_doc_len << 16) / (n_docs as u64).max(1)).max(1);
 
         let mut scores: BTreeMap<u32, i64> = BTreeMap::new();
         for term in &unique_terms {
-            if let Some(blocks) = self.term_blocks.get(term) {
+            if let Some(blocks) = part.term_blocks.get(term) {
                 let df: usize = blocks.iter().map(|b| b.postings.len()).sum();
                 let idf_q16 = Self::idf_q16(n_docs, df);
                 for blk in blocks {

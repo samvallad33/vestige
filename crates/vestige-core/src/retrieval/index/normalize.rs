@@ -68,7 +68,67 @@ pub(in crate::retrieval) fn typed_slot_tokens(text: &str) -> Vec<(String, String
 }
 
 /// Pure byte-exact technical handle extractor for Retroactive Salience Backfill (RSB): URLs, emails, commit SHAs (7..=40 hex with >=1 alpha + >=1 digit), issue refs (`PROJ-123`), version tags (`v1.2.3`), and file paths (`dir/file.ext`).
+/// Standard numeric-encoding, hash, crypto, and RFC/ISO/IEEE specification prefixes that MUST NOT
+/// be misclassified as cross-repo Jira/Linear `IssueRef` identifiers (`FP-67`).
+fn is_non_issue_spec_prefix(proj: &str) -> bool {
+    matches!(
+        proj,
+        "SHA"
+            | "UTF"
+            | "AES"
+            | "RSA"
+            | "ED"
+            | "ECDSA"
+            | "HMAC"
+            | "PBKDF"
+            | "ARGON"
+            | "BLAKE"
+            | "CRC"
+            | "MD"
+            | "DES"
+            | "TLS"
+            | "SSL"
+            | "HTTP"
+            | "RFC"
+            | "ISO"
+            | "IEC"
+            | "IEEE"
+            | "FIPS"
+            | "NIST"
+            | "ANSI"
+            | "ASCII"
+            | "PKCS"
+            | "ASN"
+            | "IPV"
+            | "FSRS"
+            | "SIMD"
+            | "AVX"
+            | "SSE"
+            | "WASM"
+            | "GCC"
+            | "LLVM"
+            | "JDK"
+            | "PEP"
+            | "EIP"
+            | "BIP"
+            | "CVE"
+            | "CWE"
+    )
+}
+
+#[inline]
+pub(in crate::retrieval) fn scopes_compatible(a: &str, b: &str) -> bool {
+    a.is_empty() || b.is_empty() || a == b
+}
+
 pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<String> {
+    extract_exact_technical_handles_scoped(text, "")
+}
+
+pub(in crate::retrieval) fn extract_exact_technical_handles_scoped(
+    text: &str,
+    scope: &str,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = DetHashSet::default();
     for raw_tok in text.split_whitespace() {
@@ -110,18 +170,20 @@ pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<S
                 continue;
             }
         }
-        // 3. IssueRef (`ABC-123`)
+        // 3. IssueRef (`ABC-123`) — exclude encoding/hash/spec prefixes (`SHA-256`, `UTF-8`, `AES-256`, `FSRS-7`, etc.)
         if let Some((proj, num)) = tok_clean.split_once('-') {
             if (2..=10).contains(&proj.len())
-                && proj.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                && proj
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && proj.chars().all(|c| c.is_ascii_uppercase())
+                && !is_non_issue_spec_prefix(proj)
                 && !num.is_empty()
                 && num.len() <= 7
                 && num.chars().all(|c| c.is_ascii_digit())
             {
-                let h = format!("\u{1}h:issue:{}", tok_clean.to_lowercase());
+                let h = if scope.is_empty() {
+                    format!("\u{1}h:issue:{}", tok_clean.to_lowercase())
+                } else {
+                    format!("\u{1}h:issue:{scope}:{}", tok_clean.to_lowercase())
+                };
                 if seen.insert(h.clone()) {
                     out.push(h);
                 }
@@ -157,7 +219,11 @@ pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<S
                 .iter()
                 .all(|p| !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()))
         {
-            let h = format!("\u{1}h:ver:{ver_cand}");
+            let h = if scope.is_empty() {
+                format!("\u{1}h:ver:{ver_cand}")
+            } else {
+                format!("\u{1}h:ver:{scope}:{ver_cand}")
+            };
             if seen.insert(h.clone()) {
                 out.push(h);
             }
@@ -173,7 +239,11 @@ pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<S
                 .next()
                 .is_some_and(|leaf| leaf.contains('.') && leaf.len() >= 3)
         {
-            let h = format!("\u{1}h:path:{}", norm_path.to_lowercase());
+            let h = if scope.is_empty() {
+                format!("\u{1}h:path:{}", norm_path.to_lowercase())
+            } else {
+                format!("\u{1}h:path:{scope}:{}", norm_path.to_lowercase())
+            };
             if seen.insert(h.clone()) {
                 out.push(h);
             }
@@ -191,15 +261,27 @@ pub(in crate::retrieval) fn is_technical_handle(vocab: &Vocab, id: u32) -> bool 
 }
 
 /// Episode prefix before `_s{digits}` when sub-sessions belong to one contiguous batch, else empty string (never inspects benchmark labels).
-pub(in crate::retrieval) fn session_episode_key<'a>(session_id: &'a str, date: &'a str) -> String {
+pub(in crate::retrieval) fn session_episode_key_scoped(
+    session_id: &str,
+    date: &str,
+    scope: &str,
+) -> String {
     if let Some((prefix, suffix)) = session_id.rsplit_once("_s") {
         if !prefix.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
-            return format!("ep:{prefix}");
+            return if scope.is_empty() {
+                format!("ep:{prefix}")
+            } else {
+                format!("ep:{scope}:{prefix}")
+            };
         }
     }
-    let trimmed = date.trim();
+    let trimmed = date.split("\u{1}scope:").next().unwrap_or(date).trim();
     if !trimmed.is_empty() {
-        return format!("dt:{trimmed}");
+        return if scope.is_empty() {
+            format!("dt:{trimmed}")
+        } else {
+            format!("dt:{scope}:{trimmed}")
+        };
     }
     String::new()
 }
@@ -529,7 +611,6 @@ pub(in crate::retrieval) fn closed_locative(w: &str) -> bool {
 }
 
 /// Split an ASCII lowercase compound word (`len >= 7`) into two WordNet-attested content words (`left`, `right`) of length >= 3 (e.g.
-/// hardcode-scan: closed-class (English derivational/inflectional suffixes only).
 pub(in crate::retrieval) fn split_wordnet_compound(w: &str) -> Option<(&str, &str)> {
     let bytes = w.as_bytes();
     if bytes.len() < 7 || !bytes.iter().all(|b| b.is_ascii_lowercase()) {
@@ -566,7 +647,6 @@ pub(in crate::retrieval) fn split_wordnet_compound(w: &str) -> Option<(&str, &st
 }
 
 /// Deterministic English derivational stem normalization (`-tion/-sion/-ment/-ical/-al/-ity/-ness/-ive/-ous`) verified strictly against Princeton WordNet 3.1 (`wordnet::senses`), returning attested base lemmas (e.g.
-/// hardcode-scan: closed-class (English derivational morphology suffixes only).
 pub(in crate::retrieval) fn derivational_base_stems(w: &str) -> Vec<String> {
     let bytes = w.as_bytes();
     if bytes.len() < 5 || !bytes.iter().all(|b| b.is_ascii_lowercase()) {
@@ -582,7 +662,6 @@ pub(in crate::retrieval) fn derivational_base_stems(w: &str) -> Vec<String> {
             out.push(cand);
         }
     };
-    // hardcode-scan: closed-class (English & Latinate derivational/morphophonemic suffix rules only).
     const SUFFIX_RULES: &[(&str, &[&str])] = &[
         ("ational", &["ation", "ate"]),
         ("ation", &["ate", ""]),

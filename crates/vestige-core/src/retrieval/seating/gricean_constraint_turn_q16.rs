@@ -36,7 +36,6 @@ impl GriceanTurnScore {
 }
 
 /// Closed-class syntactic classifier for planning, optimization, filtering, timing, or open-ended advice queries that depend on latent constraints inside an already-found session.
-/// hardcode-scan: closed-class (English imperative, modal planning, and advice cues only).
 pub(in crate::retrieval) fn is_implicit_constraint_planning_query(
     query: &str,
     eff_it: &QueryIntent,
@@ -118,7 +117,6 @@ pub(in crate::retrieval) fn is_implicit_constraint_planning_query(
 }
 
 /// Score closed-class latent constraint, temporal-boundary, numeric-threshold, priority, and personal-habit disclosure frames on user turn `ti` in `Q16.16`.
-/// hardcode-scan: closed-class (deontic modals, temporal boundary prepositions, and causal/habitual frames only).
 pub(in crate::retrieval) fn constraint_frame_strength_q16(ix: &Index, ti: usize) -> u64 {
     let Some(tr) = ix.turns.get(ti) else {
         return 0;
@@ -133,7 +131,6 @@ pub(in crate::retrieval) fn constraint_frame_strength_q16(ix: &Index, ti: usize)
         return 0;
     }
     let trimmed = low.trim_start();
-    // hardcode-scan: closed-class (conversational agreement/sign-off/meta-framing openers)
     if trimmed.starts_with("good point")
         || trimmed.starts_with("i see what you did")
         || trimmed.starts_with("that's a great idea")
@@ -167,7 +164,6 @@ pub(in crate::retrieval) fn constraint_frame_strength_q16(ix: &Index, ti: usize)
     }
 
     // 2. Closed-class deontic, priority, boundary, deadline, and habitual constraint markers.
-    // hardcode-scan: closed-class (English deontic modals, boundary verbs, and causal/habitual subordinators only)
     const CONSTRAINT_MARKERS: &[&str] = &[
         "ends in ",
         "ending in ",
@@ -283,7 +279,6 @@ fn extract_query_sets(
 }
 
 /// Closed-class anaphoric assistant-validation opener pointing directly back to `ti` as an epistemic self-disclosure or personal constraint turn.
-/// hardcode-scan: closed-class (demonstrative evaluative/acknowledgement openers only).
 fn is_anaphoric_asst_validation_grice(text: &str) -> bool {
     let head_len = text
         .char_indices()
@@ -326,7 +321,6 @@ fn is_anaphoric_asst_validation_grice(text: &str) -> bool {
 }
 
 /// Grosz-Sidner (1986) closed-class dialogue-continuation opener check.
-/// hardcode-scan: closed-class (discourse connectives, polar acknowledgements, and anaphoric openers only).
 fn is_dialogue_continuation_opener(text: &str) -> bool {
     let h = text.trim_start().to_ascii_lowercase();
     has_closed_cue_1(&h)
@@ -433,7 +427,6 @@ fn build_qasa_concept_ids(ix: &Index, query: &str) -> DetHashSet<u32> {
     let nt = ix.turns.len().max(1) as u32;
     let max_qasa_df = ((nt as usize * 20) / 100).max(6) as u32;
     // Closed-class advice/request wrapper tokens excluded from QASA expansion to prevent hub noise.
-    // hardcode-scan: closed-class (request wrappers, quantifiers, light verbs, and temporal fillers)
     let is_qasa_wrapper = |w: &str| -> bool { in_closed_set_1(w) };
     let mut seeds: Vec<String> = Vec::new();
     for tok in raw_tokens(query) {
@@ -531,7 +524,6 @@ pub(in crate::retrieval) fn score_gricean_constraint_turns_q16(
     let (q_ids, focal_ids) = extract_query_sets(ix, plan, query);
     let qasa_ids = build_qasa_concept_ids(ix, query);
     let trop_q_toks = raw_tokens(query);
-    // hardcode-scan: closed-class (request wrappers, quantifiers, light verbs, and temporal fillers)
     let trop_skip: DetHashSet<String> = [
         "some",
         "any",
@@ -855,7 +847,6 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
     let h0 = ctx.final_turn_indices[0];
     let h0_tr = &ctx.ix.turns[h0];
     let h0_cf = constraint_frame_strength_q16(ctx.ix, h0);
-    // hardcode-scan: closed-class (short directive/agreement wrapper openings lacking constraint payload)
     let h0_low = h0_tr.body_for_headers.trim_start().to_ascii_lowercase();
     let h0_is_wrapper = h0_tr.field != 0
         || h0_tr.is_pure_info_question
@@ -1045,7 +1036,6 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "about", "actually", "advice", "after", "another", "any", "asked", "been", "before",
         "best", "better", "coming", "could", "feel", "feeling", "finally", "first", "from",
@@ -1056,14 +1046,12 @@ fn in_closed_set_1(k: impl AsRef<str>) -> bool {
         "sure", "take", "tell", "thing", "things", "think", "thinking", "time", "tips", "very",
         "want", "ways", "with", "would",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["currently", "recommend", "recommendations", "suggestions"];
     S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }
 
 #[inline]
 fn has_closed_cue_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "yes", "yeah", "yep", "totally", "exactly", "right.", "right,", "agreed", "for sure",
         "oh,", "oh ", "haha", "sure,", "sure.", "okay", "ok,", "ok.", "no,", "no.", "well,", "so,",
@@ -1071,7 +1059,6 @@ fn has_closed_cue_1(s: &str) -> bool {
         "a little", "mostly", "probably", "true,", "true.", "thanks", "will do", "got it",
         "i see ", "i agree", "i do.", "i guess.", "me too.", "hey,", "hey ", "hi,", "hi ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "good point",
         "definitely",
@@ -1113,9 +1100,7 @@ fn has_closed_cue_1(s: &str) -> bool {
 
 #[inline]
 fn match_closed_chain_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["best way"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "optimal time",
         "best time",
@@ -1132,9 +1117,7 @@ fn match_closed_chain_2(s: &str) -> bool {
 
 #[inline]
 fn match_closed_chain_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["ways to "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "filter for ",
         "any suggestions",

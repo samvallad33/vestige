@@ -53,7 +53,6 @@ const STEINER_BOOST_Q16: i64 = ONE >> 2;
 /// `log2(e)` in `Q16.16` (`round(1.44269504 * 65536)`).
 const LOG2_E_Q16: i64 = 94_548;
 
-// hardcode-scan: closed-class (counting and multi-session enumeration interrogatives/quantifiers)
 const COUNTING_MARKERS: &[&str] = &[
     "how many",
     "different",

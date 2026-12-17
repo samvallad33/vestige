@@ -7,7 +7,6 @@ pub const EXTRACTOR_VERSION: &str = "hand-scanners-v2";
 
 const HANDLE_PREFIXES: [&str; 3] = ["mem-", "eff-", "wr_"];
 const SESSION_WORDS: [&str; 4] = ["session", "session_id", "session-id", "sessionid"];
-// hardcode-scan: closed-class (unit symbols)
 const MEASURE_UNITS: [&str; 18] = [
     "ns", "us", "µs", "ms", "s", "sec", "secs", "second", "seconds", "min", "mins", "minute",
     "minutes", "h", "hr", "hrs", "hour", "hours",

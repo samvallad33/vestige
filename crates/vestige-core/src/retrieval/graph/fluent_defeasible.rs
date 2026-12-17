@@ -32,18 +32,15 @@ pub(in crate::retrieval) fn classify_query_mode_and_eat(
 ) -> (QueryMode, EatSlot) {
     let ql = q_text.trim().to_ascii_lowercase();
 
-    // hardcode-scan: closed-class (polar verification interrogative frames)
     let is_polar = ql.starts_with("have i ")
         || ql.starts_with("did i ever ")
         || ql.starts_with("have we ")
         || ql.contains("have i ever ");
 
-    // hardcode-scan: closed-class (strictly historical / original / interval / ordering cues)
     let is_interval_how =
         (ql.contains("how many") || ql.contains("how long")) && match_closed_chain_3(&ql);
     let is_hist = eff_it.is_event_sequence || is_interval_how || has_closed_phrase_1(&ql);
 
-    // hardcode-scan: closed-class (present/current mutable state interrogatives)
     let is_cur = !is_hist && (eff_it.current_state || has_closed_phrase_2(&ql));
 
     let mode = if is_polar {
@@ -57,7 +54,6 @@ pub(in crate::retrieval) fn classify_query_mode_and_eat(
     };
 
     // Closed-class EAT detection.
-    // hardcode-scan: closed-class (grammatical measure and slot-type interrogative cues)
     let eat = if ql.contains("percentage")
         || ql.contains("percent")
         || ql.contains("accuracy")
@@ -343,11 +339,9 @@ pub(in crate::retrieval) fn apply_ecfl_grounded_extension(
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "used to", "order of", "earliest", "who was ", " ago", "at first",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "originally",
         "initially",
@@ -363,11 +357,9 @@ fn has_closed_phrase_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "what is ", "what's ", "when is ", "who is ", "is my ", "are my ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "what are ",
         "by what date",
@@ -385,9 +377,7 @@ fn has_closed_phrase_2(s: &str) -> bool {
 
 #[inline]
 fn match_closed_chain_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["between", "passed", " after ", " before ", " ago"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "did it take",
         "how long did",

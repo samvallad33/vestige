@@ -16,7 +16,6 @@
 //!    atomic origin sessions outrank umbrella assistant recaps in Top-5.
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
-use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
 use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::{DetHashSet, eff_summary_request, is_content, raw_tokens, stem, stem_term};
 
@@ -29,14 +28,6 @@ const TSC_MAX_M: usize = 64;
 /// Sentinel for absent nearest neighbor in Matrix Profile VII.
 const NO_NBR: usize = usize::MAX;
 
-#[inline]
-fn score_to_q16(v: f32) -> i64 {
-    if v <= 0.0 || !v.is_finite() {
-        0
-    } else {
-        ieee754_bits_to_q16(v.to_bits()).min(i64::MAX as u64) as i64
-    }
-}
 
 /// Compute exact Matrix Profile VII bidirectional chain lengths over an ordered
 /// sequence of items given symmetric pairwise `Q16.16` distances `dist[i][j]`
@@ -209,10 +200,7 @@ pub(in crate::retrieval) fn apply_beam_timeline_fl_q16(ctx: &mut RankCtx<'_>) {
             }
         }
         let (uh, ah) = session_user_focal_count(ctx, si, &focal);
-        let sc = score_to_q16(
-            ctx.s_score.get(si).copied().unwrap_or(0.0)
-                + ctx.bridge_boost.get(si).copied().unwrap_or(0.0),
-        );
+        let sc = ctx.s_total_q16(si);
         sess_sets.push(tset);
         sess_focal_masks.push(fmask);
         sess_user_focal.push(uh);
@@ -333,7 +321,7 @@ pub(in crate::retrieval) fn apply_beam_timeline_fl_q16(ctx: &mut RankCtx<'_>) {
                 .iter()
                 .copied()
                 .filter(|&ti| ctx.ix.turns[ti].field == 0 && !ctx.ix.turns[ti].is_question)
-                .max_by_key(|&ti| score_to_q16(ctx.t_scene.get(ti).copied().unwrap_or(0.0)));
+                .max_by_key(|&ti| ctx.t_scene_q16(ti));
             if let Some(uti) = best_u {
                 if let Some(tpos) = ctx.final_turn_indices.iter().position(|&t| t == uti) {
                     if tpos > 0 {

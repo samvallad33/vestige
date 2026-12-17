@@ -22,7 +22,6 @@ const WEIGHT_SYUZHET_STREAM_Q16: i64 = ((Q16_ONE as i64) * 3) / 4;
 const CLOSURE_CONFIDENCE_FLOOR_Q16: i64 = WEIGHT_TIMESTAMP_ORDER_Q16;
 
 /// Closed-class English retrospective vs. prospective temporal polarity on a turn or query.
-/// hardcode-scan: closed-class (auxiliaries and temporal connectives only, zero topic words).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::retrieval) struct ClosedClassTenseProfile {
     pub(in crate::retrieval) pluperfect_analepsis: bool,
@@ -87,7 +86,6 @@ pub(in crate::retrieval) fn inspect_closed_class_tense_tokens(
 }
 
 /// Closed-class gate for sequence-ordering queries when `eff_it.is_event_sequence` is false.
-/// hardcode-scan: closed-class (connectives, quantifiers, prepositions, order markers only).
 pub(in crate::retrieval) fn is_closed_class_sequence_order_query(query: &str) -> bool {
     let ql = query.to_ascii_lowercase();
     if ql.contains("order of the")

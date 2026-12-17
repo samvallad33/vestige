@@ -1,5 +1,18 @@
 //! Real stdio: `maintain` action `dream_compile` completes from recorded edges.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -51,14 +64,10 @@ impl Server {
     fn read(&mut self) -> Value {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if Instant::now() > deadline {
-                panic!("stdio timeout");
-            }
+            assert!(Instant::now() <= deadline, "stdio timeout");
             let mut line = String::new();
             self.stdout.read_line(&mut line).expect("read stdio");
-            if line.is_empty() {
-                panic!("vestige-mcp closed stdout");
-            }
+            assert!(!line.is_empty(), "vestige-mcp closed stdout");
             let value: Value = serde_json::from_str(&line).expect("json");
             if value.get("id").is_none() && value.get("method").is_some() {
                 continue;

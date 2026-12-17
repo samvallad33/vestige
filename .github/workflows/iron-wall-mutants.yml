@@ -1,0 +1,213 @@
+name: Iron Wall Mutants, DST & Fuzz
+
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      proptest_cases:
+        description: "Proptest cases per property for DST sweep"
+        required: false
+        default: "10000"
+      fuzz_seconds:
+        description: "Max seconds per libFuzzer target"
+        required: false
+        default: "45"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iron-wall-mutants-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  mutants:
+    name: Cargo Mutants (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: vestige-hook
+            package: vestige-hook
+            diff_paths: "crates/vestige-hook/src"
+            file_filters: "crates/vestige-hook/src/**/*.rs"
+          - shard: vestige-mcp
+            package: vestige-mcp
+            diff_paths: "crates/vestige-mcp/src/tools/reflex/enforce.rs crates/vestige-mcp/src/cognitive_kernel.rs crates/vestige-mcp/src/native_init_proxy.rs"
+            file_filters: "crates/vestige-mcp/src/tools/reflex/enforce.rs,crates/vestige-mcp/src/cognitive_kernel.rs,crates/vestige-mcp/src/native_init_proxy.rs"
+          - shard: vestige-core
+            package: vestige-core
+            diff_paths: "crates/vestige-core/src/focusing.rs crates/vestige-core/src/codebase/decision_why.rs"
+            file_filters: "crates/vestige-core/src/focusing.rs,crates/vestige-core/src/codebase/decision_why.rs"
+          - shard: strata
+            package: strata
+            diff_paths: "crates/strata/src/verify"
+            file_filters: "crates/strata/src/verify/**/*.rs"
+    steps:
+      - name: Checkout repository with full history for diff scoping
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scope PR diff for ${{ matrix.shard }}
+        id: scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            # shellcheck disable=SC2086
+            git diff "origin/${{ github.base_ref }}...HEAD" -- ${{ matrix.diff_paths }} > pr-shard.diff
+            if [ -s pr-shard.diff ]; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              echo "mode=diff" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "mode=skip-untouched" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.scope.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo registry and target
+        if: steps.scope.outputs.run == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install nextest & cargo-mutants
+        if: steps.scope.outputs.run == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-mutants
+
+      - name: Run bounded cargo-mutants (-j 2 --timeout 45) on ${{ matrix.shard }}
+        if: steps.scope.outputs.run == 'true'
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: "1"
+        run: |
+          set -euo pipefail
+          IFS=',' read -r -a RAW_FILTERS <<< "${{ matrix.file_filters }}"
+          FILE_ARGS=()
+          for pat in "${RAW_FILTERS[@]}"; do
+            FILE_ARGS+=(--file "$pat")
+          done
+
+          if [ "${{ steps.scope.outputs.mode }}" = "diff" ]; then
+            LIST_OUT="$(cargo mutants --list --in-diff pr-shard.diff -p "${{ matrix.package }}" "${FILE_ARGS[@]}")"
+            COUNT="$(printf '%s\n' "$LIST_OUT" | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')"
+            echo "PR diff matched $COUNT mutants in ${{ matrix.shard }}"
+            if [ "$COUNT" -gt 0 ]; then
+              cargo mutants \
+                --no-shuffle \
+                -vV \
+                -j 2 \
+                --timeout 45 \
+                --test-tool nextest \
+                --in-diff pr-shard.diff \
+                -p "${{ matrix.package }}" \
+                "${FILE_ARGS[@]}"
+            fi
+          else
+            LIST_OUT="$(cargo mutants --list -p "${{ matrix.package }}" "${FILE_ARGS[@]}")"
+            COUNT="$(printf '%s\n' "$LIST_OUT" | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')"
+            echo "Full nightly shard matched $COUNT mutants in ${{ matrix.shard }}"
+            if [ "$COUNT" -eq 0 ]; then
+              echo "::error::Zero mutants discovered for shard ${{ matrix.shard }}; refusing vacuous pass"
+              exit 1
+            fi
+            cargo mutants \
+              --no-shuffle \
+              -vV \
+              -j 2 \
+              --timeout 45 \
+              --test-tool nextest \
+              -p "${{ matrix.package }}" \
+              "${FILE_ARGS[@]}"
+          fi
+
+  dst-proptest-sweep:
+    name: 10,000-Case Proptest / DST & Wave 5 0.00% Ratchet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Run 10,000-case proptest, crash-consistency & concurrency DST sweep
+        env:
+          PROPTEST_CASES: ${{ inputs.proptest_cases || '10000' }}
+          SHUTTLE_SEED: "20261216"
+          SHUTTLE_ITERATIONS: "64"
+        run: |
+          set -euo pipefail
+          cargo nextest run --profile ci \
+            -p vestige-hook \
+            -p vestige-core \
+            -p strata
+          python3 scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+          cargo nextest run --profile ci -p vestige-mcp \
+            --test deterministic_concurrency_sim \
+            --test metamorphic_retrieval_and_dag \
+            --test crash_consistency_and_locks
+          python3 scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+
+  bounded-fuzz:
+    name: Bounded LibFuzzer Sweep (shell_parser_diff & mcp_json_smuggle)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable & minimal nightly Rust toolchains
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup toolchain install nightly --profile minimal
+
+      - name: Cache Cargo registry and fuzz target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Fuzz shell_parser_diff and mcp_json_smuggle (bounded -max_total_time)
+        run: |
+          set -euo pipefail
+          MAX_TIME="${{ inputs.fuzz_seconds || '45' }}"
+          cargo +nightly fuzz run --fuzz-dir fuzz shell_parser_diff -- -max_total_time="${MAX_TIME}"
+          cargo +nightly fuzz run --fuzz-dir fuzz mcp_json_smuggle -- -max_total_time="${MAX_TIME}"

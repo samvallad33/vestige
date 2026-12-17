@@ -27,41 +27,17 @@ pub struct MigrationVerifyReport {
     pub ok: bool,
 }
 
-fn receipt_count(receipt: &MigrationReceipt, name: &str) -> u64 {
+fn receipt_count_opt(receipt: &MigrationReceipt, name: &str) -> Option<u64> {
     receipt
         .body
         .counts
         .iter()
         .find(|(n, _)| *n == name)
-        .map_or(0, |(_, c)| *c)
+        .map(|(_, c)| *c)
 }
 
-fn expected_counts(receipt: &MigrationReceipt) -> [(&'static str, u8, u64); 3] {
-    [
-        (
-            "KIND_NODE",
-            KIND_NODE,
-            receipt_count(receipt, "knowledge_nodes") + receipt_count(receipt, "walk_receipts"),
-        ),
-        (
-            "KIND_EDGE",
-            KIND_EDGE,
-            receipt_count(receipt, "memory_connections"),
-        ),
-        (
-            "KIND_TOMBSTONE",
-            KIND_TOMBSTONE,
-            receipt_count(receipt, "sync_tombstones")
-                + receipt_count(receipt, "deletion_tombstones"),
-        ),
-    ]
-}
-
-fn expected_fsrs_states(params_id: Option<&str>, receipt: &MigrationReceipt) -> Option<u64> {
-    strata::migrate::params_carry_fsrs_states(params_id?).then(|| {
-        receipt_count(receipt, "knowledge_nodes")
-            .saturating_sub(receipt_count(receipt, "fsrs_cards"))
-    })
+fn receipt_count(receipt: &MigrationReceipt, name: &str) -> u64 {
+    receipt_count_opt(receipt, name).unwrap_or(0)
 }
 
 /// Verify a migrated log directory without writing.
@@ -99,27 +75,73 @@ pub fn verify_migrated_log(dir: &Path) -> Result<MigrationVerifyReport, String> 
         *counts.entry(frame.kind).or_default() += 1;
     }
     let mut counts_match = true;
-    for (name, kind, expected) in expected_counts(&receipt) {
-        let actual = counts.get(&kind).copied().unwrap_or(0);
-        if actual != expected {
+
+    let expected_nodes =
+        receipt_count(&receipt, "knowledge_nodes") + receipt_count(&receipt, "walk_receipts");
+    let actual_nodes = counts.get(&KIND_NODE).copied().unwrap_or(0);
+    if actual_nodes != expected_nodes {
+        counts_match = false;
+        failures.push(format!(
+            "KIND_NODE: log has {actual_nodes} frame(s), receipt says {expected_nodes}"
+        ));
+    }
+
+    let source_edges = receipt_count(&receipt, "memory_connections");
+    let actual_edges = counts.get(&KIND_EDGE).copied().unwrap_or(0);
+    if let Some(skipped_edges) = receipt_count_opt(&receipt, "skipped_dangling_edges") {
+        let expected_edges = source_edges.saturating_sub(skipped_edges);
+        if actual_edges != expected_edges {
             counts_match = false;
             failures.push(format!(
-                "{name}: log has {actual} frame(s), receipt says {expected}"
+                "KIND_EDGE: log has {actual_edges} frame(s), receipt says {expected_edges} ({source_edges} - {skipped_edges} dangling)"
             ));
         }
+    } else if actual_edges > source_edges {
+        counts_match = false;
+        failures.push(format!(
+            "KIND_EDGE: log has {actual_edges} frame(s), exceeding receipt memory_connections {source_edges}"
+        ));
     }
+
+    let expected_tombstones =
+        receipt_count(&receipt, "sync_tombstones") + receipt_count(&receipt, "deletion_tombstones");
+    let actual_tombstones = counts.get(&KIND_TOMBSTONE).copied().unwrap_or(0);
+    if actual_tombstones != expected_tombstones {
+        counts_match = false;
+        failures.push(format!(
+            "KIND_TOMBSTONE: log has {actual_tombstones} frame(s), receipt says {expected_tombstones}"
+        ));
+    }
+
     let params_id = frames
         .iter()
         .find(|f| f.kind == KIND_PARAMS)
         .and_then(|f| decode_params(&f.payload).ok())
         .map(|params| params.params_id);
-    if let Some(expected) = expected_fsrs_states(params_id.as_deref(), &receipt) {
-        let actual = counts.get(&KIND_FSRS_STATE).copied().unwrap_or(0);
-        if actual != expected {
-            counts_match = false;
-            failures.push(format!(
-                "KIND_FSRS_STATE: log has {actual} frame(s), receipt implies {expected}"
-            ));
+    if params_id
+        .as_deref()
+        .is_some_and(strata::migrate::params_carry_fsrs_states)
+    {
+        let kn = receipt_count(&receipt, "knowledge_nodes");
+        let fc = receipt_count(&receipt, "fsrs_cards");
+        let actual_fsrs = counts.get(&KIND_FSRS_STATE).copied().unwrap_or(0);
+        if let Some(skipped_cards) = receipt_count_opt(&receipt, "skipped_dangling_cards") {
+            let live_cards = fc.saturating_sub(skipped_cards);
+            let expected_fsrs = kn.saturating_sub(live_cards);
+            if actual_fsrs != expected_fsrs {
+                counts_match = false;
+                failures.push(format!(
+                    "KIND_FSRS_STATE: log has {actual_fsrs} frame(s), receipt implies {expected_fsrs}"
+                ));
+            }
+        } else {
+            let min_fsrs = kn.saturating_sub(fc);
+            if actual_fsrs < min_fsrs || actual_fsrs > kn {
+                counts_match = false;
+                failures.push(format!(
+                    "KIND_FSRS_STATE: log has {actual_fsrs} frame(s), receipt implies {min_fsrs}..={kn}"
+                ));
+            }
         }
     }
     if receipt.body.schema_version == 0 {

@@ -11,6 +11,7 @@ use strata::proof::statement::{CLAIM_BOUNDARY, Predicate, Statement, WitnessEntr
 use strata::proof::witness::{WITNESS_TYPE, WitnessRecord, output_digest};
 use strata::proof::{PROOF_DIR, bundle_file_name, didkey, git};
 
+#[cfg(test)]
 fn sh(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
@@ -29,6 +30,7 @@ struct Fx {
     did: String,
 }
 
+#[cfg(test)]
 impl Fx {
     fn new() -> Fx {
         let repo = tempfile::TempDir::new().unwrap();
@@ -135,6 +137,7 @@ impl Fx {
     }
 }
 
+#[cfg(test)]
 fn code(o: &Output) -> i32 {
     o.status.code().unwrap()
 }

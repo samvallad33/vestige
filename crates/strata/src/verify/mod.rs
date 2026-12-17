@@ -630,13 +630,13 @@ fn verify_segment_dir(dir: &Path) -> PathReport {
         true,
         &report,
         Vec::new(),
-        pin::segment_only(&scan.segment_key),
+        pin::segment_only_with_pin(&scan.segment_key, scan.key_pin_source),
     )
 }
 
 fn receipt_key(dir: &Path, scan: &readonly::Scan) -> pin::KeyUse {
     let Some(embedded) = embedded_receipt_key(&scan.frames) else {
-        return pin::segment_only(&scan.segment_key);
+        return pin::segment_only_with_pin(&scan.segment_key, scan.key_pin_source);
     };
     pin::require_receipt_pin(dir, &embedded).unwrap_or_else(|err| {
         let pinned = pin::pinned_fingerprint(dir);

@@ -60,8 +60,7 @@ fn foster_leverage_favors_unique_witness_over_redundant_hub() {
     let lev = compute_foster_leverage_q16(4, 3, &edges);
     assert!(
         lev[3] > lev[0] && lev[3] > lev[1],
-        "unique multi-witness session must have strictly higher Foster leverage: {:?}",
-        lev
+        "unique multi-witness session must have strictly higher Foster leverage: {lev:?}"
     );
 }
 
@@ -72,8 +71,7 @@ fn haar_onset_lifts_true_origin_above_late_recap() {
     let mults = compute_haar_onset_multipliers_q16(&x);
     assert!(
         mults[3] > mults[7],
-        "true onset session must get strictly higher Haar multiplier than late recap: {:?}",
-        mults
+        "true onset session must get strictly higher Haar multiplier than late recap: {mults:?}"
     );
 }
 
@@ -95,13 +93,11 @@ fn hits_separates_premise_hub_from_conclusion_authority() {
     let (auth, hub) = run_hits_q16(&adj);
     assert!(
         auth[2] > auth[0] && auth[2] > auth[1],
-        "conclusion node must hold all authority mass: {:?}",
-        auth
+        "conclusion node must hold all authority mass: {auth:?}"
     );
     assert!(
         hub[0] > hub[2] && hub[1] > hub[2],
-        "premise nodes must hold hub mass: {:?}",
-        hub
+        "premise nodes must hold hub mass: {hub:?}"
     );
 }
 
@@ -144,15 +140,14 @@ fn ldpc_minsum_prefers_multi_check_exclusive_variable() {
     let post = run_normalized_minsum_bp_q16(2, &priors, &edges);
     assert!(
         post[0] > post[1] && post[1] == post[2],
-        "multi-check variable must strictly dominate single-check competitors: {:?}",
-        post
+        "multi-check variable must strictly dominate single-check competitors: {post:?}"
     );
 }
 
 #[test]
 fn ldpc_minsum_is_deterministic_and_zero_safe() {
     let empty = run_normalized_minsum_bp_q16(0, &[], &[]);
-    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
     let priors = vec![0, Q16_ONE / 2];
     let edges = vec![(0, 0, Q16_ONE), (0, 1, Q16_ONE / 2)];
     let a = run_normalized_minsum_bp_q16(1, &priors, &edges);
@@ -209,17 +204,17 @@ fn matroid_intersection_selects_disjoint_partition_and_facet_transversal() {
         MatroidItem {
             partition_id: 0,
             facet_mask: 0b01,
-            weight_q16: 2 * Q16_ONE as i64,
+            weight_q16: 2 * Q16_ONE_I64,
         },
         MatroidItem {
             partition_id: 0,
             facet_mask: 0b10,
-            weight_q16: Q16_ONE as i64,
+            weight_q16: Q16_ONE_I64,
         },
         MatroidItem {
             partition_id: 1,
             facet_mask: 0b10,
-            weight_q16: 2 * Q16_ONE as i64,
+            weight_q16: 2 * Q16_ONE_I64,
         },
     ];
     let sel = solve_weighted_matroid_intersection_q16(&items, 2);
@@ -248,8 +243,7 @@ fn owen_shapley_beats_vocative_echo_with_agent_subject() {
     let vals = compute_owen_values_q16(&players, &ic);
     assert!(
         vals[1] > vals[0],
-        "queried agent-subject must strictly outrank vocative echo: {:?}",
-        vals
+        "queried agent-subject must strictly outrank vocative echo: {vals:?}"
     );
 }
 
@@ -294,10 +288,10 @@ fn theil_concentration_separates_spike_from_uniform() {
 fn page_cusum_pinpoints_exact_onset_after_background() {
     // Background negative LLR at 0, 1; onset eruption at index 2; continuation at 3.
     let llr = vec![
-        -(Q16_ONE as i64),
-        -(Q16_ONE as i64),
-        Q16_ONE as i64,
-        Q16_ONE as i64 / 2,
+        -(Q16_ONE_I64),
+        -(Q16_ONE_I64),
+        Q16_ONE_I64,
+        Q16_ONE_I64 / 2,
     ];
     assert_eq!(page_cusum_onset_mle_q16(&llr), Some(2));
 }

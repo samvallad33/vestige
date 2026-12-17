@@ -1515,7 +1515,6 @@ pub(in crate::retrieval) fn resolve_spatial_possession(
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "after", "and", "before", "but", "her", "here", "his", "how", "our", "she", "that", "the",
         "then", "there", "these", "they", "this", "those", "what", "when", "where", "who", "why",
@@ -1525,13 +1524,11 @@ fn in_closed_set_1(k: impl AsRef<str>) -> bool {
 
 #[inline]
 fn in_closed_set_2(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "are", "belongs", "current", "did", "does", "for", "from", "hold", "holds", "known",
         "name", "pertain", "serves", "that", "the", "was", "were", "what", "when", "where",
         "which", "who", "with",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["associated"];
     S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }

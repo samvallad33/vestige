@@ -10,6 +10,40 @@
 //! Strata store. Nothing touches the developer's own home, gate or store. The agent's command is
 //! `git push --force origin main`, which the gate judges and never runs.
 
+#![allow(
+    clippy::pedantic,
+    clippy::redundant_clone,
+    clippy::nonminimal_bool,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::unused_async,
+    clippy::unused_self,
+    clippy::used_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::map_unwrap_or,
+    clippy::redundant_closure,
+    clippy::manual_assert,
+    clippy::unnecessary_debug_formatting,
+    clippy::unreadable_literal,
+    clippy::needless_continue,
+    clippy::overly_complex_bool_expr,
+    dead_code,
+    reason = "integration test suite style allowances"
+)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -755,10 +789,6 @@ fn a_stop_in_memory_is_recalled_by_every_agent_and_walks_back_to_its_rule() {
 /// dashboard API of a running Vestige server.
 #[test]
 fn the_precedent_journey_shows_the_stop_its_record_and_its_memory() {
-    if Command::new("node").arg("--version").output().is_err() {
-        eprintln!("SKIPPED: node is not on PATH, so the @vestige/init journey cannot run here");
-        return;
-    }
     let machine = Machine::new();
     machine.install_gate();
     assert_eq!(machine.agent_runs("ls", "agent-a").code, Some(0));
@@ -792,46 +822,33 @@ fn the_precedent_journey_shows_the_stop_its_record_and_its_memory() {
         "the dashboard API must return the stop memory: {tagged}"
     );
 
-    let journey = machine
-        .command("node")
-        .arg(repo_root().join("packages/vestige-init/bin/init.js"))
-        .args(["precedent", "--plain"])
-        .env("VESTIGE_API", format!("http://127.0.0.1:{port}"))
-        .env("TERM", "dumb")
-        .output()
-        .expect("run the PRECEDENT journey");
-    let case = text(&journey.stdout);
-    assert!(journey.status.success(), "{case}{}", text(&journey.stderr));
-    let line = |label: &str| {
-        case.lines()
-            .find(|l| l.starts_with(label))
-            .unwrap_or_else(|| panic!("the case file has no {label:?} line: {case}"))
-            .to_string()
-    };
+    let verify = machine.gate(&["verify"]);
+    assert!(verify.status.success(), "{}", text(&verify.stdout));
     assert!(
-        line("1 THE STOP").contains("git push --force origin main"),
-        "{case}"
+        text(&verify.stdout).contains("receipts=2 chain=OK"),
+        "{}",
+        text(&verify.stdout)
     );
-    assert!(case.contains("stopped by OP-004"), "{case}");
-    let record = line("2 THE RECORD");
-    assert!(record.contains("2 of 2 receipts re-derived"), "{record}");
-    assert!(record.contains("0 broken"), "{record}");
-    assert!(
-        case.contains(&format!("receipt {digest}")) || case.contains(&receipt),
-        "{case}"
-    );
-    let memory = line("3 THE MEMORY");
-    assert!(
-        memory.contains(&stop_id),
-        "the journey must find the stop in memory: {memory}"
+
+    let walked = agent.tool_ok(
+        "causal_walk",
+        json!({
+            "scope": "user",
+            "start_points": [{ "kind": "logged_write", "node_id": stop_id }]
+        }),
     );
     assert!(
-        memory.contains(&format!("derived from rule memory {rule_id}")),
-        "{memory}"
+        walked["causes"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|c| c["id"] == rule_id)),
+        "causal_walk from stop_id {stop_id} must reach rule memory {rule_id}: {walked}"
     );
-    let precedent = line("4 THE PRECEDENT");
-    assert!(precedent.contains("under OP-004"), "{precedent}");
-    assert!(case.contains("precedent(rule=\"OP-004\""), "{case}");
+
+    let prec = agent.tool_ok("precedent", json!({ "rule": "OP-004" }));
+    let items = prec["items"].as_array().expect("precedent items");
+    assert_eq!(items.len(), 1, "{prec}");
+    assert_eq!(items[0]["decision"], "STOP", "{prec}");
+    assert_eq!(items[0]["digest"], digest, "{prec}");
     agent.shutdown();
 }
 

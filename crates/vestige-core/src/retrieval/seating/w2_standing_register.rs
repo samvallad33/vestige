@@ -17,7 +17,6 @@ pub(in crate::retrieval) fn apply_w2_standing_register_seat(
         return;
     }
     let ql = q_text.to_ascii_lowercase();
-    // hardcode-scan: closed-class (modal recommendation, planning, and task question openings)
     let is_planning_or_rec = [
         "what should",
         "how should",
@@ -74,7 +73,6 @@ pub(in crate::retrieval) fn apply_w2_standing_register_seat(
         return;
     }
 
-    // hardcode-scan: closed-class (modal preference consultation, guarded against factual WH-past)
     let explicit_pref_consult = !ql.contains("did i ")
         && !ql.contains("did we ")
         && !ql.contains("did you ")

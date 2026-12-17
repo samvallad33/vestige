@@ -29,7 +29,7 @@ fn prolly_rollback_merge_succinct_frost_and_rot_verify_end_to_end() {
     let v_right = tree.commit_snapshot().version;
 
     let merged = tree.three_way_merge(v_base, v_left, v_right).unwrap();
-    assert!(merged.conflicts.is_empty());
+    assert_eq!(merged.conflicts.len(), 0);
     assert_eq!(
         merged
             .merged
@@ -143,7 +143,7 @@ fn betti_f2_cellular_sheaf_and_petri_net_verify_causal_obstructions() {
     let closed_report = complex.compute_betti_f2();
     assert_eq!(closed_report.beta_0, 1);
     assert_eq!(closed_report.beta_1, 0);
-    assert!(closed_report.unclosed_cycle_edges.is_empty());
+    assert_eq!(closed_report.unclosed_cycle_edges.len(), 0);
 
     // Cellular sheaf coboundary catches global passport mismatch across agreeing local transitions.
     let mut sheaf = CellularSheafQ16::new(3, 1, 1);

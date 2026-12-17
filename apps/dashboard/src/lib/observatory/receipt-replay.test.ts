@@ -6,7 +6,9 @@ import {
 } from '$lib/api/vestige-client';
 import {
 	RUNTIME_NAMES,
+	computeLivePreToolUseUids,
 	cullCalloutOverlaps,
+	decodePassportLifecycleFrame,
 	decodePreToolUseFrame,
 	modeToSectorId,
 	type CalloutPlacementCandidate
@@ -166,5 +168,32 @@ describe('ReceiptReplayBuffer, Human Engineering Verbs, Wire Decoder & Causal Bu
 				expect(disjoint).toBe(true);
 			}
 		}
+	});
+
+	it('decodes PassportLifecycle status_code, parent_branch_id, and non-UTF8 binary ITC bytes as hex without U+FFFD', () => {
+		const frame = makeFrame(5, 42n);
+		const view = new DataView(frame.buffer);
+		frame[24] = 0; // FORK
+		view.setUint32(28, 204, true); // status_code at [28..32]
+		view.setBigUint64(32, 0xdeadbeefcafebaben, true); // branch_id at [32..40]
+		view.setBigUint64(40, 0x0102030405060708n, true); // parent_branch_id at [40..48]
+		for (let i = 0; i < 32; i++) {
+			frame[48 + i] = (0xff - i * 3) & 0xff; // non-UTF8 binary ITC clock bytes at [48..80]
+		}
+		const decoded = decodePassportLifecycleFrame(frame);
+		expect(decoded).not.toBeNull();
+		expect(decoded?.tag).toBe('FORK');
+		expect(decoded?.statusCode).toBe(204);
+		expect(decoded?.branchId).toBe(0xdeadbeefcafebaben);
+		expect(decoded?.parentBranchId).toBe(0x0102030405060708n);
+		expect(decoded?.itcHex).toHaveLength(64);
+		expect(decoded?.itcHex.startsWith('fffcf9f6')).toBe(true);
+		expect(decoded?.itcHex.includes('\uFFFD')).toBe(false);
+
+		const preFrame = makeFrame(2, 7n);
+		preFrame[24] = 1;
+		const uids = computeLivePreToolUseUids(preFrame);
+		expect(uids.agentUid.uidLo | uids.agentUid.uidHi).not.toBe(0);
+		expect(uids.gateUid.uidLo | uids.gateUid.uidHi).not.toBe(0);
 	});
 });

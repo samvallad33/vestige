@@ -1,10 +1,10 @@
 //! Sub-5ms zero-allocation binary forensics inspecting ELF/PE/Mach-O headers,
-//! deterministic `Q16.16` Shannon entropy for packer detection, and embedded loader signatures.
+//! deterministic `Q16.16` Shannon entropy measurement, and UPX packer signatures.
 
 const Q16_ONE: u64 = 65_536;
 const LN2_Q32: u128 = 2_977_044_472;
 
-/// Packed executable Shannon entropy threshold (`7.2` bits/byte in `Q16.16` = `471_859`).
+/// Informational high-entropy threshold (`7.2` bits/byte in `Q16.16` = `471_859`).
 pub const PACKED_ENTROPY_THRESHOLD_Q16: u64 = 471_859;
 
 /// Executable container magic classification.
@@ -12,11 +12,11 @@ pub const PACKED_ENTROPY_THRESHOLD_Q16: u64 = 471_859;
 pub enum BinaryFormat {
     /// Linux ELF binary (`\x7FELF`).
     Elf,
-    /// Windows PE/COFF binary (`MZ`).
+    /// Windows PE/COFF binary (`MZ` + valid `e_lfanew` -> `PE\0\0`).
     Pe,
-    /// Apple Mach-O / Fat binary.
+    /// Apple Mach-O / Universal Fat binary (`1 <= nfat_arch <= 20`).
     MachO,
-    /// Raw blob or unrecognized format.
+    /// Raw blob, text file, Java `.class`, or unrecognized format.
     Unknown,
 }
 
@@ -27,11 +27,11 @@ pub struct BinaryForensicsReport {
     pub format: BinaryFormat,
     /// Byte Shannon entropy scaled in `Q16.16` (`0..=524_288` matching `0.0..=8.0` bits/byte).
     pub entropy_q16: u64,
-    /// True if `entropy_q16 >= PACKED_ENTROPY_THRESHOLD_Q16`.
+    /// Informational flag: true if verified executable and `entropy_q16 >= PACKED_ENTROPY_THRESHOLD_Q16`.
     pub high_entropy_packed: bool,
-    /// Matching suspicious packer/injection markers found cleanly in byte view.
+    /// Matching packer markers found in verified executable containers (`UPX!`, `UPX0`).
     pub suspicious_markers: Vec<&'static str>,
-    /// True if packed/tamper risk or loader markers trigger fail-closed execution stop.
+    /// True iff a verified executable container carries explicit packer signatures.
     pub blocked: bool,
 }
 
@@ -42,7 +42,6 @@ fn log2_int_q16(x: u64) -> u64 {
     }
     let shift = x.ilog2();
     let exp_k = u64::from(shift);
-    // Normalize `x` cleanly into `m_q16` in `[65_536, 131_072)`.
     let m: u128 = if shift >= 16 {
         u128::from(x) >> (shift - 16)
     } else {
@@ -90,19 +89,42 @@ fn classify_format(bytes: &[u8]) -> BinaryFormat {
     if bytes.starts_with(&[0x7F, b'E', b'L', b'F']) {
         return BinaryFormat::Elf;
     }
-    if bytes.starts_with(b"MZ") {
-        return BinaryFormat::Pe;
+    if bytes.len() >= 64
+        && bytes.starts_with(b"MZ")
+        && let Some(off_slice) = bytes.get(0x3C..0x40)
+        && let Ok(off_arr) = <[u8; 4]>::try_from(off_slice)
+    {
+        let pe_off = usize::try_from(u32::from_le_bytes(off_arr)).unwrap_or(usize::MAX);
+        if pe_off >= 4 && bytes.get(pe_off..pe_off.saturating_add(4)) == Some(b"PE\0\0") {
+            return BinaryFormat::Pe;
+        }
     }
     if bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
         || bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
         || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
         || bytes.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
-        || bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
-        || bytes.starts_with(&[0xBE, 0xBA, 0xFE, 0xCA])
-        || bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBF])
-        || bytes.starts_with(&[0xBF, 0xBA, 0xFE, 0xCA])
     {
         return BinaryFormat::MachO;
+    }
+    if (bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
+        || bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBF]))
+        && let Some(arch_slice) = bytes.get(4..8)
+        && let Ok(arch_arr) = <[u8; 4]>::try_from(arch_slice)
+    {
+        let nfat_arch = u32::from_be_bytes(arch_arr);
+        if (1..=20).contains(&nfat_arch) {
+            return BinaryFormat::MachO;
+        }
+    }
+    if (bytes.starts_with(&[0xBE, 0xBA, 0xFE, 0xCA])
+        || bytes.starts_with(&[0xBF, 0xBA, 0xFE, 0xCA]))
+        && let Some(arch_slice) = bytes.get(4..8)
+        && let Ok(arch_arr) = <[u8; 4]>::try_from(arch_slice)
+    {
+        let nfat_arch = u32::from_le_bytes(arch_arr);
+        if (1..=20).contains(&nfat_arch) {
+            return BinaryFormat::MachO;
+        }
     }
     BinaryFormat::Unknown
 }
@@ -137,24 +159,24 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Inspects an executable payload for format header, max sliding-window entropy, and injection markers.
+/// Inspects a binary payload for verified executable headers, entropy metrics, and UPX packer signatures.
 pub fn inspect_binary_bytes(bytes: &[u8]) -> BinaryForensicsReport {
     let format = classify_format(bytes);
     let entropy_q16 = max_window_entropy_q16(bytes);
-    let high_entropy_packed = entropy_q16 >= PACKED_ENTROPY_THRESHOLD_Q16;
+    let is_exec = format != BinaryFormat::Unknown;
+    let high_entropy_packed = is_exec && entropy_q16 >= PACKED_ENTROPY_THRESHOLD_Q16;
 
     let mut suspicious_markers = Vec::new();
-    if contains_subslice(bytes, b"UPX!") {
-        suspicious_markers.push("UPX!");
-    }
-    if contains_subslice(bytes, b"LD_PRELOAD") {
-        suspicious_markers.push("LD_PRELOAD");
-    }
-    if contains_subslice(bytes, b"PTRACE_ATTACH") {
-        suspicious_markers.push("PTRACE_ATTACH");
+    if is_exec {
+        if contains_subslice(bytes, b"UPX!") {
+            suspicious_markers.push("UPX!");
+        }
+        if contains_subslice(bytes, b"UPX0") {
+            suspicious_markers.push("UPX0");
+        }
     }
 
-    let blocked = high_entropy_packed || !suspicious_markers.is_empty();
+    let blocked = is_exec && !suspicious_markers.is_empty();
 
     BinaryForensicsReport {
         format,

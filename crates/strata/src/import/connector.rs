@@ -8,7 +8,7 @@ use serde_json::Value;
 pub enum ConnectorFamily {
     /// Family A: Postgres wire (pgvector, pgvectorscale, Supabase, Neon, AlloyDB, etc.)
     PostgresWire,
-    /// Family B: Other SQL (Oracle 23ai, MariaDB, TiDB, ClickHouse, DuckDB VSS, sqlite-vec, Snowflake, etc.)
+    /// Family B: Other SQL (Oracle 23ai, MariaDB, TiDB, ClickHouse, DuckDB VSS, Snowflake, etc.)
     SqlVector,
     /// Family C: Lucene & Search APIs (Elasticsearch, OpenSearch, Solr, Vespa, Typesense, Meilisearch, etc.)
     SearchEngine,
@@ -20,7 +20,7 @@ pub enum ConnectorFamily {
     DocGraphDb,
     /// Family G: Agent Memory Layers (Mem0, Zep, Graphiti, Letta, Cognee, LangGraph, LlamaIndex, CrewAI, CLAUDE.md, AGENTS.md)
     AgentMemoryLayer,
-    /// Family H: Streaming Files & Index Formats (JSONL, NDJSON, CSV, Parquet, Arrow IPC, SQLite, FAISS/hnswlib/Annoy + docstore)
+    /// Family H: Streaming Files & Index Formats (JSONL, NDJSON, CSV, Parquet, Arrow IPC, FAISS/hnswlib/Annoy + docstore)
     FileAndIndex,
 }
 
@@ -144,7 +144,6 @@ const fn stream_file(slug: &'static str, display_name: &'static str) -> StoreCat
 }
 
 /// Complete Wave 14N catalog covering all 8 protocol families.
-// hardcode-scan: protocol (Wave 14N external database connector catalog)
 pub const STORE_CATALOG: &[StoreCatalogEntry] = &[
     // Family A: Postgres wire
     pg("pgvector", "pgvector"),
@@ -168,7 +167,7 @@ pub const STORE_CATALOG: &[StoreCatalogEntry] = &[
     sql("singlestore", "SingleStore"),
     sql("clickhouse", "ClickHouse"),
     sql("duckdb-vss", "DuckDB VSS"),
-    sql("sqlite-vec", "SQLite sqlite-vec / sqlite-vss"),
+    sql("sqlite-vec", "Embedded vec / vss extension"),
     sql("turso", "libSQL / Turso"),
     sql("doris", "Apache Doris"),
     sql("starrocks", "StarRocks"),
@@ -262,7 +261,7 @@ pub const STORE_CATALOG: &[StoreCatalogEntry] = &[
     stream_file("arrow-ipc", "Apache Arrow IPC"),
     stream_file("jsonl", "JSONL / NDJSON Export"),
     stream_file("csv", "CSV Export"),
-    stream_file("sqlite-file", "SQLite Database Export"),
+    stream_file("sqlite-file", "Embedded Relational File Export"),
 ];
 
 pub fn lookup_catalog(slug: &str) -> Option<&'static StoreCatalogEntry> {

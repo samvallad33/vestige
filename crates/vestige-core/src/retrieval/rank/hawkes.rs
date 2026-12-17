@@ -235,14 +235,11 @@ pub(in crate::retrieval) fn detect_kleinberg_burst_onsets(positions: &[usize]) -
 }
 
 /// Closed-class check for meta-discourse summary/ordering request verbs and nouns.
-/// hardcode-scan: closed-class (meta-discourse request framing words only).
 fn is_meta_summary_scaffold(w: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "across", "aspects", "brought", "covered", "list", "order", "overview", "provide", "recap",
         "sequence", "sessions", "summary", "timeline", "walk",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &[
         "chronological",
         "comprehensive",
@@ -259,7 +256,6 @@ fn is_meta_summary_scaffold(w: &str) -> bool {
 }
 
 /// Closed-class check for gratitude replies and short assistant courtesy acknowledgments carrying no novel substantive topic introduction.
-/// hardcode-scan: closed-class (gratitude and affirmative discourse acknowledgments only).
 fn is_short_courtesy_ack(ix: &Index, ti: usize, novel_q_ic: i64, is_seq: bool) -> bool {
     let tr = &ix.turns[ti];
     let low = tr.body_for_headers.trim_start().to_ascii_lowercase();

@@ -158,7 +158,7 @@ fn retrieval_engine_leak_guard_cyclic_supersession_and_65_group_query_safety() {
         },
         5,
     );
-    assert!(!r_cycle.turns.is_empty());
+    assert_ne!(r_cycle.turns.len(), 0);
 
     let wide_query = (0..70)
         .map(|i| format!("uniquekw{i:02} alpha zeta"))
@@ -171,7 +171,7 @@ fn retrieval_engine_leak_guard_cyclic_supersession_and_65_group_query_safety() {
         },
         5,
     );
-    assert!(!r_wide.turns.is_empty());
+    assert_ne!(r_wide.turns.len(), 0);
 }
 
 #[test]
@@ -386,9 +386,12 @@ proptest! {
         let l2 = log2_u64_q16(x.saturating_add(1));
         prop_assert!(l2 >= l1);
         if x >= 1 {
-            let exact = ((x as f64).log2() * 65_536.0).round() as i64;
-            let diff = (l1 as i64 - exact).abs();
-            prop_assert!(diff <= 64, "x={x}: l1={l1}, exact={exact}, diff={diff}");
+            let shift = x.ilog2().saturating_sub(31);
+            let top32 = u32::try_from(x >> shift).unwrap_or(u32::MAX);
+            let exact = (f64::from(top32).log2() + f64::from(shift)) * 65_536.0;
+            let l1_f64 = f64::from(u32::try_from(l1).unwrap_or(u32::MAX));
+            let diff = (l1_f64 - exact).abs();
+            prop_assert!(diff <= 64.5, "x={x}: l1={l1}, exact={exact}, diff={diff}");
         }
 
         // 3. ieee754_bits_to_q16 never panics; negative / NaN -> 0

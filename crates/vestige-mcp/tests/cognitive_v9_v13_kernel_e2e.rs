@@ -18,7 +18,7 @@ fn cognitive_kernel_evaluates_v9_through_v13_cascade_and_withdrawal_cleanly() {
     });
     assert_eq!(nominal.highest_decision, CognitiveDecision::Allow);
     assert_eq!(nominal.inject_advisory_tokens, 0);
-    assert!(nominal.receipts.is_empty());
+    assert_eq!(nominal.receipts, [] as [vestige_core::cognitive::CognitiveReceipt; 0]);
 
     // Silent false-green + hub target + signal 2 damage + 3 falsified iterations => escalated Block.
     let rupture = evaluate_cognitive_governors(&CognitiveSuiteInput {

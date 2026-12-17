@@ -4,6 +4,19 @@
 //! checks the recorded-edge walk completes with every check passing while the
 //! user Strata log is unchanged.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -105,12 +118,10 @@ impl Server {
         let deadline = Instant::now() + RPC_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                panic!(
-                    "timed out waiting for response {id}. stderr: {:?}",
-                    self.stderr_lines()
-                );
-            }
+            assert!(!remaining.is_zero(), 
+                "timed out waiting for response {id}. stderr: {:?}",
+                self.stderr_lines()
+            );
             let line = self.stdout.recv_timeout(remaining).unwrap_or_else(|_| {
                 panic!(
                     "vestige-mcp closed stdout waiting for {id}. stderr: {:?}",
@@ -122,9 +133,7 @@ impl Server {
             if value.get("id").is_none() && value.get("method").is_some() {
                 continue;
             }
-            if value.get("id") != Some(&json!(id)) {
-                panic!("unexpected response id: {value}");
-            }
+            assert!(value.get("id") == Some(&json!(id)), "unexpected response id: {value}");
             return value;
         }
     }

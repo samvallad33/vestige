@@ -743,6 +743,12 @@ impl StrataStore {
                 .ok_or_else(|| StoreError::InvalidInput("segment has no name".into()))?;
             fs::copy(&path, dest.join(name))?;
         }
+        for sidecar in ["head.state", "head.sig"] {
+            let side_src = self.log.directory().join(sidecar);
+            if side_src.is_file() {
+                fs::copy(&side_src, dest.join(sidecar))?;
+            }
+        }
         let head = self.log.sign_mesh_head()?;
         let key = self.log.verifying_key().to_bytes();
         let manifest = ChainManifest {
@@ -779,6 +785,7 @@ impl StrataStore {
         src: &Path,
         ctx: &AdmissionContext,
     ) -> Result<ImportReport, StoreError> {
+        let _tx = self.begin_write_tx()?;
         if src.join(KEY_FILE).exists() {
             return Err(StoreError::InvalidInput(
                 "import refused: source contains strata.key, which a replica never reads".into(),
@@ -907,35 +914,81 @@ impl StrataStore {
         Ok(self.report(Some(seq), false, false, false, false))
     }
 
-    /// Fork a new writer identity chain recording the current chain tail as fork genesis.
+    /// Fork a new writer identity chain recording the current chain tail as fork genesis,
+    /// atomically activating `mesh/fork-log` and swapping this live store handle onto it.
     pub fn fork_identity(&mut self) -> Result<String, StoreError> {
+        let old_lock = self.begin_write_tx()?;
         let old_did = self.writer_did();
+        let was_strict = self.strict_provenance;
         let frames = self.log.read_frames(1)?;
         let (seq, frame) = frames
             .last()
             .map_or((0, [0u8; 32]), |frame| (frame.seq, frame.frame_hash));
-        let export_dir = self.dir.join("mesh/fork-export");
-        let _ = fs::remove_dir_all(&export_dir);
-        self.export_chain(&export_dir)?;
         let new_log = self.dir.join("mesh/fork-log");
         if new_log.exists() {
             return Err(StoreError::InvalidInput(
                 "mesh/fork-log already exists".into(),
             ));
         }
-        let mut fresh =
-            StrataStore::open_log_with_policy(&self.dir, &new_log, self.policy.clone())?;
-        fresh.admit_mesh_write(StoreOp::ForkGenesis {
-            derived_from_did: old_did,
-            derived_from_seq: seq,
-            derived_from_frame: frame,
-        })?;
-        fresh.import_chain(&export_dir, &mesh_grant_context())?;
-        let new_did = fresh.writer_did();
-        drop(fresh);
-        fs::write(self.dir.join(ACTIVE_WRITER), "mesh/fork-log\n")?;
+        let export_dir = self.dir.join("mesh/fork-export");
         let _ = fs::remove_dir_all(&export_dir);
-        Ok(new_did)
+        self.export_chain(&export_dir)?;
+
+        let meta_live = self.dir.join(super::META_NAME);
+        let meta_pending = self.dir.join(format!("{}.pending", super::META_NAME));
+        let meta_backup = self.dir.join("mesh/pre-fork-store.meta");
+        if let Some(parent) = meta_backup.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let had_meta = meta_live.exists();
+        if had_meta {
+            fs::rename(&meta_live, &meta_backup)?;
+        }
+        let _ = fs::remove_file(&meta_pending);
+
+        let forked = (|| -> Result<StrataStore, StoreError> {
+            let mut fresh =
+                StrataStore::open_log_with_policy(&self.dir, &new_log, self.policy.clone())?;
+            fresh.admit_mesh_write(StoreOp::ForkGenesis {
+                derived_from_did: old_did,
+                derived_from_seq: seq,
+                derived_from_frame: frame,
+            })?;
+            fresh.import_chain(&export_dir, &mesh_grant_context())?;
+            let active_path = self.dir.join(ACTIVE_WRITER);
+            if let Some(parent) = active_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp_active = self
+                .dir
+                .join(format!("mesh/active-writer.{}.tmp", std::process::id()));
+            write_private(&tmp_active, b"mesh/fork-log\n")?;
+            fs::rename(&tmp_active, &active_path)?;
+            if let Some(parent) = active_path.parent() {
+                super::sync_dir(parent)?;
+            }
+            super::sync_dir(&self.dir)?;
+            fresh.strict_provenance = was_strict;
+            Ok(fresh)
+        })();
+
+        let _ = fs::remove_dir_all(&export_dir);
+        match forked {
+            Ok(fresh) => {
+                let _ = fs::remove_file(&meta_backup);
+                let new_did = fresh.writer_did();
+                drop(old_lock);
+                *self = fresh;
+                Ok(new_did)
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&new_log);
+                if had_meta && meta_backup.exists() {
+                    let _ = fs::rename(&meta_backup, &meta_live);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Record that a peer range failed re-derivation without folding it.

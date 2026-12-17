@@ -4,6 +4,19 @@
 //! initialize, tools/list, then one tools/call. The removed npm client waited
 //! up to 2s, so the process stays up past that before the trace is read.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 #[cfg(target_os = "linux")]
 use serde_json::{Value, json};
 
@@ -26,10 +39,10 @@ fn is_outbound_syscall(line: &str) -> bool {
 #[test]
 fn outbound_trace_detector_flags_dns_and_ignores_local_sockets() {
     assert!(!is_outbound_syscall(
-        r#"socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0) = 3"#
+        r"socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0) = 3"
     ));
     assert!(!is_outbound_syscall(
-        r#"socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC, NETLINK_ROUTE) = 5"#
+        r"socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC, NETLINK_ROUTE) = 5"
     ));
     assert!(!is_outbound_syscall(
         r#"connect(5, {sa_family=AF_UNSPEC, sa_data="\0\0\0\0\0\0\0\0\0\0\0\0\0\0"}, 16) = 0"#
@@ -38,7 +51,7 @@ fn outbound_trace_detector_flags_dns_and_ignores_local_sockets() {
         r#"connect(5, {sa_family=AF_UNIX, sun_path="/var/run/nscd/socket"}, 110) = -1 ENOENT (No such file or directory)"#
     ));
     assert!(is_outbound_syscall(
-        r#"socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_IP) = 5"#
+        r"socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_IP) = 5"
     ));
     assert!(is_outbound_syscall(
         r#"connect(5, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("198.18.0.53")}, 16) = 0"#

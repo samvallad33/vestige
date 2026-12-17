@@ -6,24 +6,19 @@ use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::{Index, eff_summary_request, is_content, raw_tokens, stem};
 
 /// Closed-class boundary tokens that terminate the quantifier restriction NP.
-/// hardcode-scan: closed-class (English auxiliaries, modals, wh-words, and clausal prepositions).
 fn is_np_boundary(w: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "about", "across", "after", "am", "are", "at", "before", "between", "by", "can", "could",
         "did", "do", "does", "during", "for", "from", "had", "has", "have", "in", "is", "may",
         "might", "on", "over", "should", "since", "that", "to", "under", "was", "were", "when",
         "where", "which", "who", "will", "with", "would",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["excluding", "including"];
     S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
 /// Closed-class partitive, measure, temporal-unit, and generic classifier words inside `"How many <classifier> (of) <head>..."` that must not stand in for the real entity noun.
-/// hardcode-scan: closed-class (English measure nouns, partitives, quantifiers, and generic classifiers).
 fn is_measure_or_classifier(w: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "all", "amount", "both", "current", "day", "days", "distinct", "each", "every", "extra",
         "few", "hour", "hours", "item", "items", "kind", "kinds", "last", "many", "minute",
@@ -32,13 +27,11 @@ fn is_measure_or_classifier(w: &str) -> bool {
         "several", "single", "some", "sort", "sorts", "thing", "things", "time", "times", "total",
         "type", "types", "various", "week", "weeks", "year", "years",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["additional", "different", "individual"];
     S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
 /// Check whether a query is a multi-instance counting or superlative restriction query, returning the starting token index of its restriction NP (immediately after `"how many"` or `"which"`).
-/// hardcode-scan: closed-class (counting and superlative interrogative frames).
 fn quantifier_np_start(toks: &[String], q_low: &str) -> Option<usize> {
     if toks.len() >= 3 && toks[0] == "how" && (toks[1] == "many" || toks[1] == "much") {
         return Some(2);
@@ -171,7 +164,6 @@ fn session_hits_restriction(
 }
 
 /// True when session `si` contains a 1st-person user turn (`I`, `I'm`, `I've`, `I'd`, `my`, `we`, `our`).
-/// hardcode-scan: closed-class (1st-person personal pronouns and contractions).
 fn session_has_first_person_user_voice(ix: &Index, si: usize) -> bool {
     ix.session_turns[si].iter().any(|&ti| {
         let tr = &ix.turns[ti];
@@ -208,7 +200,6 @@ fn session_has_first_person_user_voice(ix: &Index, si: usize) -> bool {
 }
 
 /// True when the query itself is framed in 1st-person episodic voice ("did I", "have I", "do I", "my").
-/// hardcode-scan: closed-class (1st-person pronouns).
 fn query_has_first_person(q_text: &str) -> bool {
     q_text
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '\u{2019}')
@@ -246,14 +237,15 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
     }
 
     let q_1p = query_has_first_person(&ctx.q.text);
-    let smax = ctx.smax.max(
+    let smax = ctx.smax_q16().max(
         ctx.final_session_indices
             .iter()
             .take(5)
-            .map(|&si| ctx.s_score[si] + ctx.bridge_boost[si])
-            .fold(0.0f32, f32::max),
+            .map(|&si| ctx.s_total_q16(si))
+            .max()
+            .unwrap_or(0),
     );
-    if smax <= 0.0 {
+    if smax <= 0 {
         return;
     }
 
@@ -272,7 +264,7 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
 
     // Collect Tier-3 candidates from `final_session_indices[5..12]` plus `s_ord_base[..16]` with non-trivial lexical score (`>= 0.25 * smax`).
     let pool_len = ctx.final_session_indices.len().min(12);
-    let mut rescue_cands: Vec<(usize, f32)> = Vec::new();
+    let mut rescue_cands: Vec<(usize, i64)> = Vec::new();
     let mut seen_cand: BTreeSet<usize> = ctx.final_session_indices[..5].iter().copied().collect();
     for &si in ctx.final_session_indices[5..pool_len]
         .iter()
@@ -281,8 +273,8 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
         if !seen_cand.insert(si) {
             continue;
         }
-        let sc = ctx.s_score[si] + ctx.bridge_boost[si];
-        if tier_of(si) == 3 && sc >= 0.25 * smax {
+        let sc = ctx.s_total_q16(si);
+        if tier_of(si) == 3 && sc.saturating_mul(4) >= smax {
             rescue_cands.push((si, sc));
         }
     }
@@ -305,7 +297,7 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
             if vt == 3 {
                 continue;
             }
-            if slot == 0 && vt == 2 && cand_sc < 0.50 * smax {
+            if slot == 0 && vt == 2 && cand_sc.saturating_mul(2) < smax {
                 continue;
             }
             // Prefer evicting lowest tier first (Tier 0 -> Tier 1 -> Tier 2), then highest slot index (4 -> 0).
@@ -349,9 +341,7 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
                     tr.field == 0 && !tr.is_backchannel && !tr.is_standing_policy
                 })
                 .max_by(|&a, &b| {
-                    ctx.t_scene[a]
-                        .partial_cmp(&ctx.t_scene[b])
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    ctx.t_scene_q16(a).cmp(&ctx.t_scene_q16(b))
                         .then_with(|| b.cmp(&a))
                 });
             let Some(new_ti) = best_ti else {
@@ -385,9 +375,7 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
 
 #[inline]
 fn match_closed_chain_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[" most ", " lowest "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         " the most ",
         " the least ",

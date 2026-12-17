@@ -5,11 +5,13 @@ use borsh::{BorshDeserialize, BorshSerialize};
 
 pub const SEGMENT_MAGIC: [u8; 8] = *b"STRTSEG1";
 pub const SEGMENT_VERSION: u16 = 1;
+/// Explicit 8-byte trailer magic preventing any corrupted frame from deserializing as a trailer.
+pub const TRAILER_MAGIC: [u8; 8] = *b"STRTTRL1";
 /// `prev_segment_hash` of segment 0.
 pub const GENESIS_PREV_SEGMENT_HASH: [u8; 32] = [0u8; 32];
 
 pub const HEADER_WIRE_SIZE: usize = 8 + 2 + 16 + 32;
-pub const TRAILER_WIRE_SIZE: usize = 8 + 32 + 64;
+pub const TRAILER_WIRE_SIZE: usize = 8 + 8 + 32 + 64;
 /// Frame bytes minus payload: `len u32 + kind u8 + payload_blake3 + prev_frame_hash`.
 pub const FRAME_FIXED_WIRE_SIZE: usize = 4 + 1 + 32 + 32;
 /// Hard upper bound on a single Strata frame payload (64 MiB).
@@ -24,9 +26,10 @@ pub struct SegmentHeader {
     pub prev_segment_hash: [u8; 32],
 }
 
-/// Segment trailer written by `seal()` (`frame_count u64 || merkle_root[32] || signature[64]`).
+/// Segment trailer written by `seal()` (`magic[8] || frame_count u64 || merkle_root[32] || signature[64]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct SegmentTrailer {
+    pub magic: [u8; 8],
     pub frame_count: u64,
     pub merkle_root: [u8; 32],
     pub signature: [u8; 64],

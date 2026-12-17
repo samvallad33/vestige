@@ -9,7 +9,7 @@ use vestige_mcp::tools::ast_topo_voi::{
 
 #[test]
 fn def_use_ast_slicer_cuts_boilerplate_and_emits_hashline_ack() {
-    let source = r#"
+    let source = r"
 pub fn unrelated_one() -> u64 {
     let x = 1;
     let y = 2;
@@ -37,7 +37,7 @@ fn helper_multiplier(v: u64) -> u64 {
 pub fn target_score(base: u64) -> u64 {
     helper_multiplier(base) + 7
 }
-"#;
+";
 
     let sliced = slice_def_use_hashline(source, "target_score");
     assert!(sliced.kept_lines < sliced.original_lines);

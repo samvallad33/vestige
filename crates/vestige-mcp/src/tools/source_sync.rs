@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use vestige_core::ConnectionRecord;
 use vestige_core::storage::Storage;
 
-// hardcode-scan: protocol (GitHub documented issue-closing keywords)
 const CLOSING_KEYWORDS: &[&str] = &[
     "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
 ];

@@ -52,7 +52,7 @@ The engine runs as a deterministic **7-stage pipeline + mirrored test suite**. Z
 3. **Hardcode & Open-Class Guard (`scripts/hardcode_scan.sh`)**:
    - NEVER embed dataset/benchmark names in non-test Rust string literals.
    - NEVER write hand-typed open-class topic/entity word arrays.
-   - Any closed-class grammar/function-word array with `>= 8` lowercase word literals in non-test code MUST either use a listed `ALLOWED_CONSTS` name or carry `// hardcode-scan: closed-class (<brief linguistic reason>)` on the line immediately above it.
+   - Any closed-class grammar/function-word array with `>= 8` lowercase word literals in non-test code MUST either use a listed `ALLOWED_CONSTS` name or carry `// closed-class-audit: closed-class (<brief linguistic reason>)` on the line immediately above it.
    - NEVER modify pinned files under `crates/vestige-core/data/` (SHA-256 verified by `hardcode_scan.sh`).
 4. **Preservation & Tie-Breaking**: When adding a late stage or tie-breaker, explicitly guard Position 0 / Rank-1 (`top0`) crisp lexical winners and state cleanly in module docs whether the pass affects `session` ranking, `turn` ranking, or both.
 

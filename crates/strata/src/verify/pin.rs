@@ -3,8 +3,8 @@
 //! A receipt's embedded ed25519 key is trusted only when it equals the
 //! public half of `receipt-signing.key` (the migrator writes that file
 //! beside the log). Segment trailers are checked against `strata.key`
-//! inside the log directory. The fingerprint is blake3 of the 32-byte
-//! verifying key, hex.
+//! (or `writer.pub` on a read-only replica) inside the log directory.
+//! The fingerprint is blake3 of the 32-byte verifying key, hex.
 
 use std::path::{Path, PathBuf};
 
@@ -18,17 +18,19 @@ pub(crate) fn fingerprint(public_key: &[u8; 32]) -> String {
 
 pub(crate) struct KeyUse {
     pub fingerprint: String,
-    /// `receipt-signing.key`, `strata.key`, or `none`.
+    /// `receipt-signing.key`, `strata.key`, `writer.pub`, or `none`.
     pub pin: &'static str,
     pub note: String,
 }
 
-/// No migration receipt. The key that was used is `strata.key`.
-pub(crate) fn segment_only(segment_key: &[u8; 32]) -> KeyUse {
+/// No migration receipt. The key that was used is `pin_source` (`strata.key` or `writer.pub`).
+pub(crate) fn segment_only_with_pin(segment_key: &[u8; 32], pin_source: &'static str) -> KeyUse {
     KeyUse {
         fingerprint: fingerprint(segment_key),
-        pin: "strata.key",
-        note: "no migration receipt. Folder pin is strata.key in the log directory. A trailer signature must match it. No receipt-signing.key was required.".into(),
+        pin: pin_source,
+        note: format!(
+            "no migration receipt. Folder pin is {pin_source} in the log directory. A trailer signature must match it. No receipt-signing.key was required."
+        ),
     }
 }
 

@@ -1,8 +1,0 @@
-{
-  "context_servers": {
-    "vestige": {
-      "command": "vestige-mcp",
-      "args": []
-    }
-  }
-}

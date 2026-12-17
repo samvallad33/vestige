@@ -103,7 +103,6 @@ pub(in crate::retrieval) fn habitus_scope_utility_q16(
 }
 
 /// Closed-form Q16.16 Shannon Echo & Zero-Surprise Dampener (replaces literal sign-off phrases).
-/// hardcode-scan: closed-class (subordinate conjunctions, 1P pronouns, deontic modals, polar acks).
 pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
     ix: &Index,
     ti: usize,
@@ -192,7 +191,6 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
     }
 
     // Explicit 2-sentence session sign-off / gratitude wrap-ups (`<= 32` content tokens):
-    // hardcode-scan: closed-class (conversational sign-off & gratitude openings)
     let is_explicit_signoff = tr.content.len() <= 32
         && (trimmed.starts_with("no, i think i'm good")
             || trimmed.starts_with("no, i think i\u{2019}m good")
@@ -332,7 +330,6 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
 pub(in crate::retrieval) fn is_status_metric_decoy(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     let trimmed = low.trim_start();
-    // hardcode-scan: closed-class (numeric status/progress reporting & meta-echo shapes)
     low.contains("has now reached ")
         || low.contains("commits merged")
         || low.contains("with a time anchor of")
@@ -344,9 +341,7 @@ pub(in crate::retrieval) fn is_status_metric_decoy(text: &str) -> bool {
 
 #[inline]
 fn match_closed_chain_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["i never ", "keep my "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "i always ",
         "i prefer ",

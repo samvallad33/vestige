@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use strata::StrataLog;
 
+#[cfg(test)]
 fn segments(dir: &Path) -> Vec<PathBuf> {
     let mut segs: Vec<PathBuf> = fs::read_dir(dir)
         .unwrap()
@@ -17,6 +18,7 @@ fn segments(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Three acked frames in the active segment.
+#[cfg(test)]
 fn three_frame_log(dir: &Path) {
     let log = StrataLog::open(dir).unwrap();
     for i in 0..3u8 {

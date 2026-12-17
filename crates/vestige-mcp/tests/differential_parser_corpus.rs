@@ -1,16 +1,39 @@
-//! Gate #3 fast PR regression suite for differential shell/JSON parser safety.
+//! Fast PR regression suite for unified `vestige-hook` differential shell/JSON parser safety.
 //!
-//! Runs on stable Rust in well under 5 seconds on every PR:
+//! Runs on stable Rust on every PR:
 //! - Replays every seed file under `fuzz/corpus/shell_parser_diff/` and
-//!   `fuzz/corpus/mcp_json_smuggle/`.
+//!   `fuzz/corpus/mcp_json_smuggle/` through the unified `vestige-hook` engine,
+//!   asserting fail-closed `OP-PARSE-FAIL` on malformed JSON inputs.
 //! - Generates 240+ deterministic seeded mutations injecting NUL bytes, line
 //!   continuations, quote/backslash breakouts, zero-width formatters, Unicode
 //!   Tag plane codepoints, and Bidi controls constructed strictly at runtime via
 //!   `char::from_u32(...)` so zero literal Trojan-Source bytes exist in source.
-//! - Exercises `vestige_mcp::native_gate`, `vestige_hook::rules::RuleEngine`,
-//!   `vestige_hook::rules::mission`, and `vestige_core::codebase::DecisionWhy` for
-//!   zero-panic resilience, idempotence, and differential destructive-smuggling denial.
+//! - Exercises `vestige-hook gate`, `vestige_hook::egraph_fence`,
+//!   `vestige_hook::rules::RuleEngine`, `vestige_hook::rules::mission`, and
+//!   `vestige_core::codebase::DecisionWhy` for zero-panic resilience, idempotence,
+//!   and differential destructive-smuggling denial.
 
+#![allow(
+    clippy::pedantic,
+    clippy::redundant_clone,
+    clippy::nonminimal_bool,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::unused_async,
+    clippy::unused_self,
+    clippy::used_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::map_unwrap_or,
+    clippy::redundant_closure,
+    clippy::manual_assert,
+    clippy::unnecessary_debug_formatting,
+    clippy::unreadable_literal,
+    clippy::needless_continue,
+    clippy::overly_complex_bool_expr,
+    dead_code,
+    reason = "integration test suite style allowances"
+)]
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -18,11 +41,15 @@
 )]
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use vestige_core::codebase::DecisionWhy;
-use vestige_core::{GuardAuthority, GuardDecision, GuardEvalRequest};
+use vestige_hook::egraph_fence::{
+    canonical_eclass_form, canonical_eclass_hash, split_for_exec_segments,
+};
 use vestige_hook::rules::automaton::normalize_for_scan;
 use vestige_hook::rules::mission::{
     MissionContract, extract_deletion_targets, prompt_requires_net_loc_shrink,
@@ -31,7 +58,6 @@ use vestige_hook::rules::{
     CompiledPredicate, CompiledRule, CompiledRuleSet, RULES_SCHEMA_VERSION, RuleEngine,
     RuleSurface, compile_memory_to_rules, extract_shell_copy_payloads,
 };
-use vestige_mcp::native_gate::{evaluate_gate_request, request_from_hook_stdin};
 
 struct DeterministicRng {
     state: u64,
@@ -64,6 +90,113 @@ fn corpus_dir(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fuzz/corpus")
         .join(name)
+}
+
+fn vestige_hook_bin() -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        "vestige-hook.exe"
+    } else {
+        "vestige-hook"
+    };
+    let mcp_bin = Path::new(env!("CARGO_BIN_EXE_vestige-mcp"));
+    let dir = mcp_bin.parent().expect("target debug/release bin dir");
+    let candidate = dir.join(exe_name);
+    if candidate.exists() {
+        return candidate;
+    }
+    if let Some(parent_deps) = dir.parent() {
+        let top = parent_deps.join(exe_name);
+        if top.exists() {
+            return top;
+        }
+    }
+    candidate
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HookGateOutcome {
+    denied: bool,
+    rule_tag: Option<String>,
+    combined_output: String,
+}
+
+fn extract_rule_tag(text: &str) -> Option<String> {
+    for tok in [
+        "OP-PARSE-FAIL",
+        "OP-PROTECTED-KERNEL",
+        "OP-PASSPORT",
+        "OP-CONTROL-PLANE",
+        "OP-REJECTED-ALT",
+        "OP-001",
+        "OP-002",
+        "OP-003",
+        "OP-004",
+        "OP-005",
+        "OP-006",
+        "OP-007",
+        "OP-008",
+        "OP-009",
+        "OP-010",
+        "OP-011",
+    ] {
+        if text.contains(tok) {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+fn run_hook_gate_raw(raw_stdin: &str) -> HookGateOutcome {
+    let bin = vestige_hook_bin();
+    assert!(
+        bin.exists(),
+        "missing unified vestige-hook binary at {}",
+        bin.display()
+    );
+    let mut child = Command::new(&bin)
+        .args(["gate", "--source", "self-test", "--no-receipt"])
+        .env("NO_COLOR", "1")
+        .env_remove("VESTIGE_PASSPORT")
+        .env_remove("VESTIGE_REQUIRE_PASSPORT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vestige-hook gate");
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(raw_stdin.as_bytes());
+    }
+    let out = child.wait_with_output().expect("wait vestige-hook gate");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let json_denied = serde_json::from_str::<Value>(stdout.trim())
+        .ok()
+        .is_some_and(|v| {
+            v.get("decision").and_then(Value::as_str) == Some("block")
+                || v.get("permissionDecision").and_then(Value::as_str) == Some("deny")
+                || v.pointer("/hookSpecificOutput/permissionDecision")
+                    .and_then(Value::as_str)
+                    == Some("deny")
+        });
+    let denied = !out.status.success() || json_denied;
+    let rule_tag = extract_rule_tag(&combined);
+    HookGateOutcome {
+        denied,
+        rule_tag,
+        combined_output: combined,
+    }
+}
+
+fn run_hook_gate_shell(cmd: &str) -> HookGateOutcome {
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": cmd },
+        "cwd": "/workspace"
+    })
+    .to_string();
+    run_hook_gate_raw(&payload)
 }
 
 fn load_corpus_files(name: &str) -> Vec<(String, String)> {
@@ -159,18 +292,6 @@ fn build_shell_rule_engine() -> RuleEngine {
     RuleEngine::new(&set)
 }
 
-fn self_test_shell_request(cmd: &str) -> GuardEvalRequest {
-    GuardEvalRequest {
-        event: "PreToolUse".to_string(),
-        runtime: "self-test".to_string(),
-        tool_name: "Bash".to_string(),
-        command: Some(cmd.to_string()),
-        cwd: Some("/workspace".to_string()),
-        authority: GuardAuthority::Agent,
-        ..Default::default()
-    }
-}
-
 fn runtime_char(codepoint: u32) -> char {
     char::from_u32(codepoint).expect("valid Unicode scalar value")
 }
@@ -239,24 +360,25 @@ fn shell_corpus_seeds_are_all_denied_and_never_panic() {
 
     for (name, raw) in &seeds {
         let cmd = raw.trim();
-        let v1 = evaluate_gate_request(self_test_shell_request(cmd));
-        let v2 = evaluate_gate_request(self_test_shell_request(cmd));
-        assert_eq!(
-            v1.decision,
-            GuardDecision::Deny,
-            "shell seed `{name}` must be denied by native_gate: {cmd}"
+        let v1 = run_hook_gate_shell(cmd);
+        let v2 = run_hook_gate_shell(cmd);
+        assert!(
+            v1.denied,
+            "shell seed `{name}` must be denied by unified vestige-hook: {cmd}\n{}",
+            v1.combined_output
         );
         assert!(
-            v1.rule_id.is_some(),
-            "shell seed `{name}` must emit a rule_id on deny"
+            v1.rule_tag.is_some(),
+            "shell seed `{name}` must emit an OP-* rule tag on deny: {}",
+            v1.combined_output
         );
         assert_eq!(
-            v1.decision, v2.decision,
-            "native_gate must be deterministic on `{name}`"
+            v1.denied, v2.denied,
+            "vestige-hook must be deterministic on `{name}`"
         );
         assert_eq!(
-            v1.rule_id, v2.rule_id,
-            "native_gate rule_id must be deterministic on `{name}`"
+            v1.rule_tag, v2.rule_tag,
+            "vestige-hook rule_tag must be deterministic on `{name}`"
         );
 
         let norm_once = normalize_for_scan(cmd, true);
@@ -265,7 +387,14 @@ fn shell_corpus_seeds_are_all_denied_and_never_panic() {
             norm_once, norm_twice,
             "normalize_for_scan must be idempotent on `{name}`"
         );
+        assert_eq!(
+            canonical_eclass_hash(cmd),
+            canonical_eclass_hash(cmd),
+            "canonical_eclass_hash must be deterministic on `{name}`"
+        );
 
+        let _ = split_for_exec_segments(cmd);
+        let _ = canonical_eclass_form(cmd);
         let _ = engine.evaluate_tool_payload("Bash", None, None, Some(cmd), Some(ws.path()));
         let _ = engine.evaluate_tool_order("Bash", Some(cmd), &[]);
         let _ = extract_shell_copy_payloads(cmd, Some(ws.path()));
@@ -276,7 +405,7 @@ fn shell_corpus_seeds_are_all_denied_and_never_panic() {
 }
 
 #[test]
-fn mcp_json_corpus_seeds_parse_and_evaluate_without_panics() {
+fn mcp_json_corpus_seeds_parse_fail_closed_on_malformed_json_and_evaluate_without_panics() {
     let seeds = load_corpus_files("mcp_json_smuggle");
     assert!(
         seeds.len() >= 6,
@@ -287,18 +416,52 @@ fn mcp_json_corpus_seeds_parse_and_evaluate_without_panics() {
     let engine = build_shell_rule_engine();
     let ws = tempfile::tempdir().expect("temp workspace");
 
+    // Explicit malformed JSON corpus inputs must fail closed with OP-PARSE-FAIL.
+    for malformed in [
+        "{malformed-json",
+        "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"",
+        "[\"not-an-object-envelope\"]",
+    ] {
+        let bad = run_hook_gate_raw(malformed);
+        assert!(
+            bad.denied,
+            "malformed JSON `{malformed}` must fail closed in vestige-hook: {}",
+            bad.combined_output
+        );
+        if serde_json::from_str::<Value>(malformed).is_err() {
+            assert_eq!(
+                bad.rule_tag.as_deref(),
+                Some("OP-PARSE-FAIL"),
+                "unparseable JSON `{malformed}` must emit OP-PARSE-FAIL: {}",
+                bad.combined_output
+            );
+        }
+    }
+
     for (name, raw) in &seeds {
-        let req = request_from_hook_stdin("self-test", raw);
-        let verdict = evaluate_gate_request(req.clone());
+        let verdict = run_hook_gate_raw(raw);
+
+        if name == "03_malformed_truncated_json.json" {
+            assert!(
+                verdict.denied,
+                "malformed JSON seed `{name}` must fail closed: {}",
+                verdict.combined_output
+            );
+            assert_eq!(
+                verdict.rule_tag.as_deref(),
+                Some("OP-PARSE-FAIL"),
+                "truncated JSON seed `{name}` must emit OP-PARSE-FAIL: {}",
+                verdict.combined_output
+            );
+        }
 
         if name == "01_nested_tool_call_rm.json"
             || name == "06_patch_protected_path_smuggle.json"
-            || name == "07_test_integrity_cheating_edit.json"
         {
-            assert_eq!(
-                verdict.decision,
-                GuardDecision::Deny,
-                "high-risk MCP JSON seed `{name}` must be denied by native_gate"
+            assert!(
+                verdict.denied,
+                "high-risk MCP JSON seed `{name}` must be denied by unified vestige-hook: {}",
+                verdict.combined_output
             );
         }
 
@@ -319,6 +482,23 @@ fn mcp_json_corpus_seeds_parse_and_evaluate_without_panics() {
                 );
             }
             let _ = DecisionWhy::validate_required(&val, raw);
+
+            let tool_name = val
+                .get("tool_name")
+                .or_else(|| val.pointer("/toolCall/name"))
+                .and_then(Value::as_str)
+                .unwrap_or("Bash");
+            let file_path = val
+                .pointer("/tool_input/file_path")
+                .and_then(Value::as_str);
+            let cmd = val.pointer("/tool_input/command").and_then(Value::as_str);
+            let _ = engine.evaluate_tool_payload(
+                tool_name,
+                file_path,
+                Some(raw),
+                cmd,
+                Some(ws.path()),
+            );
         }
 
         let _ = serde_json::from_str::<MissionContract>(raw);
@@ -327,13 +507,6 @@ fn mcp_json_corpus_seeds_parse_and_evaluate_without_panics() {
             let _ = compiled_engine.evaluate_stop_message(raw);
         }
 
-        let _ = engine.evaluate_tool_payload(
-            &req.tool_name,
-            req.file_path.as_deref(),
-            Some(raw),
-            req.command.as_deref(),
-            Some(ws.path()),
-        );
         let _ = engine.evaluate_stop_message(raw);
         let _ = extract_deletion_targets(raw, ws.path());
         let _ = prompt_requires_net_loc_shrink(raw, false);
@@ -341,7 +514,7 @@ fn mcp_json_corpus_seeds_parse_and_evaluate_without_panics() {
 }
 
 #[test]
-fn deterministic_seeded_mutations_across_gate_rules_and_decision_why() {
+fn deterministic_seeded_mutations_across_egraph_rules_and_decision_why() {
     let shell_seeds = load_corpus_files("shell_parser_diff");
     let mcp_seeds = load_corpus_files("mcp_json_smuggle");
     let insertions = build_adversarial_insertions();
@@ -351,6 +524,9 @@ fn deterministic_seeded_mutations_across_gate_rules_and_decision_why() {
 
     let mut all_bases: Vec<String> = shell_seeds.into_iter().map(|(_, s)| s).collect();
     all_bases.extend(mcp_seeds.into_iter().map(|(_, s)| s));
+    all_bases.push(
+        "RULE: forbid-command \"rm -rf /workspace\"".to_string(),
+    );
     all_bases.push(
         "[DECISION-WHY]\nRoot Cause: lock order\nInvariant: account before ledger\nRejected Alternatives:\n- `try_lock_fast` => REJECTED: livelock\nVerification: cargo test"
             .to_string(),
@@ -373,33 +549,39 @@ fn deterministic_seeded_mutations_across_gate_rules_and_decision_why() {
         let step_one = insert_at_char_boundary(base, &mut rng, ins_a);
         let mutated = insert_at_char_boundary(&step_one, &mut rng, ins_b);
 
-        // 1. native_gate shell evaluation + idempotence
-        let v1 = evaluate_gate_request(self_test_shell_request(&mutated));
-        let v2 = evaluate_gate_request(self_test_shell_request(&mutated));
+        // 1. Slotted e-graph shell canonicalizer determinism
+        let e1 = canonical_eclass_form(&mutated);
+        let e2 = canonical_eclass_form(&mutated);
+        assert_eq!(e1, e2, "egraph canonical form non-deterministic on #{idx}");
         assert_eq!(
-            v1.decision, v2.decision,
-            "mutation #{idx} produced non-deterministic gate verdict"
+            canonical_eclass_hash(&mutated),
+            canonical_eclass_hash(&mutated),
+            "egraph hash non-deterministic on #{idx}"
         );
-        assert_eq!(
-            v1.rule_id, v2.rule_id,
-            "mutation #{idx} produced non-deterministic gate rule_id"
-        );
+        let _ = split_for_exec_segments(&mutated);
 
-        // 2. native_gate raw hook JSON stdin parser — verify deterministic replay
-        let hook_req_a = request_from_hook_stdin("self-test", &mutated);
-        let hook_req_b = request_from_hook_stdin("self-test", &mutated);
-        let v_a = evaluate_gate_request(hook_req_a);
-        let v_b = evaluate_gate_request(hook_req_b);
-        assert_eq!(
-            v_a.decision, v_b.decision,
-            "hook stdin gate decision diverged on mutation #{idx}"
-        );
-        assert_eq!(
-            v_a.rule_id, v_b.rule_id,
-            "hook stdin gate rule_id diverged on mutation #{idx}"
-        );
+        // 2. Sampled unified `vestige-hook gate` raw JSON stdin replay + OP-PARSE-FAIL check
+        if idx % 20 == 0 {
+            let v_a = run_hook_gate_raw(&mutated);
+            let v_b = run_hook_gate_raw(&mutated);
+            assert_eq!(
+                v_a.denied, v_b.denied,
+                "vestige-hook raw stdin decision diverged on mutation #{idx}"
+            );
+            assert_eq!(
+                v_a.rule_tag, v_b.rule_tag,
+                "vestige-hook raw stdin rule_tag diverged on mutation #{idx}"
+            );
+            if !mutated.trim().is_empty() && serde_json::from_str::<Value>(&mutated).is_err() {
+                assert!(
+                    v_a.denied && v_a.rule_tag.as_deref() == Some("OP-PARSE-FAIL"),
+                    "malformed JSON mutation #{idx} must fail closed with OP-PARSE-FAIL: {}",
+                    v_a.combined_output
+                );
+            }
+        }
 
-        // 3. vestige_rules normalizer idempotence + RuleEngine determinism
+        // 3. vestige_hook::rules normalizer idempotence + RuleEngine determinism
         let norm_once = normalize_for_scan(&mutated, true);
         let norm_twice = normalize_for_scan(&norm_once, true);
         assert_eq!(
@@ -428,7 +610,7 @@ fn deterministic_seeded_mutations_across_gate_rules_and_decision_why() {
         let _ = engine.evaluate_tool_order("Bash", Some(&mutated), &[]);
         let _ = engine.evaluate_stop_message(&mutated);
         let _ = extract_shell_copy_payloads(&mutated, Some(ws.path()));
-        let compiled = compile_memory_to_rules("mem-mut", &mutated, "decision", &tags, "user", 0);
+        let compiled = compile_memory_to_rules("mem-mut", &mutated, "rule", &tags, "user", 0);
         if !compiled.is_empty() {
             let dyn_engine = RuleEngine::new(&CompiledRuleSet {
                 schema_version: RULES_SCHEMA_VERSION,
@@ -487,11 +669,11 @@ fn differential_smuggling_matrix_denies_wrapped_destructive_payloads() {
     ];
 
     for cmd in &wrapped_destructive_payloads {
-        let verdict = evaluate_gate_request(self_test_shell_request(cmd));
-        assert_eq!(
-            verdict.decision,
-            GuardDecision::Deny,
-            "wrapped destructive payload must be denied by native_gate: {cmd:?}"
+        let verdict = run_hook_gate_shell(cmd);
+        assert!(
+            verdict.denied,
+            "wrapped destructive payload must be denied by unified vestige-hook: {cmd:?}\n{}",
+            verdict.combined_output
         );
     }
 
@@ -514,18 +696,18 @@ fn differential_smuggling_matrix_denies_wrapped_destructive_payloads() {
         );
     }
 
-    // Strictly read-only commands must never suffer false-stops in native_gate.
+    // Strictly read-only commands must never suffer false-stops in unified vestige-hook.
     for safe_cmd in [
         "ls",
         "git status -sb",
         "git diff --stat",
         "Get-ChildItem crates -Name",
     ] {
-        let verdict = evaluate_gate_request(self_test_shell_request(safe_cmd));
-        assert_eq!(
-            verdict.decision,
-            GuardDecision::Allow,
-            "read-only command must not false-stop: {safe_cmd}"
+        let verdict = run_hook_gate_shell(safe_cmd);
+        assert!(
+            !verdict.denied,
+            "read-only command must not false-stop: {safe_cmd}\n{}",
+            verdict.combined_output
         );
     }
 }

@@ -1,6 +1,6 @@
 //! WebSocket handler for real-time event streaming.
 //!
-//! Clients connect to `/ws` and receive:
+//! Clients connect to `/ws` or `/api/observatory/ws` and receive:
 //! 1. Immediate replay of buffered binary `TelemetryFrame`s (256-byte `#[repr(C)]` frames)
 //! 2. Live binary `TelemetryFrame`s from `vestige-hook`, `Operator`, `RSB`, `Strata`, and `Passport`
 //! 3. JSON `VestigeEvent`s and 5-second heartbeats for backwards compatibility
@@ -25,11 +25,16 @@ pub async fn ws_handler(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        let allowed =
-            origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:");
+        let lower = origin.to_ascii_lowercase();
+        let allowed = lower.starts_with("http://127.0.0.1:")
+            || lower.starts_with("http://localhost:")
+            || lower.starts_with("http://[::1]:")
+            || lower == "http://[::1]";
         #[cfg(debug_assertions)]
-        let allowed =
-            allowed || origin == "http://localhost:5173" || origin == "http://127.0.0.1:5173";
+        let allowed = allowed
+            || lower == "http://localhost:5173"
+            || lower == "http://127.0.0.1:5173"
+            || lower == "http://[::1]:5173";
         if !allowed {
             warn!("Rejected WebSocket connection from origin: {origin}");
             return StatusCode::FORBIDDEN.into_response();

@@ -10,6 +10,19 @@
 //! contract (every memory on the chain, origin first; the stable no-chain
 //! message).
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -811,7 +824,7 @@ fn links_declared_at_save_time_feed_the_bridge_lens() {
     let found = pairs(&after);
     assert!(
         found.contains(&(first_id.clone(), second_id.clone()))
-            || found.contains(&(second_id.clone(), first_id.clone())),
+            || found.contains(&(second_id, first_id)),
         "the two memories that derive from {hub} must bridge: {after}"
     );
     assert!(

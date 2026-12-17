@@ -149,7 +149,6 @@ pub fn is_vocative_address_to(body: &str, queried_sp: &BTreeSet<String>) -> bool
     if head.is_empty() {
         return false;
     }
-    // hardcode-scan: closed-class (vocative interjection greetings)
     let starts_greeting = matches!(
         head[0].as_str(),
         "hey" | "hi" | "hello" | "oh" | "well" | "so" | "dear" | "wow" | "aww" | "yeah"
@@ -171,7 +170,7 @@ pub(in crate::retrieval) fn apply_stage08_owen_shapley_attr_seat(
     plan: &QueryPlan,
     q_text: &str,
     t_exact_mask: &[u64],
-    t_scene: &[f32],
+    t_scene: crate::retrieval::rank::context::Q16Scores<'_>,
     final_turn_indices: &mut Vec<usize>,
 ) {
     if final_turn_indices.len() < 2 {
@@ -258,7 +257,7 @@ pub(in crate::retrieval) fn apply_stage08_owen_shapley_attr_seat(
     }
 
     let owen = compute_owen_values_q16(&players, &facet_ic_q16);
-    let head_scene = t_scene.get(head_ti).copied().unwrap_or(0.0);
+    let head_scene = t_scene.at_u64(head_ti);
     let head_owen = owen[0];
 
     // Only override Slot 0 when Slot 0 is a wrong-speaker vocative echo or interrogative turn.
@@ -277,8 +276,8 @@ pub(in crate::retrieval) fn apply_stage08_owen_shapley_attr_seat(
         if !queried_sp.contains(&sp_low) || tr.is_question || tr.is_backchannel {
             continue;
         }
-        let sc = t_scene.get(ti).copied().unwrap_or(0.0);
-        if sc >= head_scene * 0.65 && owen[pos] > best_owen {
+        let sc = t_scene.at_u64(ti);
+        if (sc as u128) * 100 >= (head_scene as u128) * 65 && owen[pos] > best_owen {
             best_owen = owen[pos];
             best_pos = Some(pos);
         }

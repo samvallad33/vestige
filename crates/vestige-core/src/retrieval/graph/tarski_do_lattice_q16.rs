@@ -53,7 +53,6 @@ pub fn solve_tarski_lfp_q16(base_q16: &[u64], edges: &[(usize, usize, u64)]) -> 
 /// Detects closed-class anteriority framing asking for an earlier/superseded state.
 fn is_anteriority_query(q_text: &str) -> bool {
     let toks = raw_tokens(q_text);
-    // hardcode-scan: closed-class (temporal anteriority adverbs and adjectives)
     toks.iter().any(|w| {
         matches!(
             w.as_str(),
@@ -69,7 +68,7 @@ pub(in crate::retrieval) fn apply_stage11_tarski_do_lattice_q16(
     ix: &Index,
     plan: &QueryPlan,
     q_text: &str,
-    t_own: &[f32],
+    t_own: crate::retrieval::rank::context::Q16Scores<'_>,
     t_exact_mask: &[u64],
     final_turn_indices: &mut Vec<usize>,
 ) {
@@ -96,20 +95,17 @@ pub(in crate::retrieval) fn apply_stage11_tarski_do_lattice_q16(
 
     // Build chronological node table from top `n` candidates.
     let nodes: Vec<usize> = final_turn_indices[..n].to_vec();
-    let max_own = nodes
-        .iter()
-        .map(|&ti| t_own.get(ti).copied().unwrap_or(0.0))
-        .fold(0.0f32, f32::max);
-    if max_own <= 1e-6 {
+    let max_own = nodes.iter().map(|&ti| t_own.at_u64(ti)).max().unwrap_or(0);
+    if max_own == 0 {
         return;
     }
 
     let mut base_q16 = vec![0u64; n];
     for (i, &ti) in nodes.iter().enumerate() {
-        let norm = (t_own.get(ti).copied().unwrap_or(0.0).max(0.0) / max_own).min(1.0);
-        // Combine own score with subtle rank prior so ties stay deterministic.
+        let norm_q16 = (((t_own.at_u64(ti) as u128) * (Q16_ONE as u128)) / (max_own as u128))
+            .min(Q16_ONE as u128) as u64;
         let rank_prior = ((n - i) as u64).saturating_mul(Q16_ONE / (n as u64 * 8).max(1));
-        base_q16[i] = ((norm * (Q16_ONE as f32)) as u64).saturating_add(rank_prior);
+        base_q16[i] = norm_q16.saturating_add(rank_prior);
     }
 
     let mut edges: Vec<(usize, usize, u64)> = Vec::new();

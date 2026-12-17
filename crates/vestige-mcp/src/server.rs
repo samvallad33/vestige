@@ -346,17 +346,6 @@ fn shown_memory(tool_name: &str, args: Option<&Value>, result: &Value) -> Option
     Some((id.to_string(), reason.chars().take(2000).collect()))
 }
 
-fn dashboard_port() -> u16 {
-    let serving = crate::dashboard::SERVING_PORT.load(Ordering::Relaxed);
-    if serving > 0 {
-        return serving;
-    }
-    std::env::var("VESTIGE_DASHBOARD_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(3927)
-}
-
 pub(crate) fn static_instructions() -> String {
     let mode = std::env::var("VESTIGE_SYSTEM_PROMPT_MODE").unwrap_or_default();
     let mut instructions = if mode.eq_ignore_ascii_case("full") {
@@ -529,7 +518,6 @@ fn with_action(args: Option<Value>, action: &str) -> Option<Value> {
 
 const STRATA_WITHHELD_TOOLS: &[&str] = &["purge", "delete_knowledge"];
 
-// hardcode-scan: protocol (MCP withheld tool/action wire schema names)
 const STRATA_WITHHELD_ACTIONS: &[(&str, &str, Option<&str>)] = &[
     ("memory", "purge", None),
     ("memory", "delete", None),
@@ -1442,7 +1430,7 @@ impl McpServer {
         // Every other tool passes unconditionally through SanitizedArgs.
         let mut operation = operation;
         if let Some(args_val) = operation.arguments.take() {
-            match crate::unicode_firewall::SanitizedArgs::parse(args_val) {
+            match crate::unicode_firewall::SanitizedArgs::parse_for_tool(&operation.name, args_val) {
                 Ok(sanitized) => {
                     operation.arguments = Some(sanitized.into_inner());
                 }
@@ -1673,16 +1661,54 @@ impl McpServer {
                     recompute_tokens(content);
                 }
             }
-            if let Some((id, _)) = shown_memory(&operation_name, operation_args.as_ref(), content)
+            let active_dash_port = crate::dashboard::SERVING_PORT.load(Ordering::Relaxed);
+            if active_dash_port > 0
+                && let Some((id, _)) = shown_memory(&operation_name, operation_args.as_ref(), content)
                 && let Some(object) = content.as_object_mut()
             {
                 object.insert(
                     "dashboard".to_string(),
                     json!({
-                        "url": format!("http://127.0.0.1:{}/dashboard/memory?id={id}", dashboard_port()),
+                        "url": format!("http://127.0.0.1:{active_dash_port}/dashboard/memory?id={id}"),
                         "note": "Every open Vestige dashboard is now inside this memory, showing your reason. Give the user this link if theirs is not open."
                     }),
                 );
+            }
+            if operation_name == "session_start"
+                && operation_args.as_ref().and_then(|a| a.get("memory_hook")).is_none()
+                && content.get("focusing_space").is_none()
+            {
+                let sc = operation_args
+                    .as_ref()
+                    .and_then(|a| a.get("scope"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Ok(inv) = crate::cognitive_kernel::build_focusing_inventory(self.storage.as_ref(), sc, 4)
+                    && let Some(obj) = content.as_object_mut()
+                {
+                    obj.insert(
+                        "focusing_space".to_string(),
+                        json!({
+                            "clear_space_ratio_bps": inv
+                                .pointer("/clearingSpace/clear_space_ratio_bps")
+                                .cloned()
+                                .unwrap_or_else(|| json!(10000)),
+                            "space_saturated": inv
+                                .pointer("/clearingSpace/space_saturated")
+                                .cloned()
+                                .unwrap_or(Value::Bool(false)),
+                            "total_unresolved": inv
+                                .pointer("/clearingSpace/total_unresolved")
+                                .cloned()
+                                .unwrap_or_else(|| json!(0)),
+                            "lead_crux": inv
+                                .pointer("/clearingSpace/lead_crux")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        }),
+                    );
+                }
             }
             self.emit_tool_event(&operation_name, operation_args.as_ref(), content);
             tools::reflex::record_retirement(

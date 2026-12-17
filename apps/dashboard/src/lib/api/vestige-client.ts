@@ -251,10 +251,31 @@ export interface ObservatoryWhyResponse {
 export interface WhyQueryParams {
 	memory_id?: string;
 	stop_digest?: string;
+	receipt_id?: string;
+	decision?: string;
+	uid_lo?: string;
+	uid_hi?: string;
 	session?: string;
 	file?: string;
 	rule?: string;
 	target?: string;
+}
+
+export function isPseudoNonStopRule(rule?: string | null): boolean {
+	if (!rule) return false;
+	const lower = rule.trim().toLowerCase();
+	return (
+		lower === 'allow' ||
+		lower === 'allowed' ||
+		lower === 'pass' ||
+		lower === 'fork' ||
+		lower === 'join' ||
+		lower === 'exit' ||
+		lower.startsWith('exit ') ||
+		lower.startsWith('exit+') ||
+		lower.startsWith('exit:') ||
+		lower.startsWith('exit=')
+	);
 }
 
 export interface LocalWhyFallbackContext {
@@ -834,11 +855,15 @@ function normalizeServerWhyPayload(
 	raw: Record<string, unknown>,
 	ctx: LocalWhyFallbackContext
 ): ObservatoryWhyResponse {
+	const hintVerdict = ctx.eventHint?.verdict;
+	const isMemoryHint = hintVerdict === 'RECALLED' || hintVerdict === 'SAVED';
+	const isAllowHint = hintVerdict === 'ALLOWED';
 	const rawKind = asStr(raw.focusKind ?? raw.focus_kind, 'memory').toLowerCase();
-	const focusKind: ObservatoryWhyResponse['focusKind'] =
-		rawKind === 'stop' || rawKind === 'block'
+	const focusKind: ObservatoryWhyResponse['focusKind'] = isMemoryHint
+		? 'memory'
+		: (rawKind === 'stop' || rawKind === 'block') && !isAllowHint
 			? 'stop'
-			: rawKind === 'allow' || rawKind === 'pass'
+			: rawKind === 'allow' || rawKind === 'pass' || (isAllowHint && (rawKind === 'stop' || rawKind === 'block'))
 				? 'allow'
 				: rawKind === 'rule'
 					? 'rule'
@@ -1113,13 +1138,20 @@ function synthesizeClientWhyFallback(
 	const affectedFileSet = new Set<string>();
 	const dependentMap = new Map<string, DependentMemorySummary>();
 
-	const matchedStop =
-		(params.stop_digest
-			? ctx.stops.find((s) => s.digest === params.stop_digest)
-			: undefined) ??
-		(params.rule
-			? ctx.stops.find((s) => (s.rule || s.commitment) === params.rule)
-			: undefined);
+	const effectiveRuleParam =
+		params.rule && !isPseudoNonStopRule(params.rule) ? params.rule : undefined;
+	const allowStopLookup =
+		ctx.eventHint?.verdict !== 'ALLOWED' &&
+		ctx.eventHint?.verdict !== 'RECALLED' &&
+		ctx.eventHint?.verdict !== 'SAVED';
+	const matchedStop = allowStopLookup
+		? ((params.stop_digest
+				? ctx.stops.find((s) => s.digest === params.stop_digest)
+				: undefined) ??
+			(effectiveRuleParam
+				? ctx.stops.find((s) => (s.rule || s.commitment) === effectiveRuleParam)
+				: undefined))
+		: undefined;
 
 	const primaryNode = params.memory_id ? (nodeById.get(params.memory_id) ?? null) : null;
 	if (primaryNode) {
@@ -1257,8 +1289,9 @@ function synthesizeClientWhyFallback(
 		}
 	}
 
-	const ruleId =
-		hint?.ruleId || matchedStop?.rule || matchedStop?.commitment || params.rule || '';
+	const rawRuleCandidate =
+		hint?.ruleId || matchedStop?.rule || matchedStop?.commitment || effectiveRuleParam || '';
+	const ruleId = isPseudoNonStopRule(rawRuleCandidate) ? '' : rawRuleCandidate;
 	const owaspAsi = hint?.owaspAsi || matchedStop?.owasp_asi || '';
 	const detailText =
 		matchedStop?.detail ||
@@ -1374,15 +1407,17 @@ function synthesizeClientWhyFallback(
 		: [];
 
 	const focusKind: ObservatoryWhyResponse['focusKind'] =
-		verdict?.decision === 'STOPPED'
-			? 'stop'
-			: verdict?.decision === 'ALLOWED'
-				? 'allow'
-				: params.rule
-					? 'rule'
-					: params.file
-						? 'file'
-						: 'memory';
+		hint?.verdict === 'RECALLED' || hint?.verdict === 'SAVED'
+			? 'memory'
+			: verdict?.decision === 'STOPPED'
+				? 'stop'
+				: verdict?.decision === 'ALLOWED'
+					? 'allow'
+					: effectiveRuleParam
+						? 'rule'
+						: params.file
+							? 'file'
+							: 'memory';
 
 	return {
 		focusKind,

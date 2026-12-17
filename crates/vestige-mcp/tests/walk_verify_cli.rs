@@ -9,6 +9,40 @@
 //! `vestige prove` and `vestige prove --check`. The flow re-invokes the
 //! binary through `git bisect run`, so it can only be tested against the
 //! real `vestige`.
+#![allow(
+    clippy::pedantic,
+    clippy::redundant_clone,
+    clippy::nonminimal_bool,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::unused_async,
+    clippy::unused_self,
+    clippy::used_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::map_unwrap_or,
+    clippy::redundant_closure,
+    clippy::manual_assert,
+    clippy::unnecessary_debug_formatting,
+    clippy::unreadable_literal,
+    clippy::needless_continue,
+    clippy::overly_complex_bool_expr,
+    dead_code,
+    reason = "integration test suite style allowances"
+)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -1687,9 +1721,7 @@ out=$(sh calc.sh 2 3); echo "2+3=$out"; test "$out" = 5"#,
         .args(["-0", pid_trimmed])
         .output()
         .expect("spawn kill");
-    let is_zombie = std::fs::read_to_string(format!("/proc/{pid_trimmed}/status"))
-        .ok()
-        .is_some_and(|st| {
+    let is_zombie = std::fs::read_to_string(format!("/proc/{pid_trimmed}/status")).is_ok_and(|st| {
             st.lines()
                 .any(|l| l.starts_with("State:") && l.contains('Z'))
         });
@@ -2452,7 +2484,7 @@ fn walk_verify_prove_handles_a_root_commit_as_the_first_bad_commit() {
     git(&bare.repo, NOW, &["tag", "bad"]);
 
     let (ran, report_path) =
-        bare.prove(r#"if [ -e poison.txt ]; then echo poisoned; exit 1; fi; echo clean"#);
+        bare.prove(r"if [ -e poison.txt ]; then echo poisoned; exit 1; fi; echo clean");
     assert!(ran.ok, "{}", ran.text());
     let report = read_json(&report_path);
     assert_eq!(report["first_bad_commit"], root.as_str(), "{}", ran.text());

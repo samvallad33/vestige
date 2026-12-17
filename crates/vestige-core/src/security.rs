@@ -6,6 +6,14 @@ use std::fmt;
 pub const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum distinct findings kept per [`SecretKind`].
 pub const MAX_FINDINGS_PER_KIND: usize = 64;
+/// Minimum Shannon entropy (bits/byte) required on token-bounded and labeled secrets.
+pub const MIN_TOKEN_SECRET_ENTROPY: f64 = 3.8;
+/// Minimum Shannon entropy (bits/byte) required on PEM base64 private key payloads.
+pub const MIN_PEM_BODY_ENTROPY: f64 = 4.0;
+/// Minimum base64 payload characters required between PEM header and footer.
+pub const MIN_PEM_BASE64_CHARS: usize = 64;
+/// Maximum same-line byte distance allowed between a secret label and `=` or `:`.
+pub const MAX_LABEL_ASSIGN_GAP_BYTES: usize = 8;
 
 /// Controls whether a caller deliberately permits a detected credential to be stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,6 +44,7 @@ impl fmt::Display for SecretConfidence {
 pub enum SecretKind {
     GoogleApiKey,
     GitHubToken,
+    GitLabToken,
     AwsAccessKeyId,
     SlackToken,
     PemPrivateKey,
@@ -51,6 +60,7 @@ impl SecretKind {
         match self {
             Self::GoogleApiKey => "Google API key",
             Self::GitHubToken => "GitHub token",
+            Self::GitLabToken => "GitLab token",
             Self::AwsAccessKeyId => "AWS access key ID",
             Self::SlackToken => "Slack token",
             Self::PemPrivateKey => "PEM private key",
@@ -124,6 +134,10 @@ pub fn scan_secrets(content: &str) -> Vec<SecretFinding> {
         SecretKind::GitHubToken,
         exact_prefixed_runs(content, "github_pat_", 82, is_alphanumeric_or_underscore),
     );
+    add_blocking(
+        SecretKind::GitLabToken,
+        bounded_range_prefixed_runs(content, "glpat-", 20, 64, is_urlsafe_key_char),
+    );
     for prefix in ["AKIA", "ASIA", "ABIA", "ACCA", "A3T"] {
         add_blocking(
             SecretKind::AwsAccessKeyId,
@@ -185,6 +199,120 @@ fn push_finding(
     }
 }
 
+fn is_ident_boundary_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+fn is_base64_payload_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+}
+
+/// Rejects matches embedded inside a larger (`>= 40` byte) contiguous base64 blob
+/// (e.g. `...+AKIA5F7G9H2J4K6L8M3N/xyz...`).
+fn is_embedded_in_base64_blob(bytes: &[u8], start: usize, end: usize) -> bool {
+    let left_b64 = start
+        .checked_sub(1)
+        .and_then(|idx| bytes.get(idx))
+        .is_some_and(|&b| matches!(b, b'+' | b'/'));
+    let right_b64 = bytes
+        .get(end)
+        .is_some_and(|&b| matches!(b, b'+' | b'/' | b'='));
+    if !left_b64 && !right_b64 {
+        return false;
+    }
+    // Preserve `://` URI authority boundaries if any.
+    if left_b64
+        && start >= 3
+        && bytes.get(start - 3..start) == Some(b"://")
+        && !right_b64
+    {
+        return false;
+    }
+    let mut b_start = start;
+    while b_start > 0
+        && bytes
+            .get(b_start - 1)
+            .is_some_and(|&b| is_base64_payload_char(b))
+    {
+        b_start -= 1;
+    }
+    let mut b_end = end;
+    while bytes
+        .get(b_end)
+        .is_some_and(|&b| is_base64_payload_char(b))
+    {
+        b_end += 1;
+    }
+    b_end.saturating_sub(b_start) >= 40
+}
+
+fn has_token_boundaries(bytes: &[u8], start: usize, end: usize) -> bool {
+    let left_ok = start
+        .checked_sub(1)
+        .and_then(|idx| bytes.get(idx))
+        .is_none_or(|&b| !is_ident_boundary_char(b));
+    let right_ok = bytes
+        .get(end)
+        .is_none_or(|&b| !is_ident_boundary_char(b));
+    left_ok && right_ok && !is_embedded_in_base64_blob(bytes, start, end)
+}
+
+fn has_repeated_run(s: &str, min_run: usize) -> bool {
+    let mut prev = 0u8;
+    let mut run = 0usize;
+    for b in s.bytes() {
+        let low = b.to_ascii_lowercase();
+        if low == prev {
+            run += 1;
+            if run >= min_run {
+                return true;
+            }
+        } else {
+            prev = low;
+            run = 1;
+        }
+    }
+    false
+}
+
+fn is_placeholder_secret(full: &str, suffix: &str) -> bool {
+    let low = full.to_ascii_lowercase();
+    let suf_low = suffix.to_ascii_lowercase();
+    for marker in [
+        "example",
+        "placeholder",
+        "changeme",
+        "dummy",
+        "sample",
+        "replace_me",
+        "replaceme",
+        "your_key",
+        "your-key",
+        "your_token",
+        "your-token",
+        "your_secret",
+        "your-secret",
+        "test_key",
+        "test-key",
+        "00000",
+        "11111",
+        "xxxxx",
+        "aaaaa",
+        "12345",
+        "abcdef",
+        "12341234",
+    ] {
+        if low.contains(marker) || suf_low.contains(marker) {
+            return true;
+        }
+    }
+    has_repeated_run(suffix, 5)
+}
+
+fn passes_token_secret_quality(full: &str, suffix: &str) -> bool {
+    !is_placeholder_secret(full, suffix) && shannon_entropy(full) >= MIN_TOKEN_SECRET_ENTROPY
+}
+
 fn exact_prefixed_runs<'a>(
     content: &'a str,
     prefix: &str,
@@ -195,18 +323,45 @@ fn exact_prefixed_runs<'a>(
     content
         .match_indices(prefix)
         .filter_map(|(start, _)| {
-            let end = start + prefix.len() + suffix_len;
-            (end <= bytes.len()
-                && start
-                    .checked_sub(1)
-                    .and_then(|idx| bytes.get(idx))
-                    .is_none_or(|&b| !allowed(b))
-                && bytes
-                    .get(start + prefix.len()..end)
-                    .is_some_and(|slice| slice.iter().all(|&byte| allowed(byte)))
-                && bytes.get(end).is_none_or(|&b| !allowed(b)))
-            .then(|| content.get(start..end))
-            .flatten()
+            let body_start = start + prefix.len();
+            let end = body_start + suffix_len;
+            if end > bytes.len() || !has_token_boundaries(bytes, start, end) {
+                return None;
+            }
+            let suffix = content.get(body_start..end)?;
+            if !suffix.bytes().all(allowed) {
+                return None;
+            }
+            let full = content.get(start..end)?;
+            passes_token_secret_quality(full, suffix).then_some(full)
+        })
+        .collect()
+}
+
+fn bounded_range_prefixed_runs<'a>(
+    content: &'a str,
+    prefix: &str,
+    min_len: usize,
+    max_len: usize,
+    allowed: fn(u8) -> bool,
+) -> Vec<&'a str> {
+    let bytes = content.as_bytes();
+    content
+        .match_indices(prefix)
+        .filter_map(|(start, _)| {
+            let body = start + prefix.len();
+            let mut end = body;
+            while bytes.get(end).is_some_and(|&b| allowed(b)) {
+                end += 1;
+            }
+            if !has_token_boundaries(bytes, start, end) {
+                return None;
+            }
+            let suffix = content.get(body..end)?;
+            let full = content.get(start..end)?;
+            ((min_len..=max_len).contains(&suffix.len())
+                && passes_token_secret_quality(full, suffix))
+            .then_some(full)
         })
         .collect()
 }
@@ -221,22 +376,20 @@ fn min_prefixed_runs<'a>(
     content
         .match_indices(prefix)
         .filter_map(|(start, _)| {
-            if start
-                .checked_sub(1)
-                .and_then(|idx| bytes.get(idx))
-                .is_some_and(|&b| is_urlsafe_key_char(b))
-            {
-                return None;
-            }
             let body = start + prefix.len();
             let mut end = body;
             while bytes.get(end).is_some_and(|&b| allowed(b)) {
                 end += 1;
             }
+            if !has_token_boundaries(bytes, start, end) {
+                return None;
+            }
             let run = content.get(body..end)?;
-            (run.len() >= min_len && has_mixed_classes(run))
-                .then(|| content.get(start..end))
-                .flatten()
+            let full = content.get(start..end)?;
+            (run.len() >= min_len
+                && has_mixed_classes(run)
+                && passes_token_secret_quality(full, run))
+            .then_some(full)
         })
         .collect()
 }
@@ -265,6 +418,10 @@ fn is_secret_value_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'~' | b'.' | b'_' | b'-')
 }
 
+fn is_labelled_unquoted_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'~' | b'.' | b'_' | b'-' | b'+' | b'/' | b'=')
+}
+
 fn slack_token_runs(content: &str) -> Vec<&str> {
     let bytes = content.as_bytes();
     let mut values = Vec::new();
@@ -277,10 +434,6 @@ fn slack_token_runs(content: &str) -> Vec<&str> {
                 .get(3)
                 .is_some_and(|b| matches!(b, b'b' | b'p' | b'a' | b'r' | b's'))
             || rest.get(4) != Some(&b'-')
-            || start
-                .checked_sub(1)
-                .and_then(|idx| bytes.get(idx))
-                .is_some_and(|&b| is_slack_token_char(b))
         {
             continue;
         }
@@ -288,9 +441,13 @@ fn slack_token_runs(content: &str) -> Vec<&str> {
         while bytes.get(end).is_some_and(|&b| is_slack_token_char(b)) {
             end += 1;
         }
+        if !has_token_boundaries(bytes, start, end) {
+            continue;
+        }
         let Some(value) = content.get(start..end) else {
             continue;
         };
+        let suffix = content.get(start + 5..end).unwrap_or("");
         let mut segs = value.split('-');
         let _prefix = segs.next();
         let s1 = segs.next().unwrap_or("");
@@ -300,11 +457,35 @@ fn slack_token_runs(content: &str) -> Vec<&str> {
             && s2.len() >= 6
             && s2.bytes().all(|b| b.is_ascii_digit())
             && segs.any(|seg| seg.len() >= 16 && seg.bytes().all(is_alphanumeric));
-        if structured && bytes.get(end).is_none_or(|&b| !is_slack_token_char(b)) {
+        if structured && passes_token_secret_quality(value, suffix) {
             values.push(value);
         }
     }
     values
+}
+
+fn extract_pem_base64_body(body: &str) -> Option<String> {
+    let mut payload = String::with_capacity(body.len());
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // RFC 1421 encrypted PEM envelope headers (`Proc-Type:`, `DEK-Info:`).
+        if line.contains(':') {
+            continue;
+        }
+        for ch in line.chars() {
+            if ch.is_ascii_whitespace() {
+                continue;
+            }
+            if !is_base64_payload_char(ch as u8) {
+                return None;
+            }
+            payload.push(ch);
+        }
+    }
+    Some(payload)
 }
 
 fn pem_private_key_runs(content: &str) -> Vec<&str> {
@@ -329,18 +510,48 @@ fn pem_private_key_runs(content: &str) -> Vec<&str> {
         ),
     ] {
         for (start, _) in content.match_indices(header) {
-            let Some(tail) = content.get(start + header.len()..) else {
+            let body_start = start + header.len();
+            let Some(tail) = content.get(body_start..) else {
                 continue;
             };
-            let end = tail.find(footer).map_or(start + header.len(), |offset| {
-                start + header.len() + offset + footer.len()
-            });
+            let Some(offset) = tail.find(footer) else {
+                // Bare header string literal without a matching footer must NEVER match.
+                continue;
+            };
+            let Some(raw_body) = tail.get(..offset) else {
+                continue;
+            };
+            let Some(b64_body) = extract_pem_base64_body(raw_body) else {
+                continue;
+            };
+            if b64_body.len() < MIN_PEM_BASE64_CHARS
+                || is_placeholder_secret(&b64_body, &b64_body)
+                || shannon_entropy(&b64_body) < MIN_PEM_BODY_ENTROPY
+            {
+                continue;
+            }
+            let end = body_start + offset + footer.len();
             if let Some(pem) = content.get(start..end) {
                 values.push(pem);
             }
         }
     }
     values
+}
+
+fn looks_like_version_or_artifact_id(value: &str) -> bool {
+    // Reject semver / build-metadata / package version strings (e.g. `1.2.3-rc1+build...Q~...`).
+    let dot_count = value.bytes().filter(|&b| b == b'.').count();
+    if dot_count >= 2 {
+        return true;
+    }
+    let low = value.to_ascii_lowercase();
+    low.starts_with("v0.")
+        || low.starts_with("v1.")
+        || low.starts_with("v2.")
+        || low.contains(".release")
+        || low.contains("-SNAPSHOT")
+        || low.contains("-snapshot")
 }
 
 fn azure_client_secret_runs(content: &str) -> Vec<&str> {
@@ -357,28 +568,68 @@ fn azure_client_secret_runs(content: &str) -> Vec<&str> {
             || !marker_start
                 .checked_sub(1)
                 .and_then(|idx| bytes.get(idx))
-                .is_some_and(u8::is_ascii_digit)
+                .is_some_and(|b| matches!(b, b'7' | b'8'))
         {
-            continue;
+            // Azure AD v2 client secrets carry `<3-char-id><7|8>Q~<34-char-random>` (40 chars total;
+            // legacy 37..=40 variants still end in `<digit>Q~` with high-entropy mixed-class body).
+            if !marker_start
+                .checked_sub(1)
+                .and_then(|idx| bytes.get(idx))
+                .is_some_and(u8::is_ascii_digit)
+            {
+                continue;
+            }
         }
         let mut end = marker_start + 2;
         while bytes.get(end).is_some_and(|&b| is_secret_value_char(b)) {
             end += 1;
         }
+        let left_ok = start
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_none_or(|&b| !is_secret_value_char(b) && !is_ident_boundary_char(b));
+        let right_ok = bytes
+            .get(end)
+            .is_none_or(|&b| !is_secret_value_char(b) && !is_ident_boundary_char(b));
+        if !left_ok || !right_ok || is_embedded_in_base64_blob(bytes, start, end) {
+            continue;
+        }
         let Some(value) = content.get(start..end) else {
             continue;
         };
+        let suffix = content.get(marker_start + 2..end).unwrap_or("");
         if (37..=40).contains(&value.len())
-            && start
-                .checked_sub(1)
-                .and_then(|idx| bytes.get(idx))
-                .is_none_or(|&b| !is_secret_value_char(b))
-            && bytes.get(end).is_none_or(|&b| !is_secret_value_char(b))
+            && !looks_like_version_or_artifact_id(value)
+            && has_mixed_classes(suffix)
+            && passes_token_secret_quality(value, suffix)
         {
             values.push(value);
         }
     }
     values
+}
+
+fn looks_like_path_or_code_ident(value: &str) -> bool {
+    let low = value.to_ascii_lowercase();
+    if low.starts_with('$')
+        || low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("./")
+        || low.starts_with("../")
+        || low.contains("::")
+    {
+        return true;
+    }
+    for ext in [
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".java", ".c", ".cc", ".cpp", ".h",
+        ".hpp", ".md", ".json", ".toml", ".yaml", ".yml", ".txt", ".lock", ".html", ".css",
+        ".svelte", ".sql", ".sh", ".cjs", ".mjs",
+    ] {
+        if low.ends_with(ext) {
+            return true;
+        }
+    }
+    false
 }
 
 fn scan_labelled_secret_values(content: &str, findings: &mut Vec<SecretFinding>) {
@@ -392,52 +643,139 @@ fn scan_labelled_secret_values(content: &str, findings: &mut Vec<SecretFinding>)
         b"access_token",
         b"accesstoken",
         b"access token",
+        b"auth_token",
+        b"private_key",
         b"password",
+        b"passwd",
+        b"secret",
+        b"token",
     ];
-    let bytes = content.as_bytes();
-    if bytes.len() < 38 {
-        return;
-    }
-    for label in LABELS {
-        let n = label.len();
-        let Some(&first_lo) = label.first() else {
-            continue;
-        };
-        if bytes.len() < n {
+
+    for line in content.lines() {
+        let bytes = line.as_bytes();
+        if bytes.len() < 24 {
             continue;
         }
-        let first_hi = first_lo.to_ascii_uppercase();
-        let mut offset = 0;
-        while let Some(window) = bytes.get(offset..offset + n) {
-            if window
-                .first()
-                .is_some_and(|&b| b == first_lo || b == first_hi)
-                && window.eq_ignore_ascii_case(label)
-            {
+        for label in LABELS {
+            let n = label.len();
+            let Some(&first_lo) = label.first() else {
+                continue;
+            };
+            if bytes.len() <= n {
+                continue;
+            }
+            let first_hi = first_lo.to_ascii_uppercase();
+            let mut offset = 0usize;
+            while let Some(window) = bytes.get(offset..offset + n) {
+                let matched_label = window
+                    .first()
+                    .is_some_and(|&b| b == first_lo || b == first_hi)
+                    && window.eq_ignore_ascii_case(label);
+                if !matched_label {
+                    offset += 1;
+                    continue;
+                }
+
                 let label_end = offset + n;
-                let mut start = label_end;
-                while bytes.get(start).is_some_and(|&b| !is_secret_value_char(b)) {
-                    start += 1;
+                let left_boundary_ok = offset
+                    .checked_sub(1)
+                    .and_then(|idx| bytes.get(idx))
+                    .is_none_or(|&b| !is_ident_boundary_char(b));
+                let right_boundary_ok = bytes
+                    .get(label_end)
+                    .is_none_or(|&b| !is_ident_boundary_char(b));
+                if !left_boundary_ok || !right_boundary_ok {
+                    offset = label_end;
+                    continue;
                 }
-                let mut end = start;
-                while bytes.get(end).is_some_and(|&b| is_secret_value_char(b)) {
-                    end += 1;
+
+                // Require `=` or `:` on the SAME line within `MAX_LABEL_ASSIGN_GAP_BYTES` (8 bytes)
+                // of `label_end`, allowing only spaces, tabs, or closing quotes in between.
+                let gap_limit = (label_end + MAX_LABEL_ASSIGN_GAP_BYTES).min(bytes.len());
+                let mut sep_pos: Option<usize> = None;
+                let mut cursor = label_end;
+                while cursor < gap_limit {
+                    let Some(&b) = bytes.get(cursor) else {
+                        break;
+                    };
+                    if matches!(b, b'=' | b':') {
+                        // Ignore Rust/C++ `::` path separator (`token::verify`) or `==` equality comparison.
+                        let next_b = bytes.get(cursor + 1).copied();
+                        if (b == b':' && next_b == Some(b':'))
+                            || (b == b'=' && matches!(next_b, Some(b'=' | b'>')))
+                        {
+                            break;
+                        }
+                        sep_pos = Some(cursor);
+                        break;
+                    }
+                    if !matches!(b, b' ' | b'\t' | b'"' | b'\'') {
+                        break;
+                    }
+                    cursor += 1;
                 }
-                if let Some(value) = content.get(start..end)
-                    && value.len() >= 32
-                    && has_mixed_classes(value)
-                    && shannon_entropy(value) >= 3.5
+
+                let Some(assign_idx) = sep_pos else {
+                    offset = label_end;
+                    continue;
+                };
+
+                let mut val_start = assign_idx + 1;
+                while bytes
+                    .get(val_start)
+                    .is_some_and(|&b| matches!(b, b' ' | b'\t'))
                 {
-                    push_finding(
-                        findings,
-                        SecretKind::HighEntropyCandidate,
-                        SecretConfidence::Review,
-                        value,
-                    );
+                    val_start += 1;
                 }
+
+                let candidate_opt = if let Some(&quote) = bytes
+                    .get(val_start)
+                    .filter(|&&b| matches!(b, b'"' | b'\''))
+                {
+                    let inner_start = val_start + 1;
+                    let mut inner_end = inner_start;
+                    while let Some(&b) = bytes.get(inner_end) {
+                        if b == b'\\' {
+                            inner_end = (inner_end + 2).min(bytes.len());
+                            continue;
+                        }
+                        if b == quote {
+                            break;
+                        }
+                        inner_end += 1;
+                    }
+                    (bytes.get(inner_end) == Some(&quote))
+                        .then(|| line.get(inner_start..inner_end))
+                        .flatten()
+                } else {
+                    let mut end = val_start;
+                    while bytes
+                        .get(end)
+                        .is_some_and(|&b| is_labelled_unquoted_char(b))
+                    {
+                        end += 1;
+                    }
+                    line.get(val_start..end)
+                };
+
+                if let Some(raw_val) = candidate_opt {
+                    let value = raw_val.trim();
+                    if (20..=512).contains(&value.len())
+                        && !value.chars().any(char::is_whitespace)
+                        && !looks_like_path_or_code_ident(value)
+                        && has_mixed_classes(value)
+                        && passes_token_secret_quality(value, value)
+                    {
+                        push_finding(
+                            findings,
+                            SecretKind::HighEntropyCandidate,
+                            SecretConfidence::Review,
+                            value,
+                        );
+                    }
+                }
+
                 offset = label_end;
-            } else {
-                offset += 1;
             }
         }
     }
@@ -453,7 +791,11 @@ fn has_mixed_classes(value: &str) -> bool {
     lower && upper && digit
 }
 
-fn shannon_entropy(value: &str) -> f64 {
+/// Empirical Shannon byte-entropy (bits per byte) of `value`.
+pub fn shannon_entropy(value: &str) -> f64 {
+    if value.is_empty() {
+        return 0.0;
+    }
     let mut counts = [0usize; 256];
     for byte in value.bytes() {
         if let Some(slot) = counts.get_mut(usize::from(byte)) {

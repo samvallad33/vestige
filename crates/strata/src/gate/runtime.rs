@@ -10,8 +10,8 @@ use crate::gate::inputs::compute_inputs;
 use crate::gate::log::{EventLog, SeqAck};
 use crate::gate::policy::{Policy, gate_verdict};
 use crate::gate::record::{
-    CanaryRecord, EffectRecord, GateError, GateRecord, LessonAlarmRecord, Propose, RecordKind,
-    Verdict,
+    AlertAckRecord, CanaryRecord, EffectRecord, GateError, GateRecord, LessonAlarmRecord, Propose,
+    RecordKind, Verdict,
 };
 
 /// Deterministic gate runtime over an arbitrary [`EventLog`].
@@ -60,7 +60,7 @@ impl<L: EventLog> GateRuntime<L> {
 
     /// Append a PROPOSE. If its context references any planted canary id, the
     /// runtime appends an ALERT per tripped canary (sorted by canary id)
-    /// immediately after; later gates then see `canary_hits > 0` and
+    /// immediately after; later causal descendants then see `canary_hits > 0` and
     /// Allow-verdicts are clamped to Hold ([`crate::gate::policy::gate_verdict`]).
     #[allow(
         clippy::needless_pass_by_value,
@@ -132,10 +132,21 @@ impl<L: EventLog> GateRuntime<L> {
     }
 
     /// Plant a canary. Any later record referencing `canary_id` (via a
-    /// PROPOSE context) trips an ALERT and auto-holds descendants.
+    /// PROPOSE context) trips an ALERT and auto-holds causal descendants.
     pub fn commit_canary(&mut self, canary_id: u64) -> SeqAck {
         let record = CanaryRecord { canary_id };
         self.log.append(RecordKind::Canary, to_vec(&record))
+    }
+
+    /// Acknowledge active canary alerts (`Some(canary_id)` for a single canary,
+    /// or `None` to clear all active canary alerts up to the current log tip).
+    pub fn acknowledge_canary_alerts(&mut self, canary_id: Option<u64>) -> SeqAck {
+        let up_to_seq = self.log.tip().saturating_sub(1);
+        let record = AlertAckRecord {
+            canary_id,
+            up_to_seq,
+        };
+        self.log.append(RecordKind::AlertAck, to_vec(&record))
     }
 
     /// Append a GAP record (sweep results land in the log via this path).

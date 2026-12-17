@@ -3,7 +3,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
-use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
 use crate::retrieval::graph::ghostlink_dgs::{Q16, integer_sqrt, ochiai_divergence_q16};
 use crate::retrieval::graph::supersession::turn_is_superseded;
 use crate::retrieval::seating::at1_scorer_q16::{
@@ -49,7 +48,6 @@ pub(in crate::retrieval) fn wh_slot_type_label(q_text: &str) -> Option<&'static 
 }
 
 /// Closed-class epistemic contradiction / audit query detector (`#853`).
-/// hardcode-scan: closed-class (epistemic contradiction and conflict interrogative markers only).
 pub(in crate::retrieval) fn is_contradiction_or_audit_query(q_text: &str) -> bool {
     let low = q_text.to_ascii_lowercase();
     low.contains("contradict")
@@ -62,7 +60,6 @@ pub(in crate::retrieval) fn is_contradiction_or_audit_query(q_text: &str) -> boo
 }
 
 /// Closed-class negative-polarity query detector (`#853`).
-/// hardcode-scan: closed-class (English negation auxiliaries and adverbs only).
 pub fn query_is_negated(q_text: &str) -> bool {
     let low = q_text.to_ascii_lowercase();
     if low.contains("didn't")
@@ -116,7 +113,7 @@ pub(in crate::retrieval) struct GhostCurrentInput<'a> {
     pub(in crate::retrieval) plan: &'a QueryPlan,
     pub(in crate::retrieval) q: &'a Query,
     pub(in crate::retrieval) eff_it: &'a QueryIntent,
-    pub(in crate::retrieval) t_own: &'a [f32],
+    pub(in crate::retrieval) t_own: crate::retrieval::rank::context::Q16Scores<'a>,
     pub(in crate::retrieval) t_exact_mask: &'a [u64],
     pub(in crate::retrieval) final_turn_indices: &'a [usize],
     pub(in crate::retrieval) q_group_mask: u64,
@@ -135,11 +132,11 @@ pub(in crate::retrieval) struct GhostCurrentStage11Ctx<'a> {
     pub(in crate::retrieval) t_exact_mask: &'a [u64],
     pub(in crate::retrieval) q_group_mask: u64,
     pub(in crate::retrieval) deficit_a: bool,
-    pub(in crate::retrieval) smax: f32,
+    pub(in crate::retrieval) smax_q16: u64,
     pub(in crate::retrieval) k: usize,
     pub(in crate::retrieval) final_turn_indices: &'a mut Vec<usize>,
-    pub(in crate::retrieval) t_scene: &'a mut [f32],
-    pub(in crate::retrieval) bridge_boost: &'a mut [f32],
+    pub(in crate::retrieval) t_scene: crate::retrieval::rank::context::Q16ScoresMut<'a>,
+    pub(in crate::retrieval) bridge_boost: crate::retrieval::rank::context::Q16ScoresMut<'a>,
 }
 
 /// Stage-12 post-AT1 Slot-0 & witness-spine co-seating context.
@@ -151,7 +148,7 @@ pub(in crate::retrieval) struct GhostCurrentSlot0Ctx<'a> {
     pub(in crate::retrieval) pref_on: bool,
     pub(in crate::retrieval) deficit_a: bool,
     pub(in crate::retrieval) res: &'a GhostCurrentResult,
-    pub(in crate::retrieval) t_own: &'a [f32],
+    pub(in crate::retrieval) t_own: crate::retrieval::rank::context::Q16Scores<'a>,
     pub(in crate::retrieval) t_mask: &'a [u64],
     pub(in crate::retrieval) t_exact_mask: &'a [u64],
     pub(in crate::retrieval) q_group_mask: u64,
@@ -398,11 +395,7 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
         return GhostCurrentResult::default();
     }
 
-    let t_own_q16: Vec<u64> = inp
-        .t_own
-        .iter()
-        .map(|&v| ieee754_bits_to_q16(v.to_bits()))
-        .collect();
+    let t_own_q16: Vec<u64> = inp.t_own.to_u64_vec();
     let spec = build_query_at1_spec(inp.ix, inp.plan, inp.q);
     let (deficit_fired, can_override_slot0) =
         evaluate_epistemic_deficit_gate(inp, &spec, &t_own_q16);
@@ -1153,7 +1146,7 @@ pub(in crate::retrieval) fn apply_ghostcurrent_stage11_injection(
         return;
     }
     let max_g = ctx.res.ranked_targets[0].1.max(1);
-    let t_scene_max = ctx.t_scene.iter().copied().fold(0.0f32, f32::max);
+    let t_scene_max = ctx.t_scene.max_u64();
     let head_t_opt = ctx.final_turn_indices.first().copied();
     let head_s_opt = head_t_opt.map(|h0| ctx.ix.turns[h0].session);
     let head_mask = head_t_opt.map_or(0u64, |h0| {
@@ -1173,9 +1166,12 @@ pub(in crate::retrieval) fn apply_ghostcurrent_stage11_injection(
         if pref_guard && !ctx.deficit_a && !has_exact {
             continue;
         }
-        let ratio = (g as f32) / (max_g as f32);
-        if t_scene_max > 0.0 && (ctx.deficit_a || adds_new) {
-            ctx.t_scene[ti] += t_scene_max * 0.14 * ratio;
+        if t_scene_max > 0 && (ctx.deficit_a || adds_new) {
+            let delta_q16 = ((t_scene_max as u128)
+                .saturating_mul(14)
+                .saturating_mul(g as u128)
+                / (100u128 * (max_g as u128))) as u64;
+            ctx.t_scene.add_q16(ti, delta_q16);
         }
         let si = ctx.ix.turns[ti].session;
         sess_best
@@ -1189,8 +1185,8 @@ pub(in crate::retrieval) fn apply_ghostcurrent_stage11_injection(
             })
             .or_insert((g, has_exact, adds_new));
     }
-    if ctx.smax > 0.0 {
-        let bb_cap = if ctx.deficit_a { 0.20 } else { 0.10 };
+    if ctx.smax_q16 > 0 {
+        let bb_cap_pct: u128 = if ctx.deficit_a { 20 } else { 10 };
         for (si, (g, has_exact, adds_new)) in sess_best {
             if Some(si) == head_s_opt || si >= ctx.bridge_boost.len() {
                 continue;
@@ -1201,8 +1197,11 @@ pub(in crate::retrieval) fn apply_ghostcurrent_stage11_injection(
             if !ctx.deficit_a && head_mask != 0 && !adds_new {
                 continue;
             }
-            let ratio = (g as f32) / (max_g as f32);
-            ctx.bridge_boost[si] += ctx.smax * bb_cap * ratio;
+            let delta_q16 = ((ctx.smax_q16 as u128)
+                .saturating_mul(bb_cap_pct)
+                .saturating_mul(g as u128)
+                / (100u128 * (max_g as u128))) as u64;
+            ctx.bridge_boost.add_q16(si, delta_q16);
         }
     }
 
@@ -1319,7 +1318,7 @@ pub(in crate::retrieval) fn apply_ghostcurrent_slot0_promotion(ctx: &mut GhostCu
     let h0_sup = turn_is_superseded(ctx.ix, h0);
     let h0_cov = (ctx.t_exact_mask.get(h0).copied().unwrap_or(0) & ctx.q_group_mask).count_ones();
     let h0_any_mask = (ctx.t_mask.get(h0).copied().unwrap_or(0) & ctx.q_group_mask).count_ones();
-    let h0_own_zero = ctx.t_own.get(h0).copied().unwrap_or(0.0) <= 0.0;
+    let h0_own_zero = ctx.t_own.at_u64(h0) == 0;
     let sp_single = crate::retrieval::lexical::tier_bridge_q16::detect_single_subject_speaker(
         ctx.ix,
         ctx.plan,

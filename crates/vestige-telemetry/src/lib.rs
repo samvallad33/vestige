@@ -324,6 +324,30 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Encode a 32-byte digest or binary ITC clock buffer into 64 lowercase ASCII hex bytes without allocation.
+#[inline]
+#[must_use]
+pub const fn encode_hex_32_ascii(bytes: &[u8; 32]) -> [u8; 64] {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    let mut i = 0;
+    while i < 32 {
+        let b = bytes[i];
+        out[i * 2] = LUT[(b >> 4) as usize];
+        out[i * 2 + 1] = LUT[(b & 0x0f) as usize];
+        i += 1;
+    }
+    out
+}
+
+/// Format a 32-byte binary buffer (such as `PassportLifecyclePayload::itc_pair_bytes`) as a 64-char hex string.
+#[inline]
+#[must_use]
+pub fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    let ascii = encode_hex_32_ascii(bytes);
+    String::from_utf8_lossy(&ascii).into_owned()
+}
+
 /// 24-byte `#[repr(C)]` frame header.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
@@ -678,7 +702,10 @@ impl TelemetryFrame {
                     "seq": self.header.seq,
                     "timestamp_us": self.header.timestamp_us,
                     "lifecycle_kind": p.lifecycle_kind,
-                    "branch_id": p.branch_id
+                    "status_code": p.status_code,
+                    "branch_id": p.branch_id,
+                    "parent_branch_id": p.parent_branch_id,
+                    "itc_hex": encode_hex_32(&p.itc_pair_bytes),
                 })
             }),
             EventKind::EventsDropped => self.as_events_dropped().map(|p| {

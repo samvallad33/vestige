@@ -37,10 +37,10 @@ fn validate_scope(scope: &str) -> Result<(), String> {
         || scope.len() > 128
         || !scope
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-/".contains(&c))
+            .all(|c| c.is_ascii_alphanumeric() || b"._-/:".contains(&c))
     {
         return Err(
-            "scope must contain 1..128 ASCII letters, digits, '.', '_', '-', or '/'".into(),
+            "scope must contain 1..128 ASCII letters, digits, '.', '_', '-', '/', or ':'".into(),
         );
     }
     Ok(())

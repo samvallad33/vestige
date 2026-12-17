@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 use crate::gate::log::{EventLog, hash32};
-use crate::gate::record::{ActionKindCode, GateError, GateEvent, Propose, RecordKind};
+use crate::gate::record::{ActionKindCode, AlertRecord, GateError, GateEvent, Propose, RecordKind};
 
-/// Lessons with retention (ms) below this floor count as forgotten and enter
-/// `GateInputs.forgotten_lessons` (30 days in milliseconds).
-pub const FORGET_FLOOR_MILLI: i64 = 2_592_000_000;
+/// Lessons with milli-retrievability (`0..=1000`, where `700 == 0.70`) below
+/// this floor count as forgotten and enter `GateInputs.forgotten_lessons`.
+pub const FORGET_FLOOR_MILLI: i64 = 700;
 
 /// Blast radius of a proposal, derived from the prefix's context hypergraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -24,7 +24,7 @@ pub struct BlastRadius {
 }
 
 /// The signed gate context. Every field is a pure function of the log prefix
-/// strictly before the PROPOSE.
+/// strictly before the PROPOSE (and the proposal's referenced causal lineage).
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct GateInputs {
     /// blake3(borsh(sorted Vec<u64> of live fact ids)).
@@ -35,25 +35,21 @@ pub struct GateInputs {
     /// (lesson_id, retention_milli) for lessons with retention <
     /// [`FORGET_FLOOR_MILLI`], sorted by lesson_id, latest alarm wins.
     pub forgotten_lessons: Vec<(u64, i64)>,
-    /// Number of ALERT records in the prefix (canary trips).
+    /// Number of unacknowledged canary alerts in the causal lineage of this proposal.
     pub canary_hits: u32,
 }
 
-/// Compute the gate inputs for the PROPOSE at `propose_seq`, strictly over the
-/// prefix `seq < propose_seq`.
-///
-/// Fact model: a WRITE effect creates a live fact (fact id = the effect's
-/// seq); a RETIRE effect moves the ids listed in its proposal's context from
-/// live to retired. Digests are over the sorted id sets — exact, no
-/// similarity.
 /// Incremental O(1)-amortized tracker of prefix gate state for `compute_inputs`,
 /// `sweep`, and `rederive_verdicts`.
 pub(crate) struct PrefixTracker {
     proposes: HashMap<u64, Propose>,
+    propose_contexts: Vec<(u64, Vec<u64>)>,
+    propose_effects: HashMap<u64, Vec<u64>>,
     live: BTreeSet<u64>,
     retired: BTreeSet<u64>,
     lessons: BTreeMap<u64, i64>,
-    canary_hits: u32,
+    planted_canaries: HashSet<u64>,
+    active_alerts: Vec<(u64, AlertRecord)>,
     live_dirty: bool,
     live_digest: [u8; 32],
     retired_dirty: bool,
@@ -67,10 +63,13 @@ impl PrefixTracker {
         let empty_digest = digest_ids(&[]);
         Self {
             proposes: HashMap::new(),
+            propose_contexts: Vec::new(),
+            propose_effects: HashMap::new(),
             live: BTreeSet::new(),
             retired: BTreeSet::new(),
             lessons: BTreeMap::new(),
-            canary_hits: 0,
+            planted_canaries: HashSet::new(),
+            active_alerts: Vec::new(),
             live_dirty: false,
             live_digest: empty_digest,
             retired_dirty: false,
@@ -90,6 +89,7 @@ impl PrefixTracker {
                             self.adj.entry(id).or_default().push(eidx);
                         }
                         self.edges.push(p.context.clone());
+                        self.propose_contexts.push((ev.seq, p.context.clone()));
                     }
                     self.proposes.insert(ev.seq, p);
                 }
@@ -98,6 +98,10 @@ impl PrefixTracker {
                 if let Some(effect) = ev.effect()
                     && let Some(propose) = self.proposes.get(&effect.propose_seq)
                 {
+                    self.propose_effects
+                        .entry(effect.propose_seq)
+                        .or_default()
+                        .push(ev.seq);
                     match propose.action_kind {
                         ActionKindCode::WRITE => {
                             if self.live.insert(ev.seq) {
@@ -127,11 +131,68 @@ impl PrefixTracker {
                     }
                 }
             }
-            RecordKind::Alert => {
-                self.canary_hits = self.canary_hits.saturating_add(1);
+            RecordKind::Canary => {
+                if let Some(c) = ev.canary() {
+                    self.planted_canaries.insert(c.canary_id);
+                }
             }
-            RecordKind::Gate | RecordKind::Gap | RecordKind::Canary => {}
+            RecordKind::Alert => {
+                if let Some(alert) = ev.alert() {
+                    self.active_alerts.push((ev.seq, alert));
+                }
+            }
+            RecordKind::AlertAck => {
+                if let Some(ack) = ev.alert_ack() {
+                    self.active_alerts.retain(|(aseq, alert)| {
+                        !(*aseq <= ack.up_to_seq
+                            && ack.canary_id.is_none_or(|cid| cid == alert.canary_id))
+                    });
+                }
+            }
+            RecordKind::Gate | RecordKind::Gap => {}
         }
+    }
+
+    fn lineage_canary_hits(&self, seed_context: &[u64]) -> u32 {
+        if seed_context.is_empty() {
+            return 0;
+        }
+        let mut hits: u32 = 0;
+        let mut direct_canaries: HashSet<u64> = HashSet::new();
+        for &id in seed_context {
+            if self.planted_canaries.contains(&id) && direct_canaries.insert(id) {
+                hits = hits.saturating_add(1);
+            }
+        }
+        if self.active_alerts.is_empty() {
+            return hits;
+        }
+        for (_, alert) in &self.active_alerts {
+            let mut tainted: HashSet<u64> = HashSet::new();
+            tainted.insert(alert.reader_seq);
+            if !direct_canaries.contains(&alert.canary_id) {
+                tainted.insert(alert.canary_id);
+            }
+            if let Some(effs) = self.propose_effects.get(&alert.reader_seq) {
+                for &eff_seq in effs {
+                    tainted.insert(eff_seq);
+                }
+            }
+            for (p_seq, p_ctx) in &self.propose_contexts {
+                if *p_seq >= alert.reader_seq && p_ctx.iter().any(|id| tainted.contains(id)) {
+                    tainted.insert(*p_seq);
+                    if let Some(effs) = self.propose_effects.get(p_seq) {
+                        for &eff_seq in effs {
+                            tainted.insert(eff_seq);
+                        }
+                    }
+                }
+            }
+            if seed_context.iter().any(|id| tainted.contains(id)) {
+                hits = hits.saturating_add(1);
+            }
+        }
+        hits
     }
 
     pub(crate) fn snapshot_inputs(&mut self, seed_context: &[u64]) -> GateInputs {
@@ -146,6 +207,7 @@ impl PrefixTracker {
             self.retired_dirty = false;
         }
         let (closure_size, tiers) = closure_over(&self.edges, &self.adj, seed_context);
+        let canary_hits = self.lineage_canary_hits(seed_context);
         GateInputs {
             live_facts_digest: self.live_digest,
             retired_facts_digest: self.retired_digest,
@@ -154,11 +216,13 @@ impl PrefixTracker {
                 tiers,
             },
             forgotten_lessons: self.lessons.iter().map(|(&k, &v)| (k, v)).collect(),
-            canary_hits: self.canary_hits,
+            canary_hits,
         }
     }
 }
 
+/// Compute the gate inputs for the PROPOSE at `propose_seq`, strictly over the
+/// prefix `seq < propose_seq`.
 pub fn compute_inputs(log: &dyn EventLog, propose_seq: u64) -> Result<GateInputs, GateError> {
     let propose_ev = log
         .event_at(propose_seq)

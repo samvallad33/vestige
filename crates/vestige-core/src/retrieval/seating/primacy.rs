@@ -3,14 +3,12 @@
 use crate::retrieval::*;
 
 /// Closed-class same-session state revision detector: Returns true when the later user turn (`field == 0`) explicitly revises an earlier statement in the same session (via closed-class correction/update markers or a conflicting numeric value), so primacy/given-new never rolls current state backward.
-// hardcode-scan: closed-class (discourse revision, cancellation, and state-update markers)
 fn has_same_session_state_revision(ix: &Index, earlier: usize, later: usize) -> bool {
     let lt = &ix.turns[later];
     if lt.field != 0 {
         return false;
     }
     let low = lt.body_for_headers.to_ascii_lowercase();
-    // hardcode-scan: closed-class (discourse revision, cancellation, and state-update markers)
     let has_rev_cue = has_closed_phrase_1(&low);
     if has_rev_cue {
         return true;
@@ -121,11 +119,9 @@ pub(in crate::retrieval) fn given_new_with_plan(
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "actually", "instead", "changed", "switched", "updated", "anymore", "canceled", "replaced",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "no longer",
         "cancelled",

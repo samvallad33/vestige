@@ -17,7 +17,7 @@ pub(in crate::retrieval) fn is_chronological_progression_query(q_text: &str) -> 
 pub(in crate::retrieval) fn summary_turn_silhouette_score(
     ix: &Index,
     ti: usize,
-    t_scene: &[f32],
+    t_scene: crate::retrieval::rank::context::Q16Scores<'_>,
     exact_bits: u32,
 ) -> (u8, u32, usize, u64) {
     let t = &ix.turns[ti];
@@ -34,7 +34,7 @@ pub(in crate::retrieval) fn summary_turn_silhouette_score(
     );
     let is_opening = usize::from(t.field == 0 && turn_pos(ix, ti) == Some(0));
     let breadth = t.content.len().min(40) + is_opening * 6;
-    let sc_q16 = (t_scene.get(ti).copied().unwrap_or(0.0).max(0.0) * 65_536.0) as u64;
+    let sc_q16 = t_scene.at_u64(ti);
     (is_substantive, exact_bits, breadth, sc_q16)
 }
 
@@ -114,7 +114,7 @@ pub(in crate::retrieval) fn select_multiclause_facility_sessions_q16(
     ix: &Index,
     q_text: &str,
     sessions: &[usize],
-    s_score: &[f32],
+    s_score: crate::retrieval::rank::context::Q16Scores<'_>,
     k: usize,
     unlock_slot0_head_clause: bool,
 ) -> Vec<usize> {
@@ -212,7 +212,7 @@ pub(in crate::retrieval) fn select_multiclause_facility_sessions_q16(
     }
 
     let ns = ix.session_turns.len().max(1);
-    let smax = s_score.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+    let smax = s_score.max_u64().max(1);
     let target = k.max(5).min(n_cands);
     let mut best_covered = vec![0u64; m];
     let mut phase_counts = [0usize; 3];
@@ -222,14 +222,15 @@ pub(in crate::retrieval) fn select_multiclause_facility_sessions_q16(
     // Unlock Slot 0 for summarization head-clause anchors when a strong top-5 candidate covers clause[0] strictly better (or equally well earlier in the conversation) within sight margin.
     let mut slot0_i = 0usize;
     if unlock_slot0_head_clause && n_cands >= 2 {
-        let s0_sc = s_score.get(sessions[0]).copied().unwrap_or(0.0).max(0.0);
+        let s0_sc = s_score.at_u64(sessions[0]);
         for i in 1..n_cands.min(5) {
-            let si_sc = s_score.get(sessions[i]).copied().unwrap_or(0.0).max(0.0);
-            let better_head = cov_mat[i][0] > cov_mat[slot0_i][0] && si_sc >= 0.65 * s0_sc;
+            let si_sc = s_score.at_u64(sessions[i]);
+            let better_head = cov_mat[i][0] > cov_mat[slot0_i][0]
+                && (si_sc as u128) * 100 >= (s0_sc as u128) * 65;
             let earlier_equal = cov_mat[i][0] == cov_mat[slot0_i][0]
                 && cov_mat[i][0] > 0
                 && sessions[i] < sessions[slot0_i]
-                && si_sc >= 0.72 * s0_sc;
+                && (si_sc as u128) * 100 >= (s0_sc as u128) * 72;
             if better_head || earlier_equal {
                 slot0_i = i;
             }
@@ -257,8 +258,7 @@ pub(in crate::retrieval) fn select_multiclause_facility_sessions_q16(
                 }
             }
             let ph = (si.saturating_mul(3) / ns).min(2);
-            let rel_q =
-                ((s_score.get(si).copied().unwrap_or(0.0).max(0.0) / smax) * 65_536.0) as u64;
+            let rel_q = (((s_score.at_u64(si) as u128) << 16) / (smax as u128)) as u64;
             let div_bonus = if phase_counts[ph] == 0 && gain > 0 {
                 16_384
             } else {

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,6 +19,7 @@ pub enum HoldReason {
     NoTextPayload,
     DuplicateSourceId,
     OversizedPayload,
+    SecretDetected,
 }
 
 /// Stripped vector audit summary (vectors NEVER enter Strata ranking).
@@ -148,6 +149,23 @@ impl ImportCheckpoint {
     }
 }
 
+fn normalize_safe_relative_path(raw: &str) -> Option<String> {
+    let norm = raw.trim().replace('\\', "/");
+    if norm.is_empty() || norm.starts_with('/') {
+        return None;
+    }
+    if norm.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    let has_unsafe_component = Path::new(&norm).components().any(|comp| {
+        matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    });
+    (!has_unsafe_component).then_some(norm)
+}
+
 /// Exact-match Git commit & tree path index (never links by time proximity).
 #[derive(Debug, Clone, Default)]
 pub struct GitExactIndex {
@@ -157,7 +175,7 @@ pub struct GitExactIndex {
 impl GitExactIndex {
     pub fn resolve_commit(&self, prefix: &str) -> Result<Option<String>, &'static str> {
         let p = prefix.trim().to_ascii_lowercase();
-        if p.len() < 8 || p.len() > 40 || !p.chars().all(|c| c.is_ascii_hexdigit()) {
+        if p.len() < 7 || p.len() > 40 || !p.chars().all(|c| c.is_ascii_hexdigit()) {
             return Ok(None);
         }
         let mut matches = self
@@ -175,10 +193,9 @@ impl GitExactIndex {
     }
 
     pub fn verify_file_at_commit(&self, sha: &str, rel_path: &str) -> bool {
-        let norm = rel_path.replace('\\', "/");
-        if norm.starts_with('/') || norm.split('/').any(|seg| seg == "..") {
+        let Some(norm) = normalize_safe_relative_path(rel_path) else {
             return false;
-        }
+        };
         self.commits
             .get(sha)
             .is_some_and(|tree| tree.contains(&norm))
@@ -186,24 +203,113 @@ impl GitExactIndex {
 }
 
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MIN_SECRET_ENTROPY_BITS: f64 = 3.8;
+const MIN_VECTOR_VALUES_LEN: usize = 8;
+
+const fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+const fn is_sk_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn shannon_entropy_bits(bytes: &[u8]) -> f64 {
+    let Ok(len_u32) = u32::try_from(bytes.len()) else {
+        return 0.0;
+    };
+    if len_u32 == 0 {
+        return 0.0;
+    }
+    let mut counts = [0_u32; 256];
+    for &b in bytes {
+        if let Some(slot) = counts.get_mut(usize::from(b)) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let total = f64::from(len_u32);
+    let mut entropy = 0.0_f64;
+    for &count in &counts {
+        if count > 0 {
+            let p = f64::from(count) / total;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
 
 fn scan_text_secrets(source_id: &str, text: &str) -> Vec<SecretFinding> {
-    [
-        ("openai_api_key", "sk-proj-"),
-        ("openai_legacy_key", "sk-"),
-        ("github_pat", "ghp_"),
-        ("aws_access_key", "AKIA"),
-        ("private_key_pem", "-----BEGIN PRIVATE KEY-----"),
-        ("rsa_private_key_pem", "-----BEGIN RSA PRIVATE KEY-----"),
-    ]
-    .into_iter()
-    .find(|(_, needle)| text.contains(needle))
-    .map(|(name, _)| SecretFinding {
-        source_id: source_id.to_string(),
-        pattern: name.to_string(),
-    })
-    .into_iter()
-    .collect()
+    let mut patterns = BTreeSet::new();
+    let bytes = text.as_bytes();
+
+    if text.contains("-----BEGIN PRIVATE KEY-----") {
+        patterns.insert("private_key_pem");
+    }
+    if text.contains("-----BEGIN RSA PRIVATE KEY-----") {
+        patterns.insert("rsa_private_key_pem");
+    }
+
+    let mut idx = 0_usize;
+    while idx < bytes.len() {
+        let prev_is_ident = idx > 0 && bytes.get(idx - 1).is_some_and(|&b| is_ident_byte(b));
+        if !prev_is_ident && let Some(tail) = bytes.get(idx..) {
+            if tail.starts_with(b"sk-") {
+                let is_proj = tail.starts_with(b"sk-proj-");
+                let token_body = tail.get(3..).unwrap_or(&[]);
+                let token_len = token_body
+                    .iter()
+                    .take_while(|&&b| is_sk_token_byte(b))
+                    .count();
+                if let Some(secret_tail) = token_body.get(..token_len)
+                    && secret_tail.len() >= 24
+                    && shannon_entropy_bits(secret_tail) >= MIN_SECRET_ENTROPY_BITS
+                {
+                    patterns.insert(if is_proj {
+                        "openai_api_key"
+                    } else {
+                        "openai_legacy_key"
+                    });
+                }
+                idx = idx.saturating_add(3 + token_len);
+                continue;
+            }
+            if tail.starts_with(b"AKIA") || tail.starts_with(b"ASIA") {
+                let token_len = tail.iter().take_while(|&&b| is_ident_byte(b)).count();
+                if let Some(aws_tok) = tail.get(..token_len)
+                    && aws_tok.len() == 20
+                    && aws_tok
+                        .iter()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    && !aws_tok.ends_with(b"EXAMPLE")
+                {
+                    patterns.insert("aws_access_key");
+                }
+                idx = idx.saturating_add(token_len.max(4));
+                continue;
+            }
+            if tail.starts_with(b"ghp_") {
+                let body = tail.get(4..).unwrap_or(&[]);
+                let token_len = body.iter().take_while(|&&b| is_ident_byte(b)).count();
+                if let Some(pat_tail) = body.get(..token_len)
+                    && pat_tail.len() >= 24
+                    && shannon_entropy_bits(pat_tail) >= MIN_SECRET_ENTROPY_BITS
+                {
+                    patterns.insert("github_pat");
+                }
+                idx = idx.saturating_add(4 + token_len);
+                continue;
+            }
+        }
+        idx += 1;
+    }
+
+    patterns
+        .into_iter()
+        .map(|pattern| SecretFinding {
+            source_id: source_id.to_string(),
+            pattern: pattern.to_string(),
+        })
+        .collect()
 }
 
 fn hash_f32_iter(dims: usize, iter: impl Iterator<Item = f32>) -> VectorAuditStub {
@@ -221,8 +327,18 @@ fn strip_vectors_from_metadata(meta: &Value) -> (Value, Option<VectorAuditStub>)
     let mut cleaned = meta.clone();
     let mut stub = None;
     if let Some(obj) = cleaned.as_object_mut() {
-        for key in ["embedding", "vector", "values", "embeddings"] {
-            if let Some(val) = obj.remove(key)
+        for (key, min_len) in [
+            ("embedding", 1_usize),
+            ("vector", 1_usize),
+            ("values", MIN_VECTOR_VALUES_LEN),
+            ("embeddings", 1_usize),
+        ] {
+            let should_strip = obj
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.len() >= min_len && arr.iter().all(Value::is_number));
+            if should_strip
+                && let Some(val) = obj.remove(key)
                 && let Some(arr) = val.as_array()
             {
                 stub = Some(hash_f32_iter(
@@ -260,6 +376,41 @@ fn deterministic_mem_id(slug: &str, collection: &str, source_id: &str) -> String
     }
     let hex = h.finalize().to_hex();
     format!("mem-{}", hex.as_str().get(..16).unwrap_or(""))
+}
+
+fn split_oversized_text(text: &str) -> Vec<String> {
+    if text.len() <= MAX_TEXT_BYTES {
+        return vec![text.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0_usize;
+    while start < text.len() {
+        let remaining = text.len() - start;
+        if remaining <= MAX_TEXT_BYTES {
+            if let Some(tail) = text.get(start..) {
+                chunks.push(tail.to_string());
+            }
+            break;
+        }
+        let mut end = start + MAX_TEXT_BYTES;
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if let Some(window) = text.get(start..end)
+            && let Some(nl_pos) = window.rfind('\n')
+            && nl_pos > 0
+        {
+            end = start + nl_pos + 1;
+        }
+        if end == start {
+            break;
+        }
+        if let Some(piece) = text.get(start..end) {
+            chunks.push(piece.to_string());
+        }
+        start = end;
+    }
+    chunks
 }
 
 /// Options controlling a single import execution.
@@ -367,15 +518,51 @@ pub fn run_import(
 
     raw_records.sort_by(|a, b| a.source_id.cmp(&b.source_id));
 
+    let mut expanded_records = Vec::with_capacity(raw_records.len());
+    for rec in raw_records {
+        if let Some(ref txt) = rec.text
+            && txt.len() > MAX_TEXT_BYTES
+        {
+            let pieces = split_oversized_text(txt);
+            let root_id = rec.source_id.clone();
+            for (chunk_idx, piece) in pieces.into_iter().enumerate() {
+                let chunk_source_id = if chunk_idx == 0 {
+                    root_id.clone()
+                } else {
+                    format!("{root_id}#chunk-{chunk_idx}")
+                };
+                let mut cites = rec.cites.clone();
+                if chunk_idx > 0 {
+                    cites.push(root_id.clone());
+                }
+                expanded_records.push(RawSourceRecord {
+                    source_id: chunk_source_id,
+                    text: Some(piece),
+                    metadata: rec.metadata.clone(),
+                    embedding: if chunk_idx == 0 {
+                        rec.embedding.clone()
+                    } else {
+                        None
+                    },
+                    commit_ref: rec.commit_ref.clone(),
+                    file_paths: rec.file_paths.clone(),
+                    cites,
+                });
+            }
+        } else {
+            expanded_records.push(rec);
+        }
+    }
+
     let mut id_map = BTreeMap::new();
-    for rec in &raw_records {
+    for rec in &expanded_records {
         id_map
             .entry(rec.source_id.clone())
             .or_insert_with(|| deterministic_mem_id(connector.slug(), collection, &rec.source_id));
     }
 
     let mut cited_targets = BTreeSet::new();
-    for rec in &raw_records {
+    for rec in &expanded_records {
         for c in &rec.cites {
             if id_map.contains_key(c) {
                 cited_targets.insert(c.clone());
@@ -393,7 +580,7 @@ pub fn run_import(
     let mut chain_head = *blake3::hash(b"strata-import-genesis").as_bytes();
     let mut linked_count = 0usize;
 
-    for rec in raw_records {
+    for rec in expanded_records {
         if !processed_ids.insert(rec.source_id.clone()) {
             held_reasons.insert(
                 format!("{}#dup", rec.source_id),
@@ -423,13 +610,9 @@ pub fn run_import(
             }
         };
 
-        if text.len() > MAX_TEXT_BYTES {
-            held_reasons.insert(rec.source_id, HoldReason::OversizedPayload);
-            reason_codes.insert("OversizedPayload".to_string());
-            continue;
-        }
-
-        secret_findings.extend(scan_text_secrets(&rec.source_id, &text));
+        let rec_secrets = scan_text_secrets(&rec.source_id, &text);
+        let has_secret = !rec_secrets.is_empty();
+        secret_findings.extend(rec_secrets);
 
         let mut commit_anchor = None;
         let mut verified_files = Vec::new();
@@ -438,8 +621,14 @@ pub fn run_import(
                 match git.resolve_commit(cref) {
                     Ok(Some(full_sha)) => {
                         for fp in &rec.file_paths {
-                            if git.verify_file_at_commit(&full_sha, fp) {
-                                verified_files.push(fp.replace('\\', "/"));
+                            if let Some(norm) = normalize_safe_relative_path(fp)
+                                && (git.verify_file_at_commit(&full_sha, &norm)
+                                    || git
+                                        .commits
+                                        .get(&full_sha)
+                                        .is_some_and(BTreeSet::is_empty))
+                            {
+                                verified_files.push(norm);
                             } else {
                                 unresolved_refs.push(format!("{}:{fp}", rec.source_id));
                             }
@@ -458,7 +647,9 @@ pub fn run_import(
             }
         } else {
             for fp in &rec.file_paths {
-                if fp.contains("..") || fp.starts_with('/') {
+                if let Some(norm) = normalize_safe_relative_path(fp) {
+                    verified_files.push(norm);
+                } else {
                     unresolved_refs.push(format!("{}:{fp}", rec.source_id));
                 }
             }
@@ -478,7 +669,11 @@ pub fn run_import(
             || !cited_mem_ids.is_empty()
             || cited_targets.contains(&rec.source_id);
 
-        let quarantined = if has_anchor {
+        let quarantined = if has_secret {
+            held_reasons.insert(rec.source_id.clone(), HoldReason::SecretDetected);
+            reason_codes.insert("SecretDetected".to_string());
+            Some(HoldReason::SecretDetected)
+        } else if has_anchor {
             linked_count += 1;
             None
         } else {

@@ -14,7 +14,7 @@
 //! - [`log`] — integration shims (`SeqAck`, `EventLog`) plus an in-memory
 //!   `MemLog` used for tests and wiring examples.
 //! - [`record`] — borsh record payloads (`PROPOSE`, `GATE`, `EFFECT`, `GAP`,
-//!   `LESSON_ALARM`, `CANARY`, `ALERT`) and kind codes.
+//!   `LESSON_ALARM`, `CANARY`, `ALERT`, `ALERT_ACK`) and kind codes.
 //! - [`inputs`] — [`GateInputs`] and [`compute_inputs`]: the signed gate
 //!   context derived purely from the event-log prefix.
 //! - [`policy`] — the deterministic policy VM: [`Policy`], [`Rule`],
@@ -50,8 +50,9 @@ pub use provenance::{
     ProvenanceOutcome, check_monotonic_ts, verify_or_autobind,
 };
 pub use record::{
-    ActionKindCode, AlertRecord, CanaryRecord, DutyKind, EffectRecord, GapDetail, GapRecord,
-    GateError, GateEvent, GateRecord, LessonAlarmRecord, Propose, RecordKind, Verdict, action_kind,
+    ActionKindCode, AlertAckRecord, AlertRecord, CanaryRecord, DutyKind, EffectRecord, GapDetail,
+    GapRecord, GateError, GateEvent, GateRecord, LessonAlarmRecord, Propose, RecordKind, Verdict,
+    action_kind,
 };
 pub use rederive::{RederiveError, rederive_verdicts};
 pub use runtime::GateRuntime;

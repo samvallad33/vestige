@@ -12,6 +12,13 @@ pub(in crate::retrieval) struct QTerm {
     pub(in crate::retrieval) exact_hit: bool,
 }
 
+impl QTerm {
+    #[inline]
+    pub(in crate::retrieval) fn weight_clamped_q16(&self) -> u64 {
+        (self.weight.clamp(0.05, 4.0) * 65_536.0) as u64
+    }
+}
+
 pub(in crate::retrieval) struct QueryPlan {
     pub(in crate::retrieval) intent: QueryIntent,
     pub(in crate::retrieval) terms: Vec<QTerm>,
@@ -144,7 +151,6 @@ pub(in crate::retrieval) fn detect_question(content: &str, raw_len: usize) -> (b
 }
 
 /// Closed-class interrogatives and auxiliaries. Not a topical vocabulary.
-// hardcode-scan: closed-class (question words)
 pub(in crate::retrieval) const INFO_Q_WORDS: &[&str] = &[
     "who", "whom", "whose", "what", "where", "when", "why", "which", "how", "did", "do", "does",
     "is", "are", "was", "were", "have", "has", "had", "can", "could", "would", "should", "will",

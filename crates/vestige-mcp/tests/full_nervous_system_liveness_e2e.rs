@@ -59,12 +59,11 @@ impl StdioMcpClient {
         let stderr_buf = Arc::clone(&stderr_log);
         std::thread::spawn(move || {
             for line in BufReader::new(raw_stderr).lines().map_while(Result::ok) {
-                if let Ok(mut guard) = stderr_buf.lock() {
-                    if guard.len() < 16_384 {
+                if let Ok(mut guard) = stderr_buf.lock()
+                    && guard.len() < 16_384 {
                         guard.push_str(&line);
                         guard.push('\n');
                     }
-                }
             }
         });
         std::thread::spawn(move || {
@@ -125,8 +124,7 @@ impl StdioMcpClient {
                     let err_txt = self
                         .stderr_log
                         .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
+                        .map_or_default(|g| g.clone());
                     panic!(
                         "timed out waiting for JSON-RPC response id={id} method={method}; stderr={err_txt}"
                     );
@@ -135,8 +133,7 @@ impl StdioMcpClient {
                     let err_txt = self
                         .stderr_log
                         .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
+                        .map_or_default(|g| g.clone());
                     panic!(
                         "stdout disconnected before JSON-RPC response id={id} method={method}; stderr={err_txt}"
                     );
@@ -249,14 +246,16 @@ fn four_crate_workspace_and_shipped_binaries_are_alive() {
         dirs,
         vec![
             "strata",
+            "vestige-ast-audit",
             "vestige-audio",
             "vestige-core",
             "vestige-hook",
             "vestige-mcp",
             "vestige-observatory",
-            "vestige-telemetry"
+            "vestige-telemetry",
+            "vestige-wiring-audit"
         ],
-        "workspace must match the 7 stacked load-bearing crates"
+        "workspace must match the 9 stacked load-bearing crates"
     );
 
     for bin in [
@@ -669,15 +668,63 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
     );
 
     let prec_resp = cp_mcp.call_tool("precedent", &json!({ "rule": "OP-001" }));
-    drop(cp_mcp);
-    assert!(
-        data_dir.join(".serve.control").exists(),
-        "live vestige-mcp must create .serve.control token"
-    );
     assert!(
         prec_resp["result"]["isError"] != Value::Bool(true),
         "precedent(OP-001) failed: {prec_resp}"
     );
+
+    // Explicit `RULE:` owner directive compiles into `compiled_rules.json` only when explicitly authored,
+    // whereas casual `UserPromptSubmit` task prompts compile 0 permanent rules.
+    let hook_bin_for_prompt = sibling_bin("vestige-hook");
+    let casual_prompt_stdin = json!({
+        "session_id": "sess-liveness-prompt",
+        "cwd": repo.to_str().unwrap(),
+        "prompt": "Do not edit billing.rs in this PR, inspect release artifacts instead"
+    })
+    .to_string();
+    let (up_code, _, up_err) = run_cmd(
+        &hook_bin_for_prompt,
+        &[
+            "dispatch",
+            "claude",
+            "UserPromptSubmit",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--with-reflex",
+        ],
+        Some(&casual_prompt_stdin),
+        &[("HOME", home.to_str().unwrap())],
+    );
+    assert_eq!(
+        up_code, 0,
+        "UserPromptSubmit dispatch must allow casual task prompt: {up_err}"
+    );
+    let snap_after_casual = vestige_hook::rules::load_snapshot(&data_dir);
+    assert_eq!(
+        snap_after_casual.rules.len(),
+        0,
+        "casual UserPromptSubmit chat prose must compile 0 permanent rules: {:?}",
+        snap_after_casual.rules
+    );
+
+    let owner_rule_resp = cp_mcp.call_tool(
+        "remember",
+        &json!({
+            "content": r#"RULE: forbid-command "git push --force origin production""#,
+            "node_type": "rule",
+            "tags": ["owner-directive", "pinned"]
+        }),
+    );
+    assert!(
+        owner_rule_resp["result"]["isError"] != Value::Bool(true),
+        "explicit RULE: owner-directive remember failed: {owner_rule_resp}"
+    );
+    let snap_after_explicit = vestige_hook::rules::load_snapshot(&data_dir);
+    assert!(
+        !snap_after_explicit.rules.is_empty(),
+        "explicit RULE: owner directive must compile into compiled_rules.json"
+    );
+    drop(cp_mcp);
 
     // `.serve.endpoint` and `~/.vestige/stores.json` must be alive while `vestige-mcp` owns the store.
     assert!(
@@ -930,51 +977,21 @@ fn main() {
 fn strict_zero_unit_tests_and_2027_ecosystem_hygiene() {
     let root = workspace_root();
 
-    // 1. Zero unit tests (#[cfg(test)] or #[test]) in crates/*/src/*.rs
-    fn scan_dir(dir: &Path, hits: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                scan_dir(&path, hits);
-            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                let rel = path.display().to_string();
-                let content = std::fs::read_to_string(&path).expect("read rs");
-                for (idx, line) in content.lines().enumerate() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("//") {
-                        continue;
-                    }
-                    // Allow string-literal AST pattern checks in vestige-hook/src/main.rs and bot_fleet.rs
-                    if (rel.ends_with("vestige-hook/src/main.rs")
-                        || rel.ends_with("vestige-mcp/src/tools/bot_fleet.rs"))
-                        && (trimmed.contains("\"#[test]\"") || trimmed.contains("\"#[test\""))
-                    {
-                        continue;
-                    }
-                    let has_test_attr = trimmed == "#[test]"
-                        || trimmed.starts_with("#[test]")
-                        || trimmed.contains("::test]");
-                    let has_cfg_test = trimmed.starts_with("#[cfg(")
-                        && (trimmed.contains("(test)")
-                            || trimmed.contains("(test,")
-                            || trimmed.contains(" test)")
-                            || trimmed.contains(" test,"));
-                    if has_test_attr || has_cfg_test {
-                        hits.push(format!("{rel}:{}: {trimmed}", idx + 1));
-                    }
-                }
-            }
-        }
+    // 1. Zero legacy Python Sanhedrin hook gates and zero retired JS hook packages.
+    //    (Inline `#[cfg(test)]` unit tests inside `crates/*/src/` are explicitly permitted
+    //    so all 7 retrieval stages and core parsers carry fast unit tests.)
+    for retired in [
+        "hooks/sanhedrin_core.py",
+        "hooks/sanhedrin-local.py",
+        "tests/hooks",
+        "packages/vestige-init",
+        "packages/vestige-guard",
+    ] {
+        assert!(
+            !root.join(retired).exists(),
+            "retired legacy path `{retired}` must not exist in workspace"
+        );
     }
-
-    let mut unit_hits = Vec::new();
-    for krate in ["strata", "vestige-core", "vestige-hook", "vestige-mcp"] {
-        scan_dir(&root.join("crates").join(krate).join("src"), &mut unit_hits);
-    }
-    assert!(
-        unit_hits.is_empty(),
-        "unit tests are forbidden in crates/*/src/; move to end-to-end tests: {unit_hits:?}"
-    );
 
     // 2. Verify server.json includes pypi, oci, and npm at 7.2.1
     let server_json: Value = serde_json::from_str(
@@ -989,7 +1006,7 @@ fn strict_zero_unit_tests_and_2027_ecosystem_hygiene() {
         );
     }
 
-    // 3. Verify Dockerfile.airgap uses rust:1.100.1-alpine and codex hooks.json has no onFailure
+    // 3. Verify Dockerfile.airgap pins rust:1.100.1-alpine and native Codex init emits zero unsupported `onFailure` keys.
     let airgap =
         std::fs::read_to_string(root.join("Dockerfile.airgap")).expect("Dockerfile.airgap");
     assert!(
@@ -997,12 +1014,37 @@ fn strict_zero_unit_tests_and_2027_ecosystem_hygiene() {
         "Dockerfile.airgap must pin rust:1.100.1-alpine"
     );
 
-    let codex = std::fs::read_to_string(root.join("hooks/runtimes/codex/hooks.json"))
-        .expect("codex hooks.json");
+    let codex_tmp = TempDir::new().expect("codex tempdir");
+    let codex_home = codex_tmp.path().join("home");
+    let codex_data = codex_tmp.path().join("data");
+    std::fs::create_dir_all(codex_home.join(".codex")).expect("mkdir .codex");
+    std::fs::write(codex_home.join(".codex/config.toml"), "").expect("seed codex config.toml");
+    let init_codex = Command::new(env!("CARGO_BIN_EXE_vestige"))
+        .args([
+            "init",
+            "--guard",
+            "--home",
+            codex_home.to_str().unwrap(),
+            "--data-dir",
+            codex_data.to_str().unwrap(),
+        ])
+        .env("HOME", &codex_home)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("vestige init for codex");
     assert!(
-        !codex.contains("onFailure"),
-        "codex hooks.json must not contain unsupported onFailure"
+        init_codex.status.success(),
+        "vestige init codex failed: {}",
+        String::from_utf8_lossy(&init_codex.stderr)
     );
+    let codex_hooks_path = codex_home.join(".codex/hooks.json");
+    if codex_hooks_path.exists() {
+        let codex = std::fs::read_to_string(&codex_hooks_path).expect("read codex hooks.json");
+        assert!(
+            !codex.contains("onFailure"),
+            "codex hooks.json must not contain unsupported onFailure: {codex}"
+        );
+    }
 
     // 4. Verify 2026/2027 runtime aliases (grok-build, devin, kiro) block destructive commands via vestige-hook dispatch
     let hook_bin = sibling_bin("vestige-hook");

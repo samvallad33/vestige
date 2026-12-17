@@ -84,7 +84,7 @@ pub(in crate::retrieval) fn apply_stage11_hits_deduction_auth_q16(
     ix: &Index,
     plan: &QueryPlan,
     t_exact_mask: &[u64],
-    t_scene: &[f32],
+    t_scene: crate::retrieval::rank::context::Q16Scores<'_>,
     final_turn_indices: &mut Vec<usize>,
 ) {
     let m = final_turn_indices.len().min(MAX_NODES);
@@ -162,7 +162,7 @@ pub(in crate::retrieval) fn apply_stage11_hits_deduction_auth_q16(
     let delta = |i: usize| -> i64 { (auth[i] as i64).saturating_sub((hub[i] >> 1) as i64) };
 
     let head_delta = delta(0);
-    let head_scene = t_scene.get(nodes[0]).copied().unwrap_or(0.0);
+    let head_scene = t_scene.at_u64(nodes[0]);
 
     // Promote strictly dominant Authority v* (delta >= 0.35 Q16 and >= head_delta + 0.25 Q16)
     // inside Slots 1..5 with solid scene support into Slot 0, and seat its feeding Hub at Slot 1.
@@ -170,10 +170,10 @@ pub(in crate::retrieval) fn apply_stage11_hits_deduction_auth_q16(
     let mut best_d = head_delta.saturating_add((Q16_ONE / 4) as i64);
     for v in 1..m.min(5) {
         let dv = delta(v);
-        let sc = t_scene.get(nodes[v]).copied().unwrap_or(0.0);
+        let sc = t_scene.at_u64(nodes[v]);
         if dv >= ((Q16_ONE * 35) / 100) as i64
             && dv > best_d
-            && sc >= head_scene * 0.72
+            && (sc as u128) * 100 >= (head_scene as u128) * 72
             && anchor_cov[v] >= 1
         {
             best_d = dv;

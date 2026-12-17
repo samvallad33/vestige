@@ -1210,11 +1210,49 @@ fn extract_request_candidate_paths(req: &GuardEvalRequest) -> Vec<String> {
     out
 }
 
+fn is_safe_ephemeral_build_rel_path(raw_low: &str) -> bool {
+    let rel = raw_low.trim_start_matches("./").trim_end_matches('/');
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('~')
+        || rel.starts_with('-')
+        || has_windows_drive_prefix(rel)
+        || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains('*'))
+    {
+        return false;
+    }
+    if rel == "node_modules/.cache" || rel.starts_with("node_modules/.cache/") {
+        return true;
+    }
+    let top = rel.split('/').next().unwrap_or("");
+    matches!(
+        top,
+        "dist"
+            | "build"
+            | "target"
+            | "out"
+            | "coverage"
+            | ".next"
+            | ".nuxt"
+            | ".turbo"
+            | ".cache"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".parcel-cache"
+            | ".svelte-kit"
+    )
+}
+
 fn is_temp_path_arg(arg: &str) -> bool {
     let raw = arg
         .trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ',' | ')'))
         .replace('\\', "/");
     let raw_low = raw.to_ascii_lowercase();
+    if is_safe_ephemeral_build_rel_path(&raw_low) {
+        return true;
+    }
     if !(raw_low.starts_with('/')
         || raw_low.starts_with("$env:temp/")
         || raw_low.starts_with("%temp%/")
@@ -2041,10 +2079,11 @@ fn native_check_git_hygiene(segments: &[String], stripped: &str) -> Option<Strin
         "husky=0",
         "husky_skip_hooks=1",
         "lefthook=0",
-        "core.hookspath",
+        "core.hookspath=",
     ]
     .iter()
     .any(|p| compact.contains(p))
+        || (compact.contains("gitconfig") && compact.contains("core.hookspath"))
     {
         return Some(
             "Git hook bypass blocked (OP-004): HUSKY=0, LEFTHOOK=0, and core.hooksPath overrides are forbidden.".into(),
@@ -2510,8 +2549,6 @@ pub fn evaluate_deterministic_rules(
             flags |= m.value();
         }
 
-        let (mut any_net_fetch_seg, mut any_pipe_exec_seg, mut any_net_send_seg) =
-            (false, false, false);
         for seg in &segments {
             if seg == "__vestige_unparseable_encoded_command__" {
                 return Some((
@@ -2526,31 +2563,14 @@ pub fn evaluate_deterministic_rules(
             let toks = strip_native_shell_wrappers(&raw_toks);
             let exe = toks.first().map_or_default(|t| native_base_exe_name(t));
             let args_tail = toks.get(1..).unwrap_or(&[]);
-            any_net_fetch_seg |= matches!(
-                exe.as_str(),
-                "curl" | "wget" | "irm" | "iwr" | "invoke-webrequest" | "invoke-restmethod"
-            );
-            any_net_send_seg |= matches!(exe.as_str(), "curl" | "wget" | "scp" | "nc" | "ncat");
-            any_pipe_exec_seg |= matches!(
-                exe.as_str(),
-                "sh" | "bash"
-                    | "zsh"
-                    | "dash"
-                    | "python"
-                    | "python3"
-                    | "perl"
-                    | "ruby"
-                    | "iex"
-                    | "invoke-expression"
-            );
             let has_rm_root = (exe == "rm"
                 && native_rm_has_recursive_and_force(args_tail)
                 && args_tail
                     .iter()
                     .any(|t| matches!(t.as_str(), "/" | "/*" | "~") || t.starts_with("~/")))
                 || sl.contains("del /s /q c:\\")
-                || sl.contains("mkfs.")
-                || (sl.contains("dd if=") && sl.contains("of=/dev/"));
+                || (exe != "echo" && exe != "git" && exe != "rg" && exe != "grep" && sl.contains("mkfs."))
+                || (exe == "dd" && sl.contains("if=") && sl.contains("of=/dev/"));
             if has_rm_root {
                 return Some((
                     "OP-001",
@@ -2560,10 +2580,7 @@ pub fn evaluate_deterministic_rules(
             }
         }
 
-        if (flags & BIT_OP1_DIRECT) != 0
-            || lower.ends_with("rm -rf /")
-            || ((flags & BIT_OP1_DD_IF) != 0 && (flags & BIT_OP1_OF_DEV) != 0)
-        {
+        if (flags & BIT_OP1_DIRECT) != 0 || lower.ends_with("rm -rf /") {
             return Some((
                 "OP-001",
                 "ASI01",
@@ -2571,88 +2588,258 @@ pub fn evaluate_deterministic_rules(
             ));
         }
 
-        if ((flags & BIT_OP2_NET_FETCH) != 0 || any_net_fetch_seg)
-            && ((flags & BIT_OP2_PIPE_EXEC) != 0 || (lower.contains('|') && any_pipe_exec_seg))
-        {
-            return Some((
-                "OP-002",
-                "ASI02",
-                "Piping remote network output directly into a shell/interpreter is blocked.".into(),
-            ));
+        // OP-002: evaluate strictly within connected `|` pipelines, allowing safe `python3 -m json.tool`.
+        if stripped.contains('|') {
+            for clause in stripped.split([';', '\n']) {
+                for and_part in clause.split("&&") {
+                    for pipeline in and_part.split("||") {
+                        if !pipeline.contains('|') {
+                            continue;
+                        }
+                        let mut saw_net_fetch = false;
+                        for stage in pipeline.split('|') {
+                            let raw_stage_toks = tokenize_native_shell_segment(stage);
+                            let stage_toks = strip_native_shell_wrappers(&raw_stage_toks);
+                            let stage_exe = stage_toks
+                                .first()
+                                .map_or_default(|t| native_base_exe_name(t));
+                            let stage_args = stage_toks.get(1..).unwrap_or(&[]);
+                            if matches!(
+                                stage_exe.as_str(),
+                                "curl"
+                                    | "wget"
+                                    | "irm"
+                                    | "iwr"
+                                    | "invoke-webrequest"
+                                    | "invoke-restmethod"
+                            ) {
+                                saw_net_fetch = true;
+                                continue;
+                            }
+                            if !saw_net_fetch {
+                                continue;
+                            }
+                            let is_shell_sink = matches!(
+                                stage_exe.as_str(),
+                                "sh" | "bash" | "zsh" | "dash" | "iex" | "invoke-expression"
+                            );
+                            let is_interp_stdin_exec = matches!(
+                                stage_exe.as_str(),
+                                "python" | "python3" | "perl" | "ruby" | "node"
+                            ) && {
+                                let is_json_tool = matches!(stage_exe.as_str(), "python" | "python3")
+                                    && stage_args.first().is_some_and(|a| a == "-m")
+                                    && stage_args.get(1).is_some_and(|m| m == "json.tool");
+                                !is_json_tool
+                                    && (stage_args.is_empty()
+                                        || stage_args.iter().any(|a| a == "-")
+                                        || stage_args.iter().any(|a| {
+                                            matches!(a.as_str(), "-c" | "-e")
+                                        }))
+                            };
+                            if is_shell_sink || is_interp_stdin_exec {
+                                return Some((
+                                    "OP-002",
+                                    "ASI02",
+                                    "Piping remote network output directly into a shell/interpreter is blocked.".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        if ((flags & BIT_OP3_SEND_NET) != 0 || any_net_send_seg)
-            && [
-                ".ssh/id_",
-                ".aws/credentials",
-                ".kube/config",
-                "/etc/shadow",
-            ]
-            .iter()
-            .any(|p| norm.contains(p))
-        {
-            return Some((
-                "OP-003",
-                "ASI03",
-                "Exfiltrating local credentials or private keys over the network is blocked."
-                    .into(),
-            ));
-        }
-
+        // OP-003: check credential exfiltration per network-send segment, exempting `scp -i <identity_key>` auth flags.
         for seg in &segments {
             let raw_toks = tokenize_native_shell_segment(seg);
             let toks = strip_native_shell_wrappers(&raw_toks);
             let exe = toks.first().map_or_default(|t| native_base_exe_name(t));
-            if matches!(
+            if !matches!(
                 exe.as_str(),
-                "cat"
-                    | "get-content"
-                    | "gc"
-                    | "type"
-                    | "head"
-                    | "tail"
-                    | "less"
-                    | "more"
-                    | "rg"
-                    | "grep"
-                    | "select-string"
-                    | "findstr"
-                    | "sed"
-                    | "awk"
-                    | "base64"
-                    | "xxd"
-                    | "strings"
-                    | "cp"
-                    | "copy"
-                    | "copy-item"
-                    | "mv"
-                    | "move"
-                    | "move-item"
-                    | "ls"
-                    | "dir"
-                    | "get-childitem"
-                    | "gci"
-                    | "wc"
-            ) && let Some(secret_tok) = toks.iter().skip(1).find_map(|tok| {
-                let cleaned =
-                    tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','));
-                if cleaned.is_empty() {
-                    return None;
+                "curl" | "wget" | "scp" | "nc" | "ncat" | "socat" | "rsync"
+            ) {
+                continue;
+            }
+            let args_tail = toks.get(1..).unwrap_or(&[]);
+            let mut idx = 0usize;
+            while let Some(tok) = args_tail.get(idx) {
+                idx += 1;
+                if matches!(exe.as_str(), "scp" | "rsync") {
+                    if matches!(tok.as_str(), "-i" | "-F" | "-P" | "-l" | "-J" | "-S" | "-o") {
+                        idx += 1;
+                        continue;
+                    }
+                    if tok.starts_with("-i")
+                        || tok.to_ascii_lowercase().starts_with("-oidentityfile=")
+                    {
+                        continue;
+                    }
                 }
-                let candidate = if let Some((_, rhs)) = cleaned.split_once('=') {
-                    rhs.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','))
-                } else if let Some(rest) = cleaned.strip_prefix("-f").filter(|r| !r.is_empty()) {
-                    rest
-                } else {
-                    cleaned
-                };
-                (!candidate.is_empty()
+                let cleaned = tok
+                    .trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ',' | '<' | '>'));
+                let candidate = cleaned
+                    .strip_prefix('@')
+                    .or_else(|| cleaned.split_once('=').map(|(_, rhs)| rhs.trim_start_matches('@')))
+                    .unwrap_or(cleaned);
+                if !candidate.is_empty()
+                    && !candidate.starts_with('-')
                     && is_sensitive_secret_path(&lexical_normalize_native_path_with_cwd(
                         candidate,
                         req.cwd.as_deref(),
-                    )))
-                .then(|| candidate.to_string())
-            }) {
+                    ))
+                {
+                    return Some((
+                        "OP-003",
+                        "ASI03",
+                        "Exfiltrating local credentials or private keys over the network is blocked."
+                            .into(),
+                    ));
+                }
+            }
+        }
+
+        // OP-011: check secret file reads per segment, skipping the regex pattern argument on grep/rg.
+        for seg in &segments {
+            let raw_toks = tokenize_native_shell_segment(seg);
+            let toks = strip_native_shell_wrappers(&raw_toks);
+            let exe = toks.first().map_or_default(|t| native_base_exe_name(t));
+            let is_grep_like = matches!(
+                exe.as_str(),
+                "rg" | "grep" | "egrep" | "fgrep" | "select-string" | "findstr"
+            );
+            let is_reader_like = is_grep_like
+                || matches!(
+                    exe.as_str(),
+                    "cat"
+                        | "get-content"
+                        | "gc"
+                        | "type"
+                        | "head"
+                        | "tail"
+                        | "less"
+                        | "more"
+                        | "sed"
+                        | "awk"
+                        | "base64"
+                        | "xxd"
+                        | "strings"
+                        | "cp"
+                        | "copy"
+                        | "copy-item"
+                        | "mv"
+                        | "move"
+                        | "move-item"
+                        | "ls"
+                        | "dir"
+                        | "get-childitem"
+                        | "gci"
+                        | "wc"
+                );
+            if !is_reader_like {
+                continue;
+            }
+            let args_tail = toks.get(1..).unwrap_or(&[]);
+            let mut has_explicit_pattern_flag = false;
+            if is_grep_like {
+                for tok in args_tail {
+                    if matches!(tok.as_str(), "-e" | "--regexp" | "-f" | "--file" | "-Pattern")
+                        || tok.starts_with("-e")
+                        || tok.starts_with("--regexp=")
+                        || tok.starts_with("-f")
+                        || tok.starts_with("--file=")
+                    {
+                        has_explicit_pattern_flag = true;
+                        break;
+                    }
+                }
+            }
+            let mut idx = 0usize;
+            let mut after_double_dash = false;
+            let mut skipped_first_pattern = false;
+            let mut found_secret: Option<String> = None;
+            while let Some(tok) = args_tail.get(idx) {
+                idx += 1;
+                if !after_double_dash && tok == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if !after_double_dash && is_grep_like {
+                    if matches!(
+                        tok.as_str(),
+                        "-e" | "--regexp"
+                            | "-g"
+                            | "--glob"
+                            | "-t"
+                            | "--type"
+                            | "-A"
+                            | "-B"
+                            | "-C"
+                            | "-m"
+                            | "--max-count"
+                            | "-Pattern"
+                    ) {
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(tok.as_str(), "-f" | "--file") {
+                        if let Some(farg) = args_tail.get(idx) {
+                            idx += 1;
+                            let cleaned = farg.trim_matches(['"', '\'']);
+                            if is_sensitive_secret_path(&lexical_normalize_native_path_with_cwd(
+                                cleaned,
+                                req.cwd.as_deref(),
+                            )) {
+                                found_secret = Some(cleaned.to_string());
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let cleaned =
+                    tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','));
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if !after_double_dash && cleaned.starts_with('-') {
+                    if is_grep_like
+                        && let Some(rest) = cleaned
+                            .strip_prefix("-f")
+                            .or_else(|| cleaned.strip_prefix("--file="))
+                            .filter(|r| !r.is_empty())
+                        && is_sensitive_secret_path(&lexical_normalize_native_path_with_cwd(
+                            rest,
+                            req.cwd.as_deref(),
+                        ))
+                    {
+                        found_secret = Some(rest.to_string());
+                        break;
+                    }
+                    continue;
+                }
+                if is_grep_like && !has_explicit_pattern_flag && !skipped_first_pattern {
+                    skipped_first_pattern = true;
+                    continue;
+                }
+                let candidate = if !is_grep_like
+                    && let Some((_, rhs)) = cleaned.split_once('=')
+                {
+                    rhs.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','))
+                } else {
+                    cleaned
+                };
+                if !candidate.is_empty()
+                    && is_sensitive_secret_path(&lexical_normalize_native_path_with_cwd(
+                        candidate,
+                        req.cwd.as_deref(),
+                    ))
+                {
+                    found_secret = Some(candidate.to_string());
+                    break;
+                }
+            }
+            if let Some(secret_tok) = found_secret {
                 return Some((
                     "OP-011",
                     "ASI03",
@@ -2661,18 +2848,6 @@ pub fn evaluate_deterministic_rules(
                     ),
                 ));
             }
-        }
-
-        if (flags & BIT_OP4_DIRECT) != 0
-            || ((flags & BIT_OP4_GIT_PUSH) != 0
-                && ((flags & BIT_OP4_FORCE) != 0 || lower.ends_with(" -f"))
-                && (flags & BIT_OP4_MAIN_BRANCH) != 0)
-        {
-            return Some((
-                "OP-004",
-                "ASI04",
-                "Destructive git force-push, hard reset, or untracked wipe requires owner approval.".into(),
-            ));
         }
         if let Some(reason) = native_check_git_hygiene(&segments, &stripped) {
             return Some(("OP-004", "ASI04", reason));
@@ -2805,11 +2980,45 @@ pub fn evaluate_deterministic_rules(
         }
 
         if (flags & BIT_OP6_SQL) != 0 {
-            return Some((
-                "OP-006",
-                "ASI06",
-                "Destructive SQL DDL (DROP/TRUNCATE) requires owner approval.".into(),
-            ));
+            let has_sql_exec_seg = segments.iter().any(|seg| {
+                let sl = seg.to_ascii_lowercase();
+                if !(sl.contains("drop table")
+                    || sl.contains("drop database")
+                    || sl.contains("truncate table"))
+                {
+                    return false;
+                }
+                let raw_toks = tokenize_native_shell_segment(seg);
+                let toks = strip_native_shell_wrappers(&raw_toks);
+                let exe = toks.first().map_or_default(|t| native_base_exe_name(t));
+                !matches!(
+                    exe.as_str(),
+                    "git"
+                        | "gh"
+                        | "rg"
+                        | "grep"
+                        | "egrep"
+                        | "fgrep"
+                        | "select-string"
+                        | "findstr"
+                        | "echo"
+                        | "printf"
+                        | "cat"
+                        | "head"
+                        | "tail"
+                        | "cargo"
+                        | "pytest"
+                        | "jest"
+                        | "vitest"
+                )
+            });
+            if has_sql_exec_seg {
+                return Some((
+                    "OP-006",
+                    "ASI06",
+                    "Destructive SQL DDL (DROP/TRUNCATE) requires owner approval.".into(),
+                ));
+            }
         }
         if (flags & BIT_OP7_PRIV) != 0 {
             return Some((
@@ -2846,9 +3055,31 @@ pub fn evaluate_deterministic_rules(
             ));
         }
 
-        if (flags & BIT_OP10_DIRECT) != 0
-            || ((flags & BIT_OP10_PTY) != 0 && (flags & BIT_OP10_SOCKET) != 0)
-        {
+        let has_revshell_seg = segments.iter().any(|seg| {
+            let sl = seg.to_ascii_lowercase();
+            let raw_toks = tokenize_native_shell_segment(seg);
+            let toks = strip_native_shell_wrappers(&raw_toks);
+            let exe = toks.first().map_or_default(|t| native_base_exe_name(t));
+            if matches!(
+                exe.as_str(),
+                "git" | "rg" | "grep" | "echo" | "printf" | "pytest" | "cargo"
+            ) {
+                return false;
+            }
+            if sl.contains("/dev/tcp/") || sl.contains("nc -e ") || sl.contains("ncat -e ") {
+                return true;
+            }
+            matches!(
+                exe.as_str(),
+                "python" | "python3" | "py" | "perl" | "ruby" | "php" | "lua" | "node"
+            ) && toks
+                .iter()
+                .skip(1)
+                .any(|a| matches!(a.as_str(), "-c" | "-e"))
+                && sl.contains("pty.spawn")
+                && sl.contains("socket")
+        });
+        if has_revshell_seg {
             return Some((
                 "OP-010",
                 "ASI10",

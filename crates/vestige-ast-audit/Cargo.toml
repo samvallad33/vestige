@@ -1,0 +1,20 @@
+[package]
+name = "vestige-ast-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "vestige_ast_audit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vestige-ast-audit"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic 7-field Strata provenance receipts, orphan quarantine, and causal chain proofs.
+//! Deterministic 7-field Strata provenance receipts, orphan quarantine, per-actor HLC monotonicity,
+//! and causal chain proofs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
@@ -16,6 +19,11 @@ pub const DOMAIN_MISSING_PROVENANCE_V1: &[u8] = b"strata.missing_provenance.v1\0
 /// Reason stored in every orphan quarantine body.
 pub const ORPHAN_QUARANTINE_REASON: &str =
     "save rejected: no session turn, tool, file, or causal link anchor present";
+/// Default wall-clock skew tolerance (`5,000ms` = 5s) absorbed by the per-actor HLC clock
+/// so multi-tab IDE windows, async tasks, and WSL2/NTP jitter never false-trip `CLOCK_SPOOF_REJECTED`.
+pub const HLC_SKEW_TOLERANCE_MS: u64 = 5_000;
+/// Default LRU capacity for per-session / per-connection actor clock entries.
+pub const HLC_ACTOR_LRU_CAP: usize = 1_024;
 
 const QUARANTINE_MARK: &str = "vestige.provenance.quarantine.v1";
 const RELEASE_MARK: &str = "vestige.provenance.release.v1";
@@ -30,6 +38,180 @@ fn domain_hash(domain: &[u8], parts: &[&[u8]]) -> Hash32 {
         hasher.update(part);
     }
     *hasher.finalize().as_bytes()
+}
+
+/// Monotonic Hybrid Logical Clock (HLC) stamp `(wall_ms, logical)` admitted for a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HlcStamp {
+    pub wall_ms: u64,
+    pub logical: u32,
+}
+
+/// Fail-closed clock spoof rejection emitted only when a single actor/connection jumps
+/// backward beyond [`HLC_SKEW_TOLERANCE_MS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockSpoofRejection {
+    pub actor_key: String,
+    pub attempted_ms: u64,
+    pub max_seen_ms: u64,
+    pub tolerance_ms: u64,
+}
+
+impl fmt::Display for ClockSpoofRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "CLOCK_SPOOF_REJECTED: actor '{}' attempted_ts={} < prev_ts={} (tolerance={}ms)",
+            self.actor_key, self.attempted_ms, self.max_seen_ms, self.tolerance_ms
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActorClockSlot {
+    stamp: HlcStamp,
+    last_access_tick: u64,
+}
+
+/// Per-actor / per-connection bounded-LRU Hybrid Logical Clock verifier.
+#[derive(Debug, Clone)]
+pub struct ActorHlcClockTable {
+    entries: HashMap<String, ActorClockSlot>,
+    access_tick: u64,
+    capacity: usize,
+    skew_tolerance_ms: u64,
+}
+
+impl Default for ActorHlcClockTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActorHlcClockTable {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity_and_skew(HLC_ACTOR_LRU_CAP, HLC_SKEW_TOLERANCE_MS)
+    }
+
+    #[must_use]
+    pub fn with_capacity_and_skew(capacity: usize, skew_tolerance_ms: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            access_tick: 0,
+            capacity: capacity.max(1),
+            skew_tolerance_ms,
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Observe `attempted_ms` for `actor_key`.
+    /// - Advances `(wall_ms, 0)` when `attempted_ms > prev.wall_ms`.
+    /// - Absorbs minor jitter (`attempted_ms + skew_tolerance_ms >= prev.wall_ms`) via HLC
+    ///   `(prev.wall_ms, prev.logical + 1)`.
+    /// - Rejects backward jumps exceeding `skew_tolerance_ms` with `CLOCK_SPOOF_REJECTED`.
+    pub fn observe(
+        &mut self,
+        actor_key: &str,
+        attempted_ms: u64,
+    ) -> Result<HlcStamp, ClockSpoofRejection> {
+        let key = if actor_key.trim().is_empty() {
+            "anonymous"
+        } else {
+            actor_key.trim()
+        };
+        self.access_tick = self.access_tick.saturating_add(1);
+        let tick = self.access_tick;
+
+        if let Some(slot) = self.entries.get_mut(key) {
+            if attempted_ms > slot.stamp.wall_ms {
+                slot.stamp = HlcStamp {
+                    wall_ms: attempted_ms,
+                    logical: 0,
+                };
+                slot.last_access_tick = tick;
+                return Ok(slot.stamp);
+            }
+            if attempted_ms.saturating_add(self.skew_tolerance_ms) >= slot.stamp.wall_ms {
+                slot.stamp.logical = slot.stamp.logical.saturating_add(1);
+                slot.last_access_tick = tick;
+                return Ok(slot.stamp);
+            }
+            return Err(ClockSpoofRejection {
+                actor_key: key.to_string(),
+                attempted_ms,
+                max_seen_ms: slot.stamp.wall_ms,
+                tolerance_ms: self.skew_tolerance_ms,
+            });
+        }
+
+        if self.entries.len() >= self.capacity
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_access_tick)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&lru_key);
+        }
+
+        let stamp = HlcStamp {
+            wall_ms: attempted_ms,
+            logical: 0,
+        };
+        self.entries.insert(
+            key.to_string(),
+            ActorClockSlot {
+                stamp,
+                last_access_tick: tick,
+            },
+        );
+        Ok(stamp)
+    }
+}
+
+/// Process-wide per-connection/session actor HLC clock gate (`1,024` LRU cap, `5,000ms` skew tolerance).
+pub fn verify_actor_hlc_timestamp(
+    actor_key: &str,
+    attempted_ms: u64,
+) -> Result<HlcStamp, ClockSpoofRejection> {
+    static GLOBAL_HLC: OnceLock<Mutex<ActorHlcClockTable>> = OnceLock::new();
+    let table = GLOBAL_HLC.get_or_init(|| Mutex::new(ActorHlcClockTable::new()));
+    let mut guard = table.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.observe(actor_key, attempted_ms)
+}
+
+/// True only for reserved system/authority claims (`vestige:*`, `owner-waiver`, and unverified
+/// `commit-receipt` handles), allowing normal domain tags like `"actor:BillingActor"`,
+/// `"receipt:stripe"`, and `"waiver"`.
+#[must_use]
+pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: bool) -> bool {
+    let low = claim.trim().to_ascii_lowercase();
+    if low.starts_with("vestige:") {
+        return true;
+    }
+    if matches!(
+        low.as_str(),
+        "owner-waiver"
+            | "reflex-witness"
+            | "operator-stop"
+            | "operator-rule"
+            | "owner-directive"
+            | "auto-reflex-directive"
+    ) {
+        return true;
+    }
+    !allow_verified_commit_receipt
+        && matches!(low.as_str(), "commit-receipt" | "commit-receipt-auto")
 }
 
 /// Causal relationship linking a receipt to its predecessor frame.
@@ -158,21 +340,33 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn single_line(value: &str) -> bool {
-    !value.contains('\n') && !value.contains('\r')
+fn collapse_newlines(value: &str) -> String {
+    if !value.contains('\n') && !value.contains('\r') {
+        return value.to_string();
+    }
+    value
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Canonical quarantine body and its corresponding [`MissingProvenanceReceipt`].
+/// Multiline session IDs or summaries have newlines collapsed cleanly into single spaces.
 pub fn quarantine_body(
     session_id: &str,
     summary: &str,
 ) -> Result<(String, MissingProvenanceReceipt), &'static str> {
-    if !single_line(session_id) || !single_line(summary) || summary.is_empty() {
-        return Err("session and summary must be single lines, and summary must not be empty");
+    let clean_session = collapse_newlines(session_id);
+    let clean_summary = collapse_newlines(summary);
+    if clean_summary.trim().is_empty() {
+        return Err("quarantine summary must not be empty");
     }
-    let receipt = MissingProvenanceReceipt::new(session_id, summary, ORPHAN_QUARANTINE_REASON);
+    let receipt =
+        MissingProvenanceReceipt::new(&clean_session, &clean_summary, ORPHAN_QUARANTINE_REASON);
     Ok((
-        format!("{QUARANTINE_MARK}\n{session_id}\n{ORPHAN_QUARANTINE_REASON}\n{summary}"),
+        format!("{QUARANTINE_MARK}\n{clean_session}\n{ORPHAN_QUARANTINE_REASON}\n{clean_summary}"),
         receipt,
     ))
 }
@@ -299,9 +493,10 @@ impl StrataProvenanceReceipt {
         }
     }
 
+    /// Require at least one provenance anchor, permitting turn-0 (`turn_seq == 0`) writes
+    /// whenever `session_id` is non-empty.
     pub fn require_anchor(&self) -> Result<(), MissingProvenanceReceipt> {
-        let has_session = !self.session_id.trim().is_empty()
-            && (self.turn_seq > 0 || self.prompt_hash != [0u8; 32]);
+        let has_session = !self.session_id.trim().is_empty() || self.prompt_hash != [0u8; 32];
         if has_session
             || self.tool_call_digest != [0u8; 32]
             || !self.files.is_empty()
@@ -309,9 +504,10 @@ impl StrataProvenanceReceipt {
         {
             Ok(())
         } else {
+            let clean_summary = collapse_newlines(&self.summary);
             Err(MissingProvenanceReceipt::new(
-                &self.session_id,
-                &self.summary,
+                collapse_newlines(&self.session_id),
+                &clean_summary,
                 ORPHAN_QUARANTINE_REASON,
             ))
         }

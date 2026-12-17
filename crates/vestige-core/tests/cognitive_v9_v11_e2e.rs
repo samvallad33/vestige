@@ -6,6 +6,7 @@ use vestige_core::cognitive::v9_phenomenology::{
 };
 use vestige_core::cognitive::v10_cybernetics::{
     AshbyUltrastableRegulator, BernsteinDofGovernor, DofPhase, EssentialVariables,
+    FROZEN_MAX_FILES_ALLOWED, RELEASED_MAX_FILES_ALLOWED,
 };
 use vestige_core::cognitive::v11_activity::{
     AcceptorVerdict, ActeDeTriomphe, ActionResultAcceptor, DangerCoStimulator, DangerSignals,
@@ -28,6 +29,22 @@ fn v9_phenomenology_protention_withdrawal_grip_and_affordances_enforce_boundarie
         1,
     );
     assert!(!real_green.ruptured);
+
+    // FP-59: `pytest -q` / `cargo test -q` dot output `"......."` and multi-crate output with
+    // one binary/doctest printing `0 passed; 0 failed` alongside 240 passing tests must NEVER rupture!
+    let quiet_dots = env.evaluate(0, 24, b"........................", 1);
+    assert!(!quiet_dots.ruptured, "quiet dot output ruptured: {}", quiet_dots.reason);
+    let mixed_workspace = env.evaluate(
+        0,
+        240,
+        b"test result: ok. 240 passed; 0 failed\nDoc-tests: test result: ok. 0 passed; 0 failed",
+        1,
+    );
+    assert!(
+        !mixed_workspace.ruptured,
+        "workspace doctest 0 passed alongside 240 passed ruptured: {}",
+        mixed_workspace.reason
+    );
 
     assert_eq!(ZuhandenBreakdownRouter::advisory_token_budget(0, 0, 0), 0);
     assert!(ZuhandenBreakdownRouter::advisory_token_budget(1, 0, 0) >= 64);
@@ -63,14 +80,16 @@ fn v9_phenomenology_protention_withdrawal_grip_and_affordances_enforce_boundarie
 fn v10_cybernetics_bernstein_dof_and_ashby_ultrastable_regulate_deterministically() {
     let mut gov = BernsteinDofGovernor::new(3);
     assert_eq!(gov.state_for("mod_a").phase, DofPhase::Frozen);
+    assert_eq!(gov.state_for("mod_a").max_files_allowed, FROZEN_MAX_FILES_ALLOWED);
+    assert!(gov.permits_file_count("mod_a", 4), "paired .h/.cpp + test <= 4 files permitted");
     gov.record_outcome("mod_a", true);
     gov.record_outcome("mod_a", true);
     let released = gov.record_outcome("mod_a", true);
     assert_eq!(released.phase, DofPhase::Released);
-    assert_eq!(released.max_files_allowed, 8);
+    assert_eq!(released.max_files_allowed, RELEASED_MAX_FILES_ALLOWED);
     let snapped = gov.record_outcome("mod_a", false);
     assert_eq!(snapped.phase, DofPhase::Frozen);
-    assert_eq!(snapped.max_files_allowed, 1);
+    assert_eq!(snapped.max_files_allowed, FROZEN_MAX_FILES_ALLOWED);
 
     let mut ashby = AshbyUltrastableRegulator::new();
     let (p0, changed0) = ashby.evaluate(EssentialVariables {
@@ -88,6 +107,15 @@ fn v10_cybernetics_bernstein_dof_and_ashby_ultrastable_regulate_deterministicall
     });
     assert!(changed1);
     assert_eq!(p1.lattice_level, 1);
+
+    // FP-62: V10-02 steps down cleanly on recovery.
+    let (p_rec, stepped_down) = ashby.evaluate(EssentialVariables {
+        gate_thrash_q16: 5_000,
+        handle_entropy_q16: 100_000,
+        turns_to_green_q16: 65_536,
+    });
+    assert!(stepped_down);
+    assert_eq!(p_rec.lattice_level, 0);
 }
 
 #[test]
@@ -119,7 +147,7 @@ fn v11_activity_theory_resume_acceptor_reafference_danger_galperin_and_janet_hol
         AcceptorVerdict::OrientingLock
     );
     assert_eq!(
-        acc.verify_afference(0, 3, b"running 3 tests passed ok delta variance verified"),
+        acc.verify_afference(0, 3, b"..."),
         AcceptorVerdict::Confirmed
     );
 
@@ -137,6 +165,17 @@ fn v11_activity_theory_resume_acceptor_reafference_danger_galperin_and_janet_hol
     assert_eq!(diff.collateral_exafference, vec!["Cargo.lock"]);
 
     assert!(!DangerCoStimulator::evaluate(true, &DangerSignals::default()).revoked);
+    // FP-60: A single open failure (`unclosed_failure_burst == 1`) must NOT block the edit needed to fix it!
+    assert!(
+        !DangerCoStimulator::evaluate(
+            true,
+            &DangerSignals {
+                unclosed_failure_burst: 1,
+                ..DangerSignals::default()
+            }
+        )
+        .revoked
+    );
     assert!(
         DangerCoStimulator::evaluate(
             true,
@@ -182,6 +221,23 @@ fn v11_activity_theory_resume_acceptor_reafference_danger_galperin_and_janet_hol
     });
     assert_eq!(report.highest_decision, CognitiveDecision::Block);
     assert!(report.receipts.len() >= 3);
+
+    // FP-60: Focused single-test run (`executed_tests = 1` vs `expected_min_tests = 200`),
+    // `open_failures = 1`, `target_out_degree = 10` with 0 drift (or `has_walk_proof = true`)
+    // must Allow edits cleanly with 0 deadlock!
+    let focused_fix_edit = evaluate_cognitive_suite(&CognitiveSuiteInput {
+        expected_min_tests: 200,
+        executed_tests: 1,
+        exit_code: 0,
+        stdout: b".".to_vec(),
+        open_failures: 1,
+        drifted_fences: 2,
+        target_out_degree: 10,
+        has_walk_proof: true,
+        signal2_damage_active: false,
+        falsified_streak: 0,
+    });
+    assert_eq!(focused_fix_edit.highest_decision, CognitiveDecision::Allow);
 
     // Audit regression: 10 passed; 0 failed must not false-trigger vacuous "0 passed; 0 failed".
     let env_ten = ProtentionalEnvelope::new(2, 65_536, 1);

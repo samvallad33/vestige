@@ -23,7 +23,6 @@ pub(in crate::retrieval) const fn q16_div(num: i64, den: i64) -> i64 {
 }
 
 /// Closed-class syntactic negation/exclusion scope detector for signed sheaf boundary stalks.
-/// hardcode-scan: closed-class (negation, avoidance, and privative function words only).
 fn closed_negation_parity(tokens: &[String]) -> Vec<i8> {
     let mut signs = vec![1i8; tokens.len()];
     let mut neg_window = 0usize;
@@ -33,7 +32,6 @@ fn closed_negation_parity(tokens: &[String]) -> Vec<i8> {
             signs[i] = -1;
             continue;
         }
-        // hardcode-scan: closed-class (adversative clause boundary conjunctions)
         if matches!(w.as_str(), "but" | "however" | "although" | "yet") {
             neg_window = 0;
             continue;
@@ -529,12 +527,10 @@ pub(in crate::retrieval) fn evaluate_sheaf_mobius_pool_q16(
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "avoid", "avoiding", "avoids", "cannot", "cant", "dont", "except", "neither", "never",
         "no", "none", "not", "shouldnt", "without", "wont",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["excluding"];
     S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }

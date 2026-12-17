@@ -171,13 +171,16 @@ pub(in crate::retrieval) fn named_partner(a: &str, b: &str) -> bool {
 /// Stratified Governing Channel (Satchel SCR 2026; Laird SOAR 2012; Forgy Rete 1982): Ranks active standing imperative policies into `RankResult.standing_rules` without consuming or distorting episodic `sessions` / `turns` slots.
 pub(in crate::retrieval) fn rank_standing_rules(
     ix: &Index,
-    q_text: &str,
+    q: &Query,
     plan: &QueryPlan,
     eff_it: &QueryIntent,
     episodic_user_quote: bool,
     t_mask: &[u64],
     top_k: usize,
 ) -> Vec<RankedItem> {
+    let q_text = q.text.as_str();
+    let q_scope = q.scope();
+    let is_code_q = is_technical_code_query(q_text, q_scope);
     if ix.standing_rules.is_empty() || episodic_user_quote {
         return Vec::new();
     }
@@ -203,33 +206,25 @@ pub(in crate::retrieval) fn rank_standing_rules(
         .collect();
     let q_words: Vec<&str> = q_words_owned.iter().map(String::as_str).collect();
     let mut q_lex_words: DetHashSet<String> = DetHashSet::default();
-    for &qw in &q_words {
-        for (lem, _) in crate::wordnet::full_lexicon_neighbors(qw)
-            .into_iter()
-            .take(24)
-        {
-            q_lex_words.insert(lem.to_string());
-            q_lex_words.insert(stem(lem));
-        }
-        for (lem, _) in crate::roget::conceptual_neighbors(qw, 32) {
-            q_lex_words.insert(lem.to_string());
-            q_lex_words.insert(stem(lem));
-        }
-        for (lem, _) in crate::conceptnet::two_hop_neighbors(qw, 10) {
-            q_lex_words.insert(lem.to_string());
-            q_lex_words.insert(stem(lem));
-        }
-        if ix.turns.len() >= 24 {
-            for cont in crate::wikidata::upward_containers(qw, 1)
+    if !is_code_q {
+        for &qw in &q_words {
+            if crate::wordnet::is_computing_lexicon_term(qw) {
+                continue;
+            }
+            let qw_df = ix
+                .vocab
+                .get(qw)
+                .and_then(|id| ix.t_own_stats.df.get(&id).copied())
+                .unwrap_or(0);
+            if qw_df > 0 {
+                continue;
+            }
+            for (lem, _) in crate::wordnet::full_lexicon_neighbors(qw)
                 .into_iter()
-                .take(4)
+                .take(24)
             {
-                for part in cont.split_ascii_whitespace() {
-                    if part.len() >= 3 && is_content(part) {
-                        q_lex_words.insert(part.to_string());
-                        q_lex_words.insert(stem(part));
-                    }
-                }
+                q_lex_words.insert(lem.to_string());
+                q_lex_words.insert(stem(lem));
             }
         }
     }
@@ -263,6 +258,10 @@ pub(in crate::retrieval) fn rank_standing_rules(
     let mut latest_by_key: DetHashMap<(&str, &[String]), (usize, i32, i32, i64, bool, i32)> =
         DetHashMap::default();
     for (ri, r) in ix.standing_rules.iter().enumerate() {
+        let rule_scope = ix.turns.get(r.turn).map_or("", |t| t.scope.as_str());
+        if (!q_scope.is_empty() || !rule_scope.is_empty()) && rule_scope != q_scope {
+            continue;
+        }
         let mut scope_hits = r
             .scope
             .iter()
@@ -288,7 +287,8 @@ pub(in crate::retrieval) fn rank_standing_rules(
             .filter(|cw| {
                 !morph_word_hit(cw)
                     && (lex_word_hit(cw)
-                        || (ix.turns.len() >= 24
+                        || (!is_code_q
+                            && ix.turns.len() >= 24
                             && q_words.iter().any(|&qw| {
                                 crate::wordnet::heyting_implication_ic_q16(qw, cw) > 0
                                     || crate::wordnet::heyting_implication_ic_q16(cw, qw) > 0
@@ -306,7 +306,6 @@ pub(in crate::retrieval) fn rank_standing_rules(
                 .get(r.turn)
                 .map(|tr| {
                     let body_l = tr.body_for_headers.to_ascii_lowercase();
-                    // hardcode-scan: closed-class (ISO calendar unit words & date placeholders)
                     let mut cnt = 0i32;
                     for u in ["month", "day", "year"] {
                         if body_l.contains(u) {
@@ -364,12 +363,15 @@ pub(in crate::retrieval) fn rank_standing_rules(
             .filter(|id| plan.focal_ids.contains(id))
             .count() as i32;
         let cond_best = cond_exact_hits.max(cond_morph_hits);
+        if is_code_q && !r.condition_words.is_empty() && cond_matched == 0 && cal_unit_hits == 0 {
+            continue;
+        }
         let eff_scope = if !r.condition_words.is_empty()
             && cond_best == 0
             && cond_lex_hits == 0
             && action_morph_hits == 0
         {
-            scope_hits.min(1)
+            0
         } else {
             scope_hits.min(3)
         };
@@ -387,9 +389,12 @@ pub(in crate::retrieval) fn rank_standing_rules(
             + 2 * eff_scope
             + asst_hits.min(2);
         let fires = if r.has_explicit_scope {
-            spec > 0 || it.task_under_rules || multi_evidence
+            spec > 0
         } else {
-            it.task_under_rules || spec >= 2 || asst_hits >= 2 || multi_evidence
+            (it.task_under_rules && spec > 0)
+                || spec >= 2
+                || asst_hits >= 2
+                || (multi_evidence && spec > 0)
         };
         if !fires {
             continue;
@@ -456,6 +461,12 @@ pub(in crate::retrieval) fn damerau_levenshtein_le_1(a: &str, b: &str) -> bool {
     if ab == bb {
         return true;
     }
+    if ab[0] != bb[0] {
+        return false;
+    }
+    if !crate::wordnet::senses(a).is_empty() && !crate::wordnet::senses(b).is_empty() {
+        return false;
+    }
     if ab.len() == bb.len() {
         let mut diffs = [0usize; 3];
         let mut dc = 0usize;
@@ -468,11 +479,14 @@ pub(in crate::retrieval) fn damerau_levenshtein_le_1(a: &str, b: &str) -> bool {
                 dc += 1;
             }
         }
-        return dc == 1
-            || (dc == 2
-                && diffs[0] + 1 == diffs[1]
-                && ab[diffs[0]] == bb[diffs[1]]
-                && ab[diffs[1]] == bb[diffs[0]]);
+        let is_transposition = dc == 2
+            && diffs[0] + 1 == diffs[1]
+            && ab[diffs[0]] == bb[diffs[1]]
+            && ab[diffs[1]] == bb[diffs[0]];
+        return is_transposition || (dc == 1 && ab.len() >= 8);
+    }
+    if ab.len().min(bb.len()) < 8 {
+        return false;
     }
     let (short, long) = if ab.len() < bb.len() {
         (ab, bb)
@@ -502,7 +516,6 @@ pub(in crate::retrieval) fn rule_condition_word_matches(cw: &str, qw: &str) -> b
             return false;
         }
         long.strip_prefix(short).is_some_and(|rest| {
-            // hardcode-scan: closed-class (English inflectional/derivational suffixes)
             in_closed_set_1(rest)
         })
     }
@@ -514,9 +527,10 @@ pub(in crate::retrieval) fn rule_condition_word_matches(cw: &str, qw: &str) -> b
         shared >= 7 && shared + 3 >= a.len().min(b.len())
     };
     let lemma_hits = |lemmas: &[&str], w: &str| {
-        lemmas
-            .iter()
-            .any(|l| morph_eq(l, w) || (l.contains('_') && l.split('_').any(|p| morph_eq(p, w))))
+        lemmas.iter().any(|l| {
+            morph_eq(l, w)
+                || (l.contains('_') && l.rsplit('_').next().is_some_and(|head| morph_eq(head, w)))
+        })
     };
     let cst = stem(cw);
     if qw == cw || (cst.len() >= 4 && stem(qw) == cst) || morph_eq(qw, cw) {
@@ -525,6 +539,9 @@ pub(in crate::retrieval) fn rule_condition_word_matches(cw: &str, qw: &str) -> b
     thread_local! {
         static COND_PAIR_CACHE: std::cell::RefCell<DetHashMap<(String, String), bool>> =
             std::cell::RefCell::new(DetHashMap::default());
+    }
+    if crate::wordnet::is_computing_lexicon_term(qw) || crate::wordnet::is_computing_lexicon_term(cw) {
+        return false;
     }
     let key = (cw.to_string(), qw.to_string());
     if let Some(hit) = COND_PAIR_CACHE.with(|c| c.borrow().get(&key).copied()) {
@@ -551,16 +568,7 @@ pub(in crate::retrieval) fn rule_condition_word_matches(cw: &str, qw: &str) -> b
         || crate::wordnet::full_lexicon_neighbors(qw)
             .into_iter()
             .take(24)
-            .any(|(lem, _)| morph_eq(lem, cw))
-        || crate::roget::conceptual_neighbors(qw, 24)
-            .into_iter()
-            .any(|(lem, _)| morph_eq(lem, cw))
-        || crate::conceptnet::two_hop_neighbors(qw, 10)
-            .iter()
-            .any(|&(cn, _)| morph_eq(cn, cw))
-        || crate::conceptnet::two_hop_neighbors(cw, 10)
-            .iter()
-            .any(|&(cn, _)| morph_eq(cn, qw));
+            .any(|(lem, _)| morph_eq(lem, cw));
     COND_PAIR_CACHE.with(|c| {
         let mut m = c.borrow_mut();
         if m.len() >= 65_536 {
@@ -582,17 +590,25 @@ pub(in crate::retrieval) fn rule_condition_matches(
     use crate::retrieval::seating::standing_constraint_q16::score_standing_constraint_q16;
     use std::collections::{BTreeMap, BTreeSet};
 
-    // Two or more rare elicitation-context hits (rule scope enriched from the turns around the rule) are as specific as a condition match.
-    if r.scope
-        .iter()
-        .filter(|id| plan.focal_ids.contains(id))
-        .count()
-        >= 2
+    // Two or more distinct surface rare elicitation-context hits (never double-counting a word + its stem,
+    // and only when the rule has no explicit `when/if` condition clause of its own).
+    if r.condition_words.is_empty()
+        && r.scope
+            .iter()
+            .filter(|&&id| {
+                ix.vocab
+                    .names
+                    .get(id as usize)
+                    .is_some_and(|n| !n.starts_with('\u{1}'))
+                    && plan.focal_ids.contains(&id)
+            })
+            .count()
+            >= 2
     {
         return true;
     }
 
-    // Strict Domain F high-IC binding on the rule turn's OWN content (including `<alpha><digit>` splits like `HTML5 -> html`), NEVER ambient surrounding-turn scope: requires either >= 2 matched rare query tokens (`df <= max(3, ns/8)`) OR total shared IC >= 5.0 bits (ultra-rare exact entity like `html` in a 100-session chat) so generic words never hijack.
+    // Strict Domain F high-IC binding on an unconditioned rule turn's OWN content (including `<alpha><digit>` splits like `HTML5 -> html`), NEVER bypassing an explicit `when/if` condition clause.
     let ns = (ix.session_turns.len() as u32).max(1);
     let hi_df_cap = (ns / 8).clamp(2, 8);
     let mut q_hi_ic: BTreeMap<u32, u64> = BTreeMap::new();
@@ -605,7 +621,7 @@ pub(in crate::retrieval) fn rule_condition_matches(
             q_hi_ic.insert(qt.id, aspect_ic_q16(df, ns));
         }
     }
-    if !q_hi_ic.is_empty() {
+    if r.condition_words.is_empty() && !q_hi_ic.is_empty() {
         let mut rule_own_ents: BTreeSet<u32> = BTreeSet::new();
         if let Some(tr) = ix.turns.get(r.turn) {
             for &cid in &tr.content {
@@ -649,10 +665,9 @@ pub(in crate::retrieval) fn rule_condition_matches(
                     && cw.as_bytes()[..5] == qw.as_bytes()[..5]
                     && cw.len().abs_diff(qw.len()) <= 6)
                 || (allow_onto_cond
-                    && (crate::wordnet::heyting_implication_ic_q16(qw, cw) >= 72
-                        || crate::wikidata::upward_containers(qw, 1)
-                            .into_iter()
-                            .any(|cont| cont.split_ascii_whitespace().any(|p| p == cw))))
+                    && !crate::wordnet::is_computing_lexicon_term(qw)
+                    && !crate::wordnet::is_computing_lexicon_term(cw)
+                    && crate::wordnet::heyting_implication_ic_q16(qw, cw) >= 72)
         })
     })
 }
@@ -785,7 +800,6 @@ pub(in crate::retrieval) fn count_slot_entities_mode(
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "", "al", "ally", "ation", "ations", "ed", "er", "ers", "es", "ing", "ion", "ions", "ism",
         "ist", "ists", "ly", "ment", "ments", "s", "tion", "tions",

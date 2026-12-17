@@ -144,24 +144,24 @@ pub fn compute_haar_onset_multipliers_q16(x_q16: &[u64]) -> Vec<u64> {
 
 /// Upstream `stage04` hook for chronological event-sequence queries: applies Haar onset
 /// multipliers directly to `s_score` before `stage05` submodular session selection.
-pub(in crate::retrieval) fn apply_stage04_haar_onset_q16(s_score: &mut [f32]) {
+pub(in crate::retrieval) fn apply_stage04_haar_onset_q16(
+    mut s_score: crate::retrieval::rank::context::Q16ScoresMut<'_>,
+) {
     let ns = s_score.len();
     if ns < 4 {
         return;
     }
-    let smax = s_score.iter().copied().fold(0.0f32, f32::max);
-    if smax <= 1e-6 {
+    let smax = s_score.max_u64();
+    if smax == 0 {
         return;
     }
-    let scale = (Q16_ONE as f32) / smax;
-    let x_q16: Vec<u64> = s_score
-        .iter()
-        .map(|&v| (v.max(0.0) * scale) as u64)
+    let x_q16: Vec<u64> = (0..ns)
+        .map(|si| ((s_score.at_u64(si) as u128 * Q16_ONE as u128) / (smax as u128)) as u64)
         .collect();
     let mults = compute_haar_onset_multipliers_q16(&x_q16);
     for (si, &m) in mults.iter().enumerate() {
-        if m != Q16_ONE && s_score[si] > 0.0 {
-            s_score[si] *= (m as f32) / (Q16_ONE as f32);
+        if m != Q16_ONE {
+            s_score.mul_q16(si, m);
         }
     }
 }

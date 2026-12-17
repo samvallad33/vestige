@@ -2,12 +2,10 @@
 
 use crate::retrieval::*;
 
-// hardcode-scan: closed-class (modal advice and generic request-framing words)
 pub(in crate::retrieval) fn is_pref_framing_word(w: &str) -> bool {
     in_closed_set_1(w.to_ascii_lowercase().as_str())
 }
 
-// hardcode-scan: closed-class (explicit stance, optative/bouletic, and comparative preference frames)
 pub(in crate::retrieval) fn is_explicit_stance_directive(body_low: &str, is_pers: bool) -> bool {
     let trimmed = body_low.trim_start();
     if trimmed.starts_with("web search results")
@@ -41,7 +39,6 @@ pub(in crate::retrieval) fn is_explicit_stance_directive(body_low: &str, is_pers
     if has_without_gerund {
         return true;
     }
-    // hardcode-scan: closed-class (epistemic inquiry infinitive complements)
     let epistemic_only = [
         "i'd like to know",
         "i'd like to explore",
@@ -130,7 +127,6 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
     }
     let q_low_pl = query.to_ascii_lowercase();
     // Guard strictly against factual past-tense / recall questions so KU/IE/CR/LME-SSU are untouched:
-    // hardcode-scan: closed-class (factual past-tense & episodic lookup guards)
     let is_factual_past_q = q_low_pl.contains("did i ")
         || q_low_pl.contains("did we ")
         || q_low_pl.contains("did you ")
@@ -145,7 +141,6 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
     if is_factual_past_q {
         return;
     }
-    // hardcode-scan: closed-class (collaborative advice, planning, and preference-following openings)
     let is_explicit_advice_q = crate::retrieval::step14_is_rec_request(query)
         || eff_it.preference
         || q_low_pl.starts_with("can you walk me through")
@@ -603,7 +598,6 @@ pub(in crate::retrieval) fn apply_informative_turn_priority(
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "advice", "advise", "best", "better", "choose", "consider", "decide", "excited", "extra",
         "feel", "feeling", "find", "free", "get", "getting", "give", "good", "got", "help", "idea",
@@ -613,7 +607,6 @@ fn in_closed_set_1(k: impl AsRef<str>) -> bool {
         "tip", "tips", "tonight", "try", "trying", "upcoming", "wait", "way", "ways", "weekend",
         "whether",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &[
         "considering",
         "interested",

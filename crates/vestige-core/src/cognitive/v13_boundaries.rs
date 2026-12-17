@@ -5,6 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Minimum p99 hook latency creep (`50,000us` = `50ms`) required to trigger `V13-07`
+/// boundary migration on latency alone, absorbing realistic OS/WSL2/CI scheduling jitter (`FP-62`).
+pub const RASMUSSEN_LATENCY_CREEP_THRESHOLD_US: i64 = 50_000;
+
 /// Curiosity exploration target classification (`V13-01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExplorationKind {
@@ -244,7 +248,7 @@ impl WeickDropToolsReset {
         unanchored_lines: usize,
     ) -> WeickResetDecision {
         let collapse = falsified_verifications >= 5
-            || (falsified_verifications >= 3 && (dirty_files >= 3 || unanchored_lines >= 200));
+            || (falsified_verifications >= 3 && (dirty_files >= 2 || unanchored_lines >= 200));
         WeickResetDecision {
             reset_required: collapse,
             safe_action: if collapse {
@@ -283,6 +287,7 @@ pub struct RasmussenBoundaryMonitor;
 
 impl RasmussenBoundaryMonitor {
     /// Computes deterministic multi-commit safety-margin slope across chronological `history`.
+    /// Requires `> 50,000us` (`50ms`) latency creep before triggering on latency alone (`FP-62`).
     #[must_use]
     pub fn evaluate_drift(history: &[SafetyMarginVector]) -> RasmussenDriftVerdict {
         let (Some(first), Some(last)) = (history.first(), history.last()) else {
@@ -307,7 +312,8 @@ impl RasmussenBoundaryMonitor {
             .saturating_sub(first.coupling_fanout_q16);
         let latency_creep = last.hook_p99_us.saturating_sub(first.hook_p99_us);
 
-        let migrating = (assertion_slope < -16_384 && fanout_growth > 0) || latency_creep > 1_000;
+        let migrating = (assertion_slope < -16_384 && fanout_growth > 0)
+            || latency_creep > RASMUSSEN_LATENCY_CREEP_THRESHOLD_US;
         RasmussenDriftVerdict {
             assertion_slope_q16: assertion_slope,
             latency_creep_us: latency_creep,

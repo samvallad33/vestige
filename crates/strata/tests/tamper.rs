@@ -30,7 +30,7 @@ fn clean_store_verifies_green() {
     assert!(report.checkpoint_chain_ok);
     assert!(report.state_root_matches);
     assert!(report.gate_verdicts_rederived);
-    assert!(report.gaps.is_empty());
+    assert_eq!(report.gaps.len(), 0);
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn flipping_one_byte_in_a_sealed_kernel_segment_fails_naming_the_seq() {
     // while leaving its stored event_hash untouched: the recomputed hash no
     // longer matches, and the fold past that point diverges.
     let victim_seq = 4u64;
-    let mut files = built.files.clone();
+    let mut files = built.files;
     let victim = files
         .kernel_records
         .iter_mut()
@@ -228,7 +228,7 @@ fn trailing_kernel_event_past_head_checkpoint_fails_naming_seq() {
 
     // Append one extra sealed event PAST the head checkpoint (log tail no
     // longer covered by any checkpoint) without updating anchors.
-    let mut files = built.files.clone();
+    let mut files = built.files;
     let extra_seq = files.kernel_records.last().unwrap().seq + 1;
     let event = strata::kernel::event::ReviewEvent {
         card_id: 9,

@@ -18,7 +18,6 @@ const PATTERN_DECAY_RATE: f64 = 0.99;
 const MAX_OUTCOME_HISTORY: usize = 5_000;
 const LEARNING_MODE_TIMEOUT_MINUTES: i64 = 30;
 
-// hardcode-scan: closed-class (English negation words)
 const NEGATIONS: &[&str] = &[
     "not",
     "no",

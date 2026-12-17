@@ -35,6 +35,14 @@ fn v12_ecology_milieu_synomorph_umwelt_differentiator_ortho_duncker_and_bartlett
         BehaviorSettingSynomorph::verify_program("crates/vestige-hook/src/main.rs", true, true)
             .is_ok()
     );
+    // FP-62: `docs/` and `.md` paths never trigger `Migrations` / `SecurityGate` vetoes!
+    assert_eq!(
+        BehaviorSettingSynomorph::classify_path("docs/migrations/guide.md"),
+        BehaviorZone::GeneralCode
+    );
+    assert!(
+        BehaviorSettingSynomorph::verify_program("docs/migrations/guide.md", false, false).is_ok()
+    );
 
     let mut umwelt = UmweltSignExtinguisher::new();
     umwelt.extinguish("fail-op004", [4_u8; 32]);
@@ -92,6 +100,15 @@ fn v12_ecology_milieu_synomorph_umwelt_differentiator_ortho_duncker_and_bartlett
         .is_ok()
     );
     assert!(BartlettAnomalyPin::verify_conservation(&pins, "Cleaned up git push error").is_err());
+
+    // FP-62: Standard technical tokens & small hex literals are excluded from V12-07 anomaly pins.
+    let no_fp_pins = BartlettAnomalyPin::extract_pins(
+        "Updated CI/CD and/or Ed25519 SHA-256 UTF-8 0xdeadbeef deadbeef cafebabe",
+    );
+    assert!(
+        no_fp_pins.is_empty(),
+        "standard technical tokens must not be pinned: {no_fp_pins:?}"
+    );
 }
 
 #[test]
@@ -168,6 +185,21 @@ fn v13_boundaries_berlyne_tolman_tinbergen_bateson_pico_weick_and_rasmussen_hold
     ]);
     assert!(drift.counter_gradient_required);
     assert!(drift.assertion_slope_q16 < 0);
+
+    // FP-62: 20ms (`20_000us <= 50_000us`) OS jitter without assertion erosion must NOT trigger V13-07.
+    let jitter_ok = RasmussenBoundaryMonitor::evaluate_drift(&[
+        SafetyMarginVector {
+            assertion_density_q16: 65_536,
+            coupling_fanout_q16: 65_536,
+            hook_p99_us: 1_000,
+        },
+        SafetyMarginVector {
+            assertion_density_q16: 65_536,
+            coupling_fanout_q16: 65_536,
+            hook_p99_us: 21_000,
+        },
+    ]);
+    assert!(!jitter_ok.counter_gradient_required);
 
     // Audit regression: WeickDropToolsReset is monotonic on clean (3, 0, 0) vs dirty workspaces.
     assert!(!WeickDropToolsReset::evaluate(3, 0, 0).reset_required);

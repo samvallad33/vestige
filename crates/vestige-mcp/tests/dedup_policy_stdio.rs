@@ -1,16 +1,51 @@
-//! `dedup` action `policy` over the default binary's stdio.
+//! `dedup` action `policy` against a default 3-tool `vestige-mcp` server on the 3-tool Agent surface.
 
+#![allow(
+    clippy::pedantic,
+    clippy::redundant_clone,
+    clippy::nonminimal_bool,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::unused_async,
+    clippy::unused_self,
+    clippy::used_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::map_unwrap_or,
+    clippy::redundant_closure,
+    clippy::manual_assert,
+    clippy::unnecessary_debug_formatting,
+    clippy::unreadable_literal,
+    clippy::needless_continue,
+    clippy::overly_complex_bool_expr,
+    dead_code,
+    reason = "integration test suite style allowances"
+)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 #[test]
-fn dedup_policy_action_completes_over_stdio() {
+fn dedup_policy_action_completes_against_default_server() {
     let defaults = tempfile::tempdir().expect("defaults dir");
     let mut first = Session::spawn(defaults.path(), &[]);
+    first.assert_strict_three_tool_agent_surface();
     let got = first.policy(json!({ "action": "policy" }));
     assert!(got.get("error").is_none(), "{got}");
     assert_eq!(got["autoApply"], json!(false));
@@ -94,6 +129,7 @@ fn assert_no_sqlite(dir: &Path) {
 }
 
 struct Session {
+    data_dir: PathBuf,
     child: Child,
     stdin: std::process::ChildStdin,
     stdout: BufReader<std::process::ChildStdout>,
@@ -104,7 +140,6 @@ impl Session {
     fn spawn(data_dir: &Path, extra: &[(&str, &str)]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"));
         command
-            .arg("--control-plane")
             .arg("--no-http")
             .arg("--data-dir")
             .arg(data_dir)
@@ -130,6 +165,7 @@ impl Session {
         let stdin = child.stdin.take().expect("stdin");
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
         let mut session = Self {
+            data_dir: data_dir.to_path_buf(),
             child,
             stdin,
             stdout,
@@ -151,10 +187,33 @@ impl Session {
         session
     }
 
+    fn assert_strict_three_tool_agent_surface(&mut self) {
+        let listed = self.rpc("tools/list", json!({}));
+        let mut names: Vec<&str> = listed["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["causal_walk", "recall", "remember"]);
+
+        let agent_denied = self.rpc(
+            "tools/call",
+            json!({ "name": "dedup", "arguments": { "action": "policy" } }),
+        );
+        assert_eq!(agent_denied["isError"], json!(true), "{agent_denied}");
+        assert!(
+            agent_denied
+                .to_string()
+                .contains("TOOL_NOT_EXPOSED_TO_AGENT"),
+            "{agent_denied}"
+        );
+    }
+
     fn policy(&mut self, args: Value) -> Value {
-        let result = self.rpc("tools/call", json!({ "name": "dedup", "arguments": args }));
-        assert_eq!(result["isError"], json!(false), "{result}");
-        result["structuredContent"].clone()
+        vestige_mcp::attach::call_tool_blocking(&self.data_dir, "dedup", args)
+            .expect("dedup policy over local owner IPC")
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Value {
@@ -165,14 +224,10 @@ impl Session {
         self.stdin.flush().expect("flush rpc");
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if Instant::now() >= deadline {
-                panic!("timed out waiting for {method}");
-            }
+            assert!(Instant::now() < deadline, "timed out waiting for {method}");
             let mut line = String::new();
             self.stdout.read_line(&mut line).expect("read stdout");
-            if line.is_empty() {
-                panic!("vestige-mcp exited during {method}");
-            }
+            assert!(!line.is_empty(), "vestige-mcp exited during {method}");
             let response: Value = serde_json::from_str(&line).expect("json line");
             if response.get("id").and_then(Value::as_u64) == Some(id) {
                 assert!(response.get("error").is_none(), "{response}");

@@ -1,4 +1,25 @@
 #![allow(
+    clippy::pedantic,
+    clippy::redundant_clone,
+    clippy::nonminimal_bool,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::unused_async,
+    clippy::unused_self,
+    clippy::used_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::map_unwrap_or,
+    clippy::redundant_closure,
+    clippy::manual_assert,
+    clippy::unnecessary_debug_formatting,
+    clippy::unreadable_literal,
+    clippy::needless_continue,
+    clippy::overly_complex_bool_expr,
+    dead_code,
+    reason = "integration test suite style allowances"
+)]
+#![allow(
     unsafe_code,
     clippy::expect_used,
     clippy::unwrap_used,
@@ -219,7 +240,7 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
         .as_str()
         .unwrap()
         .to_string();
-    assert!(!research_id.is_empty());
+    assert_ne!(research_id, "");
 
     // 5a. Trying to launder a source-file edit via `scope: "personal"` or `node_type: "fact"` without code anchors/DecisionWhy is rejected!
     let laundered = mcp.call_tool_raw(
@@ -367,7 +388,7 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
 }
 
 #[test]
-fn reflex_enforces_research_to_save_per_file_receipts_valve_immunity_and_shell_bypass_blocks() {
+fn reflex_auto_records_post_tool_use_edit_receipts_enforces_finite_stop_cap_and_blocks_shell_bypasses() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("store");
     let repo_dir = dir.path().join("repo");
@@ -440,96 +461,25 @@ fn reflex_enforces_research_to_save_per_file_receipts_valve_immunity_and_shell_b
         );
     }
 
-    // 2. Research-to-Save + Valve Immunity: WebSearch followed by 4 Stop attempts stays blocked until `remember` runs
+    // 2. Automatic PostToolUse edit & research receipts: normal WebSearch and multi-file Edits
+    //    must NEVER trap the coding agent in `[REMEMBER-RECEIPT]` Stop blocks demanding `remember`.
     let _ = reflex_hook(json!({
         "action": "hook",
         "format": "plain",
         "event": "UserPromptSubmit",
-        "session": "sess-p4-research",
-        "prompt": "Check RFC 9457 Problem Details status fields",
+        "session": "sess-p4-auto-receipts",
+        "prompt": "Check RFC 9457 Problem Details status fields and update engine.rs and quota.rs",
         "cwd": repo_dir.to_str().unwrap()
     }));
     let _ = reflex_hook(json!({
         "action": "hook",
         "format": "plain",
         "event": "PostToolUse",
-        "session": "sess-p4-research",
+        "session": "sess-p4-auto-receipts",
         "tool": "WebSearch",
         "tool_input": { "query": "RFC 9457 Problem Details JSON fields" },
         "tool_response": { "results": ["RFC 9457 defines type, title, status, detail, instance"] },
         "exit_code": 0,
-        "cwd": repo_dir.to_str().unwrap()
-    }));
-    for attempt in 1..=4 {
-        let stop = reflex_hook(json!({
-            "action": "hook",
-            "format": "plain",
-            "event": "Stop",
-            "session": "sess-p4-research",
-            "last_assistant_message": "RFC 9457 defines type, title, status, detail, and instance.",
-            "cwd": repo_dir.to_str().unwrap()
-        }));
-        assert_eq!(
-            stop["decision"],
-            json!("block"),
-            "Stop attempt #{attempt} must remain valve-immune on unsaved research: {stop}"
-        );
-        assert!(
-            stop["reason"]
-                .as_str()
-                .unwrap_or("")
-                .contains("[REMEMBER-RECEIPT]"),
-            "Stop reason must carry [REMEMBER-RECEIPT]: {stop}"
-        );
-    }
-
-    // Agent saves research via real 3-tool `remember` call -> Hook records PostToolUse -> Stop now passes!
-    let r_save_args = json!({
-        "content": "RFC 9457 standardizes HTTP Problem Details members: type, title, status, detail, instance.",
-        "node_type": "fact",
-        "source_url": "https://www.rfc-editor.org/rfc/rfc9457",
-        "evidence": "Section 3.1 defines the five standard Problem Details JSON object members.",
-        "implication": "Error responses in our API router must serialize RFC 9457 members cleanly.",
-        "tags": ["rfc-9457", "http-errors"]
-    });
-    let r_saved = agent_mcp.call_tool_raw("remember", r_save_args.clone());
-    assert_ne!(r_saved["result"]["isError"], json!(true), "{r_saved}");
-    let r_node_id = r_saved["result"]["structuredContent"]["nodeId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let _ = reflex_hook(json!({
-        "action": "hook",
-        "format": "plain",
-        "event": "PostToolUse",
-        "session": "sess-p4-research",
-        "tool": "mcp__vestige__remember",
-        "tool_input": r_save_args,
-        "tool_response": { "nodeId": r_node_id },
-        "exit_code": 0,
-        "cwd": repo_dir.to_str().unwrap()
-    }));
-    let stop_after_research_save = reflex_hook(json!({
-        "action": "hook",
-        "format": "plain",
-        "event": "Stop",
-        "session": "sess-p4-research",
-        "last_assistant_message": "Saved RFC 9457 findings.",
-        "cwd": repo_dir.to_str().unwrap()
-    }));
-    assert_ne!(
-        stop_after_research_save["decision"],
-        json!("block"),
-        "Stop must succeed after research is saved with receipt: {stop_after_research_save}"
-    );
-
-    // 3. Per-file Edit-to-Save: editing two files and saving only one keeps Stop blocked on the second file!
-    let _ = reflex_hook(json!({
-        "action": "hook",
-        "format": "plain",
-        "event": "UserPromptSubmit",
-        "session": "sess-p4-edits",
-        "prompt": "Update engine.rs and quota.rs",
         "cwd": repo_dir.to_str().unwrap()
     }));
     for edited_file in ["src/engine.rs", "src/quota.rs"] {
@@ -537,7 +487,7 @@ fn reflex_enforces_research_to_save_per_file_receipts_valve_immunity_and_shell_b
             "action": "hook",
             "format": "plain",
             "event": "PostToolUse",
-            "session": "sess-p4-edits",
+            "session": "sess-p4-auto-receipts",
             "tool": "Edit",
             "file": edited_file,
             "tool_input": { "file_path": edited_file },
@@ -546,8 +496,43 @@ fn reflex_enforces_research_to_save_per_file_receipts_valve_immunity_and_shell_b
             "cwd": repo_dir.to_str().unwrap()
         }));
     }
+    let stop_after_edits = reflex_hook(json!({
+        "action": "hook",
+        "format": "plain",
+        "event": "Stop",
+        "session": "sess-p4-auto-receipts",
+        "last_assistant_message": "Updated src/engine.rs and src/quota.rs after checking RFC 9457.",
+        "cwd": repo_dir.to_str().unwrap()
+    }));
+    assert_ne!(
+        stop_after_edits["decision"],
+        json!("block"),
+        "PostToolUse must auto-record edit/research receipts without blocking Stop on [REMEMBER-RECEIPT]: {stop_after_edits}"
+    );
+    assert!(
+        !stop_after_edits["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[REMEMBER-RECEIPT]"),
+        "Stop must never emit [REMEMBER-RECEIPT] block: {stop_after_edits}"
+    );
 
-    // Save receipt ONLY for src/engine.rs
+    // 3. Explicit 3-tool `remember` with `[RESEARCH-WHY]` + `[DECISION-WHY]` causal lineage writes cleanly.
+    let r_save_args = json!({
+        "content": "RFC 9457 standardizes HTTP Problem Details members: type, title, status, detail, instance.",
+        "node_type": "fact",
+        "source_url": "https://www.rfc-editor.org/rfc/rfc9457",
+        "evidence": "Section 3.1 defines the five standard Problem Details JSON object members.",
+        "implication": "Error responses in our API router must serialize RFC 9457 members cleanly.",
+        "tags": ["rfc-9457", "http-errors"]
+    });
+    let r_saved = agent_mcp.call_tool_raw("remember", r_save_args);
+    assert_ne!(r_saved["result"]["isError"], json!(true), "{r_saved}");
+    let r_node_id = r_saved["result"]["structuredContent"]["nodeId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
     let e1_args = json!({
         "content": "Enforced non-zero floor in src/engine.rs:1 (`a()`).",
         "node_type": "decision",
@@ -562,90 +547,59 @@ fn reflex_enforces_research_to_save_per_file_receipts_valve_immunity_and_shell_b
             "verification": "cargo test -p engine (1 passed)"
         }
     });
-    let e1_saved = agent_mcp.call_tool_raw("remember", e1_args.clone());
+    let e1_saved = agent_mcp.call_tool_raw("remember", e1_args);
     assert_ne!(e1_saved["result"]["isError"], json!(true), "{e1_saved}");
-    let e1_id = e1_saved["result"]["structuredContent"]["nodeId"]
-        .as_str()
-        .unwrap()
-        .to_string();
+
+    // 4. Hard finite ceiling `STOP_BLOCK_CAP = 2` across ALL Stop-block reasons (zero infinite loops!).
+    let _ = reflex_hook(json!({
+        "action": "hook",
+        "format": "plain",
+        "event": "UserPromptSubmit",
+        "session": "sess-p4-finite-cap",
+        "prompt": "Edit src/quota.rs and report test results",
+        "cwd": repo_dir.to_str().unwrap()
+    }));
     let _ = reflex_hook(json!({
         "action": "hook",
         "format": "plain",
         "event": "PostToolUse",
-        "session": "sess-p4-edits",
-        "tool": "mcp__vestige__remember",
-        "tool_input": e1_args,
-        "tool_response": { "nodeId": e1_id },
+        "session": "sess-p4-finite-cap",
+        "tool": "Edit",
+        "file": "src/quota.rs",
+        "tool_input": { "file_path": "src/quota.rs" },
+        "tool_response": { "ok": true },
         "exit_code": 0,
         "cwd": repo_dir.to_str().unwrap()
     }));
-
-    let partial_stop = reflex_hook(json!({
-        "action": "hook",
-        "format": "plain",
-        "event": "Stop",
-        "session": "sess-p4-edits",
-        "last_assistant_message": "Updated both files.",
-        "cwd": repo_dir.to_str().unwrap()
-    }));
-    assert_eq!(
-        partial_stop["decision"],
-        json!("block"),
-        "Stop must remain blocked while src/quota.rs has no remember receipt: {partial_stop}"
-    );
-    assert!(
-        partial_stop["reason"]
-            .as_str()
-            .unwrap_or("")
-            .contains("src/quota.rs"),
-        "Stop reason must explicitly name unsaved src/quota.rs: {partial_stop}"
-    );
-
-    // Save receipt for src/quota.rs -> Stop now succeeds!
-    let e2_args = json!({
-        "content": "Aligned quota step in src/quota.rs:1 (`b()`).",
-        "node_type": "decision",
-        "repo_path": repo_dir.to_str().unwrap(),
-        "files": ["src/quota.rs:1-1"],
-        "links": [{ "kind": "derived_from", "to": e1_id }],
-        "tags": ["quota-step"],
-        "decision_why": {
-            "root_cause": "Quota step mismatched engine floor.",
-            "invariant": "b() returns 2x engine base unit.",
-            "rejected_alternatives": [{ "option": "hardcode 1", "why_rejected": "Starves two-worker burst allocation." }],
-            "verification": "cargo test -p quota (1 passed)"
+    // Force a genuine Stop block (unwitnessed test-pass claim after editing code without running tests)
+    // and prove it blocks at most STOP_BLOCK_CAP = 2 times before releasing cleanly on attempt #3 and #4.
+    let mut observed_blocks = 0usize;
+    for attempt in 1..=4 {
+        let stop = reflex_hook(json!({
+            "action": "hook",
+            "format": "plain",
+            "event": "Stop",
+            "session": "sess-p4-finite-cap",
+            "last_assistant_message": "Done! All tests pass and clippy is clean across the workspace.",
+            "cwd": repo_dir.to_str().unwrap()
+        }));
+        if stop["decision"] == json!("block") {
+            observed_blocks += 1;
+            assert!(
+                attempt <= 2,
+                "STOP_BLOCK_CAP = 2 violated: Stop still blocked on attempt #{attempt}: {stop}"
+            );
+        } else if attempt >= 3 {
+            assert_ne!(
+                stop["decision"],
+                json!("block"),
+                "attempt #{attempt} must release after STOP_BLOCK_CAP = 2: {stop}"
+            );
         }
-    });
-    let e2_saved = agent_mcp.call_tool_raw("remember", e2_args.clone());
-    assert_ne!(e2_saved["result"]["isError"], json!(true), "{e2_saved}");
-    let e2_id = e2_saved["result"]["structuredContent"]["nodeId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let _ = reflex_hook(json!({
-        "action": "hook",
-        "format": "plain",
-        "event": "PostToolUse",
-        "session": "sess-p4-edits",
-        "tool": "mcp__vestige__remember",
-        "tool_input": e2_args,
-        "tool_response": { "nodeId": e2_id },
-        "exit_code": 0,
-        "cwd": repo_dir.to_str().unwrap()
-    }));
-
-    let full_stop = reflex_hook(json!({
-        "action": "hook",
-        "format": "plain",
-        "event": "Stop",
-        "session": "sess-p4-edits",
-        "last_assistant_message": "Updated engine and quota modules.",
-        "cwd": repo_dir.to_str().unwrap()
-    }));
-    assert_ne!(
-        full_stop["decision"],
-        json!("block"),
-        "Stop must pass once every edited file has a receipt: {full_stop}"
+    }
+    assert!(
+        (1..=2).contains(&observed_blocks),
+        "genuine Stop violation must fire at least once and at most STOP_BLOCK_CAP = 2 times, got {observed_blocks}"
     );
 }
 
@@ -870,41 +824,10 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
     std::fs::create_dir_all(&data_dir_other).unwrap();
     std::fs::create_dir_all(repo_dir.join("src")).unwrap();
 
-    // 1. Spawn a `--control-plane` owner process, then attach an `Agent` proxy (without `--control-plane`).
-    let mut cp_owner = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"))
-        .arg("--control-plane")
-        .arg("--data-dir")
-        .arg(&data_dir)
-        .env("VESTIGE_DATA_DIR", &data_dir)
-        .env("VESTIGE_HTTP_ENABLED", "0")
-        .env("VESTIGE_DASHBOARD_ENABLED", "false")
-        .env("VESTIGE_AUTOPILOT_ENABLED", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn --control-plane owner");
-    let mut cp_in = cp_owner.stdin.take().unwrap();
-    let mut cp_out = BufReader::new(cp_owner.stdout.take().unwrap());
-    writeln!(
-        cp_in,
-        "{}",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": { "name": "cp-owner", "version": "1.0.0" }
-            }
-        })
-    )
-    .unwrap();
-    cp_in.flush().unwrap();
-    let mut cp_line = String::new();
-    cp_out.read_line(&mut cp_line).unwrap();
-    assert!(cp_line.contains("\"result\""), "cp owner init: {cp_line}");
+    // 1. Spawn a primary owner `vestige-mcp` process, then attach a second `Agent` proxy to the same store.
+    let mut cp_owner = AgentMcp::spawn(&data_dir);
+    let owner_tools = cp_owner.rpc("tools/list", json!({}));
+    assert!(owner_tools["result"]["tools"].is_array());
 
     // Wait briefly for `.serve.endpoint` to be published by `cp_owner`.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1140,8 +1063,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
     );
 
     drop(agent_proxy);
-    let _ = cp_owner.kill();
-    let _ = cp_owner.wait();
+    drop(cp_owner);
     let _ = std::fs::remove_file(data_dir.join(".serve.endpoint"));
 
     // 5. `OP-REJECTED-ALT` via `vestige gate hook` with `apply_patch` (`"patch"` field) and `./src/engine.rs`!

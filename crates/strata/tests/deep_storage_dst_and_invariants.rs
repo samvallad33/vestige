@@ -19,6 +19,7 @@ use strata::migrate::records::{
 };
 use strata::{ActiveHeadSig, MAX_BATCH_FRAMES, StrataError, StrataLog, read_active_head_sig};
 
+#[cfg(test)]
 fn find_active_segment(dir: &Path) -> std::path::PathBuf {
     let mut segs: Vec<std::path::PathBuf> = fs::read_dir(dir)
         .expect("read_dir")
@@ -46,7 +47,8 @@ fn torn_write_every_byte_offset_truncates_unacked_tail_while_acked_corruption_ha
         let seg = find_active_segment(ref_dir.path());
         fs::read(&seg).expect("read full seg")
     };
-    let unacked_wire = &full_seg_bytes[frame1_len as usize..];
+    let cut_from = usize::try_from(frame1_len).expect("frame1_len fits usize");
+    let unacked_wire = &full_seg_bytes[cut_from..];
     assert!(unacked_wire.len() > 40, "expected full frame wire bytes");
 
     // 1. Exhaustive byte-offset truncation sweep `1..unacked_wire.len()` above `last_acked_seq`:

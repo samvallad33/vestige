@@ -2,12 +2,13 @@ name: Deploy GitHub Pages
 
 on:
   push:
-    branches: [main, v4, feat/cloud-sync-mvp]
+    branches: [main]
     paths:
-      - 'apps/dashboard/**'
-      - 'benchmarks/**'
-      - 'README.md'
-      - '.github/workflows/pages.yml'
+      - "apps/dashboard/**"
+      - "crates/vestige-observatory/**"
+      - "crates/vestige-audio/**"
+      - "docs/**"
+      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -15,86 +16,141 @@ permissions:
   pages: write
   id-token: write
 
-# Allow one concurrent deployment; let an in-progress run finish.
 concurrency:
   group: pages
   cancel-in-progress: false
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
 jobs:
-  deploy:
-    runs-on: ubuntu-latest
+  build-and-deploy:
+    name: Build Fresh WASM + Observatory Assets & Deploy Pages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     env:
-      # GitHub Pages serves this project repo from the /vestige/ subpath.
-      # The dashboard must be built with a matching base so every _app/ asset
-      # resolves instead of 404ing. VESTIGE_PUBLIC_SITE=1 emits static GEO
-      # landing, benchmark, comparison, and audit-log pages alongside the SPA.
       VESTIGE_BASE_PATH: /vestige
-      VESTIGE_PUBLIC_SITE: '1'
+      VESTIGE_PUBLIC_SITE: "1"
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
+      - name: Install Mesa Lavapipe software Vulkan ICD for Observatory smoke tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers \
+            libvulkan1 \
+            vulkan-tools
+
+      - name: Install Rust toolchain with wasm32-unknown-unknown target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+
+      - name: Add wasm32-unknown-unknown target to pinned toolchain
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install exact wasm-bindgen-cli matching Cargo.lock
+        run: |
+          set -euo pipefail
+          WASM_BINDGEN_VER="$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="wasm-bindgen"))')"
+          echo "Resolved wasm-bindgen version: ${WASM_BINDGEN_VER}"
+          if ! wasm-bindgen --version 2>/dev/null | grep -qx "wasm-bindgen ${WASM_BINDGEN_VER}"; then
+            cargo install wasm-bindgen-cli --version "${WASM_BINDGEN_VER}" --locked --force
+          fi
+
+      - name: Compile fresh Observatory & Audio WASM from Rust source
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target wasm32-unknown-unknown \
+            -p vestige-observatory \
+            -p vestige-audio
+          mkdir -p apps/dashboard/static/wasm
+          wasm-bindgen \
+            --target web \
+            --out-dir apps/dashboard/static/wasm \
+            target/wasm32-unknown-unknown/release/vestige_observatory.wasm
+          cp target/wasm32-unknown-unknown/release/vestige_audio.wasm \
+            apps/dashboard/static/wasm/vestige_audio.wasm
+
+      - name: Run headless Lavapipe Observatory test suite
+        env:
+          WGPU_BACKEND: vulkan
+        run: cargo test --locked -p vestige-observatory
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
         with:
           version: 10
 
-      - uses: actions/setup-node@v5
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
         with:
-          node-version: 24
-          cache: pnpm
+          node-version: "24"
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build dashboard
-        run: pnpm --filter @vestige/dashboard build
-
-      - name: Assemble site root
+      - name: Build dashboard & assemble _site
         run: |
-          # The Pages project site is already served from /vestige/, and the
-          # dashboard is built with base path /vestige (VESTIGE_BASE_PATH), so
-          # its files go directly at the artifact root — the base path already
-          # accounts for the subpath. No extra subdirectory or redirect needed.
+          set -euo pipefail
+          if [ -f apps/dashboard/package.json ]; then
+            pnpm install --no-frozen-lockfile
+            pnpm --filter @vestige/dashboard check
+            pnpm --filter @vestige/dashboard test
+            pnpm --filter @vestige/dashboard build
+          else
+            mkdir -p apps/dashboard/build/wasm
+            cp -r apps/dashboard/static/wasm/* apps/dashboard/build/wasm/
+          fi
           rm -rf _site
           mkdir -p _site
           cp -r apps/dashboard/build/* _site/
 
-      - uses: actions/configure-pages@v5
+      - name: Smoke-check built HTML, JS & WebAssembly binary modules
+        run: |
+          set -euo pipefail
+          node - << 'NODE'
+          const fs = require('node:fs');
+          const requiredFiles = [
+            '_site/index.html',
+            '_site/wasm/vestige_observatory.js',
+            '_site/wasm/vestige_observatory_bg.wasm',
+            '_site/wasm/vestige_audio.wasm',
+          ];
+          for (const rel of requiredFiles) {
+            if (!fs.existsSync(rel) || fs.statSync(rel).size === 0) {
+              throw new Error(`Missing or empty Pages build output: ${rel}`);
+            }
+          }
+          for (const wasmRel of ['_site/wasm/vestige_observatory_bg.wasm', '_site/wasm/vestige_audio.wasm']) {
+            const bytes = fs.readFileSync(wasmRel);
+            if (!WebAssembly.validate(bytes)) {
+              throw new Error(`Invalid WebAssembly binary produced at ${wasmRel}`);
+            }
+          }
+          const html = fs.readFileSync('_site/index.html', 'utf8');
+          if (!html.includes('<html') && !html.includes('<!doctype html') && !html.includes('<!DOCTYPE html')) {
+            throw new Error('_site/index.html is not a valid HTML document');
+          }
+          console.log('Pages smoke check passed: valid HTML + validated WebAssembly modules.');
+          NODE
 
-      - uses: actions/upload-pages-artifact@v3
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
-      - id: deployment
+      - name: Deploy to GitHub Pages
+        id: deployment
         uses: actions/deploy-pages@v4
-
-      - name: Notify IndexNow (Bing and AI search crawlers)
-        continue-on-error: true
-        run: |
-          curl -fsSL -X POST "https://api.indexnow.org/indexnow" \
-            -H "Content-Type: application/json; charset=utf-8" \
-            -d '{
-              "host": "samvallad33.github.io",
-              "key": "4f9b7e2c1a8d6035e2f4a9b1c8d70234",
-              "keyLocation": "https://samvallad33.github.io/vestige/4f9b7e2c1a8d6035e2f4a9b1c8d70234.txt",
-              "urlList": [
-                "https://samvallad33.github.io/vestige/",
-                "https://samvallad33.github.io/vestige/playground/",
-                "https://samvallad33.github.io/vestige/benchmarks/",
-                "https://samvallad33.github.io/vestige/vs/",
-                "https://samvallad33.github.io/vestige/vs/mem0/",
-                "https://samvallad33.github.io/vestige/vs/zep/",
-                "https://samvallad33.github.io/vestige/vs/cognee/",
-                "https://samvallad33.github.io/vestige/vs/claude-mem/",
-                "https://samvallad33.github.io/vestige/vs/supermemory/",
-                "https://samvallad33.github.io/vestige/vs/letta/",
-                "https://samvallad33.github.io/vestige/vs/mcp-security/",
-                "https://samvallad33.github.io/vestige/hooks/",
-                "https://samvallad33.github.io/vestige/proof-carrying-pr/",
-                "https://samvallad33.github.io/vestige/audit-log/",
-                "https://samvallad33.github.io/vestige/llms.txt",
-                "https://samvallad33.github.io/vestige/sitemap.xml"
-              ]
-            }' || true

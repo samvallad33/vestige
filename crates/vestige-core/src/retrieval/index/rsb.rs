@@ -17,7 +17,24 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
     let mut session_rsb_back: Vec<Vec<(u32, usize)>> = vec![Vec::new(); ns_count];
     let mut session_supersedes_back: Vec<Vec<usize>> = vec![Vec::new(); ns_count];
     let mut session_episode_prev: Vec<Option<usize>> = vec![None; ns_count];
+    fn sess_scope_of<'a>(
+        session_turns: &[Vec<usize>],
+        si: usize,
+        turns_ref: &'a [TurnIx],
+    ) -> &'a str {
+        session_turns
+            .get(si)
+            .and_then(|m| m.first())
+            .and_then(|&ti| turns_ref.get(ti))
+            .map_or("", |t| t.scope.as_str())
+    }
     for si in 1..ns_count {
+        if !scopes_compatible(
+            sess_scope_of(session_turns, si, turns),
+            sess_scope_of(session_turns, si - 1, turns),
+        ) {
+            continue;
+        }
         let same_ep =
             !session_ep_keys[si].is_empty() && session_ep_keys[si] == session_ep_keys[si - 1];
         let same_nonzero_ts = session_ts[si] > 0 && session_ts[si] == session_ts[si - 1];
@@ -46,6 +63,9 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
         for idx in 1..list.len() {
             let later = list[idx];
             let earlier = list[idx - 1];
+            if !scopes_compatible(&turns[later].scope, &turns[earlier].scope) {
+                continue;
+            }
             if !turns[later].exact_edges.iter().any(|&(_, t)| t == earlier) {
                 turns[later].exact_edges.push((deg, earlier));
             }
@@ -82,6 +102,9 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
         for idx in 1..list.len() {
             let later = list[idx];
             let prev = list[idx - 1];
+            if !scopes_compatible(&turns[later].scope, &turns[prev].scope) {
+                continue;
+            }
             let s_lat = turns[later].session;
             let s_prev = turns[prev].session;
             if s_lat <= s_prev {
@@ -108,7 +131,6 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
             let digit_shift =
                 !later_digits.is_empty() && !prev_digits.is_empty() && later_digits != prev_digits;
             let lat_low = lat_prose.to_ascii_lowercase();
-            // hardcode-scan: closed-class (quantitative transition operators gated on digit_shift)
             let quant_revision = digit_shift
                 && (lat_low.contains("updated to ")
                     || lat_low.contains("upgraded to ")
@@ -118,7 +140,6 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
                     || lat_low.contains("raised to ")
                     || lat_low.contains("dropped to ")
                     || lat_low.contains("bumped to "));
-            // hardcode-scan: closed-class (explicit state-replacement adverbs)
             let explicit_replacement = !typed_slot_tokens(lat_prose).is_empty()
                 || quant_revision
                 || lat_low.contains("instead of ")
@@ -177,6 +198,9 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
         for idx in 1..list.len() {
             let later = list[idx];
             let prev = list[idx - 1];
+            if !scopes_compatible(&turns[later].scope, &turns[prev].scope) {
+                continue;
+            }
             let s_lat = turns[later].session;
             let s_prev = turns[prev].session;
             if s_lat <= s_prev || turns[later].supersedes_turns.contains(&prev) {
@@ -199,7 +223,6 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
                 continue;
             }
             let lat_low = lat_prose.to_ascii_lowercase();
-            // hardcode-scan: closed-class (explicit state-replacement adverbs)
             let explicit_replacement = match_closed_chain_1(&lat_low);
             let contradicts = torrens_pair_key_match == Some(true)
                 || (lat_prose.len() <= 420
@@ -232,6 +255,9 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
         let ts_cur = session_ts[s_cur];
         // Search backward for the closest preceding user initiative turn inside the 9h capture window (or same episode).
         for back_s in (0..s_cur).rev() {
+            if !scopes_compatible(&turns[ti].scope, sess_scope_of(session_turns, back_s, turns)) {
+                continue;
+            }
             let ts_prev = session_ts[back_s];
             let in_clock_window = ts_cur > 0
                 && ts_prev > 0
@@ -275,6 +301,9 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
                 continue;
             }
             for &t_ti in &members[pos + 1..] {
+                if !scopes_compatible(&turns[p_ti].scope, &turns[t_ti].scope) {
+                    continue;
+                }
                 if !turns[t_ti].policy_backlinks.contains(&p_ti) {
                     turns[t_ti].policy_backlinks.push(p_ti);
                 }
@@ -290,6 +319,9 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
         if let Some(prev_policies) = ep_policies.get(ep) {
             for &p_ti in prev_policies {
                 for &t_ti in &session_turns[si] {
+                    if !scopes_compatible(&turns[p_ti].scope, &turns[t_ti].scope) {
+                        continue;
+                    }
                     if !turns[t_ti].policy_backlinks.contains(&p_ti) {
                         turns[t_ti].policy_backlinks.push(p_ti);
                     }
@@ -379,9 +411,7 @@ pub(in crate::retrieval) fn rsb_seat_behind(ix: &Index, list: &mut Vec<usize>, k
 
 #[inline]
 fn match_closed_chain_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["anymore"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "instead of ",
         "no longer ",

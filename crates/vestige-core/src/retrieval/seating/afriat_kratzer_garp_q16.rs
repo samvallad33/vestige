@@ -28,7 +28,6 @@ pub(in crate::retrieval) struct KratzerForceProfile {
 }
 
 /// Extracts the closed-class Kratzer ordering-source mask (`deontic`, `bouletic`, `habitual`, `comparative-contrast`, `privative-avoidance`) and Searle-Vanderveken illocutionary point.
-/// hardcode-scan: closed-class (1st-person pronouns, modals, conditionalizers, and contrast prepositions only).
 pub(in crate::retrieval) fn analyze_kratzer_searle_turn(tr: &TurnIx) -> KratzerForceProfile {
     let low = tr.body_for_headers.to_ascii_lowercase();
     let toks = raw_tokens(&low);
@@ -58,7 +57,6 @@ pub(in crate::retrieval) fn analyze_kratzer_searle_turn(tr: &TurnIx) -> KratzerF
         || low.contains("going forward")
         || low.contains("always ")
         || low.contains("never ");
-    // hardcode-scan: closed-class (Searle commissive and bouletic stance auxiliaries)
     let has_commissive = low.contains("i will ")
         || low.contains("i'll ")
         || low.contains("stick to")
@@ -98,7 +96,6 @@ pub(in crate::retrieval) fn analyze_kratzer_searle_turn(tr: &TurnIx) -> KratzerF
     if !tr.role_objs.is_empty() || tr.is_personal_constraint {
         ordering_mask |= 1 << 3;
     }
-    // hardcode-scan: closed-class (comparative choice and Kratzer epistemic possibility modals)
     if low.contains("instead of")
         || low.contains("rather than")
         || low.contains("switched from")

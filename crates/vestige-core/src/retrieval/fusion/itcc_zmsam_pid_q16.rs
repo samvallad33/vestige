@@ -19,7 +19,6 @@
 //!    pure integer `Q16.16` to rescue domain-local paraphrases.
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
-use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
 use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::{DetHashMap, DetHashSet, TurnIx, is_content, raw_tokens, stem, stem_term};
 
@@ -134,7 +133,6 @@ impl StemSam {
 }
 
 /// Closed-class 1SG / standing-directive stance detector for Ince PID Synergy Gate.
-/// hardcode-scan: closed-class (English first-person pronouns and deontic directive modals).
 fn turn_has_1sg_or_directive_stance(tr: &TurnIx) -> bool {
     if tr.field != 0 || tr.is_question || tr.is_backchannel {
         return false;
@@ -164,14 +162,6 @@ fn turn_has_1sg_or_directive_stance(tr: &TurnIx) -> bool {
     false
 }
 
-#[inline]
-fn score_to_q16(v: f32) -> i64 {
-    if v <= 0.0 || !v.is_finite() {
-        0
-    } else {
-        ieee754_bits_to_q16(v.to_bits()).min(i64::MAX as u64) as i64
-    }
-}
 
 /// Apply Ziv-Merhav SAM Structural Tie-Breaker + Ince PID Synergy Gate + Local ITCC Rescue.
 pub(in crate::retrieval) fn apply_itcc_zmsam_pid_q16(ctx: &mut RankCtx<'_>) {
@@ -207,7 +197,7 @@ pub(in crate::retrieval) fn apply_itcc_zmsam_pid_q16(ctx: &mut RankCtx<'_>) {
     // Evaluate Top-5 candidate turns using Ziv-Merhav SAM + Ince PID Synergy.
     let top_n = ctx.final_turn_indices.len().min(5);
     let head_ti = ctx.final_turn_indices[0];
-    let head_sc = score_to_q16(ctx.t_scene.get(head_ti).copied().unwrap_or(0.0));
+    let head_sc = ctx.t_scene_q16(head_ti);
     let mut sam_buf: Vec<u32> = Vec::with_capacity(64);
 
     let score_turn_zm_pid = |ti: usize, buf: &mut Vec<u32>| -> (i64, usize, bool) {
@@ -241,7 +231,7 @@ pub(in crate::retrieval) fn apply_itcc_zmsam_pid_q16(ctx: &mut RankCtx<'_>) {
 
     for pos in 1..top_n {
         let cand_ti = ctx.final_turn_indices[pos];
-        let cand_sc = score_to_q16(ctx.t_scene.get(cand_ti).copied().unwrap_or(0.0));
+        let cand_sc = ctx.t_scene_q16(cand_ti);
         // Only break tight ties or rescue clear contiguous-span / PID-synergy winners within 85% score band.
         if head_sc > 0 && cand_sc.saturating_mul(100) < head_sc.saturating_mul(96) {
             continue;

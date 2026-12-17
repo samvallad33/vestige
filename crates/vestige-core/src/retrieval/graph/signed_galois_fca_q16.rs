@@ -20,14 +20,11 @@ pub(in crate::retrieval) struct SignedGaloisScore {
 }
 
 /// Closed-class negation, avoidance, and prohibition triggers opening an exclusion scope.
-/// hardcode-scan: closed-class (negation, prohibition, and avoidance function words only).
 fn is_closed_class_exclusion_trigger(w: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "avoid", "avoiding", "avoids", "cannot", "cant", "dont", "except", "exclude", "forbid",
         "free", "never", "no", "not", "shouldnt", "without", "wont",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["excluding", "forbidden"];
     S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }

@@ -182,8 +182,6 @@ libc = "0.2"
 process-wrap = { version = "11.0.0", features = ["process-group"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock = { workspace = true }
-seccompiler = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 process-wrap = { version = "11.0.0", features = ["job-object"] }

@@ -2759,7 +2759,7 @@ impl MemoryStoreSend for StrataMemory {
         let is_code_memory = store.node_record(node_id).is_some_and(|r| {
             retrievable(r)
                 && r.scope == scope.trim()
-                && matches!(r.node_type.as_str(), "pattern" | "decision")
+                && matches!(r.node_type.as_str(), "pattern" | "decision" | "rule" | "lesson")
         });
         if !is_code_memory {
             return Err(StorageError::Init(
@@ -3704,7 +3704,7 @@ impl StrataMemory {
             .saturating_add(usize::try_from(limit).unwrap_or(0))
             .min(records.len());
         let cmp = |a: &&NodeRecord, b: &&NodeRecord| {
-            b.created_at_ms.cmp(&a.created_at_ms).then(a.id.cmp(&b.id))
+            b.created_at_ms.cmp(&a.created_at_ms).then(b.id.cmp(&a.id))
         };
         if end < records.len() {
             records.select_nth_unstable_by(end, cmp);

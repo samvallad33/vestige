@@ -1,25 +1,216 @@
-//! Offline-attenuable HMAC-BLAKE3 Subagent Passports, actor provenance,
-//! anchor staleness watch, and claim verification.
+//! Offline-attenuable HMAC-BLAKE3 Subagent Passports, CSPRNG store key provisioning,
+//! linearizable live revocation ledger, actor provenance, anchor staleness watch, and claim verification.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const PASSPORT_ENV_VAR: &str = "VESTIGE_PASSPORT";
 
-pub fn derive_store_passport_secret(data_dir: &Path) -> [u8; 32] {
-    let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+fn generate_os_csprng_32() -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"vestige-subagent-passport-root-v1:");
-    h.update(canonical.to_string_lossy().as_bytes());
-    if let Ok(bytes) = std::fs::read(canonical.join("actor.key"))
-        .or_else(|_| std::fs::read(canonical.join("receipt-signing.key")))
+    h.update(b"vestige-csprng-seed-v2:");
+    #[cfg(unix)]
     {
-        h.update(&bytes);
+        let mut urandom_buf = [0_u8; 32];
+        if let Ok(mut f) = File::open("/dev/urandom")
+            && f.read_exact(&mut urandom_buf).is_ok()
+        {
+            h.update(&urandom_buf);
+        }
     }
+    // Mix 512 bits of OS-CSPRNG-seeded stdlib SipHash keys (BCryptGenRandom / arc4random / getrandom).
+    for idx in 0_u64..8 {
+        let rs = RandomState::new();
+        let mut sh = rs.build_hasher();
+        sh.write_u64(idx ^ u64::from(std::process::id()));
+        h.update(&sh.finish().to_le_bytes());
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
+    h.update(&nanos.to_le_bytes());
     *h.finalize().as_bytes()
+}
+
+fn ephemeral_fallback_secret() -> [u8; 32] {
+    static EPHEMERAL: OnceLock<[u8; 32]> = OnceLock::new();
+    *EPHEMERAL.get_or_init(generate_os_csprng_32)
+}
+
+fn derive_from_raw_key_material(raw: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"vestige-subagent-passport-root-v2:");
+    h.update(raw);
+    *h.finalize().as_bytes()
+}
+
+/// Loads or atomically provisions a 32-byte CSPRNG root secret inside `data_dir` on first boot.
+/// Never falls back to hashing the predictable `data_dir` path string.
+pub fn derive_store_passport_secret(data_dir: &Path) -> [u8; 32] {
+    let base = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    for existing_name in ["passport.key", "actor.key", "receipt-signing.key"] {
+        if let Ok(bytes) = fs::read(base.join(existing_name))
+            && bytes.len() >= 32
+        {
+            return derive_from_raw_key_material(&bytes);
+        }
+    }
+
+    if fs::create_dir_all(&base).is_err() {
+        return ephemeral_fallback_secret();
+    }
+    let base = fs::canonicalize(&base).unwrap_or(base);
+    let key_path = base.join("passport.key");
+    if let Ok(bytes) = fs::read(&key_path)
+        && bytes.len() >= 32
+    {
+        return derive_from_raw_key_material(&bytes);
+    }
+
+    let fresh = generate_os_csprng_32();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp_path = base.join(format!(
+        ".passport.key.tmp.{}.{nanos}",
+        std::process::id()
+    ));
+
+    let write_tmp_ok = {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp_path).and_then(|mut f| {
+            f.write_all(&fresh)?;
+            f.sync_all()
+        })
+    };
+
+    if write_tmp_ok.is_ok() {
+        // Atomic link ensures concurrent first-boot readers never observe a 0-byte key file.
+        if fs::hard_link(&tmp_path, &key_path).is_err() && !key_path.exists() {
+            let _ = fs::rename(&tmp_path, &key_path);
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    if let Ok(bytes) = fs::read(&key_path)
+        && bytes.len() >= 32
+    {
+        return derive_from_raw_key_material(&bytes);
+    }
+    ephemeral_fallback_secret()
+}
+
+fn revocation_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("reflex").join(".revocation.lock")
+}
+
+fn revocation_ledger_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("reflex").join("revoked-passports.json")
+}
+
+fn read_revoked_set_unlocked(data_dir: &Path) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    if let Ok(raw) = fs::read_to_string(revocation_ledger_path(data_dir))
+        && let Ok(parsed) = serde_json::from_str::<BTreeSet<String>>(&raw)
+    {
+        set.extend(parsed);
+    }
+    if let Ok(rt_raw) = fs::read_to_string(data_dir.join("reflex/kernel-runtime.json"))
+        && let Ok(val) = serde_json::from_str::<Value>(&rt_raw)
+    {
+        for key in ["revoked_passports", "revokedPassports"] {
+            if let Some(arr) = val.get(key).and_then(Value::as_array) {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    set.insert(item.to_string());
+                }
+            } else if let Some(obj) = val.get(key).and_then(Value::as_object) {
+                for k in obj.keys() {
+                    set.insert(k.clone());
+                }
+            }
+        }
+    }
+    set
+}
+
+/// Atomically and linearizably records `passport_id` in `<data_dir>/reflex/revoked-passports.json`.
+/// Returns `Ok(true)` if newly revoked, or `Ok(false)` if already present in the revocation ledger.
+pub fn revoke_passport(data_dir: &Path, passport_id: &str) -> Result<bool, String> {
+    let trimmed = passport_id.trim();
+    if trimmed.is_empty() {
+        return Err("empty passport_id".to_string());
+    }
+    let reflex_dir = data_dir.join("reflex");
+    fs::create_dir_all(&reflex_dir).map_err(|e| format!("create reflex dir failed: {e}"))?;
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(revocation_lock_path(data_dir))
+        .map_err(|e| format!("open revocation lock failed: {e}"))?;
+    lock_file
+        .lock()
+        .map_err(|e| format!("acquire revocation lock failed: {e}"))?;
+
+    let mut set = read_revoked_set_unlocked(data_dir);
+    let newly_inserted = set.insert(trimmed.to_string());
+    let json =
+        serde_json::to_vec(&set).map_err(|e| format!("serialize revocation ledger failed: {e}"))?;
+    let ledger_path = revocation_ledger_path(data_dir);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp = reflex_dir.join(format!(
+        ".revoked-passports.json.tmp.{}.{nanos}",
+        std::process::id()
+    ));
+    {
+        let mut f = File::create(&tmp).map_err(|e| format!("create temp ledger failed: {e}"))?;
+        f.write_all(&json)
+            .map_err(|e| format!("write temp ledger failed: {e}"))?;
+        let _ = f.sync_all();
+    }
+    fs::rename(&tmp, &ledger_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename revocation ledger failed: {e}")
+    })?;
+    let _ = lock_file.unlock();
+    Ok(newly_inserted)
+}
+
+/// Checks the live revocation ledger under shared file lock so concurrent revocations linearize cleanly.
+pub fn is_passport_revoked(data_dir: &Path, passport_id: &str) -> bool {
+    let trimmed = passport_id.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lock_path = revocation_lock_path(data_dir);
+    if lock_path.exists()
+        && let Ok(lock_file) = OpenOptions::new().read(true).open(&lock_path)
+    {
+        let _ = lock_file.lock_shared();
+        let res = read_revoked_set_unlocked(data_dir).contains(trimmed);
+        let _ = lock_file.unlock();
+        return res;
+    }
+    read_revoked_set_unlocked(data_dir).contains(trimmed)
 }
 
 fn tool_leaf_lower(raw: &str) -> String {
@@ -30,6 +221,17 @@ fn tool_leaf_lower(raw: &str) -> String {
     leaf.replace('-', "_")
 }
 
+fn is_non_filesystem_memory_tool(leaf: &str) -> bool {
+    let clean = leaf
+        .strip_prefix("vestige:")
+        .or_else(|| leaf.strip_prefix("vestige."))
+        .unwrap_or(leaf);
+    matches!(
+        clean,
+        "recall" | "smart_recall" | "remember" | "causal_walk" | "prove" | "session" | "precedent" | "curate"
+    )
+}
+
 fn lowercase_drive_prefix(s: &mut str) {
     if s.as_bytes().get(1) == Some(&b':')
         && let Some(first) = s.get_mut(..1)
@@ -38,36 +240,44 @@ fn lowercase_drive_prefix(s: &mut str) {
     }
 }
 
-fn resolve_symlink_aware_path(raw: &str, cwd: Option<&Path>) -> Option<String> {
-    let norm_raw = raw.trim().replace('\\', "/");
-    if norm_raw.is_empty() || norm_raw.split('/').any(|seg| seg == "..") {
-        return None;
+fn fold_lexical_components(path: &Path) -> Option<PathBuf> {
+    let mut prefix: Option<String> = None;
+    let mut has_root = false;
+    let mut stack: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(pref) => {
+                let raw_p = pref.as_os_str().to_string_lossy().replace('\\', "/");
+                let mut s = raw_p.strip_prefix("//?/").unwrap_or(&raw_p).to_string();
+                lowercase_drive_prefix(&mut s);
+                prefix = Some(s);
+            }
+            Component::RootDir => has_root = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop()?;
+            }
+            Component::Normal(seg) => stack.push(seg.to_string_lossy().into_owned()),
+        }
     }
-    let candidate = Path::new(&norm_raw);
-    let joined: PathBuf = if candidate.is_absolute() || norm_raw.as_bytes().get(1) == Some(&b':') {
-        candidate.to_path_buf()
+    let mut out = if let Some(p) = prefix {
+        if has_root {
+            PathBuf::from(format!("{p}/"))
+        } else {
+            PathBuf::from(p)
+        }
+    } else if has_root {
+        PathBuf::from("/")
     } else {
-        cwd.map_or_else(|| candidate.to_path_buf(), |base| base.join(candidate))
+        PathBuf::new()
     };
+    for part in stack {
+        out.push(part);
+    }
+    Some(out)
+}
 
-    let mut probe: &Path = &joined;
-    let mut tail_rev: Vec<String> = Vec::new();
-    let resolved = loop {
-        if let Ok(mut full) = std::fs::canonicalize(probe) {
-            for seg in tail_rev.iter().rev() {
-                full.push(seg);
-            }
-            break full;
-        }
-        match (probe.file_name(), probe.parent()) {
-            (Some(name), Some(parent)) if parent != probe => {
-                tail_rev.push(name.to_string_lossy().into_owned());
-                probe = parent;
-            }
-            _ => break joined.clone(),
-        }
-    };
-
+fn format_canonical_path(resolved: &Path) -> Option<String> {
     let mut clean_parts: Vec<String> = Vec::new();
     let mut has_root = false;
     for comp in resolved.components() {
@@ -80,7 +290,9 @@ fn resolve_symlink_aware_path(raw: &str, cwd: Option<&Path>) -> Option<String> {
             }
             Component::RootDir => has_root = true,
             Component::CurDir => {}
-            Component::ParentDir => return None,
+            Component::ParentDir => {
+                clean_parts.pop()?;
+            }
             Component::Normal(seg) => clean_parts.push(seg.to_string_lossy().into_owned()),
         }
     }
@@ -91,6 +303,47 @@ fn resolve_symlink_aware_path(raw: &str, cwd: Option<&Path>) -> Option<String> {
     };
     lowercase_drive_prefix(&mut out);
     Some(out)
+}
+
+/// Joins `cwd` BEFORE lexical `..` folding (supporting monorepo `../shared/schema.ts`),
+/// then canonicalizes the deepest existing ancestor identically across prefixes and targets
+/// (supporting `/private/var/folders`, git worktrees, and pnpm symlinks while catching symlink escapes).
+fn resolve_symlink_aware_path(raw: &str, cwd: Option<&Path>) -> Option<String> {
+    let norm_raw = raw.trim().replace('\\', "/");
+    if norm_raw.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(&norm_raw);
+    let joined: PathBuf = if candidate.is_absolute() || norm_raw.as_bytes().get(1) == Some(&b':') {
+        candidate.to_path_buf()
+    } else if let Some(base) = cwd {
+        let canon_base = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+        canon_base.join(candidate)
+    } else {
+        candidate.to_path_buf()
+    };
+
+    let folded = fold_lexical_components(&joined)?;
+    let mut probe: &Path = &folded;
+    let mut tail_rev: Vec<String> = Vec::new();
+    let resolved = loop {
+        if let Ok(mut full) = fs::canonicalize(probe) {
+            for seg in tail_rev.iter().rev() {
+                full.push(seg);
+            }
+            break full;
+        }
+        match (probe.file_name(), probe.parent()) {
+            (Some(name), Some(parent)) if parent != probe => {
+                tail_rev.push(name.to_string_lossy().into_owned());
+                probe = parent;
+            }
+            _ => break folded.clone(),
+        }
+    };
+
+    let refolded = fold_lexical_components(&resolved)?;
+    format_canonical_path(&refolded)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +453,20 @@ impl SubagentPassport {
         self.verify_in_cwd(root_secret, ctx, None, &[])
     }
 
+    pub fn verify_with_revocation(
+        &self,
+        data_dir: &Path,
+        root_secret: &[u8; 32],
+        ctx: &CapabilityContext,
+        cwd: Option<&Path>,
+        extra_paths: &[String],
+    ) -> Result<(), &'static str> {
+        if is_passport_revoked(data_dir, &self.passport_id) {
+            return Err("PassportRevoked");
+        }
+        self.verify_in_cwd(root_secret, ctx, cwd, extra_paths)
+    }
+
     pub fn encode_token(&self) -> String {
         let bytes = serde_json::to_vec(self).unwrap_or_default();
         let mut out = String::with_capacity(4 + bytes.len() * 2);
@@ -281,6 +548,24 @@ impl SubagentPassport {
                     }
                 }
                 Caveat::AllowPathPrefixes(prefixes) => {
+                    let norm_prefixes: Vec<String> = prefixes
+                        .iter()
+                        .filter_map(|p| resolve_symlink_aware_path(p, cwd))
+                        .collect();
+                    if norm_prefixes.is_empty() {
+                        return Err("PathDeniedByCaveat");
+                    }
+                    let is_allowed_norm = |norm_cmp: &str| -> bool {
+                        norm_prefixes.iter().any(|p| {
+                            if p == "/" {
+                                norm_cmp.starts_with('/')
+                            } else {
+                                !p.is_empty()
+                                    && (norm_cmp == *p || norm_cmp.starts_with(&format!("{p}/")))
+                            }
+                        })
+                    };
+
                     let all_paths: Vec<&str> = ctx
                         .target_path
                         .as_deref()
@@ -289,35 +574,36 @@ impl SubagentPassport {
                         .filter(|p| !p.trim().is_empty())
                         .collect();
                     if all_paths.is_empty() {
-                        return Err("PathDeniedByCaveat");
+                        if is_non_filesystem_memory_tool(&ctx_leaf) {
+                            continue;
+                        }
+                        let Some(cwd_path) = cwd else {
+                            return Err("PathDeniedByCaveat");
+                        };
+                        let Some(norm_cwd) =
+                            resolve_symlink_aware_path(&cwd_path.to_string_lossy(), None)
+                        else {
+                            return Err("PathDeniedByCaveat");
+                        };
+                        if !is_allowed_norm(&norm_cwd) {
+                            return Err("PathDeniedByCaveat");
+                        }
+                        continue;
                     }
-                    let norm_prefixes: Vec<String> = prefixes
-                        .iter()
-                        .filter_map(|p| resolve_symlink_aware_path(p, cwd))
-                        .collect();
                     for raw_target in all_paths {
                         let Some(norm_cmp) = resolve_symlink_aware_path(raw_target, cwd) else {
                             return Err("PathDeniedByCaveat");
                         };
-                        let allowed = norm_prefixes.iter().any(|p| {
-                            if p == "/" {
-                                norm_cmp.starts_with('/')
-                            } else {
-                                !p.is_empty()
-                                    && (norm_cmp == *p || norm_cmp.starts_with(&format!("{p}/")))
-                            }
-                        });
-                        if !allowed {
+                        if !is_allowed_norm(&norm_cmp) {
                             return Err("PathDeniedByCaveat");
                         }
                     }
                 }
                 Caveat::AllowNamespacePrefix(ns_prefix) => {
-                    if ctx
-                        .p2p_namespace
-                        .as_ref()
-                        .is_some_and(|ns| !ns.starts_with(ns_prefix))
-                    {
+                    let Some(ns) = ctx.p2p_namespace.as_deref().filter(|s| !s.is_empty()) else {
+                        return Err("NamespaceDeniedByCaveat");
+                    };
+                    if !ns.starts_with(ns_prefix) {
                         return Err("NamespaceDeniedByCaveat");
                     }
                 }
@@ -428,16 +714,9 @@ pub fn verify_completion_claim(
     execution_receipt_hash: Option<&[u8; 32]>,
 ) -> Result<bool, &'static str> {
     let low = claim_text.to_ascii_lowercase();
-    let claims_done = [
-        "completed",
-        "fixed",
-        "deployed",
-        "merged",
-        "executed",
-        "resolved",
-    ]
-    .iter()
-    .any(|kw| low.contains(kw));
+    let claims_done = low
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|w| matches!(w, "completed" | "fixed" | "deployed" | "merged" | "executed" | "resolved"));
     if claims_done && execution_receipt_hash.is_none() {
         return Err("ForgedReasoningMissingExecutionReceipt");
     }

@@ -37,8 +37,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             ix,
             plan,
             &ctx.s_exact_mask,
-            s_score,
-            bridge_boost,
+            crate::retrieval::rank::context::Q16Scores(s_score),
+            crate::retrieval::rank::context::Q16Scores(bridge_boost),
             &mut final_session_indices,
         );
     }

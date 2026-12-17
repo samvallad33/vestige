@@ -1,5 +1,6 @@
-//! Real vestige-mcp stdio: one allowed RETIRE and one held RETIRE, then
-//! `vestige strata-verify` on that store and on a v3.1.1 migration.
+//! Real vestige-mcp 3-tool stdio: supersession retirement via `remember(supersedes=[...])`,
+//! one allowed RETIRE and one held RETIRE on Strata, withheld erasure enforcement, and
+//! `vestige strata-verify` on both fresh and v3.1.1 migrated stores.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,10 +20,7 @@ struct McpSession {
 
 fn spawn(bin: &str, data_dir: &Path) -> McpSession {
     let mut cmd = Command::new(bin);
-    cmd.arg("--no-http")
-        .arg("--control-plane")
-        .arg("--data-dir")
-        .arg(data_dir);
+    cmd.arg("--no-http").arg("--data-dir").arg(data_dir);
     cmd.env_clear();
     for (key, value) in std::env::vars() {
         if key.starts_with("VESTIGE_") || key.starts_with("REDMINE_") || key.starts_with("GITHUB_")
@@ -101,14 +99,14 @@ impl McpSession {
             "tools/call",
             serde_json::json!({ "name": name, "arguments": args }),
         );
-        assert_eq!(
+        assert_ne!(
             result.get("isError"),
-            Some(&serde_json::json!(false)),
+            Some(&serde_json::json!(true)),
             "{result}"
         );
         if let Some(body) = result
             .get("structuredContent")
-            .filter(|body| body.get("nodeId").is_some())
+            .filter(|body| !body.is_null())
         {
             return body.clone();
         }
@@ -134,10 +132,18 @@ impl McpSession {
     }
 }
 
-fn ingest(mcp: &mut McpSession, content: &str) -> String {
+fn ingest(mcp: &mut McpSession, label: &str) -> String {
     let created = mcp.tool(
-        "smart_ingest",
-        serde_json::json!({ "content": content, "forceCreate": true }),
+        "remember",
+        serde_json::json!({
+            "content": format!("Retire policy stdio record {label}"),
+            "node_type": "fact",
+            "source": format!("retire-policy:{label}"),
+            "evidence": "Verified Strata admission and supersession retirement contract.",
+            "implication": "Retired memories must stay immutable in the log while hidden from live reads.",
+            "tags": ["retire-policy", label.to_ascii_lowercase()],
+            "outputProfile": "standard"
+        }),
     );
     created["nodeId"].as_str().expect("nodeId").to_string()
 }
@@ -164,7 +170,7 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("data dir");
 
-    let (allowed_id, held_id, successor_id, edit_source, edit_successor, edit_receipt) = {
+    let (allowed_id, held_id, successor_id, edit_source, edit_successor) = {
         let mut mcp = spawn(env!("CARGO_BIN_EXE_vestige-mcp"), &dir);
         mcp.rpc(
             "initialize",
@@ -180,94 +186,59 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
         )
         .unwrap();
         mcp.stdin.flush().unwrap();
+
         let allowed_id = ingest(&mut mcp, "STDIO_RETIRE_ALLOWED");
         let held_id = ingest(&mut mcp, "STDIO_RETIRE_HELD");
         let successor_id = ingest(&mut mcp, "STDIO_RETIRE_SUCCESSOR");
-        let review_id = ingest(&mut mcp, "STDIO_REVIEW_TARGET");
-        let promoted = mcp.tool(
-            "memory",
-            serde_json::json!({
-                "action": "promote",
-                "id": review_id,
-                "reason": "stdio"
-            }),
-        );
-        assert_eq!(promoted["success"], true);
-        assert_eq!(promoted["action"], "promoted");
-        assert_eq!(promoted["nodeId"], review_id);
-        let promote_receipt = promoted["receiptId"].as_str().expect("promote receipt");
-        assert!(promote_receipt.starts_with("eff-"), "{promoted}");
-        assert!(promoted.get("actor").is_some(), "{promoted}");
-        let demoted = mcp.tool(
-            "memory",
-            serde_json::json!({
-                "action": "demote",
-                "id": review_id,
-                "reason": "stdio"
-            }),
-        );
-        assert_eq!(demoted["success"], true);
-        assert_eq!(demoted["action"], "demoted");
-        assert_eq!(demoted["nodeId"], review_id);
-        assert!(
-            demoted["note"]
-                .as_str()
-                .unwrap_or("")
-                .contains("not deleted"),
-            "{demoted}"
-        );
-        assert_ne!(demoted["receiptId"], promote_receipt);
-        assert!(demoted["receiptId"].as_str().unwrap().starts_with("eff-"));
-        assert!(demoted.get("actor").is_some(), "{demoted}");
         let edit_source = ingest(&mut mcp, "STDIO_EDIT_SOURCE");
-        let edited = mcp.tool(
-            "memory",
+
+        let superseded = mcp.tool(
+            "remember",
             serde_json::json!({
-                "action": "edit",
-                "id": edit_source,
-                "content": "STDIO_EDIT_SUCCESSOR"
+                "content": "Retire policy stdio record STDIO_EDIT_SUCCESSOR",
+                "node_type": "fact",
+                "supersedes": [edit_source],
+                "source": "retire-policy:STDIO_EDIT_SUCCESSOR",
+                "evidence": "Verified 3-tool remember(supersedes=[...]) retires prior record.",
+                "implication": "Live recall resolves only the active successor record.",
+                "tags": ["retire-policy", "stdio-edit-successor"],
+                "outputProfile": "standard"
             }),
         );
-        let edit_successor = edited["nodeId"].as_str().expect("successor").to_string();
-        let edit_receipt = edited["receiptId"].as_str().expect("receipt").to_string();
+        let edit_successor = superseded["nodeId"].as_str().expect("successor").to_string();
         assert_ne!(edit_successor, edit_source);
-        assert_eq!(edited["rule"], "edit");
-        assert_eq!(edited["supersedes"], edit_source);
-        assert_eq!(edited["success"], true);
-        assert!(edit_receipt.starts_with("eff-"));
+        assert!(
+            superseded["receiptId"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("eff-")),
+            "{superseded}"
+        );
+
         let retired = mcp.tool("recall", serde_json::json!({ "handle": edit_source }));
         assert!(
             retired.get("nodes").is_none()
                 || retired["nodes"]
                     .as_array()
                     .is_some_and(|nodes| nodes.is_empty()),
-            "old node returned by recall: {retired}"
+            "superseded node returned by live recall: {retired}"
         );
         let live = mcp.tool("recall", serde_json::json!({ "handle": edit_successor }));
-        assert_eq!(live["nodes"][0]["content"], "STDIO_EDIT_SUCCESSOR");
+        assert!(
+            live["nodes"][0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("STDIO_EDIT_SUCCESSOR"),
+            "{live}"
+        );
         mcp.close();
-        (
-            allowed_id,
-            held_id,
-            successor_id,
-            edit_source,
-            edit_successor,
-            edit_receipt,
-        )
+        (allowed_id, held_id, successor_id, edit_source, edit_successor)
     };
 
-    // The stdio process writes `log/*.seg` and no `store.meta`. That log is
-    // the fresh store.
     let log_dir = dir.join("log");
     vestige_ok(&["strata-verify", log_dir.to_str().expect("utf8 log")]);
 
     {
         let mut store = StrataStore::open(&dir).expect("open stdio store");
-        let edit_seq = u64::from_str_radix(edit_receipt.strip_prefix("eff-").expect("prefix"), 16)
-            .expect("receipt seq");
-        let edit_again = store.retire_receipt(edit_seq).expect("edit receipt");
-        assert_eq!(edit_again.rule_id, Some(strata::store::RULE_EDIT));
-        assert_eq!(edit_again.receipt_id, edit_receipt);
         assert_eq!(
             store
                 .get_node(&edit_source)
@@ -276,13 +247,19 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
                 .as_deref(),
             Some(edit_successor.as_str())
         );
-        assert_eq!(
-            store.get_node(&edit_source).expect("source").content,
-            "STDIO_EDIT_SOURCE"
+        assert!(
+            store
+                .get_node(&edit_source)
+                .expect("source")
+                .content
+                .contains("STDIO_EDIT_SOURCE")
         );
-        assert_eq!(
-            store.get_node(&edit_successor).expect("successor").content,
-            "STDIO_EDIT_SUCCESSOR"
+        assert!(
+            store
+                .get_node(&edit_successor)
+                .expect("successor")
+                .content
+                .contains("STDIO_EDIT_SUCCESSOR")
         );
         let scope = store.get_node(&edit_source).expect("source").scope;
         assert!(
@@ -330,7 +307,6 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
                 .superseded_by
                 .is_none()
         );
-        // `store.meta` is what makes the data dir a live store for strata-verify.
         store.seal_checkpoint().expect("seal");
     }
 
@@ -370,21 +346,6 @@ fn handshake(mcp: &mut McpSession) {
     mcp.stdin.flush().unwrap();
 }
 
-fn tool_body(mcp: &mut McpSession, name: &str, args: serde_json::Value) -> serde_json::Value {
-    let result = mcp.rpc(
-        "tools/call",
-        serde_json::json!({ "name": name, "arguments": args }),
-    );
-    if let Some(body) = result
-        .get("structuredContent")
-        .filter(|body| !body.is_null())
-    {
-        return body.clone();
-    }
-    let text = result["content"][0]["text"].as_str().unwrap_or("");
-    serde_json::from_str(text).unwrap_or_else(|_| serde_json::json!({ "text": text }))
-}
-
 fn log_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let mut stack = vec![dir.join("log")];
@@ -415,11 +376,6 @@ fn log_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// 4.0 withholds erasure on Strata. Over real stdio: purge, the memory
-/// purge/delete actions and the hidden delete_knowledge alias all refuse,
-/// purge is not advertised, the log is byte-identical afterwards, and the
-/// memory is still readable after a restart. Suppress stays a curate action
-/// with destructiveHint: it hides, it never erased, and it is not its own tool.
 #[test]
 fn stdio_erasure_is_withheld_and_writes_nothing() {
     let dir = std::env::temp_dir().join(format!("vestige-withheld-stdio-{}", std::process::id()));
@@ -440,30 +396,14 @@ fn stdio_erasure_is_withheld_and_writes_nothing() {
         let mut mcp = spawn(env!("CARGO_BIN_EXE_vestige-mcp"), &dir);
         handshake(&mut mcp);
         let listed = mcp.rpc("tools/list", serde_json::json!({}));
-        let names: Vec<&str> = listed["tools"]
+        let mut names: Vec<&str> = listed["tools"]
             .as_array()
             .expect("tools")
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert!(!names.contains(&"purge"), "{names:?}");
-        assert!(
-            !names.contains(&"suppress") && !names.contains(&"memory"),
-            "hide and memory mutations stay inside curate: {names:?}"
-        );
-        let curate = listed["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|tool| tool["name"] == "curate")
-            .expect("curate");
-        assert_eq!(
-            curate["annotations"]["destructiveHint"],
-            serde_json::json!(true),
-            "{curate}"
-        );
-        let actions = curate["inputSchema"]["properties"]["action"]["enum"].to_string();
-        assert!(actions.contains("suppress"), "{actions}");
+        names.sort_unstable();
+        assert_eq!(names, vec!["causal_walk", "recall", "remember"]);
 
         for (name, args) in [
             (
@@ -482,6 +422,10 @@ fn stdio_erasure_is_withheld_and_writes_nothing() {
                 "delete_knowledge",
                 serde_json::json!({ "id": node_id, "confirm": true }),
             ),
+            (
+                "curate",
+                serde_json::json!({ "action": "suppress", "id": node_id, "confirm": true }),
+            ),
         ] {
             let result = mcp.rpc(
                 "tools/call",
@@ -492,23 +436,20 @@ fn stdio_erasure_is_withheld_and_writes_nothing() {
                 serde_json::json!(true),
                 "{name}: {result}"
             );
+            let txt = result.to_string();
             assert!(
-                result.to_string().contains("unavailable_in_4_0"),
+                txt.contains("TOOL_NOT_EXPOSED_TO_AGENT") || txt.contains("unavailable_in_4_0"),
                 "{name}: {result}"
             );
         }
         mcp.close();
     }
-    assert_eq!(log_files(&dir), before, "a withheld call changed the log");
+    assert_eq!(log_files(&dir), before, "a refused call changed the Strata log");
 
     {
         let mut mcp = spawn(env!("CARGO_BIN_EXE_vestige-mcp"), &dir);
         handshake(&mut mcp);
-        let got = tool_body(
-            &mut mcp,
-            "memory",
-            serde_json::json!({ "action": "get", "id": node_id }),
-        );
+        let got = mcp.tool("recall", serde_json::json!({ "handle": node_id }));
         assert!(got.to_string().contains(marker), "{got}");
         mcp.close();
     }

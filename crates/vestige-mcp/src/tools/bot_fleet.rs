@@ -52,7 +52,6 @@ fn prefix(s: &str, n: usize) -> &str {
 pub use crate::unicode_firewall::{ConcealmentHit, scan_concealed_unicode};
 
 fn is_biba_high_integrity_path(path: &str) -> bool {
-    // hardcode-scan: protocol (control-plane file paths for Biba integrity boundary)
     const EXACT_OR_PREFIX: &[&str] = &[
         ".github/workflows/",
         ".git/hooks/",
@@ -131,7 +130,6 @@ pub fn scan_unsafe_rust_utf8_slices(line: &str) -> Vec<String> {
         ".into_bytes()",
         ".bytes()",
     ];
-    // hardcode-scan: protocol (Rust AST byte/slice identifier tokens)
     const SAFE_LEAVES: &[&str] = &[
         "byte", "buf", "digest", "hex", "hash", "sha", "vec", "arr", "slice", "turns", "sess",
         "items", "args", "ids",
@@ -524,7 +522,6 @@ pub fn render_shield_sarif(report: &ShieldReport) -> Value {
             1,
         ));
     }
-    // hardcode-scan: protocol (SARIF 2.1.0 reportingDescriptor level enum names)
     let rules: Vec<Value> = [
         ("VST-UNICODE-001", "ConcealedUnicodeSmuggling", "error", "Invisible Unicode TAG, Trojan Bidi override, or zero-width stealth character"),
         ("VST-SECRET-001", "HardBlockSecretPattern", "error", "Credential or private key pattern detected in added diff lines"),
@@ -790,7 +787,6 @@ fn strip_vestige_projection_fence(content: &str) -> String {
 }
 
 fn extract_cited_repo_paths(text: &str) -> Vec<String> {
-    // hardcode-scan: protocol (source/config file extensions for dead-reference auditing)
     const EXTS: &[&str] = &[
         ".rs", ".ts", ".tsx", ".js", ".svelte", ".py", ".sh", ".toml", ".yml", ".yaml", ".md",
     ];
@@ -828,7 +824,6 @@ fn extract_cited_repo_paths(text: &str) -> Vec<String> {
 
 pub fn run_hygiene_audit(repo: &Path, max_commits: usize) -> Result<HygieneReport, String> {
     const SEP: &str = "---VESTIGE-HYGIENE-SEP---";
-    // hardcode-scan: protocol (standard agent instruction rule filenames)
     const RULE_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".cursorrules"];
 
     if !repo.is_dir() {

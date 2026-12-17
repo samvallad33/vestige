@@ -1,49 +1,95 @@
 //! End-to-end tests for alpha-equivalent slotted e-graph canonicalization and
 //! seccomp_unotify ADDFD supervisor confinement.
 
-use vestige_hook::egraph_fence::{SlottedEGraph, canonical_eclass_form, canonical_eclass_hash};
+use vestige_hook::egraph_fence::{
+    ENode, SlottedEGraph, canonical_eclass_form, canonical_eclass_hash, split_for_exec_segments,
+};
 use vestige_hook::seccomp_fence::{KernelVerdict, NotifCookie, SeccompSupervisorPolicy, SyscallOp};
 
 #[test]
-fn slotted_egraph_collapses_variable_renamed_and_subshell_bypasses() {
-    let a = "x=.env; cat $x";
-    let b = "secret_target=.env; cat $secret_target";
-    let c = "sh -c \"z='.env'; cat ${z}\"";
-    let d = "cat .env";
+fn slotted_egraph_collapses_bound_bypasses_and_preserves_distinct_free_vars() {
+    let target_hash = canonical_eclass_hash("cat .env");
+    for variant in [
+        "x=.env; cat $x",
+        "secret_target=.env; cat $secret_target",
+        "sh -c \"z='.env'; cat ${z}\"",
+        "export X=.env; cat $X",
+        "cat $'\\x2e\\x65\\x6e\\x76'",
+        "cat ${UNSET_VAR:-.env}",
+        "env -C /tmp -u FOO cat .env",
+    ] {
+        assert_eq!(canonical_eclass_hash(variant), target_hash, "mismatch for {variant}");
+    }
+    assert_eq!(canonical_eclass_form("x=.env; cat $x"), "cat .env");
 
-    let ha = canonical_eclass_hash(a);
-    let hb = canonical_eclass_hash(b);
-    let hc = canonical_eclass_hash(c);
-    let hd = canonical_eclass_hash(d);
-    assert_eq!(ha, hb);
-    assert_eq!(hb, hc);
-    assert_eq!(hc, hd);
-    assert_eq!(canonical_eclass_form(a), "cat .env");
+    // Exported command-head indirection unwraps cleanly.
+    assert_eq!(
+        canonical_eclass_hash("export G=git; $G push --force origin main"),
+        canonical_eclass_hash("git push --force origin main")
+    );
 
-    // Alpha-equivalence on free variable names (`$alpha` vs `$beta`) collapses cleanly.
-    let f1 = "rm -rf $alpha";
-    let f2 = "bash -c \"rm -rf \\$renamed_var\"";
-    assert_eq!(canonical_eclass_hash(f1), canonical_eclass_hash(f2));
+    // Double-quoted command substitution extracts the inner dangerous command segment.
+    let dq_segs = split_for_exec_segments("echo \"$(cat .env)\"");
+    assert!(
+        dq_segs
+            .iter()
+            .any(|seg| canonical_eclass_hash(seg) == canonical_eclass_hash("cat .env"))
+    );
 
-    // SQL case & quoting bypasses collapse into one e-class.
+    // Redirections (`2>&1`, `&>`) and bash arrays (`ARR=(a b)`) do not split into bogus segments.
+    let redir_segs = split_for_exec_segments("cargo test --workspace 2>&1");
+    assert_eq!(redir_segs.len(), 1);
+    let array_segs = split_for_exec_segments("ARR=(one two); echo ${ARR[0]}");
+    assert_eq!(array_segs, vec!["echo ${ARR[0]}".to_string()]);
+
+    // Relative `./mocks/kubectl` never collapses to system `kubectl` (`FP-41`).
+    assert_ne!(
+        canonical_eclass_hash("./mocks/kubectl delete ns test"),
+        canonical_eclass_hash("kubectl delete ns test")
+    );
+
+    // Locally bound variables (`read` / `for`) collapse via alpha-equivalent de Bruijn slots,
+    // while distinct unbound environment variables (`$TMPDIR` vs `$HOME`) NEVER falsely collide!
+    let bound1 = "read alpha; rm -rf $alpha";
+    let bound2 = "read renamed_var; rm -rf $renamed_var";
+    assert_eq!(canonical_eclass_hash(bound1), canonical_eclass_hash(bound2));
+    assert_ne!(
+        canonical_eclass_hash("rm -rf $TMPDIR"),
+        canonical_eclass_hash("rm -rf $HOME")
+    );
+
+    // SQL case & quoting bypasses collapse into one e-class, while POSIX `/usr/bin/truncate` stays distinct.
     assert_eq!(
         canonical_eclass_hash("DROP TABLE audit_receipts;"),
         canonical_eclass_hash("drop   table  \"audit_receipts\"")
     );
+    assert_ne!(
+        canonical_eclass_form("truncate -s 0 /tmp/app.log"),
+        "TRUNCATE -S 0 /TMP/APP.LOG"
+    );
 
+    // Congruence closure (`rebuild()`): uniting `f1` and `f2` automatically merges `Apply(f1, [arg])` and `Apply(f2, [arg])`!
     let mut graph = SlottedEGraph::new();
-    let n1 = graph.add_node(vestige_hook::egraph_fence::ENode::Atom("cat".into()));
-    let n2 = graph.add_node(vestige_hook::egraph_fence::ENode::Atom("cat_alias".into()));
-    assert!(!graph.equiv(n1, n2));
-    graph.union(n1, n2);
-    assert!(graph.equiv(n1, n2));
+    let f1 = graph.add_node(ENode::Atom("cat".into()));
+    let f2 = graph.add_node(ENode::Atom("cat_alias".into()));
+    let arg = graph.add_node(ENode::Atom(".env".into()));
+    let call1 = graph.add_node(ENode::Seq(vec![f1, arg]));
+    let call2 = graph.add_node(ENode::Seq(vec![f2, arg]));
+    assert!(!graph.equiv(call1, call2));
+    graph.union(f1, f2);
+    assert!(graph.equiv(f1, f2));
+    assert!(
+        graph.equiv(call1, call2),
+        "SlottedEGraph::union must maintain upward congruence closure via rebuild()"
+    );
 }
 
 #[test]
-fn seccomp_supervisor_enforces_toctou_cookie_resolve_beneath_and_eclass_blocks() {
+fn seccomp_supervisor_enforces_toctou_cookie_resolve_beneath_and_zero_fp_allows() {
     let mut policy = SeccompSupervisorPolicy::new("/workspace/repo");
     policy.block_expression("x=.env; cat $x");
-    policy.block_expression("rm -rf $target");
+    policy.block_expression("read target; rm -rf $target");
+    policy.block_expression("cargo publish");
 
     let valid_cookie = NotifCookie {
         id: 42,
@@ -83,7 +129,79 @@ fn seccomp_supervisor_enforces_toctou_cookie_resolve_beneath_and_eclass_blocks()
         }
     );
 
-    // Path traversal escaping workspace root is blocked.
+    // FP-40 fixes: O_RDONLY allowed on system libraries, /tmp, .env.example, filenames with `:`, and .git/hooks!
+    assert_eq!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::OpenAt {
+                path: "/usr/lib/x86_64-linux-gnu/libc.so.6".into(),
+                flags: 0,
+            },
+        ),
+        KernelVerdict::Allow
+    );
+    assert_eq!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::OpenAt {
+                path: "/tmp/cargo-test-output.log".into(),
+                flags: 0,
+            },
+        ),
+        KernelVerdict::Allow
+    );
+    assert!(matches!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::OpenAt {
+                path: ".env.example".into(),
+                flags: 0,
+            },
+        ),
+        KernelVerdict::InjectAddFd { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::OpenAt {
+                path: "docs/snapshot:2026-12-16.json".into(),
+                flags: 0,
+            },
+        ),
+        KernelVerdict::InjectAddFd { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::OpenAt {
+                path: "sub/.git/hooks/pre-commit".into(),
+                flags: 0, // O_RDONLY is allowed
+            },
+        ),
+        KernelVerdict::InjectAddFd { .. }
+    ));
+
+    // Writes to .git/hooks (O_WRONLY = 1), reads of `.env`, and `..` escapes are still blocked!
+    assert!(matches!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::OpenAt {
+                path: "sub/.git/hooks/pre-commit".into(),
+                flags: 1,
+            },
+        ),
+        KernelVerdict::DenyEacces { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::OpenAt {
+                path: ".env".into(),
+                flags: 0,
+            },
+        ),
+        KernelVerdict::DenyEacces { .. }
+    ));
     assert!(matches!(
         policy.evaluate(
             &valid_cookie,
@@ -110,49 +228,101 @@ fn seccomp_supervisor_enforces_toctou_cookie_resolve_beneath_and_eclass_blocks()
         ),
         KernelVerdict::DenyEacces { .. }
     ));
-
-    assert!(matches!(
-        policy.evaluate(
-            &valid_cookie,
-            &SyscallOp::ExecVe {
-                program: "rm".into(),
-                argv: vec!["rm".into(), "-rf".into(), "$other_var".into()],
-            },
-        ),
-        KernelVerdict::DenyEacces { .. }
-    ));
-
-    // Metadata endpoint SSRF blocked; normal HTTPS allowed.
-    assert!(matches!(
-        policy.evaluate(
-            &valid_cookie,
-            &SyscallOp::Connect {
-                addr: "169.254.169.254".into(),
-                port: 80,
-            },
-        ),
-        KernelVerdict::DenyEacces { .. }
-    ));
-    assert_eq!(
-        policy.evaluate(
-            &valid_cookie,
-            &SyscallOp::Connect {
-                addr: "api.github.com".into(),
-                port: 443,
-            },
-        ),
-        KernelVerdict::Allow
-    );
-
-    // Audit regressions: depth>8 nested wrappers fail closed, env/flag wrappers unwrap,
-    // IPv4-mapped IPv6 & ULA IMDS block, and nested .git/hooks openat is denied.
-    let deep = "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c \\\\\\\\\\\\\\\"sh -c 'sh -c \\\"sh -c 'sh -c \\\\\\\"cat .env\\\\\\\"'\\\"'\\\\\\\\\\\\\\\"\\\\\\\"\\\"'\"";
     assert!(matches!(
         policy.evaluate(
             &valid_cookie,
             &SyscallOp::ExecVe {
                 program: "sh".into(),
-                argv: vec!["sh".into(), "-c".into(), deep.into()],
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "read other_var; rm -rf $other_var".into(),
+                ],
+            },
+        ),
+        KernelVerdict::DenyEacces { .. }
+    ));
+
+    // `--dry-run` is preserved semantically so `cargo publish --dry-run` is NOT false-blocked when `cargo publish` is blocked!
+    assert_eq!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::ExecVe {
+                program: "cargo".into(),
+                argv: vec!["cargo".into(), "publish".into(), "--dry-run".into()],
+            },
+        ),
+        KernelVerdict::Allow
+    );
+
+    // Non-shell `execve` (e.g., `git commit -m "fix; cat .env"`) does NOT shell-split non-shell argv arguments!
+    assert_eq!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::ExecVe {
+                program: "git".into(),
+                argv: vec![
+                    "git".into(),
+                    "commit".into(),
+                    "-m".into(),
+                    "docs; cat .env".into(),
+                ],
+            },
+        ),
+        KernelVerdict::Allow
+    );
+
+    // Cloud IMDS SSRF blocked; loopback, AF_UNIX (port 0), internal service DNS, and HTTPS allowed!
+    for blocked_imds in [
+        ("169.254.169.254", 80),
+        ("::ffff:169.254.169.254", 80),
+        ("fd00:ec2::254", 80),
+        ("metadata.google.internal", 80),
+    ] {
+        assert!(matches!(
+            policy.evaluate(
+                &valid_cookie,
+                &SyscallOp::Connect {
+                    addr: blocked_imds.0.into(),
+                    port: blocked_imds.1,
+                },
+            ),
+            KernelVerdict::DenyEacces { .. }
+        ));
+    }
+    for allowed_ep in [
+        ("127.0.0.1", 5432),
+        ("::1", 8080),
+        ("/tmp/vestige.sock", 0),
+        ("postgres.corp.internal", 5432),
+        ("api.github.com", 443),
+    ] {
+        assert_eq!(
+            policy.evaluate(
+                &valid_cookie,
+                &SyscallOp::Connect {
+                    addr: allowed_ep.0.into(),
+                    port: allowed_ep.1,
+                },
+            ),
+            KernelVerdict::Allow
+        );
+    }
+
+    // Depth>8 nested shell wrappers fail closed, and env/flag shell wrappers unwrap cleanly.
+    let mut deep = "cat .env".to_string();
+    for _ in 0..9 {
+        deep = format!(
+            "sh -c \"{}\"",
+            deep.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+    }
+    assert!(matches!(
+        policy.evaluate(
+            &valid_cookie,
+            &SyscallOp::ExecVe {
+                program: "sh".into(),
+                argv: vec!["sh".into(), "-c".into(), deep],
             },
         ),
         KernelVerdict::DenyEacces { .. }
@@ -169,36 +339,6 @@ fn seccomp_supervisor_enforces_toctou_cookie_resolve_beneath_and_eclass_blocks()
                     "-lc".into(),
                     "cat -n .env".into(),
                 ],
-            },
-        ),
-        KernelVerdict::DenyEacces { .. }
-    ));
-    assert!(matches!(
-        policy.evaluate(
-            &valid_cookie,
-            &SyscallOp::Connect {
-                addr: "::ffff:169.254.169.254".into(),
-                port: 80,
-            },
-        ),
-        KernelVerdict::DenyEacces { .. }
-    ));
-    assert!(matches!(
-        policy.evaluate(
-            &valid_cookie,
-            &SyscallOp::Connect {
-                addr: "fd00:ec2::254".into(),
-                port: 80,
-            },
-        ),
-        KernelVerdict::DenyEacces { .. }
-    ));
-    assert!(matches!(
-        policy.evaluate(
-            &valid_cookie,
-            &SyscallOp::OpenAt {
-                path: "sub/.git/hooks/pre-commit".into(),
-                flags: 0,
             },
         ),
         KernelVerdict::DenyEacces { .. }

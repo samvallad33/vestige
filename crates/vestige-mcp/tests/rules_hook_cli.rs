@@ -6,6 +6,19 @@
 //! empty store, a bad payload or free text give empty stdout and exit 0. The
 //! hook reads through a running owner and writes nothing to the log.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -111,7 +124,7 @@ fn put(storage: &Arc<Storage>, content: &str, node_type: &str, tags: &[&str]) ->
             IngestInput {
                 content: content.to_string(),
                 node_type: node_type.to_string(),
-                tags: tags.iter().map(|t| t.to_string()).collect(),
+                tags: tags.iter().map(std::string::ToString::to_string).collect(),
                 ..Default::default()
             },
             "user",
@@ -463,7 +476,7 @@ fn a_running_owner_answers_the_hook() {
     let text = context(&out);
     let mut ids = listed_ids(&text);
     ids.sort();
-    let mut want = vec![seeded.repo_rule.clone(), seeded.pinned_rule.clone()];
+    let mut want = vec![seeded.repo_rule.clone(), seeded.pinned_rule];
     want.sort();
     assert_eq!(ids, want, "{text}");
     // Through the owner the lines carry the day each rule was written.

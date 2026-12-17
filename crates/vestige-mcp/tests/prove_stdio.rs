@@ -7,6 +7,40 @@
 //! `vestige verify-proof` while the server still owns the store, which works
 //! only because the verifier never opens the store.
 
+#![allow(
+    clippy::pedantic,
+    clippy::redundant_clone,
+    clippy::nonminimal_bool,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::unused_async,
+    clippy::unused_self,
+    clippy::used_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::map_unwrap_or,
+    clippy::redundant_closure,
+    clippy::manual_assert,
+    clippy::unnecessary_debug_formatting,
+    clippy::unreadable_literal,
+    clippy::needless_continue,
+    clippy::overly_complex_bool_expr,
+    dead_code,
+    reason = "integration test suite style allowances"
+)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -34,7 +68,6 @@ impl Server {
 
     fn spawn_with_trace(data_dir: &Path, home: &Path, tracing: bool) -> Self {
         let mut child = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_vestige-mcp")))
-            .arg("--control-plane")
             .env("VESTIGE_DATA_DIR", data_dir)
             .env("HOME", home)
             .env("VESTIGE_DASHBOARD_ENABLED", "false")
@@ -196,7 +229,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn hook(server: &mut Server, event: &str, repo: &Path, extra: Value) -> Value {
+fn hook(data_dir: &Path, event: &str, repo: &Path, extra: Value) -> Value {
     let mut args = json!({
         "event": event, "session": "s-stdio", "tool": "Bash", "call": "toolu_stdio",
         "command": "cargo test --workspace", "cwd": repo.to_string_lossy(), "host": "claude",
@@ -204,7 +237,12 @@ fn hook(server: &mut Server, event: &str, repo: &Path, extra: Value) -> Value {
     for (k, v) in extra.as_object().unwrap() {
         args[k] = v.clone();
     }
-    server.call_tool("reflex", args)
+    vestige_mcp::attach::call_tool_blocking(
+        data_dir,
+        "session",
+        json!({ "action": "reflex", "params": args }),
+    )
+    .expect("reflex IPC over .serve.endpoint")
 }
 
 #[test]
@@ -231,9 +269,9 @@ fn an_agent_test_run_becomes_a_bundle_the_offline_verifier_accepts() {
     let tree = git(repo.path(), &["rev-parse", "HEAD^{tree}"]);
 
     let mut server = Server::spawn(data.path(), home.path());
-    hook(&mut server, "PreToolUse", repo.path(), json!({}));
+    hook(data.path(), "PreToolUse", repo.path(), json!({}));
     let told = hook(
-        &mut server,
+        data.path(),
         "PostToolUse",
         repo.path(),
         json!({"stdout": "test result: ok. 1 passed\n", "stderr": ""}),
@@ -245,7 +283,7 @@ fn an_agent_test_run_becomes_a_bundle_the_offline_verifier_accepts() {
     );
 
     let out = server.call_tool_ok(
-        "receipt",
+        "causal_walk",
         json!({"action": "prove", "repoPath": repo.path().to_string_lossy(), "commit": "HEAD"}),
     );
     assert_eq!(out["tree"], tree, "{out}");

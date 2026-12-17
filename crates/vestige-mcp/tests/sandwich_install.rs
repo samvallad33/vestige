@@ -2,14 +2,44 @@
 //! resume, clear, compact and fork), event-preserving sandwich install, and
 //! #520 `vestige coach --replay`.
 
-use std::path::PathBuf;
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::process::Command;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+fn seed_sandwich_src() -> TempDir {
+    let src = TempDir::new().unwrap();
+    std::fs::create_dir_all(src.path().join("hooks")).unwrap();
+    std::fs::create_dir_all(src.path().join("agents")).unwrap();
+    std::fs::write(
+        src.path().join("hooks/settings.capsule.fragment.json"),
+        r#"{"hooks":{"SessionStart":[{"matcher":"startup|resume|clear|compact|fork","hooks":[{"type":"command","command":"vestige capsule --harness claude-code --event session-start","timeout":8}]}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        src.path().join("hooks/settings.preflight.fragment.json"),
+        r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"$HOME/.claude/hooks/synthesis-preflight.sh","timeout":8}]}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        src.path().join("hooks/settings.sanhedrin.fragment.json"),
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"$HOME/.claude/hooks/veto-detector.sh","timeout":6}]}]}}"#,
+    )
+    .unwrap();
+    src
 }
 
 #[test]
@@ -27,7 +57,8 @@ fn enable_capsule_wires_a_sessionstart_command_hook() {
         }
     });
     std::fs::write(&settings, serde_json::to_vec_pretty(&user).unwrap()).unwrap();
-    let root = repo_root();
+    let src_dir = seed_sandwich_src();
+    let root = src_dir.path().to_path_buf();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_vestige"))
             .env("HOME", home.path())
@@ -113,7 +144,8 @@ fn sandwich_install_preserves_user_hooks_across_preflight_and_sanhedrin() {
         }
     });
     std::fs::write(&settings, serde_json::to_vec_pretty(&user).unwrap()).unwrap();
-    let root = repo_root();
+    let src_dir = seed_sandwich_src();
+    let root = src_dir.path().to_path_buf();
     let installed = Command::new(env!("CARGO_BIN_EXE_vestige"))
         .env("HOME", home.path())
         .env_remove("VESTIGE_DATA_DIR")

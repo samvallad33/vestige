@@ -217,7 +217,7 @@ pub(in crate::retrieval) fn pick_summary_dyad_turn_q16(
     ix: &Index,
     q_text: &str,
     si: usize,
-    t_scene: &[f32],
+    t_scene: crate::retrieval::rank::context::Q16Scores<'_>,
     t_exact_mask: &[u64],
     qg_mask: u64,
 ) -> Option<(usize, Option<usize>)> {
@@ -251,12 +251,9 @@ pub(in crate::retrieval) fn pick_summary_dyad_turn_q16(
 
     // Closed-class query voice polarity (zero open-class topic words).
     let ql = q_text.to_ascii_lowercase();
-    // hardcode-scan: closed-class (advisory/learning vs user-action voice framing pronouns/auxiliaries)
     let advisory_voice = has_closed_phrase_1(&ql);
-    // hardcode-scan: closed-class (first-person action/interaction voice framing)
     let user_action_voice = has_closed_phrase_2(&ql);
 
-    // hardcode-scan: closed-class (closing praise/acknowledgement/gratitude wrappers)
     let is_ack_or_closing = |txt: &str| -> bool {
         let l = txt.trim_start().to_ascii_lowercase();
         has_closed_phrase_3(&l)
@@ -273,7 +270,7 @@ pub(in crate::retrieval) fn pick_summary_dyad_turn_q16(
         let len_toks = tr.content.len().max(4) as u64;
         let len_norm = isqrt_u64(len_toks.saturating_mul(Q16)).max(Q16);
         let q_hits = (t_exact_mask.get(ti).copied().unwrap_or(0) & qg_mask).count_ones() as u64;
-        let scene_q16 = (t_scene.get(ti).copied().unwrap_or(0.0).max(0.0) * 2048.0) as u64;
+        let scene_q16 = t_scene.at_u64(ti) >> 5;
         let pos_bonus = if pos <= 1 { Q16 >> 1 } else { 0 };
 
         if tr.field == 0 {
@@ -347,9 +344,7 @@ pub(in crate::retrieval) fn pick_summary_dyad_turn_q16(
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["advice", "tips you"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "what i learned",
         "we've covered",
@@ -365,9 +360,7 @@ fn has_closed_phrase_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["my work", "i faced"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "my collaboration",
         "my interactions",
@@ -383,9 +376,7 @@ fn has_closed_phrase_2(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["thanks", "got it", "awesome"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "you're welcome",
         "you're very welcome",

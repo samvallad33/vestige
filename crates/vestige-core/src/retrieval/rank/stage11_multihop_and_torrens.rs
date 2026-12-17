@@ -214,7 +214,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             };
             let q_alpha = norm_alpha_toks(&q.text);
             let q_low_doc = q.text.to_lowercase();
-            // hardcode-scan: closed-class (comparison coordinate/alternative conjunction syntax)
             let is_comp_q = ((q_low_doc.starts_with("were ")
                 || q_low_doc.starts_with("are ")
                 || q_low_doc.starts_with("is ")
@@ -249,7 +248,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     && !sid_core.starts_with("conv_");
                 let lead_low = ix.turns[t0].body_for_headers.to_lowercase();
                 let cut_paren = lead_low.find(" (");
-                // hardcode-scan: closed-class (copula boundary in encyclopedic lead sentence)
                 let cut_cop = [" is ", " was ", " are ", " were "]
                     .iter()
                     .filter_map(|p| lead_low.find(p))
@@ -579,7 +577,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             ix,
             plan,
             &q.text,
-            t_own,
+            crate::retrieval::rank::context::Q16Scores(t_own),
             t_exact_mask,
             &mut final_turn_indices,
         );
@@ -590,7 +588,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             plan,
             q,
             eff_it,
-            t_own,
+            t_own: crate::retrieval::rank::context::Q16Scores(t_own),
             t_exact_mask,
             final_turn_indices: &final_turn_indices,
             q_group_mask,
@@ -715,11 +713,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             t_exact_mask,
             q_group_mask,
             deficit_a,
-            smax,
+            smax_q16: crate::retrieval::rank::context::score_to_q16_u64(smax),
             k,
             final_turn_indices: &mut final_turn_indices,
-            t_scene: &mut t_scene,
-            bridge_boost: &mut bridge_boost,
+            t_scene: crate::retrieval::rank::context::Q16ScoresMut(&mut t_scene),
+            bridge_boost: crate::retrieval::rank::context::Q16ScoresMut(&mut bridge_boost),
         };
         crate::retrieval::graph::ghostcurrent_mdl_q16::apply_ghostcurrent_stage11_injection(
             &mut gc_s11,
@@ -730,7 +728,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             ix,
             plan,
             t_exact_mask,
-            &t_scene,
+            crate::retrieval::rank::context::Q16Scores(&t_scene),
             &mut final_turn_indices,
         );
     }

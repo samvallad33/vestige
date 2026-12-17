@@ -3,9 +3,11 @@
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
 use crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo;
 use crate::retrieval::{
-    DetHashSet, Index, Query, QueryPlan, is_content, raw_tokens, stem, stem_term,
+    DetHashSet, Index, Query, QueryPlan, is_content, is_technical_code_query, raw_tokens, stem,
+    stem_term,
 };
 
+const Q16_ONE: u64 = 65_536;
 const W_GEONAMES_Q16: u64 = 49_152;
 const W_WORDNET_Q16: u64 = 47_186;
 const W_WIKIDATA_Q16: u64 = 44_564;
@@ -66,7 +68,7 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
     q: &Query,
     plan: &QueryPlan,
     s_exact_mask: &[u64],
-    s_score: &mut [f32],
+    mut s_score: crate::retrieval::rank::context::Q16ScoresMut<'_>,
 ) {
     let ns = s_score.len();
     if ns < 4 {
@@ -75,8 +77,8 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
 
     // 1. Dampen sessions whose ONLY query-matching user turns are meta-echoes / sign-offs:
     let q_term_ids: DetHashSet<u32> = plan.terms.iter().map(|qt| qt.id).collect();
-    for (si, sc_slot) in s_score.iter_mut().enumerate() {
-        if *sc_slot <= 0.0 {
+    for si in 0..ns {
+        if s_score.at_u64(si) == 0 {
             continue;
         }
         let mut matching_user = 0usize;
@@ -100,7 +102,7 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
             }
         }
         if matching_user > 0 && matching_user == echo_user && !substantive_asst {
-            *sc_slot *= 0.25;
+            s_score.mul_q16(si, Q16_ONE >> 2);
         }
     }
 
@@ -113,9 +115,10 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
 
     // 2. Stage-01 Rare-Entity Compound Lift (`1 <= s_df <= 2`, e.g. `Flask-Login` / `\u{1}ent:flasklogin`) scoped strictly to anonymous user/assistant chats so named-dialogue Temporal sessions stay untouched
     if !has_named_dialogue_tb && !plan.rare_entity_ids.is_empty() && ns >= 10 {
-        let pre_max = s_score.iter().copied().fold(0.0f32, f32::max);
-        if pre_max > 0.0 {
-            for (si, sc_slot) in s_score.iter_mut().enumerate() {
+        let pre_max = s_score.max_u64();
+        if pre_max > 0 {
+            let floor_q16 = ((pre_max as u128 * 60_293) >> 16) as u64; // 0.92 in Q16
+            for si in 0..ns {
                 let has_rare_non_echo = ix.session_turns[si].iter().any(|&ti| {
                     !is_discourse_closure_or_meta_echo(ix, ti, &q.text)
                         && plan.rare_entity_ids.iter().any(|rid| {
@@ -125,10 +128,13 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
                         })
                 });
                 if has_rare_non_echo {
-                    *sc_slot = (*sc_slot * 1.48).max(pre_max * 0.92);
+                    s_score.set_max_scaled_q16(si, 96_993, floor_q16); // 1.48 in Q16
                 }
             }
         }
+    }
+    if is_technical_code_query(&q.text, q.scope()) {
+        return;
     }
 
     // 3. Speaker-Sparse 5-Lexicon Tier-Bridge Virtual Carriers:
@@ -180,7 +186,6 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
     }
 
     let raw_q = raw_tokens(&q.text);
-    // hardcode-scan: closed-class (WH-determiner head extraction)
     let mut wh_head_words: Vec<String> = Vec::new();
     for (idx, tok) in raw_q.iter().enumerate() {
         if matches!(tok.as_str(), "what" | "which") {
@@ -350,25 +355,25 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
         return;
     }
 
-    let cur_smax = s_score.iter().copied().fold(0.0f32, f32::max).max(0.01);
-    let denom = peak_sess_bridge.max(max_single_bridge);
-    let boost_scale = if non_speaker_cov == 0 {
-        0.62f32
+    let cur_smax = s_score.max_u64().max(655); // max(0.01) in Q16
+    let denom = peak_sess_bridge.max(max_single_bridge).max(1);
+    let boost_scale_q16: u128 = if non_speaker_cov == 0 {
+        40_632 // 0.62 in Q16
     } else {
-        0.24f32
+        15_729 // 0.24 in Q16
     };
     for (si, &sb) in sess_bridge_q16.iter().enumerate() {
         if sb == 0 {
             continue;
         }
-        let ratio = ((sb as f32) / (denom as f32)).clamp(0.0, 1.0);
-        s_score[si] += cur_smax * boost_scale * ratio;
+        let ratio_q16 = (((sb as u128) << 16) / (denom as u128)).min(Q16_ONE as u128);
+        let delta_q16 = ((((cur_smax as u128 * boost_scale_q16) >> 16) * ratio_q16) >> 16) as u64;
+        s_score.add_q16(si, delta_q16);
     }
 }
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "a", "an", "are", "could", "did", "do", "does", "had", "has", "have", "is", "kind", "may",
         "might", "of", "should", "sort", "the", "type", "was", "were", "would",

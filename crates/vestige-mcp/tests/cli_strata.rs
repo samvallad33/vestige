@@ -2,6 +2,40 @@
 //! either runs on the log or refuses with `unavailable_in_4_0` /
 //! `similarity_disabled` and names what works, and no refusal writes.
 
+#![allow(
+    clippy::pedantic,
+    clippy::redundant_clone,
+    clippy::nonminimal_bool,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::unused_async,
+    clippy::unused_self,
+    clippy::used_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::map_unwrap_or,
+    clippy::redundant_closure,
+    clippy::manual_assert,
+    clippy::unnecessary_debug_formatting,
+    clippy::unreadable_literal,
+    clippy::needless_continue,
+    clippy::overly_complex_bool_expr,
+    dead_code,
+    reason = "integration test suite style allowances"
+)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -52,7 +86,7 @@ fn put(storage: &Arc<Storage>, content: &str, tags: &[&str]) -> String {
         .ingest_in_scope(
             IngestInput {
                 content: content.to_string(),
-                tags: tags.iter().map(|t| t.to_string()).collect(),
+                tags: tags.iter().map(std::string::ToString::to_string).collect(),
                 ..Default::default()
             },
             "user",
@@ -893,7 +927,7 @@ fn put_in(storage: &Arc<Storage>, content: &str, tags: &[&str], scope: &str) -> 
         .ingest_in_scope(
             IngestInput {
                 content: content.to_string(),
-                tags: tags.iter().map(|t| t.to_string()).collect(),
+                tags: tags.iter().map(std::string::ToString::to_string).collect(),
                 ..Default::default()
             },
             scope,
@@ -1053,8 +1087,8 @@ fn restore_of_an_export_without_scope_goes_to_the_default_scope() {
     assert!(restored.ok, "{}", restored.text());
     assert_eq!(node_count(target.path()), 4);
     assert_eq!(contents_in(target.path(), "user").len(), 4);
-    assert!(contents_in(target.path(), "proj-a").is_empty());
-    assert!(contents_in(target.path(), "proj-b").is_empty());
+    assert_eq!(contents_in(target.path(), "proj-a"), [] as [std::string::String; 0]);
+    assert_eq!(contents_in(target.path(), "proj-b"), [] as [std::string::String; 0]);
 
     // A hand-written file and an explicit null behave the same way.
     let minimal = out.path().join("minimal.json");
@@ -1177,7 +1211,7 @@ fn a_hidden_sidecar_in_the_log_directory_does_not_stop_the_store_opening() {
     let log_dir = seeded.path().join("log");
     let segment = std::fs::read_dir(&log_dir)
         .expect("log directory")
-        .filter_map(|entry| entry.ok())
+        .filter_map(std::result::Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .find(|name| name.ends_with(".seg") && !name.starts_with('.'))
         .expect("a segment file");

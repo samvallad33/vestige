@@ -388,6 +388,87 @@ export function hexSlice(bytes: Uint8Array, offset: number, count: number): stri
 	return out;
 }
 
+/**
+ * Byte-exact 64-bit FNV-1a matching `vestige_telemetry::fnv1a_64` and `live_bridge.rs`.
+ */
+export function fnv1a64Bytes(bytes: Uint8Array): { uidLo: number; uidHi: number } {
+	let hash = 0xcbf29ce484222325n;
+	for (let i = 0; i < bytes.length; i++) {
+		hash ^= BigInt(bytes[i]);
+		hash = (hash * 0x0100000001b3n) & 0xffffffffffffffffn;
+	}
+	return {
+		uidLo: Number(hash & 0xffffffffn) >>> 0,
+		uidHi: Number((hash >> 32n) & 0xffffffffn) >>> 0
+	};
+}
+
+/**
+ * Computes exact `(agentUid, gateUid)` pairs matching `crates/vestige-observatory/src/live_bridge.rs:1084-1107`.
+ */
+export function computeLivePreToolUseUids(bytes: Uint8Array): {
+	agentUid: { uidLo: number; uidHi: number };
+	gateUid: { uidLo: number; uidHi: number };
+} {
+	const intentKey = new Uint8Array(17);
+	// b"V_INTENT"
+	intentKey[0] = 0x56;
+	intentKey[1] = 0x5f;
+	intentKey[2] = 0x49;
+	intentKey[3] = 0x4e;
+	intentKey[4] = 0x54;
+	intentKey[5] = 0x45;
+	intentKey[6] = 0x4e;
+	intentKey[7] = 0x54;
+	intentKey[8] = bytes[24]; // runtime_id
+	intentKey.set(bytes.subarray(80, 88), 9); // session_hash LE bytes
+	const agentUid = fnv1a64Bytes(intentKey);
+
+	const rlen = Math.min(24, bytes[153]);
+	const gateKey = new Uint8Array(24 + rlen);
+	gateKey.set(bytes.subarray(8, 16), 0); // header.seq LE bytes
+	gateKey.set(bytes.subarray(80, 88), 8); // session_hash LE bytes
+	gateKey.set(bytes.subarray(40, 48), 16); // target_resource_id LE bytes
+	if (rlen > 0) {
+		gateKey.set(bytes.subarray(88, 88 + rlen), 24); // rule_id[..rlen]
+	}
+	const gateUid = fnv1a64Bytes(gateKey);
+	return { agentUid, gateUid };
+}
+
+export function decodePassportLifecycleFrame(bytes: Uint8Array): {
+	seq: number;
+	timestampMs: number;
+	lifecycleKind: number;
+	tag: 'FORK' | 'JOIN' | 'QUARANTINE';
+	statusCode: number;
+	branchId: bigint;
+	parentBranchId: bigint;
+	itcHex: string;
+} | null {
+	if (bytes.byteLength !== TELEMETRY_FRAME_BYTES || bytes[5] !== 5) return null;
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const seq = Number(view.getBigUint64(8, true));
+	const tsUs = Number(view.getBigUint64(16, true));
+	const timestampMs = tsUs > 0 ? Math.floor(tsUs / 1000) : Date.now();
+	const lifecycleKind = bytes[24];
+	const tag = PASSPORT_KINDS[lifecycleKind] ?? 'FORK';
+	const statusCode = view.getUint32(28, true);
+	const branchId = view.getBigUint64(32, true);
+	const parentBranchId = view.getBigUint64(40, true);
+	const itcHex = hexSlice(bytes, 48, 32);
+	return {
+		seq,
+		timestampMs,
+		lifecycleKind,
+		tag,
+		statusCode,
+		branchId,
+		parentBranchId,
+		itcHex
+	};
+}
+
 export function decodeUtf8Field(bytes: Uint8Array, offset: number, maxLen: number): string {
 	const end = Math.min(bytes.length, offset + maxLen);
 	let stop = offset;
@@ -1220,15 +1301,119 @@ export class ObservatoryHost {
 		return `${typeLabel} · ${retLabel}`;
 	}
 
+	private findWasmGpuIdxByUid(uidLo: number, uidHi: number): number {
+		if (!this.wasm || typeof this.wasm.node_count !== 'function') return -1;
+		const total = this.wasm.node_count();
+		const wantLo = uidLo >>> 0;
+		const wantHi = uidHi >>> 0;
+		for (let i = 0; i < total; i++) {
+			if (
+				(this.wasm.node_uid_lo(i) >>> 0) === wantLo &&
+				(this.wasm.node_uid_hi(i) >>> 0) === wantHi
+			) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	private registerLivePreToolUseEntities(ev: DecodedTelemetrySummary): void {
+		const isStop = ev.verdict === 'STOPPED';
+		const agentUid =
+			ev.agentUidLo !== undefined && ev.agentUidHi !== undefined
+				? { uidLo: ev.agentUidLo >>> 0, uidHi: ev.agentUidHi >>> 0 }
+				: fnv1a64Parts(`intent:${ev.uid}`);
+		const gateUid =
+			ev.uidLo !== undefined && ev.uidHi !== undefined
+				? { uidLo: ev.uidLo >>> 0, uidHi: ev.uidHi >>> 0 }
+				: fnv1a64Parts(`gate:${ev.uid}`);
+
+		const agentIdx = this.findWasmGpuIdxByUid(agentUid.uidLo, agentUid.uidHi);
+		const gateIdx = this.findWasmGpuIdxByUid(gateUid.uidLo, gateUid.uidHi);
+
+		const agentEntity: CausalBusEntity = {
+			key: `agent:${ev.uid}`,
+			gpuIdx: agentIdx,
+			uidLo: agentUid.uidLo,
+			uidHi: agentUid.uidHi,
+			column: 1,
+			entityKind: 'agent',
+			eyebrow: `${ev.source || 'Coding Agent'} · ${ev.tool}`,
+			headline: truncateClean(ev.target || ev.tool, 58),
+			tone: isStop ? 'amber' : 'cyan',
+			isSuppressed: false,
+			timestampMs: ev.timestampMs,
+			priorityBase: isStop ? 280 : 210,
+			stopDigest: ev.receiptDigest || undefined,
+			eventUid: ev.uid,
+			ruleId: ev.ruleId || undefined,
+			runtime: ev.runtime || undefined,
+			sessionKey: ev.sessionKey || undefined,
+			fileAnchor: ev.fileAnchor,
+			searchText: `${ev.source} ${ev.tool} ${ev.target} ${ev.fileAnchor ?? ''} ${ev.ruleId}`.toLowerCase()
+		};
+
+		const latSegment = ev.latencyUs && ev.latencyUs > 0 ? ` · ${ev.latencyUs} µs` : '';
+		const ruleSegment = ev.ruleId
+			? ` · ${ev.ruleId}${ev.owaspAsi ? ` (${ev.owaspAsi})` : ''}`
+			: '';
+		const gateEntity: CausalBusEntity = {
+			key: `gate:${ev.uid}`,
+			gpuIdx: gateIdx,
+			uidLo: gateUid.uidLo,
+			uidHi: gateUid.uidHi,
+			column: 2,
+			entityKind: 'gate',
+			eyebrow: `${ev.verdict}${latSegment}${ruleSegment}`,
+			headline: describeGateReason(isStop, ev.ruleId, ev.detail, ev.tool, ev.target),
+			tone: isStop ? 'crimson' : 'emerald',
+			isSuppressed: false,
+			timestampMs: ev.timestampMs,
+			priorityBase: isStop ? 360 : 225,
+			stopDigest: ev.receiptDigest || undefined,
+			eventUid: ev.uid,
+			ruleId: ev.ruleId || undefined,
+			runtime: ev.runtime || undefined,
+			sessionKey: ev.sessionKey || undefined,
+			fileAnchor: ev.fileAnchor,
+			searchText: `${ev.verdict} ${ev.ruleId} ${ev.owaspAsi} ${ev.detail} ${ev.source} ${ev.target}`.toLowerCase()
+		};
+
+		this.entitiesByKey.set(agentEntity.key, agentEntity);
+		this.entitiesByKey.set(gateEntity.key, gateEntity);
+		this.uidKeyToEntity.set(`${agentEntity.uidHi}:${agentEntity.uidLo}`, agentEntity);
+		this.uidKeyToEntity.set(`${gateEntity.uidHi}:${gateEntity.uidLo}`, gateEntity);
+		if (agentIdx >= 0) this.gpuIdxToEntity.set(agentIdx, agentEntity);
+		if (gateIdx >= 0) this.gpuIdxToEntity.set(gateIdx, gateEntity);
+
+		if (!this.wasm) {
+			this.fallback2dEdges.push({
+				fromKey: agentEntity.key,
+				toKey: gateEntity.key,
+				tone: isStop ? 'crimson' : 'emerald'
+			});
+		}
+	}
+
 	private uploadCausalBusToWasm(animateNewNodes: boolean): void {
 		const hadPreviousLoad = this.knownNodeIds.size > 0;
+		const nextNodeIds = new Set(this.nodes.map((n) => n.id));
+		let anyRemoved = false;
+		for (const prevId of this.knownNodeIds) {
+			if (!nextNodeIds.has(prevId)) {
+				anyRemoved = true;
+				break;
+			}
+		}
+
 		this.entitiesByKey.clear();
 		this.gpuIdxToEntity.clear();
 		this.uidKeyToEntity.clear();
 		this.idToGpuIdx.clear();
 
-		if (this.wasm) {
+		if (this.wasm && anyRemoved) {
 			this.wasm.clear_strata_graph();
+			this.knownNodeIds.clear();
 		}
 
 		// 1. Register real Strata memories & outcomes (Columns 0 and 3)
@@ -1923,7 +2108,7 @@ export class ObservatoryHost {
 
 	ingestFrameBytes(bytes: Uint8Array, recordInReplay = true): void {
 		if (
-			bytes.byteLength !== 64 ||
+			bytes.byteLength !== TELEMETRY_FRAME_BYTES ||
 			bytes[0] !== 0x56 ||
 			bytes[1] !== 0x45 ||
 			bytes[2] !== 0x53 ||
@@ -1950,7 +2135,7 @@ export class ObservatoryHost {
 		}
 
 		let entry: DecodedTelemetrySummary | null = null;
-		let needsBusRefresh = false;
+		let registerPreEntities = false;
 
 		if (kind === 1) {
 			const candidates = view.getUint32(40, true);
@@ -1959,9 +2144,15 @@ export class ObservatoryHost {
 			this.triggerRailFlash('rsb');
 
 			let matchedNode: EnrichedStrataNode | undefined;
+			let primaryWinLo: number | undefined;
+			let primaryWinHi: number | undefined;
 			for (let i = 0; i < winners; i++) {
 				const lo = view.getUint32(48 + i * 8, true) >>> 0;
 				const hi = view.getUint32(52 + i * 8, true) >>> 0;
+				if ((lo !== 0 || hi !== 0) && primaryWinLo === undefined) {
+					primaryWinLo = lo;
+					primaryWinHi = hi;
+				}
 				const found = this.nodes.find((n) => n.uidLo === lo && n.uidHi === hi);
 				if (found && !matchedNode) {
 					matchedNode = found;
@@ -1996,8 +2187,8 @@ export class ObservatoryHost {
 					: `Hydrated ${winners} causal memories from ${candidates} candidates`,
 				tone: 'cyan',
 				relatedNodeId: matchedNode?.id,
-				uidLo: matchedNode?.uidLo,
-				uidHi: matchedNode?.uidHi
+				uidLo: matchedNode?.uidLo ?? primaryWinLo,
+				uidHi: matchedNode?.uidHi ?? primaryWinHi
 			};
 			if (!this.wasm) {
 				this.pushAudioTrigger(2, 0.25, 0.1, 0.992);
@@ -2050,11 +2241,7 @@ export class ObservatoryHost {
 					targetNode?.fileAnchor ?? extractFileAnchor([], pre.targetPreview);
 
 				const uidStr = pre.receiptDigest || `pre-${seq}-${pre.timestampMs}`;
-				const gateUid =
-					pre.targetResourceLo !== 0 || pre.targetResourceHi !== 0
-						? { uidLo: pre.targetResourceLo >>> 0, uidHi: pre.targetResourceHi >>> 0 }
-						: fnv1a64Parts(`gate:${uidStr}`);
-				const agentUid = fnv1a64Parts(`intent:${uidStr}`);
+				const { agentUid, gateUid } = computeLivePreToolUseUids(bytes);
 
 				entry = {
 					uid: uidStr,
@@ -2086,7 +2273,7 @@ export class ObservatoryHost {
 					agentUidLo: agentUid.uidLo,
 					agentUidHi: agentUid.uidHi
 				};
-				needsBusRefresh = true;
+				registerPreEntities = true;
 			}
 		} else if (kind === 3) {
 			const runtimeId = bytes[24];
@@ -2119,7 +2306,7 @@ export class ObservatoryHost {
 				target: firstLine,
 				headline: truncateClean(firstLine, 76),
 				fileAnchor: extractFileAnchor([], firstLine),
-				ruleId: exitCode === 0 ? '' : `exit ${exitCode}`,
+				ruleId: '',
 				owaspAsi: '',
 				receiptDigest: '',
 				detail: `${sourceLabel} · ${toolLabel} completed with exit code ${exitCode}`,
@@ -2169,35 +2356,41 @@ export class ObservatoryHost {
 			};
 			void this.syncBootstrap(true);
 		} else if (kind === 5) {
-			const pKind = bytes[24];
-			const branchBig = view.getBigUint64(32, true);
-			const label = decodeUtf8Field(bytes, 48, 32);
-			this.passportCount += 1;
-			const tag = PASSPORT_KINDS[pKind] ?? 'FORK';
-			const branchShort = branchBig.toString(16).slice(0, 8);
-			const cleanLabel = label || `Subagent branch ${branchShort}`;
-			entry = {
-				uid: `passport-${seq}-${timestampMs}`,
-				seq,
-				timestampMs,
-				kind,
-				kindName,
-				verdict: tag === 'QUARANTINE' ? 'STOPPED' : 'ALLOWED',
-				actorKind: 'passport',
-				source: 'Strata',
-				runtime: '',
-				sessionKey: '',
-				cwd: '',
-				tool: `Passport ${tag}`,
-				target: cleanLabel,
-				headline: `${tag}: ${cleanLabel}`,
-				fileAnchor: extractFileAnchor([], cleanLabel),
-				ruleId: tag,
-				owaspAsi: '',
-				receiptDigest: '',
-				detail: `Subagent Passport ${tag.toLowerCase()} (${cleanLabel})`,
-				tone: tag === 'QUARANTINE' ? 'crimson' : 'amber'
-			};
+			const pass = decodePassportLifecycleFrame(bytes);
+			if (pass) {
+				this.passportCount += 1;
+				const { tag, statusCode, branchId, parentBranchId, itcHex } = pass;
+				const branchShort = branchId.toString(16).slice(0, 8);
+				const parentShort = parentBranchId === 0n ? '' : parentBranchId.toString(16).slice(0, 8);
+				const itcShort = isNonZeroHexDigest(itcHex) ? itcHex.slice(0, 16) : '';
+				const cleanLabel = parentShort
+					? `branch:${branchShort} <- parent:${parentShort}`
+					: `Subagent branch ${branchShort}`;
+				const statusNote = statusCode !== 0 ? ` · status ${statusCode}` : '';
+				const itcNote = itcShort ? ` · itc:${itcShort}` : '';
+				entry = {
+					uid: `passport-${seq}-${timestampMs}`,
+					seq,
+					timestampMs,
+					kind,
+					kindName,
+					verdict: tag === 'QUARANTINE' ? 'STOPPED' : 'ALLOWED',
+					actorKind: 'passport',
+					source: 'Strata',
+					runtime: '',
+					sessionKey: '',
+					cwd: '',
+					tool: `Passport ${tag}`,
+					target: cleanLabel,
+					headline: `${tag}: ${cleanLabel}`,
+					fileAnchor: null,
+					ruleId: tag === 'QUARANTINE' ? 'QUARANTINE' : '',
+					owaspAsi: '',
+					receiptDigest: '',
+					detail: `Subagent Passport ${tag.toLowerCase()} (${cleanLabel}${statusNote}${itcNote})`,
+					tone: tag === 'QUARANTINE' ? 'crimson' : 'emerald'
+				};
+			}
 		} else if (kind === 6) {
 			const missed = Number(view.getBigUint64(24, true));
 			this.eventsDropped += missed;
@@ -2207,8 +2400,9 @@ export class ObservatoryHost {
 
 		if (entry) {
 			this.recentEvents = [entry, ...this.recentEvents].slice(0, 256);
-			if (needsBusRefresh) {
-				this.uploadCausalBusToWasm(false);
+			if (registerPreEntities) {
+				// Register entities directly without calling clear_strata_graph() on WASM!
+				this.registerLivePreToolUseEntities(entry);
 			}
 		}
 

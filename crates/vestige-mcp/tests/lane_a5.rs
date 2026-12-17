@@ -1,8 +1,21 @@
 //! Lane A5: capsule routing, the proof header, and the capsule installer.
 //! These run the built binaries, so they compile on the default build.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
@@ -358,7 +371,15 @@ fn enable_capsule_wires_a_sessionstart_command_hook() {
         }
     });
     std::fs::write(&settings, serde_json::to_vec_pretty(&user).unwrap()).unwrap();
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let src_tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(src_tmp.path().join("hooks")).unwrap();
+    std::fs::create_dir_all(src_tmp.path().join("agents")).unwrap();
+    std::fs::write(
+        src_tmp.path().join("hooks/settings.capsule.fragment.json"),
+        r#"{"hooks":{"SessionStart":[{"matcher":"startup|resume|clear|compact|fork","hooks":[{"type":"command","command":"vestige capsule --harness claude-code --event session-start","timeout":8}]}]}}"#,
+    )
+    .unwrap();
+    let root = src_tmp.path().to_path_buf();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_vestige"))
             .env("HOME", home.path())

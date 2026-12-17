@@ -8,7 +8,6 @@ const SECS_PER_MONTH_APPROX: i64 = 30 * SECS_PER_DAY;
 const SECS_PER_YEAR_APPROX: i64 = 365 * SECS_PER_DAY;
 
 /// Closed-class historical-override polarity detector (`before`, `originally`, `first`, `used to`).
-/// hardcode-scan: closed-class (temporal polarity adverbs & auxiliaries only).
 pub(in crate::retrieval) fn query_has_historical_override(tokens: &[&str]) -> bool {
     for &raw in tokens {
         let w = raw.to_ascii_lowercase();
@@ -33,7 +32,6 @@ pub(in crate::retrieval) fn query_has_historical_override(tokens: &[&str]) -> bo
 }
 
 /// Closed-class English weekday index (`0 = Sunday .. 6 = Saturday`, matching Unix epoch math).
-/// hardcode-scan: closed-class (seven calendar weekday names only).
 fn parse_weekday(tok: &str) -> Option<i64> {
     match tok {
         "sunday" | "sundays" => Some(0),
@@ -48,7 +46,6 @@ fn parse_weekday(tok: &str) -> Option<i64> {
 }
 
 /// Pure integer Howard Hinnant civil-from-days conversion (`epoch_ts -> (year, month_name, day)`).
-/// hardcode-scan: closed-class (twelve Gregorian calendar month names only).
 pub(in crate::retrieval) fn epoch_ts_to_ymd_tokens(ts: i64) -> (i32, &'static str, u32) {
     const MONTHS: [&str; 12] = [
         "january",
@@ -78,7 +75,6 @@ pub(in crate::retrieval) fn epoch_ts_to_ymd_tokens(ts: i64) -> (i32, &'static st
 }
 
 /// Compile ALL closed-class relative-date expressions (`"yesterday"`, `"the day before"`, `"last Saturday"`, `"two Saturdays ago"`, `"last weekend"`, `"a few days ago"`, `"two months ago"`, `"next week"`) against `anchor_ts` at ingest into half-open `[v_s, v_e)` spans.
-/// hardcode-scan: closed-class (deictic direction words, numerals, weekdays, calendar units only).
 pub(in crate::retrieval) fn compile_ingest_timex_anchors(
     tokens: &[&str],
     anchor_ts: i64,
@@ -248,7 +244,6 @@ pub(in crate::retrieval) fn resolve_relative_interval(
 }
 
 /// Closed-class small English numeral parser (`1..12` + digits).
-/// hardcode-scan: closed-class (cardinal numerals only).
 fn parse_small_numeral(tok: &str) -> Option<u32> {
     if let Ok(v) = tok.parse::<u32>() {
         return (1..=365).contains(&v).then_some(v);

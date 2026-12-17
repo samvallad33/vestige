@@ -404,15 +404,18 @@ pub fn check_numeric_bound(
     let norm = normalize_for_scan(text, true);
     let mut subject_spans = Vec::new();
     for term in subject_terms {
-        let low = term.to_ascii_lowercase();
+        let low = normalize_for_scan(term, true);
         if low.is_empty() {
             continue;
         }
         let mut off = 0usize;
         while let Some(pos) = norm.get(off..).and_then(|sub| sub.find(&low)) {
             let abs = off + pos;
-            subject_spans.push((abs, abs + low.len()));
-            off = abs + low.len();
+            let end = abs + low.len();
+            if is_word_boundary(&norm, abs, end) {
+                subject_spans.push((abs, end));
+            }
+            off = end;
         }
     }
     if !subject_terms.is_empty() && subject_spans.is_empty() {

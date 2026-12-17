@@ -127,104 +127,96 @@ fn signal_of(_status: ExitStatus) -> i64 {
 }
 
 fn exit_code(status: ExitStatus) -> i64 {
-    status.code().map_or_else(|| -signal_of(status), i64::from)
-}
-
-fn keep_tail(mut stream: impl Read, kept: &Mutex<Vec<u8>>) {
-    let mut chunk = [0u8; 8192];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => return,
-            Ok(read) => {
-                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                kept.extend_from_slice(chunk.get(..read).unwrap_or(&chunk));
-                if kept.len() > 2 * KEPT_OUTPUT {
-                    let cut = kept.len() - KEPT_OUTPUT;
-                    kept.drain(..cut);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return,
-        }
-    }
-}
-
-fn tail_reader<R: Read + Send + 'static>(stream: R) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
-    let kept = Arc::new(Mutex::new(Vec::new()));
-    let (done, ended) = mpsc::channel();
-    let filled = Arc::clone(&kept);
-    std::thread::spawn(move || {
-        keep_tail(stream, &filled);
-        let _ = done.send(());
-    });
-    (kept, ended)
+    status
+        .code()
+        .map_or_else(|| 128_i64.saturating_add(signal_of(status)), i64::from)
 }
 
 #[cfg(unix)]
-#[allow(
-    unsafe_code,
-    reason = "POSIX killpg(2) FFI terminates the isolated probe process group"
-)]
+fn own_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn own_group(_command: &mut Command) {}
+
+#[cfg(unix)]
 fn kill_group(child: &mut std::process::Child) {
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: child has not been waited for yet; `group` names its isolated process group.
-        unsafe {
-            libc::killpg(group, libc::SIGKILL);
-        }
+    let pid = child.id();
+    if pid > 1 {
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     let _ = child.kill();
 }
 
 #[cfg(not(unix))]
 fn kill_group(child: &mut std::process::Child) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let _ = child.kill();
 }
 
-fn test_command(test: &Test) -> Command {
-    #[cfg(unix)]
-    let mut command = Command::new(&test.oracle);
-    #[cfg(not(unix))]
-    let mut command = {
-        let mut cmd = Command::new("sh");
-        cmd.arg(&test.oracle);
-        cmd
-    };
-    command.current_dir(&test.worktree).stdin(Stdio::null());
-    for name in REPO_ENV {
-        command.env_remove(name);
-    }
-    command.env_remove(super::git::CONFIG_ENV);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    command
+fn tail_reader(mut pipe: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&kept);
+    let (done, ended) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        while let Ok(read) = pipe.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
+            let Some(bytes) = chunk.get(..read) else {
+                break;
+            };
+            let mut buffer = writer.lock().unwrap_or_else(PoisonError::into_inner);
+            buffer.extend_from_slice(bytes);
+            if buffer.len() > KEPT_OUTPUT {
+                let extra = buffer.len() - KEPT_OUTPUT;
+                buffer.drain(..extra);
+            }
+        }
+        let _ = done.send(());
+    });
+    (kept, ended)
 }
 
-fn cannot_test(said: &str, at: String) -> TestRun {
+fn cannot_test(why: &str, at: String) -> TestRun {
     TestRun {
         exit: CANNOT_TEST,
-        said: head(said, 160).to_string(),
+        said: head(why, 160).to_string(),
         at,
     }
 }
 
 pub(super) fn run_test(test: &Test) -> anyhow::Result<TestRun> {
     let at = now_stamp();
-    let (output, writer) = std::io::pipe().context("cannot make a pipe for the test's output")?;
-    let mut command = test_command(test);
+    let mut command = Command::new(&test.oracle);
+    command.current_dir(&test.worktree).stdin(Stdio::null());
+    for name in REPO_ENV {
+        command.env_remove(name);
+    }
+    own_group(&mut command);
+    let (reader, writer) = std::io::pipe().context("cannot open a pipe for the test")?;
+    let writer_err = writer
+        .try_clone()
+        .context("cannot duplicate the test output pipe")?;
     command
-        .stdout(
-            writer
-                .try_clone()
-                .context("cannot share the test's output pipe")?,
-        )
-        .stderr(writer);
-    let spawned = retry_while_busy(|| command.spawn());
-    drop(command);
-    let mut child = match spawned {
-        Ok(child) => child,
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::from(writer_err));
+
+    let (mut child, output) = match retry_while_busy(|| command.spawn()) {
+        Ok(child) => (child, reader),
         Err(err) => {
             return Ok(cannot_test(
                 &format!("the test could not be started: {err}"),
@@ -265,16 +257,15 @@ pub(super) fn run_test(test: &Test) -> anyhow::Result<TestRun> {
 
     let _ = ended.recv_timeout(Duration::from_secs(2));
     let output = std::mem::take(&mut *kept.lock().unwrap_or_else(PoisonError::into_inner));
-    let last = last_line(&output);
+    let mut last = last_line(&output);
     let exit = exit_code(status);
-    if !(0..=127).contains(&exit) {
-        return Ok(cannot_test(
-            &format!(
-                "the test died abnormally (exit {exit}), counted as cannot test: {}",
-                head(&last, 90)
-            ),
-            at,
-        ));
+    // Unix signal terminations (`status.code().is_none()` -> `128 + sig`, or shell `128..=255`
+    // such as SIGSEGV=139 / SIGABRT=134) MUST count as BAD/failure rather than `125` skip.
+    if (128..=255).contains(&exit) || exit < 0 {
+        let sig = if exit >= 128 { exit - 128 } else { -exit };
+        if last.is_empty() {
+            last = format!("terminated by signal {sig} (exit {exit})");
+        }
     }
     Ok(TestRun {
         exit,

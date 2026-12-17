@@ -6,12 +6,18 @@ use std::collections::BTreeMap;
 
 use crate::cognitive::Q16_ONE;
 
+/// Default bounded editable files in `DofPhase::Frozen` (`<= 4` files), permitting
+/// atomic `.h`/`.cpp` + test or trait/impl multi-file edits without deadlock (`FP-62`).
+pub const FROZEN_MAX_FILES_ALLOWED: usize = 4;
+/// Editable files per turn once released by consecutive green verifications.
+pub const RELEASED_MAX_FILES_ALLOWED: usize = 8;
+
 /// Earned autonomy degrees-of-freedom phase (`V10-01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DofPhase {
-    /// Rigid single-file, bounded-diff regime under volatility or initial entry.
+    /// Bounded `<= 4`-file diff regime under volatility or initial entry (permits `.h`/`.cpp` & trait/impl pairs).
     Frozen,
-    /// Coordinated multi-file atomic refactoring permitted after consecutive green proof.
+    /// Wide multi-file atomic refactoring permitted after consecutive green proof.
     Released,
 }
 
@@ -51,15 +57,21 @@ impl BernsteinDofGovernor {
         }
     }
 
-    /// Reads current module DoF state (defaulting safely to `Frozen`, `max_files = 1`).
+    /// Reads current module DoF state (defaulting safely to `Frozen`, `max_files_allowed = 4`).
     #[must_use]
     pub fn state_for(&self, module: &str) -> ModuleDofState {
         self.modules.get(module).cloned().unwrap_or(ModuleDofState {
             stability_q16: 16_384,
             clean_streak: 0,
             phase: DofPhase::Frozen,
-            max_files_allowed: 1,
+            max_files_allowed: FROZEN_MAX_FILES_ALLOWED,
         })
+    }
+
+    /// True if editing `touched_file_count` coordinated files in `module` is permitted.
+    #[must_use]
+    pub fn permits_file_count(&self, module: &str, touched_file_count: usize) -> bool {
+        touched_file_count <= self.state_for(module).max_files_allowed
     }
 
     /// Records a verified green pass or regression/rupture and updates DoF phase immediately.
@@ -70,14 +82,14 @@ impl BernsteinDofGovernor {
             st.stability_q16 = st.stability_q16.saturating_add(16_384).clamp(0, Q16_ONE);
             if st.clean_streak >= self.release_streak_threshold && st.stability_q16 >= 49_152 {
                 st.phase = DofPhase::Released;
-                st.max_files_allowed = 8;
+                st.max_files_allowed = RELEASED_MAX_FILES_ALLOWED;
             }
         } else {
-            // Immediate sub-millisecond snap-back to Frozen DoF on any regression/rupture.
+            // Immediate snap-back to bounded Frozen DoF (`<= 4` files) on regression/rupture.
             st.clean_streak = 0;
             st.stability_q16 = 0;
             st.phase = DofPhase::Frozen;
-            st.max_files_allowed = 1;
+            st.max_files_allowed = FROZEN_MAX_FILES_ALLOWED;
         }
         self.modules.insert(module.to_string(), st.clone());
         st
@@ -137,8 +149,8 @@ const HOME_LATTICE: [HomeostatParameters; 4] = [
     },
 ];
 
-/// Second-order homeostatic regulator adjusting control lattice only when essential variables
-/// leave tolerance bounds (`V10-02`).
+/// Second-order homeostatic regulator adjusting control lattice upward when essential variables
+/// leave tolerance bounds and stepping cleanly back down on recovery (`V10-02`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AshbyUltrastableRegulator {
     current_level: usize,
@@ -166,14 +178,18 @@ impl AshbyUltrastableRegulator {
             .unwrap_or(BASELINE_HOMEOSTAT)
     }
 
-    /// Evaluates essential variables; returns `(parameters, stepped)` leaving parameters
-    /// completely invariant (`stepped == false`) when inside equilibrium bounds.
+    /// Evaluates essential variables; steps up on out-of-bounds pressure, steps down cleanly
+    /// toward baseline `0` on equilibrium recovery, and remains invariant at baseline `0`.
     pub fn evaluate(&mut self, vars: EssentialVariables) -> (HomeostatParameters, bool) {
         let out_of_bounds = vars.gate_thrash_q16 > 19_660
             || vars.handle_entropy_q16 > 262_144
             || vars.turns_to_green_q16 > 262_144;
 
         if !out_of_bounds {
+            if self.current_level > 0 {
+                self.current_level -= 1;
+                return (self.params(), true);
+            }
             return (self.params(), false);
         }
 

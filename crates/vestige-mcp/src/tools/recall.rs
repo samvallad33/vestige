@@ -138,15 +138,17 @@ pub async fn execute(
     output_config: &OutputConfig,
     args: Option<Value>,
 ) -> Result<Value, String> {
-    if let Some(handled) = handle_flow(storage, &args) {
-        return handled;
-    }
-
     let mode = args
         .as_ref()
         .and_then(|a| a.get("mode"))
         .and_then(Value::as_str)
         .unwrap_or("lookup");
+
+    if mode == "lookup"
+        && let Some(handled) = handle_flow(storage, &args)
+    {
+        return handled;
+    }
 
     match mode {
         "lookup" => {

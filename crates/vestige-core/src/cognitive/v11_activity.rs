@@ -4,8 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cognitive::shannon_entropy_q16;
-
 /// Snapshot taken before Stop/compaction/lease interruption (`V11-01`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OvsiankinaSnapshot {
@@ -66,7 +64,7 @@ pub struct ActionResultAcceptor {
     pub min_tests: u32,
     /// Expected nominal exit code.
     pub expected_exit: i32,
-    /// Minimum stdout entropy in `Q16.16`.
+    /// Retained telemetry field (raw stdout entropy lock removed per `FP-59`).
     pub min_entropy_q16: u64,
 }
 
@@ -81,21 +79,19 @@ pub enum AcceptorVerdict {
 
 impl ActionResultAcceptor {
     /// Compares observed post-tool afferentation against pre-minted Acceptor template.
+    /// Does NOT gate on raw stdout Shannon byte-entropy so `pytest -q` / `cargo test -q`
+    /// dot output (`"......."`) never triggers false locks (`FP-59`).
     #[must_use]
     pub fn verify_afference(
         self,
         exit_code: i32,
         observed_tests: u32,
-        stdout: &[u8],
+        _stdout: &[u8],
     ) -> AcceptorVerdict {
         if exit_code != self.expected_exit {
             return AcceptorVerdict::OrientingLock;
         }
         if self.min_tests > 0 && observed_tests < self.min_tests {
-            return AcceptorVerdict::OrientingLock;
-        }
-        let entropy = shannon_entropy_q16(stdout);
-        if !stdout.is_empty() && entropy < self.min_entropy_q16 {
             return AcceptorVerdict::OrientingLock;
         }
         AcceptorVerdict::Confirmed
@@ -149,13 +145,13 @@ impl EfferenceDiffIsolator {
 /// Repository DAMP danger signals (Matzinger Signal 2, `V11-04`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DangerSignals {
-    /// Test assertions dropped relative to baseline.
+    /// Test assertions dropped to zero relative to non-empty baseline.
     pub assertion_drop: bool,
     /// Count of drifted labile anchors on target.
     pub labile_drift_count: usize,
     /// True if sensitive secret/gate path was touched alongside mutation.
     pub sensitive_path_touched: bool,
-    /// Active burst count of unclosed failures.
+    /// Active burst count of unclosed failures (`<= 1` never blocks fixing the single failure).
     pub unclosed_failure_burst: usize,
 }
 
@@ -173,9 +169,22 @@ pub struct DangerCoStimulator;
 
 impl DangerCoStimulator {
     /// Revokes/attenuates authority only when BOTH authorized Signal 1 and Signal 2 DAMPs hold.
+    /// Never blocks on a single open failure (`unclosed_failure_burst <= 1`) so the agent can edit
+    /// the target file to fix that failing test (`FP-60`).
     #[must_use]
     pub const fn evaluate(
         signal1_mutating_authorized: bool,
+        signal2: &DangerSignals,
+    ) -> DangerVerdict {
+        Self::evaluate_with_walk_proof(signal1_mutating_authorized, false, signal2)
+    }
+
+    /// Evaluates two-signal danger co-stimulation while discounting `labile_drift_count` to `0`
+    /// whenever `has_walk_proof == true` (`FP-60`).
+    #[must_use]
+    pub const fn evaluate_with_walk_proof(
+        signal1_mutating_authorized: bool,
+        has_walk_proof: bool,
         signal2: &DangerSignals,
     ) -> DangerVerdict {
         let mut damp_score = 0_usize;
@@ -185,9 +194,15 @@ impl DangerCoStimulator {
         if signal2.sensitive_path_touched {
             damp_score = damp_score.saturating_add(2);
         }
+        let effective_drift = if has_walk_proof {
+            0
+        } else {
+            signal2.labile_drift_count
+        };
+        let failure_burst_excess = signal2.unclosed_failure_burst.saturating_sub(1);
         damp_score = damp_score
-            .saturating_add(signal2.labile_drift_count)
-            .saturating_add(signal2.unclosed_failure_burst);
+            .saturating_add(effective_drift)
+            .saturating_add(failure_burst_excess);
         let revoked = signal1_mutating_authorized && damp_score > 0;
         DangerVerdict {
             revoked,

@@ -3,8 +3,8 @@
 use libfuzzer_sys::fuzz_target;
 use serde_json::Value;
 use vestige_core::codebase::DecisionWhy;
-use vestige_rules::mission::{MissionContract, prompt_requires_net_loc_shrink};
-use vestige_rules::{
+use vestige_hook::passport::SubagentPassport;
+use vestige_hook::rules::{
     CompiledRuleSet, RULES_SCHEMA_VERSION, RuleEngine, RuleSurface, compile_memory_to_rules,
     is_imperative_directive_prompt,
 };
@@ -22,7 +22,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = dw.check_counterfactual_violation(None, text);
     }
 
-    // 2. Structured JSON/MCP payload parsing across DecisionWhy, MissionContract, and CompiledRuleSet.
+    // 2. Structured JSON/MCP payload parsing across DecisionWhy, SubagentPassport, and CompiledRuleSet.
     if let Ok(val) = serde_json::from_slice::<Value>(data) {
         let _ = DecisionWhy::from_args_or_content(&val, text);
         let _ = DecisionWhy::validate_required(&val, text);
@@ -42,7 +42,7 @@ fuzz_target!(|data: &[u8]| {
             .and_then(Value::as_str);
 
         let tags = vec!["owner-directive".to_string(), "pinned".to_string()];
-        let compiled = compile_memory_to_rules("mem-fuzz", text, "decision", &tags, "user", 0);
+        let compiled = compile_memory_to_rules("mem-fuzz", text, "rule", &tags, "user", 0);
         let set = CompiledRuleSet {
             schema_version: RULES_SCHEMA_VERSION,
             revision: 1,
@@ -57,14 +57,13 @@ fuzz_target!(|data: &[u8]| {
         let _ = engine.evaluate_tool_order(tool_name, command, &[]);
     }
 
-    // 3. Direct deserialization fuzzing of persisted JSON schemas.
-    let _ = serde_json::from_str::<MissionContract>(text);
+    // 3. Direct deserialization fuzzing of persisted JSON schemas and vp1 passport tokens.
+    let _ = SubagentPassport::decode_token(text);
     if let Ok(set) = serde_json::from_str::<CompiledRuleSet>(text) {
         let engine = RuleEngine::new(&set);
         let _ = engine.evaluate_stop_message(text);
     }
 
-    // 4. Directive & mission classifiers must never panic on malformed text.
+    // 4. Explicit RULE: classifier must never panic on malformed text.
     let _ = is_imperative_directive_prompt(text);
-    let _ = prompt_requires_net_loc_shrink(text, false);
 });

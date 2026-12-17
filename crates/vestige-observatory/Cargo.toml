@@ -19,6 +19,9 @@ cubecl-common = { version = "0.9", features = ["serde"] }
 vestige-telemetry = { workspace = true, default-features = false }
 wgpu = { version = "26", features = ["wgsl"] }
 
+[dev-dependencies]
+naga = { version = "26", default-features = false, features = ["wgsl-in"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

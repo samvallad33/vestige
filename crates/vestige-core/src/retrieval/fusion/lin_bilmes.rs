@@ -397,7 +397,6 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                     }
                 }
                 // Derivational prefix roots (e.g., "documentation" -> "document", "enhancements" -> "enhance", "security" -> "secure") via standard closed-class English nominalization suffixes.
-                // hardcode-scan: closed-class (English nominalization/derivational suffixes)
                 for &(suf, rep) in &[
                     ("ation", ""),
                     ("ation", "e"),
@@ -1031,8 +1030,8 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                 &ctx.plan,
                 eff_it,
                 s_ord_base,
-                s_score,
-                bridge_boost,
+                crate::retrieval::rank::context::Q16Scores(s_score),
+                crate::retrieval::rank::context::Q16Scores(bridge_boost),
                 &ctx.s_exact_mask,
                 k,
             )

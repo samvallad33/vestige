@@ -30,8 +30,8 @@ pub(in crate::retrieval) struct SubmodularCoverInput<'a> {
     pub(in crate::retrieval) query: &'a str,
     pub(in crate::retrieval) eff_it: &'a QueryIntent,
     pub(in crate::retrieval) ghostcurrent: &'a GhostCurrentResult,
-    pub(in crate::retrieval) s_score: &'a [f32],
-    pub(in crate::retrieval) t_scene: &'a [f32],
+    pub(in crate::retrieval) s_score: crate::retrieval::rank::context::Q16Scores<'a>,
+    pub(in crate::retrieval) t_scene: crate::retrieval::rank::context::Q16Scores<'a>,
     pub(in crate::retrieval) t_exact_mask: &'a [u64],
     pub(in crate::retrieval) q_group_mask: u64,
     pub(in crate::retrieval) q_group_cnt: usize,
@@ -39,7 +39,6 @@ pub(in crate::retrieval) struct SubmodularCoverInput<'a> {
 }
 
 /// Classify the submodular residual cover regime using strictly closed-class query structure and `#855` Open-Circuit Back-EMF telemetry.
-/// hardcode-scan: closed-class (English quantifiers, sequence cues, and aggregation interrogatives only).
 pub(in crate::retrieval) fn detect_cover_regime(
     query: &str,
     eff_it: &QueryIntent,
@@ -264,9 +263,7 @@ fn run_open_circuit_bridge_peeling(
                     0
                 };
 
-            let base_rel = ((inp.t_scene.get(ti).copied().unwrap_or(0.0).max(0.0) * 16_384.0)
-                as i64)
-                .min(Q16_ONE);
+            let base_rel = (inp.t_scene.at_i64(ti) >> 2).min(Q16_ONE);
 
             let sess_delta = if is_new_sess { Q16_ONE >> 1 } else { 0 };
 
@@ -371,7 +368,7 @@ fn run_multi_session_instance_cover(
         if used_sessions.contains(&si) {
             continue;
         }
-        let best_in_s = if inp.s_score.get(si).copied().unwrap_or(0.0) > 0.0 {
+        let best_in_s = if inp.s_score.at_i64(si) > 0 {
             best_substantive_turn_in_session(inp, si)
         } else {
             None
@@ -385,7 +382,7 @@ fn run_multi_session_instance_cover(
                 && !tr.is_backchannel
                 && !turn_is_superseded(inp.ix, ti)
                 && ((inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask) != 0
-                    || inp.t_scene.get(ti).copied().unwrap_or(0.0) > 0.0)
+                    || inp.t_scene.at_i64(ti) > 0)
         }) {
             selected.push(ti);
             used_sessions.insert(si);
@@ -405,7 +402,7 @@ fn run_multi_session_instance_cover(
             continue;
         }
         let has_cov = (inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask) != 0
-            || inp.t_scene.get(ti).copied().unwrap_or(0.0) > 0.0;
+            || inp.t_scene.at_i64(ti) > 0;
         if has_cov {
             selected.push(ti);
             used_sessions.insert(tr.session);
@@ -440,19 +437,19 @@ fn run_chronological_stratified_spine(
     }
 
     // Collect qualified sessions (top 24 by lexical/graph score with positive signal).
-    let mut qualified_sessions: Vec<(usize, f32)> = final_session_indices
+    let mut qualified_sessions: Vec<(usize, i64)> = final_session_indices
         .iter()
         .copied()
         .filter(|&si| {
-            let sc = inp.s_score.get(si).copied().unwrap_or(0.0);
-            sc > 0.0
+            let sc = inp.s_score.at_i64(si);
+            sc > 0
                 || inp.ix.session_turns.get(si).is_some_and(|ts| {
                     ts.iter().any(|&ti| {
                         (inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask) != 0
                     })
                 })
         })
-        .map(|si| (si, inp.s_score.get(si).copied().unwrap_or(0.0)))
+        .map(|si| (si, inp.s_score.at_i64(si)))
         .collect();
 
     if qualified_sessions.len() < 2 {
@@ -460,12 +457,9 @@ fn run_chronological_stratified_spine(
     }
 
     // Retain sessions within 25% of top score (capped at 16) so irrelevant noise sessions don't dilute the spine.
-    let top_sc = qualified_sessions
-        .iter()
-        .map(|x| x.1)
-        .fold(0.0f32, f32::max);
-    let floor_sc = top_sc * 0.25;
-    qualified_sessions.retain(|&(_, sc)| sc >= floor_sc || top_sc <= 0.0);
+    let top_sc = qualified_sessions.iter().map(|x| x.1).max().unwrap_or(0);
+    let floor_sc = top_sc >> 2;
+    qualified_sessions.retain(|&(_, sc)| sc >= floor_sc || top_sc <= 0);
     qualified_sessions.truncate(16);
 
     if qualified_sessions.len() < 2 {
@@ -543,7 +537,7 @@ fn best_substantive_turn_in_session(inp: &SubmodularCoverInput<'_>, si: usize) -
         }
         let cov =
             (inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask).count_ones() as i64;
-        let rel = (inp.t_scene.get(ti).copied().unwrap_or(0.0).max(0.0) * 16_384.0) as i64;
+        let rel = inp.t_scene.at_i64(ti) >> 2;
         let is_substantive_user = tr.field == 0 && tr.content.len() >= 10;
         let user_bonus = if prefer_user && tr.field == 0 {
             if is_substantive_user && (cov > 0 || tr.has_temporal || tr.has_numeric) {
@@ -639,8 +633,8 @@ pub(in crate::retrieval) fn apply_submodular_residual_cover(
         query: &ctx.q.text,
         eff_it: &ctx.eff_it,
         ghostcurrent: &ctx.ghostcurrent,
-        s_score: &ctx.s_score,
-        t_scene: &ctx.t_scene,
+        s_score: crate::retrieval::rank::context::Q16Scores(&ctx.s_score),
+        t_scene: crate::retrieval::rank::context::Q16Scores(&ctx.t_scene),
         t_exact_mask: &ctx.t_exact_mask,
         q_group_mask: ctx.q_group_mask,
         q_group_cnt: ctx.q_group_cnt,

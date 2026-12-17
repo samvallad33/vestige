@@ -1,28 +1,47 @@
 #!/usr/bin/env sh
-# Run a visual, isolated rehearsal of the Vestige setup wizard.
+# Run an isolated rehearsal of the pure-Rust Vestige runtime setup (`vestige init`).
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-NODE_BIN="$(command -v node)"
 DEMO_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/vestige-proof-pulse.XXXXXX")"
 cleanup() { rm -rf "$DEMO_ROOT"; }
 trap cleanup EXIT HUP INT TERM
 
-mkdir -p "$DEMO_ROOT/bin" "$DEMO_ROOT/.config/opencode"
-printf '#!/usr/bin/env sh\nexit 0\n' > "$DEMO_ROOT/bin/vestige-mcp"
-chmod 755 "$DEMO_ROOT/bin/vestige-mcp"
+VESTIGE_SRC=""
+for cand in "$ROOT/target/release/vestige" "$ROOT/target/debug/vestige" "$(command -v vestige 2>/dev/null || true)"; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    VESTIGE_SRC="$cand"
+    break
+  fi
+done
+if [ -z "$VESTIGE_SRC" ]; then
+  printf '%s\n' "Build vestige first: cargo build -p vestige-mcp --bin vestige --bin vestige-mcp && cargo build -p vestige-hook" >&2
+  exit 1
+fi
+
+BIN_DIR="$(dirname "$VESTIGE_SRC")"
+mkdir -p "$DEMO_ROOT/.vestige/bin" "$DEMO_ROOT/.config/opencode" "$DEMO_ROOT/.claude"
+for b in vestige vestige-mcp vestige-hook; do
+  if [ -x "$BIN_DIR/$b" ]; then
+    cp "$BIN_DIR/$b" "$DEMO_ROOT/.vestige/bin/$b"
+    chmod 755 "$DEMO_ROOT/.vestige/bin/$b"
+  fi
+done
+
 cat > "$DEMO_ROOT/.config/opencode/opencode.json" <<'EOF'
 {
-  "mcpServers": {
-    "another-local-tool": { "command": "/usr/local/bin/another-local-tool" }
+  "mcp": {
+    "another-local-tool": {
+      "type": "local",
+      "command": ["/usr/local/bin/another-local-tool"],
+      "enabled": true
+    }
   }
 }
 EOF
 
 HOME="$DEMO_ROOT" \
-PATH="$DEMO_ROOT/bin:/usr/bin:/bin" \
-VESTIGE_MCP_PATH="$DEMO_ROOT/bin/vestige-mcp" \
-"$NODE_BIN" "$ROOT/packages/vestige-init/bin/init.js" \
-  --interactive --clients-only --no-dashboard
+PATH="$DEMO_ROOT/.vestige/bin:/usr/bin:/bin" \
+"$DEMO_ROOT/.vestige/bin/vestige" --data-dir "$DEMO_ROOT/.vestige/store" init --home "$DEMO_ROOT" --guard
 
-printf '\n  Demo fixture only: the temporary local client config will now be removed.\n'
+printf '\n  Demo fixture complete: temporary HOME at %s will now be removed.\n' "$DEMO_ROOT"

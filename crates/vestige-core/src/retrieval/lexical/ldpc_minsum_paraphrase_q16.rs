@@ -144,7 +144,7 @@ pub(in crate::retrieval) fn compute_ldpc_paraphrase_lifts_q16(
     ix: &Index,
     plan: &QueryPlan,
     s_exact_mask: &[u64],
-    s_score: &[f32],
+    s_score: crate::retrieval::rank::context::Q16Scores<'_>,
     s_ord_base: &[usize],
     top0: usize,
     top0_ceiling_q16: u64,
@@ -210,26 +210,28 @@ pub(in crate::retrieval) fn compute_ldpc_paraphrase_lifts_q16(
             }
         };
 
-        for (lem, _) in crate::wordnet::full_lexicon_neighbors(g_word)
-            .into_iter()
-            .take(20)
-        {
-            add_nbr(lem);
-        }
-        for gc in crate::wordnet::gloss_and_compound_concepts(g_word)
-            .into_iter()
-            .take(16)
-        {
-            add_nbr(gc);
-        }
-        for (cn_lem, _) in crate::conceptnet::two_hop_neighbors(g_word, 12) {
-            add_nbr(cn_lem);
-        }
-        for (rg_lem, _) in crate::roget::conceptual_neighbors(g_word, 14) {
-            add_nbr(rg_lem);
-        }
-        for (glem, _) in crate::geonames::geo_neighbors(g_word) {
-            add_nbr(glem);
+        if !crate::wordnet::is_computing_lexicon_term(g_word) {
+            for (lem, _) in crate::wordnet::full_lexicon_neighbors(g_word)
+                .into_iter()
+                .take(20)
+            {
+                add_nbr(lem);
+            }
+            for gc in crate::wordnet::gloss_and_compound_concepts(g_word)
+                .into_iter()
+                .take(16)
+            {
+                add_nbr(gc);
+            }
+            for (cn_lem, _) in crate::conceptnet::two_hop_neighbors(g_word, 12) {
+                add_nbr(cn_lem);
+            }
+            for (rg_lem, _) in crate::roget::conceptual_neighbors(g_word, 14) {
+                add_nbr(rg_lem);
+            }
+            for (glem, _) in crate::geonames::geo_neighbors(g_word) {
+                add_nbr(glem);
+            }
         }
 
         checks.push(CheckSpec {
@@ -338,7 +340,7 @@ pub(in crate::retrieval) fn compute_ldpc_paraphrase_lifts_q16(
 
     // Also include top base sessions (up to remaining capacity) as competing variable nodes
     // so check-node exclusivity accurately penalizes generic checks already hit by top sessions.
-    let base_max = s_score.get(top0).copied().unwrap_or(1.0).max(1e-6);
+    let base_max = s_score.at_u64(top0).max(1);
     for &si in s_ord_base.iter().take(12) {
         if var_sessions.len() >= MAX_VARS {
             break;
@@ -367,8 +369,10 @@ pub(in crate::retrieval) fn compute_ldpc_paraphrase_lifts_q16(
     let prior_q16: Vec<u64> = var_sessions
         .iter()
         .map(|&si| {
-            let ratio = (s_score.get(si).copied().unwrap_or(0.0).max(0.0) / base_max).min(1.0);
-            ((ratio * (Q16_ONE as f32)) as u64) >> 1
+            let ratio_q16 = (((s_score.at_u64(si) as u128) * (Q16_ONE as u128))
+                / (base_max as u128))
+                .min(Q16_ONE as u128) as u64;
+            ratio_q16 >> 1
         })
         .collect();
 

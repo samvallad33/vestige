@@ -42,7 +42,6 @@ pub(in crate::retrieval) fn uk_exact(w: &str) -> Option<&'static str> {
 }
 
 pub(in crate::retrieval) fn uk_suffix(w: &str) -> Option<String> {
-    // hardcode-scan: closed-class (UK/US spelling normalization)
     const PAIRS: &[(&str, &str)] = &[
         ("centring", "centering"),
         ("centred", "centered"),
@@ -86,7 +85,6 @@ pub(in crate::retrieval) fn uk_suffix(w: &str) -> Option<String> {
 }
 
 pub(in crate::retrieval) fn our_tail(tail: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "", "able", "al", "ally", "ation", "ed", "er", "ers", "ful", "fully", "hood", "hoods",
         "ing", "ings", "ite", "ites", "less", "s",
@@ -95,7 +93,6 @@ pub(in crate::retrieval) fn our_tail(tail: &str) -> bool {
 }
 
 pub(in crate::retrieval) fn map_our(w: &str) -> Option<String> {
-    // hardcode-scan: closed-class (UK/US spelling normalization)
     const ROOTS: &[&str] = &[
         "neighbour",
         "behaviour",
@@ -142,7 +139,6 @@ pub(in crate::retrieval) fn map_yse(w: &str) -> Option<String> {
     } else {
         return None;
     };
-    // hardcode-scan: closed-class (UK/US spelling normalization)
     const BASES: &[&str] = &[
         "psychoanal",
         "electrol",
@@ -233,7 +229,6 @@ pub(in crate::retrieval) fn classic_stem(w: &str) -> String {
     if w.len() <= 3 || !w.is_ascii() {
         return w.to_string();
     }
-    // hardcode-scan: closed-class (inflectional suffixes)
     let rules: &[(&str, &str, usize)] = &[
         ("ingly", "", 4),
         ("edly", "", 4),
@@ -283,7 +278,6 @@ pub(in crate::retrieval) fn classic_stem(w: &str) -> String {
     out
 }
 
-// hardcode-scan: closed-class (complete English irregular verb & noun inflectional morphology per SKEPTIC_AUDIT.md)
 #[inline]
 fn irregular_inflection_lemma(w: &str) -> Option<&'static str> {
     match w {
@@ -384,7 +378,6 @@ pub fn stem(word: &str) -> String {
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "advise", "anise", "apprise", "arise", "bruise", "cerise", "chastise", "chemise", "choose",
         "chose", "comprise", "concise", "cruise", "demise", "despise", "devise", "disguise",
@@ -393,7 +386,6 @@ fn in_closed_set_1(k: impl AsRef<str>) -> bool {
         "premise", "promise", "raise", "reprise", "revise", "rise", "sunrise", "surmise",
         "surprise", "televise", "tortoise", "treatise", "uprise", "valise",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &[
         "advertise",
         "circumcise",

@@ -51,6 +51,7 @@ fn synth_events(n: u64) -> Vec<ReviewEvent> {
 }
 
 /// Fold `events` under `version`, returning the final state.
+#[cfg(test)]
 fn fold_all(version: u32, events: &[ReviewEvent]) -> State {
     let kernel = Kernel::<ReviewEvent>::for_version(version).unwrap();
     let mut state = State::default();
@@ -58,6 +59,7 @@ fn fold_all(version: u32, events: &[ReviewEvent]) -> State {
     state
 }
 
+#[cfg(test)]
 fn record_of(ev: &ReviewEvent) -> Record {
     let bytes = borsh::to_vec(ev).unwrap();
     (StrataEvent::seq(ev), *blake3::hash(&bytes).as_bytes(), *ev)
@@ -68,6 +70,7 @@ type Record = (u64, [u8; 32], ReviewEvent);
 
 /// Build a full log: checkpoints every `every` seqs (plus genesis), and the
 /// records the verifier consumes.
+#[cfg(test)]
 fn build_log(version: u32, events: &[ReviewEvent], every: u64) -> (Vec<Checkpoint>, Vec<Record>) {
     let kernel = Kernel::<ReviewEvent>::for_version(version).unwrap();
     let mut state = State::default();

@@ -1,7 +1,7 @@
 //! Unified deterministic `Q16.16` integer `@1` & `@5` turn/session gatekeeper scorer
 //! (`pool@56`, 48 integer linguistic/discourse/Condorcet features, frozen SHA-256 GBDT).
 
-use crate::retrieval::fusion::kemeny_mrf::{ieee754_bits_to_q16, shannon_ic_q16};
+use crate::retrieval::fusion::kemeny_mrf::shannon_ic_q16;
 use crate::retrieval::*;
 use chrono::Datelike;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2080,7 +2080,6 @@ impl QueryAt1Spec {
 
 #[inline]
 fn is_closed_number_word(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class number/duration tokens)
     const S: &[&str] = &[
         "annually", "couple", "daily", "double", "eight", "eighteen", "eighty", "eleven", "few",
         "fifteen", "fifty", "five", "forty", "four", "fourteen", "half", "hundred", "million",
@@ -2088,30 +2087,25 @@ fn is_closed_number_word(s: &str) -> bool {
         "single", "six", "sixteen", "sixty", "ten", "thirteen", "thirty", "thousand", "three",
         "thrice", "triple", "twelve", "twenty", "twice", "two", "weekly", "yearly", "zero",
     ];
-    // hardcode-scan: closed-class (closed-class number/duration tokens)
     const L: &[&str] = &["seventeen"];
     S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
 }
 
 #[inline]
 fn is_closed_duration_unit(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class number/duration tokens)
     const S: &[&str] = &[
         "day", "days", "decade", "decades", "hour", "hours", "minute", "minutes", "month",
         "months", "second", "seconds", "semester", "week", "weeks", "year", "years",
     ];
-    // hardcode-scan: closed-class (closed-class number/duration tokens)
     const L: &[&str] = &["semesters"];
     S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
 }
 
-// hardcode-scan: closed-class (first-person pronouns for speaker self-report attribution)
 const FIRST_PERSON_TOKS: &[&str] = &[
     "i", "i'm", "i've", "i'd", "i'll", "im", "ive", "my", "me", "mine", "myself", "we", "we're",
     "we've", "we'll", "our", "us", "ours",
 ];
 
-// hardcode-scan: closed-class (second-person pronouns for partner-advice attribution)
 const SECOND_PERSON_TOKS: &[&str] = &[
     "you", "your", "yours", "yourself", "you're", "you've", "you'd", "you'll", "youre", "youve",
 ];
@@ -2269,7 +2263,6 @@ pub(in crate::retrieval) fn build_query_at1_spec(
                 j += 2;
             }
             for cand in q_toks.iter().skip(j).take(2) {
-                // hardcode-scan: closed-class (English auxiliaries and determiners terminating WH NP)
                 if in_closed_set_1(cand.as_str()) {
                     break;
                 }
@@ -2364,7 +2357,6 @@ pub(in crate::retrieval) fn build_query_at1_spec(
         }
         if let Some((m, ambig)) = month_index(tok) {
             let prev = i.checked_sub(1).map(|k| q_toks[k].as_str()).unwrap_or("");
-            // hardcode-scan: closed-class (temporal prepositions introducing month names)
             let valid_m = !ambig
                 || matches!(
                     prev,
@@ -2416,7 +2408,6 @@ pub(in crate::retrieval) fn build_query_at1_spec(
             "before" | "after" | "since" | "until" | "prior" | "between"
         )
     });
-    // hardcode-scan: closed-class (past temporal override adverbs)
     let past_override = q_toks.iter().any(|w| {
         matches!(
             w.as_str(),
@@ -2471,9 +2462,9 @@ pub(in crate::retrieval) fn build_at1_candidate_pool(
     is_multi_hop: bool,
     final_turn_indices: &[usize],
     final_session_indices: &[usize],
-    t_scene: &[f32],
-    t_own: &[f32],
-    t_bridge: &[f32],
+    t_scene: crate::retrieval::rank::context::Q16Scores<'_>,
+    t_own: crate::retrieval::rank::context::Q16Scores<'_>,
+    t_bridge: crate::retrieval::rank::context::Q16Scores<'_>,
 ) -> Vec<usize> {
     let nt = ix.turns.len();
     if nt == 0 {
@@ -2495,7 +2486,7 @@ pub(in crate::retrieval) fn build_at1_candidate_pool(
     // 2. Top-28 turns globally by `t_scene` (`Q16`) — D'Hondt session-dispersed on `is_multi_hop` so aggregation queries ("What activities does Melanie partake in?") pull across 5+ sessions!
     let mut by_scene: Vec<(u64, usize)> = (0..nt)
         .filter_map(|ti| {
-            let sc = f32_at_q16(t_scene, ti);
+            let sc = score_at_q16(t_scene, ti);
             (sc > 0).then_some((sc, ti))
         })
         .collect();
@@ -2530,7 +2521,7 @@ pub(in crate::retrieval) fn build_at1_candidate_pool(
     // 3. Top-16 turns globally by uncarried `t_own` (`Q16`)
     let mut by_own: Vec<(u64, usize)> = (0..nt)
         .filter_map(|ti| {
-            let ow = f32_at_q16(t_own, ti);
+            let ow = score_at_q16(t_own, ti);
             (ow > 0).then_some((ow, ti))
         })
         .collect();
@@ -2557,7 +2548,7 @@ pub(in crate::retrieval) fn build_at1_candidate_pool(
             .iter()
             .enumerate()
             .map(|(pos, &ti)| {
-                let sc = f32_at_q16(t_scene, ti);
+                let sc = score_at_q16(t_scene, ti);
                 (sc, pos, ti)
             })
             .filter(|&(sc, _, _)| sc > 0)
@@ -2587,7 +2578,7 @@ pub(in crate::retrieval) fn build_at1_candidate_pool(
             if ix.turns[ti].is_backchannel {
                 return None;
             }
-            let br = f32_at_q16(t_bridge, ti);
+            let br = score_at_q16(t_bridge, ti);
             (br > 0).then_some((br, ti))
         })
         .collect();
@@ -2753,12 +2744,12 @@ pub(in crate::retrieval) fn eval_li_roth_turn(
 }
 
 pub(in crate::retrieval) struct PoolScoreSlices<'a> {
-    pub t_scene: &'a [f32],
-    pub t_own: &'a [f32],
-    pub t_turn_raw: &'a [f32],
-    pub t_bridge: &'a [f32],
-    pub s_score: &'a [f32],
-    pub bridge_boost: &'a [f32],
+    pub t_scene: crate::retrieval::rank::context::Q16Scores<'a>,
+    pub t_own: crate::retrieval::rank::context::Q16Scores<'a>,
+    pub t_turn_raw: crate::retrieval::rank::context::Q16Scores<'a>,
+    pub t_bridge: crate::retrieval::rank::context::Q16Scores<'a>,
+    pub s_score: crate::retrieval::rank::context::Q16Scores<'a>,
+    pub bridge_boost: crate::retrieval::rank::context::Q16Scores<'a>,
 }
 
 /// Extracts all `N_AT1_FEATS` (`48`) deterministic `i32` features for every turn in `pool`.
@@ -2793,24 +2784,22 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
         sess_rank_map.entry(si).or_insert(sr);
     }
 
-    let scene_q16: Vec<u64> = pool.iter().map(|&ti| f32_at_q16(t_scene, ti)).collect();
-    let own_q16: Vec<u64> = pool.iter().map(|&ti| f32_at_q16(t_own, ti)).collect();
-    let raw_q16: Vec<u64> = pool.iter().map(|&ti| f32_at_q16(t_turn_raw, ti)).collect();
+    let scene_q16: Vec<u64> = pool.iter().map(|&ti| score_at_q16(t_scene, ti)).collect();
+    let own_q16: Vec<u64> = pool.iter().map(|&ti| score_at_q16(t_own, ti)).collect();
+    let raw_q16: Vec<u64> = pool.iter().map(|&ti| score_at_q16(t_turn_raw, ti)).collect();
     let sess_q16: Vec<u64> = pool
         .iter()
         .map(|&ti| {
             let si = ix.turns[ti].session;
-            let s = s_score.get(si).copied().unwrap_or(0.0)
-                + bridge_boost.get(si).copied().unwrap_or(0.0);
-            ieee754_bits_to_q16(s.to_bits())
+            s_score.sum_at_u64(bridge_boost, si)
         })
         .collect();
-    let t_bridge_q16: Vec<u64> = pool.iter().map(|&ti| f32_at_q16(t_bridge, ti)).collect();
+    let t_bridge_q16: Vec<u64> = pool.iter().map(|&ti| score_at_q16(t_bridge, ti)).collect();
     let s_bridge_q16: Vec<u64> = pool
         .iter()
         .map(|&ti| {
             let si = ix.turns[ti].session;
-            f32_at_q16(bridge_boost, si)
+            score_at_q16(bridge_boost, si)
         })
         .collect();
 
@@ -2993,7 +2982,7 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
                 .get(s)
                 .map(|ms| {
                     ms.iter()
-                        .map(|&m| f32_at_q16(t_own, m))
+                        .map(|&m| score_at_q16(t_own, m))
                         .max()
                         .unwrap_or(1)
                         .max(1)
@@ -3103,14 +3092,14 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
                     if ix.turns[prv1].is_pure_info_question {
                         partner_q_pm1 = pm1 & spec.non_sp_mask;
                     }
-                    let ow1 = f32_at_q16(t_own, prv1);
+                    let ow1 = score_at_q16(t_own, prv1);
                     f[26] = ((ow1.saturating_mul(65_536)) / max_own).min(65_536) as i32;
                 }
             }
             if pos >= 2 {
                 let prv2 = members[pos - 2];
                 let (pm2, bm2) = turn_prose_and_blip_masks(prv2);
-                let ow2 = f32_at_q16(t_own, prv2);
+                let ow2 = score_at_q16(t_own, prv2);
                 let ow2_norm = ((ow2.saturating_mul(65_536)) / max_own).min(65_536) as i32;
                 if ix.turns[prv2].is_question {
                     f[27] = ow2_norm;
@@ -3129,8 +3118,7 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
                     triad_mask |= (pm2 | bm2) & spec.non_sp_mask;
                 }
                 if t.anaphoric
-                    && (t_own.get(prv2).copied().unwrap_or(0.0) > 0.0
-                        || t_own.get(members[pos - 1]).copied().unwrap_or(0.0) > 0.0)
+                    && (t_own.at_u64(prv2) > 0 || t_own.at_u64(members[pos - 1]) > 0)
                 {
                     f[30] = 1;
                 }
@@ -3143,7 +3131,7 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
             if !t.is_question && pos + 2 < members.len() {
                 let nxt2 = members[pos + 2];
                 if ix.turns[nxt2].anaphoric {
-                    let own_n2 = f32_at_q16(t_own, nxt2);
+                    let own_n2 = score_at_q16(t_own, nxt2);
                     f[29] = ((own_n2.saturating_mul(65_536)) / max_own).min(65_536) as i32;
                 }
             }
@@ -3480,8 +3468,8 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
 }
 
 #[inline]
-fn f32_at_q16(v: &[f32], idx: usize) -> u64 {
-    ieee754_bits_to_q16(v.get(idx).copied().unwrap_or(0.0).to_bits())
+fn score_at_q16(v: crate::retrieval::rank::context::Q16Scores<'_>, idx: usize) -> u64 {
+    v.at_u64(idx)
 }
 
 fn seat_known_slot0(turns: &mut Vec<usize>, win_slot: usize, k: usize) {
@@ -3550,11 +3538,11 @@ struct AnonCondorcetCtx<'a> {
     plan: &'a QueryPlan,
     eff_it: &'a QueryIntent,
     q: &'a Query,
-    t_scene: &'a [f32],
-    t_own: &'a [f32],
+    t_scene: crate::retrieval::rank::context::Q16Scores<'a>,
+    t_own: crate::retrieval::rank::context::Q16Scores<'a>,
     t_exact_mask: &'a [u64],
-    s_score: &'a [f32],
-    bridge_boost: &'a [f32],
+    s_score: crate::retrieval::rank::context::Q16Scores<'a>,
+    bridge_boost: crate::retrieval::rank::context::Q16Scores<'a>,
 }
 
 fn turn_has_revision_cue(text: &str) -> bool {
@@ -3596,11 +3584,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
     }
     let ix = ctx.ix;
     let spec = build_query_at1_spec(ix, ctx.plan, ctx.q);
-    let sight_of = |s: usize| -> u64 {
-        let sc = ctx.s_score.get(s).copied().unwrap_or(0.0)
-            + ctx.bridge_boost.get(s).copied().unwrap_or(0.0);
-        ieee754_bits_to_q16(sc.to_bits())
-    };
+    let sight_of = |s: usize| -> u64 { ctx.s_score.sum_at_u64(ctx.bridge_boost, s) };
     let role_ok = |ti: usize| -> bool {
         let tr = &ix.turns[ti];
         if ctx.eff_it.assistant_attribution {
@@ -3610,8 +3594,8 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         }
     };
     let self_share_of = |ti: usize| -> u64 {
-        let own = f32_at_q16(ctx.t_own, ti);
-        let scn = f32_at_q16(ctx.t_scene, ti).max(1);
+        let own = score_at_q16(ctx.t_own, ti);
+        let scn = score_at_q16(ctx.t_scene, ti).max(1);
         own.saturating_mul(65_536) / scn
     };
 
@@ -3682,7 +3666,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 .iter()
                 .any(|r| r.turn == t0_cur && rule_condition_matches(ix, r, ctx.plan, &q_toks));
         if t0_is_stray_rule || ix.turns[t0_cur].session != s_head {
-            let own0_c = f32_at_q16(ctx.t_own, t0_cur);
+            let own0_c = score_at_q16(ctx.t_own, t0_cur);
             let ex0_c =
                 (ctx.t_exact_mask.get(t0_cur).copied().unwrap_or(0) & q_mask_full).count_ones();
             let mut head_slot: Option<(usize, u32, u64)> = None;
@@ -3699,7 +3683,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 {
                     continue;
                 }
-                let ownc = f32_at_q16(ctx.t_own, tc);
+                let ownc = score_at_q16(ctx.t_own, tc);
                 let exc =
                     (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
                 let sync_ok = t0_is_stray_rule
@@ -3728,7 +3712,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                     {
                         continue;
                     }
-                    let ownc = f32_at_q16(ctx.t_own, tc);
+                    let ownc = score_at_q16(ctx.t_own, tc);
                     let exc =
                         (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
                     if exc == 0 {
@@ -3753,7 +3737,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
 
     // 1. User-Source Recovery over Assistant Echo (`!assistant_attribution`)
     if !ctx.eff_it.assistant_attribution && ix.turns[t0].field == 1 {
-        let own0 = f32_at_q16(ctx.t_own, t0);
+        let own0 = score_at_q16(ctx.t_own, t0);
         let ex0 = ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & q_mask_full;
         let pos0 = turn_pos(ix, t0);
         let mut user_src_slot: Option<(usize, bool, u32, u64)> = None;
@@ -3775,7 +3759,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             if !near_prev {
                 continue;
             }
-            let ownc = f32_at_q16(ctx.t_own, tc);
+            let ownc = score_at_q16(ctx.t_own, tc);
             if ownc == 0 {
                 continue;
             }
@@ -3809,7 +3793,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         && !is_history_or_agg
         && final_turn_indices.len() >= 2
     {
-        let own0_now = f32_at_q16(ctx.t_own, t0_now);
+        let own0_now = score_at_q16(ctx.t_own, t0_now);
         let sight0_now = sight_of(s0_now);
         let ex0_now = ctx.t_exact_mask.get(t0_now).copied().unwrap_or(0) & q_mask_full;
         let sup0_now = turn_is_superseded(ix, t0_now)
@@ -3834,7 +3818,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             if sight_of(sc).saturating_mul(100) < sight0_now.saturating_mul(75) {
                 continue;
             }
-            let ownc = f32_at_q16(ctx.t_own, tc);
+            let ownc = score_at_q16(ctx.t_own, tc);
             if ownc == 0 || ownc.saturating_mul(100) < own0_now.saturating_mul(65) {
                 continue;
             }
@@ -3874,7 +3858,6 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
     }
 
     // 1b. Strict Assistant-Attribution & "did I" User-Attribution Enforcement
-    // hardcode-scan: closed-class (assistant recommendation/suggestion speech-act openings)
     let asst_has_rec_act = |body: &str| -> bool {
         let bl = body.to_ascii_lowercase();
         bl.contains("i recommend")
@@ -3889,7 +3872,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             || bl.contains("my recommendation")
     };
     if ctx.eff_it.assistant_attribution && ix.turns[t0].field == 0 {
-        let own0_a = f32_at_q16(ctx.t_own, t0);
+        let own0_a = score_at_q16(ctx.t_own, t0);
         let scan = final_turn_indices.len().min(10);
         let mut best_asst: Option<(bool, u32, u64, usize)> = None;
         for (slot, &tc) in final_turn_indices.iter().enumerate().take(scan).skip(1) {
@@ -3900,7 +3883,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             if sight_of(trc.session).saturating_mul(100) < sight_of(s0).saturating_mul(75) {
                 continue;
             }
-            let ownc = f32_at_q16(ctx.t_own, tc);
+            let ownc = score_at_q16(ctx.t_own, tc);
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
             let in_top2_sess = final_session_indices
                 .iter()
@@ -3938,7 +3921,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 }
                 let exc =
                     (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
-                let scnc = f32_at_q16(ctx.t_scene, tc);
+                let scnc = score_at_q16(ctx.t_scene, tc);
                 let rec_act = asst_has_rec_act(&trc.body_for_headers);
                 if exc >= 1 || rec_act {
                     let key = (rec_act, exc, scnc, tc);
@@ -3978,7 +3961,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 }
             }
         }
-        let scn0_a = f32_at_q16(ctx.t_scene, t0);
+        let scn0_a = score_at_q16(ctx.t_scene, t0);
         let mut sess_asst: Option<(bool, u32, usize, u64, usize)> = None;
         for &si in final_session_indices.iter().take(2) {
             if sight_of(si).saturating_mul(100) < sight_of(s0).saturating_mul(65) {
@@ -3992,8 +3975,8 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 if trc.field != 1 || trc.is_question || trc.is_backchannel {
                     continue;
                 }
-                let ownc = f32_at_q16(ctx.t_own, tc);
-                let scnc = f32_at_q16(ctx.t_scene, tc);
+                let ownc = score_at_q16(ctx.t_own, tc);
+                let scnc = score_at_q16(ctx.t_scene, tc);
                 let exc =
                     (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
                 let lex_h = q_lex_asst
@@ -4026,13 +4009,13 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         && !ix.turns[t0].body_for_headers.contains('"')
     {
         let ex0_a = (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & q_mask_full).count_ones();
-        let own0_a = f32_at_q16(ctx.t_own, t0);
+        let own0_a = score_at_q16(ctx.t_own, t0);
         let scan = final_turn_indices.len().min(5);
         if let Some(win_slot) = (1..scan).find(|&slot| {
             let tc = final_turn_indices[slot];
             let trc = &ix.turns[tc];
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
-            let ownc = f32_at_q16(ctx.t_own, tc);
+            let ownc = score_at_q16(ctx.t_own, tc);
             trc.field == 1
                 && trc.session == s0
                 && !trc.is_question
@@ -4048,7 +4031,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         && match_closed_chain_2(&q_low)
         && ix.turns[t0].field == 1
     {
-        let own0_u = f32_at_q16(ctx.t_own, t0);
+        let own0_u = score_at_q16(ctx.t_own, t0);
         let scan = final_turn_indices.len().min(10);
         let mut best_u: Option<(u32, u64, usize)> = None;
         for (slot, &tc) in final_turn_indices.iter().enumerate().take(scan).skip(1) {
@@ -4056,7 +4039,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             if trc.field != 0 || trc.is_backchannel || turn_is_superseded(ix, tc) {
                 continue;
             }
-            let ownc = f32_at_q16(ctx.t_own, tc);
+            let ownc = score_at_q16(ctx.t_own, tc);
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
             if ownc.saturating_mul(100) >= own0_u.saturating_mul(50) {
                 let key = (exc, ownc, slot);
@@ -4081,7 +4064,6 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
     }
 
     // 1c. Closed-Class Quantitative Answer-Type Gate (`information_extraction`)
-    // hardcode-scan: closed-class (quantitative WH interrogatives & currency/percent/duration format cues)
     let is_quant_ie_q = !ctx.eff_it.is_event_sequence
         && !eff_summary_request(&ctx.q.text)
         && (q_low.starts_with("how much ")
@@ -4110,7 +4092,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
         || (want_unit_sym && !(t0_body_q.contains('$') || t0_body_q.contains('%')))
         || (want_dur_unit && !has_dur_unit(&t0_low_q));
     if is_quant_ie_q && !ix.turns[t0].is_standing_policy && t0_missing_quant {
-        let own0_q = f32_at_q16(ctx.t_own, t0);
+        let own0_q = score_at_q16(ctx.t_own, t0);
         let quant_cands =
             collect_top_user_cands(ix, final_turn_indices, final_session_indices, t0, 10);
         let mut best_quant: Option<(bool, u32, u64, usize)> = None;
@@ -4125,7 +4107,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             }
             let body_low = body.to_ascii_lowercase();
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
-            let ownc = f32_at_q16(ctx.t_own, tc);
+            let ownc = score_at_q16(ctx.t_own, tc);
             let unit_hit = (want_unit_sym && (body.contains('$') || body.contains('%')))
                 || (want_dur_unit && has_dur_unit(&body_low));
             let min_own_pct = if unit_hit { 20u64 } else { 45u64 };
@@ -4145,7 +4127,6 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
     }
 
     // 1d. Closed-Class Episodic Entity-Rich Extraction Gate (`"what ... did I say/mention/outline"`)
-    // hardcode-scan: closed-class (first-person past episodic mention interrogatives)
     let is_entity_ie_q = !ctx.eff_it.temporal
         && !ctx.eff_it.is_event_sequence
         && !ctx.eff_it.assistant_attribution
@@ -4155,7 +4136,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             || q_low.contains("did i outline")
             || q_low.contains("did i use"));
     if is_entity_ie_q && ix.turns[t0].slot_entities_clean <= 2 {
-        let own0_e = f32_at_q16(ctx.t_own, t0);
+        let own0_e = score_at_q16(ctx.t_own, t0);
         let ent_cands =
             collect_top_user_cands(ix, final_turn_indices, final_session_indices, t0, 3);
         let min_ents = ix.turns[t0].slot_entities_clean.saturating_add(2);
@@ -4170,7 +4151,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 continue;
             }
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
-            let ownc = f32_at_q16(ctx.t_own, tc);
+            let ownc = score_at_q16(ctx.t_own, tc);
             if exc >= 2 && ownc.saturating_mul(100) >= own0_e.saturating_mul(60) {
                 let key = (exc, trc.slot_entities_clean, ownc, tc);
                 if best_ent.is_none_or(|b| (key.0, key.1, key.2) > (b.0, b.1, b.2)) {
@@ -4188,7 +4169,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
 
     // 2b.
     {
-        let own0_c = f32_at_q16(ctx.t_own, t0);
+        let own0_c = score_at_q16(ctx.t_own, t0);
         let ex0_c = (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & q_mask_full).count_ones();
         let is_adv =
             crate::retrieval::seating::constraint_density_q16::is_advice_or_preference_query(
@@ -4226,7 +4207,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             if trc.is_backchannel || trc.is_standing_policy || turn_is_superseded(ix, tc) {
                 continue;
             }
-            let ownc = f32_at_q16(ctx.t_own, tc);
+            let ownc = score_at_q16(ctx.t_own, tc);
             let exc = (ctx.t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_full).count_ones();
             if ownc == 0
                 || sight_of(trc.session).saturating_mul(100) < sight_of(s0).saturating_mul(75)
@@ -4335,7 +4316,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
     let (lr0, dur0) = eval_li_roth_turn(ix, &spec, t0);
     let r0 = role_ok(t0);
     let sup0 = turn_is_superseded(ix, t0);
-    let own0 = f32_at_q16(ctx.t_own, t0);
+    let own0 = score_at_q16(ctx.t_own, t0);
     let share0 = self_share_of(t0);
     let ent0 = ix.turns[t0].slot_entities_clean;
     let num0 = ix.turns[t0].has_numeric;
@@ -4358,7 +4339,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
             continue;
         }
         let (lrc, durc) = eval_li_roth_turn(ix, &spec, tc);
-        let ownc = f32_at_q16(ctx.t_own, tc);
+        let ownc = score_at_q16(ctx.t_own, tc);
         if ownc == 0 {
             continue;
         }
@@ -4411,14 +4392,14 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
     pref_on: bool,
     final_turn_indices: &mut Vec<usize>,
     final_session_indices: &mut Vec<usize>,
-    t_scene: &[f32],
-    t_own: &[f32],
-    t_turn_raw: &[f32],
-    t_bridge: &[f32],
+    t_scene: crate::retrieval::rank::context::Q16Scores<'_>,
+    t_own: crate::retrieval::rank::context::Q16Scores<'_>,
+    t_turn_raw: crate::retrieval::rank::context::Q16Scores<'_>,
+    t_bridge: crate::retrieval::rank::context::Q16Scores<'_>,
     t_mask: &[u64],
     t_exact_mask: &[u64],
-    s_score: &[f32],
-    bridge_boost: &[f32],
+    s_score: crate::retrieval::rank::context::Q16Scores<'_>,
+    bridge_boost: crate::retrieval::rank::context::Q16Scores<'_>,
     k: usize,
 ) {
     if final_turn_indices.is_empty()
@@ -4432,7 +4413,6 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
     if pref_on || eff_it.task_under_rules {
         if !has_named_speakers_eff && final_turn_indices.len() >= 2 {
             let q_low_h = q.text.to_ascii_lowercase();
-            // hardcode-scan: closed-class (genuine personal preference/advice openings vs general how-to rules)
             let is_genuine_pref_q = match_closed_chain_3(&q_low_h);
             let w = final_turn_indices.len().min(6);
             let t0 = final_turn_indices[0];
@@ -4444,7 +4424,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                 crate::retrieval::seating::constraint_density_q16::deontic_directive_density_q16(
                     &ix.turns[t0].body_for_headers,
                 );
-            let own0 = f32_at_q16(t_own, t0);
+            let own0 = score_at_q16(t_own, t0);
             let mut q_mask_h = 0u64;
             for qt in &plan.terms {
                 if qt.exact_hit
@@ -4508,7 +4488,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                     let dc = crate::retrieval::seating::constraint_density_q16::deontic_directive_density_q16(
                         &trc.body_for_headers,
                     );
-                    let ownc = f32_at_q16(t_own, tc);
+                    let ownc = score_at_q16(t_own, tc);
                     let exc = (t_exact_mask.get(tc).copied().unwrap_or(0) & q_mask_h).count_ones();
                     let min_pct = if beats_stray_policy || t0_is_decoy || tc_is_pref {
                         45
@@ -4562,7 +4542,6 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             }
         }
         // Unlock anonymous dialogue Condorcet & IE gates (`1b` Assistant-Attribution, `1c` Quantitative, `1d` Entity-Rich Extraction) when the Slot-0 turn is NOT a protected standing policy.
-        // hardcode-scan: closed-class (factual IE quantitative/attribution triggers)
         let q_low_ie = q.text.trim_start().to_ascii_lowercase();
         let run_ie_after_habitus = !has_named_speakers_eff
             && !final_turn_indices
@@ -4738,8 +4717,8 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
 
     let s0_dominant = !eff_it.multi_hop
         && final_session_indices.len() >= 2
-        && (s_score[final_session_indices[0]] + bridge_boost[final_session_indices[0]])
-            >= 1.35 * (s_score[final_session_indices[1]] + bridge_boost[final_session_indices[1]]);
+        && (s_score.sum_at_u64(bridge_boost, final_session_indices[0]) as u128) * 100
+            >= 135 * (s_score.sum_at_u64(bridge_boost, final_session_indices[1]) as u128);
     let head_sess_opt = final_session_indices.first().copied();
     let max_per_sess_top5 = if eff_it.multi_hop { 2usize } else { 3usize };
     let target_len = k.max(final_turn_indices.len());
@@ -4825,7 +4804,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
         if let Some(i0) = pool.iter().position(|&x| x == t0) {
             let p0 = turn_pos(ix, t0);
             let s0_t = ix.turns[t0].session;
-            let own0 = f32_at_q16(t_own, t0);
+            let own0 = score_at_q16(t_own, t0);
             let mut flip_slot: Option<usize> = None;
             let pure_zero_decoy = ix.turns[t0].slot_entities_clean == 0 && feats[i0][9] == 0;
             let scan_self = if pure_zero_decoy {
@@ -4856,7 +4835,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                 if feats[ic][32] > 0 || scores[i0].saturating_sub(scores[ic]) > max_gap_self {
                     continue;
                 }
-                let ownc = f32_at_q16(t_own, tc);
+                let ownc = score_at_q16(t_own, tc);
                 let cond_a = (ix.turns[t0].is_question
                     || own0.saturating_mul(100) < ownc.saturating_mul(85))
                     && feats[ic][9] >= feats[i0][9];
@@ -4918,8 +4897,8 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                     );
                 let p0 = turn_pos(ix, t0);
                 let s0_t = ix.turns[t0].session;
-                let own0 = f32_at_q16(t_own, t0);
-                let scn0 = f32_at_q16(t_scene, t0);
+                let own0 = score_at_q16(t_own, t0);
+                let scn0 = score_at_q16(t_scene, t0);
                 let sp_scan = if is_od_infer_sp {
                     new_turns.len().min(8)
                 } else {
@@ -4943,8 +4922,8 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                             (Some(a), Some(b)) => a.abs_diff(b) <= 2,
                             _ => false,
                         };
-                    let ownc = f32_at_q16(t_own, tc);
-                    let scnc = f32_at_q16(t_scene, tc);
+                    let ownc = score_at_q16(t_own, tc);
+                    let scnc = score_at_q16(t_scene, tc);
                     let od_sp_ok = is_od_infer_sp
                         && scores[i0].saturating_sub(scores[ic]) <= 95_000
                         && (adj_same_sess
@@ -5166,7 +5145,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             &q.text,
             &queried_sp_od,
         );
-        let max_scn_od = t_scene.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+        let max_scn_od = t_scene.max_u64().max(1);
         let mut od_cands: Vec<(usize, u64)> = Vec::new();
         for (idx, &ti) in pool.iter().enumerate() {
             let tr = &ix.turns[ti];
@@ -5178,8 +5157,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             {
                 continue;
             }
-            let scn_q = (((t_scene.get(ti).copied().unwrap_or(0.0).max(0.0)) / max_scn_od)
-                * 65_536.0) as u64;
+            let scn_q = (((t_scene.at_u64(ti) as u128) << 16) / (max_scn_od as u128)) as u64;
             let exact_q = (feats[idx][9].max(0) as u64).min(65_536);
             let suf_q = if q_suffix_ids.iter().any(|id| tr.content.contains(id)) {
                 24_576u64
@@ -5233,8 +5211,8 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                         && best_kite >= t0_kite
                         && best_exact_q >= t0_exact_q)
                     || (best_exact_q > t0_exact_q && best_syn >= t0_syn)
-                    || (t_scene.get(best_ti).copied().unwrap_or(0.0)
-                        > 1.15 * t_scene.get(t0).copied().unwrap_or(0.0)
+                    || ((t_scene.at_u64(best_ti) as u128) * 100
+                        > 115 * (t_scene.at_u64(t0) as u128)
                         && best_kite > t0_kite));
             if decisive {
                 if let Some(pos) = best_in_topk {
@@ -5300,7 +5278,6 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
         let wants_state = q_toks_w17
             .iter()
             .any(|w| matches!(w.as_str(), "state" | "states" | "province" | "provinces"));
-        // hardcode-scan: closed-class (WH determiners & generic classifier nouns skipped as hypernym heads)
         let q_hyp_target: Option<String> = q_toks_w17
             .windows(4)
             .find_map(|win| {
@@ -5465,7 +5442,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
         let mut promoted_w17: Option<usize> = None;
         if !explicit_places.is_empty() || wants_country || wants_state || q_hyp_target.is_some() {
             let mut best_ans: Option<(u32, u32, u64, usize)> = None;
-            let tsc0 = t_scene.get(t0).copied().unwrap_or(0.0);
+            let tsc0 = t_scene.at_u64(t0);
             let i0_w17 = pool.iter().position(|&x| x == t0);
             let gsc0_w17 = i0_w17.map(|i| scores[i]).unwrap_or(i64::MIN / 2);
             for &tc in &cand_turns_w17 {
@@ -5490,7 +5467,7 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                 }
                 let exc_ns =
                     (t_exact_mask.get(tc).copied().unwrap_or(0) & q_nonsp_mask).count_ones();
-                let tscc = t_scene.get(tc).copied().unwrap_or(0.0);
+                let tscc = t_scene.at_u64(tc);
                 let gsc_c = pool
                     .iter()
                     .position(|&x| x == tc)
@@ -5498,15 +5475,16 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                     .unwrap_or(i64::MIN / 2);
                 let geo_ok = gain_geo
                     && exc_ns >= ex0_nonsp
-                    && ((ex0_nonsp == 0 && tscc >= 0.20 * tsc0)
-                        || tscc >= 0.65 * tsc0
+                    && ((ex0_nonsp == 0 && (tscc as u128) * 100 >= 20 * (tsc0 as u128))
+                        || (tscc as u128) * 100 >= 65 * (tsc0 as u128)
                         || gsc_c.saturating_add(24_000) >= gsc0_w17);
                 let hyp_ok = gain_hyp
                     && exc_ns >= ex0_nonsp
-                    && ((ex0_nonsp == 0 && tscc >= 0.20 * tsc0)
-                        || (tscc >= 0.72 * tsc0 && gsc_c.saturating_add(22_000) >= gsc0_w17));
+                    && ((ex0_nonsp == 0 && (tscc as u128) * 100 >= 20 * (tsc0 as u128))
+                        || ((tscc as u128) * 100 >= 72 * (tsc0 as u128)
+                            && gsc_c.saturating_add(22_000) >= gsc0_w17));
                 if geo_ok || hyp_ok {
-                    let key = (gc * 2 + hc, exc_ns, ieee754_bits_to_q16(tscc.to_bits()), tc);
+                    let key = (gc * 2 + hc, exc_ns, tscc, tc);
                     if best_ans.is_none_or(|b| (key.0, key.1, key.2) > (b.0, b.1, b.2)) {
                         best_ans = Some(key);
                     }
@@ -5546,8 +5524,8 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             &q.text,
             &mut new_turns,
             t_scene,
-            t_mask,
-            t_exact_mask,
+            crate::retrieval::seating::intra_session_pinpoint_q16::ExactMask(t_exact_mask),
+            crate::retrieval::seating::intra_session_pinpoint_q16::ExpandedMask(t_mask),
         );
     }
     new_turns.truncate(k);
@@ -5584,7 +5562,6 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "a", "an", "are", "at", "could", "did", "do", "does", "for", "from", "had", "has", "have",
         "in", "is", "may", "might", "on", "should", "the", "to", "was", "were", "will", "with",
@@ -5595,32 +5572,26 @@ fn in_closed_set_1(k: impl AsRef<str>) -> bool {
 
 #[inline]
 fn in_closed_toks_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "actually", "adjusted", "anymore", "changed", "extended", "instead", "replaced", "revised",
         "switched", "updated", "updating",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["decreased", "increased", "postponed", "rescheduled"];
     S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
 }
 
 #[inline]
 fn match_closed_chain_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "did i ", "did we ", "have i ", "was i ", "i said ", "i shared",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &["i mentioned", "i told you"];
     S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }
 
 #[inline]
 fn match_closed_chain_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["suggest", "prefer", "i'd like"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "recommend",
         "i would like",

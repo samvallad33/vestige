@@ -26,7 +26,6 @@ const LINEAGE_LINKS: &[&str] = &[
     "closes",
     "corrects",
 ];
-// hardcode-scan: protocol (conventional-commit & git trailer guard markers)
 const GUARD_PREFIXES: &[&str] = &[
     "fix", "revert", "hotfix", "security", "sec(", "bugfix", "fix(",
 ];

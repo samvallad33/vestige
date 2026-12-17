@@ -75,13 +75,77 @@ fn hunk_start(hunk: &[u8]) -> u64 {
     .unwrap_or(0)
 }
 
+fn parse_hunk_counts_bytes(line: &[u8]) -> Option<(u64, u64)> {
+    let text = std::str::from_utf8(line).ok()?;
+    let rest = text.strip_prefix("@@ ")?;
+    let (hdr, _) = rest.split_once(" @@")?;
+    let mut old_c = None;
+    let mut new_c = None;
+    for tok in hdr.split_whitespace() {
+        if let Some(o) = tok.strip_prefix('-') {
+            old_c = match o.split_once(',') {
+                Some((_, c)) => c.parse::<u64>().ok(),
+                None => o.parse::<u64>().ok().map(|_| 1),
+            };
+        } else if let Some(n) = tok.strip_prefix('+') {
+            new_c = match n.split_once(',') {
+                Some((_, c)) => c.parse::<u64>().ok(),
+                None => n.parse::<u64>().ok().map(|_| 1),
+            };
+        }
+    }
+    Some((old_c?, new_c?))
+}
+
+fn find_true_hunk_offsets(file_diff: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut start = 0usize;
+    let mut old_rem = 0u64;
+    let mut new_rem = 0u64;
+    while let Some(rest) = file_diff.get(start..) {
+        if rest.is_empty() {
+            break;
+        }
+        let line = line_at(file_diff, start);
+        if old_rem > 0 || new_rem > 0 {
+            match line.first().copied() {
+                Some(b'\\') => {}
+                Some(b'-') if old_rem > 0 => old_rem -= 1,
+                Some(b'+') if new_rem > 0 => new_rem -= 1,
+                Some(b' ') | None if old_rem > 0 && new_rem > 0 => {
+                    old_rem -= 1;
+                    new_rem -= 1;
+                }
+                _ => {
+                    old_rem = 0;
+                    new_rem = 0;
+                    if let Some((o, n)) = parse_hunk_counts_bytes(line) {
+                        offsets.push(start);
+                        old_rem = o;
+                        new_rem = n;
+                    }
+                }
+            }
+        } else if let Some((o, n)) = parse_hunk_counts_bytes(line) {
+            offsets.push(start);
+            old_rem = o;
+            new_rem = n;
+        }
+        match rest.iter().position(|&b| b == b'\n') {
+            Some(nl) => start += nl + 1,
+            None => break,
+        }
+    }
+    offsets
+}
+
 pub(super) fn split_hunks(diff: &[u8]) -> Vec<Unit> {
     let mut units = Vec::new();
     let files = line_starts_with(diff, b"diff --git ");
     for (index, &begin) in files.iter().enumerate() {
         let end = files.get(index + 1).copied().unwrap_or(diff.len());
         let file_diff = diff.get(begin..end).unwrap_or_default();
-        let hunks = line_starts_with(file_diff, b"@@ ");
+        let hunks = find_true_hunk_offsets(file_diff);
         let header_end = hunks.first().copied().unwrap_or(file_diff.len());
         let header = file_diff.get(..header_end).unwrap_or(file_diff);
         let path = diff_path(header);

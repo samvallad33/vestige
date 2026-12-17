@@ -204,7 +204,6 @@ fn apply_scene_refinements(
                         || ql_low.starts_with("when were ");
                     if has_named_dialogue && q_past_when && !t.is_question {
                         let body_low = t.body_for_headers.to_ascii_lowercase();
-                        // hardcode-scan: closed-class (irrealis/prospective planning markers)
                         let irrealis_plan = [
                             "thinking about ",
                             "going to ",
@@ -217,7 +216,6 @@ fn apply_scene_refinements(
                         ]
                         .iter()
                         .any(|m| body_low.contains(m));
-                        // hardcode-scan: closed-class (past temporal deixis & past auxiliaries)
                         let has_realized_past = [
                             "yesterday",
                             "last week",
@@ -901,7 +899,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && q_toks_eff
             .get(1)
             .is_some_and(|w| w.len() >= 5 && w.ends_with("ing"));
-    // hardcode-scan: closed-class (retrospective assistant-recall & episodic interrogation cues)
     let has_gapped_you_report = q_toks_eff.windows(3).any(|w3| {
         w3[0] == "you"
             && matches!(
@@ -937,7 +934,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         || q_trim_low.contains("i provided")
         || q_trim_low.contains("we talked about")
         || q_trim_low.contains("we discussed");
-    // hardcode-scan: closed-class (cardinal enumerative WH-frames for factual multi-entity lookup)
     let is_factual_enum_q = q_trim_low.starts_with("what two ")
         || q_trim_low.starts_with("what three ")
         || q_trim_low.starts_with("what are the two ")
@@ -958,7 +954,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         || q_trim_low.starts_with("how many ")
         || q_trim_low.starts_with("how long ");
     // T29: closed-class 1SG advice/planning request gate on long user/assistant chats.
-    // hardcode-scan: closed-class (1SG progressive/modal advice openings, Searle directives)
     let advice_shape_eff = !has_named_speakers_eff
         && !is_monologue_corpus
         && ix.turns.len() >= 64
@@ -1004,7 +999,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         || (q_trim_low.contains("which ") && q_trim_low.contains(" should i"))
         || is_when_participial;
     let has_compact_rule_register = !ix.standing_rules.is_empty();
-    // hardcode-scan: closed-class (1st-person possessive pronouns gating personal advice vs general rules)
     let has_personal_poss = q_toks_eff
         .iter()
         .any(|w| matches!(w.as_str(), "my" | "our" | "mine" | "ours"))
@@ -1020,7 +1014,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         .map(|r| r.turn)
         .collect();
     let rule_condition_live = has_compact_rule_register && !cond_rule_turns.is_empty();
-    // hardcode-scan: closed-class (simple "When is/was ..." date queries governed by date-format standing rules)
     let has_date_format_rule = ix.standing_rules.iter().any(|r| {
         let b = ix.turns[r.turn].body_for_headers.to_ascii_lowercase();
         (b.contains("format") && b.contains("date")) || (b.contains("mm/") && b.contains("yyyy"))
@@ -1035,7 +1028,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             || q_trim_low.contains("remind me of the date")
             || q_trim_low.starts_with("what is the date")
             || q_trim_low.starts_with("what date"));
-    // hardcode-scan: closed-class (near-future temporal deictics paired with explicit recommendation requests)
     let is_near_future_rec_q = !it.sniper_when
         && (q_trim_low.contains("tonight")
             || q_trim_low.contains("this weekend")
@@ -1105,7 +1097,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             &q_toks_eff,
         );
     let mh_eff = it.multi_hop || closed_class_mh;
-    // hardcode-scan: closed-class (past-aspect auxiliary frames excluded from present-state default)
     let is_past_aspect_q = q_trim_low.contains("did i ")
         || q_trim_low.contains("did we ")
         || q_trim_low.contains("did you ")
@@ -1142,7 +1133,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         ..it.clone()
     };
     let pref_on = pref_on || (p.enable_preference && eff_it.preference);
-    // hardcode-scan: closed-class (personal factual/itinerary openings excluded from standing policy hijack)
     let is_personal_fact_q = q_trim_low.starts_with("when am i ")
         || q_trim_low.starts_with("what time ")
         || q_trim_low.starts_with("by what date")
@@ -1159,7 +1149,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         ix.standing_rules
             .iter()
             .filter(|r| {
-                !turn_is_superseded(ix, r.turn)
+                let r_sc = ix.turns.get(r.turn).map_or("", |t| t.scope.as_str());
+                let q_sc = q.scope();
+                let scope_ok = (q_sc.is_empty() && r_sc.is_empty()) || r_sc == q_sc;
+                scope_ok
+                    && !turn_is_superseded(ix, r.turn)
                     && (r.condition_words.is_empty() || cond_rule_turns.contains(&r.turn))
             })
             .map(|r| r.turn)

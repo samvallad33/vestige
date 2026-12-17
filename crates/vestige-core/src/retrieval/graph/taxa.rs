@@ -332,9 +332,7 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         let dense_commits = grounded_commits.len() > 4;
         if !grounded_commits.is_empty() && (!dense_commits || ix.session_turns.len() <= 32) {
             let ql = q_text.to_ascii_lowercase();
-            // hardcode-scan: closed-class (retrospective episodic recall WH-interrogatives)
             let is_past_episodic = has_closed_phrase_1(&ql);
-            // hardcode-scan: closed-class (first-person durable state inventory cues)
             let is_self_inventory = (deficit_a || deficit_b)
                 && [
                     "do i have",
@@ -386,7 +384,6 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                 for &(uti, ati) in &grounded_commits {
                     let u = &ix.turns[uti];
                     let a = &ix.turns[ati];
-                    // hardcode-scan: closed-class (1st-person pronouns)
                     let has_first_person = u.is_personal_constraint
                         || u.body_for_headers
                             .split(|c: char| {
@@ -452,7 +449,6 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     let commit_mask = t_exact_mask[uti] | t_exact_mask[ati];
                     let commit_exact = commit_mask.count_ones();
                     let a_low = ix.turns[ati].body_for_headers.to_ascii_lowercase();
-                    // hardcode-scan: closed-class: explicit memory-commit acknowledgment phrases
                     let has_mem_ack = has_closed_phrase_2(&a_low);
                     // Never let a zero-exact-overlap non-acknowledgment pair hijack a Rank-1 head that already covers >= 75% of all query groups.
                     let total_g = plan.groups.len().min(64) as u32;
@@ -480,7 +476,6 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
     let q_low_all = q_text.trim_start().to_ascii_lowercase();
     let q_toks_od_gate = fold_ascii_tokens(q_text);
     let q_refs_od_gate: Vec<&str> = q_toks_od_gate.iter().map(String::as_str).collect();
-    // hardcode-scan: closed-class (hypothetical open-domain modal and yes/no auxiliary interrogative cues)
     let dialogue_hypothetical_od = !speaker_lowers.is_empty()
         && !q_low_all.starts_with("when ")
         && !q_low_all.starts_with("how many ")
@@ -508,7 +503,6 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         if is_wh_lead {
             let q_toks = fold_ascii_tokens(q_text);
             // Closed-class negation modal check (`cannot`, `can't`, `never`, `unable`, `not`):
-            // hardcode-scan: closed-class (negation modals)
             let has_neg_modal = q_toks.iter().any(|w| {
                 matches!(
                     w.as_str(),
@@ -587,7 +581,6 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                 }
                 // Strip hyphenated participial suffix `"fish-based"` -> `"fish"`
                 for sub in tok.split('-') {
-                    // hardcode-scan: closed-class (participial suffix)
                     if sub == "based" || sub.len() < 3 {
                         continue;
                     }
@@ -813,7 +806,6 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                                     continue;
                                 }
                                 // Single-token affirmative geographic/landmark spans must be proper entities, non-polysemous (`< 4` WordNet senses), and preceded by a closed-class spatial/definite determiner (`in`, `to`, `from`, `at`, `near`, `the`, `of`) unless the turn is concise (`<= 24` words)
-                                // hardcode-scan: closed-class (spatial prepositions and definite determiner)
                                 let has_spatial_det = d_toks.len() <= 24
                                     || (st > 0
                                         && matches!(
@@ -1800,12 +1792,10 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "did i ", "did we ", "did you ", "how old ", "was i ", "were we ", "was my ", "were my ",
         "who was ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "when did ",
         "where did ",
@@ -1820,7 +1810,6 @@ fn has_closed_phrase_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "i'll remember",
         "will remember",

@@ -68,7 +68,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             ix,
             plan,
             t_exact_mask,
-            &t_scene,
+            crate::retrieval::rank::context::Q16Scores(&t_scene),
             &mut final_turn_indices,
         );
     }
@@ -78,7 +78,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             ix,
             plan,
             t_exact_mask,
-            &t_scene,
+            crate::retrieval::rank::context::Q16Scores(&t_scene),
             &mut final_turn_indices,
         );
     }

@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE;
 
 /// Closed-class first-person standing preference / deontic constraint detector.
-/// hardcode-scan: closed-class (1SG pronouns, modals, negation, universal adverbs, imperatives only).
 pub(in crate::retrieval) fn is_standing_constraint_utterance(tokens: &[&str]) -> bool {
     if tokens.len() < 3 {
         return false;
@@ -40,7 +39,6 @@ pub(in crate::retrieval) fn is_standing_constraint_utterance(tokens: &[&str]) ->
 }
 
 /// Closed-class first-person habitual aspect detector (distinguishes standing habits/traits like `"I always run on Sundays"` or `"My routine usually..."` from one-off episodic events).
-/// hardcode-scan: closed-class (1SG pronouns, copula/auxiliaries, and habitual frequency adverbs only).
 pub(in crate::retrieval) fn is_habitual_first_person_utterance(tokens: &[&str]) -> bool {
     if tokens.len() < 3 {
         return false;
@@ -90,12 +88,10 @@ pub(in crate::retrieval) fn score_standing_constraint_q16(
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "always", "daily", "every", "monthly", "never", "normally", "often", "rarely", "seldom",
         "usually", "weekly",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &[
         "constantly",
         "generally",

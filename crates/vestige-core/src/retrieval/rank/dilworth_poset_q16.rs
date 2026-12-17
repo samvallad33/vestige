@@ -22,7 +22,6 @@
 use std::collections::VecDeque;
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
-use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
 use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::{DetHashSet, QueryIntent, TurnIx, is_content, raw_tokens, stem, stem_term};
 
@@ -37,7 +36,6 @@ pub const UNMATCHED: usize = usize::MAX;
 
 /// Closed-class temporal/state-update cue words indicating a current-state or
 /// supersession query.
-/// hardcode-scan: closed-class (English temporal/update adverbs and auxiliary verbs).
 fn query_requests_current_state(q_text: &str, eff_it: &QueryIntent) -> bool {
     if eff_it.current_state || eff_it.temporal {
         return true;
@@ -59,7 +57,6 @@ fn query_requests_current_state(q_text: &str, eff_it: &QueryIntent) -> bool {
 }
 
 /// Closed-class negation / state-reversal words.
-/// hardcode-scan: closed-class (English negation and state-reversal particles).
 fn has_closed_class_negation_or_change(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     for tok in low.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'') {
@@ -193,15 +190,6 @@ fn is_declarative_state_turn(tr: &TurnIx) -> bool {
     !tr.is_question && !tr.is_backchannel && tr.body_for_headers.len() >= 12
 }
 
-/// Convert non-negative f32 retrieval score to signed `Q16.16`.
-#[inline]
-fn score_to_q16(v: f32) -> i64 {
-    if v <= 0.0 || !v.is_finite() {
-        0
-    } else {
-        ieee754_bits_to_q16(v.to_bits()).min(i64::MAX as u64) as i64
-    }
-}
 
 /// Apply Dilworth-Fulkerson Poset Minimum Chain Decomposition (`DF-Poset-Q16`).
 pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
@@ -214,7 +202,6 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
     // -------------------------------------------------------------------------
     if ctx.ix.has_tool_calls && ctx.final_session_indices.len() >= 2 {
         // Closed-class terminal sign-off detection (Schegloff-Sacks closing sequence).
-        // hardcode-scan: closed-class (conversational closing particles).
         let is_closed_signoff = |txt: &str| -> bool {
             let low = txt.to_ascii_lowercase();
             low.contains("[task_done]")
@@ -264,7 +251,6 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
                     continue;
                 }
                 let cl = clause.to_ascii_lowercase();
-                // hardcode-scan: closed-class (generic conversational closing offer frames)
                 if cl.contains("anything else")
                     || cl.contains("help you with")
                     || cl.contains("assist you")
@@ -282,10 +268,7 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
             hits
         };
         let inc_si0 = ctx.final_session_indices[0];
-        let inc_s0_q16 = score_to_q16(
-            ctx.s_score.get(inc_si0).copied().unwrap_or(0.0)
-                + ctx.bridge_boost.get(inc_si0).copied().unwrap_or(0.0),
-        );
+        let inc_s0_q16 = ctx.s_total_q16(inc_si0);
         let inc_q_ov = open_question_overlap(inc_si0);
         if !q_is_terminal_closing && inc_q_ov == 0 && !q_stems_a.is_empty() {
             let mut best_qa: Option<(usize, usize, usize)> = None;
@@ -296,10 +279,7 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
                 {
                     continue;
                 }
-                let cand_s_q16 = score_to_q16(
-                    ctx.s_score.get(si).copied().unwrap_or(0.0)
-                        + ctx.bridge_boost.get(si).copied().unwrap_or(0.0),
-                );
+                let cand_s_q16 = ctx.s_total_q16(si);
                 if inc_s0_q16 > 0 && cand_s_q16.saturating_mul(100) < inc_s0_q16.saturating_mul(60)
                 {
                     continue;
@@ -337,10 +317,7 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
 
         let inc_si = ctx.final_session_indices[0];
         if !is_open_frontier_session(inc_si) {
-            let inc_s_q16 = score_to_q16(
-                ctx.s_score.get(inc_si).copied().unwrap_or(0.0)
-                    + ctx.bridge_boost.get(inc_si).copied().unwrap_or(0.0),
-            );
+            let inc_s_q16 = ctx.s_total_q16(inc_si);
             let mut best_open: Option<(usize, usize, i64)> = None;
             for (pos, &si) in ctx
                 .final_session_indices
@@ -352,13 +329,10 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
                 if !is_open_frontier_session(si) {
                     continue;
                 }
-                let s_q16 = score_to_q16(
-                    ctx.s_score.get(si).copied().unwrap_or(0.0)
-                        + ctx.bridge_boost.get(si).copied().unwrap_or(0.0),
-                );
+                let s_q16 = ctx.s_total_q16(si);
                 // Open-frontier active session beats closed distractor sessions when competitive
                 // (>= 25% of incumbent, or any positive score on short confirmation/follow-up queries).
-                let is_short_confirm = ctx.q.text.split_whitespace().count() <= 22;
+                let is_short_confirm = ctx.q.text.split_whitespace().count() <= 22 && !ctx.q.text.trim_end().ends_with('?');
                 if inc_s_q16 <= 0
                     || (is_short_confirm && s_q16 > 0)
                     || s_q16.saturating_mul(100) >= inc_s_q16.saturating_mul(25)
@@ -464,7 +438,7 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
                 if cand_turns.contains(&ti) {
                     continue;
                 }
-                let sc = score_to_q16(ctx.t_scene.get(ti).copied().unwrap_or(0.0));
+                let sc = ctx.t_scene_q16(ti);
                 if sc <= 0 {
                     continue;
                 }
@@ -508,7 +482,7 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
         .collect();
     let scores_q16: Vec<i64> = cand_turns
         .iter()
-        .map(|&ti| score_to_q16(ctx.t_scene.get(ti).copied().unwrap_or(0.0)))
+        .map(|&ti| ctx.t_scene_q16(ti))
         .collect();
 
     // Build chronological state-supersession partial order `(V, <)`.

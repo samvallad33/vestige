@@ -1,9 +1,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vestige_rules::automaton::normalize_for_scan;
-use vestige_rules::mission::prompt_requires_net_loc_shrink;
-use vestige_rules::{
+use vestige_hook::egraph_fence::{canonical_eclass_form, split_for_exec_segments};
+use vestige_hook::rules::automaton::normalize_for_scan;
+use vestige_hook::rules::{
     CompiledPredicate, CompiledRule, CompiledRuleSet, RULES_SCHEMA_VERSION, RuleEngine,
     RuleSurface, extract_shell_copy_payloads,
 };
@@ -86,11 +86,14 @@ fuzz_target!(|data: &[u8]| {
     let norm_exact_twice = normalize_for_scan(&norm_exact, false);
     assert_eq!(norm_exact, norm_exact_twice);
 
-    // 2. Shell tokenizer & outbound copy extraction must never panic on arbitrary bytes/quotes.
+    // 2. Shell tokenizer, slotted e-graph canonicalizer, and outbound copy extraction must never panic.
     let copy_payloads = extract_shell_copy_payloads(cmd, None);
+    let _ = split_for_exec_segments(cmd);
+    let _ = canonical_eclass_form(cmd);
 
     // 3. RuleEngine shell + tool-order evaluation must be deterministic and panic-free.
     let engine = RuleEngine::new(&build_diff_rule_set());
+    assert!(engine.is_satisfiable());
     let v1 = engine.evaluate_tool_payload("Bash", None, None, Some(cmd), None);
     let v2 = engine.evaluate_tool_payload("Bash", None, None, Some(cmd), None);
     assert_eq!(v1.len(), v2.len());
@@ -99,8 +102,4 @@ fuzz_target!(|data: &[u8]| {
     for (surface, payload) in &copy_payloads {
         let _ = engine.evaluate_text(payload, *surface);
     }
-
-    // 4. Mission LOC-shrink heuristic must be panic-free on arbitrary text.
-    let _ = prompt_requires_net_loc_shrink(cmd, false);
-    let _ = prompt_requires_net_loc_shrink(cmd, true);
 });

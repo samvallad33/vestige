@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Hook latency regression gate for CI.
 // Measures wall-clock p50, p95, and p99 latency across warmup + timed runs
-// of the compiled `vestige-hook` binary and `agy-bridge.cjs` inside a temp sandbox.
+// of the compiled native Rust `vestige-hook` binary inside a temp sandbox.
 
 import fs from 'node:fs';
 import os from 'node:os';

@@ -189,7 +189,6 @@ pub(in crate::retrieval) fn is_imperative_or_advisory_frame(query: &str) -> bool
     if has_closed_cue_2(&ql) {
         return true;
     }
-    // hardcode-scan: closed-class (English modal advisory, planning, and decision request frames)
     const ADVISORY_CUES: &[&str] = &[
         "what should",
         "how should",
@@ -232,7 +231,6 @@ pub(in crate::retrieval) fn rst_nucleus_multiplier_q16(text: &str) -> i64 {
     if low.is_empty() {
         return RST_ONO_HEDGE_Q16;
     }
-    // hardcode-scan: closed-class (Ono epistemic hedges, concessions, and phatic satellite markers)
     const ONO_HEDGE_SATELLITES: &[&str] = &[
         "i'm not sure",
         "i\u{2019}m not sure",
@@ -255,7 +253,6 @@ pub(in crate::retrieval) fn rst_nucleus_multiplier_q16(text: &str) -> i64 {
         "will do",
         "got it",
     ];
-    // hardcode-scan: closed-class (Marcu priority, causal, evaluative, and deontic nucleus markers)
     const MARCU_NUCLEUS_MARKERS: &[&str] = &[
         "top priority",
         "number one",
@@ -1462,7 +1459,6 @@ pub(in crate::retrieval) fn apply_abductive_pragmatic_seating(ctx: &mut RankCtx<
 
 #[inline]
 fn in_closed_toks_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "actually", "advice", "almost", "already", "always", "another", "any", "anyone",
         "anything", "around", "ask", "asked", "back", "best", "better", "bit", "case", "coming",
@@ -1479,7 +1475,6 @@ fn in_closed_toks_1(s: &str) -> bool {
         "tonight", "too", "took", "try", "trying", "type", "usually", "very", "want", "wanted",
         "wants", "way", "ways", "week", "weeks", "well", "year", "years",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &[
         "currently",
         "everything",
@@ -1495,13 +1490,11 @@ fn in_closed_toks_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_cue_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "pull up ", "filter ", "find ", "search ", "look up ", "suggest ", "plan ", "draft ",
         "prepare ", "outline ", "help me ", "show me ", "give me ", "compare ", "create ",
         "write ", "build ", "design ", "pick ", "choose ", "select ", "map out ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "recommend ",
         "put together ",

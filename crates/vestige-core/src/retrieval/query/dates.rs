@@ -6,6 +6,7 @@ use crate::retrieval::*;
 
 /// Parse the free-form date strings used by real conversation logs into Unix seconds (UTC).
 pub fn parse_date(s: &str) -> i64 {
+    let s = s.split("\u{1}scope:").next().unwrap_or(s);
     let st = s.trim();
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(st) {
         return dt.timestamp();
@@ -213,7 +214,6 @@ pub(in crate::retrieval) fn inline_date_tokens(text: &str) -> Vec<String> {
     let toks: Vec<String> = orig_toks.iter().map(|s| s.to_lowercase()).collect();
 
     // Closed-class temporal scaffold.
-    // hardcode-scan: closed-class (temporal prepositions)
     const TEMP_PREPS: &[&str] = &[
         "in", "on", "of", "during", "since", "before", "after", "until", "by", "from", "through",
         "around", "this", "last", "next", "past", "every", "each", "late", "early", "mid",

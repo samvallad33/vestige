@@ -698,7 +698,6 @@ fn resolve_import(target: &str, kind: ImportKind, files: &[String]) -> Option<St
 }
 
 fn leading_identifier(ctx: &str) -> Option<String> {
-    // hardcode-scan: protocol (programming-language keywords)
     const KEYWORDS: &[&str] = &[
         "fn",
         "def",
@@ -730,7 +729,6 @@ fn leading_identifier(ctx: &str) -> Option<String> {
         "override",
         "final",
     ];
-    // hardcode-scan: protocol (programming-language literals)
     const JUNK: &[&str] = &[
         "none",
         "some",

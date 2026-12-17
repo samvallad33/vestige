@@ -37,11 +37,11 @@ pub(in crate::retrieval) fn apply_qpp_hodgerank_calibration_q16(ctx: &mut RankCt
     let pool: Vec<usize> = ctx.final_turn_indices[..cal_n].to_vec();
 
     // Crisp-Peak Dominance Lock: leave decisive Slot-0 winners untouched.
-    let b0 = ctx.t_scene[pool[0]].max(0.0);
-    let b1 = ctx.t_scene[pool[1]].max(0.0);
+    let b0 = ctx.t_scene_u64(pool[0]);
+    let b1 = ctx.t_scene_u64(pool[1]).max(1);
     let ex0 = ctx.t_exact_mask[pool[0]].count_ones();
     let ex1 = ctx.t_exact_mask[pool[1]].count_ones();
-    if b0 >= 1.35 * b1.max(1e-6)
+    if (b0 as u128) * 100 >= 135 * (b1 as u128)
         && ex0 >= ex1
         && !tr0.is_meta_format_rule
         && (ctx.eff_it.assistant_attribution || tr0.field == 0)
@@ -54,12 +54,13 @@ pub(in crate::retrieval) fn apply_qpp_hodgerank_calibration_q16(ctx: &mut RankCt
 
     let max_scene = pool
         .iter()
-        .map(|&ti| ctx.t_scene[ti].max(0.0))
-        .fold(0.0f32, f32::max)
-        .max(1e-6);
+        .map(|&ti| ctx.t_scene_u64(ti))
+        .max()
+        .unwrap_or(1)
+        .max(1);
     let ch1_base: Vec<u64> = pool
         .iter()
-        .map(|&ti| ((ctx.t_scene[ti].max(0.0) / max_scene) * Q16 as f32) as u64)
+        .map(|&ti| (((ctx.t_scene_u64(ti) as u128) * (Q16 as u128)) / (max_scene as u128)) as u64)
         .collect();
     let ch2_spl: Vec<u64> = spans.iter().map(|s| s.spl_bm25p_q16).collect();
     let ch3_wsdm: Vec<u64> = spans.iter().map(|s| s.wsdm_mdl_q16).collect();
@@ -93,7 +94,7 @@ pub(in crate::retrieval) fn apply_qpp_hodgerank_calibration_q16(ctx: &mut RankCt
     let win_ti = pool[hres.winner_idx];
     let trw = &ctx.ix.turns[win_ti];
     // Minimum support & non-superseded guard.
-    if ctx.t_own[win_ti] <= 0.0
+    if ctx.t_own_q16(win_ti) <= 0
         || trw.is_backchannel
         || trw.is_meta_format_rule
         || turn_is_superseded(ctx.ix, win_ti)
@@ -121,7 +122,7 @@ pub(in crate::retrieval) fn apply_qpp_hodgerank_calibration_q16(ctx: &mut RankCt
         .take(5)
         .position(|&s| s == ws)
         && sp > 0
-        && ctx.s_score[ws] * 5.0 >= ctx.s_score[ctx.final_session_indices[0]] * 3.0
+        && ctx.s_score_q16(ws).saturating_mul(5) >= ctx.s_score_q16(ctx.final_session_indices[0]).saturating_mul(3)
     {
         ctx.final_session_indices[..=sp].rotate_right(1);
     }

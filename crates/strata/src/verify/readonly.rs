@@ -3,10 +3,10 @@
 use std::fs;
 use std::path::Path;
 
-use ed25519_dalek::{Signature, SigningKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use strata::{
-    GENESIS_PREV_SEGMENT_HASH, SegmentHeader, SegmentTrailer, StrataError, header_hash,
-    merkle_root, read_active_head_sig, signature_message,
+    GENESIS_PREV_SEGMENT_HASH, SegmentHeader, SegmentTrailer, StrataError, TRAILER_MAGIC,
+    header_hash, merkle_root, read_active_head_sig, signature_message,
 };
 
 use crate::log::{
@@ -22,8 +22,10 @@ pub(crate) struct ScannedFrame {
 pub(crate) struct Scan {
     pub frames: Vec<ScannedFrame>,
     pub segments: u32,
-    /// Public half of `strata.key`, the key that signed segment trailers.
+    /// Public half of `strata.key` (or `writer.pub` on a replica), the key that signed segment trailers.
     pub segment_key: [u8; 32],
+    /// Key file name trusted during scan (`"strata.key"` or `"writer.pub"`).
+    pub key_pin_source: &'static str,
 }
 
 /// True when `dir` itself (not a child) contains a `*.seg` file.
@@ -40,14 +42,14 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
     if !dir.is_dir() {
         return Err(format!("not a directory: {}", dir.display()));
     }
-    let verifying = read_verifying_key(dir)?;
+    let (verifying, key_pin_source) = read_verifying_key(dir)?;
     if let Ok(pin_hex) = std::env::var("VESTIGE_STRATA_PIN_KEY") {
         let expected = pin_hex.trim().to_ascii_lowercase();
         if !expected.is_empty() {
             let actual = crate::verify::pin::fingerprint(&verifying.to_bytes());
             if actual != expected {
                 return Err(format!(
-                    "strata.key verifying fingerprint {actual} does not match external VESTIGE_STRATA_PIN_KEY pin {expected}"
+                    "{key_pin_source} verifying fingerprint {actual} does not match external VESTIGE_STRATA_PIN_KEY pin {expected}"
                 ));
             }
         }
@@ -114,35 +116,36 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
         }
     }
 
-    match strata::read_head_state(dir) {
-        Ok(Some(acked)) if (frames.len() as u64) < acked => {
-            return Err(format!(
-                "head.state records {acked} acked frames but only {} are present: \
-                 acked history is missing",
-                frames.len()
-            ));
-        }
-        Ok(_) => {}
-        Err(err) => return Err(format!("head.state: {err}")),
+    let head_state = strata::read_head_state(dir).map_err(|err| format!("head.state: {err}"))?;
+    if let Some(acked) = head_state
+        && (frames.len() as u64) < acked
+    {
+        return Err(format!(
+            "head.state records {acked} acked frames but only {} are present: \
+             acked history is missing",
+            frames.len()
+        ));
     }
 
     if let Some((active_no, active_header, active_scanned)) = active_tail {
-        match read_active_head_sig(dir) {
-            Ok(Some(sig)) => {
-                sig.verify_active_tail(
-                    &verifying,
-                    active_no,
-                    &active_header.segment_id,
-                    &header_hash(&active_header),
-                    frames.len() as u64,
-                    active_scanned.frame_count,
-                    &active_scanned.leaves,
-                    &active_scanned.frame_hashes,
-                    prev_sealed_summary,
-                )?;
-            }
-            Ok(None) => {}
-            Err(err) => return Err(format!("head.sig: {err}")),
+        let head_sig = read_active_head_sig(dir).map_err(|err| format!("head.sig: {err}"))?;
+        if head_state.is_none() && head_sig.is_none() && !frames.is_empty() {
+            return Err(format!(
+                "head.state and head.sig sidecars are both missing on active segment {active_no}: refusing unverified tail"
+            ));
+        }
+        if let Some(sig) = head_sig {
+            sig.verify_active_tail(
+                &verifying,
+                active_no,
+                &active_header.segment_id,
+                &header_hash(&active_header),
+                frames.len() as u64,
+                active_scanned.frame_count,
+                &active_scanned.leaves,
+                &active_scanned.frame_hashes,
+                prev_sealed_summary,
+            )?;
         }
     }
 
@@ -150,24 +153,46 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
         frames,
         segments: u32::try_from(segs.len()).unwrap_or(u32::MAX),
         segment_key: verifying.to_bytes(),
+        key_pin_source,
     })
 }
 
-fn read_verifying_key(dir: &Path) -> Result<ed25519_dalek::VerifyingKey, String> {
-    let path = dir.join("strata.key");
-    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let seed: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "strata.key is not 32 bytes".to_string())?;
-    Ok(SigningKey::from_bytes(&seed).verifying_key())
+fn read_verifying_key(dir: &Path) -> Result<(VerifyingKey, &'static str), String> {
+    let seed_path = dir.join("strata.key");
+    if seed_path.exists() {
+        let bytes =
+            fs::read(&seed_path).map_err(|e| format!("read {}: {e}", seed_path.display()))?;
+        let seed: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| "strata.key is not 32 bytes".to_string())?;
+        return Ok((SigningKey::from_bytes(&seed).verifying_key(), "strata.key"));
+    }
+    let pub_path = dir.join("writer.pub");
+    if pub_path.exists() {
+        let bytes = fs::read(&pub_path).map_err(|e| format!("read {}: {e}", pub_path.display()))?;
+        let raw_pk: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| "writer.pub is not 32 bytes".to_string())?;
+        let vk = VerifyingKey::from_bytes(&raw_pk)
+            .map_err(|e| format!("writer.pub is not a valid Ed25519 verifying key: {e}"))?;
+        return Ok((vk, "writer.pub"));
+    }
+    Err(format!(
+        "read {}: neither strata.key nor writer.pub exists in {}",
+        seed_path.display(),
+        dir.display()
+    ))
 }
 
 fn validate_trailer(
     trailer: &SegmentTrailer,
     scanned: &ScanState,
     header: &SegmentHeader,
-    verifying: &ed25519_dalek::VerifyingKey,
+    verifying: &VerifyingKey,
 ) -> Result<(), String> {
+    if trailer.magic != TRAILER_MAGIC {
+        return Err("trailer magic mismatch".into());
+    }
     if trailer.frame_count != scanned.frame_count {
         return Err(format!(
             "trailer frame_count {} != scanned {}",
@@ -185,5 +210,5 @@ fn validate_trailer(
     let sig = Signature::from_bytes(&trailer.signature);
     verifying
         .verify_strict(&msg, &sig)
-        .map_err(|_| "trailer signature does not match pinned strata.key".to_string())
+        .map_err(|_| "trailer signature does not match pinned writer key".to_string())
 }

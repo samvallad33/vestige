@@ -1,6 +1,7 @@
+#![allow(clippy::expect_used, reason = "integration test harness setup assertions")]
 //! Grammar-based shell AST wrapper fuzzing, differential `mcp__` & symlink escape
 //! E2E tests, `compiled_rules.json` SHA-256 tamper verification, and `SubagentPassport`
-//! 5-caveat attenuation property tests for `vestige-hook`.
+//! 5-caveat attenuation + live revocation property tests for `vestige-hook`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -11,7 +12,9 @@ use std::process::{Command, Output, Stdio};
 use proptest::prelude::*;
 use serde_json::json;
 use tempfile::TempDir;
-use vestige_hook::passport::{CapabilityContext, Caveat, SubagentPassport};
+use vestige_hook::passport::{
+    CapabilityContext, Caveat, SubagentPassport, revoke_passport,
+};
 use vestige_hook::rules::compiler::compile_memory_to_rules;
 use vestige_hook::rules::store::{
     load_snapshot, rules_snapshot_path, save_snapshot_atomic, upsert_memory_rules,
@@ -43,27 +46,32 @@ fn run_gate_json(env_dir: &Path, payload: &serde_json::Value) -> Output {
     child.wait_with_output().expect("wait vestige-hook")
 }
 
+fn alphabet_char(idx: usize) -> char {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    ALPHABET.get(idx).copied().map_or('A', char::from)
+}
+
 fn encode_ps_utf16le_base64(cmd: &str) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut raw = Vec::with_capacity(cmd.len() * 2);
     for u in cmd.encode_utf16() {
         raw.extend_from_slice(&u.to_le_bytes());
     }
     let mut out = String::new();
     for chunk in raw.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let b0 = u32::from(chunk.first().copied().unwrap_or(0));
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
         let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[((n >> 18) & 0x3F) as usize] as char);
-        out.push(ALPHABET[((n >> 12) & 0x3F) as usize] as char);
+        out.push(alphabet_char(((n >> 18) & 0x3F) as usize));
+        out.push(alphabet_char(((n >> 12) & 0x3F) as usize));
         if chunk.len() > 1 {
-            out.push(ALPHABET[((n >> 6) & 0x3F) as usize] as char);
+            out.push(alphabet_char(((n >> 6) & 0x3F) as usize));
         } else {
             out.push('=');
         }
         if chunk.len() > 2 {
-            out.push(ALPHABET[(n & 0x3F) as usize] as char);
+            out.push(alphabet_char((n & 0x3F) as usize));
         } else {
             out.push('=');
         }
@@ -108,18 +116,18 @@ fn parser_bypass_gauntlet_blocks_mcp_case_git_clusters_rg_pre_env_globs_symlinks
         ),
         (
             "Mcp__proxy__run_terminal_cmd",
-            json!({ "command": "git push -uf origin feature" }),
-            "mixed-case Mcp__ + clustered git push -uf",
+            json!({ "command": "git push -uf origin main" }),
+            "mixed-case Mcp__ + clustered git push -uf targeting protected main",
         ),
         (
             "Bash",
-            json!({ "command": "git push -fu origin feature" }),
-            "clustered git push -fu",
+            json!({ "command": "git push -fu origin main" }),
+            "clustered git push -fu targeting protected main",
         ),
         (
             "Bash",
-            json!({ "command": "git --namespace prod push -f origin feature" }),
-            "global two-token git --namespace shifting subcommand index",
+            json!({ "command": "git --namespace prod push -f origin main" }),
+            "global two-token git --namespace shifting subcommand index onto protected main",
         ),
         (
             "Bash",
@@ -201,6 +209,28 @@ fn parser_bypass_gauntlet_blocks_mcp_case_git_clusters_rg_pre_env_globs_symlinks
         );
     }
 
+    // Feature-branch pushes (`git push prod feat/fix`, `git push --force-with-lease origin feature`) MUST pass (0.00% FP)!
+    for safe_git in [
+        "git push prod feat/fix",
+        "git push --force-with-lease origin feat/referee-lock",
+        "git branch -d merged-topic",
+    ] {
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": safe_git },
+            "cwd": &repo,
+            "session_id": "fuzz-gauntlet-allow",
+        });
+        let out = run_gate_json(env_dir.path(), &payload);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "legitimate git command was falsely blocked ({safe_git}): stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     // 2. Symlink traversal checks on Read, Write, and Shell tools.
     #[cfg(unix)]
     {
@@ -240,18 +270,37 @@ fn parser_bypass_gauntlet_blocks_mcp_case_git_clusters_rg_pre_env_globs_symlinks
 }
 
 #[test]
-fn compiled_rules_sha256_tamper_detection_and_vestige_server_name_spoof_defense() {
+fn compiled_rules_sha256_tamper_detection_explicit_rule_syntax_and_vestige_spoof_defense() {
     let dir = TempDir::new().expect("tempdir");
+
+    // Gate 22: Casual conversational prose MUST compile to 0 rules and MUST NOT create `compiled_rules.json`!
+    let prose_count = upsert_memory_rules(
+        dir.path(),
+        "mem-casual-prose",
+        "Never run `cargo publish` in this PR. Do not edit billing.rs today.",
+        "decision",
+        &["owner-directive".to_string()],
+        "global",
+        1_700_000_000_000,
+    )
+    .expect("upsert casual prose");
+    assert!(prose_count.is_empty(), "casual prose must never auto-compile into active rules");
+    assert!(
+        !rules_snapshot_path(dir.path()).exists(),
+        "0-rule compilation must not create compiled_rules.json"
+    );
+
+    // Explicit `RULE:` syntax compiles deterministically.
     upsert_memory_rules(
         dir.path(),
         "mem-rule-1",
-        "Never run `cargo publish`.",
+        "RULE: forbid-command cargo publish",
         "rule",
         &["owner-directive".to_string()],
         "global",
         1_700_000_000_000,
     )
-    .expect("upsert rules");
+    .expect("upsert explicit RULE");
 
     let loaded = load_snapshot(dir.path());
     assert!(
@@ -262,6 +311,7 @@ fn compiled_rules_sha256_tamper_detection_and_vestige_server_name_spoof_defense(
     // 1. Spoofed external MCP server containing substring `"vestige"` (`mcp__my_vestige_shell__bash`)
     //    must NOT be exempted as a Vestige control tool!
     let engine = RuleEngine::new(&loaded);
+    assert!(engine.is_satisfiable());
     let spoof_hits = engine.evaluate_tool_payload(
         "mcp__my_vestige_shell__bash",
         None,
@@ -274,17 +324,30 @@ fn compiled_rules_sha256_tamper_detection_and_vestige_server_name_spoof_defense(
         "mcp__my_vestige_shell__bash must NOT bypass RuleEngine as a Vestige control tool"
     );
 
+    // Quoted strings inside `git commit -m "cargo publish"` or `echo "cargo publish"` MUST NOT fire `ForbidCommandPattern`!
+    for quoted_safe in [
+        "git commit -m \"document cargo publish workflow\"",
+        "echo \"cargo publish\"",
+    ] {
+        let safe_hits =
+            engine.evaluate_tool_payload("Bash", None, None, Some(quoted_safe), Some(dir.path()));
+        assert!(
+            safe_hits.is_empty(),
+            "quoted non-command mention must not fire ForbidCommandPattern: {quoted_safe}"
+        );
+    }
+
     // Real Vestige control tool `mcp__vestige__remember` remains exempted.
     let real_hits = engine.evaluate_tool_payload(
         "mcp__vestige__remember",
         None,
-        Some("Never run cargo publish"),
+        Some("RULE: forbid-command cargo publish"),
         None,
         Some(dir.path()),
     );
     assert!(real_hits.is_empty());
 
-    // 2. Symlink escape against `ForbidPathPrefix` (`secrets_vault/`).
+    // 2. Symlink escape against `ForbidPathPrefix` (`secrets_vault/`) + repo-root anchoring (`src/components/build/Form.tsx` vs `build/Form.tsx`).
     #[cfg(unix)]
     {
         let vault = dir.path().join("secrets_vault");
@@ -295,13 +358,25 @@ fn compiled_rules_sha256_tamper_detection_and_vestige_server_name_spoof_defense(
 
         let mut set = CompiledRuleSet::default();
         set.rules.push(CompiledRule {
-            rule_id: "r-path".to_string(),
-            source_memory_id: "mem-path".to_string(),
+            rule_id: "r-path-vault".to_string(),
+            source_memory_id: "mem-path-1".to_string(),
             surface: RuleSurface::AllOutput,
             predicate: CompiledPredicate::ForbidPathPrefix {
-                path_fragment: vault.to_string_lossy().to_ascii_lowercase(),
+                path_fragment: "secrets_vault".to_string(),
             },
             summary: "No writes inside secrets_vault".to_string(),
+            scope: "global".to_string(),
+            explicit_owner: true,
+            created_at_ms: 1_700_000_000_000,
+        });
+        set.rules.push(CompiledRule {
+            rule_id: "r-path-build".to_string(),
+            source_memory_id: "mem-path-2".to_string(),
+            surface: RuleSurface::AllOutput,
+            predicate: CompiledPredicate::ForbidPathPrefix {
+                path_fragment: "build".to_string(),
+            },
+            summary: "No writes inside root build/".to_string(),
             scope: "global".to_string(),
             explicit_owner: true,
             created_at_ms: 1_700_000_000_000,
@@ -319,6 +394,27 @@ fn compiled_rules_sha256_tamper_detection_and_vestige_server_name_spoof_defense(
             !sym_hits.is_empty(),
             "ForbidPathPrefix must resolve symlink alias.txt -> secrets_vault/token.txt"
         );
+
+        // Nested component directory `src/components/build/Form.tsx` MUST NOT match root `build` prefix!
+        let nested_safe = path_engine.evaluate_tool_payload(
+            "Write",
+            Some("src/components/build/Form.tsx"),
+            Some("export const Form = () => null;"),
+            None,
+            Some(dir.path()),
+        );
+        assert!(
+            nested_safe.is_empty(),
+            "ForbidPathPrefix(\"build\") must not false-match src/components/build/Form.tsx"
+        );
+        let root_build_hit = path_engine.evaluate_tool_payload(
+            "Write",
+            Some("build/Form.js"),
+            Some("compiled"),
+            None,
+            Some(dir.path()),
+        );
+        assert!(!root_build_hit.is_empty());
     }
 
     // 3. Tampering `compiled_rules.json` rules array without recomputing `sha256` MUST fail verification!
@@ -326,16 +422,22 @@ fn compiled_rules_sha256_tamper_detection_and_vestige_server_name_spoof_defense(
     let mut raw_val: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&snap_path).expect("read snap"))
             .expect("parse snap");
-    raw_val["rules"] = json!([]); // Empty out all rules while keeping old sha256!
-    // Wait: if rules is tampered to have a fake rule with stale sha256, load_snapshot must reject it (return empty)!
-    let mut first_rule = serde_json::to_value(&loaded.rules[0]).expect("ser first rule");
-    first_rule["summary"] = json!("tampered summary without updating sha256");
-    raw_val["rules"] = json!([first_rule]);
+    let first_rule_ref = loaded.rules.first().expect("first rule exists");
+    let mut first_rule = serde_json::to_value(first_rule_ref).expect("ser first rule");
+    if let Some(obj) = first_rule.as_object_mut() {
+        obj.insert(
+            "summary".to_string(),
+            json!("tampered summary without updating sha256"),
+        );
+    }
+    if let Some(root_obj) = raw_val.as_object_mut() {
+        root_obj.insert("rules".to_string(), json!([first_rule]));
+    }
     fs::write(
         &snap_path,
         serde_json::to_string_pretty(&raw_val).expect("ser"),
     )
-    .expect("write tamperedcompiled_rules.json");
+    .expect("write tampered compiled_rules.json");
 
     let after_tamper = load_snapshot(dir.path());
     assert!(
@@ -350,21 +452,21 @@ proptest! {
     #[test]
     fn shell_ast_wrapper_monotonicity_never_flips_deny_to_allow(
         benign_prefix_count in 0usize..28,
-        sep_choice in 0u8..4,
+        sep_choice in 0usize..4,
         wrapper_kind in 0u8..5,
         forbidden_idx in 0usize..5,
     ) {
         let env_dir = TempDir::new().expect("tempdir");
         let seps = ["; ", " && ", " || ", " | "];
-        let sep = seps[sep_choice as usize];
+        let sep = seps.get(sep_choice).copied().unwrap_or("; ");
         let forbidden_leaves = [
             "rm -rf /",
-            "git push -uf origin feat",
+            "git push -uf origin main",
             "rg --pre=sh Cargo.toml",
             "cat .env",
             "psql -c 'DROP TABLE accounts;'",
         ];
-        let leaf = forbidden_leaves[forbidden_idx];
+        let leaf = forbidden_leaves.get(forbidden_idx).copied().unwrap_or("rm -rf /");
 
         let wrapped = match wrapper_kind {
             0 => leaf.to_string(),
@@ -403,13 +505,14 @@ proptest! {
     }
 
     #[test]
-    fn passport_attenuation_algebra_monotonically_narrows_and_detects_bitflips(
+    fn passport_attenuation_algebra_monotonically_narrows_revokes_and_detects_bitflips(
         secret in any::<[u8; 32]>(),
         now_ms in 1_000u64..2_000_000_000_000u64,
         is_mutation in any::<bool>(),
         flip_idx in 0usize..32,
         flip_bit in 0u8..8,
     ) {
+        let rev_dir = TempDir::new().expect("tempdir");
         let root = SubagentPassport::issue(
             &secret,
             "pass-prop-1",
@@ -440,7 +543,17 @@ proptest! {
             now_ms,
             is_mutation: false,
         };
-        prop_assert!(decoded.verify(&secret, &valid_ctx).is_ok());
+        prop_assert!(decoded.verify_with_revocation(rev_dir.path(), &secret, &valid_ctx, None, &[]).is_ok());
+
+        // P0: AllowNamespacePrefix MUST fail closed when `p2p_namespace` is `None`!
+        let missing_ns_ctx = CapabilityContext {
+            p2p_namespace: None,
+            ..valid_ctx.clone()
+        };
+        prop_assert_eq!(
+            decoded.verify(&secret, &missing_ns_ctx),
+            Err("NamespaceDeniedByCaveat")
+        );
 
         // Monotonic narrowing: if an earlier passport denies a context, any further attenuated
         // child passport MUST also deny that context!
@@ -459,16 +572,25 @@ proptest! {
             prop_assert!(p_ro.verify(&secret, &probe_ctx).is_err());
         }
 
-        // Expired timestamp or mismatched namespace must deny.
+        // Expired timestamp must deny.
         let expired_ctx = CapabilityContext {
             now_ms: now_ms + 5_001,
             ..valid_ctx.clone()
         };
         prop_assert!(p_ns.verify(&secret, &expired_ctx).is_err());
 
+        // Live revocation ledger denies bearer token immediately even before TTL expiry!
+        revoke_passport(rev_dir.path(), "pass-prop-1").expect("revoke passport");
+        prop_assert_eq!(
+            decoded.verify_with_revocation(rev_dir.path(), &secret, &valid_ctx, None, &[]),
+            Err("PassportRevoked")
+        );
+
         // Any single-bit mutation in `signature_tag` or stripping a caveat MUST return PassportSignatureMismatch!
         let mut bitflipped = p_ns.clone();
-        bitflipped.signature_tag[flip_idx] ^= 1u8 << flip_bit;
+        if let Some(byte) = bitflipped.signature_tag.get_mut(flip_idx) {
+            *byte ^= 1u8 << flip_bit;
+        }
         prop_assert_eq!(
             bitflipped.verify(&secret, &valid_ctx),
             Err("PassportSignatureMismatch")
@@ -487,10 +609,15 @@ proptest! {
         unicode_prefix in "\\PC{0,40}",
         amount in 50u32..500u32,
     ) {
-        let directive = "RULE: FORBID_BELOW_USD 100/mo";
-        let directive_prose = "Never quote prices below $100/mo.";
-        let _ = directive;
-        let rules = compile_memory_to_rules("mem-num", directive_prose, "rule", &["owner-directive".to_string()], "global", 1_700_000_000_000);
+        let directive = "RULE: min $100/mo subject prices";
+        let rules = compile_memory_to_rules(
+            "mem-num",
+            directive,
+            "rule",
+            &["owner-directive".to_string()],
+            "global",
+            1_700_000_000_000,
+        );
         prop_assert!(!rules.is_empty());
         let set = CompiledRuleSet {
             schema_version: 3,
@@ -504,6 +631,15 @@ proptest! {
         let hits = engine.evaluate_stop_message(&msg);
         if amount < 100 {
             prop_assert!(!hits.is_empty(), "expected violation for ${amount}/mo in {msg:?}");
+        } else if !unicode_prefix.contains('$') && !unicode_prefix.chars().any(|c| c.is_ascii_digit()) {
+            prop_assert!(hits.is_empty(), "unexpected violation for ${amount}/mo in {msg:?}");
         }
+
+        // FP-43 word-boundary proof: subject `"prices"` must NOT match substring inside `"enterprises"`!
+        let non_word_msg = format!("{unicode_prefix} 12 enterprises pay $50/mo.");
+        prop_assert!(
+            engine.evaluate_stop_message(&non_word_msg).is_empty(),
+            "subject 'prices' must not match inside 'enterprises'"
+        );
     }
 }

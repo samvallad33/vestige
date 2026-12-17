@@ -1,0 +1,117 @@
+name: Iron Wall Cross-OS Matrix
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iron-wall-matrix-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  cross-os-matrix:
+    name: Matrix (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            label: ubuntu-22.04-glibc-2.35
+          - os: macos-15-intel
+            label: macos-15-intel-and-arm64-target
+          - os: windows-latest
+            label: windows-latest-msvc-full-features
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Mesa Lavapipe & binutils (Ubuntu 22.04 native glibc 2.35)
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers \
+            libvulkan1 \
+            vulkan-tools \
+            binutils
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Run 100% dynamic workspace nextest with identical full feature flags
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --profile ci --workspace --all-targets --all-features
+          PY_BIN=python3
+          command -v python3 >/dev/null 2>&1 || PY_BIN=python
+          "$PY_BIN" scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+
+      - name: Enforce Q16.16 bit-exact retrieval digest & Wave 5 0.00% ratchet parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f crates/vestige-core/tests/retrieval_q16_determinism_and_wave5_ratchet.rs ]; then
+            cargo nextest run --profile ci -p vestige-core --test retrieval_q16_determinism_and_wave5_ratchet
+          else
+            cargo nextest run --profile ci -p vestige-core --test wave5_q16_solvers_e2e --test q16_focusing_and_unicode_proptest
+          fi
+          PY_BIN=python3
+          command -v python3 >/dev/null 2>&1 || PY_BIN=python
+          "$PY_BIN" scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+
+      - name: Build release binaries with full default features & run pure-Rust Clean-Room E2E
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p vestige-hook --bin vestige-hook
+          cargo build --locked --release -p vestige-mcp --bin vestige --bin vestige-mcp --bin vestige-restore
+          node scripts/clean-room-install-e2e.mjs --bin-dir "$PWD/target/release"
+
+      - name: Verify GLIBC_2.35 / GLIBCXX_3.4.30 ceiling on Ubuntu 22.04 release binaries
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          bash scripts/check-linux-glibc.sh target/release/vestige-mcp
+          bash scripts/check-linux-glibc.sh target/release/vestige
+          bash scripts/check-linux-glibc.sh target/release/vestige-hook
+          bash scripts/smoke-vestige-mcp.sh target/release/vestige-mcp
+
+      - name: Cross-check Apple Silicon (aarch64-apple-darwin) on macos-15-intel
+        if: matrix.os == 'macos-15-intel'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --locked --workspace --all-features --target aarch64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin -p vestige-hook -p vestige-mcp

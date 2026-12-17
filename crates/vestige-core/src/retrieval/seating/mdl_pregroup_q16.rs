@@ -17,7 +17,6 @@
 //!   echoic-question `t0` in-place, never pushing a distinct session's Slot-4 witness out of Top-5.
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
-use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
 use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::{
     DetHashSet, TurnIx, eff_summary_request, is_content, raw_tokens, stem, stem_term,
@@ -41,7 +40,6 @@ enum WhHoleSort {
 }
 
 /// Classify the query's closed-class Lambek WH-hole sort.
-/// hardcode-scan: closed-class (interrogative WH-determiners, measure heads, and temporal nouns).
 fn detect_wh_hole_sort(q_text: &str) -> WhHoleSort {
     let ql = q_text.trim().to_ascii_lowercase();
     if ql.starts_with("how many ")
@@ -90,7 +88,8 @@ fn turn_cancels_wh_hole(tr: &TurnIx, hole: WhHoleSort) -> bool {
 
 /// Score intra-session turn quality via Two-Part Rissanen MDL + Lambek WH-Hole cancellation (`Q16.16`).
 pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_>) {
-    if ctx.ix.has_tool_calls
+    let ix = ctx.ix;
+    if ix.has_tool_calls
         || ctx.is_monologue_corpus
         || ctx.torrens_locked_head
         || ctx.implicit_disclosure_locked
@@ -106,13 +105,13 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
     }
 
     let t0 = ctx.final_turn_indices[0];
-    let tr0 = &ctx.ix.turns[t0];
+    let tr0 = &ix.turns[t0];
     if tr0.is_standing_policy {
         return;
     }
 
     let hole = detect_wh_hole_sort(&ctx.q.text);
-    let ns_u32 = (ctx.ix.session_turns.len() as u32).max(1);
+    let ns_u32 = (ix.session_turns.len() as u32).max(1);
     let rare_df_cap = (ns_u32 / 3).max(4);
 
     let mut q_ids: DetHashSet<u32> = DetHashSet::default();
@@ -124,8 +123,8 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
             continue;
         }
         let st = stem(&wl);
-        let ex_id = ctx.ix.vocab.get(&wl);
-        let st_id = ctx.ix.vocab.get(&stem_term(&st));
+        let ex_id = ix.vocab.get(&wl);
+        let st_id = ix.vocab.get(&stem_term(&st));
         if let Some(id) = ex_id {
             q_ids.insert(id);
         }
@@ -134,8 +133,8 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
         }
         if seen_st.insert(st) {
             let df = ex_id
-                .and_then(|id| ctx.ix.s_stats.df.get(&id).copied())
-                .or_else(|| st_id.and_then(|id| ctx.ix.s_stats.df.get(&id).copied()))
+                .and_then(|id| ix.s_stats.df.get(&id).copied())
+                .or_else(|| st_id.and_then(|id| ix.s_stats.df.get(&id).copied()))
                 .unwrap_or(0);
             if df > 0 {
                 let ic = (aspect_ic_q16(df, ns_u32) as i64).max(Q16_ONE >> 2);
@@ -149,13 +148,18 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
 
     let prefers_asst = ctx.eff_it.assistant_attribution;
     let target_field: usize = usize::from(prefers_asst);
+    let t_exact_mask = &ctx.t_exact_mask;
+    let q_group_mask = ctx.q_group_mask;
+    let has_named_speakers_eff = ctx.has_named_speakers_eff;
+    let t_scene = crate::retrieval::rank::context::Q16Scores(&ctx.t_scene);
+    let t_own = crate::retrieval::rank::context::Q16Scores(&ctx.t_own);
 
-    let score_turn_mdl = |ti: usize, smax_local: f32| -> (i64, u32, bool) {
-        let tr = &ctx.ix.turns[ti];
+    let score_turn_mdl = |ti: usize, smax_local: u64| -> (i64, u32, bool) {
+        let tr = &ix.turns[ti];
         let exact_cnt =
-            (ctx.t_exact_mask.get(ti).copied().unwrap_or(0) & ctx.q_group_mask).count_ones();
+            (t_exact_mask.get(ti).copied().unwrap_or(0) & q_group_mask).count_ones();
         let cancels = turn_cancels_wh_hole(tr, hole);
-        if tr.is_backchannel || tr.is_standing_policy || turn_is_superseded(ctx.ix, ti) {
+        if tr.is_backchannel || tr.is_standing_policy || turn_is_superseded(ix, ti) {
             return (i64::MIN / 4, exact_cnt, false);
         }
 
@@ -173,7 +177,7 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
             if q_ids.contains(&cid) {
                 continue;
             }
-            let df = ctx.ix.s_stats.df.get(&cid).copied().unwrap_or(0);
+            let df = ix.s_stats.df.get(&cid).copied().unwrap_or(0);
             if (1..=rare_df_cap).contains(&df) {
                 novel_ics.push(aspect_ic_q16(df, ns_u32) as i64);
             }
@@ -202,7 +206,7 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
             0
         };
 
-        let role_q16 = if ctx.has_named_speakers_eff {
+        let role_q16 = if has_named_speakers_eff {
             0
         } else if tr.field == target_field {
             Q16_ONE >> 1
@@ -210,8 +214,8 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
             -(Q16_ONE >> 2)
         };
 
-        let scn_norm = (ctx.t_scene[ti].max(0.0) / smax_local.max(1e-6)).clamp(0.0, 1.5);
-        let scn_q16 = ieee754_bits_to_q16(scn_norm.to_bits()) as i64;
+        let scn_q16 = (((t_scene.at_u64(ti) as u128) << 16) / (smax_local.max(1) as u128))
+            .min(98_304) as i64;
 
         let total = q_match_q16
             .saturating_add(novel_q16)
@@ -224,26 +228,28 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
 
     // Pass 1: Intra-Rank-1-Session (`s0`) Pinpoint with ZERO shift-eviction out of Top-5.
     let s0 = ctx.final_session_indices[0];
-    let s0_smax = ctx.ix.session_turns[s0]
+    let s0_smax = ix.session_turns[s0]
         .iter()
-        .map(|&ti| ctx.t_scene[ti].max(0.0))
-        .fold(1e-6f32, f32::max);
+        .map(|&ti| t_scene.at_u64(ti))
+        .max()
+        .unwrap_or(1)
+        .max(1);
     let (sc0, ex0, can0) = score_turn_mdl(t0, s0_smax);
-    let t0_role_defect = !ctx.has_named_speakers_eff && tr0.field != target_field;
+    let t0_role_defect = !has_named_speakers_eff && tr0.field != target_field;
     let t0_q_defect = tr0.is_pure_info_question && !tr0.has_prose_disclosure;
     let t0_hole_defect = hole != WhHoleSort::Unconstrained && !can0;
 
-    if (t0_q_defect || t0_role_defect || t0_hole_defect) && ctx.ix.turns[t0].session == s0 {
+    if (t0_q_defect || t0_role_defect || t0_hole_defect) && ix.turns[t0].session == s0 {
         let mut best_s0: Option<(i64, usize)> = None;
-        for &ti in &ctx.ix.session_turns[s0] {
-            if ti == t0 || ctx.t_own[ti] <= 0.0 {
+        for &ti in &ix.session_turns[s0] {
+            if ti == t0 || t_own.at_i64(ti) <= 0 {
                 continue;
             }
-            if !ctx.has_named_speakers_eff && ctx.ix.turns[ti].field != target_field {
+            if !has_named_speakers_eff && ix.turns[ti].field != target_field {
                 continue;
             }
             let (sc_c, ex_c, can_c) = score_turn_mdl(ti, s0_smax);
-            if ex_c < ex0 || ctx.t_scene[ti] < 0.68 * ctx.t_scene[t0] {
+            if ex_c < ex0 || (t_scene.at_u64(ti) as u128) * 100 < 68 * (t_scene.at_u64(t0) as u128) {
                 continue;
             }
             if t0_hole_defect && !t0_q_defect && !t0_role_defect && !can_c {
@@ -277,7 +283,7 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
         }
     }
 
-    if ctx.has_named_speakers_eff {
+    if has_named_speakers_eff {
         return;
     }
 
@@ -288,31 +294,33 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
     let orig_tlen = ctx.final_turn_indices.len();
     for slot in 1..top_lim {
         let cur_ti = ctx.final_turn_indices[slot];
-        let cur_tr = &ctx.ix.turns[cur_ti];
+        let cur_tr = &ix.turns[cur_ti];
         if cur_tr.field == target_field || cur_tr.is_standing_policy {
             continue;
         }
         let si = cur_tr.session;
-        let smax_s = ctx.ix.session_turns[si]
+        let smax_s = ix.session_turns[si]
             .iter()
-            .map(|&ti| ctx.t_scene[ti].max(0.0))
-            .fold(1e-6f32, f32::max);
+            .map(|&ti| t_scene.at_u64(ti))
+            .max()
+            .unwrap_or(1)
+            .max(1);
         let (cur_sc, cur_ex, _) = score_turn_mdl(cur_ti, smax_s);
         let mut best_rep: Option<(i64, usize)> = None;
-        for &ti in &ctx.ix.session_turns[si] {
+        for &ti in &ix.session_turns[si] {
             if ti == cur_ti
-                || ctx.t_own[ti] <= 0.0
+                || t_own.at_i64(ti) <= 0
                 || ctx.final_turn_indices[..top_lim].contains(&ti)
             {
                 continue;
             }
-            let tr = &ctx.ix.turns[ti];
+            let tr = &ix.turns[ti];
             if tr.field != target_field || tr.is_pure_info_question {
                 continue;
             }
             let (sc_c, ex_c, _) = score_turn_mdl(ti, smax_s);
             if ex_c >= cur_ex
-                && ctx.t_scene[ti] >= 0.72 * ctx.t_scene[cur_ti]
+                && (t_scene.at_u64(ti) as u128) * 100 >= 72 * (t_scene.at_u64(cur_ti) as u128)
                 && sc_c > cur_sc.saturating_add(Q16_ONE >> 1)
                 && best_rep.is_none_or(|(bs, _)| sc_c > bs)
             {

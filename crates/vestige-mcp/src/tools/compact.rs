@@ -42,7 +42,6 @@ const FOLD_GROUPS: &[(&str, &[&str])] = &[
     ),
 ];
 
-// hardcode-scan: protocol (JSON-schema keywords)
 const UNION_OWN_KEYWORDS: &[&str] = &[
     "type",
     "properties",

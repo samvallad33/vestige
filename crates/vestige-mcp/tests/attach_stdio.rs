@@ -8,6 +8,40 @@
 //! `vestige` CLI backs up through a running server instead of opening the log
 //! as a second writer.
 
+#![allow(
+    clippy::pedantic,
+    clippy::redundant_clone,
+    clippy::nonminimal_bool,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::unused_async,
+    clippy::unused_self,
+    clippy::used_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::map_unwrap_or,
+    clippy::redundant_closure,
+    clippy::manual_assert,
+    clippy::unnecessary_debug_formatting,
+    clippy::unreadable_literal,
+    clippy::needless_continue,
+    clippy::overly_complex_bool_expr,
+    dead_code,
+    reason = "integration test suite style allowances"
+)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
@@ -36,7 +70,6 @@ impl Client {
 
     fn spawn_with_env(name: &'static str, data_dir: &Path, extra_env: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"));
-        cmd.arg("--control-plane");
         cmd.env("VESTIGE_DATA_DIR", data_dir)
             .env("VESTIGE_DASHBOARD_ENABLED", "false")
             .env("VESTIGE_HTTP_ENABLED", "0")
@@ -160,18 +193,27 @@ impl Client {
 
     fn remember(&mut self, content: &str) -> String {
         let saved = self.call(
-            "smart_ingest",
-            json!({"content": content, "forceCreate": true, "tags": ["attach-test"]}),
+            "remember",
+            json!({
+                "content": content,
+                "node_type": "fact",
+                "source": "attach-stdio:client-session",
+                "evidence": "Verified multi-client shared Strata log write over stdio.",
+                "implication": "All attached 3-tool MCP clients must observe committed writes.",
+                "tags": ["attach-test"]
+            }),
         );
         saved["nodeId"]
             .as_str()
-            .unwrap_or_else(|| panic!("{}: smart_ingest gave no nodeId: {saved}", self.name))
+            .unwrap_or_else(|| panic!("{}: remember gave no nodeId: {saved}", self.name))
             .to_string()
     }
 
     fn sees(&mut self, id: &str) -> bool {
-        let got = self.call("memory", json!({"action": "get", "id": id}));
-        got["found"] != json!(false) && got.to_string().contains(id)
+        let got = self.call("recall", json!({"handle": id}));
+        got["nodes"]
+            .as_array()
+            .is_some_and(|nodes| nodes.iter().any(|n| n["id"] == json!(id)))
     }
 
     fn close_stdin(&mut self) {
@@ -690,7 +732,7 @@ fn promotion_keeps_a_half_read_request() {
     proxy.initialize();
 
     let request = json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call",
-        "params": {"name": "memory_status", "arguments": {"view": "health"}}})
+        "params": {"name": "recall", "arguments": {"handle": "attach-test"}}})
     .to_string();
     let (head, tail) = request.split_at(request.len() / 2);
     proxy.send_raw(head.as_bytes());

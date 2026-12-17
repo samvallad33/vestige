@@ -124,7 +124,6 @@ pub(in crate::retrieval) fn c2_text_preference(_query: &str) -> bool {
     false
 }
 
-// hardcode-scan: closed-class (summary discourse operators for internal vault closers)
 pub(in crate::retrieval) fn eff_summary_request(query: &str) -> bool {
     let ql = query.to_ascii_lowercase();
     ql.contains("summarize")
@@ -314,7 +313,6 @@ pub(in crate::retrieval) fn c2_skip_base(
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "", "al", "ation", "ations", "ed", "er", "ers", "es", "ing", "ings", "ly", "ment", "ments",
         "s", "tion", "tions",

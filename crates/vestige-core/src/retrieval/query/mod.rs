@@ -19,3 +19,5 @@ pub(in crate::retrieval) use self::plan::*;
 pub use self::stemming::*;
 pub(in crate::retrieval) use self::tokens::*;
 pub(in crate::retrieval) use self::wh_slots::*;
+
+pub(crate) use self::tokens::is_closed_class_stopword;

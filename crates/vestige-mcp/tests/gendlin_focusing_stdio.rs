@@ -9,6 +9,19 @@
 //! 3. Closing a failure with a verified fix (`closes` link + execution receipt tag)
 //!    clears the stopped process from the parked window and raises the clear-space ratio.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -701,6 +714,54 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
         "{untangled_stance}"
     );
 
+    // Unverified/fabricated execution receipt (`receiptVerified == false`) MUST be rejected
+    // by `carry_forward` without writing any `Closes` / `closed_by` edge!
+    let fabricated_attempt = s.rpc(
+        "tools/call",
+        json!({
+            "name": "curate",
+            "arguments": {
+                "action": "focus",
+                "params": {
+                    "mode": "carry_forward",
+                    "referent_handle": reopened_id,
+                    "execution_receipt": "rcpt-cli-empty-argv-fabricated",
+                    "statement": "Use .first() slice guard in src/cli.rs before --mode dispatch",
+                    "retroactive_affected_handles": [fix_id]
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        fabricated_attempt["isError"],
+        json!(true),
+        "fabricated unverified execution receipt must fail carry_forward: {fabricated_attempt}"
+    );
+    let still_open = s.call_tool("session", json!({ "action": "status", "view": "focusing" }));
+    assert!(
+        still_open["clearingSpace"]["parked"]
+            .as_array()
+            .expect("parked after fabricated receipt rejection")
+            .iter()
+            .any(|p| p["handle"] == reopened_id && p["kind"] == "stopped_process"),
+        "rejected fabricated carry_forward must NOT write a Closes edge for {reopened_id}: {still_open}"
+    );
+
+    // Record a real verified execution witness node in the same scope, then carry_forward succeeds!
+    let real_witness = s.call_tool(
+        "remember",
+        json!({
+            "content": "Execution witness: cargo test --test gendlin_focusing_stdio passed empty-argv bounds check",
+            "node_type": "event",
+            "tags": ["reflex-witness", "verified"],
+            "outputProfile": "compact"
+        }),
+    );
+    let real_witness_id = real_witness["nodeId"]
+        .as_str()
+        .expect("real_witness nodeId")
+        .to_string();
+
     let carried = s.call_tool(
         "curate",
         json!({
@@ -708,13 +769,14 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
             "params": {
                 "mode": "carry_forward",
                 "referent_handle": reopened_id,
-                "execution_receipt": "rcpt-cli-empty-argv-verified",
+                "execution_receipt": real_witness_id,
                 "statement": "Use .first() slice guard in src/cli.rs before --mode dispatch",
                 "retroactive_affected_handles": [fix_id]
             }
         }),
     );
     assert!(carried["nodeId"].is_string(), "{carried}");
+    assert_eq!(carried["receiptVerified"], json!(true), "{carried}");
     assert_eq!(carried["reconsolidated"], true, "{carried}");
     assert!(
         carried["stateTransition"]

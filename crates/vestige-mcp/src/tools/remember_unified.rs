@@ -18,7 +18,6 @@ use vestige_core::retrieval::{standing_policy_id, utterance_is_standing_policy};
 use crate::cognitive::CognitiveEngine;
 use crate::tools;
 
-// hardcode-scan: protocol (closed memory node_type enum)
 const ALLOWED_NODE_TYPES: &[&str] = &[
     "fact",
     "pattern",
@@ -35,7 +34,6 @@ const ALLOWED_NODE_TYPES: &[&str] = &[
     "intention",
 ];
 
-// hardcode-scan: protocol (file extensions for source/config path:line anchor extraction)
 const CODE_EXTS: &[&str] = &[
     ".rs", ".ts", ".tsx", ".js", ".mjs", ".jsx", ".svelte", ".py", ".go", ".c", ".h", ".cpp",
     ".java", ".toml", ".json", ".sql", ".sh", ".md", ".yaml", ".yml",
@@ -762,8 +760,10 @@ pub async fn execute_with_authority(
                     .update_intention_status(close_id, "fulfilled")
                     .is_ok()
             {
+                crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), close_id);
                 explicitly_closed_ids.push(close_id.clone());
             } else if storage.get_node(close_id).ok().flatten().is_some() {
+                crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), close_id);
                 explicitly_closed_ids.push(close_id.clone());
             }
         }

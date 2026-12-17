@@ -170,7 +170,10 @@ pub fn identifier_tier(tok: &str) -> Option<IdentifierTier> {
     if is_env || is_snake || is_camel_token(tok) {
         return Some(IdentifierTier::Code);
     }
-    (tok.chars().all(|c| c.is_ascii_alphabetic()) && tok.len() >= 4).then_some(IdentifierTier::Word)
+    (tok.chars().all(|c| c.is_ascii_alphabetic())
+        && tok.len() >= 4
+        && !crate::retrieval::is_closed_class_stopword(tok))
+    .then_some(IdentifierTier::Word)
 }
 
 /// Tier of an already-normalized (lowercased, snake) entity string.
@@ -626,7 +629,15 @@ impl RetroactiveBackfill {
             };
         }
 
-        let failure_entities: HashSet<&str> = failure.entities.iter().map(String::as_str).collect();
+        let failure_entities: HashSet<&str> = failure
+            .entities
+            .iter()
+            .map(String::as_str)
+            .filter(|e| {
+                !(normalized_tier(e) == IdentifierTier::Word
+                    && crate::retrieval::is_closed_class_stopword(e))
+            })
+            .collect();
         let lookback_days_f64 = f64::from(
             i32::try_from(self.lookback_days.clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX),
         );
@@ -740,13 +751,13 @@ impl RetroactiveBackfill {
                 .cmp(&a.shared_entities)
                 .then(a.age_days.total_cmp(&b.age_days))
         });
+        let matched_but_excluded = rejected
+            .iter()
+            .filter(|r| r.shared_entities >= self.min_shared_entities)
+            .count();
         rejected.truncate(self.max_rejections);
 
         let gap = if scored.is_empty() {
-            let matched_but_excluded = rejected
-                .iter()
-                .filter(|r| r.shared_entities >= self.min_shared_entities)
-                .count();
             if matched_but_excluded > 0 {
                 Some(BackfillGap {
                     missing_entities: Vec::new(),

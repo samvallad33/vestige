@@ -22,6 +22,19 @@
 //! checkpoint-sealed and strata-verified, and the edges are inspected
 //! directly.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -98,9 +111,7 @@ impl StdioServer {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                panic!("timed out waiting for {method}");
-            }
+            assert!(!remaining.is_zero(), "timed out waiting for {method}");
             let raw = self
                 .lines
                 .recv_timeout(remaining)

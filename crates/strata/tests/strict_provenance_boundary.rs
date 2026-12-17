@@ -41,17 +41,22 @@ fn strict_provenance_enforces_kernel_write_invariants_and_migrates_anchors_on_ed
         "empty content must fail closed"
     );
 
-    // 2. Missing or empty SourceKey is rejected when strict_provenance is enabled.
-    assert!(
+    // 2. Native first-party ingest with None SourceKey auto-stamps strata:first-party,
+    // while an explicit blank SourceKey still fails closed.
+    let auto_stamped_id = store
+        .ingest(IngestInput {
+            content: "First-party native fact".to_string(),
+            source: None,
+            created_at_ms: Some(1_000),
+            ..Default::default()
+        })
+        .expect("None SourceKey auto-stamps first-party SourceKey under strict_provenance");
+    assert_eq!(
         store
-            .ingest(IngestInput {
-                content: "Unprovenanced fact".to_string(),
-                source: None,
-                created_at_ms: Some(1_000),
-                ..Default::default()
-            })
-            .is_err(),
-        "None SourceKey must fail closed under strict_provenance"
+            .get_node(&auto_stamped_id)
+            .and_then(|n| n.source)
+            .map(|sk| sk.system),
+        Some("strata:first-party".to_string())
     );
     assert!(
         store
@@ -476,7 +481,7 @@ fn strict_provenance_enforces_kernel_write_invariants_and_migrates_anchors_on_ed
         store
             .record_anchors(vec![AnchorRecord {
                 id: "anc-retired".to_string(),
-                node_id: successor.clone(),
+                node_id: successor,
                 file_path: "src/witness.rs".to_string(),
                 symbol: None,
                 symbol_kind: None,

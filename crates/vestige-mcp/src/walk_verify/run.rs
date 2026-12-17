@@ -50,19 +50,64 @@ pub(super) struct Lead {
     pub held: bool,
 }
 
-fn commit_named(content: &str) -> Option<String> {
-    let rest = content.trim_start().strip_prefix("Commit ")?;
-    let sha: String = rest
+fn parse_hex_sha_prefix(raw: &str) -> Option<String> {
+    let lower = raw.trim_start();
+    let sha: String = lower
         .chars()
+        .map(|c| c.to_ascii_lowercase())
         .take_while(|c| c.is_ascii_digit() || ('a'..='f').contains(c))
         .collect();
     if !(7..=40).contains(&sha.len()) {
         return None;
     }
-    match rest.get(sha.len()..)?.chars().next() {
-        Some(':' | ' ' | '\n') => Some(sha),
+    match lower.get(sha.len()..).and_then(|tail| tail.chars().next()) {
+        None | Some(':' | ' ' | '\n' | '\r' | ')' | ',' | '.') => Some(sha),
         _ => None,
     }
+}
+
+fn commit_named(content: &str) -> Option<String> {
+    let trimmed = content.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("Commit ")
+        && let Some(sha) = parse_hex_sha_prefix(rest)
+    {
+        return Some(sha);
+    }
+    if trimmed.starts_with("COMMIT RECEIPT") {
+        for line in trimmed.lines() {
+            if let Some(rest) = line.trim().strip_prefix("SHA:")
+                && let Some(sha) = parse_hex_sha_prefix(rest)
+            {
+                return Some(sha);
+            }
+        }
+    }
+    for line in trimmed.lines() {
+        if let Some(rest) = line.trim().strip_prefix("commit:")
+            && let Some(sha) = parse_hex_sha_prefix(rest)
+        {
+            return Some(sha);
+        }
+    }
+    None
+}
+
+fn commit_from_lead(lead: &Value) -> Option<String> {
+    if let Some(content) = lead.get("content").and_then(Value::as_str)
+        && let Some(sha) = commit_named(content)
+    {
+        return Some(sha);
+    }
+    if let Some(tags) = lead.get("tags").and_then(Value::as_array) {
+        for tag in tags.iter().filter_map(Value::as_str) {
+            if let Some(rest) = tag.trim().strip_prefix("commit:")
+                && let Some(sha) = parse_hex_sha_prefix(rest)
+            {
+                return Some(sha);
+            }
+        }
+    }
+    None
 }
 
 fn leads_of(walk: &Value) -> Vec<Lead> {
@@ -85,7 +130,7 @@ fn leads_of(walk: &Value) -> Vec<Lead> {
                 rank: index + 1,
                 memory: lead.get(id_key).and_then(Value::as_str)?.to_string(),
                 depth: lead.get("depth").and_then(Value::as_u64).unwrap_or(0),
-                short: commit_named(lead.get("content").and_then(Value::as_str)?)?,
+                short: commit_from_lead(lead)?,
                 commit: None,
                 held,
             })
@@ -249,6 +294,12 @@ impl Prover<'_> {
                     head(strip(&String::from_utf8_lossy(&output.stderr)), 200)
                 ),
             ));
+        }
+        if self.test.worktree.join(".gitmodules").is_file() {
+            git_ok(
+                &self.test.worktree,
+                &["submodule", "update", "--init", "--recursive", "--force"],
+            );
         }
         Ok(())
     }

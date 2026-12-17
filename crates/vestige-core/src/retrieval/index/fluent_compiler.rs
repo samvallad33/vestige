@@ -67,21 +67,17 @@ fn fnv1a_64(s: &str) -> u64 {
 }
 
 /// Closed-class month / weekday names for Date domain recognition.
-/// hardcode-scan: closed-class (calendar month and weekday names)
 fn is_calendar_word(w: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "apr", "april", "aug", "august", "dec", "december", "feb", "february", "friday", "jan",
         "january", "jul", "july", "jun", "june", "mar", "march", "may", "monday", "nov",
         "november", "oct", "october", "saturday", "sep", "sept", "sunday", "thursday", "tuesday",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["september", "wednesday"];
     S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
 /// Closed-class temporal unit classification.
-/// hardcode-scan: closed-class (standard SI and calendar duration units)
 fn unit_class_of(w: &str) -> UnitClass {
     match w {
         "ms" | "millisecond" | "milliseconds" => UnitClass::Millis,
@@ -97,7 +93,6 @@ fn unit_class_of(w: &str) -> UnitClass {
 }
 
 /// Closed-class event role classification within a clause.
-/// hardcode-scan: closed-class (change-of-state, additive, negation, and hypothetical modals)
 fn classify_clause_role(cl_low: &str, is_standing_policy: bool) -> (EventRole, i8) {
     if is_standing_policy
         || [
@@ -459,9 +454,7 @@ pub(in crate::retrieval) fn compile_fluent_transitions(
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["moved to", "now ", "new "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "extended to",
         "been extended",

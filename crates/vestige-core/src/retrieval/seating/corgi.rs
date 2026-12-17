@@ -145,7 +145,6 @@ pub(in crate::retrieval) struct FramePrefScore {
 
 // CLOSED-CLASS MORPHOLOGY & INTRINSIC WORDNET INFORMATION CONTENT
 
-// hardcode-scan: closed-class (English inflectional suffix stripping for lexicon lemma resolution)
 const MORPH_SUFFIXES: &[(&str, &str)] = &[
     ("ies", "y"),
     ("ied", "y"),
@@ -293,7 +292,6 @@ impl QueryBridgeCache {
     fn build(query_text: &str, extra_focus_words: &[&str]) -> Self {
         let low = query_text.to_lowercase();
         let raw = raw_tokens(&low);
-        // hardcode-scan: closed-class (negation and exclusion function words)
         let q_has_exclusion = raw.iter().any(|w| {
             matches!(
                 w.as_str(),
@@ -374,39 +372,9 @@ impl QueryBridgeCache {
             }
             q_wn_up.push(up);
 
-            let mut rog: Vec<(&'static str, u16)> = Vec::new();
-            for v in variants.iter().take(2) {
-                for (lem, w) in crate::roget::conceptual_neighbors(v, 24) {
-                    if let Some(cur) = rog.iter_mut().find(|(l, _)| *l == lem) {
-                        cur.1 = cur.1.max(w);
-                    } else {
-                        rog.push((lem, w));
-                    }
-                }
-            }
-            q_roget.push(rog);
-
-            let mut cn: Vec<(&'static str, u16)> = Vec::new();
-            for v in variants.iter().take(2) {
-                for (lem, w) in crate::conceptnet::reciprocal_two_hop_neighbors(v, 10) {
-                    if let Some(cur) = cn.iter_mut().find(|(l, _)| *l == lem) {
-                        cur.1 = cur.1.max(w);
-                    } else {
-                        cn.push((lem, w));
-                    }
-                }
-            }
-            q_cn.push(cn);
-
-            let mut wd: Vec<&'static str> = Vec::new();
-            for v in variants.iter().take(2) {
-                for c in crate::wikidata::upward_containers(v, 2) {
-                    if !wd.contains(&c) {
-                        wd.push(c);
-                    }
-                }
-            }
-            q_wd.push(wd);
+            q_roget.push(Vec::new());
+            q_cn.push(Vec::new());
+            q_wd.push(Vec::new());
 
             for v in variants.iter().take(3) {
                 for &syn in crate::wordnet::synsets_with_gloss(v) {
@@ -676,7 +644,6 @@ pub(in crate::retrieval) fn classify_query_modal_base(
     let slots = wh_slots(query);
 
     // 1. Detect event-ordering / comparative timeline queries (answer focus is ORDER/General, not DatePoint).
-    // hardcode-scan: closed-class (chronological ordering and comparative sequence markers)
     const ORDERING_CUES: &[&str] = &[
         "which happened first",
         "which happened last",
@@ -690,7 +657,6 @@ pub(in crate::retrieval) fn classify_query_modal_base(
     let is_ordering_q = eff_it.is_event_sequence || ORDERING_CUES.iter().any(|p| ql.contains(p));
 
     // 2. Determine WH `AnswerFocus` via closed-class WH phrases + WordNet money-lineage check.
-    // hardcode-scan: closed-class (clock-time interrogative phrases)
     const CLOCK_TIME_CUES: &[&str] = &[
         "what time",
         "at what time",
@@ -705,7 +671,6 @@ pub(in crate::retrieval) fn classify_query_modal_base(
         && !asks_clock_time
         && ((slots & WH_TIME) != 0 || eff_it.sniper_when || has_closed_cue_1(&ql));
 
-    // hardcode-scan: closed-class (WordNet high-level taxonomic roots for monetary value)
     const MONEY_WN_ROOTS: &[&str] = &[
         "money",
         "currency",
@@ -777,7 +742,6 @@ pub(in crate::retrieval) fn classify_query_modal_base(
 /// Split a standing rule text into `(action_clause, condition_clause)` at closed-class subordinators.
 fn split_rule_action_and_condition(text: &str) -> (String, String) {
     let lower = text.trim().to_lowercase();
-    // hardcode-scan: closed-class (subordinating conjunctions introducing rule conditions)
     const SUBORD: &[&str] = &[
         " when ",
         " whenever ",
@@ -800,7 +764,6 @@ fn split_rule_action_and_condition(text: &str) -> (String, String) {
     }
     if let Some((lead, rest)) = lower.split_once(',') {
         let lead_toks = raw_tokens(lead);
-        // hardcode-scan: closed-class (prepositional fronted condition leads)
         const PREP_LEAD: &[&str] = &[
             "for",
             "in",
@@ -827,7 +790,6 @@ fn classify_rule_output_and_focus(rule_text: &str) -> (DeonticOutputType, Answer
     let act_toks = raw_tokens(&action);
     let full_low = rule_text.to_lowercase();
 
-    // hardcode-scan: closed-class (deontic recommendation and selection action verbs)
     const REC_RULE_OPS: &[&str] = &[
         "recommend",
         "suggest",
@@ -836,7 +798,6 @@ fn classify_rule_output_and_focus(rule_text: &str) -> (DeonticOutputType, Answer
         "prioritize",
         "prefer",
     ];
-    // hardcode-scan: closed-class (clock-time and timezone format syntax markers)
     const CLOCK_FMT_CUES: &[&str] = &[
         "hh:mm",
         "24-hour",
@@ -847,7 +808,6 @@ fn classify_rule_output_and_focus(rule_text: &str) -> (DeonticOutputType, Answer
         "utc",
         "gmt",
     ];
-    // hardcode-scan: closed-class (WordNet high-level taxonomic roots for monetary value)
     const MONEY_WN_ROOTS: &[&str] = &[
         "money",
         "currency",
@@ -858,7 +818,6 @@ fn classify_rule_output_and_focus(rule_text: &str) -> (DeonticOutputType, Answer
         "sum",
         "monetary_unit",
     ];
-    // hardcode-scan: closed-class (unit and numeric quantity formatting markers)
     const QTY_FMT_CUES: &[&str] = &[
         "unit",
         "units",
@@ -996,11 +955,9 @@ fn kratzer_gate_q16(
 
 /// Extract rule scope/condition slots and partition them into `restrictors` vs generic meta-heads purely via WordNet intrinsic IC, syntactic head-noun lineage, and closed-class framing checks.
 fn extract_rule_slots(ix: &Index, rule: &StandingRule) -> (Vec<String>, Vec<bool>, Vec<i64>) {
-    // hardcode-scan: closed-class (deontic imperative heads excluded from topic scope slots)
     const DEONTIC_HEADS: &[&str] = &[
         "always", "never", "please", "make", "sure", "must", "should", "ask", "asking", "asked",
     ];
-    // hardcode-scan: closed-class (WordNet high-level abstract discourse-head roots)
     const META_HEAD_WN_ROOTS: &[&str] = &[
         "information",
         "fact",
@@ -1329,21 +1286,15 @@ pub(in crate::retrieval) fn extract_semantic_frame(text: &str) -> SemanticFrame 
     let sw = stopwords();
     let mut frame = SemanticFrame::default();
 
-    // hardcode-scan: closed-class (possessive determiners introducing beneficiary/recipient NPs)
     const POSS_DET: &[&str] = &["my", "our", "his", "her", "their", "your"];
-    // hardcode-scan: closed-class (temporal boundary prepositions introducing time constraints)
     const TIME_PREP: &[&str] = &[
         "around", "before", "after", "during", "until", "at", "by", "every",
     ];
-    // hardcode-scan: closed-class (WordNet high-level taxonomic roots for animate/social beneficiaries)
     const BEN_WN_ROOTS: &[&str] = &["person", "social_group", "relative", "kin", "organization"];
-    // hardcode-scan: closed-class (WordNet high-level taxonomic roots for time periods and intervals)
     const TIME_WN_ROOTS: &[&str] = &["time_period", "time_unit", "clock_time", "period"];
-    // hardcode-scan: closed-class (pre-nominal evaluative modifier cues and head nouns)
     const EVAL_HEADS: &[&str] = &[
         "option", "options", "idea", "ideas", "choice", "choices", "one", "ones",
     ];
-    // hardcode-scan: closed-class (basic evaluative polarity adjectives)
     const CLOSED_EVAL_MODS: &[&str] = &[
         "good", "better", "best", "bad", "worse", "worst", "positive", "negative",
     ];
@@ -1364,7 +1315,6 @@ pub(in crate::retrieval) fn extract_semantic_frame(text: &str) -> SemanticFrame 
                 let win_end = (i + 4).min(len);
                 let mut found_time = false;
                 for tok in &toks[i + 1..win_end] {
-                    // hardcode-scan: closed-class (time-of-day grammatical nouns)
                     let is_time_word = token_is_temporal_word(tok)
                         || matches!(
                             tok.as_str(),
@@ -1473,7 +1423,6 @@ pub(in crate::retrieval) fn extract_semantic_frame(text: &str) -> SemanticFrame 
     let all_toks = raw_tokens(&low);
     let mut targets: Vec<String> = Vec::new();
     for tok in &all_toks {
-        // hardcode-scan: closed-class (time-of-day words excluded from primary target nouns)
         let is_tod = matches!(
             tok.as_str(),
             "night" | "morning" | "afternoon" | "evening" | "day" | "time" | "times"
@@ -1948,9 +1897,7 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
 
 #[inline]
 fn has_closed_cue_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["when is "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "when was ",
         "when were ",
@@ -1969,12 +1916,10 @@ fn has_closed_cue_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_cue_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "did i ", "did we ", "did you ", "have i ", "have we ", "had i ", "was my ", "were my ",
         "was i ", "were we ", "who did ", "who was ", "who is ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "what was ",
         "what were ",
@@ -1993,9 +1938,7 @@ fn has_closed_cue_2(s: &str) -> bool {
 
 #[inline]
 fn has_closed_cue_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["how to ", "explain "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "how should i ",
         "how do i ",
@@ -2014,9 +1957,7 @@ fn has_closed_cue_3(s: &str) -> bool {
 
 #[inline]
 fn has_closed_cue_4(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["suggest", "any tips"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "recommend",
         "good options",
@@ -2040,24 +1981,20 @@ fn has_closed_cue_4(s: &str) -> bool {
 
 #[inline]
 fn in_closed_toks_5(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "append", "check", "cite", "confirm", "convert", "display", "format", "label", "prefix",
         "quote", "round", "specify", "verify", "write",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["abbreviate", "capitalize", "reconfirm"];
     S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
 }
 
 #[inline]
 fn in_closed_toks_6(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "avoid", "choose", "enjoy", "like", "love", "pick", "plan", "planning", "prefer",
         "schedule", "suggest", "want",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["recommend", "scheduling"];
     S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
 }

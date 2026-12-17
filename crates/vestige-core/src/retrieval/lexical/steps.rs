@@ -604,7 +604,6 @@ pub(in crate::retrieval) fn apply_step13_khipu_turn_bridge(
 }
 
 /// Closed-class first-person possessive & stance role-frame object extractor (`Step 14`): Extracts content tokens governed by closed-class first-person possessive/preference markers (`my`, `our`, `i prefer`, `i'd rather`, `rather than`, `instead of`, `i enjoy`, `i like`, `i'm looking for`).
-// hardcode-scan: closed-class (first-person possessive & comparative stance frames)
 pub(in crate::retrieval) fn step14_extract_role_frames(
     prose_body: &str,
 ) -> (Vec<String>, Vec<String>) {
@@ -659,7 +658,6 @@ pub(in crate::retrieval) fn step14_extract_role_frames(
     (objs, Vec::new())
 }
 
-// hardcode-scan: closed-class (modal recommendation & advice cues)
 pub(in crate::retrieval) fn step14_is_rec_request(q_text: &str) -> bool {
     if step14_is_factual_wh_query(q_text) {
         return false;
@@ -1147,9 +1145,7 @@ pub(in crate::retrieval) fn apply_step17_isnad_multihop_chain(
 
 #[inline]
 fn match_closed_chain_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[" advice "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         " suggest ",
         " suggestions ",

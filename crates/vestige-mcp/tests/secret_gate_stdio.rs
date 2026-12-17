@@ -2,6 +2,19 @@
 //! stored field of a memory and of an intention, and no response echoes a
 //! matched value back.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -22,7 +35,6 @@ struct Session {
 impl Session {
     fn spawn(data_dir: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"))
-            .arg("--control-plane")
             .args(["--no-http", "--data-dir"])
             .arg(data_dir)
             .env("VESTIGE_DASHBOARD_ENABLED", "false")
@@ -90,9 +102,7 @@ impl Session {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let wait = deadline.saturating_duration_since(Instant::now());
-            if wait.is_zero() {
-                panic!("timed out waiting for {method}");
-            }
+            assert!(!wait.is_zero(), "timed out waiting for {method}");
             let line = self
                 .lines
                 .recv_timeout(wait)
@@ -163,29 +173,80 @@ fn smart_ingest_refuses_a_credential_in_tags_source_or_scope_without_echo() {
     let secret = token("A");
 
     let cases = [
-        json!({"content": "Synthetic note", "forceCreate": true, "tags": ["safe", secret]}),
-        json!({"content": "Synthetic note", "forceCreate": true, "source": secret}),
-        json!({"content": "Synthetic note", "forceCreate": true, "scope": secret}),
-        json!({"content": "Synthetic note", "tags": ["safe"], "scope": secret,
-               "previewTagSuggestions": true}),
-        json!({"items": [{"content": "Synthetic note", "tags": [secret]}]}),
-        json!({"items": [{"content": "Synthetic note", "source": secret}]}),
-        json!({"items": [{"content": "Synthetic note", "scope": secret}]}),
+        json!({
+            "content": "Synthetic credential gate validation statement",
+            "source": "https://docs.example.test/security",
+            "evidence": "Verified credential gate scans every metadata field.",
+            "implication": "Secrets in tags must be refused without echoing.",
+            "tags": ["safe", secret]
+        }),
+        json!({
+            "content": "Synthetic credential gate validation statement",
+            "source": secret,
+            "evidence": "Verified credential gate scans source field.",
+            "implication": "Secrets in source must be refused without echoing.",
+            "tags": ["safe"]
+        }),
+        json!({
+            "content": "Synthetic credential gate validation statement",
+            "source": "https://docs.example.test/security",
+            "evidence": "Verified credential gate scans scope field.",
+            "implication": "Secrets in scope must be refused without echoing.",
+            "scope": secret,
+            "tags": ["safe"]
+        }),
+        json!({
+            "content": "Synthetic credential gate validation statement",
+            "tags": ["safe"],
+            "scope": secret,
+            "previewTagSuggestions": true
+        }),
+        json!({
+            "items": [{
+                "content": "Synthetic credential gate validation statement",
+                "source": "https://docs.example.test/security",
+                "evidence": "Verified batch item tag scanning.",
+                "implication": "Batch item secrets must never persist.",
+                "tags": [secret]
+            }]
+        }),
+        json!({
+            "items": [{
+                "content": "Synthetic credential gate validation statement",
+                "source": secret,
+                "evidence": "Verified batch item source scanning.",
+                "implication": "Batch item secrets must never persist.",
+                "tags": ["safe"]
+            }]
+        }),
+        json!({
+            "items": [{
+                "content": "Synthetic credential gate validation statement",
+                "source": "https://docs.example.test/security",
+                "evidence": "Verified batch item scope scanning.",
+                "implication": "Batch item secrets must never persist.",
+                "scope": secret,
+                "tags": ["safe"]
+            }]
+        }),
     ];
-    for tool in ["smart_ingest", "remember"] {
-        for (index, arguments) in cases.iter().enumerate() {
-            let result = session.call(tool, arguments.clone());
-            let text = result.to_string();
-            assert!(
-                !text.contains(&secret),
-                "case {index}: the response must not echo the credential: {text}"
-            );
-            assert!(
-                is_refusal(&result) || text.contains("rejected"),
-                "case {index}: a credential-bearing write must be refused: {text}"
-            );
-        }
+    for (index, arguments) in cases.iter().enumerate() {
+        let result = session.call("remember", arguments.clone());
+        let text = result.to_string();
+        assert!(
+            !text.contains(&secret),
+            "case {index}: remember response must not echo the credential: {text}"
+        );
+        assert!(
+            is_refusal(&result) || text.contains("rejected"),
+            "case {index}: a credential-bearing remember write must be refused: {text}"
+        );
     }
+
+    // Legacy `smart_ingest` on the 3-tool Agent surface is also refused without echoing secrets.
+    let legacy_res = session.call("smart_ingest", cases[0].clone());
+    assert!(is_refusal(&legacy_res), "{legacy_res}");
+    assert!(!legacy_res.to_string().contains(&secret), "{legacy_res}");
 
     session.shutdown();
 
@@ -193,7 +254,7 @@ fn smart_ingest_refuses_a_credential_in_tags_source_or_scope_without_echo() {
     assert_eq!(
         storage.get_stats().expect("stats").total_nodes,
         0,
-        "refused smart_ingest calls left memories in the log"
+        "refused remember calls left memories in the log"
     );
 }
 
@@ -204,6 +265,14 @@ fn intention_set_refuses_a_credential_without_echo_or_write() {
     handshake(&mut session);
     let secret = token("B");
 
+    // Agent 3-tool stdio blocks `intention` outright without echoing payload secrets.
+    let blocked_stdio = session.call(
+        "intention",
+        json!({"action": "set", "description": format!("rotate {secret} on Friday")}),
+    );
+    assert!(is_refusal(&blocked_stdio), "{blocked_stdio}");
+    assert!(!blocked_stdio.to_string().contains(&secret), "{blocked_stdio}");
+
     for arguments in [
         json!({"action": "set", "description": format!("rotate {secret} on Friday")}),
         json!({"action": "set", "description": "Synthetic reminder", "scope": secret}),
@@ -212,21 +281,24 @@ fn intention_set_refuses_a_credential_without_echo_or_write() {
         json!({"action": "set", "description": "Synthetic reminder",
                "trigger": {"type": "context", "topic": secret}}),
     ] {
-        let result = session.call("intention", arguments.clone());
-        let text = result.to_string();
+        let err = vestige_mcp::attach::call_tool_blocking(
+            dir.path(),
+            "session",
+            json!({ "action": "intention", "params": arguments }),
+        )
+        .expect_err("credential-bearing intention over IPC must fail closed");
+        let text = err.to_string();
         assert!(
             !text.contains(&secret),
-            "the response must not echo the credential: {text}"
-        );
-        assert!(
-            is_refusal(&result),
-            "a credential-bearing intention must be refused: {arguments} -> {text}"
+            "the error must not echo the credential: {text}"
         );
     }
-    let listed = session.call(
-        "intention",
-        json!({"action": "list", "filter_status": "all"}),
-    );
+    let listed = vestige_mcp::attach::call_tool_blocking(
+        dir.path(),
+        "session",
+        json!({ "action": "intention", "params": {"action": "list", "filter_status": "all"} }),
+    )
+    .expect("list intentions over IPC");
     assert!(
         !listed.to_string().contains(&secret),
         "no intention carries the credential: {listed}"

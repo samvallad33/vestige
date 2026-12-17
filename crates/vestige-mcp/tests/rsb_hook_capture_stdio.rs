@@ -1,6 +1,19 @@
 //! Retroactive Salience Backfill from memory-hook captures. Every payload
 //! below is byte-for-byte what packages/vestige-init/hooks/memory.cjs sends
 //! (pinned by test/memory-rsb-shape.test.js). All data is disposable.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::needless_pass_by_value,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;

@@ -98,6 +98,7 @@ fn resign_receipt(log_dir: &Path, new_key: &SigningKey) {
     let strata_key = SigningKey::from_bytes(&strata_seed);
     let msg = signature_message(&header.segment_id, &header.prev_segment_hash, &root);
     let trailer = SegmentTrailer {
+        magic: strata::TRAILER_MAGIC,
         frame_count: frames.len() as u64,
         merkle_root: root,
         signature: strata_key.sign(&msg).to_bytes(),
@@ -552,6 +553,7 @@ fn sign_unsealed_segment(log_dir: &Path, key: &SigningKey) {
     let root = merkle_root(&leaves);
     let msg = signature_message(&header.segment_id, &header.prev_segment_hash, &root);
     let trailer = SegmentTrailer {
+        magic: strata::TRAILER_MAGIC,
         frame_count: leaves.len() as u64,
         merkle_root: root,
         signature: key.sign(&msg).to_bytes(),

@@ -80,13 +80,12 @@ pub(in crate::retrieval) struct LambekSlot0Ctx<'a> {
     pub(in crate::retrieval) plan: &'a QueryPlan,
     pub(in crate::retrieval) eff_it: &'a QueryIntent,
     pub(in crate::retrieval) t_exact_mask: &'a [u64],
-    pub(in crate::retrieval) t_scene: &'a [f32],
-    pub(in crate::retrieval) t_bridge: &'a [f32],
+    pub(in crate::retrieval) t_scene: crate::retrieval::rank::context::Q16Scores<'a>,
+    pub(in crate::retrieval) t_bridge: crate::retrieval::rank::context::Q16Scores<'a>,
     pub(in crate::retrieval) k: usize,
 }
 
 /// Classify the closed-class Lambek QUD slash type `X` from query syntax and intent.
-/// hardcode-scan: closed-class (WH-interrogatives, auxiliaries, and measure pronouns only).
 pub(in crate::retrieval) fn classify_qud_slot_type(
     query: &str,
     eff_it: &QueryIntent,
@@ -378,7 +377,7 @@ pub(in crate::retrieval) fn score_lambek_qud_candidates_q16(
                     bridge_q16 = bridge_q16.saturating_add(cw);
                 }
             }
-            if ctx.t_bridge.get(ti).copied().unwrap_or(0.0) > 0.0 {
+            if ctx.t_bridge.at_u64(ti) > 0 {
                 bridge_q16 = bridge_q16.saturating_add(Q16_ONE >> 3);
             }
             bridge_q16 = bridge_q16.min(BRIDGE_TRANSFER_CAP_Q16);
@@ -443,7 +442,7 @@ pub(in crate::retrieval) fn apply_lambek_qud_slot0_tiebreak(
             && s0.q_echo_penalty_q16 >= ECHO_NON_CANCEL_PENALTY_Q16);
 
     let t0_sess = ctx.ix.turns[t0].session;
-    let t0_scene = ctx.t_scene.get(t0).copied().unwrap_or(0.0);
+    let t0_scene = ctx.t_scene.at_u64(t0);
     // Any non-echo declarative Slot-0 turn (including Speaker #2 `field == 1` on named-speaker dialogues and assistant-authored facts) must never be displaced across sessions.
     let t0_is_protected_decl = !t0_unsaturated_echo;
 
@@ -460,8 +459,8 @@ pub(in crate::retrieval) fn apply_lambek_qud_slot0_tiebreak(
             if ctx.ix.turns[sc.turn_idx].session != t0_sess {
                 continue;
             }
-            let sc_scene = ctx.t_scene.get(sc.turn_idx).copied().unwrap_or(0.0);
-            if t0_scene > 0.0 && sc_scene < 0.80 * t0_scene {
+            let sc_scene = ctx.t_scene.at_u64(sc.turn_idx);
+            if t0_scene > 0 && (sc_scene as u128) * 100 < 80 * (t0_scene as u128) {
                 continue;
             }
         }
@@ -486,12 +485,8 @@ pub(in crate::retrieval) fn apply_lambek_qud_slot0_tiebreak(
             Some((bslot, bn, be)) => {
                 key > (bn, be)
                     || (key == (bn, be)
-                        && ctx.t_scene.get(sc.turn_idx).copied().unwrap_or(0.0)
-                            > ctx
-                                .t_scene
-                                .get(final_turn_indices[bslot])
-                                .copied()
-                                .unwrap_or(0.0))
+                        && ctx.t_scene.at_u64(sc.turn_idx)
+                            > ctx.t_scene.at_u64(final_turn_indices[bslot]))
             }
         };
         if improves {

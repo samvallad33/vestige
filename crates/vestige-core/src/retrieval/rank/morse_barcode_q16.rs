@@ -19,7 +19,6 @@
 use std::collections::BTreeSet;
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
-use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
 use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::{
     DetHashSet, eff_summary_request, is_content, raw_tokens, stem, stem_term, turn_is_superseded,
@@ -29,7 +28,6 @@ use crate::retrieval::{
 const Q16_ONE: i64 = 65_536;
 
 /// Closed-class meta-ordering and summary framing words excluded from focal Morse salience.
-/// hardcode-scan: closed-class (chronological sequence, summary, and interrogative framing words).
 fn is_timeline_framing_word(w: &str) -> bool {
     matches!(
         w,
@@ -243,12 +241,11 @@ pub(in crate::retrieval) fn apply_morse_barcode_timeline_q16(ctx: &mut RankCtx<'
         return;
     }
 
-    let smax = ctx
-        .s_score
-        .iter()
-        .zip(ctx.bridge_boost.iter())
-        .map(|(&s, &b)| (s + b).max(0.0))
-        .fold(1e-6f32, f32::max);
+    let smax = (0..ns)
+        .map(|si| ctx.s_total_q16(si))
+        .max()
+        .unwrap_or(1)
+        .max(1);
 
     let mut heights = vec![0i64; ns];
     for si in 0..ns {
@@ -260,11 +257,11 @@ pub(in crate::retrieval) fn apply_morse_barcode_timeline_q16(ctx: &mut RankCtx<'
         if is_rule_only {
             continue;
         }
-        let raw_s = (ctx.s_score[si] + ctx.bridge_boost[si]).max(0.0);
-        if raw_s < 0.45 * smax {
+        let raw_s = ctx.s_total_q16(si).max(0);
+        if (raw_s as i128) * 100 < 45 * (smax as i128) {
             continue;
         }
-        let s_norm_q16 = ieee754_bits_to_q16((raw_s / smax).clamp(0.0, 1.5).to_bits()) as i64;
+        let s_norm_q16 = (((raw_s as i128) << 16) / (smax as i128)).clamp(0, 98_304) as i64;
         let mut focal_ic_q16: i64 = 0;
         let sb = &ctx.ix.session_bags[si];
         let sc_set = &ctx.ix.session_content[si];
@@ -298,8 +295,8 @@ pub(in crate::retrieval) fn apply_morse_barcode_timeline_q16(ctx: &mut RankCtx<'
         .iter()
         .copied()
         .filter(|&si| {
-            let raw_s = (ctx.s_score[si] + ctx.bridge_boost[si]).max(0.0);
-            raw_s >= 0.58 * smax && heights[si] > 0 && persistence[si] > 0
+            let raw_s = ctx.s_total_q16(si).max(0);
+            (raw_s as i128) * 100 >= 58 * (smax as i128) && heights[si] > 0 && persistence[si] > 0
         })
         .map(|si| (persistence[si].saturating_add(heights[si] >> 1), si))
         .collect();
@@ -366,9 +363,7 @@ pub(in crate::retrieval) fn apply_morse_barcode_timeline_q16(ctx: &mut RankCtx<'
                         .count_ones();
                     ea.cmp(&eb)
                         .then_with(|| {
-                            ctx.t_scene[a]
-                                .partial_cmp(&ctx.t_scene[b])
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                            ctx.t_scene_q16(a).cmp(&ctx.t_scene_q16(b))
                         })
                         .then_with(|| b.cmp(&a))
                 });

@@ -26,7 +26,7 @@ class ReleaseDependencyTests(unittest.TestCase):
                          [["--no-default-features", "--features", "proof"], [], ["--no-default-features"]])
 
     def test_real_workflow_covers_default_and_minimal_release_builds(self):
-        sets = CHECK.release_feature_sets((ROOT / ".github/workflows/release.yml").read_text())
+        sets = CHECK.release_feature_sets((ROOT / ".github/workflows/release-and-publish.yml").read_text())
         self.assertIn([], [args for _, args in sets])
         self.assertIn(["--no-default-features"], [args for _, args in sets])
 

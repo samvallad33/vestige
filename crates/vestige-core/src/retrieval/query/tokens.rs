@@ -164,7 +164,6 @@ pub(in crate::retrieval) const STOPWORDS: &[&str] = &[
     "let",
 ];
 
-// hardcode-scan: closed-class (pronouns/anaphors)
 pub(in crate::retrieval) const ANAPHORS: &[&str] = &[
     "it", "that", "they", "them", "he", "she", "him", "her", "there", "one", "this", "those",
     "these", "its", "their",
@@ -197,6 +196,11 @@ pub(in crate::retrieval) const WEEKDAYS: [&str; 7] = [
 pub(in crate::retrieval) fn stopwords() -> &'static DetHashSet<&'static str> {
     static S: OnceLock<DetHashSet<&'static str>> = OnceLock::new();
     S.get_or_init(|| STOPWORDS.iter().copied().collect())
+}
+
+pub(crate) fn is_closed_class_stopword(word: &str) -> bool {
+    let low = word.trim().to_ascii_lowercase();
+    stopwords().contains(low.as_str()) || STARTER_STOP.contains(&low.as_str())
 }
 
 /// Corpus frequency, not a word list.
@@ -338,7 +342,6 @@ pub(in crate::retrieval) fn is_content(w: &str) -> bool {
 }
 
 /// Closed-class words that must not become proper-name tokens, plus the date deictics that are calendar words rather than names.
-// hardcode-scan: closed-class (question words and function words)
 pub(in crate::retrieval) const STARTER_STOP: &[&str] = &[
     "what",
     "when",
@@ -466,7 +469,6 @@ pub(in crate::retrieval) fn strip_trailing_provenance_tag(text: &str) -> &str {
     text
 }
 
-// hardcode-scan: closed-class (generic multimodal attachment/caption block headers)
 fn split_attachment_caption_raw(text: &str) -> (&str, Option<&str>) {
     let mut search_from = 0usize;
     while let Some(rel) = text[search_from..].find("\n[") {
@@ -678,4 +680,78 @@ pub(in crate::retrieval) fn proper_entity_tokens(text: &str) -> Vec<String> {
         flush_run(&mut run, run_started_clause, &mut out);
     }
     out
+}
+
+/// Extracts an inline `scope:<id>` or `[scope:<id>]` tag from text if present.
+pub(in crate::retrieval) fn extract_inline_scope_tag(text: &str) -> Option<&str> {
+    for raw in text.split_whitespace() {
+        let trimmed = raw.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | ',' | ';'));
+        if let Some(rest) = trimmed.strip_prefix("scope:") {
+            let clean = rest.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '/' | '.'));
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+/// Structural & WordNet-computing-taxonomy detector for code/CLI/repo queries (`FP-68`).
+/// Zero domain wordlists: relies strictly on repository scope, programming punctuation/identifier
+/// morphology (`::`, `->`, `=>`, `--`, backticks, snake_case, CamelCase, file paths/extensions),
+/// and Princeton WordNet 3.1's official computing synset hierarchy.
+pub(in crate::retrieval) fn is_technical_code_query(q_text: &str, scope: &str) -> bool {
+    if !scope.is_empty()
+        && !scope.eq_ignore_ascii_case("user")
+        && !scope.eq_ignore_ascii_case("default")
+        && !scope.eq_ignore_ascii_case("global")
+    {
+        return true;
+    }
+    if q_text.contains("::")
+        || q_text.contains("->")
+        || q_text.contains("=>")
+        || q_text.contains('`')
+        || q_text.contains("()")
+        || q_text.contains("[]")
+    {
+        return true;
+    }
+    if !extract_exact_technical_handles(q_text).is_empty() {
+        return true;
+    }
+    for ws in q_text.split_whitespace() {
+        if ws.starts_with("--") && ws.len() >= 4 && ws.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic) {
+            return true;
+        }
+        let clean = ws.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '/'));
+        if clean.contains('_')
+            && clean.split('_').filter(|p| !p.is_empty()).count() >= 2
+            && clean.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            return true;
+        }
+        if let Some((stem_p, ext)) = clean.rsplit_once('.')
+            && !stem_p.is_empty()
+            && (1..=5).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_lowercase())
+            && matches!(
+                ext,
+                "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "toml" | "json"
+                    | "yaml" | "yml" | "cpp" | "cc" | "c" | "h" | "hpp" | "sql" | "sh" | "lock"
+            )
+        {
+            return true;
+        }
+        let alpha_only = ws.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if alpha_only.len() >= 4 && !camel_case_parts(alpha_only).is_empty() {
+            return true;
+        }
+    }
+    for w in raw_tokens(q_text) {
+        if is_content(&w) && crate::wordnet::is_computing_lexicon_term(&w) {
+            return true;
+        }
+    }
+    false
 }

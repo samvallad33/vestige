@@ -32,7 +32,6 @@ pub(in crate::retrieval) struct SpeakerDispositionCandidate {
 }
 
 /// Closed-class modal/epistemic cue check for hypothetical speaker disposition questions.
-/// hardcode-scan: closed-class (English epistemic modals and conditional auxiliaries only).
 fn has_counterfactual_modal_cue(ql: &str) -> bool {
     const MODAL_CUES: &[&str] = &[
         "would ",
@@ -150,7 +149,6 @@ pub(in crate::retrieval) fn detect_counterfactual_speaker_query(
 }
 
 /// Score the dispositional self-attribution strength of turn `ti` for `target_speaker_low` in `Q16.16`.
-/// hardcode-scan: closed-class (1st-person stative, habitual, and aspirational predicates only).
 pub(in crate::retrieval) fn speaker_dispositional_strength_q16(
     ix: &Index,
     ti: usize,
@@ -192,7 +190,6 @@ pub(in crate::retrieval) fn speaker_dispositional_strength_q16(
     }
 
     // Closed-class dispositional/identity/aspirational self-attribution frames.
-    // hardcode-scan: closed-class (1st-person stative, aspirational, and identity copula frames only)
     const DISP_FRAMES: &[&str] = &[
         "i love ",
         "i really love ",
@@ -233,7 +230,6 @@ pub(in crate::retrieval) fn speaker_dispositional_strength_q16(
     }
 
     // Reject short conversational greetings/thanks that have zero dispositional predicates.
-    // hardcode-scan: closed-class (English conversational greetings and polar acknowledgements only)
     if disp_q16 == 0 && tr.content.len() <= 6 {
         let trimmed = low.trim_start();
         let is_greeting_or_ack = trimmed.starts_with("thanks")
@@ -535,12 +531,10 @@ pub(in crate::retrieval) fn apply_speaker_disposition_cone_seating(ctx: &mut Ran
 
 #[inline]
 fn in_closed_toks_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "career", "could", "fields", "going", "have", "having", "likely", "member", "might",
         "more", "option", "probably", "pursue", "still", "than", "want", "would",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["considered", "interested"];
     S.binary_search(&s).is_ok() || L.binary_search(&s).is_ok()
 }

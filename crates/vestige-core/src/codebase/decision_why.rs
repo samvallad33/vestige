@@ -30,22 +30,87 @@ fn collapse_single_line(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Split `s` on the first occurrence of `sep` that lies strictly outside backticked code spans.
+/// Preserves backticked Rust/TS types like `` `fn() -> Result<T, E>` `` and `` `Box<[u8; 32]>` ``.
+fn split_once_outside_backticks<'a>(s: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
+    if sep.is_empty() || s.len() < sep.len() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut backtick_fence_len: usize = 0;
+
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'`') {
+            let mut run = 0usize;
+            while bytes.get(i + run) == Some(&b'`') {
+                run += 1;
+            }
+            if backtick_fence_len == 0 {
+                backtick_fence_len = run;
+            } else if run == backtick_fence_len {
+                backtick_fence_len = 0;
+            }
+            i += run;
+            continue;
+        }
+        if backtick_fence_len == 0
+            && s.is_char_boundary(i)
+            && s.get(i..).is_some_and(|tail| tail.starts_with(sep))
+        {
+            let lhs = s.get(..i)?;
+            let rhs = s.get(i + sep.len()..)?;
+            return Some((lhs, rhs));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split `s` on every occurrence of `sep` that lies strictly outside backticked code spans.
+fn split_all_outside_backticks<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some((head, tail)) = split_once_outside_backticks(rest, sep) {
+        out.push(head);
+        rest = tail;
+    }
+    out.push(rest);
+    out
+}
+
 fn parse_rejected_entry_str(raw: &str) -> RejectedAlternative {
     let trimmed = raw
         .trim()
         .trim_start_matches('-')
         .trim_start_matches('*')
         .trim();
-    for sep in ["=> REJECTED:", "=> rejected:", "-> REJECTED:", "=>", "->"] {
-        if let Some((alt, why)) = trimmed.split_once(sep) {
+    for sep in [
+        "=> REJECTED:",
+        "=> rejected:",
+        "-> REJECTED:",
+        "-> rejected:",
+        " => ",
+        " -> ",
+        "=>",
+        "->",
+        " — ",
+    ] {
+        if let Some((alt, why)) = split_once_outside_backticks(trimmed, sep) {
+            let clean_why = why
+                .trim()
+                .strip_prefix("REJECTED:")
+                .or_else(|| why.trim().strip_prefix("rejected:"))
+                .unwrap_or(why)
+                .trim();
             return RejectedAlternative {
                 alternative: collapse_single_line(alt),
-                why_rejected: collapse_single_line(why.trim_start_matches("REJECTED:").trim()),
+                why_rejected: collapse_single_line(clean_why),
             };
         }
     }
     for sep in [" because ", ": "] {
-        if let Some((alt, why)) = trimmed.split_once(sep) {
+        if let Some((alt, why)) = split_once_outside_backticks(trimmed, sep) {
             return RejectedAlternative {
                 alternative: collapse_single_line(alt),
                 why_rejected: collapse_single_line(why),
@@ -64,7 +129,14 @@ fn parse_rejected_value(val: &Value) -> Vec<RejectedAlternative> {
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map_or_else(Vec::new, |s| vec![parse_rejected_entry_str(s)]);
+            .map_or_else(Vec::new, |s| {
+                split_all_outside_backticks(s, ";")
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(parse_rejected_entry_str)
+                    .collect()
+            });
     };
     let mut out = Vec::new();
     for item in arr {
@@ -121,6 +193,283 @@ fn strip_invisible_format_chars(s: &str) -> String {
         .collect()
 }
 
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Checks whether a `'` at `quote_idx` opens a single-quoted char/string literal (`'x'`, `'\n'`,
+/// `'reqwest'`, `'do not use foo'`) rather than a Rust lifetime (`&'a str`, `<'a, 'b>`).
+fn find_single_quote_literal_end(bytes: &[u8], quote_idx: usize) -> Option<usize> {
+    // A single-quoted literal is never immediately preceded by an identifier character
+    // (excludes English contractions inside prose or suffixes like `foo's`).
+    if quote_idx > 0
+        && bytes
+            .get(quote_idx - 1)
+            .is_some_and(|&b| is_ascii_ident_byte(b))
+    {
+        return None;
+    }
+
+    let mut j = quote_idx + 1;
+    // Empty `''` string literal.
+    if bytes.get(j) == Some(&b'\'') {
+        return Some(j + 1);
+    }
+
+    while let Some(&b) = bytes.get(j) {
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' {
+            j += 2;
+            continue;
+        }
+        if b == b'\'' {
+            // In `&'a mut &'b str`, the second `'` is immediately followed by `b` (`is_ascii_ident_byte`).
+            // A genuine closing `'` of a string/char literal is NEVER followed by an identifier byte.
+            let after_close = bytes.get(j + 1).copied();
+            if !after_close.is_some_and(is_ascii_ident_byte) {
+                return Some(j + 1);
+            }
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Checks if `idx` starts a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`),
+/// returning `(content_start_after_quote, hash_count)`.
+fn match_rust_raw_string_open(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
+    if idx > 0 && bytes.get(idx - 1).is_some_and(|&b| is_ascii_ident_byte(b)) {
+        return None;
+    }
+    let r_pos = match bytes.get(idx).copied() {
+        Some(b'r') => idx,
+        Some(b'b' | b'c') if bytes.get(idx + 1) == Some(&b'r') => idx + 1,
+        _ => return None,
+    };
+    let mut k = r_pos + 1;
+    let mut hashes = 0usize;
+    while bytes.get(k) == Some(&b'#') {
+        hashes += 1;
+        k += 1;
+    }
+    (bytes.get(k) == Some(&b'"')).then_some((k + 1, hashes))
+}
+
+/// Dedicated multi-language code lexer stripping line comments (`// ...`, Python/shell `# ...`),
+/// block comments (`/* ... */`), string literals (`"..."`, `'...'`, `"""..."""`, `'''...'''`),
+/// Rust raw strings (`r#"..."#`), and JS/TS template literal text (while preserving `${...}`
+/// executable interpolations!) so rejected-alternative identifier matching operates purely on
+/// executable code tokens.
+#[must_use]
+pub fn strip_executable_code_only(input: &str) -> String {
+    let cleaned = strip_invisible_format_chars(input);
+    let bytes = cleaned.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    // Stack tracking nested `${ ... }` brace depth inside JS/TS template literals.
+    let mut template_brace_stack: Vec<usize> = Vec::new();
+    let mut in_template_text = false;
+
+    while i < bytes.len() {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        let next = bytes.get(i + 1).copied().unwrap_or(0);
+
+        if in_template_text {
+            if b == b'\\' {
+                out.push(b' ');
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'$' && next == b'{' {
+                in_template_text = false;
+                template_brace_stack.push(1);
+                out.push(b' ');
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                in_template_text = false;
+                out.push(b' ');
+                i += 1;
+                continue;
+            }
+            out.push(if b == b'\n' { b'\n' } else { b' ' });
+            i += 1;
+            continue;
+        }
+
+        // 1. C/Rust/TS/Go line comment `// ...` (including `///` and `//!`).
+        if b == b'/' && next == b'/' {
+            out.push(b' ');
+            i += 2;
+            while let Some(&cb) = bytes.get(i) {
+                if cb == b'\n' {
+                    out.push(b'\n');
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // 2. Block comment `/* ... */`.
+        if b == b'/' && next == b'*' {
+            out.push(b' ');
+            i += 2;
+            while i < bytes.len() {
+                if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                if bytes.get(i) == Some(&b'\n') {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // 3. Rust raw string `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+        if let Some((body_start, hashes)) = match_rust_raw_string_open(bytes, i) {
+            out.push(b' ');
+            i = body_start;
+            while i < bytes.len() {
+                if bytes.get(i) == Some(&b'"') {
+                    let mut matched_hashes = 0usize;
+                    while matched_hashes < hashes
+                        && bytes.get(i + 1 + matched_hashes) == Some(&b'#')
+                    {
+                        matched_hashes += 1;
+                    }
+                    if matched_hashes == hashes {
+                        i += 1 + hashes;
+                        break;
+                    }
+                }
+                if bytes.get(i) == Some(&b'\n') {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // 4. Python/shell `# ...` line comment (preserving Rust `#[...]` and `#![...]` attributes!).
+        if b == b'#' {
+            let is_rust_attr =
+                next == b'[' || (next == b'!' && bytes.get(i + 2) == Some(&b'['));
+            let prev_ok = i == 0
+                || bytes.get(i - 1).is_some_and(|&p| {
+                    p.is_ascii_whitespace() || matches!(p, b';' | b')' | b']' | b'}' | b',')
+                });
+            if !is_rust_attr && prev_ok {
+                out.push(b' ');
+                i += 1;
+                while let Some(&cb) = bytes.get(i) {
+                    if cb == b'\n' {
+                        out.push(b'\n');
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // 5. Python triple-quoted strings `"""..."""` and `'''...'''`.
+        if (b == b'"' || b == b'\'')
+            && bytes.get(i + 1) == Some(&b)
+            && bytes.get(i + 2) == Some(&b)
+        {
+            let q = b;
+            out.push(b' ');
+            i += 3;
+            while i < bytes.len() {
+                if bytes.get(i) == Some(&b'\\') {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes.get(i) == Some(&q)
+                    && bytes.get(i + 1) == Some(&q)
+                    && bytes.get(i + 2) == Some(&q)
+                {
+                    i += 3;
+                    break;
+                }
+                if bytes.get(i) == Some(&b'\n') {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // 6. Double-quoted string literal `"..."`.
+        if b == b'"' {
+            out.push(b' ');
+            i += 1;
+            while let Some(&sb) = bytes.get(i) {
+                if sb == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if sb == b'"' {
+                    i += 1;
+                    break;
+                }
+                if sb == b'\n' {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // 7. Single-quoted literal `'...'` (while keeping Rust lifetimes `&'a`, `<'static>` intact).
+        if b == b'\''
+            && let Some(after_end) = find_single_quote_literal_end(bytes, i)
+        {
+            out.push(b' ');
+            i = after_end;
+            continue;
+        }
+
+        // 8. JS/TS backtick template literal `` `...` `` (preserving `${...}` code!).
+        if b == b'`' {
+            in_template_text = true;
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+
+        // Track `${ ... }` brace balance when inside a template expression.
+        if let Some(depth) = template_brace_stack.last_mut() {
+            if b == b'{' {
+                *depth = depth.saturating_add(1);
+            } else if b == b'}' {
+                *depth = depth.saturating_sub(1);
+                if *depth == 0 {
+                    template_brace_stack.pop();
+                    in_template_text = true;
+                    out.push(b' ');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        out.push(b);
+        i += 1;
+    }
+
+    String::from_utf8(out).unwrap_or(cleaned)
+}
+
 fn is_ident_only(token: &str) -> bool {
     !token.is_empty()
         && token
@@ -147,22 +496,74 @@ fn contains_ident_bounded(haystack: &str, needle: &str) -> bool {
     })
 }
 
+/// Normalize whitespace around punctuation so `Box < [ u8 ; 32 ] >` and `Box<[u8; 32]>` match identically.
+fn canonicalize_code_spacing(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let is_id = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let mut prev_was_ident = false;
+    let mut pending_space = false;
+
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        let cur_is_ident = is_id(ch);
+        if pending_space && prev_was_ident && cur_is_ident {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev_was_ident = cur_is_ident;
+        pending_space = false;
+    }
+    out
+}
+
 fn extract_backticked_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut rest = text;
-    while let Some((_, after_open)) = rest.split_once('`') {
-        let Some((inside, tail)) = after_open.split_once('`') else {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i) != Some(&b'`') {
+            i += 1;
+            continue;
+        }
+        let mut fence = 0usize;
+        while bytes.get(i + fence) == Some(&b'`') {
+            fence += 1;
+        }
+        let body_start = i + fence;
+        let mut j = body_start;
+        let mut close_at = None;
+        while j < bytes.len() {
+            if bytes.get(j) == Some(&b'`') {
+                let mut run = 0usize;
+                while bytes.get(j + run) == Some(&b'`') {
+                    run += 1;
+                }
+                if run == fence {
+                    close_at = Some(j);
+                    break;
+                }
+                j += run;
+                continue;
+            }
+            j += 1;
+        }
+        let Some(end) = close_at else {
             break;
         };
-        let stripped = strip_invisible_format_chars(inside.trim());
-        let candidate = stripped.trim();
-        if (3..=96).contains(&candidate.len())
-            && !candidate.chars().any(char::is_control)
-            && !out.iter().any(|existing| existing == candidate)
-        {
-            out.push(candidate.to_string());
+        if let Some(inside) = text.get(body_start..end) {
+            let stripped = strip_invisible_format_chars(inside.trim());
+            let candidate = stripped.trim();
+            if (3..=96).contains(&candidate.len())
+                && !candidate.chars().any(char::is_control)
+                && !out.iter().any(|existing| existing == candidate)
+            {
+                out.push(candidate.to_string());
+            }
         }
-        rest = tail;
+        i = end + fence;
     }
     out
 }
@@ -199,9 +600,8 @@ impl DecisionWhy {
                 .or_else(|| line.strip_prefix("Rejected alternatives:"))
             {
                 in_rejected = true;
-                for part in rest
-                    .trim()
-                    .split(';')
+                for part in split_all_outside_backticks(rest.trim(), ";")
+                    .into_iter()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
@@ -458,29 +858,41 @@ impl DecisionWhy {
         format!("Invariant: {} | Rejected: {rejected_str}", self.invariant)
     }
 
+    /// Check whether `new_text` introduces a rejected code token that was NOT already
+    /// present in executable code in `old_text`.
+    /// Comments and string literals are stripped via [`strip_executable_code_only`] on
+    /// **both** `old_text` and `new_text`, eliminating comment/string false positives AND
+    /// closing the comment-to-code promotion security bypass.
     pub fn check_counterfactual_violation(
         &self,
         old_text: Option<&str>,
         new_text: &str,
     ) -> Option<(String, String)> {
-        let clean_new = strip_invisible_format_chars(new_text);
-        if clean_new.trim().is_empty() {
+        let lexed_new = strip_executable_code_only(new_text);
+        if lexed_new.trim().is_empty() {
             return None;
         }
-        let clean_old = old_text.map(strip_invisible_format_chars);
-        let matches_token = |text: &str, tok: &str| {
+        let canon_new = canonicalize_code_spacing(&lexed_new);
+        let lexed_old = old_text.map(strip_executable_code_only);
+        let canon_old = lexed_old.as_deref().map(canonicalize_code_spacing);
+
+        let matches_token = |raw_code: &str, canon_code: &str, tok: &str| {
             if is_ident_only(tok) {
-                contains_ident_bounded(text, tok)
+                contains_ident_bounded(raw_code, tok)
             } else {
-                text.contains(tok)
+                let canon_tok = canonicalize_code_spacing(tok);
+                raw_code.contains(tok)
+                    || (!canon_tok.is_empty() && canon_code.contains(&canon_tok))
             }
         };
+
         for (tok, why) in self.rejected_tokens() {
-            if matches_token(&clean_new, &tok)
-                && !clean_old
-                    .as_deref()
-                    .is_some_and(|old| matches_token(old, &tok))
-            {
+            let in_new = matches_token(&lexed_new, &canon_new, &tok);
+            let in_old = lexed_old
+                .as_deref()
+                .zip(canon_old.as_deref())
+                .is_some_and(|(ro, co)| matches_token(ro, co, &tok));
+            if in_new && !in_old {
                 return Some((tok, why));
             }
         }

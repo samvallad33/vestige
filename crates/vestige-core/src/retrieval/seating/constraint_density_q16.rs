@@ -53,7 +53,6 @@ pub(in crate::retrieval) fn deontic_directive_density_q16(text: &str) -> u64 {
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "always", "avoid", "cannot", "cant", "dont", "instead", "must", "need", "never", "only",
         "prefer", "rather", "should", "shouldnt", "unless", "want", "without", "wont",

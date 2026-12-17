@@ -140,8 +140,8 @@ pub(in crate::retrieval) fn apply_stage05_foster_leverage_rebalance(
     ix: &Index,
     plan: &QueryPlan,
     s_exact_mask: &[u64],
-    s_score: &[f32],
-    bridge_boost: &[f32],
+    s_score: crate::retrieval::rank::context::Q16Scores<'_>,
+    bridge_boost: crate::retrieval::rank::context::Q16Scores<'_>,
     final_session_indices: &mut Vec<usize>,
 ) {
     let pool_len = final_session_indices.len().min(MAX_SESSIONS);
@@ -191,11 +191,11 @@ pub(in crate::retrieval) fn apply_stage05_foster_leverage_rebalance(
 
     // Find highest-leverage candidate in Ranks 5..pool_len with solid base score (>= 0.45 * top0).
     let s0 = final_session_indices[0];
-    let top0_sc = (s_score[s0] + bridge_boost[s0]).max(1e-6);
+    let top0_sc = s_score.sum_at_u64(bridge_boost, s0).max(1);
     let mut best_cand: Option<(usize, u64)> = None;
     for pos in 5..pool_len {
         let si = final_session_indices[pos];
-        if (s_score[si] + bridge_boost[si]) < 0.45 * top0_sc {
+        if (s_score.sum_at_u64(bridge_boost, si) as u128) * 100 < 45 * (top0_sc as u128) {
             continue;
         }
         if best_cand.is_none_or(|(_, bl)| lev[pos] > bl) {

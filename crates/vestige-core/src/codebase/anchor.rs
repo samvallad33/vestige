@@ -22,9 +22,8 @@ const RELOCATION_BUDGET_MS: u64 = 5;
 
 /// How many lines after a definition line to keep looking for the opening
 /// brace of its block (a wrapped signature).
-const BRACE_LOOKAHEAD: usize = 6;
+const BRACE_LOOKAHEAD: usize = 10;
 
-// hardcode-scan: protocol (programming-language definition keywords)
 const DEFINITION_KEYWORDS: &[&str] = &[
     "fn",
     "func",
@@ -53,7 +52,6 @@ const DEFINITION_KEYWORDS: &[&str] = &[
     "procedure",
 ];
 
-// hardcode-scan: protocol (programming-language control keywords)
 const CALL_LEAD_KEYWORDS: &[&str] = &[
     "return", "await", "yield", "if", "while", "for", "new", "throw", "raise", "assert", "print",
     "else", "elif", "match", "case", "in", "and", "or", "not",
@@ -236,6 +234,276 @@ fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+// ============================================================================
+// STATEFUL MULTI-LINE CODE LEXER (COMMENTS, RAW STRINGS, TRIPLE QUOTES, BRACES)
+// ============================================================================
+
+#[derive(Default, Clone, Debug)]
+struct FileLexState {
+    in_block_comment: bool,
+    raw_string_hashes: Option<usize>,
+    triple_quote: Option<u8>,
+    in_template_text: bool,
+    template_expr_brace_stack: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct LexedLine {
+    /// Executable code characters on this line (comments and string bodies replaced with `' '`).
+    code: String,
+    /// True if this line started inside an unclosed multiline string/comment from an earlier line.
+    started_in_multiline_literal_or_comment: bool,
+}
+
+fn match_raw_string_open(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
+    if idx > 0 && bytes.get(idx - 1).is_some_and(|&b| is_ascii_ident_byte(b)) {
+        return None;
+    }
+    let r_pos = match bytes.get(idx).copied() {
+        Some(b'r') => idx,
+        Some(b'b' | b'c') if bytes.get(idx + 1) == Some(&b'r') => idx + 1,
+        _ => return None,
+    };
+    let mut k = r_pos + 1;
+    let mut hashes = 0usize;
+    while bytes.get(k) == Some(&b'#') {
+        hashes += 1;
+        k += 1;
+    }
+    (bytes.get(k) == Some(&b'"')).then_some((k + 1, hashes))
+}
+
+fn single_quote_literal_end(bytes: &[u8], quote_idx: usize) -> Option<usize> {
+    if quote_idx > 0
+        && bytes
+            .get(quote_idx - 1)
+            .is_some_and(|&b| is_ascii_ident_byte(b))
+    {
+        return None;
+    }
+    let mut j = quote_idx + 1;
+    if bytes.get(j) == Some(&b'\'') {
+        return Some(j + 1);
+    }
+    while let Some(&b) = bytes.get(j) {
+        if b == b'\\' {
+            j += 2;
+            continue;
+        }
+        if b == b'\'' {
+            if !bytes.get(j + 1).copied().is_some_and(is_ascii_ident_byte) {
+                return Some(j + 1);
+            }
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn lex_line(line: &str, st: &mut FileLexState) -> LexedLine {
+    let started_multi = st.in_block_comment
+        || st.raw_string_hashes.is_some()
+        || st.triple_quote.is_some()
+        || st.in_template_text;
+
+    let bytes = line.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        let next = bytes.get(i + 1).copied().unwrap_or(0);
+
+        if st.in_block_comment {
+            out.push(b' ');
+            if b == b'*' && next == b'/' {
+                st.in_block_comment = false;
+                out.push(b' ');
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if let Some(hashes) = st.raw_string_hashes {
+            out.push(b' ');
+            if b == b'"' {
+                let mut matched = 0usize;
+                while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    st.raw_string_hashes = None;
+                    out.extend(std::iter::repeat_n(b' ', hashes));
+                    i += 1 + hashes;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(tq) = st.triple_quote {
+            out.push(b' ');
+            if b == b'\\' {
+                out.push(b' ');
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == tq && bytes.get(i + 1) == Some(&tq) && bytes.get(i + 2) == Some(&tq) {
+                st.triple_quote = None;
+                out.push(b' ');
+                out.push(b' ');
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if st.in_template_text {
+            out.push(b' ');
+            if b == b'\\' {
+                out.push(b' ');
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'$' && next == b'{' {
+                st.in_template_text = false;
+                st.template_expr_brace_stack.push(1);
+                out.push(b' ');
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                st.in_template_text = false;
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        // `//` line comments (including `///` and `//!` doc comments).
+        if b == b'/' && next == b'/' {
+            break;
+        }
+
+        // `/* ... */` block comments.
+        if b == b'/' && next == b'*' {
+            st.in_block_comment = true;
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            continue;
+        }
+
+        // Rust raw strings `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+        if let Some((body_start, hashes)) = match_raw_string_open(bytes, i) {
+            st.raw_string_hashes = Some(hashes);
+            out.extend(std::iter::repeat_n(b' ', body_start.saturating_sub(i)));
+            i = body_start;
+            continue;
+        }
+
+        // Python/shell `#` comment (keep Rust `#[...]` and `#![...]` attributes).
+        if b == b'#' {
+            let is_rust_attr =
+                next == b'[' || (next == b'!' && bytes.get(i + 2) == Some(&b'['));
+            let prev_ok = i == 0
+                || bytes.get(i - 1).is_some_and(|&p| {
+                    p.is_ascii_whitespace() || matches!(p, b';' | b')' | b']' | b'}' | b',')
+                });
+            if !is_rust_attr && prev_ok {
+                break;
+            }
+        }
+
+        // Python triple-quoted string `"""..."""` or `'''...'''`.
+        if (b == b'"' || b == b'\'')
+            && bytes.get(i + 1) == Some(&b)
+            && bytes.get(i + 2) == Some(&b)
+        {
+            st.triple_quote = Some(b);
+            out.push(b' ');
+            out.push(b' ');
+            out.push(b' ');
+            i += 3;
+            continue;
+        }
+
+        // Single-line double-quoted string `"..."`.
+        if b == b'"' {
+            out.push(b' ');
+            i += 1;
+            while let Some(&sb) = bytes.get(i) {
+                out.push(b' ');
+                if sb == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if sb == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Single-quoted literal `'...'` (preserving Rust lifetimes `'a`).
+        if b == b'\''
+            && let Some(end_idx) = single_quote_literal_end(bytes, i)
+        {
+            out.extend(std::iter::repeat_n(b' ', end_idx.saturating_sub(i)));
+            i = end_idx;
+            continue;
+        }
+
+        // JS/TS template literal `` `...` ``.
+        if b == b'`' {
+            st.in_template_text = true;
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+
+        if let Some(depth) = st.template_expr_brace_stack.last_mut() {
+            if b == b'{' {
+                *depth = depth.saturating_add(1);
+            } else if b == b'}' {
+                *depth = depth.saturating_sub(1);
+                if *depth == 0 {
+                    st.template_expr_brace_stack.pop();
+                    st.in_template_text = true;
+                    out.push(b' ');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        out.push(b);
+        i += 1;
+    }
+
+    LexedLine {
+        code: String::from_utf8(out).unwrap_or_default(),
+        started_in_multiline_literal_or_comment: started_multi,
+    }
+}
+
+fn lex_source_lines(lines: &[&str]) -> Vec<LexedLine> {
+    let mut state = FileLexState::default();
+    lines.iter().map(|line| lex_line(line, &mut state)).collect()
+}
+
 fn contains_symbol(haystack: &str, needle: &str) -> bool {
     symbol_offsets(haystack, needle).next().is_some()
 }
@@ -258,11 +526,14 @@ fn symbol_offsets<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item 
     })
 }
 
-fn line_defines_symbol(line: &str, symbol: &str) -> bool {
-    let Some(at) = symbol_offsets(line, symbol).next() else {
+fn line_defines_symbol(code_line: &str, symbol: &str) -> bool {
+    if code_line.trim().is_empty() {
+        return false;
+    }
+    let Some(at) = symbol_offsets(code_line, symbol).next() else {
         return false;
     };
-    let prefix = line.get(..at).unwrap_or("");
+    let prefix = code_line.get(..at).unwrap_or("");
     if !prefix.contains('=')
         && prefix
             .split(|c: char| !is_ident_char(c))
@@ -276,7 +547,7 @@ fn line_defines_symbol(line: &str, symbol: &str) -> bool {
         return false;
     }
 
-    let rest = line.get(at + symbol.len()..).unwrap_or("").trim_start();
+    let rest = code_line.get(at + symbol.len()..).unwrap_or("").trim_start();
     if rest.starts_with(['=', ':', '<', '{']) {
         return true;
     }
@@ -293,19 +564,33 @@ fn line_defines_symbol(line: &str, symbol: &str) -> bool {
         && !CALL_LEAD_KEYWORDS.contains(&last_word)
 }
 
-/// First 1-based line defining `symbol`.
+/// First 1-based executable code line defining `symbol` (immune to doc comments, block comments,
+/// raw strings, and multiline string literals).
 pub fn find_symbol_definition(source: &str, symbol: &str) -> Option<u32> {
-    source
-        .lines()
+    let lines: Vec<&str> = source.lines().collect();
+    let lexed = lex_source_lines(&lines);
+    lexed
+        .iter()
         .enumerate()
-        .find(|(_, line)| line_defines_symbol(line, symbol))
+        .find(|(_, lx)| line_defines_symbol(&lx.code, symbol))
         .map(|(idx, _)| u32::try_from(idx + 1).unwrap_or(u32::MAX))
 }
 
-/// First 1-based line mentioning `symbol` anywhere as an identifier.
+/// First 1-based line mentioning `symbol` anywhere as an identifier (prefers executable code lines,
+/// falling back to raw text only if absent from executable code).
 pub fn find_symbol_anywhere(source: &str, symbol: &str) -> Option<u32> {
-    source
-        .lines()
+    let lines: Vec<&str> = source.lines().collect();
+    let lexed = lex_source_lines(&lines);
+    if let Some(code_hit) = lexed
+        .iter()
+        .enumerate()
+        .find(|(_, lx)| contains_symbol(&lx.code, symbol))
+        .map(|(idx, _)| u32::try_from(idx + 1).unwrap_or(u32::MAX))
+    {
+        return Some(code_hit);
+    }
+    lines
+        .iter()
         .enumerate()
         .find(|(_, line)| contains_symbol(line, symbol))
         .map(|(idx, _)| u32::try_from(idx + 1).unwrap_or(u32::MAX))
@@ -315,141 +600,234 @@ fn indent_width(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
-/// Count real code `{` and `}` on `line`, ignoring braces inside string literals
-/// (`"..."`, `'...'` with backslash escapes), line comments (`//...`), and
-/// multi-line block comments (`/* ... */`). Returns `(opens, closes, saw_close)`.
-fn count_code_braces(line: &str, in_block_comment: &mut bool) -> (i32, i32, bool) {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    let mut opens = 0i32;
-    let mut closes = 0i32;
-    let mut saw_close = false;
-    let mut in_double = false;
-    let mut in_single = false;
-
-    while i < bytes.len() {
-        let b = bytes.get(i).copied().unwrap_or(0);
-        let next = bytes.get(i + 1).copied().unwrap_or(0);
-
-        if *in_block_comment {
-            if b == b'*' && next == b'/' {
-                *in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_double {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_single {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if b == b'/' && next == b'/' {
-            break;
-        }
-        if b == b'/' && next == b'*' {
-            *in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        if b == b'"' {
-            in_double = true;
-            i += 1;
-            continue;
-        }
-        if b == b'\'' {
-            // Distinguish Rust lifetimes (`'a`, `'static`) from char/string literals (`'{'`, `'a'`).
-            let is_char_or_str = bytes.get(i + 1).is_some_and(|&c1| {
-                (c1 == b'\\' && bytes.get(i + 3) == Some(&b'\''))
-                    || (c1 != b'\\' && bytes.get(i + 2) == Some(&b'\''))
-                    || (c1 == b'\'')
-            });
-            if is_char_or_str {
-                in_single = true;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'{' {
-            opens = opens.saturating_add(1);
-        } else if b == b'}' {
-            closes = closes.saturating_add(1);
-            saw_close = true;
-        }
-        i += 1;
+/// True if the definition starting at `def_idx` is a Python colon-header (`def ...:` / `class ...:`),
+/// whose block extent is governed by indentation rather than `{ ... }` dict literals inside the body.
+fn is_python_colon_block(lexed: &[LexedLine], def_idx: usize) -> bool {
+    let Some(first) = lexed.get(def_idx) else {
+        return false;
+    };
+    let trimmed = first.code.trim_start();
+    let is_py_kw = trimmed.starts_with("def ")
+        || trimmed.starts_with("async def ")
+        || trimmed.starts_with("class ");
+    if !is_py_kw {
+        return false;
     }
-
-    (opens, closes, saw_close)
+    let mut paren_depth: i32 = 0;
+    for lx in lexed
+        .iter()
+        .skip(def_idx)
+        .take(BRACE_LOOKAHEAD.min(lexed.len().saturating_sub(def_idx)))
+    {
+        for b in lx.code.bytes() {
+            match b {
+                b'(' | b'[' => paren_depth += 1,
+                b')' | b']' => paren_depth = (paren_depth - 1).max(0),
+                b'{' if paren_depth == 0 => return false,
+                _ => {}
+            }
+        }
+        if paren_depth == 0 && lx.code.trim_end().ends_with(':') {
+            return true;
+        }
+    }
+    false
 }
 
-/// Find the last line (1-based, inclusive) of the block that starts at
-/// `def_line`. String/comment-aware braces first (Rust/TS/Go/Java/C/...),
-/// indentation second (Python/Ruby/YAML), and the definition line alone as floor.
-fn block_end(lines: &[&str], def_line: u32) -> u32 {
+/// Find the last line (1-based, inclusive) of the block that starts at `def_line`, using
+/// file-wide `lexed` lines so multiline `/* ... */` comments, Rust `r#"..."#` raw strings,
+/// JS/TS template literals, Python `def`/`class` indentation blocks (even when containing dict
+/// literals or col-0 multiline strings), and TypeScript `{ ... }` parameter/return type annotations
+/// never truncate or corrupt block boundaries.
+fn block_end_lexed(lines: &[&str], lexed: &[LexedLine], def_line: u32) -> u32 {
     let def_idx = usize::try_from(def_line)
         .unwrap_or(usize::MAX)
         .saturating_sub(1);
-    if def_idx >= lines.len() {
+    if def_idx >= lines.len() || def_idx >= lexed.len() {
         return def_line;
     }
-    let hard_cap = (def_idx + MAX_SPAN_LINES).min(lines.len());
+    let hard_cap = (def_idx + MAX_SPAN_LINES).min(lines.len()).min(lexed.len());
 
-    // String/comment-aware brace matching. Start counting from the first line at/after
-    // the definition that contains a real code `{`.
-    let brace_start = (def_idx..(def_idx + BRACE_LOOKAHEAD).min(lines.len())).find(|&i| {
-        lines.get(i).is_some_and(|line| {
-            let mut in_bc = false;
-            count_code_braces(line, &mut in_bc).0 > 0
-        })
-    });
-    if let Some(start) = brace_start
-        && let Some(span) = lines.get(start..hard_cap)
-    {
-        let mut depth: i32 = 0;
-        let mut in_block_comment = false;
-        for (offset, line) in span.iter().enumerate() {
-            let (opens, closes, saw_close) = count_code_braces(line, &mut in_block_comment);
-            depth = depth.saturating_add(opens).saturating_sub(closes);
-            if depth <= 0 && saw_close {
-                return u32::try_from(start + offset + 1).unwrap_or(u32::MAX);
+    // 1. Python `def` / `class` colon-header blocks: use indentation (ignoring blank/comment-only
+    //    lines and unindented continuation lines of multiline `"""..."""` strings).
+    if is_python_colon_block(lexed, def_idx) {
+        let base = lines.get(def_idx).map_or(0, |line| indent_width(line));
+        let mut paren_depth: i32 = 0;
+        let mut header_end = def_idx;
+        for (offset, lx) in lexed.get(def_idx..hard_cap).unwrap_or(&[]).iter().enumerate() {
+            for b in lx.code.bytes() {
+                match b {
+                    b'(' | b'[' | b'{' => paren_depth += 1,
+                    b')' | b']' | b'}' => paren_depth = (paren_depth - 1).max(0),
+                    _ => {}
+                }
+            }
+            header_end = def_idx + offset;
+            if paren_depth == 0 && lx.code.trim_end().ends_with(':') {
+                break;
             }
         }
-    }
-
-    let base = lines.get(def_idx).map_or(0, |line| indent_width(line));
-    let mut end = def_idx;
-    if let Some(after) = lines.get(def_idx + 1..hard_cap) {
-        for (offset, line) in after.iter().enumerate() {
-            if line.trim().is_empty() {
+        let mut end = header_end;
+        for idx in (header_end + 1)..hard_cap {
+            let raw_line = lines.get(idx).copied().unwrap_or("");
+            let Some(lx) = lexed.get(idx) else {
+                break;
+            };
+            if raw_line.trim().is_empty() {
                 continue;
             }
-            if indent_width(line) > base {
-                end = def_idx + 1 + offset;
+            if lx.started_in_multiline_literal_or_comment {
+                end = idx;
+                continue;
+            }
+            if lx.code.trim().is_empty() {
+                // Comment-only line: keep scanning if indented, without breaking the block.
+                if indent_width(raw_line) > base {
+                    end = idx;
+                }
+                continue;
+            }
+            if indent_width(raw_line) > base {
+                end = idx;
             } else {
                 break;
             }
         }
+        return u32::try_from(end + 1).unwrap_or(u32::MAX);
+    }
+
+    // 2. Brace-delimited blocks (Rust, TypeScript/JS, Go, C/C++, Java):
+    //    Track `(...)` signature parameter parentheses and skip inline `{ ... }` type annotations
+    //    inside `(...)` or return-type `: { ... }` before the real body `{` opens!
+    let lookahead_end = (def_idx + BRACE_LOOKAHEAD).min(hard_cap);
+    let mut paren_depth: i32 = 0;
+    let mut sig_type_brace_depth: i32 = 0;
+    let mut after_return_colon = false;
+    let mut body_opened = false;
+    let mut body_depth: i32 = 0;
+
+    for idx in def_idx..hard_cap {
+        if !body_opened && idx >= lookahead_end {
+            break;
+        }
+        let code_bytes = lexed.get(idx).map_or(&[][..], |lx| lx.code.as_bytes());
+        let mut bi = 0usize;
+        while bi < code_bytes.len() {
+            let b = code_bytes.get(bi).copied().unwrap_or(0);
+            if !body_opened {
+                if sig_type_brace_depth > 0 {
+                    if b == b'{' {
+                        sig_type_brace_depth += 1;
+                    } else if b == b'}' {
+                        sig_type_brace_depth -= 1;
+                        if sig_type_brace_depth == 0 {
+                            after_return_colon = false;
+                        }
+                    }
+                    bi += 1;
+                    continue;
+                }
+                match b {
+                    b'(' => {
+                        paren_depth += 1;
+                    }
+                    b')' => {
+                        paren_depth = (paren_depth - 1).max(0);
+                    }
+                    b':' if paren_depth == 0 => {
+                        let is_path_sep = code_bytes.get(bi + 1) == Some(&b':')
+                            || (bi > 0 && code_bytes.get(bi - 1) == Some(&b':'));
+                        if !is_path_sep {
+                            after_return_colon = true;
+                        }
+                    }
+                    b';' if paren_depth == 0 => {
+                        // Trait method declaration / type alias ending in `;` without a body.
+                        return u32::try_from(idx + 1).unwrap_or(u32::MAX);
+                    }
+                    b'{' => {
+                        if paren_depth > 0 {
+                            // Inline object type inside parameter list: `fn f(opts: { a: number })`.
+                            sig_type_brace_depth = 1;
+                        } else if after_return_colon && has_following_body_open(lexed, idx, bi) {
+                            // TypeScript object return type `: { ok: boolean } {` before body `{`.
+                            sig_type_brace_depth = 1;
+                        } else {
+                            body_opened = true;
+                            body_depth = 1;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if b == b'{' {
+                body_depth = body_depth.saturating_add(1);
+            } else if b == b'}' {
+                body_depth = body_depth.saturating_sub(1);
+                if body_depth <= 0 {
+                    return u32::try_from(idx + 1).unwrap_or(u32::MAX);
+                }
+            }
+            bi += 1;
+        }
+    }
+
+    // 3. Indentation fallback (Ruby / YAML / braceless definitions).
+    let base = lines.get(def_idx).map_or(0, |line| indent_width(line));
+    let mut end = def_idx;
+    for idx in (def_idx + 1)..hard_cap {
+        let line = lines.get(idx).copied().unwrap_or("");
+        if line.trim().is_empty() {
+            continue;
+        }
+        if indent_width(line) > base {
+            end = idx;
+        } else {
+            break;
+        }
     }
     u32::try_from(end + 1).unwrap_or(u32::MAX)
+}
+
+/// Checks whether a `{ ... }` starting after a `:` at `(start_line_idx, open_brace_col)` is
+/// followed by another `{` or `=>` (making it a TypeScript return-type object literal rather than
+/// the function body itself).
+fn has_following_body_open(lexed: &[LexedLine], start_line_idx: usize, open_col: usize) -> bool {
+    let end_line = (start_line_idx + 6).min(lexed.len());
+    let mut depth: i32 = 0;
+    let mut closed = false;
+    for (offset, lx) in lexed.get(start_line_idx..end_line).unwrap_or(&[]).iter().enumerate() {
+        let bytes = lx.code.as_bytes();
+        let from = if offset == 0 { open_col } else { 0 };
+        let mut j = from;
+        while j < bytes.len() {
+            let b = bytes.get(j).copied().unwrap_or(0);
+            if !closed {
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed = true;
+                    }
+                }
+            } else if !b.is_ascii_whitespace() {
+                if b == b'{' {
+                    return true;
+                }
+                if b == b'=' && bytes.get(j + 1) == Some(&b'>') {
+                    return true;
+                }
+                // Union/intersection type continuation `: { a: number } | { b: number } {`
+                if matches!(b, b'|' | b'&') {
+                    closed = false;
+                } else {
+                    return false;
+                }
+            }
+            j += 1;
+        }
+    }
+    false
 }
 
 /// Deterministic function/type/method symbol span extracted from source text.
@@ -486,14 +864,9 @@ fn is_primary_def_keyword(kw: &str) -> bool {
     )
 }
 
-fn parse_line_symbol_definition(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty()
-        || trimmed.starts_with("//")
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-    {
+fn parse_line_symbol_definition(code_line: &str) -> Option<(String, String)> {
+    let trimmed = code_line.trim_start();
+    if trimmed.is_empty() {
         return None;
     }
 
@@ -577,13 +950,17 @@ pub fn extract_symbols_from_source(rel_path: &str, source: &str) -> Vec<Extracte
     if lines.is_empty() {
         return Vec::new();
     }
+    let lexed = lex_source_lines(&lines);
     let mut out: Vec<ExtractedSymbol> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        let Some((name, kind)) = parse_line_symbol_definition(line) else {
+    for (idx, lx) in lexed.iter().enumerate() {
+        if lx.started_in_multiline_literal_or_comment {
+            continue;
+        }
+        let Some((name, kind)) = parse_line_symbol_definition(&lx.code) else {
             continue;
         };
         let start_line = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-        let end_line = block_end(&lines, start_line).max(start_line);
+        let end_line = block_end_lexed(&lines, &lexed, start_line).max(start_line);
         let slice = lines
             .get(
                 idx..usize::try_from(end_line)
@@ -646,8 +1023,14 @@ fn resolve_span(source: &str, draft: &AnchorDraft) -> Option<(u32, u32)> {
         return Some((start, end));
     }
 
-    let def_line = find_symbol_definition(source, draft.symbol.as_deref()?)?;
-    Some((def_line, block_end(&lines, def_line)))
+    let lexed = lex_source_lines(&lines);
+    let symbol = draft.symbol.as_deref()?;
+    let def_line = lexed
+        .iter()
+        .enumerate()
+        .find(|(_, lx)| line_defines_symbol(&lx.code, symbol))
+        .map(|(idx, _)| u32::try_from(idx + 1).unwrap_or(u32::MAX))?;
+    Some((def_line, block_end_lexed(&lines, &lexed, def_line)))
 }
 
 // ============================================================================

@@ -18,7 +18,6 @@
 //! - **Never shift-evicts a distinct-session witness from `final_turn_indices[0..5]`**.
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
-use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
 use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::{DetHashMap, DetHashSet, is_content, raw_tokens, stem, stem_term};
 
@@ -132,14 +131,6 @@ pub fn theil_concentration_q16(utils: &[u64]) -> i64 {
     ((t_within as i128 * Q16_ONE as i128) / max_t as i128).clamp(0, Q16_ONE as i128) as i64
 }
 
-#[inline]
-fn score_to_q16(v: f32) -> i64 {
-    if v <= 0.0 || !v.is_finite() {
-        0
-    } else {
-        ieee754_bits_to_q16(v.to_bits()).min(i64::MAX as u64) as i64
-    }
-}
 
 /// Apply Ruzzo-Tompa MSS + Karlin-Altschul + Theil `T`-Index within-session turn pinpointing.
 pub(in crate::retrieval) fn apply_ruzzo_theil_pinpoint_q16(ctx: &mut RankCtx<'_>) {
@@ -225,7 +216,7 @@ pub(in crate::retrieval) fn apply_ruzzo_theil_pinpoint_q16(ctx: &mut RankCtx<'_>
             eff_ka = (eff_ka * 3) / 4;
         }
 
-        let own_q16 = score_to_q16(ctx.t_own.get(ti).copied().unwrap_or(0.0));
+        let own_q16 = ctx.t_own_q16(ti);
         let util = (eff_ka.max(0) as u64).saturating_add((own_q16.max(0) as u64) >> 1);
         utils.push(util);
         turn_ka.push((ti, eff_ka, util));
@@ -267,8 +258,8 @@ pub(in crate::retrieval) fn apply_ruzzo_theil_pinpoint_q16(ctx: &mut RankCtx<'_>
         .map(|&(_, ka, _)| ka)
         .unwrap_or(0);
 
-    let head_scene = score_to_q16(ctx.t_scene.get(head_ti).copied().unwrap_or(0.0));
-    let peak_scene = score_to_q16(ctx.t_scene.get(peak_ti).copied().unwrap_or(0.0));
+    let head_scene = ctx.t_scene_q16(head_ti);
+    let peak_scene = ctx.t_scene_q16(peak_ti);
     // Never displace a temporal-anchored head on a temporal query with a non-temporal turn.
     if ctx.eff_it.temporal
         && ctx.ix.turns[head_ti].has_temporal

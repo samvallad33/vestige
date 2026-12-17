@@ -7,9 +7,7 @@ use crate::retrieval::seating::c2::common::eff_summary_request;
 use crate::retrieval::*;
 
 /// Closed-class grammatical/wh/temporal/discourse scaffold words excluded from selective `topical_mask` and `star_bit` calculation.
-/// hardcode-scan: closed-class (wh-words, auxiliaries, modals, light verbs, quantifiers, temporal units).
 fn is_scaffold_token(w: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "actually", "address", "after", "ago", "also", "always", "am", "amount", "any", "anything",
         "are", "ask", "asked", "attend", "attended", "average", "be", "been", "before", "being",
@@ -27,7 +25,6 @@ fn is_scaffold_token(w: &str) -> bool {
         "ways", "week", "weeks", "went", "were", "what", "when", "where", "which", "who", "whom",
         "whose", "why", "will", "would", "year", "years",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &[
         "currently",
         "everything",
@@ -41,12 +38,9 @@ fn is_scaffold_token(w: &str) -> bool {
 }
 
 /// Closed-class check for explicit historical/origin/order queries where we must NOT prefer a later update over the original historical fact.
-/// hardcode-scan: closed-class (historical/temporal/ordering interrogatives and adverbs).
 fn is_historical_or_order_query(q_text: &str) -> bool {
     let ql = q_text.to_ascii_lowercase();
-    // hardcode-scan: closed-class (current-state and revision temporal adverbs)
     let explicit_current_or_update = has_closed_phrase_1(&ql);
-    // hardcode-scan: closed-class (historical and ordering temporal adverbs)
     let hard_hist = has_closed_phrase_2(&ql);
     if hard_hist {
         return true;
@@ -58,7 +52,6 @@ fn is_historical_or_order_query(q_text: &str) -> bool {
 }
 
 /// Closed-class check for explicit factual WH-state questions (strictly excluding imperative task/instruction-following prompts like `"Draft a..."` or `"Write a..."`, and NEVER trusting Stage 03's broad `it.current_state` default).
-/// hardcode-scan: closed-class (WH-interrogatives and copular/auxiliary question frames only).
 fn is_explicit_wh_fact_query(q_text: &str) -> bool {
     if is_historical_or_order_query(q_text) {
         return false;
@@ -92,14 +85,12 @@ fn is_explicit_wh_fact_query(q_text: &str) -> bool {
 }
 
 /// Closed-class check for present/current-state factual queries.
-/// hardcode-scan: closed-class (present-tense copular and auxiliary question frames).
 fn is_present_state_query(q_text: &str, it: &QueryIntent) -> bool {
     if is_historical_or_order_query(q_text) {
         return false;
     }
     let ql = q_text.trim().to_ascii_lowercase();
     // Exempt existential past-experience queries ("Have I integrated Flask-Login...?", "Have we used X before?", "Did I ever...") from present-state supersession overwrites.
-    // hardcode-scan: closed-class (existential perfect-aspect question openings)
     if ql.starts_with("have i ")
         || ql.starts_with("have we ")
         || ql.contains("have i ever")
@@ -129,14 +120,12 @@ fn is_present_state_query(q_text: &str, it: &QueryIntent) -> bool {
 }
 
 /// Closed-class state-update / supersession discourse markers indicating that a later turn supersedes an earlier fact or schedule.
-/// hardcode-scan: closed-class (change-of-state, rescheduling, and correction discourse markers).
 fn has_update_or_supersession_marker(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     has_closed_phrase_5(&low)
 }
 
 /// Closed-class epistemic self-correction markers indicating that an earlier memory was factually mistaken (supersedes even on past-tense `"what was "` queries).
-/// hardcode-scan: closed-class (epistemic self-correction markers only).
 fn has_epistemic_self_correction_marker(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     [
@@ -152,7 +141,6 @@ fn has_epistemic_self_correction_marker(text: &str) -> bool {
 }
 
 /// Closed-class cues marking `t0` itself as an explicitly initial or superseded state.
-/// hardcode-scan: closed-class (initial/prior temporal adverbs).
 fn has_initial_or_stale_cue(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     [
@@ -692,10 +680,18 @@ pub(in crate::retrieval) fn snap_assistant_echo_to_user_origin_late(ctx: &mut Ra
     snap_assistant_echo_to_user_origin(ctx, topical_mask);
 }
 
+fn has_active_tool_head(ctx: &RankCtx<'_>) -> bool {
+    ctx.ix.has_tool_calls
+        && ctx
+            .final_turn_indices
+            .first()
+            .is_some_and(|&ti| ctx.ix.turns[ti].has_tool_call || ctx.ix.turns[ti].tool_has_mutation)
+}
+
 fn snap_assistant_echo_to_user_origin(ctx: &mut RankCtx<'_>, topical_mask: u64) {
     if ctx.has_named_speakers_eff
         || ctx.eff_it.assistant_attribution
-        || ctx.ix.has_tool_calls
+        || has_active_tool_head(ctx)
         || ctx.implicit_disclosure_locked
         || eff_summary_request(&ctx.q.text)
         || ctx.final_turn_indices.is_empty()
@@ -830,7 +826,7 @@ pub(in crate::retrieval) fn apply_late_supersession_integrity_guard(ctx: &mut Ra
     let present_q = is_present_state_query(&ctx.q.text, &ctx.eff_it);
     let explicit_wh_fact = is_explicit_wh_fact_query(&ctx.q.text);
     if ctx.final_turn_indices.len() < 2
-        || ctx.ix.has_tool_calls
+        || has_active_tool_head(ctx)
         || ctx.torrens_locked_head
         || ctx.implicit_disclosure_locked
         || ctx.has_named_speakers_eff
@@ -868,7 +864,7 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
     if ctx.final_turn_indices.len() < 2 {
         return;
     }
-    if !ctx.ix.has_tool_calls
+    if !has_active_tool_head(ctx)
         && let Some(&t0) = ctx.final_turn_indices.first()
         && crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo(
             ctx.ix,
@@ -899,7 +895,7 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
             }
         }
     }
-    if ctx.ix.has_tool_calls
+    if has_active_tool_head(ctx)
         || ctx.torrens_locked_head
         || ctx.implicit_disclosure_locked
         || ctx.plan.groups.is_empty()
@@ -926,7 +922,7 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
     // Pass 3: Dominant Session-0 Declarative Turn Synchronization (closes 91.0% S@1 -> 57.4% T@1 gap on LME Temporal):
     if !ctx.has_named_speakers_eff
         && !ctx.is_monologue_corpus
-        && !ctx.ix.has_tool_calls
+        && !has_active_tool_head(ctx)
         && !ctx.pref_on
         && !ctx.eff_it.task_under_rules
         && !ctx.eff_it.is_event_sequence
@@ -942,7 +938,6 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
         let t0 = ctx.final_turn_indices[0];
         let tr0 = &ctx.ix.turns[t0];
         let t0_low = tr0.body_for_headers.trim_start().to_ascii_lowercase();
-        // hardcode-scan: closed-class (request/brainstorm/opener wrappers lacking declarative state facts)
         let t0_is_opener_req = tr0.is_pure_info_question
             || (tr0.is_question && t0_low.contains("can you "))
             || t0_low.starts_with("let's focus on ")
@@ -1109,9 +1104,7 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[" now?", "latest", "updated", "instead", "conflict"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "currently",
         "right now",
@@ -1126,12 +1119,10 @@ fn has_closed_phrase_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "used to", "first ", "before ", "how long", "how many", "when did", "ago", "order of",
         "earliest", "at first",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "originally",
         "initially",
@@ -1147,11 +1138,9 @@ fn has_closed_phrase_2(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "who was ", " did i ", " did my ", " did we ", " have i ", " ever ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "what were",
         "what was ",
@@ -1164,11 +1153,9 @@ fn has_closed_phrase_3(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_4(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "what is ", "what's ", "where's ", "who is ", "who's ", "which ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "what\u{2019}s ",
         "where is ",
@@ -1184,12 +1171,10 @@ fn has_closed_phrase_4(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_5(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "moved to", "update:", "now he's", "now it's", "rebooked", "instead.", "instead!",
         "canceled", "heads up", "mixed up", "realign", "up from ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "extended to",
         "been extended",

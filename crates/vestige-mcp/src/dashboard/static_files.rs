@@ -14,6 +14,11 @@ use rust_embed::RustEmbed;
 #[exclude = "*.map"]
 struct DashboardAssets;
 
+const STATIC_ASSET_EXTENSIONS: [&str; 16] = [
+    ".js", ".mjs", ".wasm", ".css", ".map", ".png", ".svg", ".woff2", ".woff", ".ttf", ".ico",
+    ".webp", ".jpg", ".jpeg", ".json", ".txt",
+];
+
 fn format_etag(hash: &[u8; 32]) -> String {
     let mut out = String::with_capacity(18);
     out.push('"');
@@ -22,6 +27,17 @@ fn format_etag(hash: &[u8; 32]) -> String {
     }
     out.push('"');
     out
+}
+
+fn is_static_asset_request(clean_path: &str) -> bool {
+    if clean_path.starts_with("_app/") || clean_path.starts_with("wasm/") {
+        return true;
+    }
+    let last_seg = clean_path.rsplit('/').next().unwrap_or(clean_path);
+    let lower = last_seg.to_ascii_lowercase();
+    STATIC_ASSET_EXTENSIONS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 pub async fn serve_dashboard_spa() -> impl IntoResponse {
@@ -58,6 +74,10 @@ pub async fn serve_dashboard_asset(Path(path): Path<String>) -> Response {
             file.data.into_owned(),
         )
             .into_response();
+    }
+
+    if is_static_asset_request(clean_path) {
+        return (StatusCode::NOT_FOUND, "Static asset not found").into_response();
     }
 
     match DashboardAssets::get("index.html") {

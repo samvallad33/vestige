@@ -63,8 +63,11 @@ pub fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, App
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
     let csp_value = format!(
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
-         img-src 'self' blob: data:; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}; \
+        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; \
+         worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' blob: data:; \
+         connect-src 'self' http://127.0.0.1:{port} http://localhost:{port} http://[::1]:{port} \
+         ws://127.0.0.1:{port} ws://localhost:{port} ws://[::1]:{port}; \
          font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self';"
     );
     let csp = SetResponseHeaderLayer::overriding(
@@ -104,6 +107,7 @@ pub fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, App
         .route("/", get(handlers::serve_dashboard))
         .route("/graph", get(handlers::serve_graph))
         .route("/ws", get(websocket::ws_handler))
+        .route("/api/observatory/ws", get(websocket::ws_handler))
         // Observatory live Strata bootstrap, causal why-inspector + cryptographic log verification
         .route(
             "/api/observatory/bootstrap",
@@ -203,6 +207,27 @@ pub fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, App
     (router, state)
 }
 
+fn is_ephemeral_loopback_host(host: &str) -> bool {
+    if host == "[::1]" {
+        return true;
+    }
+    for prefix in ["127.0.0.1:", "localhost:", "[::1]:"] {
+        if let Some(port_str) = host.strip_prefix(prefix)
+            && let Ok(p) = port_str.parse::<u16>()
+            && p > 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ephemeral_loopback_origin(origin: &str) -> bool {
+    origin
+        .strip_prefix("http://")
+        .is_some_and(is_ephemeral_loopback_host)
+}
+
 #[derive(Clone)]
 pub struct AccessGuard {
     port: u16,
@@ -213,18 +238,20 @@ pub struct AccessGuard {
 
 impl AccessGuard {
     fn new(port: u16) -> Self {
-        let mut names = vec![("127.0.0.1", port), ("localhost", port)];
+        let mut names = vec![("127.0.0.1", port), ("localhost", port), ("[::1]", port)];
         if cfg!(debug_assertions) {
-            names.extend([("127.0.0.1", 5173), ("localhost", 5173)]);
+            names.extend([("127.0.0.1", 5173), ("localhost", 5173), ("[::1]", 5173)]);
         }
         let mut hosts: Vec<String> = names.iter().map(|(n, p)| format!("{n}:{p}")).collect();
+        hosts.push("[::1]".to_string());
         if port == 80 {
             hosts.extend(["127.0.0.1".to_string(), "localhost".to_string()]);
         }
-        let origins: Vec<String> = names
+        let mut origins: Vec<String> = names
             .iter()
             .map(|(n, p)| format!("http://{n}:{p}"))
             .collect();
+        origins.push("http://[::1]".to_string());
         Self {
             port,
             hosts: hosts.into(),
@@ -245,16 +272,27 @@ impl AccessGuard {
             .as_deref()
     }
 
+    fn allows_host(&self, host: &str) -> bool {
+        self.hosts.contains(&host.to_string()) || (self.port == 0 && is_ephemeral_loopback_host(host))
+    }
+
+    fn allows_origin(&self, origin: &str) -> bool {
+        self.origins.contains(&origin.to_string())
+            || (self.port == 0 && is_ephemeral_loopback_origin(origin))
+    }
+
     fn check(&self, method: &Method, headers: &HeaderMap) -> Result<(), Refusal> {
         let host = headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
             .map(str::to_ascii_lowercase);
-        if !host.is_some_and(|h| self.hosts.contains(&h)) {
+        if !host.as_deref().is_some_and(|h| self.allows_host(h)) {
             let port = self.port;
             return Err(Refusal::forbidden(
                 "forbidden_host",
-                format!("this dashboard answers only to 127.0.0.1:{port} and localhost:{port}"),
+                format!(
+                    "this dashboard answers only to 127.0.0.1:{port}, localhost:{port}, and [::1]:{port}"
+                ),
             ));
         }
 
@@ -262,7 +300,7 @@ impl AccessGuard {
             None => None,
             Some(value) => {
                 let origin = value.to_str().map(str::to_ascii_lowercase);
-                if !origin.as_ref().is_ok_and(|o| self.origins.contains(o)) {
+                if !origin.as_deref().is_ok_and(|o| self.allows_origin(o)) {
                     return Err(Refusal::forbidden(
                         "forbidden_origin",
                         "only the dashboard's own page may call this API".to_string(),
@@ -366,6 +404,27 @@ async fn guard_access(State(guard): State<AccessGuard>, request: Request, next: 
 
 pub static SERVING_PORT: AtomicU16 = AtomicU16::new(0);
 
+/// Returns the live TCP port currently bound by the dashboard HTTP server, or `0` if inactive.
+#[must_use]
+pub fn serving_port() -> u16 {
+    SERVING_PORT.load(Ordering::Relaxed)
+}
+
+async fn bind_loopback_listeners(
+    port: u16,
+) -> std::io::Result<(
+    tokio::net::TcpListener,
+    Option<tokio::net::TcpListener>,
+    u16,
+)> {
+    let v4_addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let v4_listener = tokio::net::TcpListener::bind(v4_addr).await?;
+    let actual_port = v4_listener.local_addr()?.port();
+    let v6_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], actual_port));
+    let v6_listener = tokio::net::TcpListener::bind(v6_addr).await.ok();
+    Ok((v4_listener, v6_listener, actual_port))
+}
+
 /// Bind a non-blocking local UDP telemetry receiver (`127.0.0.1:0` or `VESTIGE_TELEMETRY_UDP`)
 /// and write the bound address to the active Strata data directory, `VESTIGE_DATA_DIR/.telemetry.udp`,
 /// and `~/.vestige/store/.telemetry.udp` so `vestige-hook` and `vestige-mcp` subsystems can emit
@@ -466,27 +525,36 @@ pub async fn bind_test_udp_listener(state: AppState) -> SocketAddr {
     local_addr
 }
 
-/// Start the dashboard HTTP server (blocking — use in CLI mode)
+/// Start the dashboard HTTP server (blocking — use in CLI mode).
+/// Binds `TcpListener` FIRST, resolves `actual_port` (supporting `--port 0`),
+/// records `SERVING_PORT`, and launches the browser only AFTER bind succeeds.
 pub async fn start_dashboard(
     storage: Arc<Storage>,
     cognitive: Option<Arc<Mutex<CognitiveEngine>>>,
     port: u16,
     open_browser: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (app, state) = build_router(storage, cognitive, port);
+    let (v4_listener, v6_listener, actual_port) = bind_loopback_listeners(port).await?;
+    let (app, state) = build_router(storage, cognitive, actual_port);
     spawn_telemetry_udp_listener(state);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    info!("Dashboard starting at http://127.0.0.1:{port}");
+    SERVING_PORT.store(actual_port, Ordering::Relaxed);
+    info!("Dashboard starting at http://127.0.0.1:{actual_port}");
     if open_browser {
-        let url = format!("http://127.0.0.1:{port}");
+        let url = format!("http://127.0.0.1:{actual_port}");
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
             let _ = open::that(&url);
         });
     }
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    SERVING_PORT.store(port, Ordering::Relaxed);
-    axum::serve(listener, app).await?;
+    if let Some(v6) = v6_listener {
+        let v6_app = app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(v6, v6_app).await;
+        });
+    }
+    let res = axum::serve(v4_listener, app).await;
+    let _ = SERVING_PORT.compare_exchange(actual_port, 0, Ordering::Relaxed, Ordering::Relaxed);
+    res?;
     Ok(())
 }
 
@@ -495,8 +563,12 @@ pub async fn start_background(
     cognitive: Option<Arc<Mutex<CognitiveEngine>>>,
     port: u16,
 ) -> Result<AppState, Box<dyn std::error::Error>> {
-    let (app, state) = build_router(storage, cognitive, port);
-    start_background_inner(app, state, port).await
+    let (v4_listener, v6_listener, actual_port) = bind_loopback_listeners(port)
+        .await
+        .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+    let (app, state) = build_router(storage, cognitive, actual_port);
+    serve_bound_until_stopped(app, state.clone(), v4_listener, v6_listener, actual_port);
+    Ok(state)
 }
 
 pub async fn start_background_with_event_tx(
@@ -505,18 +577,11 @@ pub async fn start_background_with_event_tx(
     event_tx: tokio::sync::broadcast::Sender<events::VestigeEvent>,
     port: u16,
 ) -> Result<AppState, Box<dyn std::error::Error>> {
-    let (app, state) = build_router_with_event_tx(storage, cognitive, event_tx, port);
-    start_background_inner(app, state, port).await
-}
-
-async fn start_background_inner(
-    app: Router,
-    state: AppState,
-    port: u16,
-) -> Result<AppState, Box<dyn std::error::Error>> {
-    serve_until_stopped(app, state.clone(), port)
+    let (v4_listener, v6_listener, actual_port) = bind_loopback_listeners(port)
         .await
         .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+    let (app, state) = build_router_with_event_tx(storage, cognitive, event_tx, actual_port);
+    serve_bound_until_stopped(app, state.clone(), v4_listener, v6_listener, actual_port);
     Ok(state)
 }
 
@@ -591,9 +656,9 @@ impl DashboardOnDemand {
             return Ok(serving.port);
         }
         let serving = self.start(port, true).await?;
-        let port = serving.port;
+        let actual_port = serving.port;
         *running = Some(serving);
-        Ok(port)
+        Ok(actual_port)
     }
 
     pub async fn lease(&self, port: u16) -> Result<DashboardLease, String> {
@@ -644,13 +709,25 @@ impl DashboardOnDemand {
     }
 
     async fn start(&self, port: u16, pinned: bool) -> Result<Serving, String> {
-        let serving_state = self.telemetry_state.fork_serving_generation();
-        let (app, state) = build_guarded_router(serving_state, AccessGuard::new(port));
-        let closed = serve_until_stopped(app, state.clone(), port)
+        let (v4_listener, v6_listener, actual_port) = bind_loopback_listeners(port)
             .await
-            .map_err(|err| format!("the dashboard could not bind 127.0.0.1:{port}: {err}"))?;
+            .map_err(|err| {
+                warn!(
+                    "Dashboard could not bind to port {port}: {err} (MCP server continues without dashboard)"
+                );
+                format!("the dashboard could not bind 127.0.0.1:{port}: {err}")
+            })?;
+        let serving_state = self.telemetry_state.fork_serving_generation();
+        let (app, state) = build_guarded_router(serving_state, AccessGuard::new(actual_port));
+        let closed = serve_bound_until_stopped(
+            app,
+            state.clone(),
+            v4_listener,
+            v6_listener,
+            actual_port,
+        );
         Ok(Serving {
-            port,
+            port: actual_port,
             state,
             closed,
             pinned,
@@ -701,78 +778,48 @@ impl Drop for DashboardLease {
     }
 }
 
-async fn serve_until_stopped(
+fn serve_bound_until_stopped(
     app: Router,
     state: AppState,
-    port: u16,
-) -> std::io::Result<oneshot::Receiver<()>> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            warn!(
-                "Dashboard could not bind to port {port}: {e} (MCP server continues without dashboard)"
-            );
-            return Err(e);
-        }
-    };
-
-    SERVING_PORT.store(port, Ordering::Relaxed);
-    info!("Dashboard available at http://127.0.0.1:{port} (WebSocket at ws://127.0.0.1:{port}/ws)");
+    v4_listener: tokio::net::TcpListener,
+    v6_listener: Option<tokio::net::TcpListener>,
+    actual_port: u16,
+) -> oneshot::Receiver<()> {
+    SERVING_PORT.store(actual_port, Ordering::Relaxed);
+    info!(
+        "Dashboard available at http://127.0.0.1:{actual_port} (WebSocket at ws://127.0.0.1:{actual_port}/ws)"
+    );
 
     let (closed_tx, closed_rx) = oneshot::channel();
     spawn_telemetry_udp_listener(state.clone());
-    let listener = ClosingListener {
-        inner: Some(listener),
-        closed: Some(closed_tx),
-    };
     tokio::spawn(async move {
-        let stop = state.clone();
-        if let Err(e) = axum::serve(listener, app)
-            .with_graceful_shutdown(async move { stop.stopped().await })
-            .await
-        {
-            warn!("Dashboard server error: {e}");
+        let v4_app = app.clone();
+        let stop_v4 = state.clone();
+        let v4_fut = async {
+            if let Err(e) = axum::serve(v4_listener, v4_app)
+                .with_graceful_shutdown(async move { stop_v4.stopped().await })
+                .await
+            {
+                warn!("Dashboard server error: {e}");
+            }
+        };
+        if let Some(v6_listener) = v6_listener {
+            let stop_v6 = state.clone();
+            let v6_fut = async {
+                if let Err(e) = axum::serve(v6_listener, app)
+                    .with_graceful_shutdown(async move { stop_v6.stopped().await })
+                    .await
+                {
+                    warn!("Dashboard IPv6 server error: {e}");
+                }
+            };
+            tokio::join!(v4_fut, v6_fut);
+        } else {
+            v4_fut.await;
         }
+        let _ = SERVING_PORT.compare_exchange(actual_port, 0, Ordering::Relaxed, Ordering::Relaxed);
         drop(state);
+        let _ = closed_tx.send(());
     });
-    Ok(closed_rx)
-}
-
-struct ClosingListener {
-    inner: Option<tokio::net::TcpListener>,
-    closed: Option<oneshot::Sender<()>>,
-}
-
-impl ClosingListener {
-    fn listener(&mut self) -> &mut tokio::net::TcpListener {
-        self.inner
-            .as_mut()
-            .unwrap_or_else(|| unreachable!("only Drop takes the listener"))
-    }
-}
-
-impl axum::serve::Listener for ClosingListener {
-    type Io = tokio::net::TcpStream;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        axum::serve::Listener::accept(self.listener()).await
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        match &self.inner {
-            Some(listener) => listener.local_addr(),
-            None => Err(std::io::Error::other("the dashboard listener is closed")),
-        }
-    }
-}
-
-impl Drop for ClosingListener {
-    fn drop(&mut self) {
-        drop(self.inner.take());
-        if let Some(closed) = self.closed.take() {
-            let _ = closed.send(());
-        }
-    }
+    closed_rx
 }

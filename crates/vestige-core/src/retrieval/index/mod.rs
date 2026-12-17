@@ -66,6 +66,28 @@ impl Bag {
             self.len[field] += 0.50 * f.w * scale;
         }
     }
+
+    #[inline]
+    pub(in crate::retrieval) fn total_len_q16(&self) -> u64 {
+        let sum = self.len[0] + self.len[1] + self.len[2];
+        if sum <= 0.0 || !sum.is_finite() {
+            0
+        } else {
+            (sum * 65_536.0) as u64
+        }
+    }
+
+    #[inline]
+    pub(in crate::retrieval) fn tf_capped64_q16(&self, id: u32) -> u64 {
+        let sum = self.tf[0].get(&id).copied().unwrap_or(0.0)
+            + self.tf[1].get(&id).copied().unwrap_or(0.0)
+            + self.tf[2].get(&id).copied().unwrap_or(0.0);
+        if sum <= 0.0 || !sum.is_finite() {
+            0
+        } else {
+            (sum.min(64.0) * 65_536.0) as u64
+        }
+    }
 }
 
 pub(in crate::retrieval) struct StandingRule {
@@ -85,6 +107,7 @@ pub(in crate::retrieval) struct StandingRule {
 pub(in crate::retrieval) struct TurnIx {
     pub(in crate::retrieval) session: usize,
     pub(in crate::retrieval) id: String,
+    pub(in crate::retrieval) scope: String,
     pub(in crate::retrieval) field: usize,
     pub(in crate::retrieval) feats: Vec<Feat>,
     pub(in crate::retrieval) blip_feats: Vec<Feat>,
@@ -181,6 +204,24 @@ pub(in crate::retrieval) struct Stats {
     pub(in crate::retrieval) n: f32,
     pub(in crate::retrieval) df: DetHashMap<u32, u32>,
     pub(in crate::retrieval) avg: [f32; 3],
+}
+
+impl Stats {
+    #[inline]
+    pub(in crate::retrieval) fn n_gt_two(&self) -> bool {
+        self.n > 2.0
+    }
+
+    #[inline]
+    pub(in crate::retrieval) fn n_u64_min2(&self) -> u64 {
+        (self.n as u64).max(2)
+    }
+
+    #[inline]
+    pub(in crate::retrieval) fn avgdl_total_q16(&self) -> u64 {
+        let avgdl = self.avg.iter().sum::<f32>().max(1.0);
+        crate::retrieval::rank::context::score_to_q16_u64(avgdl).max(65_536)
+    }
 }
 
 pub(in crate::retrieval) fn stats_of(bags: &[Bag]) -> Stats {
@@ -415,7 +456,8 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         };
         session_ids.push(s.id.clone());
         session_ts.push(ts);
-        session_ep_keys.push(session_episode_key(&s.id, &s.date));
+        let sess_scope = s.scope().unwrap_or("").to_string();
+        session_ep_keys.push(session_episode_key_scoped(&s.id, &s.date, &sess_scope));
         let date_toks = if p.enable_deictic && ts != 0 {
             calendar_tokens(ts)
         } else {
@@ -474,6 +516,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         }
 
         for (ti, t) in s.turns.iter().enumerate() {
+            let turn_scope = t.scope().unwrap_or(sess_scope.as_str()).to_string();
             let (raw_prose_body, blip_opt) = split_blip_caption(&t.content);
             let (prose_body, tool_receipt_opt) = split_tool_call_receipt(raw_prose_body);
             let has_tool_call = tool_receipt_opt.is_some();
@@ -597,7 +640,6 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     let next_call = after.find("[tool_call ").unwrap_or(after.len());
                     let call_seg = &after[..next_call];
                     let call_low = call_seg.to_ascii_lowercase();
-                    // hardcode-scan: closed-class (JSON protocol dry-run/preview and error/rejection status tokens)
                     let is_preview = call_low.contains("\"confirm\": false")
                         || call_low.contains("\"confirm\":false")
                         || call_low.contains("\"dry_run\": true")
@@ -621,7 +663,6 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                         .unwrap_or(after.len());
                     if end > 0 {
                         let fname = after[..end].to_ascii_lowercase();
-                        // hardcode-scan: closed-class (CRUD state-mutating verb prefixes for tool protocols)
                         let is_mut = has_closed_phrase_1(&fname);
                         if is_mut && !is_preview && !is_rejected {
                             tool_has_mutation = true;
@@ -683,7 +724,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     }
                 }
                 let mut seen_rcpt: DetHashSet<u32> = DetHashSet::default();
-                for handle in extract_exact_technical_handles(receipt) {
+                for handle in extract_exact_technical_handles_scoped(receipt, &turn_scope) {
                     let hid = vocab.intern(&handle);
                     if seen_rcpt.insert(hid) {
                         feats.push(Feat {
@@ -724,7 +765,6 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                         s_ents.insert(eid);
                     }
                 }
-                // hardcode-scan: protocol (JSON serialization literals excluded from receipt BM25F).
                 for rw in raw_tokens(receipt).into_iter().filter(|w| {
                     is_content(w)
                         && !matches!(
@@ -904,7 +944,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 s_ents.insert(slot_ent);
                 tech_handles.push(slot_ent);
             }
-            for h_str in extract_exact_technical_handles(prose_body) {
+            for h_str in extract_exact_technical_handles_scoped(prose_body, &turn_scope) {
                 let hid = vocab.intern(&h_str);
                 feats.push(Feat {
                     id: hid,
@@ -932,7 +972,6 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     &raw_refs_idx,
                 );
             // 4-bit ModalityMask (`0x01 = ASSERTED`, `0x02 = NEGATED`, `0x04 = HYPOTHETICAL`, `0x08 = INTERROGATIVE`).
-            // hardcode-scan: closed-class (negation, epistemic/prospective hypothetical modals, interrogative markers)
             let modality_mask: u8 = {
                 let mut mm: u8 = 0;
                 if is_question {
@@ -962,7 +1001,6 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     mm |= 0x02;
                 }
                 let low_body_m = prose_body.to_ascii_lowercase();
-                // hardcode-scan: closed-class (completed past-tense auxiliaries vs prospective markers)
                 let has_past_realis = low_body_m.contains("yesterday")
                     || low_body_m.contains("last ")
                     || low_body_m.contains(" ago")
@@ -1056,7 +1094,6 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     if c_toks.is_empty() {
                         continue;
                     }
-                    // hardcode-scan: closed-class (1SG and 2SG personal pronouns only)
                     let has_1sg_c = c_toks.iter().any(|w| {
                         matches!(
                             w.as_str(),
@@ -1116,7 +1153,6 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             // A short turn with no date, digit, or proper name is a backchannel by shape — EXCEPT concise 1st-person declarative identity/diagnosis/status statements ("I've been diagnosed with asthma.", "I'm pregnant now.", "I am a veteran.").
             let is_1p_state_decl = field == 0 && !is_question && !content.is_empty() && {
                 let pl = prose_body.trim_start().to_ascii_lowercase();
-                // hardcode-scan: closed-class (1st-person copula/perfective disclosure openings vs courtesy backchannels)
                 let opens_1p_state = match_closed_chain_3(&pl);
                 let is_courtesy_short = match_closed_chain_4(&pl);
                 opens_1p_state && !is_courtesy_short && !prose_body.contains('?')
@@ -1146,7 +1182,6 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 }
             }
             // Closed-class 1st-person prose personal state/disclosure detector (zero topic words):
-            // hardcode-scan: closed-class (1st-person pronouns and stative/possessive/experiencer auxiliaries)
             let has_prose_disclosure = field == 0
                 && !is_pure_info_question
                 && !is_backchannel
@@ -1229,6 +1264,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             turns.push(TurnIx {
                 session: si,
                 id,
+                scope: turn_scope,
                 field,
                 feats,
                 blip_feats,
@@ -1354,6 +1390,9 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         let pending = std::mem::take(&mut turns[ti].raw_links);
         let from_id = turns[ti].id.clone();
         for link in pending {
+            if link.kind == "scope" {
+                continue;
+            }
             let Some(&target) = id_at.get(&link.to) else {
                 continue;
             };
@@ -1592,7 +1631,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             let ctx_lo = pos.saturating_sub(2);
             let ctx_hi = (pos + 1).min(members.len().saturating_sub(1));
             for &ctx_ti in &members[ctx_lo..=ctx_hi] {
-                if ctx_ti == turn_idx {
+                if ctx_ti == turn_idx || turns[ctx_ti].is_standing_policy {
                     continue;
                 }
                 for &cid in &turns[ctx_ti].content {
@@ -1691,7 +1730,6 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             }
             let sp_key = tr.speaker.to_ascii_lowercase();
             let toks = raw_tokens(&turn_prose_cache[ti]);
-            // hardcode-scan: closed-class (1SG personal pronouns only)
             let has_1sg = toks.iter().any(|w| {
                 matches!(
                     w.as_str(),
@@ -1839,7 +1877,6 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "am", "avoid", "can't", "cannot", "cant", "don't", "dont", "got", "had", "have", "i'm",
         "i've", "im", "ive", "my", "never", "our", "without",
@@ -1849,22 +1886,18 @@ fn in_closed_set_1(k: impl AsRef<str>) -> bool {
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "add_", "update_", "process_", "create_", "cancel_", "delete_", "remove_", "modify_",
         "edit_", "set_", "change_", "submit_", "place_", "apply_", "issue_", "refund_", "book_",
         "rebook_", "patch_", "post_", "put_", "write_",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &["exchange_"];
     S.iter().any(|p| s.starts_with(p)) || L.iter().any(|p| s.starts_with(p))
 }
 
 #[inline]
 fn match_closed_chain_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["plan to ", "gonna "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "off to go ",
         "thinking about ",
@@ -1878,9 +1911,7 @@ fn match_closed_chain_2(s: &str) -> bool {
 
 #[inline]
 fn match_closed_chain_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["i am ", "i'm ", "i have ", "my "];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "i\u{2019}m ",
         "i've been ",
@@ -1892,9 +1923,7 @@ fn match_closed_chain_3(s: &str) -> bool {
 
 #[inline]
 fn match_closed_chain_4(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["i'm good", "i'm fine", "i'm ok", "i'm done"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "i\u{2019}m good",
         "i am good",

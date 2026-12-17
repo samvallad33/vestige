@@ -142,31 +142,34 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
         }
     }
 
-    // 3. Solve reduced (m-1) x (m-1) SPD Graph Laplacian (gauge-fixing s[0] = 0) via exact Gaussian elimination.
+    // 3. Solve reduced (m-1) x (m-1) SPD Graph Laplacian (gauge-fixing s[0] = 0)
+    // via exact deterministic Q32.32 fixed-point `i128` partial-pivoted Gaussian elimination.
+    const Q32_SHIFT: u32 = 32;
+    const Q16_TO_Q32_SHIFT: u32 = 16;
+    const RIDGE_Q32: i128 = 4_295; // ~1e-6 * 2^32
     let dim = m - 1;
-    let mut a = [[0.0f64; 8]; 8];
-    let mut b = [0.0f64; 8];
+    let mut a = [[0i128; 8]; 8];
+    let mut b = [0i128; 8];
     for r in 0..dim {
         let i = r + 1;
-        let mut diag = 1e-6f64;
-        let mut rhs = 0.0f64;
+        let mut diag = RIDGE_Q32;
+        let mut rhs = 0i128;
         for j in 0..m {
             if j == i {
                 continue;
             }
-            let w = (w_edge[i][j] as f64) / (Q16_U as f64);
-            let y_ji = (y_flow[j][i] as f64) / (Q16_U as f64);
-            diag += w;
-            rhs += w * y_ji;
+            let w_q32 = (w_edge[i][j] as i128) << Q16_TO_Q32_SHIFT;
+            let y_ji_q32 = (y_flow[j][i] as i128) << Q16_TO_Q32_SHIFT;
+            diag += w_q32;
+            rhs += (w_q32 * y_ji_q32) >> Q32_SHIFT;
             if j > 0 {
-                a[r][j - 1] = -w;
+                a[r][j - 1] = -w_q32;
             }
         }
         a[r][r] = diag;
         b[r] = rhs;
     }
 
-    // Deterministic partial-pivoted Gaussian elimination (dim <= 7, ~300 ops).
     for col in 0..dim {
         let mut piv = col;
         for r in (col + 1)..dim {
@@ -179,30 +182,35 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
             b.swap(col, piv);
         }
         let diag = a[col][col];
-        if diag.abs() < 1e-12 {
+        if diag.abs() <= 4 {
             continue;
         }
         for r in (col + 1)..dim {
-            let f = a[r][col] / diag;
+            let f_q32 = (a[r][col] << Q32_SHIFT) / diag;
             for c2 in col..dim {
-                a[r][c2] -= f * a[col][c2];
+                a[r][c2] -= (f_q32 * a[col][c2]) >> Q32_SHIFT;
             }
-            b[r] -= f * b[col];
+            b[r] -= (f_q32 * b[col]) >> Q32_SHIFT;
         }
     }
     let mut s_star = [0i64; 8];
-    let mut sol = [0.0f64; 8];
+    let mut sol_q32 = [0i128; 8];
     for r in (0..dim).rev() {
         let mut sum = b[r];
         for c2 in (r + 1)..dim {
-            sum -= a[r][c2] * sol[c2];
+            sum -= (a[r][c2] * sol_q32[c2]) >> Q32_SHIFT;
         }
-        sol[r] = if a[r][r].abs() > 1e-12 {
-            sum / a[r][r]
+        sol_q32[r] = if a[r][r].abs() > 4 {
+            (sum << Q32_SHIFT) / a[r][r]
         } else {
-            0.0
+            0
         };
-        s_star[r + 1] = (sol[r] * (Q16 as f64)).round() as i64;
+        let half = if sol_q32[r] >= 0 {
+            1i128 << (Q16_TO_Q32_SHIFT - 1)
+        } else {
+            -(1i128 << (Q16_TO_Q32_SHIFT - 1))
+        };
+        s_star[r + 1] = ((sol_q32[r] + half) >> Q16_TO_Q32_SHIFT) as i64;
     }
 
     // 4. Compute Exact Hodge Curl-Ratio gamma_curl = ||Y - delta s*||_W^2 / ||Y||_W^2.

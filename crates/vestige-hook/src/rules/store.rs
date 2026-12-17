@@ -76,7 +76,7 @@ fn holds_vestige_store(dir: &Path) -> bool {
     dir.join("vestige.db").is_file()
         || rules_snapshot_path(dir).is_file()
         || (dir.join("log").is_dir()
-            && ["store.meta", "actor.key", "receipt-signing.key"]
+            && ["store.meta", "actor.key", "receipt-signing.key", "passport.key"]
                 .iter()
                 .any(|name| dir.join(name).is_file()))
 }
@@ -87,7 +87,7 @@ pub fn platform_default_data_dir() -> PathBuf {
     }
     let home = env_non_empty("HOME")
         .or_else(|| env_non_empty("USERPROFILE"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        .map_or_else(|| std::env::temp_dir().join("vestige-home"), PathBuf::from);
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/com.vestige.core")
     } else if cfg!(windows) {
@@ -206,7 +206,8 @@ pub fn upsert_memory_rules(
         compile_memory_to_rules(memory_id, content, node_type, tags, scope, created_at_ms);
     let mut snap = load_snapshot(data_dir);
     let had_prev = snap.rules.iter().any(|r| r.source_memory_id == memory_id);
-    if !had_prev && compiled.is_empty() && rules_snapshot_path(data_dir).exists() {
+    // Never mutate or create compiled_rules.json when casual prose compiles to 0 rules!
+    if !had_prev && compiled.is_empty() {
         return Ok(compiled);
     }
     snap.rules.retain(|r| r.source_memory_id != memory_id);
@@ -249,20 +250,19 @@ fn find_subcommand_after<'a>(
     bin: &str,
     arg_flags: &[&str],
 ) -> Option<(&'a str, Option<&'a str>)> {
-    tokens.iter().enumerate().find_map(|(idx, tok)| {
-        if base_name(tok) != bin {
-            return None;
+    let head = tokens.first()?;
+    if base_name(head) != bin {
+        return None;
+    }
+    let mut iter = tokens.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg_flags.contains(&arg.as_str()) {
+            let _ = iter.next();
+        } else if !arg.starts_with('-') {
+            return Some((arg.as_str(), iter.next().map(String::as_str)));
         }
-        let mut iter = tokens.iter().skip(idx + 1);
-        while let Some(arg) = iter.next() {
-            if arg_flags.contains(&arg.as_str()) {
-                let _ = iter.next();
-            } else if !arg.starts_with('-') {
-                return Some((arg.as_str(), iter.next().map(String::as_str)));
-            }
-        }
-        None
-    })
+    }
+    None
 }
 
 pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSurface, String)> {

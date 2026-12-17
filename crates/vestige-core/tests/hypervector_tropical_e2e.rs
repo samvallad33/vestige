@@ -46,7 +46,7 @@ fn sequitur_compresses_repetitive_traces_and_ctw_flags_obfuscated_entropy() {
         trace.extend_from_slice(&pattern);
     }
     let grammar = SequiturGrammar::induce(&trace);
-    assert!(!grammar.rules.is_empty());
+    assert_ne!(grammar.rules.len(), 0);
     assert!(grammar.root.len() < trace.len());
     assert_eq!(grammar.expand(), trace);
 

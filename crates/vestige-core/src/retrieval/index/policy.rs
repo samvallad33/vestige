@@ -23,7 +23,6 @@ fn is_inflected_past_ed(word: &str) -> bool {
     // `dis-`, `over-`, `out-`) before measuring the stem vowel/R1 structure.
     // E.g. `"embed"` -> prefix `"em"` + root `"b"` (no vowel in root -> base verb, NOT past!).
     // E.g. `"pushed"` -> no prefix, stem `"push"` has vowel `'u'` followed by coda `"sh"` -> past!
-    // hardcode-scan: closed-class (derivational verbal prefixes)
     const VERBAL_PREFIXES: &[&str] = &[
         "over", "pre", "pro", "mis", "dis", "out", "sub", "suc", "em", "en", "im", "in", "re",
         "un", "de", "ex",
@@ -64,7 +63,6 @@ fn is_inflected_past_ed(word: &str) -> bool {
 
 /// Closed-class prepositions/particles that license phrasal-verb standing imperatives
 /// (e.g. `"Never push to main"`, `"Always log in via SSO"`, `"Do not write into /etc"`).
-// hardcode-scan: closed-class (phrasal verb particles and prepositions)
 const PHRASAL_COMPLEMENT_PREPS: &[&str] = &[
     "to", "into", "onto", "from", "on", "in", "at", "by", "for", "with", "without", "via", "over",
     "under", "through", "up", "down", "out", "off", "back", "away",
@@ -95,7 +93,6 @@ pub fn utterance_is_standing_policy(text: &str) -> bool {
         // Also recognize comma-fronted prepositional conditions ("For API errors, always include...").
         let (lead, after_comma) = trimmed.split_once(',')?;
         let lead_toks = raw_tokens(lead);
-        // hardcode-scan: closed-class (prepositional condition leads)
         const PREP_LEAD: &[&str] = &[
             "for",
             "in",
@@ -105,6 +102,13 @@ pub fn utterance_is_standing_policy(text: &str) -> bool {
             "about",
             "with",
             "under",
+            "when",
+            "whenever",
+            "if",
+            "while",
+            "once",
+            "anytime",
+            "unless",
         ];
         let is_discourse = lead_toks.get(1).is_some_and(|w| {
             matches!(
@@ -121,7 +125,7 @@ pub fn utterance_is_standing_policy(text: &str) -> bool {
                     | "contrast"
             )
         });
-        if (2..=10).contains(&lead_toks.len())
+        if (2..=12).contains(&lead_toks.len())
             && !is_discourse
             && lead_toks
                 .first()
@@ -161,7 +165,6 @@ pub fn utterance_is_standing_policy(text: &str) -> bool {
     (opens_direct_np || opens_phrasal_np) && words.iter().filter(|w| is_content(w)).count() >= 2
 }
 
-// hardcode-scan: closed-class (compound personal preference modal grammar)
 pub(in crate::retrieval) fn has_compound_preference_frame(text: &str) -> bool {
     let prose = text.split("```").next().unwrap_or(text).trim();
     if prose.is_empty() {
@@ -169,7 +172,6 @@ pub(in crate::retrieval) fn has_compound_preference_frame(text: &str) -> bool {
     }
     let lower = prose.to_lowercase();
     // Guard against meta/rule-restatement framing and pasted task/search prompts.
-    // hardcode-scan: closed-class (meta-framing and imperative document-paste leads)
     if lower.starts_with("given that i have to")
         || lower.starts_with("given that i need")
         || lower.starts_with("since i have to")
@@ -186,7 +188,6 @@ pub(in crate::retrieval) fn has_compound_preference_frame(text: &str) -> bool {
     }
     // Exclude closed-class epistemic assistant-inquiry complements ("I'd like to know/explore/learn...")
     // when no explicit durable preference verb is present.
-    // hardcode-scan: closed-class (epistemic inquiry infinitive complements)
     let is_epistemic_like_to = [
         "i'd like to know",
         "i'd like to explore",
@@ -272,7 +273,6 @@ pub(in crate::retrieval) fn has_compound_preference_frame(text: &str) -> bool {
     hit && raw_tokens(prose).iter().filter(|w| is_content(w)).count() >= 3
 }
 
-// hardcode-scan: closed-class (Halakha-ke comparative contrast prepositions)
 pub(in crate::retrieval) fn has_comparative_choice_frame(text: &str) -> bool {
     let prose = text.split("```").next().unwrap_or(text).trim();
     if prose.is_empty() {
@@ -303,7 +303,6 @@ pub(in crate::retrieval) fn has_comparative_choice_frame(text: &str) -> bool {
 }
 
 /// `[W2-028/031]` Closed-class durable user-directive detector (superset of `utterance_is_standing_policy` catching first-person modal/negation constraints mid-utterance such as "I never...", "From now on...").
-// hardcode-scan: closed-class (durable user directive grammar)
 pub(in crate::retrieval) fn is_durable_user_directive(text: &str) -> bool {
     if utterance_is_standing_policy(text) {
         return true;
@@ -347,7 +346,6 @@ pub(in crate::retrieval) fn is_durable_user_directive(text: &str) -> bool {
 
 /// Closed-class English determiners (articles, demonstratives, possessives, quantifiers).
 pub(in crate::retrieval) const DETERMINERS: &[&str] =
-    // hardcode-scan: closed-class (determiners)
     &[
         "a", "an", "the", "this", "that", "these", "those", "my", "your", "our", "their", "its",
         "his", "her", "every", "each", "all", "any", "no", "some",
@@ -378,11 +376,9 @@ pub(in crate::retrieval) fn extract_rule_scope(text: &str) -> (bool, Vec<String>
 pub(in crate::retrieval) fn extract_rule_condition(text: &str) -> Vec<String> {
     let (prose, _) = split_blip_caption(text);
     let clean = prose.split("->").next().unwrap_or(prose);
-    // hardcode-scan: closed-class (subordinating conjunctions)
     const SUBORD: &[&str] = &[
         "when", "whenever", "if", "while", "during", "once", "anytime", "unless", "until",
     ];
-    // hardcode-scan: closed-class (topic prepositions)
     const TOPIC_PREP: &[&str] = &[
         "about",
         "regarding",
@@ -393,7 +389,6 @@ pub(in crate::retrieval) fn extract_rule_condition(text: &str) -> Vec<String> {
         "concerning",
         "involving",
     ];
-    // hardcode-scan: closed-class (prepositional condition leads)
     const PREP_LEAD: &[&str] = &[
         "for",
         "in",
@@ -404,13 +399,22 @@ pub(in crate::retrieval) fn extract_rule_condition(text: &str) -> Vec<String> {
         "with",
         "under",
     ];
-    // hardcode-scan: closed-class (deontic directive heads)
     const DEONTIC_HEAD: &[&str] = &[
         "always", "never", "please", "avoid", "ensure", "prefer", "must", "should",
     ];
     let mut out = Vec::new();
     for sent in clean.split(['.', '!', ';', '\n']) {
-        let toks = raw_tokens(sent);
+        let sub_clause = match sent.split_once(',') {
+            Some((lead, _))
+                if raw_tokens(lead)
+                    .first()
+                    .is_some_and(|w| SUBORD.contains(&w.as_str())) =>
+            {
+                lead
+            }
+            _ => sent,
+        };
+        let toks = raw_tokens(sub_clause);
         if let Some(sp) = toks.iter().position(|w| SUBORD.contains(&w.as_str())) {
             let cond = &toks[sp + 1..];
             let cond = match cond.iter().position(|w| TOPIC_PREP.contains(&w.as_str())) {

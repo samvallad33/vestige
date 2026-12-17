@@ -104,7 +104,7 @@ pub struct CognitiveSuiteInput {
     pub executed_tests: u32,
     /// Exit code of recent verification tool.
     pub exit_code: i32,
-    /// Captured stdout bytes for entropy / false-green inspection.
+    /// Captured stdout bytes for verification inspection.
     pub stdout: Vec<u8>,
     /// Count of open failure records.
     pub open_failures: usize,
@@ -154,8 +154,15 @@ pub fn evaluate_cognitive_suite(input: &CognitiveSuiteInput) -> CognitiveGoverna
         receipts.push(receipt);
     };
 
-    // V9-01 Protentional Rupture check.
-    let prot = v9_phenomenology::ProtentionalEnvelope::new(input.expected_min_tests, 65_536, 0);
+    // Discount drifted_fences to 0 once a `causal_walk` proof has been established (`FP-60`).
+    let effective_drifted_fences = if input.has_walk_proof {
+        0
+    } else {
+        input.drifted_fences
+    };
+
+    // V9-01 Protentional Rupture check (`FP-59`: no stdout entropy collapse gate; focused `>= 1` test runs allowed).
+    let prot = v9_phenomenology::ProtentionalEnvelope::new(input.expected_min_tests.min(1), 0, 0);
     let prot_out = prot.evaluate(input.exit_code, input.executed_tests, &input.stdout, 1);
     if prot_out.ruptured {
         push_r(seal_cognitive_receipt(
@@ -168,13 +175,14 @@ pub fn evaluate_cognitive_suite(input: &CognitiveSuiteInput) -> CognitiveGoverna
     // V9-02 Equipmental Withdrawal & Breakdown mode.
     let withdrawal_tokens = v9_phenomenology::ZuhandenBreakdownRouter::advisory_token_budget(
         usize::from(prot_out.ruptured),
-        input.drifted_fences,
+        effective_drifted_fences,
         input.open_failures,
     );
 
-    // V9-03 Maximal Grip / V9-04 Affordances.
+    // V9-04 Affordances: gated strictly on drifted fences (`effective_drifted_fences > 0`),
+    // never on historical memory / out-degree count `>= 6` (`FP-60`).
     let aff = v9_phenomenology::AffordanceMask::project(
-        input.target_out_degree >= 6,
+        effective_drifted_fences > 0,
         input.has_walk_proof,
         input.falsified_streak >= 3,
     );
@@ -187,7 +195,7 @@ pub fn evaluate_cognitive_suite(input: &CognitiveSuiteInput) -> CognitiveGoverna
         } else {
             (
                 CognitiveDecision::RequireInspection,
-                input.target_out_degree,
+                effective_drifted_fences,
             )
         };
         push_r(seal_cognitive_receipt(
@@ -197,12 +205,16 @@ pub fn evaluate_cognitive_suite(input: &CognitiveSuiteInput) -> CognitiveGoverna
         ));
     }
 
-    // V11-04 Matzinger Danger Co-Stimulation.
-    let danger = v11_activity::DangerCoStimulator::evaluate(
+    // V11-04 Matzinger Danger Co-Stimulation (`FP-60`: discount `drifted_fences` on walk proof,
+    // never block edits on `open_failures <= 1`, and never flag focused single-test runs as `assertion_drop`).
+    let danger = v11_activity::DangerCoStimulator::evaluate_with_walk_proof(
         true,
+        input.has_walk_proof,
         &v11_activity::DangerSignals {
-            assertion_drop: input.exit_code == 0 && input.expected_min_tests > input.executed_tests,
-            labile_drift_count: input.drifted_fences,
+            assertion_drop: input.exit_code == 0
+                && input.expected_min_tests > 0
+                && input.executed_tests == 0,
+            labile_drift_count: effective_drifted_fences,
             sensitive_path_touched: input.signal2_damage_active,
             unclosed_failure_burst: input.open_failures,
         },
@@ -216,7 +228,8 @@ pub fn evaluate_cognitive_suite(input: &CognitiveSuiteInput) -> CognitiveGoverna
     }
 
     // V13-06 Weick Drop-Tools Reset check.
-    let diff_pressure = input.drifted_fences.saturating_add(input.open_failures);
+    let diff_pressure =
+        effective_drifted_fences.saturating_add(input.open_failures.saturating_sub(1));
     let weick =
         v13_boundaries::WeickDropToolsReset::evaluate(input.falsified_streak, diff_pressure, 0);
     if weick.reset_required {

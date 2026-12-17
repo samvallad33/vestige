@@ -34,7 +34,6 @@ fn is_assertive_edu(tr: &TurnIx) -> bool {
 }
 
 /// Closed-class pronoun-in-answer-slot check (Centering Rule 1 backward slot-hole indicator).
-/// hardcode-scan: closed-class (third-person anaphoric pronouns and demonstratives)
 fn has_anaphoric_slot_pronoun(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     let toks = raw_tokens(&low);
@@ -47,7 +46,6 @@ fn has_anaphoric_slot_pronoun(text: &str) -> bool {
 }
 
 /// Closed-class concrete-object query check (where Backward Slot-Hole Ascent applies).
-/// hardcode-scan: closed-class (object-seeking WH-interrogatives excluding temporal/affective frames)
 fn is_concrete_object_wh(q_text: &str) -> bool {
     let ql = q_text.trim_start().to_ascii_lowercase();
     let starts_obj = ql.starts_with("what did ")
@@ -69,7 +67,6 @@ fn is_concrete_object_wh(q_text: &str) -> bool {
 }
 
 /// Closed-class English Rheme focus-position markers (`"it was X"`, `"because X"`, `" - X"`).
-/// hardcode-scan: closed-class (cleft/copular/causal focus introducers)
 fn has_focus_cleft_frame(text: &str) -> bool {
     let l = text.to_ascii_lowercase();
     [
@@ -85,6 +82,12 @@ fn has_focus_cleft_frame(text: &str) -> bool {
     .any(|p| l.contains(p))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(in crate::retrieval) struct ExactMask<'a>(pub(in crate::retrieval) &'a [u64]);
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::retrieval) struct ExpandedMask<'a>(pub(in crate::retrieval) &'a [u64]);
+
 /// Strictly within `s0 = ix.turns[new_turns[0]].session`, pinpoint the Pragmatic Answerhood winner.
 pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
     ix: &Index,
@@ -92,10 +95,12 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
     eff_it: &QueryIntent,
     query: &str,
     new_turns: &mut Vec<usize>,
-    t_scene: &[f32],
-    t_exact_mask: &[u64],
-    t_mask: &[u64],
+    t_scene: crate::retrieval::rank::context::Q16Scores<'_>,
+    exact_mask: ExactMask<'_>,
+    expanded_mask: ExpandedMask<'_>,
 ) {
+    let t_exact_mask = exact_mask.0;
+    let t_mask = expanded_mask.0;
     if new_turns.len() < 2
         || eff_it.temporal
         || eff_it.sniper_when
@@ -267,7 +272,7 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
     let qud0 = qud_align_q16(pos0);
     let (ig0, rcnt0) = rheme_gain_q16(pos0);
     let ty0 = tycor_rheme_q16(pos0);
-    let sc0 = t_scene.get(t0).copied().unwrap_or(0.0).max(1e-6);
+    let sc0 = t_scene.at_u64(t0).max(1);
     let sp0_matches_q = queried_sp.len() != 1 || tr0.speaker.eq_ignore_ascii_case(&queried_sp[0]);
 
     // Check candidate neighbors within `[-4, +4]` in `s0` that are already inside `new_turns[1..10]`.
@@ -302,7 +307,7 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
         let qudc = qud_align_q16(pos_c);
         let (igc, rcntc) = rheme_gain_q16(pos_c);
         let tyc = tycor_rheme_q16(pos_c);
-        let scc = t_scene.get(tc).copied().unwrap_or(0.0).max(0.0);
+        let scc = t_scene.at_u64(tc);
 
         // Witness 1: Forward QAP/Rheme Descent (+2 or +4 same speaker with intervening partner Q).
         let same_sp = trc.speaker.eq_ignore_ascii_case(&tr0.speaker);
@@ -313,7 +318,7 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
             && qudc >= (Q16 >> 1)
             && qudc > qud0
             && igc >= ig0
-            && scc >= 0.50 * sc0;
+            && scc.saturating_mul(2) >= sc0;
 
         // Witness 2: Forward TyCor Answer-Slot Fulfillment (+2 same speaker where t0 misses LAT and tc fills it).
         let forward_tycor_win = off == 2
@@ -322,7 +327,7 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
             && tyc > 0
             && exc >= ex0
             && rcntc >= 3
-            && scc >= 0.55 * sc0;
+            && (scc as u128) * 100 >= 55 * (sc0 as u128);
 
         // Witness 3: Backward Anaphoric Slot-Hole Ascent (-2 same speaker where t0 has pronoun hole).
         let backward_hole_win = off == -2
@@ -332,7 +337,7 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
             && exc >= ex0
             && !has_anaphoric_slot_pronoun(&trc.body_for_headers)
             && trc.slot_entities_clean > tr0.slot_entities_clean
-            && scc >= 0.60 * sc0;
+            && (scc as u128) * 100 >= 60 * (sc0 as u128);
 
         // Witness 4: AckEcho / Single-Queried-Speaker Role-Lock (±1 where t0 is wrong speaker or echo).
         let t0_is_echo = !is_assertive_edu(tr0) || (rcnt0 <= 1 && !sp0_matches_q && spc_matches_q);
@@ -341,12 +346,12 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
             && !sp0_matches_q
             && spc_matches_q
             && exc >= ex0
-            && scc >= 0.55 * sc0;
+            && (scc as u128) * 100 >= 55 * (sc0 as u128);
         let echo_rescue_win = ((off == -1 || off == 1)
             && t0_is_echo
             && spc_matches_q
             && exc >= ex0
-            && scc >= 0.50 * sc0)
+            && (scc as u128) * 100 >= 50 * (sc0 as u128))
             || speaker_role_lock_win;
 
         // Witness 5: Temporal Anchor Birth-Turn Ascent (-2 or -4 same speaker when t0 lacks a
@@ -358,7 +363,7 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
             && tr0.resolved_timex.is_empty()
             && (trc.has_temporal || !trc.resolved_timex.is_empty())
             && exc.saturating_add(1) >= ex0
-            && scc >= 0.45 * sc0;
+            && (scc as u128) * 100 >= 45 * (sc0 as u128);
 
         if forward_qap_win
             || forward_tycor_win

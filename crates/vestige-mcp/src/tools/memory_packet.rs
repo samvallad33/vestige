@@ -206,7 +206,6 @@ fn normalize_ws_path(raw: &str) -> String {
 }
 
 fn is_generic_path_segment(seg: &str) -> bool {
-    // hardcode-scan: closed-class (OS filesystem path roots)
     matches!(
         seg,
         "users"

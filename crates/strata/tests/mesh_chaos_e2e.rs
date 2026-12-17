@@ -266,7 +266,22 @@ fn adversarial_export_archives_policy_mismatch_and_unpaired_writers_fail_closed(
 
 #[test]
 fn scheduler_demand_over_cost_and_index_lies_detection() {
-    let seg_bytes = b"header...mem-did:key:writerA-001...trailer";
+    let seg_header = strata::SegmentHeader {
+        magic: strata::SEGMENT_MAGIC,
+        version: strata::SEGMENT_VERSION,
+        segment_id: [0x11; 16],
+        prev_segment_hash: strata::GENESIS_PREV_SEGMENT_HASH,
+    };
+    let payload = b"payload carrying mem-did:key:writerA-001 handle".to_vec();
+    let frame = strata::Frame {
+        kind: 32,
+        payload_blake3: strata::payload_blake3(32, &payload),
+        prev_frame_hash: strata::header_hash(&seg_header),
+        payload,
+    };
+    let mut seg_vec = borsh::to_vec(&seg_header).expect("encode header");
+    seg_vec.extend_from_slice(&borsh::to_vec(&frame).expect("encode frame"));
+    let seg_bytes = seg_vec.as_slice();
     assert!(segment_contains(seg_bytes, "mem-did:key:writerA-001"));
     assert!(!segment_contains(seg_bytes, ""));
 

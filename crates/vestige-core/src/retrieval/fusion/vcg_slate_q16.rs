@@ -26,7 +26,6 @@
 use std::collections::BTreeSet;
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
-use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
 use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::{
     DetHashSet, Index, eff_summary_request, is_content, raw_tokens, stem, stem_term,
@@ -45,7 +44,6 @@ const MIN_CLARKE_SWAP_GAIN_Q16: i64 = 14_418;
 /// Closed-class temporal, measure, quantifier, and interrogative framing words excluded from
 /// focal entity restriction so generic time/count words (`month`, `year`, `many`, `total`)
 /// cannot impersonate domain witnesses.
-/// hardcode-scan: closed-class (English measure nouns, calendar units, quantifiers, and auxiliaries).
 fn is_focal_framing_word(w: &str) -> bool {
     matches!(
         w,
@@ -135,7 +133,6 @@ fn is_focal_framing_word(w: &str) -> bool {
 }
 
 /// Closed-class check for 1st-person voice in query or turn text.
-/// hardcode-scan: closed-class (1st-person personal pronouns and contractions).
 fn has_first_person_pronoun(text: &str) -> bool {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '\u{2019}')
         .any(|w| {
@@ -166,7 +163,6 @@ fn has_first_person_pronoun(text: &str) -> bool {
 
 /// Closed-class check for 2nd-person assistant-authored discourse attribution (`"you gave"`,
 /// `"you recommended"`, `"you suggested"`), where gold evidence lives in `field == 1`.
-/// hardcode-scan: closed-class (2nd-person pronoun + speech/delivery verbs).
 fn has_second_person_assistant_cue(q_text: &str) -> bool {
     let ql = q_text.to_ascii_lowercase();
     [
@@ -195,7 +191,6 @@ fn has_second_person_assistant_cue(q_text: &str) -> bool {
 }
 
 /// Closed-class check for multi-session aggregation, counting, collective, or comparative queries.
-/// hardcode-scan: closed-class (quantificational, collective, and multi-episode cues).
 pub(in crate::retrieval) fn is_vcg_slate_eligible_query(
     q_text: &str,
     multi_hop: bool,
@@ -451,8 +446,10 @@ pub(in crate::retrieval) fn apply_vcg_clarke_slate_q16(ctx: &mut RankCtx<'_>) {
 
     let smax = cand_sessions
         .iter()
-        .map(|&si| (ctx.s_score[si] + ctx.bridge_boost[si]).max(0.0))
-        .fold(1e-6f32, f32::max);
+        .map(|&si| ctx.s_total_q16(si))
+        .max()
+        .unwrap_or(1)
+        .max(1);
 
     // Pre-cache taxonomic hyponym membership for rare vocabulary IDs appearing in candidate user turns.
     let mut hyponym_cache: std::collections::BTreeMap<u32, Vec<usize>> =
@@ -487,9 +484,9 @@ pub(in crate::retrieval) fn apply_vcg_clarke_slate_q16(ctx: &mut RankCtx<'_>) {
 
     let mut profiles: Vec<SessionVcgProfile> = Vec::with_capacity(cand_sessions.len());
     for (rank_pos, &si) in cand_sessions.iter().enumerate() {
-        let raw_sc = (ctx.s_score[si] + ctx.bridge_boost[si]).max(0.0);
-        let norm_q16 = (ieee754_bits_to_q16((raw_sc / smax).clamp(0.0, 1.5).to_bits()) as i64)
-            .min(Q16_ONE + (Q16_ONE >> 1));
+        let raw_sc = ctx.s_total_q16(si).max(0);
+        let norm_q16 = (((raw_sc as i128) << 16) / (smax as i128))
+            .clamp(0, (Q16_ONE + (Q16_ONE >> 1)) as i128) as i64;
 
         let mut aspect_gain = vec![0i64; aspects.len()];
         let mut user_instances: BTreeSet<u32> = BTreeSet::new();
@@ -561,7 +558,7 @@ pub(in crate::retrieval) fn apply_vcg_clarke_slate_q16(ctx: &mut RankCtx<'_>) {
             }
 
             if tr.field == 0 {
-                let tsc_q16 = ieee754_bits_to_q16(ctx.t_scene[ti].max(0.0).to_bits()) as i64;
+                let tsc_q16 = ctx.t_scene_q16(ti);
                 let t_val = turn_focal_q16.saturating_add(tsc_q16 >> 4);
                 if best_turn.is_none_or(|(bv, _)| t_val > bv) {
                     best_turn = Some((t_val, ti));
@@ -585,11 +582,14 @@ pub(in crate::retrieval) fn apply_vcg_clarke_slate_q16(ctx: &mut RankCtx<'_>) {
             .saturating_add(rank_prior_q16)
             .saturating_add(voice_adj_q16);
 
-        let floor_mult = if ns > 64 { 0.50 } else { 0.24 };
-        if rank_pos >= 5 && raw_sc < floor_mult * smax && !has_user_1sg_focal {
+        let floor_pct: i128 = if ns > 64 { 50 } else { 24 };
+        if rank_pos >= 5
+            && (raw_sc as i128) * 100 < floor_pct * (smax as i128)
+            && !has_user_1sg_focal
+        {
             continue;
         }
-        if ns > 64 && rank_pos >= 5 && raw_sc < 0.42 * smax {
+        if ns > 64 && rank_pos >= 5 && (raw_sc as i128) * 100 < 42 * (smax as i128) {
             continue;
         }
         profiles.push(SessionVcgProfile {

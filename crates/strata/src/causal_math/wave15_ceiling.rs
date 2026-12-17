@@ -98,13 +98,35 @@ pub enum ReflexPostVerdict {
     OverruledCitationRejected(String),
 }
 
+const fn is_handle_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Token-bounded handle check ensuring `mem-1` never false-matches `mem-10` or `xmem-1`.
+pub fn contains_token_bounded_handle(text: &str, handle: &str) -> bool {
+    if handle.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    for (start, matched) in text.match_indices(handle) {
+        let end = start + matched.len();
+        let left_ok = start == 0 || bytes.get(start - 1).is_none_or(|&b| !is_handle_token_byte(b));
+        let right_ok =
+            end == bytes.len() || bytes.get(end).is_none_or(|&b| !is_handle_token_byte(b));
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn verify_post_generation(
     draft_answer: &str,
     premises_all_covered: bool,
     overruled_ids: &BTreeSet<String>,
 ) -> ReflexPostVerdict {
     for ov in overruled_ids {
-        if draft_answer.contains(ov) {
+        if contains_token_bounded_handle(draft_answer, ov) {
             return ReflexPostVerdict::OverruledCitationRejected(ov.clone());
         }
     }

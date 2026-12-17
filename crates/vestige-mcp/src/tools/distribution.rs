@@ -927,15 +927,45 @@ pub fn run_clean_uninstall(
                 removed.push(".gitattributes vestige-guard entries".into());
             }
         }
-        for hook_name in ["pre-commit", "post-commit", "prepare-commit-msg"] {
-            let hp = r.join(".git").join("hooks").join(hook_name);
+        let hooks_dir = git_stdout(r, &["rev-parse", "--git-path", "hooks"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || r.join(".git").join("hooks"),
+                |p| {
+                    let pb = PathBuf::from(&p);
+                    if pb.is_absolute() { pb } else { r.join(pb) }
+                },
+            );
+        for hook_name in [
+            "pre-commit",
+            "commit-msg",
+            "applypatch-msg",
+            "post-commit",
+            "post-rewrite",
+            "prepare-commit-msg",
+        ] {
+            let hp = hooks_dir.join(hook_name);
+            let backup = hooks_dir.join(format!("{hook_name}.pre-vestige"));
             if let Ok(body) = fs::read_to_string(&hp)
                 && body.to_ascii_lowercase().contains("vestige")
             {
                 if !dry_run {
-                    let _ = fs::remove_file(&hp);
+                    if backup.exists() {
+                        let _ = fs::rename(&backup, &hp);
+                    } else {
+                        let _ = fs::remove_file(&hp);
+                    }
                 }
-                removed.push(format!(".git/hooks/{hook_name}"));
+                if backup.exists() {
+                    removed.push(format!(
+                        "{} (restored {hook_name}.pre-vestige)",
+                        hp.display()
+                    ));
+                } else {
+                    removed.push(hp.display().to_string());
+                }
             }
         }
     }

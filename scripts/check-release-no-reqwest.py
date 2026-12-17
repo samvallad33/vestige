@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_PATH = ROOT / ".github/workflows/release-and-publish.yml"
 
 
 def release_feature_sets(text):
@@ -42,7 +43,7 @@ def release_feature_sets(text):
         features = re.search(r"--features\s+(\S+)", line)
         if features:
             args.extend(["--features", features.group(1).strip("\"'")])
-        target_flag = re.search(r"--target\s+(\S+)", line)
+        target_flag = re.search(r"--target\s+(?:\"?\$\{\{\s*)?([A-Za-z0-9_.-]+)", line)
         label = (target_flag.group(1) if target_flag else
                  "aarch64-linux-android" if "cargo ndk" in line or "linux-android" in line else
                  "vestige-mcp")
@@ -52,7 +53,7 @@ def release_feature_sets(text):
     for label, args in sets:
         unique.setdefault(tuple(args), (label, args))
     if not unique:
-        raise ValueError("no release feature sets found in release.yml")
+        raise ValueError("no release feature sets found in release-and-publish.yml")
     return list(unique.values())
 
 
@@ -76,7 +77,7 @@ def check_feature_set(label, args, run=subprocess.run):
 
 def main():
     try:
-        sets = release_feature_sets((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        sets = release_feature_sets(WORKFLOW_PATH.read_text(encoding="utf-8"))
         results = [check_feature_set(label, args) for label, args in sets]
         return 0 if all(results) else 1
     except (OSError, ValueError) as error:

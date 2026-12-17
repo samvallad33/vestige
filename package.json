@@ -22,9 +22,11 @@
   },
   "scripts": {
     "build:mcp": "cargo build --release --package vestige-mcp",
-    "test": "cargo test --workspace",
-    "lint": "cargo clippy -- -D warnings",
-    "fmt": "cargo fmt"
+    "build:hook": "cargo build --release --package vestige-hook",
+    "test": "cargo nextest run --workspace --all-targets --all-features",
+    "test:clean-room": "node scripts/clean-room-install-e2e.mjs",
+    "lint": "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+    "fmt": "cargo fmt --all -- --check"
   },
   "devDependencies": {
     "typescript": "^5.9.3"

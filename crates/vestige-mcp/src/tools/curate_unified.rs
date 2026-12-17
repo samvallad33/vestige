@@ -34,7 +34,6 @@ pub fn schema() -> Value {
         },
         "required": ["action"]
     });
-    // hardcode-scan: protocol (JSON-RPC / JSON-schema keys)
     if let Some(obj) = schema.as_object_mut() {
         let focus_subschema = json!({
             "type": "object",

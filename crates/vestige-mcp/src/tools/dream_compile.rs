@@ -21,7 +21,8 @@ pub fn schema() -> Value {
         "properties": {
             "scope": {"type": "string", "default": "user", "description": "Namespace to dream over."},
             "memory_count": {"type": "integer", "minimum": 5, "maximum": 500, "default": 50, "description": "Top memories by FSRS retention entering the replay."},
-            "max_prs": {"type": "integer", "minimum": 0, "maximum": 50, "default": 20, "description": "Legacy engine only: review-PR budget, contradictions first. Strata files no PRs. No memory is written autonomously either way."}
+            "max_prs": {"type": "integer", "minimum": 0, "maximum": 50, "default": 20, "description": "Legacy engine only: review-PR budget, contradictions first. Strata files no PRs. No memory is written autonomously either way."},
+            "persist_proposals": {"type": "boolean", "default": false, "description": "When true, persist candidate law proposals to Strata. Defaults to false so dream_compile never silently activates standing rules."}
         }
     })
 }
@@ -31,6 +32,8 @@ struct DreamCompileArgs {
     scope: Option<String>,
     memory_count: Option<usize>,
     max_prs: Option<usize>,
+    #[serde(default)]
+    persist_proposals: bool,
 }
 
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
@@ -38,6 +41,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         serde_json::from_value(args.unwrap_or_else(|| json!({}))).map_err(|e| e.to_string())?;
     let memory_count = parsed.memory_count.unwrap_or(50);
     let max_prs = parsed.max_prs.unwrap_or(20);
+    let persist_proposals = parsed.persist_proposals;
     if !(5..=500).contains(&memory_count) || max_prs > 50 {
         return Err("invalid memory_count (5..=500) or max_prs (0..=50)".into());
     }
@@ -59,7 +63,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         crate::cognitive_kernel::induce_standing_laws(
             storage_for_laws.as_ref(),
             &scope_for_laws,
-            true,
+            persist_proposals,
         )
     })
     .await

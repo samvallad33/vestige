@@ -41,7 +41,6 @@ fn graph() -> &'static TopoGraph {
     G.get_or_init(|| {
         let mut fwd: HashMap<&'static str, Vec<(&'static str, EdgeRel, u16)>> = HashMap::new();
         let mut rev: HashMap<&'static str, Vec<(&'static str, EdgeRel, u16)>> = HashMap::new();
-        let mut token_owners: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
         let mut p17_countries: HashMap<&'static str, Vec<(&'static str, u16)>> = HashMap::new();
         for line in DATA_TSV.lines() {
             let mut it = line.split('\t');
@@ -62,30 +61,6 @@ fn graph() -> &'static TopoGraph {
             }
             fwd.entry(src).or_default().push((dst, rel, w));
             rev.entry(dst).or_default().push((src, rel, w));
-            if src.contains(' ') {
-                for tok in src.split_ascii_whitespace() {
-                    if tok.len() >= 5 && tok.bytes().all(|b| b.is_ascii_alphabetic()) {
-                        let owners = token_owners.entry(tok).or_default();
-                        if owners.len() <= 3 && !owners.contains(&src) {
-                            owners.push(src);
-                        }
-                    }
-                }
-            }
-        }
-        for (tok, owners) in token_owners {
-            if owners.len() <= 2 && !fwd.contains_key(tok) && crate::wordnet::senses(tok).is_empty()
-            {
-                let inherited: Vec<_> = owners
-                    .into_iter()
-                    .filter_map(|owner| fwd.get(owner))
-                    .flatten()
-                    .copied()
-                    .collect();
-                if !inherited.is_empty() {
-                    fwd.insert(tok, inherited);
-                }
-            }
         }
         for list in fwd.values_mut().chain(rev.values_mut()) {
             list.sort_by(|a, b| {
@@ -177,7 +152,8 @@ pub fn is_ambiguous_admin(node: &str) -> bool {
     graph().ambiguous_admin.contains(node)
 }
 
-/// Forward `1..=max_hops` topological containment closure (`entity -> container -> country`).
+/// Forward `1..=max_hops` topological containment closure (`entity -> container -> country`),
+/// strictly excluding `EdgeRel::HasPart` (`P527`) recipe/ingredient composition edges.
 pub fn upward_containers(entity: &str, max_hops: usize) -> Vec<&'static str> {
     thread_local! {
         static CACHE: RefCell<HashMap<(String, usize), Vec<&'static str>>> =
@@ -198,7 +174,11 @@ pub fn upward_containers(entity: &str, max_hops: usize) -> Vec<&'static str> {
                     continue;
                 }
                 if let Some(edges) = g.fwd.get(cur) {
-                    for &(dst, _, _) in edges.iter().take(6) {
+                    for &(dst, _, _) in edges
+                        .iter()
+                        .filter(|&&(_, rel, _)| rel != EdgeRel::HasPart)
+                        .take(6)
+                    {
                         if dst != entity && !visited.contains(&dst) {
                             visited.push(dst);
                             next.push(dst);
@@ -224,9 +204,15 @@ pub fn upward_containers(entity: &str, max_hops: usize) -> Vec<&'static str> {
     visited
 }
 
-/// Inverse 1-hop contained members capped to `max_out` highest-sitelink entries.
+/// Inverse 1-hop contained topological members capped to `max_out` highest-sitelink entries,
+/// strictly excluding `EdgeRel::HasPart` (`P527`) recipe/ingredient composition edges.
 pub fn direct_instances_of(container: &str, max_out: usize) -> Vec<&'static str> {
     graph().rev.get(container).map_or_else(Vec::new, |edges| {
-        edges.iter().take(max_out).map(|&(src, _, _)| src).collect()
+        edges
+            .iter()
+            .filter(|&&(_, rel, _)| rel != EdgeRel::HasPart)
+            .take(max_out)
+            .map(|&(src, _, _)| src)
+            .collect()
     })
 }

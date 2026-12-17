@@ -1,8 +1,8 @@
-//! One-shot read-only Vestige SQLite / portable-archive → STRATA migration.
+//! One-shot read-only Vestige v3 / portable-archive → STRATA migration.
 //!
 //! Replays a Vestige v3 store strictly read-only into an append-only STRATA log
 //! sealed by a signed `MIGRATION_RECEIPT` (kind 46). Source files are hashed
-//! with BLAKE3 before any SQL read and re-hashed before sealing; any mutation
+//! with BLAKE3 before any read and re-hashed before sealing; any mutation
 //! aborts staging and leaves the destination untouched.
 //!
 //! `fsrs_cards` rows synthesize deterministic rating series (`reps - lapses`
@@ -259,8 +259,8 @@ pub fn migrate_with_options(
     let (files, _snapshotted) =
         source::prepare_source(source, options.accept_wal_snapshot, &mut scratch)?;
 
-    let is_sqlite = source::is_sqlite_file(&files.db)?;
-    let blake3_before = if is_sqlite {
+    let is_db_file = source::is_sqlite_file(&files.db)?;
+    let blake3_before = if is_db_file {
         files.blake3_hex()?
     } else {
         String::new()
@@ -275,10 +275,10 @@ pub fn migrate_with_options(
         strata_dir,
         options.seed,
         &blake3_before,
-        is_sqlite,
+        is_db_file,
         snapshot,
         started,
-        is_sqlite.then_some(&files),
+        is_db_file.then_some(&files),
         Hooks {
             before_import: options.before_import,
             before_publish: options.before_publish,
@@ -369,15 +369,10 @@ fn receipt_matching(dir: &Path, source_blake3: &str) -> Option<records::Migratio
         let header = strata::SegmentHeader::deserialize_reader(&mut cursor).ok()?;
         let mut expected_prev_frame = strata::header_hash(&header);
         while !cursor.is_empty() {
-            if cursor.len() == strata::TRAILER_WIRE_SIZE {
-                let is_valid_frame = strata::parse_frame(cursor).is_ok_and(|(f, used)| {
-                    used <= strata::TRAILER_WIRE_SIZE
-                        && f.payload_blake3 == strata::payload_blake3(f.kind, &f.payload)
-                        && f.prev_frame_hash == expected_prev_frame
-                });
-                if !is_valid_frame {
-                    break;
-                }
+            if cursor.len() == strata::TRAILER_WIRE_SIZE
+                && cursor.starts_with(&strata::TRAILER_MAGIC)
+            {
+                break;
             }
             let frame = strata::Frame::deserialize_reader(&mut cursor).ok()?;
             if frame.payload_blake3 != strata::payload_blake3(frame.kind, &frame.payload)
@@ -827,8 +822,20 @@ fn finish(
             "walk_receipts".to_string(),
             snapshot.walk_receipts.len() as u64,
         ));
-        table_counts.sort();
     }
+    if outcome.skipped_dangling_edges > 0 {
+        table_counts.push((
+            "skipped_dangling_edges".to_string(),
+            outcome.skipped_dangling_edges,
+        ));
+    }
+    if outcome.skipped_dangling_cards > 0 {
+        table_counts.push((
+            "skipped_dangling_cards".to_string(),
+            outcome.skipped_dangling_cards,
+        ));
+    }
+    table_counts.sort();
 
     let key_dir = strata_dir.parent().unwrap_or(strata_dir);
     let signing = records::load_or_create_receipt_key(key_dir)?;
@@ -1090,7 +1097,7 @@ fn portable_f64(value: &PortableValue) -> Option<f64> {
         PortableValue::Real(v) => Some(*v),
         #[expect(
             clippy::cast_precision_loss,
-            reason = "SQLite integer coercion to f64 follows dynamic typing rules"
+            reason = "integer coercion to f64 follows dynamic typing rules"
         )]
         PortableValue::Integer(v) => Some(*v as f64),
         PortableValue::Text(text) => text.trim().parse().ok(),

@@ -723,6 +723,7 @@ struct Input {
     tool_input: Value,
     tool_response: Value,
     tool_calls: Value,
+    #[expect(dead_code, reason = "deserialized from IDE hook JSON payload")]
     from_model: String,
     to_model: String,
     worktree_path: String,

@@ -2,10 +2,11 @@
 # =============================================================================
 # Vestige Rust 1.100.1 / 2024 Edition Iron Wall Quality Gate (Local & CI)
 # =============================================================================
-# Runs the Section 13 quality stack before any release tag or merge.
+# Runs the 10-Gate Referee-Lock quality stack before any release tag or merge.
 # Pass `--strict` (or set QUALITY_GATE_STRICT_TOOLS=1) to fail if optional
 # supply-chain binaries (`cargo-machete`, `cargo-audit`, `cargo-deny`) are missing.
 
+unset BASH_ENV
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -42,44 +43,42 @@ run_optional_cargo_tool() {
   fi
 }
 
-echo "==> 1/9 Toolchain check"
+echo "==> 1/9 Toolchain & Formatting check"
 rustc --version
-
-echo "==> 2/9 Formatting check"
 cargo fmt --all -- --check
 
-echo "==> 3/9 Hardcode & lexical-hygiene scan"
-./scripts/hardcode_scan.sh
+echo "==> 2/9 Gate 1 (vestige-ast-audit) & Gate 2 (vestige-wiring-audit)"
+cargo run --locked -p vestige-ast-audit -- --workspace-root .
+cargo run --locked -p vestige-wiring-audit -- --workspace-root .
 
-echo "==> 4/9 Clippy Iron Wall (4-crate workspace, -D warnings)"
-cargo clippy --workspace --lib --bins --locked -- -D warnings
-cargo clippy -p strata --all-features --lib --bins --locked -- -D warnings
-cargo clippy -p vestige-mcp --features migrate-to-strata,connectors,cloud-sync,legacy-sqlite --lib --bins --locked -- -D warnings
+echo "==> 3/9 Private-cloud & zero-reqwest release guards"
+bash ./scripts/check-no-private-cloud.sh
+bash ./scripts/check-release-no-reqwest.sh
+
+echo "==> 4/9 Clippy Iron Wall (all workspace targets & features, -D warnings)"
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 echo "==> 5/9 Feature-matrix orphan check (--no-default-features)"
 cargo check -p vestige-core --no-default-features --locked
 cargo check -p vestige-mcp --no-default-features --locked
 cargo check -p strata --no-default-features --locked
 
-echo "==> 6/9 Isolated unit & integration tests (4-crate workspace)"
+echo "==> 6/9 Dynamic workspace test execution (Gates 3-10)"
 if cargo nextest --version >/dev/null 2>&1; then
-  cargo nextest run --workspace --all-features --locked
+  cargo nextest run --profile ci --workspace --all-targets --all-features
+  python3 ./scripts/check-nextest-junit.py target/nextest/ci/junit.xml
 else
   echo "INFO: cargo-nextest not installed; falling back to cargo test (install: cargo install cargo-nextest --locked)"
-  cargo test -p vestige-hook --locked
-  cargo test -p strata --all-features --locked
-  cargo test -p vestige-core --lib --locked
-  cargo test -p vestige-mcp --lib --locked
-  cargo test -p vestige-mcp --features migrate-to-strata --test upgrade --locked
+  cargo test --workspace --all-targets --all-features
 fi
 
-echo "==> 6b/9 Full-Workspace Nervous System Wiring & Liveness Gate"
-bash ./scripts/verify-full-wiring.sh
+echo "==> 7/9 Pure-Rust Clean-Room Install / Hook / MCP E2E"
+cargo build -p vestige-hook --bin vestige-hook
+cargo build -p vestige-mcp --bin vestige --bin vestige-mcp
+node ./scripts/clean-room-install-e2e.mjs --bin-dir "$ROOT_DIR/target/debug"
 
-echo "==> 7/9 Doctests"
+echo "==> 8/9 Doctests & Documentation build (-D warnings)"
 cargo test --workspace --doc --locked
-
-echo "==> 8/9 Documentation build (-D warnings)"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 echo "==> 9/9 Dependency & supply-chain audits"

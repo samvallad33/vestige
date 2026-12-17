@@ -1,12 +1,11 @@
 //! Unlock 3 + Mission 4A: Structured `[tool_call ...]` Receipt Outcome & Polarity Priority.
 
-use crate::retrieval::index::normalize::{digit_token_set, extract_exact_technical_handles};
+use crate::retrieval::index::normalize::{digit_token_set, extract_exact_technical_handles_scoped};
 use crate::retrieval::query::tokens::is_content;
 use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::*;
 
 /// Closed-class confirmation/politeness boilerplate excluded from IDF prose weighting.
-/// hardcode-scan: closed-class (confirmation, politeness, and conversational discourse wrappers).
 fn is_confirm_scaffold(w: &str) -> bool {
     matches!(
         w,
@@ -110,7 +109,6 @@ enum DialogState {
 }
 
 /// Closed-class pragmatic classification of the closing user turn in a tool-use session.
-/// hardcode-scan: closed-class (confirmation, negation, and directive speech-act frames).
 fn classify_dialog_state(q_text: &str) -> DialogState {
     let ql = q_text.to_ascii_lowercase();
     let is_attr_preservation = [
@@ -152,14 +150,12 @@ fn classify_dialog_state(q_text: &str) -> DialogState {
 }
 
 /// Closed-class prose indicator that an assistant turn confirmed zero state changes.
-/// hardcode-scan: closed-class (negated change-of-state confirmation phrases).
 fn prose_confirms_no_change(prose: &str) -> bool {
     let low = prose.to_ascii_lowercase();
     has_closed_phrase_4(&low)
 }
 
 /// Closed-class prose indicator that an assistant turn already completed a state mutation.
-/// hardcode-scan: closed-class (completed-action discourse openings).
 fn prose_reports_completed_action(prose: &str) -> bool {
     let low = prose.trim_start().to_ascii_lowercase();
     low.starts_with("done")
@@ -218,7 +214,7 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
 
     // Collect query technical handles (`ORD-6014`, `BK-1000`, `UA100`) and numeric tokens (`249`, `52`).
     let mut q_handle_ids: Vec<u32> = Vec::new();
-    for h in extract_exact_technical_handles(&ctx.q.text) {
+    for h in extract_exact_technical_handles_scoped(&ctx.q.text, ctx.q.scope()) {
         if let Some(id) = ctx.ix.vocab.get(&h)
             && !q_handle_ids.contains(&id)
         {
@@ -342,6 +338,39 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
         (sum, cov, sh, sd)
     };
 
+    // Guard against zero-overlap tool hijacking in mixed corpora: on a neutral non-anaphoric
+    // query with selective content terms, do not force unrelated `[tool_call]` sessions/turns
+    // ahead of matching episodic memories unless at least one tool session/turn matches query evidence.
+    if dialog_state == DialogState::Neutral && !q_idf_terms.is_empty() {
+        let mut best_tool_idf = 0.0f32;
+        let mut any_strong_tool_cue = false;
+        for (ti, tr) in ctx.ix.turns.iter().enumerate().filter(|(_, tr)| tr.has_tool_call) {
+            let t_idf = idf_overlap(tr).0.max(session_non_scaffold_overlap(tr.session).0);
+            if t_idf > best_tool_idf {
+                best_tool_idf = t_idf;
+            }
+            if count_hits(tr, &q_handle_ids) > 0
+                || count_hits(tr, &q_digit_ids) > 0
+                || score_tool_name_alignment(&tr.tool_names, &q_toks, &q_stems) > 0.0
+                || (ctx.t_exact_mask[ti] & ctx.grounded_group_mask).count_ones() >= 2
+            {
+                any_strong_tool_cue = true;
+            }
+        }
+        let best_nontool_idf = ctx
+            .final_turn_indices
+            .iter()
+            .take(5)
+            .filter(|&&ti| !ctx.ix.turns[ti].has_tool_call)
+            .map(|&ti| idf_overlap(&ctx.ix.turns[ti]).0)
+            .fold(0.0f32, f32::max);
+        if !any_strong_tool_cue
+            && (best_tool_idf <= 0.0 || best_nontool_idf > best_tool_idf * 1.35)
+        {
+            return;
+        }
+    }
+
     // Rare handle IDs (`df <= 5`) strongly pinpoint the exact episode/order.
     let rare_handle_ids: Vec<u32> = q_handle_ids
         .iter()
@@ -371,7 +400,6 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
             let ltr = &ctx.ix.turns[last_ti];
             let llow = ltr.body_for_headers.to_ascii_lowercase();
             sess_open_exchange[si] = ltr.field == 1;
-            // hardcode-scan: closed-class (conversational closing / task completion markers)
             sess_frontier_done[si] = llow.contains("[task_done]")
                 || llow.contains("you're all set")
                 || llow.contains("you\u{2019}re all set")
@@ -404,7 +432,6 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
         || ql_full.contains("rejected")
         || ql_full.contains("not eligible");
     // Extract closed-class boolean polarity expectations from query tokens (`off`/`disabled`/`false` vs `on`/`enabled`/`true`).
-    // hardcode-scan: closed-class (boolean polarity particles only)
     let mut q_bool_targets: Vec<(u32, bool)> = Vec::new();
     {
         let q_raw = raw_tokens(&ql_full);
@@ -751,9 +778,7 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["as-is", "as is", "no extra"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "unchanged",
         "not adding",
@@ -775,7 +800,6 @@ fn has_closed_phrase_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "please go ahead",
         "go ahead and",
@@ -793,9 +817,7 @@ fn has_closed_phrase_2(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["updated ", "still on", "canceled"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "processed",
         "full refund",
@@ -813,9 +835,7 @@ fn has_closed_phrase_3(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_4(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["only ran"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "made no changes",
         "without adding",

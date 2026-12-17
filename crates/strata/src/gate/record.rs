@@ -6,7 +6,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 /// Record kind codes as they appear on the wire (the `kind` byte of a frame
 /// and the first byte of every `GAP`-adjacent dispatch).
 ///
-/// 1..=7 by design: 0 stays reserved as "unknown".
+/// 1..=8 by design: 0 stays reserved as "unknown".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecordKind {
     Propose,
@@ -16,6 +16,7 @@ pub enum RecordKind {
     LessonAlarm,
     Canary,
     Alert,
+    AlertAck,
 }
 
 impl RecordKind {
@@ -28,6 +29,7 @@ impl RecordKind {
             RecordKind::LessonAlarm => 5,
             RecordKind::Canary => 6,
             RecordKind::Alert => 7,
+            RecordKind::AlertAck => 8,
         }
     }
 
@@ -40,6 +42,7 @@ impl RecordKind {
             5 => Some(RecordKind::LessonAlarm),
             6 => Some(RecordKind::Canary),
             7 => Some(RecordKind::Alert),
+            8 => Some(RecordKind::AlertAck),
             _ => None,
         }
     }
@@ -110,7 +113,7 @@ pub struct LessonAlarmRecord {
 }
 
 /// `CANARY` — a planted canary id. Any later record referencing the id trips
-/// an `ALERT` and auto-holds descendants.
+/// an `ALERT` and auto-holds causal descendants.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct CanaryRecord {
     pub canary_id: u64,
@@ -121,6 +124,15 @@ pub struct CanaryRecord {
 pub struct AlertRecord {
     pub canary_id: u64,
     pub reader_seq: u64,
+}
+
+/// `ALERT_ACK` — explicit operator acknowledgement clearing canary alerts up to `up_to_seq`.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct AlertAckRecord {
+    /// Specific canary id to clear, or `None` to clear all active alerts up to `up_to_seq`.
+    pub canary_id: Option<u64>,
+    /// Inclusive gate sequence ceiling for cleared `ALERT` records.
+    pub up_to_seq: u64,
 }
 
 /// `GAP.duty` — which structural duty was violated.
@@ -233,6 +245,12 @@ impl GateEvent {
 
     pub fn alert(&self) -> Option<AlertRecord> {
         (self.kind == RecordKind::Alert)
+            .then(|| self.decode().ok())
+            .flatten()
+    }
+
+    pub fn alert_ack(&self) -> Option<AlertAckRecord> {
+        (self.kind == RecordKind::AlertAck)
             .then(|| self.decode().ok())
             .flatten()
     }

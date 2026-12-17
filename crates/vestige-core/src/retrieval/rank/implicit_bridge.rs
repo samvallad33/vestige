@@ -17,9 +17,7 @@ use crate::retrieval::seating::c2::common::eff_summary_request;
 use crate::retrieval::*;
 
 /// Closed-class conversational advice/request/temporal wrapper words stripped before FST concept expansion and non-scaffold match counting.
-/// hardcode-scan: closed-class (wh-words, modals, auxiliaries, light verbs, temporal units, discourse request wrappers).
 fn is_wrapper_or_scaffold(w: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "actually", "advice", "ago", "also", "always", "am", "another", "any", "anyone",
         "anything", "are", "ask", "asked", "asking", "aware", "back", "be", "been", "before",
@@ -41,7 +39,6 @@ fn is_wrapper_or_scaffold(w: &str) -> bool {
         "ways", "week", "weekend", "weeks", "went", "were", "what", "when", "where", "which",
         "who", "whom", "whose", "why", "will", "worth", "would", "year", "years",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &[
         "available",
         "considerations",
@@ -75,7 +72,6 @@ fn is_wrapper_or_scaffold(w: &str) -> bool {
 }
 
 /// Closed-class check for present-tense advice/safety/recommendation/decision query frames (excluding explicit past-memory recall phrasing like "did I / did you / when did").
-/// hardcode-scan: closed-class (interrogative/modal advice frames and past-recall guards).
 fn is_implicit_advice_frame(q_text: &str) -> bool {
     let ql = q_text.trim().to_ascii_lowercase();
     if has_closed_phrase_1(&ql) {
@@ -137,7 +133,6 @@ fn is_implicit_advice_frame(q_text: &str) -> bool {
 }
 
 /// Closed-class check for direct 1st-person personal-profile recall queries (e.g.
-/// hardcode-scan: closed-class (1st-person interrogative memory-recall frames).
 fn is_personal_profile_recall_query(q_text: &str) -> bool {
     let ql = q_text.to_ascii_lowercase();
     let explicit_told_you = ql.contains("did i tell")
@@ -195,14 +190,12 @@ fn is_personal_profile_recall_query(q_text: &str) -> bool {
 }
 
 /// Closed-class explicit assistant memory-acknowledgment phrase check.
-/// hardcode-scan: closed-class (memory-commit acknowledgment markers).
 fn is_explicit_memory_ack(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     has_closed_phrase_3(&low) || (low.contains("keep ") && low.contains(" in mind"))
 }
 
 /// Closed-class check for user imperative task prompts, discourse reactions/closings, or request/gratitude wrappers that must never be treated as personal-state disclosures.
-/// hardcode-scan: closed-class (imperative task verbs, interjections, request framing, and gratitude/closure markers).
 fn is_request_or_gratitude_wrapper(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     if let Some(first) = raw_tokens(&low).first()
@@ -214,7 +207,6 @@ fn is_request_or_gratitude_wrapper(text: &str) -> bool {
 }
 
 /// Closed-class check for assistant task-output, apology, or farewell-closing replies that confirm the preceding user turn was a task/reaction rather than a personal disclosure.
-/// hardcode-scan: closed-class (assistant closing/apology/task-output discourse markers).
 fn is_assistant_task_or_closing_reply(text: &str) -> bool {
     let low = text.trim_start().to_ascii_lowercase();
     if low.starts_with("here is ")
@@ -229,7 +221,6 @@ fn is_assistant_task_or_closing_reply(text: &str) -> bool {
 }
 
 /// True when a dialogue turn is a zero-substance greeting, farewell, or filler (e.g., "Hey Melanie! Just wanted to say hi!", "You're welcome!").
-/// hardcode-scan: closed-class (greetings, farewells, and courtesy fillers).
 fn is_zero_substance_greeting(tr: &TurnIx) -> bool {
     if tr.is_backchannel {
         return true;
@@ -251,7 +242,6 @@ fn is_zero_substance_greeting(tr: &TurnIx) -> bool {
     toks.len() <= 10 && non_scaf == 0
 }
 
-/// hardcode-scan: closed-class (greetings, farewells, and courtesy/ack leads).
 fn has_closed_class_greeting_or_ack_lead(low: &str) -> bool {
     let trimmed = low.trim_start();
     [
@@ -261,7 +251,6 @@ fn has_closed_class_greeting_or_ack_lead(low: &str) -> bool {
     .any(|p| trimmed.starts_with(p))
 }
 
-/// hardcode-scan: closed-class (greetings, farewells, and courtesy fillers).
 fn is_zero_substance_greeting_with_hits(tr: &TurnIx, dh: u32, fh: u32) -> bool {
     if is_zero_substance_greeting(tr) {
         return true;
@@ -278,20 +267,16 @@ fn is_zero_substance_greeting_with_hits(tr: &TurnIx, dh: u32, fh: u32) -> bool {
 }
 
 /// Closed-class check for calendar weekday/month names excluded from co-hyponym sibling expansion so temporal words do not cross-match adjacent days or months.
-/// hardcode-scan: closed-class (calendar weekdays and months only).
 fn is_calendar_word(w: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "april", "august", "december", "february", "friday", "january", "july", "june", "march",
         "may", "monday", "november", "october", "saturday", "sunday", "thursday", "tuesday",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["september", "wednesday"];
     S.binary_search(&w).is_ok() || L.binary_search(&w).is_ok()
 }
 
 /// Closed-class 1st-person preference, habit, affinity, or standing-goal stance detector used alongside `TurnIx::is_habitual` and `TurnIx::is_personal_constraint` to anchor B4 WordNet co-hyponym / LCS sibling resonance to the queried speaker's traits.
-/// hardcode-scan: closed-class (1st-person preference, affinity, habit, and goal stance frames).
 fn is_speaker_preference_or_habit_turn(tr: &TurnIx) -> bool {
     if tr.is_habitual || tr.is_personal_constraint {
         return true;
@@ -791,7 +776,6 @@ fn find_sparse_personal_disclosure_pairs(ix: &Index) -> Vec<(usize, usize, bool)
         }
         let u_toks = raw_tokens(ut);
         // Require a 1st-person subject in the opening clause (first 7 tokens) so quoted or embedded pronouns inside creative-writing prompts are excluded.
-        // hardcode-scan: closed-class (1st-person personal pronouns and contractions)
         let has_leading_1sg = u_toks.iter().take(7).any(|w| {
             matches!(
                 w.as_str(),
@@ -1761,7 +1745,6 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
     );
 
     // Closed-class helper: detects anaphoric assistant epistemic validation openings pointing directly back to the immediately preceding user turn (`ti`) as a core disclosure/constraint.
-    // hardcode-scan: closed-class (demonstrative evaluative/acknowledgement discourse openers).
     let is_anaphoric_asst_validation = |text: &str| -> bool {
         let head_len = text
             .char_indices()
@@ -1900,7 +1883,6 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             (0.0, 0.0, 0, 0, 0.0, 0.0, false)
         };
 
-        // hardcode-scan: closed-class (1st-person personal pronouns and contractions)
         let has_leading_1sg = toks.iter().take(8).any(|w| {
             matches!(
                 w.as_str(),
@@ -1926,7 +1908,6 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
                 )
             });
         // RST Nucleus-Satellite Salience (Louis et al. SIGDIAL 2010): closed-class prioritization, main-point, and lesson emphasis frames mark the rhetorical nucleus of a user assertion.
-        // hardcode-scan: closed-class (RST nucleus emphasis and prioritization markers)
         let has_rst_nucleus = has_closed_phrase_9(&low);
         if !tr.is_personal_constraint
             && !tr.has_prose_disclosure
@@ -1947,7 +1928,6 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             );
         let trop_bonus = ((trop_q16 as f32) / 65_536.0).min(4.0) * 1.05
             + ((gloss_q16 as f32) / 65_536.0).min(3.0) * 0.85;
-        // hardcode-scan: closed-class (1st-person deontic, habit, and constraint stance modals/verbs)
         let has_stance =
             tr.is_personal_constraint || tr.has_prose_disclosure || has_closed_phrase_10(&low);
         let in_top3_sess = s_rank.is_some_and(|r| r < 3);
@@ -2171,7 +2151,6 @@ pub(in crate::retrieval) fn apply_unified_implicit_bridge(ctx: &mut RankCtx<'_>)
 
 #[inline]
 fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "a", "an", "he", "how", "i", "it", "she", "the", "they", "we", "what", "when", "where",
         "which", "who", "why", "you",
@@ -2181,7 +2160,6 @@ fn in_closed_set_1(k: impl AsRef<str>) -> bool {
 
 #[inline]
 fn in_closed_set_2(k: impl AsRef<str>) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const S: &[&str] = &[
         "add", "ah", "alright", "awesome", "compose", "continue", "convert", "cool", "create",
         "describe", "draft", "edit", "explain", "fix", "format", "generate", "give", "great",
@@ -2189,19 +2167,16 @@ fn in_closed_set_2(k: impl AsRef<str>) -> bool {
         "please", "provide", "remove", "rewrite", "show", "sure", "well", "wow", "write", "yeah",
         "yep", "yes", "yum",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical tokens)
     const L: &[&str] = &["interesting", "summarize", "translate"];
     S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
 }
 
 #[inline]
 fn has_closed_phrase_1(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "did i", "did you", "did we", "was i", "were we", "told you", "earlier", "when did",
         "who did", "how many", "what did",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "have i ever",
         "have i told",
@@ -2217,9 +2192,7 @@ fn has_closed_phrase_1(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_2(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["when did", "how many", "how much", "after ", "updated"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "before i ",
         "before we ",
@@ -2232,7 +2205,6 @@ fn has_closed_phrase_2(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_3(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "i'll remember",
         "will remember",
@@ -2258,12 +2230,10 @@ fn has_closed_phrase_3(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_4(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "suggest", "tips", "advice", "can you", "help me", "tell me", "thanks", "thx", "got it",
         "i agree", "i'm glad", "i mean ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "recommend",
         "looking for ",
@@ -2327,9 +2297,7 @@ fn has_closed_phrase_4(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_5(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["as an ai", "```"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         " here is ",
         " here are ",
@@ -2367,9 +2335,7 @@ fn has_closed_phrase_5(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_6(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &["say hi"];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "just wanted to say hi",
         "wanted to say hi",
@@ -2390,11 +2356,9 @@ fn has_closed_phrase_6(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_7(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "i love ", "i enjoy ", "i'm keen", "my dream", "my goal", "i'd love", "i avoid ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "i'm a fan",
         "i am a fan",
@@ -2415,12 +2379,10 @@ fn has_closed_phrase_7(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_8(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "did i", "did you", "did we", "was i", "were we", "told you", "earlier", "when did",
         "who did", "how many", "what did",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "have i ever",
         "have i told",
@@ -2436,7 +2398,6 @@ fn has_closed_phrase_8(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_9(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "top priority",
         "number one",
@@ -2456,13 +2417,11 @@ fn has_closed_phrase_9(s: &str) -> bool {
 
 #[inline]
 fn has_closed_phrase_10(s: &str) -> bool {
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const S: &[&str] = &[
         "prefer", "usually", "always", "never", "avoid", "without", "hard to", "struggle",
         "worried", "learned", "focus on", "not work", "cannot", "can't", "nervous", "stressed",
         "as a ",
     ];
-    // hardcode-scan: closed-class (closed-class grammatical/discourse cues)
     const L: &[&str] = &[
         "struggling",
         "takes a hit",
@@ -2483,12 +2442,10 @@ fn has_closed_phrase_10(s: &str) -> bool {
 
 #[inline]
 fn has_advice_mood_cue(s: &str) -> bool {
-    // hardcode-scan: closed-class (modal/interrogative advice and volitional cues)
     const S: &[&str] = &[
         "suggest", "advice", "tips", "should i", "can i ", "can you ", "could i ", "is it ok",
         "worth ", "how do i", "help me ", "want to ", "plan my ", "for my ", "with my ",
     ];
-    // hardcode-scan: closed-class (modal/interrogative advice and volitional cues)
     const L: &[&str] = &[
         "recommend",
         "suggestion",
@@ -2559,7 +2516,6 @@ fn has_advice_mood_cue(s: &str) -> bool {
 
 #[inline]
 fn has_anaphoric_validation_cue(s: &str) -> bool {
-    // hardcode-scan: closed-class (anaphoric epistemic validation openings)
     const L: &[&str] = &[
         "that's a ",
         "that\u{2019}s a ",

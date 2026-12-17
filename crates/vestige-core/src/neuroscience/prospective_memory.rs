@@ -995,7 +995,6 @@ impl IntentionParser {
             let unit_tail = raw_unit.trim_start();
             let whitespace = raw_unit.len() - unit_tail.len();
 
-            // hardcode-scan: closed-class (relative time unit words)
             let matched_unit = [
                 ("minutes", 1_i64),
                 ("minute", 1),

@@ -56,7 +56,6 @@ pub fn page_cusum_onset_mle_q16(llr_q16: &[i64]) -> Option<usize> {
 /// (e.g., `"since I"`, `"ever since"`, `"remember when"`, `"back when"`).
 pub fn has_retrospective_recap_frame(body: &str) -> bool {
     let toks = raw_tokens(body);
-    // hardcode-scan: closed-class (retrospective temporal subordinators and deictic back-references)
     toks.windows(2).any(|w| {
         (w[0] == "ever" && w[1] == "since")
             || (w[0] == "since"
@@ -72,7 +71,7 @@ pub(in crate::retrieval) fn apply_stage06_sr_cusum_onset_seat(
     ix: &Index,
     plan: &QueryPlan,
     t_exact_mask: &[u64],
-    t_scene: &[f32],
+    t_scene: crate::retrieval::rank::context::Q16Scores<'_>,
     final_turn_indices: &mut Vec<usize>,
 ) {
     let n = final_turn_indices.len().min(MAX_CHRONO);
@@ -87,8 +86,8 @@ pub(in crate::retrieval) fn apply_stage06_sr_cusum_onset_seat(
         return;
     }
 
-    let head_scene = t_scene.get(head_ti).copied().unwrap_or(0.0);
-    if head_scene <= 1e-6 {
+    let head_scene = t_scene.at_u64(head_ti);
+    if head_scene == 0 {
         return;
     }
 
@@ -113,8 +112,8 @@ pub(in crate::retrieval) fn apply_stage06_sr_cusum_onset_seat(
     for &(ti, _) in &chrono {
         let tr = &ix.turns[ti];
         let cov = (t_exact_mask.get(ti).copied().unwrap_or(0) & q_mask).count_ones() as i64;
-        let sc_q = ((t_scene.get(ti).copied().unwrap_or(0.0).max(0.0) / head_scene).min(1.5)
-            * (Q16_ONE as f32)) as i64;
+        let sc_q = (((t_scene.at_u64(ti) as u128) * (Q16_ONE as u128)) / (head_scene as u128))
+            .min(98_304) as i64;
         let mut inc = (cov * (Q16_ONE as i64 / 2))
             .saturating_add(sc_q)
             .saturating_sub(Q16_ONE as i64);
@@ -143,8 +142,8 @@ pub(in crate::retrieval) fn apply_stage06_sr_cusum_onset_seat(
         return;
     }
     let onset_cov = (t_exact_mask.get(onset_ti).copied().unwrap_or(0) & q_mask).count_ones();
-    let onset_sc = t_scene.get(onset_ti).copied().unwrap_or(0.0);
-    if onset_cov >= 1 && onset_sc >= head_scene * 0.68 {
+    let onset_sc = t_scene.at_u64(onset_ti);
+    if onset_cov >= 1 && (onset_sc as u128) * 100 >= (head_scene as u128) * 68 {
         let winner = final_turn_indices.remove(onset_rank);
         final_turn_indices.insert(0, winner);
     }

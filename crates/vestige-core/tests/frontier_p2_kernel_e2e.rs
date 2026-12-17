@@ -60,7 +60,7 @@ fn materialized_view_10k_zset_and_bmw_parity() {
                     doc_id: format!("doc-{i:05}"),
                     scope: scope.to_string(),
                     tokens,
-                    created_at_ms: 1_700_000_000_000 + i as i64 * 1000,
+                    created_at_ms: 1_700_000_000_000 + i64::try_from(i).unwrap_or(0) * 1000,
                 },
             )
             .expect("apply upsert");
@@ -527,13 +527,13 @@ fn intention_graph_compaction_past_watermark_without_bricking() {
             event_id: format!("ev-{i:06}"),
             source_key: "ci.status".to_string(),
             source_revision: i,
-            value: Some(EvidenceValue::Integer(i as i64)),
+            value: Some(EvidenceValue::Integer(i.cast_signed())),
             observed_events: Vec::new(),
             covered_events: Vec::new(),
             coverage_start: None,
             coverage_end: None,
         };
-        let ts = base + Duration::milliseconds(i as i64);
+        let ts = base + Duration::milliseconds(i.cast_signed());
         graph
             .apply(cmd, ts)
             .expect("observe succeeds past watermark");

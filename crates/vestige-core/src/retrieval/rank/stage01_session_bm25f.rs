@@ -24,7 +24,6 @@ pub(in crate::retrieval) fn run<'a>(
         .take(32)
         .any(|t| !t.speaker.is_empty() && t.speaker != "user" && t.speaker != "assistant");
     // T58 Closed-class 2nd-person past attribution ("did you ...", "have you ...") on user/assistant chats: weights assistant turns (`field 1`) without mutating public `QueryIntent::assistant_attribution`.
-    // hardcode-scan: closed-class (2nd-person past attribution & retrospective recall cues)
     let explicit_you_asst = q_low_s1.contains("did you ")
         || q_low_s1.contains("have you ")
         || q_low_s1.contains("you recommend")
@@ -257,7 +256,6 @@ pub(in crate::retrieval) fn run<'a>(
         }
     }
     // Impersonal 3rd-person haystack discount when the user asks an explicit 1st-person episodic/preference query.
-    // hardcode-scan: closed-class (1st-person pronouns)
     let q_has_first_person = !has_named_s1
         && ns >= 16
         && ix.turns.iter().any(|t| t.field == 1)
@@ -299,7 +297,6 @@ pub(in crate::retrieval) fn run<'a>(
                                 !c.is_ascii_alphanumeric() && c != '\'' && c != '\u{2019}'
                             })
                             .any(|w| {
-                                // hardcode-scan: closed-class (1st-person pronouns)
                                 matches!(
                                     w.to_ascii_lowercase().as_str(),
                                     "i" | "my"
@@ -334,7 +331,7 @@ pub(in crate::retrieval) fn run<'a>(
         q,
         &plan,
         &s_exact_mask,
-        &mut s_score,
+        crate::retrieval::rank::context::Q16ScoresMut(&mut s_score),
     );
     let smax = s_score.iter().cloned().fold(0.0f32, f32::max);
 

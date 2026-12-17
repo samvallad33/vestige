@@ -1,0 +1,523 @@
+name: Release and Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v7.2.1)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and verify all release artifacts without publishing externally"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-and-publish-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  MCP_REGISTRY_URL: https://registry.modelcontextprotocol.io
+  MCP_SERVER_NAME: io.github.samvallad33/vestige
+  NPM_PACKAGE: vestige-mcp-server
+  PYPI_PACKAGE: vestige-mcp
+  MCP_PUBLISHER_VERSION: "1.8.1"
+  MCP_PUBLISHER_TARBALL: mcp-publisher_linux_amd64.tar.gz
+  MCP_PUBLISHER_SHA256: a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc
+
+jobs:
+  preflight:
+    name: Validate Release Tag, Manifests & Zero-Reqwest Tree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+    steps:
+      - name: Resolve and validate vX.Y.Z product tag
+        id: meta
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${RAW_TAG#refs/tags/}"
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Tag '$TAG' must match exact product release format vX.Y.Z"
+            exit 1
+          fi
+          VER="${BASH_REMATCH[1]}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            REF="refs/tags/${TAG}"
+          else
+            REF="${{ github.ref }}"
+          fi
+          {
+            echo "tag=${TAG}"
+            echo "version=${VER}"
+            echo "checkout_ref=${REF}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.checkout_ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Enforce manifest version parity, zero-reqwest & zero-private-cloud
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare-release.py check-version --version "${{ steps.meta.outputs.version }}"
+          python3 -B -m unittest discover -s tests -p "test_*.py"
+          bash scripts/check-release-no-reqwest.sh
+          bash scripts/check-no-private-cloud.sh
+
+  build-desktop:
+    name: Build ${{ matrix.target }}
+    needs: [preflight]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            cargo_flags: ""
+            cross_arm64_linux: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            cargo_flags: ""
+            cross_arm64_linux: true
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            cargo_flags: ""
+            cross_arm64_linux: false
+          - target: aarch64-apple-darwin
+            os: macos-15-intel
+            cargo_flags: ""
+            cross_arm64_linux: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            cargo_flags: ""
+            cross_arm64_linux: false
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.checkout_ref }}
+
+      - name: Install Ubuntu 22.04 glibc 2.35 cross/native toolchain packages
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update -qq
+          if [ "${{ matrix.cross_arm64_linux }}" = "true" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              binutils \
+              binutils-aarch64-linux-gnu \
+              gcc-aarch64-linux-gnu \
+              g++-aarch64-linux-gnu \
+              libc6-dev-arm64-cross
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+            echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+            echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> "$GITHUB_ENV"
+            echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
+          else
+            sudo apt-get install -y --no-install-recommends binutils
+          fi
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+
+      - name: Add target to pinned toolchain
+        shell: bash
+        run: rustup target add "${{ matrix.target }}"
+
+      - name: Cache Cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+
+      - name: Build embedded dashboard assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f apps/dashboard/package.json ]; then
+            pnpm install --no-frozen-lockfile
+            pnpm --filter @vestige/dashboard build
+          fi
+          test -f apps/dashboard/build/index.html
+
+      - name: Build deterministic release binaries (${{ matrix.target }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p vestige-mcp --target "${{ matrix.target }}" ${{ matrix.cargo_flags }}
+          cargo build --locked --release -p vestige-hook --target "${{ matrix.target }}"
+          cargo build --locked --release -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade --target "${{ matrix.target }}"
+
+      - name: Verify Linux GLIBC_2.35 ceiling & native smoke test
+        if: matrix.os == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-linux-glibc.sh "target/${{ matrix.target }}/release/vestige-mcp"
+          bash scripts/check-linux-glibc.sh "target/${{ matrix.target }}/release/vestige"
+          bash scripts/check-linux-glibc.sh "target/${{ matrix.target }}/release/vestige-hook"
+          bash scripts/check-linux-glibc.sh "target/${{ matrix.target }}/release/vestige-upgrade"
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            bash scripts/smoke-vestige-mcp.sh "target/${{ matrix.target }}/release/vestige-mcp"
+          fi
+
+      - name: Package archive & generate SHA-256 checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_BIN=python3
+          command -v python3 >/dev/null 2>&1 || PY_BIN=python
+          "$PY_BIN" scripts/prepare-release.py archive --target "${{ matrix.target }}" --output dist/release
+          for archive in dist/release/vestige-mcp-*; do
+            case "$archive" in
+              *.sha256) continue ;;
+              *) bash scripts/check-release-archive.sh "$archive" ;;
+            esac
+          done
+
+      - name: Upload verified target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-${{ matrix.target }}
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-android:
+    name: Build aarch64-linux-android (Termux API 24)
+    needs: [preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      ANDROID_API: "24"
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.checkout_ref }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk & configure Android NDK environment
+        run: |
+          rustup target add aarch64-linux-android
+          command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Build embedded dashboard assets
+        run: |
+          set -euo pipefail
+          if [ -f apps/dashboard/package.json ]; then
+            pnpm install --no-frozen-lockfile
+            pnpm --filter @vestige/dashboard build
+          fi
+          test -f apps/dashboard/build/index.html
+
+      - name: Build Android release binaries & verify bionic-only runtime dependencies
+        env:
+          CXXSTDLIB: c++_static
+        run: |
+          set -euo pipefail
+          cargo ndk -t arm64-v8a --platform "$ANDROID_API" build --locked --release -p vestige-mcp --no-default-features
+          cargo ndk -t arm64-v8a --platform "$ANDROID_API" build --locked --release -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade
+          BIN=target/aarch64-linux-android/release/vestige-mcp
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$READELF" -h "$BIN" | grep -E 'Machine:\s+AArch64'
+          "$READELF" -d "$BIN" | grep NEEDED | tee needed.txt
+          if grep -vE '\[(libc|libm|libdl|liblog)\.so\]' needed.txt; then
+            echo "::error::vestige-mcp links a non-bionic library on Android"
+            exit 1
+          fi
+          python3 scripts/prepare-release.py archive --target aarch64-linux-android --output dist/release
+          bash scripts/check-release-archive.sh dist/release/vestige-mcp-aarch64-linux-android.tar.gz
+
+      - name: Upload verified Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-aarch64-linux-android
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  github-release:
+    name: Verify All Checksums & Publish GitHub Release
+    needs: [preflight, build-desktop, build-android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.checkout_ref }}
+
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-asset-*
+          path: dist/assets
+          merge-multiple: true
+
+      - name: Verify complete 6-target archive members & SHA-256 checksums
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare-release.py verify --assets dist/assets
+          (cd dist/assets && sha256sum -c ./*.sha256)
+
+      - name: Create or update GitHub Release
+        if: ${{ inputs.dry_run != true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.preflight.outputs.tag }}
+          draft: false
+          generate_release_notes: true
+          files: |
+            dist/assets/vestige-mcp-*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-ghcr:
+    name: Publish Multi-Arch GHCR OCI Image
+    needs: [preflight, github-release]
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.checkout_ref }}
+
+      - name: Compute GHCR tags
+        id: meta
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          MINOR="$(echo "${VER}" | awk -F. '{print $1"."$2}')"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/samvallad33/vestige:${VER}"
+            echo "ghcr.io/samvallad33/vestige:${MINOR}"
+            echo "ghcr.io/samvallad33/vestige:latest"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch OCI image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VESTIGE_VERSION=${{ needs.preflight.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+
+  build-pypi-wheels:
+    name: Build PEP 425 Binary Wheels
+    needs: [preflight, github-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.checkout_ref }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download verified release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-asset-*
+          path: dist/assets
+          merge-multiple: true
+
+      - name: Build and test PEP 425 platform wheels
+        run: |
+          set -euo pipefail
+          python3 scripts/build_pypi_wheels.py \
+            --version "${{ needs.preflight.outputs.version }}" \
+            --assets-dir dist/assets \
+            --out-dir dist/wheels
+          for whl in dist/wheels/*.whl; do
+            python3 -m zipfile -t "${whl}"
+          done
+          ls -lh dist/wheels
+
+      - name: Upload wheel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vestige-pypi-wheels
+          path: dist/wheels/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-pypi:
+    name: Publish Binary Wheels to PyPI (OIDC)
+    needs: [preflight, build-pypi-wheels]
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/p/vestige-mcp
+    permissions:
+      id-token: write
+    steps:
+      - name: Download wheel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: vestige-pypi-wheels
+          path: dist/wheels
+
+      - name: Publish wheels to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/wheels/
+
+  publish-mcp-registry:
+    name: Publish server.json to Official MCP Registry (OIDC)
+    needs: [preflight, github-release, publish-ghcr, publish-pypi]
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.checkout_ref }}
+
+      - name: Verify server.json matches release version
+        env:
+          EXPECTED_VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          expected = os.environ["EXPECTED_VER"]
+          expected_name = os.environ["MCP_SERVER_NAME"]
+          server = json.loads(Path("server.json").read_text(encoding="utf-8"))
+          if server.get("name") != expected_name:
+              raise SystemExit(f"server.json name {server.get('name')!r} != {expected_name!r}")
+          if server.get("version") != expected:
+              raise SystemExit(f"server.json version {server.get('version')!r} != {expected!r}")
+          for idx, pkg in enumerate(server.get("packages") or []):
+              reg = pkg.get("registryType")
+              ident = pkg.get("identifier") or ""
+              if reg == "oci":
+                  if not ident.endswith(f":{expected}"):
+                      raise SystemExit(f"packages[{idx}] OCI tag {ident!r} must end with :{expected}")
+              elif pkg.get("version") != expected:
+                  raise SystemExit(f"packages[{idx}] version {pkg.get('version')!r} != {expected!r}")
+          print(f"Verified server.json version {expected} for {expected_name}")
+          PY
+
+      - name: Install pinned mcp-publisher CLI (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${MCP_PUBLISHER_TARBALL}" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/${MCP_PUBLISHER_TARBALL}"
+          echo "${MCP_PUBLISHER_SHA256}  ${MCP_PUBLISHER_TARBALL}" | sha256sum -c -
+          tar -xzf "${MCP_PUBLISHER_TARBALL}" mcp-publisher
+          chmod +x mcp-publisher
+
+      - name: Validate & publish server.json via GitHub OIDC
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./mcp-publisher validate ./server.json
+          ./mcp-publisher login github-oidc --registry "${MCP_REGISTRY_URL}"
+          encoded_name="$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["MCP_SERVER_NAME"], safe=""))')"
+          status="$(curl -sS -o /tmp/mcp-reg.json -w "%{http_code}" "${MCP_REGISTRY_URL}/v0.1/servers/${encoded_name}/versions/${RELEASE_VERSION}")"
+          if [ "${status}" = "200" ]; then
+            echo "MCP Registry already lists ${MCP_SERVER_NAME}@${RELEASE_VERSION}; skipping duplicate publish."
+            exit 0
+          fi
+          if [ "${status}" != "404" ]; then
+            cat /tmp/mcp-reg.json
+            exit 1
+          fi
+          ./mcp-publisher publish ./server.json
