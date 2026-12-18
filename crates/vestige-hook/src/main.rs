@@ -6506,3 +6506,50 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod git_config_hygiene_tests {
+    use super::*;
+
+    fn git_seg(args: &[&str]) -> ParsedSeg {
+        ParsedSeg {
+            raw: format!("git {}", args.join(" ")),
+            raw_toks: args.iter().map(|s| (*s).to_string()).collect(),
+            exe: "git".to_string(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            next_op: None,
+        }
+    }
+
+    #[test]
+    fn git_config_allows_readonly_lookups_and_blocks_hookspath_writes() {
+        assert!(check_git_hygiene(&[git_seg(&["config", "--get", "core.hooksPath"])]).is_none());
+        assert!(
+            check_git_hygiene(&[git_seg(&["config", "--show-origin", "core.hooksPath"])]).is_none()
+        );
+        assert!(
+            check_git_hygiene(&[git_seg(&["config", "--show-scope", "core.hooksPath"])]).is_none()
+        );
+        assert!(
+            check_git_hygiene(&[git_seg(&[
+                "config",
+                "--show-origin",
+                "core.hooksPath",
+                "/tmp/evil"
+            ])])
+            .is_some()
+        );
+        assert!(
+            check_git_hygiene(&[git_seg(&[
+                "config",
+                "--show-scope",
+                "core.hooksPath",
+                "/tmp/evil"
+            ])])
+            .is_some()
+        );
+        assert!(
+            check_git_hygiene(&[git_seg(&["config", "core.hooksPath", "/tmp/evil"])]).is_some()
+        );
+    }
+}

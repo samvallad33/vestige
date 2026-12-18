@@ -118,7 +118,12 @@ fn ast002_rejects_f64_and_f32_tokens_in_q16_retrieval_solvers() -> Result<(), Bo
 
     let report = audit_workspace(repo.path())?;
     assert_eq!(report.findings.len(), 4);
-    assert!(report.findings.iter().all(|f| f.rule == AstRule::Ast002Q16FloatDrift));
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.rule == AstRule::Ast002Q16FloatDrift)
+    );
     assert_eq!(
         report.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
         vec![2, 2, 3, 3]
