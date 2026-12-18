@@ -129,10 +129,17 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
 
     if let Some((active_no, active_header, active_scanned)) = active_tail {
         let head_sig = read_active_head_sig(dir).map_err(|err| format!("head.sig: {err}"))?;
-        if head_state.is_none() && head_sig.is_none() && !frames.is_empty() {
-            return Err(format!(
-                "head.state and head.sig sidecars are both missing on active segment {active_no}: refusing unverified tail"
-            ));
+        if head_sig.is_none() && !frames.is_empty() {
+            let reason = if head_state.is_some() {
+                format!(
+                    "head.state exists without head.sig on active segment {active_no}: refusing unverified tail"
+                )
+            } else {
+                format!(
+                    "head.state and head.sig sidecars are both missing on active segment {active_no}: refusing unverified tail"
+                )
+            };
+            return Err(reason);
         }
         if let Some(sig) = head_sig {
             sig.verify_active_tail(

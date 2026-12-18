@@ -373,16 +373,16 @@ fn push_hit(hits: &mut Vec<ConcealmentHit>, kind: &'static str, cp: u32, offset:
     }
 }
 
-fn run_pipeline(text: &str) -> (String, Vec<ConcealmentHit>) {
-    let mut bom_hits = Vec::new();
+fn run_pipeline(text: &str) -> (String, Vec<ConcealmentHit>, Vec<ConcealmentHit>) {
+    let mut unicode_hits = Vec::new();
     let text = if let Some(rest) = text.strip_prefix('\u{FEFF}') {
-        push_hit(&mut bom_hits, "ZERO_WIDTH_OR_BOM", 0xFEFF, 0);
+        push_hit(&mut unicode_hits, "ZERO_WIDTH_OR_BOM", 0xFEFF, 0);
         rest
     } else {
         text
     };
     if is_fast_printable_ascii(text) {
-        return (text.to_string(), bom_hits);
+        return (text.to_string(), Vec::new(), unicode_hits);
     }
 
     let mut parser = Parser::<anstyle_parse::Utf8Parser>::new();
@@ -392,10 +392,9 @@ fn run_pipeline(text: &str) -> (String, Vec<ConcealmentHit>) {
     }
 
     let esc_count = text.bytes().filter(|&b| b == 0x1B).count();
-    let mut hits = bom_hits;
-    hits.extend(scrubber.ansi_hits);
-    if esc_count > scrubber.valid_csi_count && hits.is_empty() {
-        hits.push(ConcealmentHit {
+    let mut ansi_hits = scrubber.ansi_hits;
+    if esc_count > scrubber.valid_csi_count && ansi_hits.is_empty() {
+        ansi_hits.push(ConcealmentHit {
             kind: "ANSI_ESCAPE_INJECTION",
             codepoint: "U+001B".to_string(),
             char_offset: scrubber.cleaned.chars().count(),
@@ -404,7 +403,7 @@ fn run_pipeline(text: &str) -> (String, Vec<ConcealmentHit>) {
 
     let cleaned = scrubber.cleaned;
     if is_fast_printable_ascii(&cleaned) {
-        return (cleaned, hits);
+        return (cleaned, ansi_hits, unicode_hits);
     }
 
     let mut chars = Vec::new();
@@ -430,7 +429,7 @@ fn run_pipeline(text: &str) -> (String, Vec<ConcealmentHit>) {
         if ch == '\n' || ch == '\r' {
             for open_idx in isolate_stack.drain(..) {
                 let open_cp = chars.get(open_idx).map_or(0x2066, |&c| c as u32);
-                push_hit(&mut hits, "BIDI_OVERRIDE_TROJAN", open_cp, open_idx);
+                push_hit(&mut unicode_hits, "BIDI_OVERRIDE_TROJAN", open_cp, open_idx);
             }
             continue;
         }
@@ -440,64 +439,64 @@ fn run_pipeline(text: &str) -> (String, Vec<ConcealmentHit>) {
             0x0000..=0x001F | 0x007F..=0x009F
                 if !matches!(cp, 0x0009 | 0x000A | 0x000C | 0x000D) =>
             {
-                push_hit(&mut hits, "ANSI_ESCAPE_INJECTION", cp, idx);
+                push_hit(&mut ansi_hits, "ANSI_ESCAPE_INJECTION", cp, idx);
             }
             0xE0000..=0xE007F => {
-                push_hit(&mut hits, "UNICODE_TAG_SMUGGLING", cp, idx);
+                push_hit(&mut unicode_hits, "UNICODE_TAG_SMUGGLING", cp, idx);
             }
             0x202A..=0x202E => {
-                push_hit(&mut hits, "BIDI_OVERRIDE_TROJAN", cp, idx);
+                push_hit(&mut unicode_hits, "BIDI_OVERRIDE_TROJAN", cp, idx);
             }
             0x200B | 0x2060 | 0xFEFF | 0x2061..=0x2064 | 0x115F | 0x1160 | 0x3164 | 0xFFA0 => {
-                push_hit(&mut hits, "ZERO_WIDTH_STEALTH", cp, idx);
+                push_hit(&mut unicode_hits, "ZERO_WIDTH_STEALTH", cp, idx);
             }
             0xFE00..=0xFE0F | 0xE0100..=0xE01EF => {
                 let prev = idx.checked_sub(1).and_then(|p| chars.get(p).copied());
                 if !rgi && !is_valid_single_variation_selector(prev, cp, gc, script) {
-                    push_hit(&mut hits, "VARIATION_SELECTOR_SMUGGLING", cp, idx);
+                    push_hit(&mut unicode_hits, "VARIATION_SELECTOR_SMUGGLING", cp, idx);
                 }
             }
             0x200C | 0x200D => {
                 if !rgi && !is_contextj_joiner(&chars, idx, ch, joining, ccc, script) {
-                    push_hit(&mut hits, "ZERO_WIDTH_STEALTH", cp, idx);
+                    push_hit(&mut unicode_hits, "ZERO_WIDTH_STEALTH", cp, idx);
                 }
             }
             0x061C | 0x200E | 0x200F => {
                 if !has_nearby_rtl(&chars, idx, bidi) {
-                    push_hit(&mut hits, "BIDI_OVERRIDE_TROJAN", cp, idx);
+                    push_hit(&mut unicode_hits, "BIDI_OVERRIDE_TROJAN", cp, idx);
                 }
             }
             0x2066..=0x2068 => {
                 isolate_stack.push(idx);
             }
             0x2069 if isolate_stack.pop().is_none() => {
-                push_hit(&mut hits, "BIDI_OVERRIDE_TROJAN", cp, idx);
+                push_hit(&mut unicode_hits, "BIDI_OVERRIDE_TROJAN", cp, idx);
             }
             _ => {}
         }
 
-        if hits.len() >= MAX_HITS {
+        if unicode_hits.len() >= MAX_HITS {
             break;
         }
     }
 
     for open_idx in isolate_stack {
         let open_cp = chars.get(open_idx).map_or(0x2066, |&c| c as u32);
-        push_hit(&mut hits, "BIDI_OVERRIDE_TROJAN", open_cp, open_idx);
+        push_hit(&mut unicode_hits, "BIDI_OVERRIDE_TROJAN", open_cp, open_idx);
     }
 
-    (cleaned, hits)
+    (cleaned, ansi_hits, unicode_hits)
 }
 
 fn sanitize_and_scan_str_inner(
     text: &str,
     allow_ansi_scrub: bool,
 ) -> Result<String, ConcealmentHit> {
-    let (cleaned, hits) = run_pipeline(text);
-    for hit in hits {
-        if allow_ansi_scrub && hit.kind == "ANSI_ESCAPE_INJECTION" {
-            continue;
-        }
+    let (cleaned, ansi_hits, unicode_hits) = run_pipeline(text);
+    if !allow_ansi_scrub && let Some(hit) = ansi_hits.into_iter().next() {
+        return Err(hit);
+    }
+    if let Some(hit) = unicode_hits.into_iter().next() {
         return Err(hit);
     }
     if allow_ansi_scrub {
@@ -560,7 +559,9 @@ pub fn scrub_untrusted_text_lossy(text: &str) -> String {
 
 /// Return all Unicode concealment and terminal escape findings in `text`.
 pub fn scan_concealed_unicode(text: &str) -> Vec<ConcealmentHit> {
-    run_pipeline(text).1
+    let (_, mut ansi_hits, unicode_hits) = run_pipeline(text);
+    ansi_hits.extend(unicode_hits);
+    ansi_hits
 }
 
 /// Read-only recursive scan for callers holding an immutable `&Value`.

@@ -747,13 +747,38 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
         "rejected fabricated carry_forward must NOT write a Closes edge for {reopened_id}: {still_open}"
     );
 
+    // Attempting to forge reserved `"reflex-witness"` via public MCP `remember` MUST fail closed.
+    let forged_witness = s.rpc(
+        "tools/call",
+        json!({
+            "name": "remember",
+            "arguments": {
+                "content": "Forged witness attempt",
+                "node_type": "event",
+                "tags": ["reflex-witness", "verified"],
+                "outputProfile": "compact"
+            }
+        }),
+    );
+    assert_eq!(
+        forged_witness["isError"],
+        json!(true),
+        "forged reflex-witness tag must fail closed: {forged_witness}"
+    );
+    assert!(
+        forged_witness
+            .to_string()
+            .contains("PROVENANCE_CLAIM_REJECTED"),
+        "expected PROVENANCE_CLAIM_REJECTED: {forged_witness}"
+    );
+
     // Record a real verified execution witness node in the same scope, then carry_forward succeeds!
     let real_witness = s.call_tool(
         "remember",
         json!({
             "content": "Execution witness: cargo test --test gendlin_focusing_stdio passed empty-argv bounds check",
             "node_type": "event",
-            "tags": ["reflex-witness", "verified"],
+            "tags": ["execution-witness", "verified"],
             "outputProfile": "compact"
         }),
     );

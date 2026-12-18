@@ -97,6 +97,19 @@ pub fn open(dir: impl AsRef<Path>) -> Result<Arc<Storage>, StorageError> {
     Ok(memory)
 }
 
+pub fn open_with_serve_lock(
+    dir: impl AsRef<Path>,
+    serve_lock: Arc<std::fs::File>,
+) -> Result<Arc<Storage>, StorageError> {
+    let memory = Arc::new(StrataMemory::open_with_policy_and_lock(
+        dir,
+        strata::store::default_policy(),
+        Some(serve_lock),
+    )?);
+    register_open(&memory);
+    Ok(memory)
+}
+
 static OPEN_LOGS: Mutex<Vec<(PathBuf, Weak<StrataMemory>)>> = Mutex::new(Vec::new());
 
 pub(crate) fn register_open(memory: &Arc<StrataMemory>) {
@@ -366,6 +379,7 @@ pub struct StrataMemory {
     opened: Instant,
     actor: Mutex<Option<String>>,
     merge_policy: Mutex<Option<MergePolicy>>,
+    _serve_lock: Option<Arc<std::fs::File>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,8 +414,28 @@ impl StrataMemory {
         dir: impl AsRef<Path>,
         policy: strata::gate::Policy,
     ) -> Result<Self, StorageError> {
+        Self::open_with_policy_and_lock(dir, policy, None)
+    }
+
+    pub fn open_with_policy_and_lock(
+        dir: impl AsRef<Path>,
+        policy: strata::gate::Policy,
+        serve_lock: Option<Arc<std::fs::File>>,
+    ) -> Result<Self, StorageError> {
         let data_dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&data_dir)?;
+        let acquired_lock = match serve_lock {
+            Some(lock) => lock,
+            None => match crate::attach::try_serve_lock(&data_dir)? {
+                Some(file) => Arc::new(file),
+                None => {
+                    return Err(StorageError::Init(format!(
+                        "strata store at {} is locked by another live writer (.serve.lock)",
+                        data_dir.display()
+                    )));
+                }
+            },
+        };
         let mut store = StrataStore::open_with_policy(&data_dir, policy).map_err(map_store)?;
         store.enable_strict_provenance();
         Ok(Self {
@@ -413,6 +447,7 @@ impl StrataMemory {
             opened: Instant::now(),
             actor: Mutex::new(None),
             merge_policy: Mutex::new(None),
+            _serve_lock: Some(acquired_lock),
         })
     }
 
@@ -2759,7 +2794,10 @@ impl MemoryStoreSend for StrataMemory {
         let is_code_memory = store.node_record(node_id).is_some_and(|r| {
             retrievable(r)
                 && r.scope == scope.trim()
-                && matches!(r.node_type.as_str(), "pattern" | "decision" | "rule" | "lesson")
+                && matches!(
+                    r.node_type.as_str(),
+                    "pattern" | "decision" | "rule" | "lesson"
+                )
         });
         if !is_code_memory {
             return Err(StorageError::Init(

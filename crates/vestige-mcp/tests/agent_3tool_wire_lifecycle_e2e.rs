@@ -439,7 +439,9 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
         compiled_after_prompt.rules
     );
     assert!(
-        up_stdout.contains(&initial_id) || up_stdout.contains("db engine") || up_stdout.contains("Strata"),
+        up_stdout.contains(&initial_id)
+            || up_stdout.contains("db engine")
+            || up_stdout.contains("Strata"),
         "UserPromptSubmit over live .serve.endpoint IPC must inject relevant memory pointers, got: stdout={up_stdout} stderr={up_stderr}"
     );
 

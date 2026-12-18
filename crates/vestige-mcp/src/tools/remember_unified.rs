@@ -337,7 +337,11 @@ pub async fn execute_with_authority(
     // Reject reserved system/authority tags, attributes, and entities on public MCP
     // remember writes so an untrusted agent cannot self-mint waivers, human-git authority,
     // or operator receipts (`smart_ingest::personal_metadata` folds attributes/entities -> tags).
-    crate::provenance::reject_reserved_provenance_claims(&raw_args, machine_receipt)?;
+    crate::provenance::reject_reserved_provenance_claims_for_surface(
+        &raw_args,
+        machine_receipt,
+        is_control_plane,
+    )?;
     let mut extra_tags = Vec::new();
     let mut extracted_file_anchors = Vec::new();
     let mut extracted_symbol_anchors: Vec<String> = Vec::new();
@@ -907,7 +911,7 @@ pub async fn execute_with_authority(
         .is_some_and(|tags| tags.iter().any(|t| t == "pinned"));
     let mut recompiled_fence = false;
     let mut recompiled_fence_error: Option<String> = None;
-    if has_pinned {
+    if has_pinned && is_control_plane {
         let (path, root) = fence_projection_target(&raw_args, &parsed);
         let mut request = json!({ "action": "write", "path": path, "confirm": true });
         if let Some(obj) = request.as_object_mut() {

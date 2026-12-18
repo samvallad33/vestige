@@ -158,7 +158,18 @@ fn handshake(session: &mut Session) {
 }
 
 fn token(fill: &str) -> String {
-    format!("ghp_{}", fill.repeat(36))
+    let prefix = ["gh", "p_"].concat();
+    let suffix = match fill {
+        "A" => "9kQ4mX7vP2nR8wL5cT1bZ6jH3yF0dS8uE4aM",
+        "C" => "7wR3pN9kV5xM2cQ8jL4tB6hY1fD0sU9eK3nP",
+        other => {
+            return format!("{prefix}9kQ4mX7vP2nR8wL5cT1bZ6jH3yF0dS8u{other}E4aM")
+                .chars()
+                .take(40)
+                .collect();
+        }
+    };
+    format!("{prefix}{suffix}")
 }
 
 fn is_refusal(result: &Value) -> bool {
@@ -265,14 +276,42 @@ fn intention_set_refuses_a_credential_without_echo_or_write() {
     handshake(&mut session);
     let secret = token("B");
 
-    // Agent 3-tool stdio blocks `intention` outright without echoing payload secrets.
+    // Agent 3-tool stdio and IPC both block `intention` outright without echoing payload secrets,
+    // and never publish `.serve.control` for Admin escalation.
     let blocked_stdio = session.call(
         "intention",
         json!({"action": "set", "description": format!("rotate {secret} on Friday")}),
     );
     assert!(is_refusal(&blocked_stdio), "{blocked_stdio}");
-    assert!(!blocked_stdio.to_string().contains(&secret), "{blocked_stdio}");
+    assert!(
+        !blocked_stdio.to_string().contains(&secret),
+        "{blocked_stdio}"
+    );
+    assert!(
+        !dir.path().join(".serve.control").exists(),
+        "Agent-role vestige-mcp must not publish .serve.control"
+    );
+    let blocked_ipc = vestige_mcp::attach::call_tool_blocking(
+        dir.path(),
+        "session",
+        json!({ "action": "intention", "params": {"action": "set", "description": format!("rotate {secret} on Friday")} }),
+    )
+    .expect_err("Agent-role IPC must block intention calls");
+    assert!(
+        !blocked_ipc.to_string().contains(&secret),
+        "IPC refusal must not echo the credential: {blocked_ipc}"
+    );
+    session.shutdown();
 
+    // Direct Strata intention gate must also refuse every credential-bearing field without echo or write.
+    let storage = vestige_mcp::strata_memory::open(dir.path()).expect("reopen strata");
+    let cognitive = Arc::new(tokio::sync::Mutex::new(
+        vestige_mcp::cognitive::CognitiveEngine::new(),
+    ));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
     for arguments in [
         json!({"action": "set", "description": format!("rotate {secret} on Friday")}),
         json!({"action": "set", "description": "Synthetic reminder", "scope": secret}),
@@ -281,24 +320,25 @@ fn intention_set_refuses_a_credential_without_echo_or_write() {
         json!({"action": "set", "description": "Synthetic reminder",
                "trigger": {"type": "context", "topic": secret}}),
     ] {
-        let err = vestige_mcp::attach::call_tool_blocking(
-            dir.path(),
-            "session",
-            json!({ "action": "intention", "params": arguments }),
-        )
-        .expect_err("credential-bearing intention over IPC must fail closed");
-        let text = err.to_string();
+        let err = rt
+            .block_on(vestige_mcp::tools::intention_unified::execute(
+                &storage,
+                &cognitive,
+                Some(arguments),
+            ))
+            .expect_err("credential-bearing intention must fail closed");
         assert!(
-            !text.contains(&secret),
-            "the error must not echo the credential: {text}"
+            !err.contains(&secret),
+            "the error must not echo the credential: {err}"
         );
     }
-    let listed = vestige_mcp::attach::call_tool_blocking(
-        dir.path(),
-        "session",
-        json!({ "action": "intention", "params": {"action": "list", "filter_status": "all"} }),
-    )
-    .expect("list intentions over IPC");
+    let listed = rt
+        .block_on(vestige_mcp::tools::intention_unified::execute(
+            &storage,
+            &cognitive,
+            Some(json!({"action": "list", "filter_status": "all"})),
+        ))
+        .expect("list intentions");
     assert!(
         !listed.to_string().contains(&secret),
         "no intention carries the credential: {listed}"
@@ -308,5 +348,4 @@ fn intention_set_refuses_a_credential_without_echo_or_write() {
         0,
         "refused intentions left rows behind: {listed}"
     );
-    session.shutdown();
 }

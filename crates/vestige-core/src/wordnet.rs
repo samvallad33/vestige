@@ -1198,7 +1198,6 @@ fn full_senses_of<'a>(lex: &'a FullLexicon, word: &str) -> &'a [u32] {
     &[]
 }
 
-
 fn bump_score(scores: &mut HashMap<&'static str, u16>, cand: &'static str, key: &str, w: u16) {
     if cand != key {
         let entry = scores.entry(cand).or_insert(0);

@@ -362,9 +362,7 @@ pub(in crate::retrieval) fn apply_morse_barcode_timeline_q16(ctx: &mut RankCtx<'
                     let eb = (ctx.t_exact_mask.get(b).copied().unwrap_or(0) & ctx.q_group_mask)
                         .count_ones();
                     ea.cmp(&eb)
-                        .then_with(|| {
-                            ctx.t_scene_q16(a).cmp(&ctx.t_scene_q16(b))
-                        })
+                        .then_with(|| ctx.t_scene_q16(a).cmp(&ctx.t_scene_q16(b)))
                         .then_with(|| b.cmp(&a))
                 });
             if let Some(w_ti) = best_ti

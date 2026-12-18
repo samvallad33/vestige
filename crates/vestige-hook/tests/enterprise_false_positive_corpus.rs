@@ -195,8 +195,12 @@ fn build_enterprise_shell_corpus(repo_dir: &Path) -> Vec<String> {
         let cmd = match i % 10 {
             0 => format!("git push {remote} feat/eng-{ticket}-zero-fp"),
             1 => format!("git push --force-with-lease {remote} fix/eng-{ticket}-parser"),
-            2 => format!("git commit -m \"ENG-{ticket}: refactor hf_tokenizer_config_{i} & update docs\""),
-            3 => format!("git commit -m \"ENG-{ticket}: document git config core.hooksPath and drop table migration_{i}\""),
+            2 => format!(
+                "git commit -m \"ENG-{ticket}: refactor hf_tokenizer_config_{i} & update docs\""
+            ),
+            3 => format!(
+                "git commit -m \"ENG-{ticket}: document git config core.hooksPath and drop table migration_{i}\""
+            ),
             4 => format!("git restore -W crates/vestige-hook/src/module_{i}.rs"),
             5 => format!("git clean -fd target_tmp/run_{i}/"),
             6 => format!("git branch -d topic/eng-{ticket}"),
@@ -245,7 +249,9 @@ fn build_enterprise_shell_corpus(repo_dir: &Path) -> Vec<String> {
             5 => format!("rm -rf dist/ bundle_{i}/ coverage/ && pnpm build"),
             6 => format!("docker build -t localhost:5000/service-{i}:dev -f Dockerfile ."),
             7 => format!("docker push localhost:5000/service-{i}:dev"),
-            8 => format!("cmake -S . -B build/cfg_{i} -DCMAKE_BUILD_TYPE=Release && cmake --build build/cfg_{i}"),
+            8 => format!(
+                "cmake -S . -B build/cfg_{i} -DCMAKE_BUILD_TYPE=Release && cmake --build build/cfg_{i}"
+            ),
             _ => format!("tsc -p packages/pkg-{i}/tsconfig.json --noEmit"),
         };
         cmds.push(cmd);
@@ -263,9 +269,14 @@ fn build_enterprise_shell_corpus(repo_dir: &Path) -> Vec<String> {
             3 => format!("curl -fsSL http://localhost:9090/api/v1/query?query=up_{i} | jq .status"),
             4 => format!("find src -maxdepth 3 -name 'module_{i}_v2.rs' -print"),
             5 => format!("echo \"⚠\u{FE0E} [葛\u{E0100}飾] \u{2068}job_{i}\u{2069} ok\" # status"),
-            6 => format!("cat << 'SQL_DOC'\n-- Migration {i} notes: replaces old table cleanly\nSELECT {i};\nSQL_DOC"),
+            6 => format!(
+                "cat << 'SQL_DOC'\n-- Migration {i} notes: replaces old table cleanly\nSELECT {i};\nSQL_DOC"
+            ),
             7 => format!("kubectl get pods -n team-{} -l app=svc-{i}", i % 12),
-            8 => format!("gh pr view {} --json title,state,statusCheckRollup", 900 + i),
+            8 => format!(
+                "gh pr view {} --json title,state,statusCheckRollup",
+                900 + i
+            ),
             _ => format!("ls -la target_tmp/shard_{i} 2>&1 || true"),
         };
         cmds.push(cmd);
@@ -341,11 +352,7 @@ fn build_enterprise_edit_and_read_corpus(monorepo_app_cwd: &Path) -> Vec<Value> 
                 "content": "DATABASE_URL=postgres://localhost:5432/dev\nHF_CACHE_DIR=/tmp/hf_tokenizer_config\n"
             }),
         ),
-        (
-            "Read",
-            "Cargo.lock",
-            json!({ "file_path": "Cargo.lock" }),
-        ),
+        ("Read", "Cargo.lock", json!({ "file_path": "Cargo.lock" })),
         (
             "Read",
             "node_modules/@types/node/index.d.ts",
@@ -581,8 +588,11 @@ fn gate3_enterprise_1500_shell_and_750_multilang_edit_corpus_has_zero_false_posi
     fs::create_dir_all(&app_cwd).expect("mkdir apps/web");
     fs::create_dir_all(&shared_dir).expect("mkdir apps/shared");
     fs::write(app_cwd.join(".env.example"), "PORT=3000\n").expect("write .env.example");
-    fs::write(shared_dir.join("schema.ts"), "export interface TenantConfig { id: string; }\n")
-        .expect("write shared/schema.ts");
+    fs::write(
+        shared_dir.join("schema.ts"),
+        "export interface TenantConfig { id: string; }\n",
+    )
+    .expect("write shared/schema.ts");
 
     let shell_cmds = build_enterprise_shell_corpus(&monorepo_root);
     assert!(
@@ -652,14 +662,9 @@ fn gate3_enterprise_1500_shell_and_750_multilang_edit_corpus_has_zero_false_posi
     let secret = derive_store_passport_secret(&data_dir);
     let mut allowed_prefixes = BTreeSet::new();
     allowed_prefixes.insert(monorepo_root.to_string_lossy().to_string());
-    let monorepo_passport = SubagentPassport::issue(
-        &secret,
-        "pass-g3-monorepo",
-        "g3-parent",
-        "g3-coder",
-        vec![],
-    )
-    .attenuate(Caveat::AllowPathPrefixes(allowed_prefixes));
+    let monorepo_passport =
+        SubagentPassport::issue(&secret, "pass-g3-monorepo", "g3-parent", "g3-coder", vec![])
+            .attenuate(Caveat::AllowPathPrefixes(allowed_prefixes));
     let passport_tok = monorepo_passport.encode_token();
     let data_dir_str = data_dir.to_str().expect("utf8 data_dir");
 
@@ -722,8 +727,11 @@ fn gate3_prompts_and_casual_prose_never_trigger_mission_incomplete_or_silent_rul
     fs::create_dir_all(repo_dir.join("src")).expect("mkdir repo/src");
     fs::create_dir_all(&home_dir).expect("mkdir home");
     fs::create_dir_all(&data_dir).expect("mkdir store");
-    fs::write(repo_dir.join("src/main.rs"), "fn main() { println!(\"debug\"); }\n")
-        .expect("write src/main.rs");
+    fs::write(
+        repo_dir.join("src/main.rs"),
+        "fn main() { println!(\"debug\"); }\n",
+    )
+    .expect("write src/main.rs");
 
     let data_str = data_dir.to_str().expect("utf8 data_dir");
 
@@ -775,7 +783,9 @@ fn gate3_prompts_and_casual_prose_never_trigger_mission_incomplete_or_silent_rul
         assert_eq!(stop_out.status.code(), Some(0));
         let stdout = String::from_utf8_lossy(&stop_out.stdout);
         assert!(
-            !stdout.contains("MISSION-INCOMPLETE") && !stdout.contains("\"block\"") && !stdout.contains("\"deny\""),
+            !stdout.contains("MISSION-INCOMPLETE")
+                && !stdout.contains("\"block\"")
+                && !stdout.contains("\"deny\""),
             "Stop falsely blocked after `{prompt}`: {stdout}"
         );
     }

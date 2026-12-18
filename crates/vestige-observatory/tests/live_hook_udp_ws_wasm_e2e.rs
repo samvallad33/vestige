@@ -178,8 +178,15 @@ fn gate10_udp_to_ws_256b_four_column_progression_preserves_hydrated_graph() {
     let op004_uid = fnv1a_64(b"OP-004");
     let op004_lo = (op004_uid & 0xFFFF_FFFF) as u32;
     let op004_hi = (op004_uid >> 32) as u32;
-    let rule_idx =
-        bridge.upsert_strata_node(op004_lo, op004_hi, 18.0, 0.99, NODE_KIND_DIRECTIVE, 1, false);
+    let rule_idx = bridge.upsert_strata_node(
+        op004_lo,
+        op004_hi,
+        18.0,
+        0.99,
+        NODE_KIND_DIRECTIVE,
+        1,
+        false,
+    );
     assert!(rule_idx >= 0);
     bridge.set_node_column_and_group(rule_idx as u32, 0, 1, false);
     bridge.solve_strata_layout(16);
@@ -191,7 +198,12 @@ fn gate10_udp_to_ws_256b_four_column_progression_preserves_hydrated_graph() {
 
     // Step 1: RsbHydration over UDP -> frame parser -> LiveBridge
     let rsb_payload = RsbHydrationPayload {
-        query_anchor: [q16_from_int(1), q16_from_int(0), q16_from_int(0), q16_from_int(1)],
+        query_anchor: [
+            q16_from_int(1),
+            q16_from_int(0),
+            q16_from_int(0),
+            q16_from_int(1),
+        ],
         candidate_count: 312,
         winning_count: 2,
         winning_node_ids: [recalled_uid_a, recalled_uid_b, 0, 0],
@@ -537,7 +549,6 @@ fn gate10_passport_lifecycle_binary_itc_clock_never_corrupts_utf8() {
     assert!(!fork_summary.target_preview.contains('\u{FFFD}'));
     assert_eq!(fork_summary.rule_id, "");
 
-
     // Both parent and child Passport nodes must sit in Column 1 (`x = -1.2`) connected by EDGE_KIND_PASSPORT_FORK
     assert_eq!(bridge.passport_count(), 1);
     let parent_idx = bridge
@@ -661,14 +672,12 @@ fn gate10_all_observatory_wgsl_shaders_parse_and_validate_via_naga_and_headless_
         backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
         ..Default::default()
     });
-    let Some(adapter) =
-        block_on_future(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .ok()
-    else {
+    let Some(adapter) = block_on_future(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .ok() else {
         return;
     };
 

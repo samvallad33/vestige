@@ -416,7 +416,12 @@ fn extract_shell_interpreter_script<'a>(program: &'a str, argv: &'a [String]) ->
         program
     } else {
         let b_prog = exe_basename_lower(program);
-        if is_shell_interpreter_base(&b_prog) || matches!(b_prog.as_str(), "env" | "nice" | "nohup" | "timeout" | "command" | "exec") {
+        if is_shell_interpreter_base(&b_prog)
+            || matches!(
+                b_prog.as_str(),
+                "env" | "nice" | "nohup" | "timeout" | "command" | "exec"
+            )
+        {
             program
         } else {
             argv.first().map_or(program, String::as_str)
@@ -426,7 +431,10 @@ fn extract_shell_interpreter_script<'a>(program: &'a str, argv: &'a [String]) ->
     let mut cur_base = exe_basename_lower(head_prog);
     let mut idx = 1_usize;
     while idx <= argv.len() {
-        if matches!(cur_base.as_str(), "env" | "command" | "exec" | "nohup" | "nice") {
+        if matches!(
+            cur_base.as_str(),
+            "env" | "command" | "exec" | "nohup" | "nice"
+        ) {
             while let Some(arg) = argv.get(idx) {
                 if arg == "--" {
                     idx += 1;
@@ -439,7 +447,8 @@ fn extract_shell_interpreter_script<'a>(program: &'a str, argv: &'a [String]) ->
                 if !arg.starts_with('-') || arg == "-" {
                     break;
                 }
-                if (cur_base == "env" && matches!(arg.as_str(), "-C" | "-u" | "--chdir" | "--unset"))
+                if (cur_base == "env"
+                    && matches!(arg.as_str(), "-C" | "-u" | "--chdir" | "--unset"))
                     || (cur_base == "nice" && arg == "-n")
                 {
                     idx += 2;

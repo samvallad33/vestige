@@ -230,7 +230,7 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
     // Update native BLAKE3 MMR + incremental `VerifiedTip` cache under `.vestige/proof/`.
     let mut mmr = super::mmr_proof::Blake3Mmr::new();
     mmr.append(text.as_bytes());
-    let mmr_root_hex = mmr.root_hex();
+    let mut mmr_root_hex = mmr.root_hex();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     let mut written = json!({});
@@ -250,6 +250,7 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
             Some(existing) => existing,
             None => super::mmr_proof::VerifiedTip::from_mmr(&mmr, log_seq, now_ms),
         };
+        mmr_root_hex.clone_from(&tip.mmr_root_hex);
         let _ = tip.save_atomic(&dir);
         if let Some(obj) = written.as_object_mut() {
             obj.insert(

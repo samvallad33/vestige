@@ -345,11 +345,10 @@ pub(in crate::retrieval) fn is_durable_user_directive(text: &str) -> bool {
 }
 
 /// Closed-class English determiners (articles, demonstratives, possessives, quantifiers).
-pub(in crate::retrieval) const DETERMINERS: &[&str] =
-    &[
-        "a", "an", "the", "this", "that", "these", "those", "my", "your", "our", "their", "its",
-        "his", "her", "every", "each", "all", "any", "no", "some",
-    ];
+pub(in crate::retrieval) const DETERMINERS: &[&str] = &[
+    "a", "an", "the", "this", "that", "these", "those", "my", "your", "our", "their", "its", "his",
+    "her", "every", "each", "all", "any", "no", "some",
+];
 
 /// Scope words are the turn's own content tokens (including `<alpha><digit>` base splits such as `HTML5` -> `html`).
 pub(in crate::retrieval) fn extract_rule_scope(text: &str) -> (bool, Vec<String>) {

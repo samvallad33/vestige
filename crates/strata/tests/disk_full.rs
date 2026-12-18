@@ -3,6 +3,15 @@
 //! Because simulated disk-full and sync-failure atomics are process-wide, all
 //! scenarios execute sequentially inside a single top-level `#[test]`.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::assert_is_empty,
+    reason = "feature-gated integration test harness"
+)]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 

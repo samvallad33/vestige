@@ -1190,13 +1190,7 @@ fn execute_reanchor_node(storage: &Storage, args: &Value) -> Result<Value, Strin
                             && scope.trim() == vestige_core::DEFAULT_MEMORY_SCOPE))
                     && matches!(
                         r.node_type.as_str(),
-                        "pattern"
-                            | "decision"
-                            | "rule"
-                            | "lesson"
-                            | "fact"
-                            | "note"
-                            | "correction"
+                        "pattern" | "decision" | "rule" | "lesson" | "fact" | "note" | "correction"
                     )
             });
             if !valid {
@@ -1253,7 +1247,9 @@ fn check_mode_fields(mode: &str, args: &Value) -> Result<(), String> {
     if !matches!(mode, "propose" | "bounty" | "heal" | "reanchor")
         && (args.get("scope").is_some() || args.get("includeCrossScope").is_some())
     {
-        return Err("scope and includeCrossScope apply only to modes propose, bounty, and reanchor".into());
+        return Err(
+            "scope and includeCrossScope apply only to modes propose, bounty, and reanchor".into(),
+        );
     }
     if !matches!(mode, "propose" | "weave" | "open") && args.get("lens").is_some() {
         return Err("lens applies only to modes propose, open, and weave".into());

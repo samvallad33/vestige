@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -81,10 +81,7 @@ pub fn derive_store_passport_secret(data_dir: &Path) -> [u8; 32] {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    let tmp_path = base.join(format!(
-        ".passport.key.tmp.{}.{nanos}",
-        std::process::id()
-    ));
+    let tmp_path = base.join(format!(".passport.key.tmp.{}.{nanos}", std::process::id()));
 
     let write_tmp_ok = {
         let mut opts = OpenOptions::new();
@@ -228,7 +225,14 @@ fn is_non_filesystem_memory_tool(leaf: &str) -> bool {
         .unwrap_or(leaf);
     matches!(
         clean,
-        "recall" | "smart_recall" | "remember" | "causal_walk" | "prove" | "session" | "precedent" | "curate"
+        "recall"
+            | "smart_recall"
+            | "remember"
+            | "causal_walk"
+            | "prove"
+            | "session"
+            | "precedent"
+            | "curate"
     )
 }
 
@@ -714,9 +718,12 @@ pub fn verify_completion_claim(
     execution_receipt_hash: Option<&[u8; 32]>,
 ) -> Result<bool, &'static str> {
     let low = claim_text.to_ascii_lowercase();
-    let claims_done = low
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .any(|w| matches!(w, "completed" | "fixed" | "deployed" | "merged" | "executed" | "resolved"));
+    let claims_done = low.split(|c: char| !c.is_ascii_alphabetic()).any(|w| {
+        matches!(
+            w,
+            "completed" | "fixed" | "deployed" | "merged" | "executed" | "resolved"
+        )
+    });
     if claims_done && execution_receipt_hash.is_none() {
         return Err("ForgedReasoningMissingExecutionReceipt");
     }

@@ -131,7 +131,6 @@ pub fn theil_concentration_q16(utils: &[u64]) -> i64 {
     ((t_within as i128 * Q16_ONE as i128) / max_t as i128).clamp(0, Q16_ONE as i128) as i64
 }
 
-
 /// Apply Ruzzo-Tompa MSS + Karlin-Altschul + Theil `T`-Index within-session turn pinpointing.
 pub(in crate::retrieval) fn apply_ruzzo_theil_pinpoint_q16(ctx: &mut RankCtx<'_>) {
     if ctx.final_session_indices.is_empty()

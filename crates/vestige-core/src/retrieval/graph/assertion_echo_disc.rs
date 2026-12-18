@@ -258,7 +258,7 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
                     let th = (ctx.t_mask[ti] & topical_mask).count_ones();
                     if ep >= 22_938 && th >= t0_top.max(1) {
                         if best_ep
-                            .is_none_or(|(_, be, bh, bs)| (bh, ep, ctx.t_scene[ti]) > (bh, be, bs))
+                            .is_none_or(|(_, be, bh, bs)| (th, ep, ctx.t_scene[ti]) > (bh, be, bs))
                         {
                             best_ep = Some((pos, ep, th, ctx.t_scene[ti]));
                         }

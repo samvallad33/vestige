@@ -43,10 +43,29 @@ use serde_json::{Value, json};
 
 #[test]
 fn dedup_policy_action_completes_against_default_server() {
+    if let (Ok(probe_dir), Ok(probe_args)) = (
+        std::env::var("VESTIGE_TEST_DEDUP_ENV_PROBE_DIR"),
+        std::env::var("VESTIGE_TEST_DEDUP_ENV_PROBE_ARGS"),
+    ) {
+        let args: Value = serde_json::from_str(&probe_args).expect("parse probe args");
+        let out = run_control_plane_dedup(Path::new(&probe_dir), args);
+        assert!(out.get("error").is_none(), "{out}");
+        #[allow(
+            clippy::print_stdout,
+            reason = "subprocess env probe hands JSON payload back to parent test"
+        )]
+        {
+            println!("DEDUP_PROBE_JSON:{out}");
+        }
+        return;
+    }
+
     let defaults = tempfile::tempdir().expect("defaults dir");
     let mut first = Session::spawn(defaults.path(), &[]);
     first.assert_strict_three_tool_agent_surface();
-    let got = first.policy(json!({ "action": "policy" }));
+    drop(first);
+
+    let got = run_control_plane_dedup_with_env(defaults.path(), &[], json!({ "action": "policy" }));
     assert!(got.get("error").is_none(), "{got}");
     assert_eq!(got["autoApply"], json!(false));
     assert_close(got["matchThreshold"].as_f64().unwrap(), 0.86);
@@ -56,7 +75,6 @@ fn dedup_policy_action_completes_against_default_server() {
         "Two-threshold merge policy. Pass match_threshold / possible_threshold / auto_apply to change it."
     );
     assert!(got.get("updated").is_none(), "{got}");
-    drop(first);
     assert!(!defaults.path().join("merge-policy.json").exists());
 
     let saved = tempfile::tempdir().expect("saved dir");
@@ -65,20 +83,22 @@ fn dedup_policy_action_completes_against_default_server() {
         ("VESTIGE_MERGE_POSSIBLE_THRESHOLD", "0.20"),
         ("VESTIGE_MERGE_AUTO_APPLY", "true"),
     ];
-    let mut from_env = Session::spawn(saved.path(), &env);
-    let env_policy = from_env.policy(json!({ "action": "policy" }));
+    let env_policy =
+        run_control_plane_dedup_with_env(saved.path(), &env, json!({ "action": "policy" }));
     assert_close(env_policy["matchThreshold"].as_f64().unwrap(), 0.50);
     assert_close(env_policy["possibleThreshold"].as_f64().unwrap(), 0.20);
     assert_eq!(env_policy["autoApply"], json!(true));
-    drop(from_env);
 
-    let mut writer = Session::spawn(saved.path(), &env);
-    let updated = writer.policy(json!({
-        "action": "policy",
-        "match_threshold": 0.4,
-        "possible_threshold": 0.99,
-        "auto_apply": false
-    }));
+    let updated = run_control_plane_dedup_with_env(
+        saved.path(),
+        &env,
+        json!({
+            "action": "policy",
+            "match_threshold": 0.4,
+            "possible_threshold": 0.99,
+            "auto_apply": false
+        }),
+    );
     assert_eq!(updated["updated"], json!(true));
     assert_eq!(updated["autoApply"], json!(false));
     assert_close(updated["matchThreshold"].as_f64().unwrap(), 0.4);
@@ -89,18 +109,90 @@ fn dedup_policy_action_completes_against_default_server() {
             .unwrap()
             .starts_with("Policy saved.")
     );
-    drop(writer);
 
-    let mut reread = Session::spawn(saved.path(), &env);
-    let persisted = reread.policy(json!({ "action": "policy" }));
+    let persisted =
+        run_control_plane_dedup_with_env(saved.path(), &env, json!({ "action": "policy" }));
     assert_eq!(persisted["autoApply"], json!(false));
     assert_close(persisted["matchThreshold"].as_f64().unwrap(), 0.4);
     assert_close(persisted["possibleThreshold"].as_f64().unwrap(), 0.4);
     assert!(persisted.get("updated").is_none(), "{persisted}");
-    drop(reread);
 
     assert_no_sqlite(defaults.path());
     assert_no_sqlite(saved.path());
+}
+
+fn run_control_plane_dedup(data_dir: &Path, args: Value) -> Value {
+    let storage = vestige_mcp::strata_memory::open(data_dir).expect("open");
+    let cognitive = std::sync::Arc::new(tokio::sync::Mutex::new(
+        vestige_mcp::cognitive::CognitiveEngine::new(),
+    ));
+    let server =
+        vestige_mcp::server::McpServer::new(storage, cognitive).with_control_plane_authority();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    rt.block_on(async {
+        let init = vestige_mcp::protocol::types::JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "initialize".to_string(),
+            params: Some(json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "dedup-policy-control", "version": "1"}
+            })),
+        };
+        let _ = server.handle_request(init).await;
+        let req = vestige_mcp::protocol::types::JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(2)),
+            method: "tools/call".to_string(),
+            params: Some(json!({ "name": "dedup", "arguments": args })),
+        };
+        let resp = server.handle_request(req).await.expect("response");
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let result = resp.result.expect("result");
+        assert_ne!(result["isError"], json!(true), "{result}");
+        result["structuredContent"].clone()
+    })
+}
+
+fn run_control_plane_dedup_with_env(data_dir: &Path, extra: &[(&str, &str)], args: Value) -> Value {
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        "dedup_policy_action_completes_against_default_server",
+        "--nocapture",
+    ]);
+    for (key, _) in std::env::vars() {
+        if key.starts_with("VESTIGE_") || key.starts_with("REDMINE_") || key.starts_with("GITHUB_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("VESTIGE_TEST_DEDUP_ENV_PROBE_DIR", data_dir)
+        .env("VESTIGE_TEST_DEDUP_ENV_PROBE_ARGS", args.to_string())
+        .env("VESTIGE_DASHBOARD_ENABLED", "false")
+        .env("VESTIGE_HTTP_ENABLED", "false")
+        .env("RUST_LOG", "error");
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("spawn env probe");
+    assert!(
+        out.status.success(),
+        "env probe failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("DEDUP_PROBE_JSON:"))
+        .unwrap_or_else(|| panic!("missing DEDUP_PROBE_JSON in stdout:\n{stdout}"));
+    serde_json::from_str(line).expect("parse probe json")
 }
 
 fn assert_close(got: f64, expect: f64) {
@@ -209,11 +301,20 @@ impl Session {
                 .contains("TOOL_NOT_EXPOSED_TO_AGENT"),
             "{agent_denied}"
         );
-    }
 
-    fn policy(&mut self, args: Value) -> Value {
-        vestige_mcp::attach::call_tool_blocking(&self.data_dir, "dedup", args)
-            .expect("dedup policy over local owner IPC")
+        assert!(
+            !self.data_dir.join(".serve.control").exists(),
+            "default Agent server must not publish .serve.control"
+        );
+        let ipc_denied = vestige_mcp::attach::call_tool_blocking(
+            &self.data_dir,
+            "dedup",
+            json!({ "action": "policy" }),
+        );
+        assert!(
+            ipc_denied.is_err(),
+            "Agent IPC must refuse control-plane dedup escalation: {ipc_denied:?}"
+        );
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Value {

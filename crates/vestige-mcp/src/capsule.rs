@@ -591,8 +591,12 @@ fn execute_inner(
     let body = match crate::attach::try_serve_lock(data_dir) {
         Ok(None) => body_through_owner(data_dir, &request)?,
         Ok(Some(lock)) => {
-            let storage = strata_memory::open(data_dir).map_err(|err| err.to_string())?;
+            let lock = std::sync::Arc::new(lock);
+            let storage =
+                strata_memory::open_with_serve_lock(data_dir, std::sync::Arc::clone(&lock))
+                    .map_err(|err| err.to_string())?;
             let value = session_tool(storage.as_ref(), Some(&request_value(&request)))?;
+            drop(storage);
             drop(lock);
             value
                 .get("body")

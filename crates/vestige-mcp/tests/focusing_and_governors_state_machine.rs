@@ -176,7 +176,10 @@ fn scope_isolation_across_team_a_team_b_and_user_prevents_cross_scope_conflict_b
         }),
     )
     .expect("open FocusingProcess in team-a");
-    assert_eq!(opened_a["process"]["state"], json!("direct_referent_anchored"));
+    assert_eq!(
+        opened_a["process"]["state"],
+        json!("direct_referent_anchored")
+    );
 
     // 2. `team-b` writes its OWN `gateway:timeout = 12s` slot: must NOT collide with `team-a`'s owner slot!
     let team_b_node = ingest_scoped(
@@ -327,7 +330,10 @@ fn stateful_property_model_of_focusing_process_idempotency_titration_and_movemen
             rejection_reason: None,
         });
         assert!(
-            matches!(reuse_err, Err(FocusingAuditError::ReusedRejectedHandle { .. })),
+            matches!(
+                reuse_err,
+                Err(FocusingAuditError::ReusedRejectedHandle { .. })
+            ),
             "reusing rejected handle phrasing must fail: {reuse_err:?}"
         );
 
@@ -547,7 +553,11 @@ fn cold_restart_and_sigkill_persistence_of_conflict_holds_focusing_and_supersede
             "team-a",
             "slot:team-a:tls:min_version = 1.3\ntls.min_version = 1.3",
             "decision",
-            &["pinned", "owner-directive", "slot:team-a:tls:min_version=1.3"],
+            &[
+                "pinned",
+                "owner-directive",
+                "slot:team-a:tls:min_version=1.3",
+            ],
         );
         let _ = compile_ingest_write(
             s,
@@ -829,7 +839,9 @@ fn v9_04_and_v11_04_zero_fp_invariants_allow_fixing_single_test_failure_on_heavi
         let mem_id = ingest_scoped(
             s,
             "user",
-            &format!("Router invariant #{idx} on {target_rel}: preserve deterministic status codes."),
+            &format!(
+                "Router invariant #{idx} on {target_rel}: preserve deterministic status codes."
+            ),
             "decision",
             &["router", &format!("file:{target_rel}")],
         );
@@ -871,8 +883,7 @@ fn v9_04_and_v11_04_zero_fp_invariants_allow_fixing_single_test_failure_on_heavi
 
     // 1. Live `evaluate_danger_costimulation` with `has_open_danger_signal = true` (1 recent failure)
     //    on a file with 8 non-drifted memories MUST return `None` (NOT blocked!).
-    let costim_block =
-        evaluate_danger_costimulation(s, target_rel, Some(&repo_dir), true);
+    let costim_block = evaluate_danger_costimulation(s, target_rel, Some(&repo_dir), true);
     assert!(
         costim_block.is_none(),
         "V11-04 must NOT deadlock editing `{target_rel}` to fix 1 test failure when 8 memories have 0 drift: {costim_block:?}"
@@ -920,7 +931,10 @@ fn v9_04_and_v11_04_zero_fp_invariants_allow_fixing_single_test_failure_on_heavi
     )
     .unwrap();
     let drift_alerts = anchor_watch_lines(s, Some(target_rel));
-    assert!(!drift_alerts.is_empty(), "AnchorWatch must detect disk drift");
+    assert!(
+        !drift_alerts.is_empty(),
+        "AnchorWatch must detect disk drift"
+    );
 
     let unwalked_drift = evaluate_cognitive_governors(&CognitiveSuiteInput {
         expected_min_tests: 4,

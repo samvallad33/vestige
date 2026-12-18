@@ -49,6 +49,8 @@ export function clear_strata_graph(): void;
 
 export function drain_audio_triggers(out_floats: Float32Array): number;
 
+export function edge_count(): number;
+
 export function events_dropped_count(): bigint;
 
 export function focus_on_node(idx: number): void;
@@ -58,6 +60,10 @@ export function mark_node_suppressed(uid_lo: number, uid_hi: number, suppressed:
 export function mount_observatory(canvas: HTMLCanvasElement): Promise<void>;
 
 export function mount_observatory_offscreen(width: number, height: number): Promise<void>;
+
+export function node_count(): number;
+
+export function node_kind_at(idx: number): number;
 
 export function node_uid_hi(idx: number): number;
 
@@ -91,6 +97,8 @@ export function set_strata_edges(flat_quads: Uint32Array): void;
 
 export function set_top_down_plan(plan_2d: boolean): void;
 
+export function solve_causal_layout(iterations: number): void;
+
 export function solve_strata_layout(iterations: number): void;
 
 export function step_and_render(dt_sec: number, width: number, height: number): void;
@@ -109,11 +117,14 @@ export interface InitOutput {
     readonly __wbg_observatoryrenderer_free: (a: number, b: number) => void;
     readonly clear_strata_graph: () => void;
     readonly drain_audio_triggers: (a: number, b: number, c: number) => number;
+    readonly edge_count: () => number;
     readonly events_dropped_count: () => bigint;
     readonly focus_on_node: (a: number) => void;
     readonly mark_node_suppressed: (a: number, b: number, c: number) => void;
     readonly mount_observatory: (a: number) => number;
     readonly mount_observatory_offscreen: (a: number, b: number) => number;
+    readonly node_count: () => number;
+    readonly node_kind_at: (a: number) => number;
     readonly node_uid_hi: (a: number) => number;
     readonly node_uid_lo: (a: number) => number;
     readonly observatoryoffscreenrenderer_clear_strata_graph: (a: number) => void;
@@ -162,14 +173,15 @@ export interface InitOutput {
     readonly set_selected_node: (a: number) => void;
     readonly set_strata_edges: (a: number, b: number) => void;
     readonly set_top_down_plan: (a: number) => void;
+    readonly solve_causal_layout: (a: number) => void;
     readonly solve_strata_layout: (a: number) => void;
     readonly step_and_render: (a: number, b: number, c: number) => void;
     readonly step_and_render_offscreen: (a: number, b: number, c: number) => number;
     readonly upsert_strata_node: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly zoom_camera: (a: number) => void;
-    readonly __wasm_bindgen_func_elem_1381: (a: number, b: number, c: number, d: number) => void;
-    readonly __wasm_bindgen_func_elem_1396: (a: number, b: number, c: number, d: number) => void;
-    readonly __wasm_bindgen_func_elem_439: (a: number, b: number, c: number) => void;
+    readonly __wasm_bindgen_func_elem_1387: (a: number, b: number, c: number, d: number) => void;
+    readonly __wasm_bindgen_func_elem_1402: (a: number, b: number, c: number, d: number) => void;
+    readonly __wasm_bindgen_func_elem_445: (a: number, b: number, c: number) => void;
     readonly __wbindgen_export: (a: number, b: number) => number;
     readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_export3: (a: number) => void;

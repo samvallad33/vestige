@@ -2,6 +2,17 @@
 //! the pre-checks pass. A SIGKILL mid-import leaves `--to` untouched; the
 //! next run deletes the staging directory and finishes one receipt.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::assert_is_empty,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::manual_let_else,
+    reason = "feature-gated integration test harness"
+)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -140,7 +151,13 @@ fn sigkill_mid_import_rerun_finishes_one_receipt() {
     }
 
     child.kill().expect("SIGKILL");
-    #[cfg_attr(not(unix), allow(unused_variables))]
+    #[cfg_attr(
+        not(unix),
+        allow(
+            unused_variables,
+            reason = "Unix-only SIGKILL signal assertion uses status"
+        )
+    )]
     let status = child.wait().unwrap();
     #[cfg(unix)]
     {

@@ -2,8 +2,13 @@
 
 use std::fmt;
 
-/// Largest content the secret scanner will walk (16 MiB).
+/// Window size walked per secret-scan pass (16 MiB). Inputs larger than this are
+/// scanned in overlapping windows of `MAX_SCAN_BYTES` with `SCAN_WINDOW_OVERLAP_BYTES`
+/// overlap so no tail content is silently skipped.
 pub const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+/// Byte overlap preserved between consecutive 16 MiB secret-scan windows so secrets
+/// (including multi-KiB PEM private keys) straddling a window boundary are never missed.
+pub const SCAN_WINDOW_OVERLAP_BYTES: usize = 16 * 1024;
 /// Maximum distinct findings kept per [`SecretKind`].
 pub const MAX_FINDINGS_PER_KIND: usize = 64;
 /// Minimum Shannon entropy (bits/byte) required on token-bounded and labeled secrets.
@@ -100,23 +105,41 @@ impl fmt::Display for SecretFinding {
 }
 
 /// Scan `content` for known blocking credential shapes and review-only entropy candidates.
+/// Payloads exceeding [`MAX_SCAN_BYTES`] (16 MiB) are scanned in overlapping UTF-8 aligned
+/// windows so no tail secret or boundary-straddling credential is silently skipped.
 pub fn scan_secrets(content: &str) -> Vec<SecretFinding> {
     let mut findings = Vec::new();
-    let content = if content.len() > MAX_SCAN_BYTES {
-        let end = content.floor_char_boundary(MAX_SCAN_BYTES);
-        tracing::warn!(
-            bytes = content.len(),
-            scanned = end,
-            "Secret scan truncated to its byte budget; the tail was not scanned"
-        );
-        content.get(..end).unwrap_or(content)
-    } else {
-        content
-    };
+    if content.len() <= MAX_SCAN_BYTES {
+        scan_secrets_window(content, &mut findings);
+        return findings;
+    }
 
+    let mut start = 0usize;
+    while start < content.len() {
+        let target_end = start.saturating_add(MAX_SCAN_BYTES).min(content.len());
+        let mut end = content.floor_char_boundary(target_end);
+        if end <= start {
+            end = content.ceil_char_boundary(target_end.min(content.len()));
+            if end <= start {
+                break;
+            }
+        }
+        if let Some(window) = content.get(start..end) {
+            scan_secrets_window(window, &mut findings);
+        }
+        if end >= content.len() {
+            break;
+        }
+        let next_start = content.floor_char_boundary(end.saturating_sub(SCAN_WINDOW_OVERLAP_BYTES));
+        start = if next_start > start { next_start } else { end };
+    }
+    findings
+}
+
+fn scan_secrets_window(content: &str, findings: &mut Vec<SecretFinding>) {
     let mut add_blocking = |kind: SecretKind, matches: Vec<&str>| {
         for value in matches {
-            push_finding(&mut findings, kind, SecretConfidence::Blocking, value);
+            push_finding(findings, kind, SecretConfidence::Blocking, value);
         }
     };
 
@@ -174,8 +197,7 @@ pub fn scan_secrets(content: &str) -> Vec<SecretFinding> {
         );
     }
 
-    scan_labelled_secret_values(content, &mut findings);
-    findings
+    scan_labelled_secret_values(content, findings);
 }
 
 fn push_finding(
@@ -221,11 +243,7 @@ fn is_embedded_in_base64_blob(bytes: &[u8], start: usize, end: usize) -> bool {
         return false;
     }
     // Preserve `://` URI authority boundaries if any.
-    if left_b64
-        && start >= 3
-        && bytes.get(start - 3..start) == Some(b"://")
-        && !right_b64
-    {
+    if left_b64 && start >= 3 && bytes.get(start - 3..start) == Some(b"://") && !right_b64 {
         return false;
     }
     let mut b_start = start;
@@ -237,10 +255,7 @@ fn is_embedded_in_base64_blob(bytes: &[u8], start: usize, end: usize) -> bool {
         b_start -= 1;
     }
     let mut b_end = end;
-    while bytes
-        .get(b_end)
-        .is_some_and(|&b| is_base64_payload_char(b))
-    {
+    while bytes.get(b_end).is_some_and(|&b| is_base64_payload_char(b)) {
         b_end += 1;
     }
     b_end.saturating_sub(b_start) >= 40
@@ -251,9 +266,7 @@ fn has_token_boundaries(bytes: &[u8], start: usize, end: usize) -> bool {
         .checked_sub(1)
         .and_then(|idx| bytes.get(idx))
         .is_none_or(|&b| !is_ident_boundary_char(b));
-    let right_ok = bytes
-        .get(end)
-        .is_none_or(|&b| !is_ident_boundary_char(b));
+    let right_ok = bytes.get(end).is_none_or(|&b| !is_ident_boundary_char(b));
     left_ok && right_ok && !is_embedded_in_base64_blob(bytes, start, end)
 }
 
@@ -525,7 +538,6 @@ fn pem_private_key_runs(content: &str) -> Vec<&str> {
                 continue;
             };
             if b64_body.len() < MIN_PEM_BASE64_CHARS
-                || is_placeholder_secret(&b64_body, &b64_body)
                 || shannon_entropy(&b64_body) < MIN_PEM_BODY_ENTROPY
             {
                 continue;
@@ -728,9 +740,8 @@ fn scan_labelled_secret_values(content: &str, findings: &mut Vec<SecretFinding>)
                     val_start += 1;
                 }
 
-                let candidate_opt = if let Some(&quote) = bytes
-                    .get(val_start)
-                    .filter(|&&b| matches!(b, b'"' | b'\''))
+                let candidate_opt = if let Some(&quote) =
+                    bytes.get(val_start).filter(|&&b| matches!(b, b'"' | b'\''))
                 {
                     let inner_start = val_start + 1;
                     let mut inner_end = inner_start;
@@ -811,4 +822,35 @@ pub fn shannon_entropy(value: &str) -> f64 {
             -p * p.log2()
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SCAN_BYTES, SecretKind, scan_secrets};
+
+    #[test]
+    fn scan_secrets_scans_overlapping_windows_past_16_mib_without_truncation() {
+        let prefix = ["gh", "p_"].concat();
+        let boundary_token = format!("{prefix}9kQ4mX7vP2nR8wL5cT1bZ6jH3yF0dS8uE4aM");
+        let tail_token = format!("{prefix}7wR3pN9kV5xM2cQ8jL4tB6hY1fD0sU9eK3nP");
+
+        // Place one token straddling the exact 16 MiB window edge and a second token past 16 MiB.
+        let mut payload = String::with_capacity(MAX_SCAN_BYTES + 4096);
+        let pad_before_boundary = MAX_SCAN_BYTES - 12;
+        payload.extend(std::iter::repeat_n(' ', pad_before_boundary));
+        payload.push_str(&boundary_token);
+        payload.extend(std::iter::repeat_n(' ', 2048));
+        payload.push_str(&tail_token);
+        payload.push('\n');
+
+        let findings = scan_secrets(&payload);
+        let gh_hits = findings
+            .iter()
+            .filter(|f| f.kind == SecretKind::GitHubToken && f.blocks_ingestion())
+            .count();
+        assert_eq!(
+            gh_hits, 2,
+            "both boundary-straddling and post-16MiB tokens must be detected without truncation: {findings:?}"
+        );
+    }
 }

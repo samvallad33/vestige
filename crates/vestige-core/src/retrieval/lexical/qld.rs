@@ -35,7 +35,7 @@ pub(in crate::retrieval) fn qld_term_q16(
     }
     let num = (tf_q8 as u128) * (n_docs as u128) * (avdl_q8 as u128);
     let den = (mu_q8 as u128) * (df_doc as u128);
-    let ratio_q16 = ((num << 16) / den.max(1)).min((u64::MAX / 2) as u128) as u64;
+    let ratio_q16 = ((num << 8) / den.max(1)).min((u64::MAX / 2) as u128) as u64;
     let one_plus_q16 = (Q16 as u64).saturating_add(ratio_q16);
     log2_q16(one_plus_q16).max(0) as u64
 }

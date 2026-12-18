@@ -2,6 +2,27 @@
 //! one allowed RETIRE and one held RETIRE on Strata, withheld erasure enforcement, and
 //! `vestige strata-verify` on both fresh and v3.1.1 migrated stores.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::assert_is_empty,
+    clippy::needless_pass_by_value,
+    clippy::manual_assert,
+    clippy::manual_let_else,
+    clippy::redundant_closure_for_method_calls,
+    clippy::map_unwrap_or,
+    clippy::print_stderr,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::semicolon_if_nothing_returned,
+    clippy::redundant_clone,
+    reason = "feature-gated integration test harness"
+)]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio as ProcessStdio};
@@ -205,7 +226,10 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
                 "outputProfile": "standard"
             }),
         );
-        let edit_successor = superseded["nodeId"].as_str().expect("successor").to_string();
+        let edit_successor = superseded["nodeId"]
+            .as_str()
+            .expect("successor")
+            .to_string();
         assert_ne!(edit_successor, edit_source);
         assert!(
             superseded["receiptId"]
@@ -231,7 +255,13 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
             "{live}"
         );
         mcp.close();
-        (allowed_id, held_id, successor_id, edit_source, edit_successor)
+        (
+            allowed_id,
+            held_id,
+            successor_id,
+            edit_source,
+            edit_successor,
+        )
     };
 
     let log_dir = dir.join("log");
@@ -444,7 +474,11 @@ fn stdio_erasure_is_withheld_and_writes_nothing() {
         }
         mcp.close();
     }
-    assert_eq!(log_files(&dir), before, "a refused call changed the Strata log");
+    assert_eq!(
+        log_files(&dir),
+        before,
+        "a refused call changed the Strata log"
+    );
 
     {
         let mut mcp = spawn(env!("CARGO_BIN_EXE_vestige-mcp"), &dir);

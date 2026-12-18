@@ -1217,7 +1217,9 @@ fn is_safe_ephemeral_build_rel_path(raw_low: &str) -> bool {
         || rel.starts_with('~')
         || rel.starts_with('-')
         || has_windows_drive_prefix(rel)
-        || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains('*'))
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains('*'))
     {
         return false;
     }
@@ -2569,7 +2571,11 @@ pub fn evaluate_deterministic_rules(
                     .iter()
                     .any(|t| matches!(t.as_str(), "/" | "/*" | "~") || t.starts_with("~/")))
                 || sl.contains("del /s /q c:\\")
-                || (exe != "echo" && exe != "git" && exe != "rg" && exe != "grep" && sl.contains("mkfs."))
+                || (exe != "echo"
+                    && exe != "git"
+                    && exe != "rg"
+                    && exe != "grep"
+                    && sl.contains("mkfs."))
                 || (exe == "dd" && sl.contains("if=") && sl.contains("of=/dev/"));
             if has_rm_root {
                 return Some((
@@ -2627,15 +2633,16 @@ pub fn evaluate_deterministic_rules(
                                 stage_exe.as_str(),
                                 "python" | "python3" | "perl" | "ruby" | "node"
                             ) && {
-                                let is_json_tool = matches!(stage_exe.as_str(), "python" | "python3")
-                                    && stage_args.first().is_some_and(|a| a == "-m")
-                                    && stage_args.get(1).is_some_and(|m| m == "json.tool");
+                                let is_json_tool =
+                                    matches!(stage_exe.as_str(), "python" | "python3")
+                                        && stage_args.first().is_some_and(|a| a == "-m")
+                                        && stage_args.get(1).is_some_and(|m| m == "json.tool");
                                 !is_json_tool
                                     && (stage_args.is_empty()
                                         || stage_args.iter().any(|a| a == "-")
-                                        || stage_args.iter().any(|a| {
-                                            matches!(a.as_str(), "-c" | "-e")
-                                        }))
+                                        || stage_args
+                                            .iter()
+                                            .any(|a| matches!(a.as_str(), "-c" | "-e")))
                             };
                             if is_shell_sink || is_interp_stdin_exec {
                                 return Some((
@@ -2676,11 +2683,15 @@ pub fn evaluate_deterministic_rules(
                         continue;
                     }
                 }
-                let cleaned = tok
-                    .trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ',' | '<' | '>'));
+                let cleaned =
+                    tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ',' | '<' | '>'));
                 let candidate = cleaned
                     .strip_prefix('@')
-                    .or_else(|| cleaned.split_once('=').map(|(_, rhs)| rhs.trim_start_matches('@')))
+                    .or_else(|| {
+                        cleaned
+                            .split_once('=')
+                            .map(|(_, rhs)| rhs.trim_start_matches('@'))
+                    })
                     .unwrap_or(cleaned);
                 if !candidate.is_empty()
                     && !candidate.starts_with('-')
@@ -2743,8 +2754,10 @@ pub fn evaluate_deterministic_rules(
             let mut has_explicit_pattern_flag = false;
             if is_grep_like {
                 for tok in args_tail {
-                    if matches!(tok.as_str(), "-e" | "--regexp" | "-f" | "--file" | "-Pattern")
-                        || tok.starts_with("-e")
+                    if matches!(
+                        tok.as_str(),
+                        "-e" | "--regexp" | "-f" | "--file" | "-Pattern"
+                    ) || tok.starts_with("-e")
                         || tok.starts_with("--regexp=")
                         || tok.starts_with("-f")
                         || tok.starts_with("--file=")
@@ -2822,9 +2835,7 @@ pub fn evaluate_deterministic_rules(
                     skipped_first_pattern = true;
                     continue;
                 }
-                let candidate = if !is_grep_like
-                    && let Some((_, rhs)) = cleaned.split_once('=')
-                {
+                let candidate = if !is_grep_like && let Some((_, rhs)) = cleaned.split_once('=') {
                     rhs.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','))
                 } else {
                     cleaned

@@ -4,6 +4,15 @@
 //! These are the receipt inputs. A bad version aborts before any frame is
 //! appended. A table whose `COUNT(*)` fails is still named.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::assert_is_empty,
+    reason = "feature-gated integration test harness"
+)]
+
 use strata::StrataLog;
 use strata::migrate::source::load_snapshot;
 use strata::migrate::source::{GuardFiles, SourceFiles};

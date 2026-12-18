@@ -153,6 +153,54 @@ impl Server {
     }
 }
 
+fn control_plane_call(data_dir: &Path, name: &str, arguments: Value) -> Result<Value, String> {
+    let storage = vestige_mcp::strata_memory::open(data_dir).map_err(|e| e.to_string())?;
+    let cognitive = std::sync::Arc::new(tokio::sync::Mutex::new(
+        vestige_mcp::cognitive::CognitiveEngine::new(),
+    ));
+    let server =
+        vestige_mcp::server::McpServer::new(storage, cognitive).with_control_plane_authority();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let init = vestige_mcp::protocol::types::JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "initialize".to_string(),
+            params: Some(json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "unavailable-control", "version": "1" },
+            })),
+        };
+        let _ = server.handle_request(init).await;
+        let req = vestige_mcp::protocol::types::JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(2)),
+            method: "tools/call".to_string(),
+            params: Some(json!({ "name": name, "arguments": arguments })),
+        };
+        let resp = server
+            .handle_request(req)
+            .await
+            .ok_or_else(|| "no json-rpc response".to_string())?;
+        if let Some(err) = resp.error {
+            return Err(err.message);
+        }
+        let result = resp.result.unwrap_or(Value::Null);
+        if result["isError"] == json!(true) {
+            let msg = result["structuredContent"]["error"]
+                .as_str()
+                .or_else(|| result["content"][0]["text"].as_str())
+                .map_or_else(|| result.to_string(), str::to_string);
+            return Err(msg);
+        }
+        Ok(result.get("structuredContent").cloned().unwrap_or(result))
+    })
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.stdin.take();
@@ -212,9 +260,21 @@ fn consolidate_is_withheld_not_a_zero_success() {
         "{agent_refused}"
     );
 
-    // Control-plane IPC still refuses `consolidate` with `unavailable_in_4_0`.
-    let text = server
-        .admin_ipc("maintain", json!({"action": "consolidate"}))
+    // Default Agent server must not mint `.serve.control` and refuses Admin IPC escalation.
+    assert!(
+        !dir.join(".serve.control").exists(),
+        "default Agent server must not publish .serve.control"
+    );
+    assert!(
+        server
+            .admin_ipc("maintain", json!({"action": "consolidate"}))
+            .is_err(),
+        "Agent IPC must refuse Admin maintain call"
+    );
+    drop(server);
+
+    // Control-plane still refuses `consolidate` with `unavailable_in_4_0`.
+    let text = control_plane_call(&dir, "maintain", json!({"action": "consolidate"}))
         .expect_err("consolidate must be withheld");
     assert!(text.contains("unavailable_in_4_0:"), "{text}");
     assert!(text.contains("maintain action 'consolidate'"), "{text}");
@@ -224,16 +284,15 @@ fn consolidate_is_withheld_not_a_zero_success() {
     );
     assert!(!text.contains("nodesProcessed"), "{text}");
 
-    let alias_text = server
-        .admin_ipc("consolidate", json!({}))
+    let alias_text = control_plane_call(&dir, "consolidate", json!({}))
         .expect_err("consolidate alias must be withheld");
     assert!(
-        alias_text.contains("unavailable_in_4_0:") && alias_text.contains("maintain action 'consolidate'"),
+        alias_text.contains("unavailable_in_4_0:")
+            && alias_text.contains("maintain action 'consolidate'"),
         "{alias_text}"
     );
 
-    let bad_phase = server
-        .admin_ipc("consolidate", json!({"phase": "embeddings"}))
+    let bad_phase = control_plane_call(&dir, "consolidate", json!({"phase": "embeddings"}))
         .expect_err("bad phase must fail");
     assert!(bad_phase.contains("phase must be"), "{bad_phase}");
 
@@ -260,9 +319,15 @@ fn dedup_scan_keeps_the_real_report_and_marks_the_gated_one_unavailable() {
     server.handshake();
     seed(&mut server, 2);
 
-    let scan = server
-        .admin_ipc("dedup", json!({"action": "scan"}))
-        .expect("dedup scan");
+    assert!(
+        server
+            .admin_ipc("dedup", json!({"action": "scan"}))
+            .is_err(),
+        "Agent IPC must refuse Admin dedup call"
+    );
+    drop(server);
+
+    let scan = control_plane_call(&dir, "dedup", json!({"action": "scan"})).expect("dedup scan");
     let merge = &scan["mergeCandidates"];
     assert_eq!(merge["status"], "unavailable", "{scan}");
     assert_eq!(merge["reason"], "embeddings_unavailable");
@@ -296,9 +361,16 @@ fn dream_and_dream_compile_say_what_they_cannot_discover() {
     server.handshake();
     seed(&mut server, 9);
 
-    let dream = server
-        .admin_ipc("maintain", json!({"action": "dream"}))
-        .expect("maintain dream");
+    assert!(
+        server
+            .admin_ipc("maintain", json!({"action": "dream"}))
+            .is_err(),
+        "Agent IPC must refuse Admin maintain dream call"
+    );
+    drop(server);
+
+    let dream =
+        control_plane_call(&dir, "maintain", json!({"action": "dream"})).expect("maintain dream");
     assert_eq!(dream["status"], "completed");
     assert_eq!(dream["discovery"]["status"], "unavailable", "{dream}");
     assert_eq!(dream["discovery"]["reason"], "embeddings_unavailable");
@@ -312,8 +384,7 @@ fn dream_and_dream_compile_say_what_they_cannot_discover() {
         "{dream}"
     );
 
-    let compile = server
-        .admin_ipc("maintain", json!({"action": "dream_compile"}))
+    let compile = control_plane_call(&dir, "maintain", json!({"action": "dream_compile"}))
         .expect("maintain dream_compile");
     assert_eq!(compile["status"], "compiled");
     assert_eq!(compile["discovery"]["status"], "unavailable", "{compile}");
@@ -336,9 +407,16 @@ fn dream_with_recorded_edges_does_not_claim_emptiness() {
     server.handshake();
     seed(&mut server, 3);
 
-    let dream = server
-        .admin_ipc("maintain", json!({"action": "dream"}))
-        .expect("maintain dream");
+    assert!(
+        server
+            .admin_ipc("maintain", json!({"action": "dream"}))
+            .is_err(),
+        "Agent IPC must refuse Admin maintain dream call"
+    );
+    drop(server);
+
+    let dream =
+        control_plane_call(&dir, "maintain", json!({"action": "dream"})).expect("maintain dream");
     assert_eq!(dream["status"], "completed", "{dream}");
     assert!(
         dream["edgesConsidered"].as_u64().unwrap() >= 1,
@@ -350,8 +428,7 @@ fn dream_with_recorded_edges_does_not_claim_emptiness() {
     );
     assert_eq!(dream["discovery"]["status"], "unavailable");
 
-    let compile = server
-        .admin_ipc("maintain", json!({"action": "dream_compile"}))
+    let compile = control_plane_call(&dir, "maintain", json!({"action": "dream_compile"}))
         .expect("maintain dream_compile");
     assert!(compile["emptyBecause"].is_null(), "{compile}");
     assert_eq!(compile["discovery"]["status"], "unavailable");
@@ -459,8 +536,15 @@ fn a_demote_explains_why_retrievability_reads_one() {
     }));
     let id = saved["nodeId"].as_str().unwrap().to_string();
 
-    let demoted = server
-        .admin_ipc("curate", json!({"action": "demote", "id": id}))
+    assert!(
+        server
+            .admin_ipc("curate", json!({"action": "demote", "id": id}))
+            .is_err(),
+        "Agent IPC must refuse Admin curate demote call"
+    );
+    drop(server);
+
+    let demoted = control_plane_call(&dir, "curate", json!({"action": "demote", "id": id}))
         .expect("demote via curate");
     assert_eq!(demoted["success"], true, "{demoted}");
     let text = demoted.to_string();

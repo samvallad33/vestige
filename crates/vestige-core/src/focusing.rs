@@ -190,7 +190,9 @@ pub fn clear_a_space(candidates: &[SpaceCandidate], titration_cap: usize) -> Cle
         .filter(|p| p.kind != ConcernKind::DormantIntention)
         .map(|p| u64::from(p.priority_score))
         .fold(0_u64, u64::saturating_add);
-    let denom = BURDEN_HALF_SATURATION.saturating_add(weighted_burden).max(1);
+    let denom = BURDEN_HALF_SATURATION
+        .saturating_add(weighted_burden)
+        .max(1);
     let ratio_u64 = (10_000_u64.saturating_mul(BURDEN_HALF_SATURATION)) / denom;
     let clear_space_ratio_bps = u32::try_from(ratio_u64.min(10_000)).unwrap_or(10_000);
 

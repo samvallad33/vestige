@@ -598,10 +598,7 @@ pub fn reflex_line(storage: &Storage, event: &str) -> Option<String> {
     type ReflexLineCacheMap = HashMap<(PathBuf, String), (u64, Option<String>)>;
     static REFLEX_LINE_CACHE: OnceLock<Mutex<ReflexLineCacheMap>> = OnceLock::new();
     live_memory(storage)?;
-    if !matches!(
-        event,
-        "UserPromptSubmit" | "SessionStart" | "Stop" | "SubagentStop"
-    ) {
+    if !matches!(event, "Stop" | "SubagentStop") {
         return None;
     }
     let dir = storage.data_dir().to_path_buf();
@@ -615,12 +612,7 @@ pub fn reflex_line(storage: &Storage, event: &str) -> Option<String> {
             return cached_line.clone();
         }
     }
-    let line = match event {
-        "UserPromptSubmit" | "SessionStart" => propose_reflex_line(storage),
-        "Stop" | "SubagentStop" => unclosed_reflex_line(storage),
-        _ => None,
-    }
-    .filter(|text| !text.is_empty());
+    let line = unclosed_reflex_line(storage).filter(|text| !text.is_empty());
     if let Some(h) = head {
         let cache = REFLEX_LINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(mut guard) = cache.lock() {
@@ -628,36 +620,6 @@ pub fn reflex_line(storage: &Storage, event: &str) -> Option<String> {
         }
     }
     line
-}
-
-fn propose_reflex_line(storage: &Storage) -> Option<String> {
-    let mut request = ProposeRequest {
-        lens: Lens::Bridge,
-        scope: Some(vestige_core::DEFAULT_MEMORY_SCOPE.to_string()),
-        tags: Vec::new(),
-        limit: 1,
-        cursor: None,
-        per_memory: 1,
-    };
-    let first_of = |page: &Value| {
-        page.get("candidates")
-            .and_then(Value::as_array)
-            .and_then(|rows| rows.first())
-            .map(format_reflex_pair)
-    };
-    if let Some(line) = propose(storage, &request).ok().and_then(|p| first_of(&p)) {
-        return Some(line);
-    }
-    request.lens = Lens::Divergent;
-    propose(storage, &request).ok().and_then(|p| first_of(&p))
-}
-
-fn format_reflex_pair(candidate: &Value) -> String {
-    let s = |k: &str| candidate.get(k).and_then(Value::as_str).unwrap_or("");
-    let (first, second, question) = (s("firstId"), s("secondId"), s("compositionQuestion"));
-    format!(
-        "GhostLink: compose {first} and {second}. {question} Seal the card with ghostlink open (claim, bridge, discriminator, predict_if_true, predict_if_false) before writing a claim that joins them. recall(handle=\"{first}\") and recall(handle=\"{second}\")."
-    )
 }
 
 fn unclosed_reflex_line(storage: &Storage) -> Option<String> {
@@ -1842,4 +1804,83 @@ pub fn harden_with(memory: &StrataMemory, seeds: &[HardenSeed]) -> Vec<Value> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "unit tests assert store setup and reflex_line guarantees directly"
+)]
+mod tests {
+    use chrono::Utc;
+    use tempfile::tempdir;
+    use vestige_core::{ConnectionRecord, IngestInput};
+
+    use super::{Lens, ProposeRequest, propose, reflex_line};
+
+    #[test]
+    fn reflex_line_never_emits_compose_prompts_on_preinvocation_or_session_start() {
+        let dir = tempdir().expect("tempdir");
+        let storage = crate::strata_memory::open(dir.path()).expect("open strata");
+        let first = storage
+            .ingest(IngestInput {
+                content: "First causal invariant on settlement epoch verification.".to_string(),
+                node_type: "decision".to_string(),
+                tags: vec!["settlement-a".to_string()],
+                ..Default::default()
+            })
+            .expect("ingest first")
+            .id;
+        let second = storage
+            .ingest(IngestInput {
+                content: "Second causal invariant linking retry closure back to epoch check."
+                    .to_string(),
+                node_type: "decision".to_string(),
+                tags: vec!["settlement-b".to_string()],
+                ..Default::default()
+            })
+            .expect("ingest second")
+            .id;
+        let now = Utc::now();
+        storage
+            .save_connection(&ConnectionRecord {
+                source_id: first,
+                target_id: second,
+                strength: 0.9,
+                link_type: "closed_by".to_string(),
+                created_at: now,
+                last_activated: now,
+                activation_count: 1,
+            })
+            .expect("save closed_by edge");
+
+        let proposed = propose(
+            storage.as_ref(),
+            &ProposeRequest {
+                lens: Lens::Bridge,
+                scope: Some(vestige_core::DEFAULT_MEMORY_SCOPE.to_string()),
+                tags: Vec::new(),
+                limit: 1,
+                cursor: None,
+                per_memory: 1,
+            },
+        )
+        .expect("bridge propose");
+        assert!(
+            !proposed["candidates"]
+                .as_array()
+                .expect("candidates array")
+                .is_empty(),
+            "expected bridgeable pair so UserPromptSubmit/SessionStart suppression is non-vacuous: {proposed}"
+        );
+
+        assert!(
+            reflex_line(storage.as_ref(), "UserPromptSubmit").is_none(),
+            "UserPromptSubmit must not emit GhostLink: compose spam"
+        );
+        assert!(
+            reflex_line(storage.as_ref(), "SessionStart").is_none(),
+            "SessionStart must not emit GhostLink: compose spam"
+        );
+    }
 }

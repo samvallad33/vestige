@@ -541,9 +541,10 @@ async fn serve() {
                 std::process::exit(1);
             }
         };
-    let _serve_lock = serve_lock;
+    let serve_lock = Arc::new(serve_lock);
+    let _serve_lock = Arc::clone(&serve_lock);
 
-    let storage = match vestige_mcp::strata_memory::open(&strata_dir) {
+    let storage = match vestige_mcp::strata_memory::open_with_serve_lock(&strata_dir, serve_lock) {
         Ok(s) => {
             info!("Strata log initialized at {}", strata_dir.display());
             s
@@ -619,10 +620,6 @@ async fn serve() {
                 warm_storage.as_ref(),
                 vestige_core::DEFAULT_MEMORY_SCOPE,
             );
-            let _ = vestige_mcp::strata_memory::ghostlink::reflex_line(
-                warm_storage.as_ref(),
-                "UserPromptSubmit",
-            );
             let _ =
                 vestige_mcp::strata_memory::ghostlink::reflex_line(warm_storage.as_ref(), "Stop");
             info!("Background prewarm complete (lexicons, CircuitIndex, GhostLink reflex)");
@@ -667,7 +664,12 @@ async fn serve() {
         let storage = Arc::clone(&storage);
         let cognitive = Arc::clone(&cognitive);
         let event_tx = event_tx.clone();
-        match attach::AttachPoint::open(
+        let attach_role = if config.control_plane {
+            attach::EndpointRole::Admin
+        } else {
+            attach::EndpointRole::Agent
+        };
+        match attach::AttachPoint::open_with_role(
             &strata_dir,
             move || {
                 McpServer::new_with_events(
@@ -677,6 +679,7 @@ async fn serve() {
                 )
             },
             Some(dashboard.starter()),
+            attach_role,
         )
         .await
         {

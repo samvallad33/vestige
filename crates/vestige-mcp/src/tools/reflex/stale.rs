@@ -152,7 +152,9 @@ pub fn record(
     if found.is_empty() {
         return;
     }
-    let global = global_for(storage);
+    let Some(global) = global_for(storage) else {
+        return;
+    };
     let Ok(mut g) = global.lock() else {
         return;
     };

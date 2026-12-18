@@ -162,7 +162,6 @@ fn turn_has_1sg_or_directive_stance(tr: &TurnIx) -> bool {
     false
 }
 
-
 /// Apply Ziv-Merhav SAM Structural Tie-Breaker + Ince PID Synergy Gate + Local ITCC Rescue.
 pub(in crate::retrieval) fn apply_itcc_zmsam_pid_q16(ctx: &mut RankCtx<'_>) {
     if ctx.final_turn_indices.len() < 2

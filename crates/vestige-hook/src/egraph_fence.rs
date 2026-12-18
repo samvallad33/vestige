@@ -793,8 +793,7 @@ fn resolve_var_ref(
 ) -> String {
     if let Some((op, raw_def)) = default_spec {
         let def_clean = raw_def.trim_matches(['"', '\'']);
-        let def_resolved =
-            substitute_vars(def_clean, bindings, bound_slots, local_vars, next_slot);
+        let def_resolved = substitute_vars(def_clean, bindings, bound_slots, local_vars, next_slot);
         match bindings.get(name).cloned() {
             Some(val) if !val.is_empty() || matches!(op, "-" | "=") => return val,
             _ if bound_slots.contains_key(name) || local_vars.contains(name) => {
@@ -890,14 +889,8 @@ fn substitute_vars(
                     }
                 }
                 if is_valid_ident(&name) || is_positional_ident(&name) {
-                    let rep = resolve_var_ref(
-                        &name,
-                        None,
-                        bindings,
-                        bound_slots,
-                        local_vars,
-                        next_slot,
-                    );
+                    let rep =
+                        resolve_var_ref(&name, None, bindings, bound_slots, local_vars, next_slot);
                     out.push_str(&rep);
                     i = j;
                     continue;
@@ -1316,7 +1309,8 @@ fn unwrap_shell_and_normalize_into(
             .into_iter()
             .enumerate()
             .map(|(idx, tok)| {
-                if is_sql_casefold || (idx == 0 && !tok.starts_with("./") && !tok.starts_with("../"))
+                if is_sql_casefold
+                    || (idx == 0 && !tok.starts_with("./") && !tok.starts_with("../"))
                 {
                     tok.to_ascii_lowercase()
                 } else {

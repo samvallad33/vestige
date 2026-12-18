@@ -623,10 +623,7 @@ pub fn run_import(
                         for fp in &rec.file_paths {
                             if let Some(norm) = normalize_safe_relative_path(fp)
                                 && (git.verify_file_at_commit(&full_sha, &norm)
-                                    || git
-                                        .commits
-                                        .get(&full_sha)
-                                        .is_some_and(BTreeSet::is_empty))
+                                    || git.commits.get(&full_sha).is_some_and(BTreeSet::is_empty))
                             {
                                 verified_files.push(norm);
                             } else {

@@ -145,6 +145,16 @@ pub fn compile_memory_to_rules(
         }
     }
 
+    // Explicit owner-approved backtick directive fallback: e.g.
+    // `Never use \`token\` in prose.` with `owner-directive` / `pinned` approval tags.
+    if out.is_empty() && has_owner_approval && !is_quarantined {
+        for raw_line in norm_content.lines() {
+            if let Some(rule) = parse_owner_backtick_prose_rule(ctx, raw_line, global_surface) {
+                out.push(rule);
+            }
+        }
+    }
+
     let (mut seen, mut deduped) = (Vec::with_capacity(out.len()), Vec::with_capacity(out.len()));
     for r in out {
         if !seen.contains(&r.rule_id) {
@@ -232,10 +242,7 @@ fn parse_structured_rule_line(
         }
     }
 
-    for (cmd_kw, exact_only) in [
-        ("forbid-exact-command ", true),
-        ("forbid-command ", false),
-    ] {
+    for (cmd_kw, exact_only) in [("forbid-exact-command ", true), ("forbid-command ", false)] {
         if low.starts_with(cmd_kw) {
             let cmd_text = unquote_rest(core.get(cmd_kw.len()..).unwrap_or("").trim());
             let tokens: Vec<String> = cmd_text
@@ -416,6 +423,45 @@ fn unquote_rest(s: &str) -> &str {
         .into_iter()
         .find_map(|q| t.strip_prefix(q).and_then(|r| r.strip_suffix(q)))
         .unwrap_or(t)
+}
+
+fn parse_owner_backtick_prose_rule(
+    ctx: RuleCtx<'_>,
+    raw_line: &str,
+    default_surface: RuleSurface,
+) -> Option<CompiledRule> {
+    let trimmed = raw_line
+        .trim()
+        .trim_start_matches(['-', '*', ' ', '\t'])
+        .trim();
+    if trimmed.len() < 12 {
+        return None;
+    }
+    let prefix = trimmed.get(..10)?;
+    if !prefix.eq_ignore_ascii_case("never use ") {
+        return None;
+    }
+    let after_prefix = trimmed.get(10..)?.trim_start();
+    let after_open = after_prefix.strip_prefix('`')?;
+    let close_idx = after_open.find('`')?;
+    let needle = after_open.get(..close_idx)?.trim();
+    if needle.chars().count() < 2 {
+        return None;
+    }
+    let rest = after_open.get(close_idx + 1..)?.trim().to_ascii_lowercase();
+    if !matches!(rest.as_str(), "" | "." | "in prose" | "in prose.") {
+        return None;
+    }
+    Some(ctx.rule(
+        default_surface,
+        format!("Never use `{needle}`"),
+        CompiledPredicate::ForbidLiteral {
+            needle: needle.to_string(),
+            case_sensitive: false,
+            word_boundary: true,
+            code_exempt: true,
+        },
+    ))
 }
 
 fn parse_amount_token(tok: &str) -> Option<f64> {

@@ -226,6 +226,17 @@ fn check_git_command_bypass(words: &[String]) -> Option<String> {
         break;
     }
 
+    if subcmd.eq_ignore_ascii_case("config") {
+        for arg in words.get(idx..).unwrap_or(&[]) {
+            if arg.to_ascii_lowercase().contains("core.hookspath") {
+                return Some(
+                    "Vestige Security Gate [OP-GIT-BYPASS]: Overriding `core.hooksPath` to bypass Vestige git hooks is forbidden."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     if subcmd.eq_ignore_ascii_case("commit-tree") {
         return Some(
             "Vestige Security Gate [OP-GIT-BYPASS]: Plumbing `git commit-tree` bypasses commit-msg and pre-commit provenance hooks; use `git commit`."

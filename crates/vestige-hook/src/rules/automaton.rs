@@ -148,12 +148,15 @@ pub fn normalize_for_scan(input: &str, lowercase: bool) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
-            '\u{200B}'..='\u{200F}'
-            | '\u{2060}'
+            '\0'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
             | '\u{FEFF}'
             | '\u{00AD}'
             | '\u{034F}'
-            | '\u{180E}' => {}
+            | '\u{180E}'
+            | '\u{E0000}'..='\u{E007F}' => {}
             '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
                 out.push(' ');
             }

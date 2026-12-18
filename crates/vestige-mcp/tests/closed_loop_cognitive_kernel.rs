@@ -211,7 +211,12 @@ fn strata_intake_compiles_exclusive_slots_owner_holds_and_9h_synaptic_capture() 
         storage,
         "slot:user:deploy:port = 9090\ndeploy.port = 9090",
         "decision",
-        &["pinned", "owner-directive", "deploy", "slot:user:deploy:port=9090"],
+        &[
+            "pinned",
+            "owner-directive",
+            "deploy",
+            "slot:user:deploy:port=9090",
+        ],
     );
     let r3 = compile_ingest_write(
         storage,
@@ -545,7 +550,12 @@ async fn focusing_tangle_survives_restart_and_resolves_via_three_tool_remember_s
         storage,
         "slot:user:deploy:port = 8080\ndeploy.port = 8080",
         "decision",
-        &["pinned", "owner-directive", "deploy", "slot:user:deploy:port=8080"],
+        &[
+            "pinned",
+            "owner-directive",
+            "deploy",
+            "slot:user:deploy:port=8080",
+        ],
     );
     let _ = compile_ingest_write(
         storage,
@@ -621,8 +631,18 @@ async fn focusing_tangle_survives_restart_and_resolves_via_three_tool_remember_s
     let restart_dir = tempdir().expect("restart tempdir");
     let restart_store = open_test_store(restart_dir.path());
     let rs = restart_store.as_ref();
-    let r_owner = save_raw(rs, "slot:user:cache:mode = strict\ncache.mode = strict", "decision", &["pinned", "slot:user:cache:mode=strict"]);
-    let r_challenger = save_raw(rs, "slot:user:cache:mode = loose\ncache.mode = loose", "decision", &["cache", "slot:user:cache:mode=loose"]);
+    let r_owner = save_raw(
+        rs,
+        "slot:user:cache:mode = strict\ncache.mode = strict",
+        "decision",
+        &["pinned", "slot:user:cache:mode=strict"],
+    );
+    let r_challenger = save_raw(
+        rs,
+        "slot:user:cache:mode = loose\ncache.mode = loose",
+        "decision",
+        &["cache", "slot:user:cache:mode=loose"],
+    );
     rs.save_connection(&vestige_core::ConnectionRecord {
         source_id: r_challenger.clone(),
         target_id: r_owner.clone(),
@@ -738,7 +758,10 @@ async fn focusing_tangle_survives_restart_and_resolves_via_three_tool_remember_s
     )
     .await
     .expect("3-tool agent remember(supersedes=[chall_2]) must succeed without curate");
-    assert!(agent_resolution.get("nodeId").is_some(), "{agent_resolution}");
+    assert!(
+        agent_resolution.get("nodeId").is_some(),
+        "{agent_resolution}"
+    );
 
     let post_supersede = audit_stop_output(storage, "test", &held, &[], &[], "test");
     assert!(

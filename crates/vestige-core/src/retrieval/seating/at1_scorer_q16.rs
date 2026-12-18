@@ -2786,7 +2786,10 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
 
     let scene_q16: Vec<u64> = pool.iter().map(|&ti| score_at_q16(t_scene, ti)).collect();
     let own_q16: Vec<u64> = pool.iter().map(|&ti| score_at_q16(t_own, ti)).collect();
-    let raw_q16: Vec<u64> = pool.iter().map(|&ti| score_at_q16(t_turn_raw, ti)).collect();
+    let raw_q16: Vec<u64> = pool
+        .iter()
+        .map(|&ti| score_at_q16(t_turn_raw, ti))
+        .collect();
     let sess_q16: Vec<u64> = pool
         .iter()
         .map(|&ti| {
@@ -2834,11 +2837,18 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
             if g >= 64 {
                 continue;
             }
-            let in_prose = bag.tf[0].get(&qt.id).copied().unwrap_or(0.0) > 0.0
-                || bag.tf[1].get(&qt.id).copied().unwrap_or(0.0) > 0.0;
+            let in_prose = bag.tf[0]
+                .get(&qt.id)
+                .is_some_and(|&v| v.is_sign_positive() && v.to_bits() != 0)
+                || bag.tf[1]
+                    .get(&qt.id)
+                    .is_some_and(|&v| v.is_sign_positive() && v.to_bits() != 0);
             if in_prose {
                 p_mask |= 1u64 << g;
-            } else if bag.tf[2].get(&qt.id).copied().unwrap_or(0.0) > 0.0 {
+            } else if bag.tf[2]
+                .get(&qt.id)
+                .is_some_and(|&v| v.is_sign_positive() && v.to_bits() != 0)
+            {
                 b_mask |= 1u64 << g;
             }
         }
@@ -3117,9 +3127,7 @@ pub(in crate::retrieval) fn extract_pool_features_q16(
                     });
                     triad_mask |= (pm2 | bm2) & spec.non_sp_mask;
                 }
-                if t.anaphoric
-                    && (t_own.at_u64(prv2) > 0 || t_own.at_u64(members[pos - 1]) > 0)
-                {
+                if t.anaphoric && (t_own.at_u64(prv2) > 0 || t_own.at_u64(members[pos - 1]) > 0) {
                     f[30] = 1;
                 }
             }

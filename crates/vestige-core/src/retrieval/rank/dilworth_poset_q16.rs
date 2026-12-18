@@ -190,7 +190,6 @@ fn is_declarative_state_turn(tr: &TurnIx) -> bool {
     !tr.is_question && !tr.is_backchannel && tr.body_for_headers.len() >= 12
 }
 
-
 /// Apply Dilworth-Fulkerson Poset Minimum Chain Decomposition (`DF-Poset-Q16`).
 pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
     if ctx.final_turn_indices.len() < 2 || ctx.nt < 4 {
@@ -332,7 +331,8 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
                 let s_q16 = ctx.s_total_q16(si);
                 // Open-frontier active session beats closed distractor sessions when competitive
                 // (>= 25% of incumbent, or any positive score on short confirmation/follow-up queries).
-                let is_short_confirm = ctx.q.text.split_whitespace().count() <= 22 && !ctx.q.text.trim_end().ends_with('?');
+                let is_short_confirm = ctx.q.text.split_whitespace().count() <= 22
+                    && !ctx.q.text.trim_end().ends_with('?');
                 if inc_s_q16 <= 0
                     || (is_short_confirm && s_q16 > 0)
                     || s_q16.saturating_mul(100) >= inc_s_q16.saturating_mul(25)
@@ -480,10 +480,7 @@ pub(in crate::retrieval) fn apply_dilworth_poset_q16(ctx: &mut RankCtx<'_>) {
                 .sum()
         })
         .collect();
-    let scores_q16: Vec<i64> = cand_turns
-        .iter()
-        .map(|&ti| ctx.t_scene_q16(ti))
-        .collect();
+    let scores_q16: Vec<i64> = cand_turns.iter().map(|&ti| ctx.t_scene_q16(ti)).collect();
 
     // Build chronological state-supersession partial order `(V, <)`.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];

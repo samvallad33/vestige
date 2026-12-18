@@ -273,7 +273,8 @@ impl AccessGuard {
     }
 
     fn allows_host(&self, host: &str) -> bool {
-        self.hosts.contains(&host.to_string()) || (self.port == 0 && is_ephemeral_loopback_host(host))
+        self.hosts.contains(&host.to_string())
+            || (self.port == 0 && is_ephemeral_loopback_host(host))
     }
 
     fn allows_origin(&self, origin: &str) -> bool {
@@ -331,8 +332,8 @@ impl AccessGuard {
             }
         }
 
-        let how = "a request that changes memory must come from the dashboard's own page or carry Authorization: Bearer <token> (VESTIGE_AUTH_TOKEN, else the auth_token file beside this process's data directory)";
-        if safe || origin.is_some() {
+        let how = "a request that changes memory must carry Authorization: Bearer <token> (VESTIGE_AUTH_TOKEN, else the auth_token file beside this process's data directory)";
+        if safe {
             return Ok(());
         }
         if !headers.contains_key(header::AUTHORIZATION) {
@@ -719,13 +720,8 @@ impl DashboardOnDemand {
             })?;
         let serving_state = self.telemetry_state.fork_serving_generation();
         let (app, state) = build_guarded_router(serving_state, AccessGuard::new(actual_port));
-        let closed = serve_bound_until_stopped(
-            app,
-            state.clone(),
-            v4_listener,
-            v6_listener,
-            actual_port,
-        );
+        let closed =
+            serve_bound_until_stopped(app, state.clone(), v4_listener, v6_listener, actual_port);
         Ok(Serving {
             port: actual_port,
             state,

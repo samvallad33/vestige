@@ -9,9 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use vestige_core::providers::{
-    GuardAuthority, GuardDecision, GuardEvalRequest, GuardEvalVerdict,
-};
+use vestige_core::providers::{GuardAuthority, GuardDecision, GuardEvalRequest, GuardEvalVerdict};
 
 use crate::native_gate::{
     append_receipt_o1, compute_action_digest, evaluate_gate_request, format_stop_stderr,
@@ -413,8 +411,7 @@ fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec> {
     };
     let copilot = scoped_env_dir("COPILOT_HOME", ".copilot");
 
-    let cline_vscode_storage =
-        app_support.join("Code/User/globalStorage/saoudrizwan.claude-dev");
+    let cline_vscode_storage = app_support.join("Code/User/globalStorage/saoudrizwan.claude-dev");
     let cline_vscode_mcp = cline_vscode_storage.join("settings/cline_mcp_settings.json");
     let cline_home_mcp = home.join(".cline/data/settings/cline_mcp_settings.json");
     let cline_mcp_path = if cline_vscode_mcp.exists()
@@ -700,7 +697,9 @@ fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec> {
             home.join("Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/.claude"),
             McpShape::XcodeProjects,
             Some(
-                home.join("Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/settings.json"),
+                home.join(
+                    "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/settings.json",
+                ),
             ),
             HookShape::Claude,
             CLAUDE_STD,
@@ -803,8 +802,7 @@ fn remove_file_if_present(
         return Ok(());
     }
     if !dry_run {
-        fs::remove_file(path)
-            .map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+        fs::remove_file(path).map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
     }
     changes.push(NativeInitFileChange {
         runtime_id: runtime_id.into(),
@@ -978,7 +976,8 @@ fn remove_vestige_hooks_from_json(doc: &mut Map<String, Value>) -> bool {
                         continue;
                     }
                     if let Some(item_obj) = item.as_object_mut()
-                        && let Some(inner_arr) = item_obj.get_mut("hooks").and_then(Value::as_array_mut)
+                        && let Some(inner_arr) =
+                            item_obj.get_mut("hooks").and_then(Value::as_array_mut)
                     {
                         let inner_before = inner_arr.len();
                         inner_arr.retain(|leaf| !value_is_vestige_hook_leaf(leaf));
@@ -1031,8 +1030,7 @@ fn wrap_other_mcp_servers(
             let Some(first_cmd) = cmd_arr.first().and_then(Value::as_str) else {
                 continue;
             };
-            if first_cmd.contains("vestige")
-                || cmd_arr.iter().any(|v| v.as_str() == Some("proxy"))
+            if first_cmd.contains("vestige") || cmd_arr.iter().any(|v| v.as_str() == Some("proxy"))
             {
                 continue;
             }
@@ -1432,8 +1430,8 @@ fn install_opencode_plugin(
     let Some(plugin_dir) = plugin_index_path.parent() else {
         return Ok(());
     };
-    let hook_lit =
-        serde_json::to_string(&hook_bin.display().to_string()).unwrap_or_else(|_| "\"vestige-hook\"".into());
+    let hook_lit = serde_json::to_string(&hook_bin.display().to_string())
+        .unwrap_or_else(|_| "\"vestige-hook\"".into());
     let data_lit =
         serde_json::to_string(&data_dir.display().to_string()).unwrap_or_else(|_| "\"\"".into());
     let index_js = format!(
@@ -1994,13 +1992,11 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
                 }
             }
         } else if rt.mcp_file.is_file()
-            && fs::read_to_string(&rt.mcp_file)
-                .ok()
-                .is_some_and(|raw| {
-                    !raw.trim().is_empty()
-                        && serde_json::from_str::<Map<String, Value>>(&raw).is_err()
-                        && serde_json::from_str::<Map<String, Value>>(&strip_jsonc(&raw)).is_ok()
-                })
+            && fs::read_to_string(&rt.mcp_file).is_ok_and(|raw| {
+                !raw.trim().is_empty()
+                    && serde_json::from_str::<Map<String, Value>>(&raw).is_err()
+                    && serde_json::from_str::<Map<String, Value>>(&strip_jsonc(&raw)).is_ok()
+            })
         {
             skipped_commented.push(rt.mcp_file.display().to_string());
         } else {
@@ -2148,9 +2144,7 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
                 }
             }
             _ => {
-                if !same_file
-                    && let Some(hf) = &rt.hook_file
-                {
+                if !same_file && let Some(hf) = &rt.hook_file {
                     let mut hdoc = read_json_object_or_empty(hf)?;
                     if opts.wrap_mcp
                         && let Some(servers) =

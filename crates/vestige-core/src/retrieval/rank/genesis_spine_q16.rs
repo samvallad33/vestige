@@ -277,10 +277,8 @@ pub(in crate::retrieval) fn compute_chronological_genesis_spine_q16(
                     .copied()
                     .filter(|si| !spine.contains(si))
                     .max_by(|&a, &b| {
-                        let rel_a =
-                            (((s_score.at_u64(a) as u128) << 16) / (max_sc as u128)) as u64;
-                        let rel_b =
-                            (((s_score.at_u64(b) as u128) << 16) / (max_sc as u128)) as u64;
+                        let rel_a = (((s_score.at_u64(a) as u128) << 16) / (max_sc as u128)) as u64;
+                        let rel_b = (((s_score.at_u64(b) as u128) << 16) / (max_sc as u128)) as u64;
                         let nov_a = (((prefix_nov.get(a).copied().unwrap_or(0) as u128) << 16)
                             / (max_nov as u128)) as u64;
                         let nov_b = (((prefix_nov.get(b).copied().unwrap_or(0) as u128) << 16)
@@ -397,9 +395,7 @@ pub(in crate::retrieval) fn select_ku_mutation_winner_q16(
             continue;
         }
         let sc = kctx.t_scene.at_u64(ti);
-        if t0_scene > 0
-            && (sc as u128) * 100 < 65 * (t0_scene as u128)
-            && !explicitly_supersedes_t0
+        if t0_scene > 0 && (sc as u128) * 100 < 65 * (t0_scene as u128) && !explicitly_supersedes_t0
         {
             continue;
         }

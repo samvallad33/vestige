@@ -344,8 +344,16 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
     if dialog_state == DialogState::Neutral && !q_idf_terms.is_empty() {
         let mut best_tool_idf = 0.0f32;
         let mut any_strong_tool_cue = false;
-        for (ti, tr) in ctx.ix.turns.iter().enumerate().filter(|(_, tr)| tr.has_tool_call) {
-            let t_idf = idf_overlap(tr).0.max(session_non_scaffold_overlap(tr.session).0);
+        for (ti, tr) in ctx
+            .ix
+            .turns
+            .iter()
+            .enumerate()
+            .filter(|(_, tr)| tr.has_tool_call)
+        {
+            let t_idf = idf_overlap(tr)
+                .0
+                .max(session_non_scaffold_overlap(tr.session).0);
             if t_idf > best_tool_idf {
                 best_tool_idf = t_idf;
             }
@@ -364,8 +372,7 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
             .filter(|&&ti| !ctx.ix.turns[ti].has_tool_call)
             .map(|&ti| idf_overlap(&ctx.ix.turns[ti]).0)
             .fold(0.0f32, f32::max);
-        if !any_strong_tool_cue
-            && (best_tool_idf <= 0.0 || best_nontool_idf > best_tool_idf * 1.35)
+        if !any_strong_tool_cue && (best_tool_idf <= 0.0 || best_nontool_idf > best_tool_idf * 1.35)
         {
             return;
         }

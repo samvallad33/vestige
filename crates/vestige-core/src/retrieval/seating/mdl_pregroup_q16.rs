@@ -156,8 +156,7 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
 
     let score_turn_mdl = |ti: usize, smax_local: u64| -> (i64, u32, bool) {
         let tr = &ix.turns[ti];
-        let exact_cnt =
-            (t_exact_mask.get(ti).copied().unwrap_or(0) & q_group_mask).count_ones();
+        let exact_cnt = (t_exact_mask.get(ti).copied().unwrap_or(0) & q_group_mask).count_ones();
         let cancels = turn_cancels_wh_hole(tr, hole);
         if tr.is_backchannel || tr.is_standing_policy || turn_is_superseded(ix, ti) {
             return (i64::MIN / 4, exact_cnt, false);
@@ -214,8 +213,8 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
             -(Q16_ONE >> 2)
         };
 
-        let scn_q16 = (((t_scene.at_u64(ti) as u128) << 16) / (smax_local.max(1) as u128))
-            .min(98_304) as i64;
+        let scn_q16 =
+            (((t_scene.at_u64(ti) as u128) << 16) / (smax_local.max(1) as u128)).min(98_304) as i64;
 
         let total = q_match_q16
             .saturating_add(novel_q16)
@@ -249,7 +248,8 @@ pub(in crate::retrieval) fn apply_mdl_pregroup_pinpoint_q16(ctx: &mut RankCtx<'_
                 continue;
             }
             let (sc_c, ex_c, can_c) = score_turn_mdl(ti, s0_smax);
-            if ex_c < ex0 || (t_scene.at_u64(ti) as u128) * 100 < 68 * (t_scene.at_u64(t0) as u128) {
+            if ex_c < ex0 || (t_scene.at_u64(ti) as u128) * 100 < 68 * (t_scene.at_u64(t0) as u128)
+            {
                 continue;
             }
             if t0_hole_defect && !t0_q_defect && !t0_role_defect && !can_c {

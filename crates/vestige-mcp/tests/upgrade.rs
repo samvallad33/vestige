@@ -1,6 +1,34 @@
 //! Real v3 fixture upgrades: happy path, injected import/verify failures, and
 //! a SIGKILL mid-upgrade followed by a relaunch.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::assert_is_empty,
+    clippy::needless_pass_by_value,
+    clippy::manual_assert,
+    clippy::manual_assert_eq,
+    clippy::manual_let_else,
+    clippy::redundant_closure_for_method_calls,
+    clippy::map_unwrap_or,
+    clippy::match_same_arms,
+    clippy::print_stderr,
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::semicolon_if_nothing_returned,
+    clippy::redundant_clone,
+    clippy::format_push_string,
+    clippy::needless_raw_string_hashes,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    reason = "feature-gated integration test harness"
+)]
+
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -315,7 +343,7 @@ fn spawn_upgrade(data_dir: &Path) -> Running {
 }
 
 fn dir_has_seg(dir: &Path) -> bool {
-    fs::read_dir(dir).ok().is_some_and(|entries| {
+    fs::read_dir(dir).is_ok_and(|entries| {
         entries
             .flatten()
             .any(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("seg"))

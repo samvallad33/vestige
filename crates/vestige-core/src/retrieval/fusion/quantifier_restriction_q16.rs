@@ -341,7 +341,8 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
                     tr.field == 0 && !tr.is_backchannel && !tr.is_standing_policy
                 })
                 .max_by(|&a, &b| {
-                    ctx.t_scene_q16(a).cmp(&ctx.t_scene_q16(b))
+                    ctx.t_scene_q16(a)
+                        .cmp(&ctx.t_scene_q16(b))
                         .then_with(|| b.cmp(&a))
                 });
             let Some(new_ti) = best_ti else {

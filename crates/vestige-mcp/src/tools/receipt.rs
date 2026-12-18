@@ -312,7 +312,7 @@ fn strata_effect_attestation(storage: &Arc<Storage>, receipt_id: &str) -> Result
                 store.effect_by_seq(seq).ok().flatten().is_some()
             })
         })
-        .unwrap_or(true);
+        .unwrap_or(false);
     let verification = match crate::strata_memory::verify_log(storage.as_ref()) {
         Ok(check) => json!({
             "locallyVerified": live_effect_admitted,

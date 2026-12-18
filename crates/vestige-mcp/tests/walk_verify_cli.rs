@@ -1721,7 +1721,8 @@ out=$(sh calc.sh 2 3); echo "2+3=$out"; test "$out" = 5"#,
         .args(["-0", pid_trimmed])
         .output()
         .expect("spawn kill");
-    let is_zombie = std::fs::read_to_string(format!("/proc/{pid_trimmed}/status")).is_ok_and(|st| {
+    let is_zombie =
+        std::fs::read_to_string(format!("/proc/{pid_trimmed}/status")).is_ok_and(|st| {
             st.lines()
                 .any(|l| l.starts_with("State:") && l.contains('Z'))
         });

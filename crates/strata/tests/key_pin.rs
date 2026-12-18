@@ -2,6 +2,31 @@
 //! pin. Swapping `receipt-signing.key` as well does not satisfy `--expect-key`
 //! of the original fingerprint.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::assert_is_empty,
+    clippy::needless_pass_by_value,
+    clippy::needless_raw_string_hashes,
+    clippy::manual_assert,
+    clippy::manual_let_else,
+    clippy::redundant_closure_for_method_calls,
+    clippy::map_unwrap_or,
+    clippy::semicolon_if_nothing_returned,
+    clippy::print_stderr,
+    clippy::format_collect,
+    clippy::large_stack_arrays,
+    clippy::ignored_unit_patterns,
+    clippy::redundant_clone,
+    reason = "feature-gated integration test harness"
+)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

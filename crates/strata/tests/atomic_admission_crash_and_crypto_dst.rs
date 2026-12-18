@@ -73,15 +73,19 @@ fn run_child_worker_if_requested() -> Result<bool, Box<dyn Error>> {
             "multi-tab",
         );
         if let Err(StoreError::Log(StrataError::Locked { .. })) = &res {
-            return Err(
-                format!("worker {worker_id} iter {iter} hit StrataError::Locked").into(),
-            );
+            return Err(format!("worker {worker_id} iter {iter} hit StrataError::Locked").into());
         }
         let (node_id, effect_seq) = res?;
         admitted_ids.push(node_id.clone());
 
         let shared_intent = format!("shared-intent-slot-{}", iter % 4);
-        store.record_intent("multi-tab", &shared_intent, &node_id, effect_seq, "digest-ok")?;
+        store.record_intent(
+            "multi-tab",
+            &shared_intent,
+            &node_id,
+            effect_seq,
+            "digest-ok",
+        )?;
 
         // Simulate a concurrent second IDE tab / read-only CLI snapshot opening mid-flight.
         if iter % 3 == 0 {
@@ -116,7 +120,10 @@ fn fp63_four_os_processes_concurrent_read_write_zero_locked_errors() -> TestResu
     );
     drop(held_guard);
     let reacquired = DirLock::try_acquire(lock_tmp.path(), Duration::from_millis(50));
-    assert!(reacquired.is_ok(), "released DirLock must immediately reacquire");
+    assert!(
+        reacquired.is_ok(),
+        "released DirLock must immediately reacquire"
+    );
     drop(reacquired);
 
     // 2. Verify multiple in-process StrataStore instances open concurrently without StrataError::Locked
@@ -141,10 +148,19 @@ fn fp63_four_os_processes_concurrent_read_write_zero_locked_errors() -> TestResu
             },
             "tabs",
         )?;
-        assert_ne!(id_a, id_b, "tab A and tab B must allocate distinct sequence IDs");
+        assert_ne!(
+            id_a, id_b,
+            "tab A and tab B must allocate distinct sequence IDs"
+        );
         tab_a.refresh()?;
-        assert!(tab_a.get_node(&id_b).is_some(), "tab A refresh sees tab B write");
-        assert!(tab_b.get_node(&id_a).is_some(), "tab B write tx caught up tab A write");
+        assert!(
+            tab_a.get_node(&id_b).is_some(),
+            "tab A refresh sees tab B write"
+        );
+        assert!(
+            tab_b.get_node(&id_a).is_some(),
+            "tab B write tx caught up tab A write"
+        );
     }
 
     // 3. Spawn 4 real OS child processes hammering the exact same store directory concurrently.
@@ -194,7 +210,10 @@ fn fp63_four_os_processes_concurrent_read_write_zero_locked_errors() -> TestResu
     );
 
     let verified_store = StrataStore::open(&store_dir)?;
-    assert_eq!(verified_store.node_count(), WORKER_COUNT * WRITES_PER_WORKER);
+    assert_eq!(
+        verified_store.node_count(),
+        WORKER_COUNT * WRITES_PER_WORKER
+    );
     assert_eq!(verified_store.orphan_write_count(), 0);
     assert_eq!(verified_store.sweep().len(), 0);
     for id in &all_ids {
@@ -206,7 +225,10 @@ fn fp63_four_os_processes_concurrent_read_write_zero_locked_errors() -> TestResu
     for slot in 0..4 {
         let intent =
             verified_store.find_intent("multi-tab", &format!("shared-intent-slot-{slot}"))?;
-        assert!(intent.is_some(), "shared intent slot {slot} must be durably recorded");
+        assert!(
+            intent.is_some(),
+            "shared intent slot {slot} must be durably recorded"
+        );
     }
 
     let refolded = verified_store.refold()?;
@@ -340,7 +362,10 @@ fn fp65_forget_floor_milli_700_and_lineage_scoped_canary_with_alert_ack() -> Tes
         context: vec![9001],
     });
     let g_taint = rt.commit_gate(p_taint.seq)?;
-    assert_eq!(rt.latest_gate(p_taint.seq), Some((g_taint.seq, Verdict::Hold)));
+    assert_eq!(
+        rt.latest_gate(p_taint.seq),
+        Some((g_taint.seq, Verdict::Hold))
+    );
 
     // Unrelated proposal after an active canary alert MUST still be Allow!
     let p_clean = rt.commit_propose(Propose {
@@ -398,7 +423,10 @@ fn fp65_forget_floor_milli_700_and_lineage_scoped_canary_with_alert_ack() -> Tes
         context: Vec::new(),
     });
     let g_decayed = rt.commit_gate(p_decayed.seq)?;
-    assert_ne!(rt.latest_gate(p_decayed.seq), Some((g_decayed.seq, Verdict::Allow)));
+    assert_ne!(
+        rt.latest_gate(p_decayed.seq),
+        Some((g_decayed.seq, Verdict::Allow))
+    );
 
     // Rederive every verdict from scratch to prove deterministic replay equivalence!
     let rederived = rt.rederive_verdicts()?;
@@ -413,7 +441,9 @@ fn fp65_forget_floor_milli_700_and_lineage_scoped_canary_with_alert_ack() -> Tes
         created_at_ms: Some(1_000),
         ..Default::default()
     })?;
-    let honey_origin = store.origin_seq(&honey_id).ok_or("missing honeypot origin")?;
+    let honey_origin = store
+        .origin_seq(&honey_id)
+        .ok_or("missing honeypot origin")?;
     store.plant_canary(honey_origin)?;
 
     // Touching honeypot trips Canary -> Alert -> StoreError::Held!
@@ -581,7 +611,10 @@ fn fp64_importer_secret_filter_7char_sha_nextjs_paths_and_json_values() -> TestR
     let clean = by_id
         .get("rec-clean-nextjs")
         .ok_or("missing rec-clean-nextjs")?;
-    assert_eq!(clean.quarantined, None, "zero-FP record must not be quarantined");
+    assert_eq!(
+        clean.quarantined, None,
+        "zero-FP record must not be quarantined"
+    );
     assert_eq!(clean.commit_anchor.as_deref(), Some(full_sha.as_str()));
     assert_eq!(
         clean.verified_files,
@@ -723,8 +756,9 @@ fn fp66_supersede_strict_provenance_engineering_tags_fork_checkpoints_and_pubkey
     );
 
     let n2 = store.ingest(IngestInput {
-        content: "Confirmed race condition fix in crates/strata/src/log.rs with pnpm workspace check"
-            .to_string(),
+        content:
+            "Confirmed race condition fix in crates/strata/src/log.rs with pnpm workspace check"
+                .to_string(),
         source: None,
         tags: vec![
             "file:crates/strata/src/log.rs".to_string(),

@@ -224,7 +224,30 @@ fn stage_borsh<T: BorshSerialize>(dir: &Path, tmp_name: &str, value: &T) -> io::
 }
 
 fn publish_staged(dir: &Path, tmp_name: &str, live_name: &str) -> io::Result<()> {
-    fs::rename(dir.join(tmp_name), dir.join(live_name))?;
+    let src = dir.join(tmp_name);
+    let dst = dir.join(live_name);
+    #[cfg(windows)]
+    {
+        let mut delay_ms = 2u64;
+        for attempt in 0..24u8 {
+            match fs::rename(&src, &dst) {
+                Ok(()) => return sync::sync_dir(dir),
+                Err(err)
+                    if attempt < 23
+                        && (err.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+                {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    delay_ms = (delay_ms * 2).min(50);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&src, &dst)?;
+    }
     sync::sync_dir(dir)
 }
 
@@ -911,7 +934,13 @@ pub(crate) fn scan_frames_with(
                 } else {
                     format!("frame parse: {e}")
                 };
-                return (TailStop::Torn { offset: off, reason }, st);
+                return (
+                    TailStop::Torn {
+                        offset: off,
+                        reason,
+                    },
+                    st,
+                );
             }
         };
         if frame.payload_blake3 != format::payload_blake3(frame.kind, &frame.payload) {
@@ -1146,10 +1175,9 @@ fn walk_segments(
         Err(err) if !holding_lock => {
             if let Ok(_guard) = DirLock::acquire(dir) {
                 collected.clear();
-                let report =
-                    walk_segments_once(dir, signing, min_expected_frames, wm, |rec| {
-                        collected.push(rec);
-                    })?;
+                let report = walk_segments_once(dir, signing, min_expected_frames, wm, |rec| {
+                    collected.push(rec);
+                })?;
                 for rec in collected {
                     on_frame(rec);
                 }
@@ -1651,7 +1679,9 @@ impl StrataLog {
         if total > g.last_acked_seq {
             g.last_acked_seq = total;
         }
-        let min_next = total.saturating_add(1).saturating_add(g.queued.len() as u64);
+        let min_next = total
+            .saturating_add(1)
+            .saturating_add(g.queued.len() as u64);
         if g.next_seq < min_next {
             g.next_seq = min_next;
         }
@@ -1744,7 +1774,7 @@ impl StrataLog {
         let signing = load_or_create_key(dir, seed.as_ref(), holding_lock)?;
         let recorded_watermark = read_head_state(dir)?;
         let existing_head_sig = read_active_head_sig(dir)?;
-        let watermark_known = recorded_watermark.is_some();
+        let watermark_known = recorded_watermark.is_some() || existing_head_sig.is_some();
         let last_acked_seq = recorded_watermark
             .or_else(|| existing_head_sig.as_ref().map(|sig| sig.total_seq))
             .unwrap_or(0);
@@ -1983,8 +2013,7 @@ impl StrataLog {
             ));
         };
 
-        if recorded_watermark.is_none()
-            && existing_head_sig.is_none()
+        if existing_head_sig.is_none()
             && frames_total > 0
             && matches!(active_setup, ActiveSetup::Existing { .. })
         {
@@ -1992,12 +2021,12 @@ impl StrataLog {
                 return Ok(OpenScanOutcome::NeedsLockedRecovery);
             }
             let (ActiveSetup::Existing { no, .. } | ActiveSetup::New { no, .. }) = &active_setup;
-            return Err(halt_err(
-                0,
-                *no,
-                0,
-                "head.state and head.sig sidecars are both missing on non-empty active segment",
-            ));
+            let reason = if recorded_watermark.is_some() {
+                "head.state exists without head.sig on non-empty active segment"
+            } else {
+                "head.state and head.sig sidecars are both missing on non-empty active segment"
+            };
+            return Err(halt_err(last_acked_seq, *no, 0, reason));
         }
 
         if let Some(ref sig) = existing_head_sig {
@@ -2079,11 +2108,12 @@ impl StrataLog {
         };
 
         if holding_lock
-            && let Some(prev_sig) = existing_head_sig
-            && (prev_sig.segment_no != w_no
-                || prev_sig.segment_id != w_header.segment_id
-                || prev_sig.total_seq != frames_total
-                || prev_sig.segment_frame_count != w_state.frame_count)
+            && existing_head_sig.as_ref().is_none_or(|prev_sig| {
+                prev_sig.segment_no != w_no
+                    || prev_sig.segment_id != w_header.segment_id
+                    || prev_sig.total_seq != frames_total
+                    || prev_sig.segment_frame_count != w_state.frame_count
+            })
         {
             let refreshed = ActiveHeadSig::sign(
                 &signing,
@@ -2509,10 +2539,7 @@ impl StrataLog {
             (g.next_seq, g.last_acked_seq)
         };
         let f = self.inner.lock_files();
-        let disk_wm = read_head_state(&self.inner.dir)
-            .ok()
-            .flatten()
-            .unwrap_or(0);
+        let disk_wm = read_head_state(&self.inner.dir).ok().flatten().unwrap_or(0);
         let effective_total = f.frames_total.max(disk_wm);
         HeadInfo {
             last_acked_seq: last_acked_seq.max(disk_wm),

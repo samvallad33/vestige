@@ -108,14 +108,12 @@ impl BehaviorSettingSynomorph {
             norm = rest;
         }
         let norm_low = norm.to_ascii_lowercase();
-        let is_doc_ext = std::path::Path::new(norm)
-            .extension()
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("md")
-                    || ext.eq_ignore_ascii_case("mdx")
-                    || ext.eq_ignore_ascii_case("rst")
-                    || ext.eq_ignore_ascii_case("txt")
-            });
+        let is_doc_ext = std::path::Path::new(norm).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md")
+                || ext.eq_ignore_ascii_case("mdx")
+                || ext.eq_ignore_ascii_case("rst")
+                || ext.eq_ignore_ascii_case("txt")
+        });
         if norm_low.starts_with("docs/") || norm_low.contains("/docs/") || is_doc_ext {
             return BehaviorZone::GeneralCode;
         }
@@ -425,9 +423,9 @@ impl BartlettAnomalyPin {
                 || is_error_or_op_code(tok)
                 || is_repo_file_path_pin(tok)
                 || (tok.contains("::")
-                    && tok
-                        .split("::")
-                        .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_alphanumeric() || c == '_')))
+                    && tok.split("::").all(|seg| {
+                        !seg.is_empty() && seg.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    }))
             {
                 pins.insert(tok.to_string());
             }

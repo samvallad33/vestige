@@ -2,6 +2,12 @@
 //! snapshot the receipt hashes. The committed fixture has no intentions
 //! table, so each test plants one with the v3 DDL (V3 plus V37 `scope`).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test harness helpers panic on assertion failure"
+)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,7 +19,7 @@ fn fixture_path() -> PathBuf {
 }
 
 /// v3 `MIGRATION_V3_UP` intentions table plus `MIGRATION_V37_UP`.
-const INTENTIONS_DDL: &str = r#"
+const INTENTIONS_DDL: &str = r"
 CREATE TABLE intentions (
     id TEXT PRIMARY KEY,
     content TEXT NOT NULL,
@@ -34,7 +40,7 @@ CREATE TABLE intentions (
     source_data TEXT
 );
 ALTER TABLE intentions ADD COLUMN scope TEXT;
-"#;
+";
 
 fn plant(dir: &Path) -> PathBuf {
     let db = dir.join("vestige.db");

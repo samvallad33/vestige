@@ -21,7 +21,6 @@ use crate::retrieval::{DetHashSet, TurnIx, is_content, raw_tokens, stem, stem_te
 /// Fixed-point unit `1.0` in `Q16.16`.
 const Q16_ONE: i64 = 65_536;
 
-
 /// Build 64-bit typed hyperedge bitmask for a turn:
 /// - Bits `0..44`: query focal stem/entity matches
 /// - Bit `48`: substantive declarative non-question assertion (`SUBSTANTIVE_DECL`)

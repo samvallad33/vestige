@@ -118,7 +118,8 @@ impl Server {
         let deadline = Instant::now() + RPC_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), 
+            assert!(
+                !remaining.is_zero(),
                 "timed out waiting for response {id}. stderr: {:?}",
                 self.stderr_lines()
             );
@@ -133,7 +134,10 @@ impl Server {
             if value.get("id").is_none() && value.get("method").is_some() {
                 continue;
             }
-            assert!(value.get("id") == Some(&json!(id)), "unexpected response id: {value}");
+            assert!(
+                value.get("id") == Some(&json!(id)),
+                "unexpected response id: {value}"
+            );
             return value;
         }
     }

@@ -445,12 +445,13 @@ async function verifyMcpRoundtripAndBackfill(mcpBin, storeDir, tempRepo, cleanEn
     const toolsList = await client.rpc('tools/list', {});
     const toolNames = (toolsList?.tools || []).map((t) => t.name).sort();
     assert(
-      toolNames.includes('recall') && toolNames.includes('remember') && toolNames.includes('session'),
-      `Default vestige-mcp must advertise 3-tool surface [recall, remember, session]; got [${toolNames.join(', ')}]`,
+      toolNames.includes('causal_walk') && toolNames.includes('recall') && toolNames.includes('remember'),
+      `Default vestige-mcp must advertise 3-tool surface [causal_walk, recall, remember]; got [${toolNames.join(', ')}]`,
     );
-
-    const status = await client.callTool('session', { action: 'status' });
-    assert(status && typeof status === 'object', `Expected session(status) object, got ${JSON.stringify(status)}`);
+    assert(
+      !toolNames.includes('session'),
+      `Default 3-tool vestige-mcp must not expose session without --control-plane; got [${toolNames.join(', ')}]`,
+    );
 
     const saved = await client.callTool('remember', {
       action: 'save',

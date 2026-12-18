@@ -76,9 +76,14 @@ fn holds_vestige_store(dir: &Path) -> bool {
     dir.join("vestige.db").is_file()
         || rules_snapshot_path(dir).is_file()
         || (dir.join("log").is_dir()
-            && ["store.meta", "actor.key", "receipt-signing.key", "passport.key"]
-                .iter()
-                .any(|name| dir.join(name).is_file()))
+            && [
+                "store.meta",
+                "actor.key",
+                "receipt-signing.key",
+                "passport.key",
+            ]
+            .iter()
+            .any(|name| dir.join(name).is_file()))
 }
 
 pub fn platform_default_data_dir() -> PathBuf {

@@ -658,7 +658,7 @@ impl AttachPoint {
     where
         F: Fn() -> McpServer + Send + Sync + 'static,
     {
-        Self::open_with_role(data_dir, make_server, dashboard, EndpointRole::Admin).await
+        Self::open_with_role(data_dir, make_server, dashboard, EndpointRole::Agent).await
     }
 
     /// Open an attach endpoint scoped to `role`. `EndpointRole::Agent` never
@@ -693,6 +693,7 @@ impl AttachPoint {
         };
         publish_endpoint(data_dir, &endpoint)?;
         let gate = Arc::new(Gate::default());
+        let allow_control = role == EndpointRole::Admin;
         let accept = tokio::spawn(accept_loop(
             listener,
             Arc::from(endpoint.token.as_str()),
@@ -702,6 +703,7 @@ impl AttachPoint {
                 make_server: Box::new(make_server),
                 dashboard,
             }),
+            allow_control,
         ));
         info!(
             endpoint = ?endpoint.addr,
@@ -753,6 +755,7 @@ async fn accept_loop(
     control_token: Option<Arc<str>>,
     gate: Arc<Gate>,
     services: Arc<Services>,
+    allow_control: bool,
 ) {
     let pending: PendingHandshakes = Arc::default();
     let mut next_id: u64 = 0;
@@ -811,11 +814,23 @@ async fn accept_loop(
                         return;
                     }
                     let mut srv = (services.make_server)();
-                    if control_plane {
+                    if control_plane && allow_control {
                         srv = srv.with_control_plane_authority();
                     }
                     if let Err(err) = run_io(srv, None, reader, writer).await {
                         debug!("attached session ended with an I/O error: {err}");
+                    }
+                }
+                Request::HookScoped => {
+                    let welcome = format!("{WELCOME} {pid}\n");
+                    if writer.write_all(welcome.as_bytes()).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    let srv = (services.make_server)().with_hook_scoped_authority();
+                    if let Err(err) = run_io(srv, None, reader, writer).await {
+                        debug!("hook-scoped attached session ended with an I/O error: {err}");
                     }
                 }
                 Request::Dashboard { port } => {
@@ -845,6 +860,7 @@ async fn accept_loop(
 
 enum Request {
     Session { control_plane: bool },
+    HookScoped,
     Dashboard { port: u16 },
 }
 
@@ -878,6 +894,7 @@ async fn admit(
         (None, _, _) => Request::Session {
             control_plane: false,
         },
+        (Some("hook"), None, None) => Request::HookScoped,
         (Some("control"), Some(presented_ctrl), None) => {
             let Some(expected) = control_token else {
                 debug!("attach refused: control-plane disabled on this endpoint");
@@ -950,6 +967,10 @@ async fn attach_with_request(data_dir: &Path, request: &str) -> Option<Attachmen
 
 pub async fn attach(data_dir: &Path) -> Option<Attachment> {
     attach_with_request(data_dir, "").await
+}
+
+pub async fn attach_hook_scoped(data_dir: &Path) -> Option<Attachment> {
+    attach_with_request(data_dir, " hook").await
 }
 
 pub async fn attach_control(data_dir: &Path) -> Option<Attachment> {
@@ -1440,9 +1461,29 @@ pub fn probe_owner_blocking(data_dir: &Path) -> Option<u32> {
     .flatten()
 }
 
+fn needs_hook_scoped(name: &str, arguments: &Value) -> bool {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match (name, action) {
+        ("session", "start") => crate::tools::session_unified::uses_context_packet(arguments),
+        ("session_start", _) => {
+            arguments.get("memory_hook").is_some()
+                || arguments.get("format").and_then(Value::as_str) == Some("capsule")
+        }
+        ("curate", "maintain") => {
+            arguments.pointer("/params/action").and_then(Value::as_str) == Some("backup")
+        }
+        ("session", "reflex") | ("maintain", "backup") => true,
+        _ => false,
+    }
+}
+
 pub async fn call_tool(data_dir: &Path, name: &str, arguments: Value) -> io::Result<Value> {
     let attachment = match attach_control(data_dir).await {
         Some(att) => Some(att),
+        None if needs_hook_scoped(name, &arguments) => attach_hook_scoped(data_dir).await,
         None => attach(data_dir).await,
     };
     let Some(attachment) = attachment else {

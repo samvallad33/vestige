@@ -414,8 +414,7 @@ fn lex_line(line: &str, st: &mut FileLexState) -> LexedLine {
 
         // Python/shell `#` comment (keep Rust `#[...]` and `#![...]` attributes).
         if b == b'#' {
-            let is_rust_attr =
-                next == b'[' || (next == b'!' && bytes.get(i + 2) == Some(&b'['));
+            let is_rust_attr = next == b'[' || (next == b'!' && bytes.get(i + 2) == Some(&b'['));
             let prev_ok = i == 0
                 || bytes.get(i - 1).is_some_and(|&p| {
                     p.is_ascii_whitespace() || matches!(p, b';' | b')' | b']' | b'}' | b',')
@@ -426,9 +425,7 @@ fn lex_line(line: &str, st: &mut FileLexState) -> LexedLine {
         }
 
         // Python triple-quoted string `"""..."""` or `'''...'''`.
-        if (b == b'"' || b == b'\'')
-            && bytes.get(i + 1) == Some(&b)
-            && bytes.get(i + 2) == Some(&b)
+        if (b == b'"' || b == b'\'') && bytes.get(i + 1) == Some(&b) && bytes.get(i + 2) == Some(&b)
         {
             st.triple_quote = Some(b);
             out.push(b' ');
@@ -501,7 +498,10 @@ fn lex_line(line: &str, st: &mut FileLexState) -> LexedLine {
 
 fn lex_source_lines(lines: &[&str]) -> Vec<LexedLine> {
     let mut state = FileLexState::default();
-    lines.iter().map(|line| lex_line(line, &mut state)).collect()
+    lines
+        .iter()
+        .map(|line| lex_line(line, &mut state))
+        .collect()
 }
 
 fn contains_symbol(haystack: &str, needle: &str) -> bool {
@@ -547,7 +547,10 @@ fn line_defines_symbol(code_line: &str, symbol: &str) -> bool {
         return false;
     }
 
-    let rest = code_line.get(at + symbol.len()..).unwrap_or("").trim_start();
+    let rest = code_line
+        .get(at + symbol.len()..)
+        .unwrap_or("")
+        .trim_start();
     if rest.starts_with(['=', ':', '<', '{']) {
         return true;
     }
@@ -654,7 +657,12 @@ fn block_end_lexed(lines: &[&str], lexed: &[LexedLine], def_line: u32) -> u32 {
         let base = lines.get(def_idx).map_or(0, |line| indent_width(line));
         let mut paren_depth: i32 = 0;
         let mut header_end = def_idx;
-        for (offset, lx) in lexed.get(def_idx..hard_cap).unwrap_or(&[]).iter().enumerate() {
+        for (offset, lx) in lexed
+            .get(def_idx..hard_cap)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
             for b in lx.code.bytes() {
                 match b {
                     b'(' | b'[' | b'{' => paren_depth += 1,
@@ -795,7 +803,12 @@ fn has_following_body_open(lexed: &[LexedLine], start_line_idx: usize, open_col:
     let end_line = (start_line_idx + 6).min(lexed.len());
     let mut depth: i32 = 0;
     let mut closed = false;
-    for (offset, lx) in lexed.get(start_line_idx..end_line).unwrap_or(&[]).iter().enumerate() {
+    for (offset, lx) in lexed
+        .get(start_line_idx..end_line)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
         let bytes = lx.code.as_bytes();
         let from = if offset == 0 { open_col } else { 0 };
         let mut j = from;

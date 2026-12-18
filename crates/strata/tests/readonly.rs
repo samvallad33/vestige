@@ -1,6 +1,22 @@
 //! `strata-verify` must not create or modify any file in the directory it
 //! checks, and a good import (no kernel.log) must exit 0.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::assert_is_empty,
+    clippy::needless_pass_by_value,
+    clippy::manual_assert,
+    clippy::redundant_closure_for_method_calls,
+    clippy::map_unwrap_or,
+    clippy::large_stack_arrays,
+    clippy::or_fun_call,
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "feature-gated integration test harness"
+)]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -253,7 +253,12 @@ impl Query {
     #[must_use]
     pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
         let s = scope.into();
-        let base_date = self.date.split("\u{1}scope:").next().unwrap_or(&self.date).to_string();
+        let base_date = self
+            .date
+            .split("\u{1}scope:")
+            .next()
+            .unwrap_or(&self.date)
+            .to_string();
         if s.is_empty() {
             self.date = base_date;
         } else {

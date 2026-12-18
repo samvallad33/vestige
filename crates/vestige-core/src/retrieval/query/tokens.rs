@@ -687,7 +687,9 @@ pub(in crate::retrieval) fn extract_inline_scope_tag(text: &str) -> Option<&str>
     for raw in text.split_whitespace() {
         let trimmed = raw.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | ',' | ';'));
         if let Some(rest) = trimmed.strip_prefix("scope:") {
-            let clean = rest.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '/' | '.'));
+            let clean = rest.trim_matches(|c: char| {
+                !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '/' | '.')
+            });
             if !clean.is_empty() {
                 return Some(clean);
             }
@@ -721,10 +723,14 @@ pub(in crate::retrieval) fn is_technical_code_query(q_text: &str, scope: &str) -
         return true;
     }
     for ws in q_text.split_whitespace() {
-        if ws.starts_with("--") && ws.len() >= 4 && ws.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic) {
+        if ws.starts_with("--")
+            && ws.len() >= 4
+            && ws.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic)
+        {
             return true;
         }
-        let clean = ws.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '/'));
+        let clean =
+            ws.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '/'));
         if clean.contains('_')
             && clean.split('_').filter(|p| !p.is_empty()).count() >= 2
             && clean.bytes().any(|b| b.is_ascii_alphabetic())
@@ -737,8 +743,25 @@ pub(in crate::retrieval) fn is_technical_code_query(q_text: &str, scope: &str) -
             && ext.bytes().all(|b| b.is_ascii_lowercase())
             && matches!(
                 ext,
-                "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "toml" | "json"
-                    | "yaml" | "yml" | "cpp" | "cc" | "c" | "h" | "hpp" | "sql" | "sh" | "lock"
+                "rs" | "ts"
+                    | "tsx"
+                    | "js"
+                    | "jsx"
+                    | "py"
+                    | "go"
+                    | "java"
+                    | "toml"
+                    | "json"
+                    | "yaml"
+                    | "yml"
+                    | "cpp"
+                    | "cc"
+                    | "c"
+                    | "h"
+                    | "hpp"
+                    | "sql"
+                    | "sh"
+                    | "lock"
             )
         {
             return true;

@@ -273,5 +273,4 @@ impl<'a> RankCtx<'a> {
     pub(in crate::retrieval) fn s_score_scores_q16(&self) -> Q16Scores<'_> {
         Q16Scores(&self.s_score)
     }
-
 }

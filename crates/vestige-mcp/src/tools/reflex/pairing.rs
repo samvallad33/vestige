@@ -680,31 +680,34 @@ fn spawn_lessons(
         .await
         .unwrap_or_default();
         let faded = faded_lessons(&lessons);
-        let Ok(mut g) = global.lock() else {
-            return;
+        let pending = {
+            let Ok(mut g) = global.lock() else {
+                return;
+            };
+            let s = g.session(&session);
+            for (id, pct, preview) in &faded {
+                s.notes.push(format!(
+                    "Reflex: the failure {failure} is linked to a lesson that has faded to {pct:.0}%: {id}, {preview}. \
+                     recall(handle='{id}') reads it."
+                ));
+            }
+            let inp = Input {
+                event: "FailureWalk".into(),
+                session,
+                host: "reflex".into(),
+                ..Input::default()
+            };
+            let faded_ids: Vec<&String> = faded.iter().map(|(id, _, _)| id).collect();
+            prepare_ledger_write(
+                &mut g,
+                &inp,
+                0,
+                &[],
+                &[],
+                started.elapsed().as_millis(),
+                json!({"failure": failure, "causes": causes, "fadedLessons": faded_ids}),
+            )
         };
-        let s = g.session(&session);
-        for (id, pct, preview) in &faded {
-            s.notes.push(format!(
-                "Reflex: the failure {failure} is linked to a lesson that has faded to {pct:.0}%: {id}, {preview}. \
-                 recall(handle='{id}') reads it."
-            ));
-        }
-        let inp = Input {
-            event: "FailureWalk".into(),
-            session,
-            host: "reflex".into(),
-            ..Input::default()
-        };
-        let faded_ids: Vec<&String> = faded.iter().map(|(id, _, _)| id).collect();
-        append_ledger(
-            &mut g,
-            &inp,
-            0,
-            &[],
-            &[],
-            started.elapsed().as_millis(),
-            json!({"failure": failure, "causes": causes, "fadedLessons": faded_ids}),
-        );
+        flush_ledger_write(&pending);
     });
 }

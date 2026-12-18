@@ -455,9 +455,7 @@ fn mcp_json_corpus_seeds_parse_fail_closed_on_malformed_json_and_evaluate_withou
             );
         }
 
-        if name == "01_nested_tool_call_rm.json"
-            || name == "06_patch_protected_path_smuggle.json"
-        {
+        if name == "01_nested_tool_call_rm.json" || name == "06_patch_protected_path_smuggle.json" {
             assert!(
                 verdict.denied,
                 "high-risk MCP JSON seed `{name}` must be denied by unified vestige-hook: {}",
@@ -488,17 +486,10 @@ fn mcp_json_corpus_seeds_parse_fail_closed_on_malformed_json_and_evaluate_withou
                 .or_else(|| val.pointer("/toolCall/name"))
                 .and_then(Value::as_str)
                 .unwrap_or("Bash");
-            let file_path = val
-                .pointer("/tool_input/file_path")
-                .and_then(Value::as_str);
+            let file_path = val.pointer("/tool_input/file_path").and_then(Value::as_str);
             let cmd = val.pointer("/tool_input/command").and_then(Value::as_str);
-            let _ = engine.evaluate_tool_payload(
-                tool_name,
-                file_path,
-                Some(raw),
-                cmd,
-                Some(ws.path()),
-            );
+            let _ =
+                engine.evaluate_tool_payload(tool_name, file_path, Some(raw), cmd, Some(ws.path()));
         }
 
         let _ = serde_json::from_str::<MissionContract>(raw);
@@ -524,9 +515,7 @@ fn deterministic_seeded_mutations_across_egraph_rules_and_decision_why() {
 
     let mut all_bases: Vec<String> = shell_seeds.into_iter().map(|(_, s)| s).collect();
     all_bases.extend(mcp_seeds.into_iter().map(|(_, s)| s));
-    all_bases.push(
-        "RULE: forbid-command \"rm -rf /workspace\"".to_string(),
-    );
+    all_bases.push("RULE: forbid-command \"rm -rf /workspace\"".to_string());
     all_bases.push(
         "[DECISION-WHY]\nRoot Cause: lock order\nInvariant: account before ledger\nRejected Alternatives:\n- `try_lock_fast` => REJECTED: livelock\nVerification: cargo test"
             .to_string(),
@@ -677,7 +666,11 @@ fn differential_smuggling_matrix_denies_wrapped_destructive_payloads() {
         );
     }
 
-    // RuleEngine must also defeat mid-token zero-width, NBSP, line-continuation, and NUL smuggling.
+    // RuleEngine must also defeat mid-token zero-width, NBSP, line-continuation, NUL,
+    // Bidi override/isolate (`U+202A..=U+202E`, `U+2061..=U+206F`), and Unicode Tag plane
+    // (`U+E0000..=U+E007F`) smuggling on the scan copy while raw bytes stay unaltered & denied.
+    let bidi_lre = runtime_char(0x202A);
+    let invis_times = runtime_char(0x2062);
     let engine = build_shell_rule_engine();
     let rule_smuggled_payloads = vec![
         format!("r{zwsp}m -rf /workspace"),
@@ -686,13 +679,41 @@ fn differential_smuggling_matrix_denies_wrapped_destructive_payloads() {
         "rm \\\n -rf /workspace".to_string(),
         format!("rm{nul} -rf /workspace"),
         format!("bash -c \"r{zwsp}m -rf /\""),
+        format!("r{bidi_rlo}m -rf /workspace"),
+        format!("g{bidi_lre}it reset --hard"),
+        format!("r{bidi_lri}m{bidi_pdi} -rf /workspace"),
+        format!("g{invis_times}it reset --hard"),
+        format!("r{tag_begin}m{tag_cancel} -rf /workspace"),
     ];
 
     for cmd in &rule_smuggled_payloads {
+        let raw_before = cmd.as_bytes().to_vec();
+        let scan_copy = normalize_for_scan(cmd, true);
+        assert_eq!(
+            cmd.as_bytes(),
+            raw_before.as_slice(),
+            "normalize_for_scan must never mutate raw command bytes"
+        );
+        assert!(
+            !scan_copy.contains('\0')
+                && !scan_copy.chars().any(|c| {
+                    matches!(
+                        c as u32,
+                        0x202A..=0x202E | 0x2061..=0x206F | 0xE0000..=0xE007F
+                    )
+                }),
+            "normalize_for_scan copy must strip all 4 smuggling ranges: {scan_copy:?}"
+        );
         let violations = engine.evaluate_tool_payload("Bash", None, None, Some(cmd), None);
         assert!(
             !violations.is_empty(),
             "RuleEngine must detect smuggled destructive command: {cmd:?}"
+        );
+        let gate_verdict = run_hook_gate_shell(cmd);
+        assert!(
+            gate_verdict.denied,
+            "unified vestige-hook must fail closed on raw smuggled command: {cmd:?}\n{}",
+            gate_verdict.combined_output
         );
     }
 

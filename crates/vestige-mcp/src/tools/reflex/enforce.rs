@@ -427,7 +427,58 @@ fn find_valid_permit_pos(
     })
 }
 
-pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
+/// External git and filesystem probes precomputed strictly BEFORE acquiring
+/// `std::sync::Mutex<Global>` so no subprocess spawn or disk walk ever blocks the mutex.
+#[derive(Debug, Default)]
+pub(super) struct ExternalProbes {
+    pub(super) git_head: Option<String>,
+    pub(super) commit_facts: Option<crate::commit_receipt::CommitFacts>,
+    pub(super) dirty_worktree_reason: Option<String>,
+    pub(super) missing_commits: Vec<String>,
+    pub(super) missing_files: Vec<String>,
+}
+
+pub(super) fn precompute_external_probes(inp: &Input) -> ExternalProbes {
+    let mut probes = ExternalProbes::default();
+    if !inp.cwd.is_empty()
+        && pairing::is_shell(&inp.tool)
+        && matches!(inp.event.as_str(), "PreToolUse" | "PostToolUse")
+    {
+        probes.git_head = pairing::git_head(&inp.cwd);
+        if inp.event == "PostToolUse"
+            && !response_has_mcp_error(&inp.tool_response)
+            && (is_git_commit(&inp.command) || is_git_history_write(&inp.command))
+            && let Some(ref sha) = probes.git_head
+        {
+            probes.commit_facts = crate::commit_receipt::read(Path::new(&inp.cwd), sha);
+        }
+    }
+    if inp.event == "WorktreeRemove" {
+        probes.dirty_worktree_reason = dirty_worktree(&inp.worktree_path);
+    }
+    if matches!(inp.event.as_str(), "Stop" | "SubagentStop")
+        && !inp.last_assistant_message.is_empty()
+    {
+        for sha in commit_handles(&inp.last_assistant_message) {
+            if !commit_exists(&inp.cwd, &sha) {
+                probes.missing_commits.push(sha);
+            }
+        }
+        for path in file_handles(&inp.last_assistant_message) {
+            if !cited_file_exists(&inp.cwd, &path) {
+                probes.missing_files.push(path);
+            }
+        }
+    }
+    probes
+}
+
+pub(super) fn observe(
+    g: &mut Global,
+    inp: &Input,
+    storage: &Arc<Storage>,
+    probes: &ExternalProbes,
+) -> Vec<String> {
     if inp.session.is_empty() {
         return Vec::new();
     }
@@ -470,9 +521,12 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
             if pairing::is_shell(&inp.tool)
                 && !inp.cwd.is_empty()
                 && g.session(&inp.session).ledger.head_before_turn.is_empty()
-                && let Some(head) = pairing::git_head(&inp.cwd)
+                && let Some(head) = probes.git_head.as_ref()
             {
-                g.session(&inp.session).ledger.head_before_turn = head;
+                g.session(&inp.session)
+                    .ledger
+                    .head_before_turn
+                    .clone_from(head);
             }
             lines.extend(scope_lines(g, inp, storage));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
@@ -480,7 +534,7 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
             ));
             lines.extend(advisory_pre_edit_fence_lines(g, inp, storage));
         }
-        "PostToolUse" => observe_post_tool_use(g, inp, storage, &mut lines),
+        "PostToolUse" => observe_post_tool_use(g, inp, storage, probes, &mut lines),
         "PostToolUseFailure" => observe_post_tool_failure(g, inp, storage, &mut lines),
         "PostModelSwitch" => {
             lines.extend(crate::cognitive_kernel::anchor_watch_lines(
@@ -569,10 +623,11 @@ fn observe_post_tool_use(
     g: &mut Global,
     inp: &Input,
     storage: &Arc<Storage>,
+    probes: &ExternalProbes,
     _lines: &mut Vec<String>,
 ) {
     note_gate(g, inp, storage);
-    note_success(g, inp);
+    note_success(g, inp, probes);
     note_store_receipts(g, inp, storage);
     {
         let s = g.session(&inp.session);
@@ -753,6 +808,7 @@ pub(super) fn decide(
     inp: &Input,
     storage: &Arc<Storage>,
     _delivered: &str,
+    probes: &ExternalProbes,
 ) -> HostDecision {
     let mut d = HostDecision::default();
     if inp.session.is_empty() {
@@ -774,7 +830,7 @@ pub(super) fn decide(
         return d;
     }
     match inp.event.as_str() {
-        "Stop" | "SubagentStop" => stop_decision(g, inp, storage, &mut d),
+        "Stop" | "SubagentStop" => stop_decision(g, inp, storage, probes, &mut d),
         "PreToolUse" => {
             let pre_t0 = Instant::now();
             pre_tool_decision(g, inp, storage, &mut d);
@@ -783,7 +839,7 @@ pub(super) fn decide(
         "PermissionRequest" => permit_decision(g, inp, &mut d),
         "PermissionDenied" => permission_denied_decision(g, inp, &mut d),
         "PreModelSwitch" => model_decision(g, inp, &mut d),
-        "WorktreeRemove" => worktree_decision(inp, &mut d),
+        "WorktreeRemove" => worktree_decision(probes, &mut d),
         "PostToolBatch" => batch_decision(g, inp, storage, &mut d),
         _ => {}
     }
@@ -1013,8 +1069,6 @@ fn note_intentions(g: &mut Global, inp: &Input) {
     }
 }
 
-
-
 fn handle_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     let mut lines = Vec::new();
     let handles = prompt_handles(&inp.prompt);
@@ -1189,8 +1243,10 @@ fn response_has_mcp_error(resp: &Value) -> bool {
 }
 
 fn count_executed_tests_from_output(stdout: &str, stderr: &str) -> usize {
-    let combined = format!("{stdout}
-{stderr}");
+    let combined = format!(
+        "{stdout}
+{stderr}"
+    );
     let mut total = 0usize;
     for line in combined.lines().map(str::trim) {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -1231,7 +1287,7 @@ fn is_build_or_test_verification_cmd(cmd: &str) -> bool {
         .any(|p| low.contains(p))
 }
 
-fn note_success(g: &mut Global, inp: &Input) {
+fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
     let agent = inp.agent.clone();
     let s = g.session(&inp.session);
     let live: HashSet<String> = s
@@ -1244,8 +1300,9 @@ fn note_success(g: &mut Global, inp: &Input) {
         .unpaired
         .retain(|u| u.agent != agent || live.contains(&u.sig));
     let mcp_has_error = response_has_mcp_error(&inp.tool_response);
-    let is_passing_test_or_build =
-        pairing::is_shell(&inp.tool) && !mcp_has_error && is_build_or_test_verification_cmd(&inp.command);
+    let is_passing_test_or_build = pairing::is_shell(&inp.tool)
+        && !mcp_has_error
+        && is_build_or_test_verification_cmd(&inp.command);
     if is_prove(inp) || is_passing_test_or_build {
         s.ledger.unpaired.retain(|u| u.agent != agent);
         s.open_failures.retain(|o| o.agent != agent);
@@ -1256,9 +1313,14 @@ fn note_success(g: &mut Global, inp: &Input) {
         if is_test_execution_command(&inp.command) {
             let parsed_count = count_executed_tests_from_output(&inp.stdout, &inp.stderr);
             s.ledger.last_executed_tests = parsed_count.max(1);
-            s.ledger.last_test_stdout =
-                trim_chars(&format!("{}
-{}", inp.stdout, inp.stderr), 256);
+            s.ledger.last_test_stdout = trim_chars(
+                &format!(
+                    "{}
+{}",
+                    inp.stdout, inp.stderr
+                ),
+                256,
+            );
             push_unique(&mut s.ledger.gates, inp.command.trim());
         }
     }
@@ -1304,12 +1366,13 @@ fn note_success(g: &mut Global, inp: &Input) {
     if pairing::is_shell(&inp.tool)
         && !mcp_has_error
         && (is_git_commit(&inp.command) || is_git_history_write(&inp.command))
-        && let Some(mut sha) = pairing::git_head(&inp.cwd)
+        && let Some(sha_ref) = probes.git_head.as_ref()
     {
-        if let Some(facts) = crate::commit_receipt::read(Path::new(&inp.cwd), &sha) {
+        let mut sha = sha_ref.clone();
+        if let Some(facts) = probes.commit_facts.as_ref() {
             sha.clone_from(&facts.sha);
             s.ledger.commits.retain(|c| c.sha != facts.sha);
-            s.ledger.commits.push(facts);
+            s.ledger.commits.push(facts.clone());
         }
         s.ledger.head_before_turn = sha;
     }
@@ -1606,8 +1669,14 @@ fn note_stop_failure(g: &mut Global, inp: &Input) {
     });
 }
 
-fn stop_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut HostDecision) {
-    let reasons = debts(g, inp, storage);
+fn stop_decision(
+    g: &mut Global,
+    inp: &Input,
+    storage: &Arc<Storage>,
+    probes: &ExternalProbes,
+    d: &mut HostDecision,
+) {
+    let reasons = debts(g, inp, storage, probes);
     let blocks = g.session(&inp.session).ledger.stop_blocks;
     let (reason, next, overdue) = apply_valve(blocks, &reasons);
     g.session(&inp.session).ledger.stop_blocks = next;
@@ -1889,8 +1958,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                         .quarantined_subagent_error
                         .as_deref()
                         .is_some_and(|e| !e.is_empty());
-                let has_ran_tests =
-                    !s.ledger.gates.is_empty() || s.ledger.last_executed_tests > 0;
+                let has_ran_tests = !s.ledger.gates.is_empty() || s.ledger.last_executed_tests > 0;
                 (
                     danger,
                     fail_cnt,
@@ -1927,12 +1995,8 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     &norm_file,
                     cwd_path,
                 );
-                let (owner_fence_line, _) = classify_repo_rel_fence(
-                    storage.as_ref(),
-                    &norm_file,
-                    cwd_path,
-                    active_scope,
-                );
+                let (owner_fence_line, _) =
+                    classify_repo_rel_fence(storage.as_ref(), &norm_file, cwd_path, active_scope);
                 let gov_report = crate::cognitive_kernel::evaluate_cognitive_governors(
                     &vestige_core::cognitive::CognitiveSuiteInput {
                         expected_min_tests: u32::try_from(expected_min_tests).unwrap_or(u32::MAX),
@@ -2423,9 +2487,9 @@ fn permission_denied_decision(g: &mut Global, inp: &Input, d: &mut HostDecision)
 
 fn model_decision(_g: &mut Global, _inp: &Input, _d: &mut HostDecision) {}
 
-fn worktree_decision(inp: &Input, d: &mut HostDecision) {
-    if let Some(reason) = dirty_worktree(&inp.worktree_path) {
-        d.block_reason = Some(reason);
+fn worktree_decision(probes: &ExternalProbes, d: &mut HostDecision) {
+    if let Some(reason) = probes.dirty_worktree_reason.as_ref() {
+        d.block_reason = Some(reason.clone());
         d.exit_code = Some(2);
     }
 }
@@ -2578,7 +2642,11 @@ fn extract_added_write_payload_text(tool_input: &Value) -> Option<String> {
         "CodeContent",
         "ReplacementContent",
     ] {
-        if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             parts.push(s.to_string());
         }
     }
@@ -2652,19 +2720,23 @@ fn classify_repo_rel_fence(
         if node.suppression_count > 0 || !node.is_currently_valid() {
             continue;
         }
-        let has_exact_tag = node
-            .tags
-            .iter()
-            .any(|t| t.replace('\\', "/") == exact_tag);
+        let has_exact_tag = node.tags.iter().any(|t| t.replace('\\', "/") == exact_tag);
         if !has_exact_tag {
             continue;
         }
-        let is_owner_fence = node.tags.iter().any(|t| {
-            matches!(
-                t.as_str(),
-                "owner-directive" | "owner" | "hard-constraint" | "standing-rule"
-            )
-        });
+        let has_decision_why = node.node_type == "decision"
+            && (node.tags.iter().any(|t| t == "has:decision-why")
+                || vestige_core::codebase::decision_why::DecisionWhy::parse_from_content(
+                    &node.content,
+                )
+                .is_some());
+        let is_owner_fence = has_decision_why
+            || node.tags.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "owner-directive" | "owner" | "hard-constraint" | "standing-rule"
+                )
+            });
         if is_owner_fence {
             owner_ids.push(node.id);
         } else {
@@ -2688,11 +2760,7 @@ fn classify_repo_rel_fence(
     (owner_line, advisory_line)
 }
 
-fn advisory_pre_edit_fence_lines(
-    g: &Global,
-    inp: &Input,
-    storage: &Arc<Storage>,
-) -> Vec<String> {
+fn advisory_pre_edit_fence_lines(g: &Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     if !is_edit_tool(&inp.tool) {
         return Vec::new();
     }
@@ -2821,11 +2889,7 @@ fn check_counterfactual_rejected_alternatives(
 }
 
 pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
-    const BOOTSTRAP_TAGS: &[&str] = &[
-        "owner-directive",
-        "standing-rule",
-        "hard-constraint",
-    ];
+    const BOOTSTRAP_TAGS: &[&str] = &["owner-directive", "standing-rule", "hard-constraint"];
     let data_dir = storage.data_dir();
     if vestige_hook::rules::rules_snapshot_path(data_dir).exists()
         && vestige_hook::rules::load_snapshot(data_dir).schema_version
@@ -2891,7 +2955,12 @@ fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::Com
     vestige_hook::rules::load_merged_snapshot(primary_dir, &extra_dirs)
 }
 
-fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
+fn debts(
+    g: &mut Global,
+    inp: &Input,
+    storage: &Arc<Storage>,
+    probes: &ExternalProbes,
+) -> Vec<String> {
     let mut reasons = Vec::new();
     if !inp.no_enforce && !inp.last_assistant_message.trim().is_empty() {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
@@ -2948,7 +3017,7 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
         }
     }
     let held = held_ids(g, &inp.session, &inp.agent);
-    reasons.extend(citation_reasons(storage, &g.p.retired, &held, inp));
+    reasons.extend(citation_reasons(storage, &g.p.retired, &held, inp, probes));
     let (edited, gates, last_prompt) = {
         let s = g.session(&inp.session);
         (
@@ -3035,6 +3104,7 @@ fn citation_reasons(
     retired: &[super::stale::Retirement],
     held: &HashSet<String>,
     inp: &Input,
+    probes: &ExternalProbes,
 ) -> Vec<String> {
     let text = &inp.last_assistant_message;
     if text.is_empty() {
@@ -3053,17 +3123,13 @@ fn citation_reasons(
             }
         }
     }
-    for sha in commit_handles(text) {
-        if !commit_exists(&inp.cwd, &sha) {
-            reasons.push(format!(
-                "Turn blocked: commit {sha} is not in this repository."
-            ));
-        }
+    for sha in &probes.missing_commits {
+        reasons.push(format!(
+            "Turn blocked: commit {sha} is not in this repository."
+        ));
     }
-    for path in file_handles(text) {
-        if !cited_file_exists(&inp.cwd, &path) {
-            reasons.push(format!("Turn blocked: file {path} is not on disk."));
-        }
+    for path in &probes.missing_files {
+        reasons.push(format!("Turn blocked: file {path} is not on disk."));
     }
     reasons.truncate(8);
     reasons
@@ -3850,7 +3916,18 @@ fn file_handles(text: &str) -> Vec<String> {
                     !c.is_whitespace()
                         && !matches!(
                             *c,
-                            '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+                            '`' | '"'
+                                | '\''
+                                | '('
+                                | ')'
+                                | '['
+                                | ']'
+                                | '{'
+                                | '}'
+                                | '<'
+                                | '>'
+                                | ','
+                                | ';'
                         )
                 })
                 .collect();
@@ -4004,8 +4081,6 @@ fn spans_overlap(a: Span, b: Span) -> bool {
     let (b0, b1) = (b0.min(b1), b0.max(b1));
     a0 <= b1 && b0 <= a1
 }
-
-
 
 fn list_or_none(items: &[String]) -> String {
     if items.is_empty() {

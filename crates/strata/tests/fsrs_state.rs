@@ -5,6 +5,27 @@
 //! storage API, plant scheduling columns the way v3 leaves them, migrate,
 //! and check every imported card against v3's own retrievability function.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::cast_lossless,
+    clippy::assert_is_empty,
+    clippy::needless_pass_by_value,
+    clippy::needless_raw_string_hashes,
+    clippy::manual_assert,
+    clippy::manual_let_else,
+    clippy::redundant_closure_for_method_calls,
+    clippy::map_unwrap_or,
+    clippy::semicolon_if_nothing_returned,
+    reason = "feature-gated integration test harness"
+)]
+
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};

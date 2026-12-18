@@ -28,7 +28,6 @@ const TSC_MAX_M: usize = 64;
 /// Sentinel for absent nearest neighbor in Matrix Profile VII.
 const NO_NBR: usize = usize::MAX;
 
-
 /// Compute exact Matrix Profile VII bidirectional chain lengths over an ordered
 /// sequence of items given symmetric pairwise `Q16.16` distances `dist[i][j]`
 /// (`dist == Q16_ONE` means completely disjoint / no edge).

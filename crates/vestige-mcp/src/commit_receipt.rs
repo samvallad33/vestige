@@ -405,7 +405,9 @@ pub fn staged_added_lines(repo: &Path) -> Vec<(String, String)> {
                 old_rem -= 1;
                 continue;
             }
-            if new_rem > 0 && let Some(added) = line.strip_prefix('+') {
+            if new_rem > 0
+                && let Some(added) = line.strip_prefix('+')
+            {
                 new_rem -= 1;
                 if !current.is_empty() {
                     match out.last_mut() {
@@ -726,7 +728,11 @@ fn staged_is_docs_only(repo: &Path) -> bool {
     let Some(out) = git(repo, &["diff", "--cached", "--name-only"]) else {
         return false;
     };
-    let paths: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let paths: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
     paths.is_empty() || paths.into_iter().all(is_docs_or_non_code_path)
 }
 

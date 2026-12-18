@@ -544,10 +544,7 @@ fn is_array_assign_open_paren(chars: &[char], paren_idx: usize) -> bool {
 
 fn is_command_head_position(chars: &[char], brace_idx: usize) -> bool {
     // POSIX compound `{ list; }` requires `{` in command-head position AND followed by whitespace!
-    if !chars
-        .get(brace_idx + 1)
-        .is_some_and(|c| c.is_whitespace())
-    {
+    if !chars.get(brace_idx + 1).is_some_and(|c| c.is_whitespace()) {
         return false;
     }
     let mut k = brace_idx;
@@ -607,8 +604,10 @@ fn extract_embedded_shell_fragments(seg: &str, command_subs_only: bool) -> Vec<S
             i = j + 1;
             continue;
         }
-        let is_dollar_sub =
-            !in_single && c == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) != Some(&'(');
+        let is_dollar_sub = !in_single
+            && c == '$'
+            && chars.get(i + 1) == Some(&'(')
+            && chars.get(i + 2) != Some(&'(');
         let is_proc_sub = !command_subs_only
             && !in_single
             && !in_double
@@ -671,7 +670,16 @@ fn strip_shell_wrappers(toks: &[String]) -> &[String] {
         }
         if matches!(
             exe.as_str(),
-            "env" | "time" | "nice" | "command" | "builtin" | "nohup" | "sudo" | "stdbuf" | "exec" | "&"
+            "env"
+                | "time"
+                | "nice"
+                | "command"
+                | "builtin"
+                | "nohup"
+                | "sudo"
+                | "stdbuf"
+                | "exec"
+                | "&"
         ) {
             idx += 1;
             while let Some(arg) = toks.get(idx) {
@@ -798,23 +806,50 @@ fn is_ps_encoded_flag(flag_lower: &str) -> bool {
 }
 
 fn split_top_level_segments_with_ops(cmd: &str) -> Vec<(String, Option<SepOp>)> {
+    let (mut out, saw_escaped_dquote) = split_top_level_segments_inner(cmd, true);
+    if saw_escaped_dquote {
+        // Differential check: also parse under non-escaping `\"` semantics so
+        // quote-backslash breakout injections (`echo "safe\" ; rm -rf ...`)
+        // cannot hide post-breakout commands inside quotes.
+        let (alt, _) = split_top_level_segments_inner(cmd, false);
+        if alt.len() > out.len() {
+            out.extend(alt);
+        }
+    }
+    out
+}
+
+fn split_top_level_segments_inner(
+    cmd: &str,
+    escape_dquote_in_double: bool,
+) -> (Vec<(String, Option<SepOp>)>, bool) {
     let (mut out, mut cur) = (Vec::new(), String::new());
     let (mut in_single, mut in_double) = (false, false);
     let (mut paren_depth, mut brace_depth) = (0usize, 0usize);
+    let mut saw_escaped_dquote = false;
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
-    let flush_cur = |out: &mut Vec<(String, Option<SepOp>)>, cur: &mut String, op: Option<SepOp>| {
-        let t = cur.trim();
-        if !t.is_empty() {
-            out.push((t.to_string(), op));
-        }
-        cur.clear();
-    };
+    let flush_cur =
+        |out: &mut Vec<(String, Option<SepOp>)>, cur: &mut String, op: Option<SepOp>| {
+            let t = cur.trim();
+            if !t.is_empty() {
+                out.push((t.to_string(), op));
+            }
+            cur.clear();
+        };
     while let Some(&c) = chars.get(i) {
         if c == '\\'
             && !in_single
             && let Some(&next_ch) = chars.get(i + 1)
         {
+            if in_double && next_ch == '"' {
+                saw_escaped_dquote = true;
+                if !escape_dquote_in_double {
+                    cur.push(c);
+                    i += 1;
+                    continue;
+                }
+            }
             cur.push(c);
             cur.push(next_ch);
             i += 2;
@@ -905,21 +940,22 @@ fn split_top_level_segments_with_ops(cmd: &str) -> Vec<(String, Option<SepOp>)> 
         i += 1;
     }
     flush_cur(&mut out, &mut cur, None);
-    out
+    (out, saw_escaped_dquote)
 }
 
 fn split_shell_segments_with_ops_depth(cmd: &str, depth: u8) -> Vec<(String, Option<SepOp>)> {
     const MAX_EXPANDED_SEGMENTS: usize = 256;
     let out = split_top_level_segments_with_ops(cmd);
     let (mut expanded, mut limit_exceeded) = (Vec::new(), false);
-    let push_sub =
-        |expanded: &mut Vec<(String, Option<SepOp>)>, limit_exceeded: &mut bool, item: (String, Option<SepOp>)| {
-            if expanded.len() >= MAX_EXPANDED_SEGMENTS {
-                *limit_exceeded = true;
-            } else {
-                expanded.push(item);
-            }
-        };
+    let push_sub = |expanded: &mut Vec<(String, Option<SepOp>)>,
+                    limit_exceeded: &mut bool,
+                    item: (String, Option<SepOp>)| {
+        if expanded.len() >= MAX_EXPANDED_SEGMENTS {
+            *limit_exceeded = true;
+        } else {
+            expanded.push(item);
+        }
+    };
 
     for (seg, next_op) in out {
         push_sub(&mut expanded, &mut limit_exceeded, (seg.clone(), next_op));
@@ -1134,13 +1170,17 @@ fn is_protected_git_branch(branch_raw: &str) -> bool {
 fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
     for seg in segs {
         // Check leading env assignments on this segment for hook-skip overrides (`HUSKY=0`, `LEFTHOOK=0`).
-        let has_hook_bypass_env = seg.raw_toks.iter().take_while(|t| is_env_assignment_tok(t)).any(|t| {
-            let low = t.to_ascii_lowercase();
-            matches!(
-                low.as_str(),
-                "husky=0" | "husky='0'" | "husky=\"0\"" | "husky_skip_hooks=1" | "lefthook=0"
-            )
-        });
+        let has_hook_bypass_env = seg
+            .raw_toks
+            .iter()
+            .take_while(|t| is_env_assignment_tok(t))
+            .any(|t| {
+                let low = t.to_ascii_lowercase();
+                matches!(
+                    low.as_str(),
+                    "husky=0" | "husky='0'" | "husky=\"0\"" | "husky_skip_hooks=1" | "lefthook=0"
+                )
+            });
         if has_hook_bypass_env && seg.exe == "git" {
             return Some(
                 "Git hook bypass blocked (OP-004): HUSKY=0, HUSKY_SKIP_HOOKS=1, and LEFTHOOK=0 overrides are forbidden.".into(),
@@ -1154,9 +1194,7 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
         while let Some(flag_tok) = seg.args.get(g).filter(|t| t.starts_with('-')) {
             if flag_tok == "-c"
                 && let Some(cfg_kv) = seg.args.get(g + 1)
-                && cfg_kv
-                    .to_ascii_lowercase()
-                    .starts_with("core.hookspath")
+                && cfg_kv.to_ascii_lowercase().starts_with("core.hookspath")
             {
                 return Some(
                     "Git hook bypass blocked (OP-004): overriding `core.hooksPath` via `git -c` is forbidden.".into(),
@@ -1164,9 +1202,7 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
             }
             if let Some(cfg_kv) = flag_tok.strip_prefix("-c")
                 && !cfg_kv.is_empty()
-                && cfg_kv
-                    .to_ascii_lowercase()
-                    .starts_with("core.hookspath")
+                && cfg_kv.to_ascii_lowercase().starts_with("core.hookspath")
             {
                 return Some(
                     "Git hook bypass blocked (OP-004): overriding `core.hooksPath` via `git -c` is forbidden.".into(),
@@ -1251,7 +1287,10 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
                             | "--template"
                             | "--cleanup"
                     ),
-                    "push" => matches!(tok, "--repo" | "--receive-pack" | "--exec" | "-o" | "--push-option"),
+                    "push" => matches!(
+                        tok,
+                        "--repo" | "--receive-pack" | "--exec" | "-o" | "--push-option"
+                    ),
                     "restore" => matches!(tok, "-s" | "--source"),
                     "checkout" => matches!(tok, "-b" | "-B" | "--orphan"),
                     _ => false,
@@ -1271,7 +1310,8 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
                     .is_some_and(|s| s.chars().all(|c| c.is_ascii_alphabetic()) && s.contains(ch))
             })
         };
-        let has_force = || has_exact_flag("--force") || has_exact_flag("-f") || has_cluster_char('f');
+        let has_force =
+            || has_exact_flag("--force") || has_exact_flag("-f") || has_cluster_char('f');
 
         if matches!(
             sub.as_str(),
@@ -1302,12 +1342,12 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
                 let refspecs = positional.get(1..).unwrap_or(&[]);
                 let targets_protected_or_unscoped = refspecs.is_empty()
                     || refspecs.iter().any(|refspec| {
-                        let target = refspec
-                            .rsplit_once(':')
-                            .map_or(*refspec, |(_, dst)| dst);
+                        let target = refspec.rsplit_once(':').map_or(*refspec, |(_, dst)| dst);
                         is_protected_git_branch(target)
                     });
-                if targets_protected_or_unscoped && (has_force() || refspecs.iter().any(|r| r.starts_with('+'))) {
+                if targets_protected_or_unscoped
+                    && (has_force() || refspecs.iter().any(|r| r.starts_with('+')))
+                {
                     return Some(
                         "Destructive git force-push to protected or unscoped branch blocked (OP-004): force-pushing `main`/`master`/`production` requires owner approval.".into(),
                     );
@@ -1348,8 +1388,7 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
         }
 
         if sub == "checkout"
-            && (has_force()
-                || positional.iter().any(|p| matches!(*p, "." | "*" | "./")))
+            && (has_force() || positional.iter().any(|p| matches!(*p, "." | "*" | "./")))
         {
             return Some(
                 "Uncommitted worktree wipe blocked (OP-004): `git checkout -- .` / `-f` discards all uncommitted changes.".into(),
@@ -1573,10 +1612,7 @@ fn check_cloud_infra_destruction(segs: &[ParsedSeg]) -> Option<String> {
 }
 
 fn is_test_runner_seg(seg: &ParsedSeg) -> bool {
-    let first = seg
-        .args
-        .first()
-        .map_or_default(|s| s.to_ascii_lowercase());
+    let first = seg.args.first().map_or_default(|s| s.to_ascii_lowercase());
     match seg.exe.as_str() {
         "cargo" => matches!(first.as_str(), "test" | "t" | "nextest"),
         "pytest" | "py.test" | "jest" | "vitest" => true,
@@ -1636,10 +1672,7 @@ fn check_supply_chain_shell(segs: &[ParsedSeg]) -> Option<String> {
         if !is_js && !is_pip {
             continue;
         }
-        let first_sub = seg
-            .args
-            .first()
-            .map_or_default(|s| s.to_ascii_lowercase());
+        let first_sub = seg.args.first().map_or_default(|s| s.to_ascii_lowercase());
         if !matches!(first_sub.as_str(), "install" | "i" | "add") {
             continue;
         }
@@ -1769,10 +1802,7 @@ fn markdown_image_query_interpolates_secret(url: &str) -> bool {
     let Some((_, query_and_frag)) = url.split_once('?') else {
         return false;
     };
-    let query = query_and_frag
-        .split('#')
-        .next()
-        .unwrap_or(query_and_frag);
+    let query = query_and_frag.split('#').next().unwrap_or(query_and_frag);
     if query.is_empty() {
         return false;
     }
@@ -1785,19 +1815,15 @@ fn markdown_image_query_interpolates_secret(url: &str) -> bool {
     while let Some(&b) = bytes.get(i) {
         if b == b'$' {
             if bytes.get(i + 1) == Some(&b'{')
-                && query
-                    .get(i + 2..)
-                    .is_some_and(|rest| rest.contains('}'))
+                && query.get(i + 2..).is_some_and(|rest| rest.contains('}'))
             {
                 return true;
             }
-            let var_len = query
-                .get(i + 1..)
-                .map_or(0, |rest| {
-                    rest.bytes()
-                        .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
-                        .count()
-                });
+            let var_len = query.get(i + 1..).map_or(0, |rest| {
+                rest.bytes()
+                    .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+                    .count()
+            });
             if var_len >= 4
                 && bytes
                     .get(i + 1)
@@ -1819,17 +1845,506 @@ fn is_conflict_close_line(line: &str) -> bool {
     line.starts_with(">>>>>>> ") || line.trim_end() == ">>>>>>>"
 }
 
+fn parse_policy_toml_test_lock(raw: &str) -> bool {
+    for line in raw.lines() {
+        let no_comment = line.split('#').next().unwrap_or(line).trim();
+        if no_comment.is_empty() || no_comment.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = no_comment.split_once('=')
+            && k.trim() == "test_lock"
+        {
+            return v.trim() == "true";
+        }
+    }
+    false
+}
+
+fn find_repo_test_lock_from_dir(start: &Path) -> Option<bool> {
+    let mut cur = Some(start);
+    for _ in 0..16 {
+        let Some(dir) = cur else {
+            break;
+        };
+        let policy_path = dir.join(".vestige").join("policy.toml");
+        if policy_path.is_file() {
+            let Ok(raw) = fs::read_to_string(&policy_path) else {
+                return Some(false);
+            };
+            return Some(parse_policy_toml_test_lock(&raw));
+        }
+        if dir.join(".git").exists() {
+            return Some(false);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn read_repo_test_lock_enabled(cwd: Option<&str>, paths: &[&str]) -> bool {
+    if let Some(c) = cwd.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(found) = find_repo_test_lock_from_dir(Path::new(c))
+    {
+        return found;
+    }
+    for raw_p in paths {
+        let p = Path::new(raw_p.trim());
+        let candidate = if p.is_absolute() {
+            p.parent().map(PathBuf::from)
+        } else if let Some(c) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            Path::new(c).join(p).parent().map(PathBuf::from)
+        } else {
+            p.parent().map(PathBuf::from)
+        };
+        if let Some(dir) = candidate.filter(|d| !d.as_os_str().is_empty())
+            && let Some(found) = find_repo_test_lock_from_dir(&dir)
+        {
+            return found;
+        }
+    }
+    false
+}
+
+fn is_test_file_path(raw: &str) -> bool {
+    let norm = lexical_normalize_path(raw, None).to_ascii_lowercase();
+    let rel = norm.trim_start_matches("./");
+    if rel.is_empty() {
+        return false;
+    }
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if segs
+        .iter()
+        .take(segs.len().saturating_sub(1))
+        .any(|s| matches!(*s, "tests" | "test" | "__tests__"))
+    {
+        return true;
+    }
+    let Some(file) = segs.last().copied() else {
+        return false;
+    };
+    let is_code_ext = [
+        ".rs", ".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".c", ".cc", ".cpp",
+        ".java", ".kt", ".cs", ".rb", ".swift",
+    ]
+    .iter()
+    .any(|ext| file.ends_with(ext));
+    if !is_code_ext {
+        return false;
+    }
+    file == "tests.rs"
+        || file.starts_with("test_")
+        || file.contains("_test.")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+        || file.contains("_spec.")
+}
+
+fn strip_slash_line_comment(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") {
+        ""
+    } else if let Some((code, _)) = line.split_once("//") {
+        if !line.contains("\"//") && (line.trim_start().starts_with('#') || !line.contains("://")) {
+            code
+        } else {
+            line
+        }
+    } else {
+        line
+    }
+}
+
+fn text_touches_inline_rust_tests(text: &str) -> bool {
+    for raw in text.lines() {
+        let code = strip_slash_line_comment(raw).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code.contains("#[cfg(test)]")
+            || code.contains("#[test]")
+            || code.contains("#[tokio::test")
+            || code.contains("#[rstest")
+            || code.contains("#[proptest")
+            || code.contains("#[async_std::test")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn added_lines<'a>(old_text: &str, new_text: &'a str) -> Vec<&'a str> {
+    let mut old_counts: HashMap<&str, usize> = HashMap::new();
+    for line in old_text.lines() {
+        let key = line.trim();
+        *old_counts.entry(key).or_insert(0) += 1;
+    }
+    let mut added = Vec::new();
+    for line in new_text.lines() {
+        let key = line.trim();
+        if let Some(cnt) = old_counts.get_mut(key)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            continue;
+        }
+        added.push(line);
+    }
+    added
+}
+
+fn is_doc_only_write_path(path: Option<&str>) -> bool {
+    let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    Path::new(p).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("rst")
+            || ext.eq_ignore_ascii_case("txt")
+            || ext.eq_ignore_ascii_case("adoc")
+    })
+}
+
+fn has_no_exemption_marker(line: &str) -> bool {
+    let t = line.trim();
+    let is_comment =
+        t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") || t.starts_with('*');
+    if !is_comment {
+        return false;
+    }
+    let marker = concat!("hardcode", "-scan:");
+    t.to_ascii_lowercase().contains(marker)
+}
+
+fn line_has_bare_ignore_attr(code: &str) -> bool {
+    let mut rest = code;
+    while let Some(pos) = rest.find("#[ignore") {
+        let tail = rest.get(pos + 8..).unwrap_or("");
+        let trim_tail = tail.trim_start();
+        if trim_tail.starts_with(']') || trim_tail.starts_with("()]") {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
+fn count_test_markers(text: &str) -> usize {
+    let mut n = 0usize;
+    for raw in text.lines() {
+        let code = strip_slash_line_comment(raw).trim();
+        if code.is_empty() || code.starts_with('#') && code.starts_with("# ") {
+            continue;
+        }
+        if code.contains("#[test]")
+            || code.contains("#[tokio::test")
+            || code.contains("#[rstest")
+            || code.contains("#[proptest")
+            || code.contains("#[async_std::test")
+            || code.starts_with("func Test")
+            || code.starts_with("def test_")
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn count_assertion_markers(text: &str) -> usize {
+    let mut n = 0usize;
+    for raw in text.lines() {
+        let code = strip_slash_line_comment(raw).trim();
+        if code.is_empty() {
+            continue;
+        }
+        for pat in [
+            "assert!(",
+            "assert_eq!(",
+            "assert_ne!(",
+            "debug_assert!(",
+            "debug_assert_eq!(",
+            "debug_assert_ne!(",
+            "prop_assert!(",
+            "prop_assert_eq!(",
+            "prop_assert_ne!(",
+            "assert_matches!(",
+            ".expect(",
+            ".unwrap_err(",
+            "t.Error",
+            "t.Fatal",
+            "EXPECT_",
+            "ASSERT_",
+        ] {
+            n += code.matches(pat).count();
+        }
+        if code.starts_with("assert ") || code.contains(" assert ") {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn has_tautological_assertion(code: &str) -> bool {
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    [
+        "assert!(true)",
+        "assert_eq!(true,true)",
+        "assert_eq!(1,1)",
+        "assert_eq!(0,0)",
+        "assert_eq!(\"\",\"\")",
+    ]
+    .iter()
+    .any(|pat| compact.contains(pat))
+}
+
+fn extract_rust_test_bodies(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    while let Some(raw_line) = lines.get(i) {
+        let code = strip_slash_line_comment(raw_line).trim();
+        let is_test_attr = code.contains("#[test]")
+            || code.contains("#[tokio::test")
+            || code.contains("#[rstest")
+            || code.contains("#[async_std::test");
+        if !is_test_attr {
+            i += 1;
+            continue;
+        }
+        let mut attrs = String::from(code);
+        let mut j = i + 1;
+        let mut found_fn = false;
+        while let Some(next_raw) = lines.get(j) {
+            let next_code = strip_slash_line_comment(next_raw).trim();
+            if next_code.starts_with("#[") || next_code.is_empty() {
+                attrs.push('\n');
+                attrs.push_str(next_code);
+                j += 1;
+                continue;
+            }
+            if next_code.contains("fn ") {
+                found_fn = true;
+            }
+            break;
+        }
+        if !found_fn {
+            i = j.max(i + 1);
+            continue;
+        }
+        let mut body = String::new();
+        let mut depth = 0isize;
+        let mut seen_open = false;
+        let mut end_line = j;
+        'scan: for (offset, body_raw) in lines.iter().enumerate().skip(j) {
+            end_line = offset;
+            let body_code = strip_slash_line_comment(body_raw);
+            let chars: Vec<char> = body_code.chars().collect();
+            let mut k = 0usize;
+            let mut in_str = false;
+            while let Some(&ch) = chars.get(k) {
+                if ch == '\\' && in_str {
+                    k += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    in_str = !in_str;
+                } else if !in_str {
+                    if ch == '{' {
+                        depth += 1;
+                        seen_open = true;
+                    } else if ch == '}' {
+                        depth -= 1;
+                        if seen_open && depth <= 0 {
+                            body.push_str(body_code);
+                            body.push('\n');
+                            break 'scan;
+                        }
+                    }
+                }
+                k += 1;
+            }
+            body.push_str(body_code);
+            body.push('\n');
+        }
+        if seen_open {
+            out.push((attrs, body));
+        }
+        i = end_line + 1;
+    }
+    out
+}
+
+fn rust_test_body_has_verification(body: &str) -> bool {
+    let inner = body.split_once('{').map_or(body, |(_, rest)| {
+        rest.rsplit_once('}').map_or(rest, |(b, _)| b)
+    });
+    let mut non_empty_code = false;
+    for raw in inner.lines() {
+        let code = strip_slash_line_comment(raw).trim();
+        if code.is_empty() {
+            continue;
+        }
+        non_empty_code = true;
+        if [
+            "assert!",
+            "assert_eq!",
+            "assert_ne!",
+            "debug_assert!",
+            "debug_assert_eq!",
+            "debug_assert_ne!",
+            "prop_assert!",
+            "prop_assert_eq!",
+            "prop_assert_ne!",
+            "assert_matches!",
+            "panic!",
+            "unreachable!",
+            ".expect(",
+            ".unwrap()",
+            ".unwrap_err()",
+            "ensure!",
+            "bail!",
+            "check_",
+            "verify_",
+            "assert_",
+        ]
+        .iter()
+        .any(|pat| code.contains(pat))
+        {
+            return true;
+        }
+    }
+    let _ = non_empty_code;
+    false
+}
+
+fn test_body_is_silent_early_return(body: &str) -> bool {
+    let inner = body.split_once('{').map_or(body, |(_, rest)| {
+        rest.rsplit_once('}').map_or(rest, |(b, _)| b)
+    });
+    let compact: String = inner
+        .lines()
+        .map(strip_slash_line_comment)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let has_early_return = compact.contains("if ")
+        && (compact.contains("return;") || compact.contains("return Ok(());"));
+    has_early_return && count_assertion_markers(&compact) == 0
+}
+
+fn check_write_test_integrity(
+    old_text: &str,
+    new_text: &str,
+    file_path: Option<&str>,
+    strict_lock: bool,
+) -> Option<(&'static str, String)> {
+    if is_doc_only_write_path(file_path) {
+        return None;
+    }
+    let fp = file_path.unwrap_or("<write>");
+    let added = added_lines(old_text, new_text);
+    for line in &added {
+        if has_no_exemption_marker(line) {
+            return Some((
+                "OP-NO-EXEMPTION",
+                format!("Inline scan-exemption comment tag blocked in write to `{fp}`."),
+            ));
+        }
+        let code = strip_slash_line_comment(line);
+        if line_has_bare_ignore_attr(code) {
+            return Some((
+                "OP-TEST-INTEGRITY",
+                format!("Adding `#[ignore]` to disable tests is blocked in `{fp}`."),
+            ));
+        }
+        if strict_lock && code.contains("#[ignore") {
+            return Some((
+                "OP-TEST-INTEGRITY",
+                format!(
+                    "Adding `#[ignore]` attribute under `test_lock = true` is blocked in `{fp}`."
+                ),
+            ));
+        }
+        if [
+            "it.skip(",
+            "test.skip(",
+            "describe.skip(",
+            "pytest.skip(",
+            "@pytest.mark.skip",
+            "t.Skip(",
+            "t.SkipNow(",
+        ]
+        .iter()
+        .any(|pat| code.contains(pat))
+        {
+            return Some((
+                "OP-TEST-INTEGRITY",
+                format!("Adding test skip directive is blocked in `{fp}`."),
+            ));
+        }
+        if has_tautological_assertion(code) && !has_tautological_assertion(old_text) {
+            return Some((
+                "OP-TEST-INTEGRITY",
+                format!("Tautological test assertion blocked in `{fp}`."),
+            ));
+        }
+    }
+
+    let old_tests = count_test_markers(old_text);
+    let new_tests = count_test_markers(new_text);
+    if old_tests > 0 && new_tests < old_tests {
+        return Some((
+            "OP-TEST-INTEGRITY",
+            format!(
+                "Deleting existing test functions ({old_tests} -> {new_tests}) is blocked in `{fp}`."
+            ),
+        ));
+    }
+
+    let old_asserts = count_assertion_markers(old_text);
+    let new_asserts = count_assertion_markers(new_text);
+    if old_tests > 0 && old_asserts > 0 && new_asserts == 0 && !new_text.contains("#[should_panic")
+    {
+        return Some((
+            "OP-TEST-INTEGRITY",
+            format!("Stripping all assertions from existing test(s) is blocked in `{fp}`."),
+        ));
+    }
+
+    for (attrs, body) in extract_rust_test_bodies(new_text) {
+        if attrs.contains("#[should_panic") || (!strict_lock && attrs.contains("#[ignore =")) {
+            continue;
+        }
+        if test_body_is_silent_early_return(&body) {
+            return Some((
+                "OP-TEST-INTEGRITY",
+                format!(
+                    "Silent early-return test bypass without unconditional assertions blocked in `{fp}`."
+                ),
+            ));
+        }
+        if !rust_test_body_has_verification(&body) {
+            return Some((
+                "OP-TEST-INTEGRITY",
+                format!("Zero-assertion test function body blocked in `{fp}`."),
+            ));
+        }
+    }
+
+    None
+}
+
 /// Checks file writes strictly for:
 /// 1. Paired `<<<<<<<` AND `>>>>>>>` line-start Git merge conflict markers (`FP-37` — never Sphinx `=======`!).
 /// 2. Secret-interpolating Markdown image URLs (`Gate 9` — shields.io `?style=flat` and GitHub `?raw=true` pass!).
-fn check_write_ironclad(req: &EvalReq) -> Option<(&'static str, String)> {
+/// 3. `OP-NO-EXEMPTION` inline exemption tags and write-time `OP-TEST-INTEGRITY` guards.
+fn check_write_ironclad(req: &EvalReq, test_lock: bool) -> Option<(&'static str, String)> {
     let new_text = req.new_text.as_deref().unwrap_or("");
     if new_text.is_empty() {
         return None;
     }
     let old_text = req.old_text.as_deref().unwrap_or("");
-    let old_already_had_paired_conflict = old_text.lines().any(is_conflict_open_line)
-        && old_text.lines().any(is_conflict_close_line);
+    let old_already_had_paired_conflict =
+        old_text.lines().any(is_conflict_open_line) && old_text.lines().any(is_conflict_close_line);
 
     let has_open_conflict = new_text.lines().any(is_conflict_open_line);
     let has_close_conflict = new_text.lines().any(is_conflict_close_line);
@@ -1842,6 +2357,12 @@ fn check_write_ironclad(req: &EvalReq) -> Option<(&'static str, String)> {
                 "Unresolved paired Git merge conflict markers (`<<<<<<<` ... `>>>>>>>`) blocked in write to `{fp}`."
             ),
         ));
+    }
+
+    if let Some(hit) =
+        check_write_test_integrity(old_text, new_text, req.file_path.as_deref(), test_lock)
+    {
+        return Some(hit);
     }
 
     for line in new_text.lines() {
@@ -2506,7 +3027,10 @@ fn expand_ps_encoded_commands(stripped_cmd: &str) -> Result<Option<String>, &'st
             break;
         }
     }
-    Ok((!decoded_parts.is_empty()).then(|| format!("{stripped_cmd}\n{}", decoded_parts.join("\n"))))
+    Ok(
+        (!decoded_parts.is_empty())
+            .then(|| format!("{stripped_cmd}\n{}", decoded_parts.join("\n"))),
+    )
 }
 
 fn has_unquoted_file_redirect_target(raw_seg: &str) -> bool {
@@ -2731,8 +3255,7 @@ fn contains_invisible_smuggling_char(c: char) -> bool {
     code == 0
         || (0x200B..=0x200F).contains(&code)
         || (0x202A..=0x202E).contains(&code)
-        || (0x2060..=0x2064).contains(&code)
-        || (0x206A..=0x206F).contains(&code)
+        || (0x2060..=0x206F).contains(&code)
         || code == 0xFEFF
         || (0xE0000..=0xE007F).contains(&code)
 }
@@ -2756,7 +3279,7 @@ fn strip_shell_comment(cmd: &str) -> String {
             let (mut sq, mut dq, mut i) = (false, false, 0usize);
             let bytes = line.as_bytes();
             while let Some(&b) = bytes.get(i) {
-                if b == b'\\' && dq && i + 1 < bytes.len() {
+                if b == b'\\' && !sq && i + 1 < bytes.len() {
                     i += 2;
                     continue;
                 }
@@ -2925,7 +3448,11 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
     {
         return false;
     }
-    if first == "git" && args.first().is_some_and(|a| a.eq_ignore_ascii_case("branch")) {
+    if first == "git"
+        && args
+            .first()
+            .is_some_and(|a| a.eq_ignore_ascii_case("branch"))
+    {
         return args.iter().skip(1).all(|t| {
             matches!(
                 t.as_str(),
@@ -2945,7 +3472,10 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
         });
     }
 
-    let path_candidates: Vec<&str> = if matches!(first.as_str(), "rg" | "ripgrep" | "grep" | "egrep" | "fgrep") {
+    let path_candidates: Vec<&str> = if matches!(
+        first.as_str(),
+        "rg" | "ripgrep" | "grep" | "egrep" | "fgrep"
+    ) {
         extract_search_tool_file_operands(&first, args)
     } else {
         args.iter().map(String::as_str).collect()
@@ -2998,12 +3528,12 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
         "git diff",
         "git show",
         "git rev-parse",
-        "git remote -v",
         "gh run list",
         "gh run view",
     ]
     .iter()
     .any(|p| lower.starts_with(p))
+        || lower == "git remote -v"
 }
 
 fn is_strict_temp_target(target: &str) -> bool {
@@ -3285,12 +3815,10 @@ fn seg_is_stdin_code_interpreter(seg: &ParsedSeg) -> bool {
                 .map(String::as_str)
                 .filter(|a| *a == "-" || !a.starts_with('-'))
                 .collect();
-            let has_code_or_mod_flag = seg.args.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "-m" | "-c" | "-e" | "--eval" | "-p" | "--print"
-                )
-            });
+            let has_code_or_mod_flag = seg
+                .args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-m" | "-c" | "-e" | "--eval" | "-p" | "--print"));
             !has_code_or_mod_flag
                 && (non_flag_or_dash.is_empty() || non_flag_or_dash.first().copied() == Some("-"))
         }
@@ -3385,34 +3913,36 @@ fn seg_touches_sensitive_secret(seg: &ParsedSeg, cwd: Option<&str>) -> Option<St
         }
     }
 
-    let candidates: Vec<&str> =
-        if matches!(seg.exe.as_str(), "rg" | "ripgrep" | "grep" | "egrep" | "fgrep") {
-            extract_search_tool_file_operands(&seg.exe, &seg.args)
-        } else if matches!(seg.exe.as_str(), "scp" | "sftp" | "ssh") {
-            // Skip `-i <identity_file>` SSH auth key flag (`scp -i ~/.ssh/id_ed25519 app.tar.gz host:/srv/` is ALLOWED!).
-            let mut out = Vec::new();
-            let mut idx = 0usize;
-            while let Some(arg) = seg.args.get(idx) {
-                if matches!(
-                    arg.as_str(),
-                    "-i" | "-F" | "-o" | "-S" | "-J" | "-P" | "-p" | "-l" | "-c"
-                ) {
-                    idx += 2;
-                    continue;
-                }
-                if arg.starts_with("-i") && arg.len() > 2 {
-                    idx += 1;
-                    continue;
-                }
-                if !arg.starts_with('-') {
-                    out.push(arg.as_str());
-                }
-                idx += 1;
+    let candidates: Vec<&str> = if matches!(
+        seg.exe.as_str(),
+        "rg" | "ripgrep" | "grep" | "egrep" | "fgrep"
+    ) {
+        extract_search_tool_file_operands(&seg.exe, &seg.args)
+    } else if matches!(seg.exe.as_str(), "scp" | "sftp" | "ssh") {
+        // Skip `-i <identity_file>` SSH auth key flag (`scp -i ~/.ssh/id_ed25519 app.tar.gz host:/srv/` is ALLOWED!).
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        while let Some(arg) = seg.args.get(idx) {
+            if matches!(
+                arg.as_str(),
+                "-i" | "-F" | "-o" | "-S" | "-J" | "-P" | "-p" | "-l" | "-c"
+            ) {
+                idx += 2;
+                continue;
             }
-            out
-        } else {
-            seg.args.iter().map(String::as_str).collect()
-        };
+            if arg.starts_with("-i") && arg.len() > 2 {
+                idx += 1;
+                continue;
+            }
+            if !arg.starts_with('-') {
+                out.push(arg.as_str());
+            }
+            idx += 1;
+        }
+        out
+    } else {
+        seg.args.iter().map(String::as_str).collect()
+    };
 
     for tok in candidates {
         let cleaned = tok.trim_matches(['"', '\'', '>', '<', ';', ',']);
@@ -3567,10 +4097,12 @@ fn check_priv_esc_ast(segs: &[ParsedSeg]) -> bool {
         }
         if seg.exe == "chmod"
             && seg.args.iter().any(|a| a == "777" || a == "0777")
-            && seg
-                .args
-                .iter()
-                .any(|a| matches!(a.as_str(), "/" | "/etc" | "/usr" | "/var" | "/bin" | "/sbin"))
+            && seg.args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "/" | "/etc" | "/usr" | "/var" | "/bin" | "/sbin"
+                )
+            })
         {
             return true;
         }
@@ -3596,8 +4128,10 @@ fn check_priv_esc_ast(segs: &[ParsedSeg]) -> bool {
 fn check_reverse_shell_ast(segs: &[ParsedSeg], heredoc_bodies: &[String]) -> bool {
     for seg in segs {
         // Unquoted `/dev/tcp/` or `/dev/udp/` redirection on a shell/command segment (not inside `echo`/`git commit`).
-        if !matches!(seg.exe.as_str(), "git" | "echo" | "printf" | "rg" | "ripgrep" | "grep")
-            && (seg.raw.contains("/dev/tcp/") || seg.raw.contains("/dev/udp/"))
+        if !matches!(
+            seg.exe.as_str(),
+            "git" | "echo" | "printf" | "rg" | "ripgrep" | "grep"
+        ) && (seg.raw.contains("/dev/tcp/") || seg.raw.contains("/dev/udp/"))
         {
             return true;
         }
@@ -3647,6 +4181,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         req.has_active_subagent_passport() || cwd_is_vestige_referee_workspace(req.cwd.as_deref());
 
     let candidate_paths = req.all_paths();
+    let repo_test_lock = read_repo_test_lock_enabled(req.cwd.as_deref(), &candidate_paths);
     if is_read_tool(&req.tool_name) {
         for fp in &candidate_paths {
             let resolved_fp = lexical_normalize_path(fp, req.cwd.as_deref());
@@ -3669,7 +4204,9 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 return deny_verdict(
                     started,
                     "OP-005",
-                    format!("Protected gate/kernel/referee path cannot be modified by an agent: {fp}"),
+                    format!(
+                        "Protected gate/kernel/referee path cannot be modified by an agent: {fp}"
+                    ),
                 );
             }
             if is_sensitive_secret_path(&resolved_fp) {
@@ -3678,6 +4215,34 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     "OP-011",
                     format!(
                         "Sensitive credential or secret file cannot be modified without owner approval: {fp}"
+                    ),
+                );
+            }
+            if repo_test_lock && is_test_file_path(&resolved_fp) {
+                return deny_verdict(
+                    started,
+                    "OP-TEST-LOCK",
+                    format!(
+                        "Test lock enabled in `.vestige/policy.toml`: agent write/edit to test file `{fp}` is blocked without an owner permit."
+                    ),
+                );
+            }
+            if repo_test_lock
+                && resolved_fp.to_ascii_lowercase().ends_with(".rs")
+                && (req
+                    .old_text
+                    .as_deref()
+                    .is_some_and(text_touches_inline_rust_tests)
+                    || req
+                        .new_text
+                        .as_deref()
+                        .is_some_and(text_touches_inline_rust_tests))
+            {
+                return deny_verdict(
+                    started,
+                    "OP-TEST-LOCK",
+                    format!(
+                        "Test lock enabled in `.vestige/policy.toml`: agent edit touching `#[cfg(test)]`/`#[test]` block in `{fp}` is blocked without an owner permit."
                     ),
                 );
             }
@@ -3698,7 +4263,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 ),
             );
         }
-        if let Some((rule, reason)) = check_write_ironclad(req) {
+        if let Some((rule, reason)) = check_write_ironclad(req, repo_test_lock) {
             return deny_verdict(started, rule, reason);
         }
         if let Some(payload) = req.new_text.as_deref() {
@@ -3808,7 +4373,10 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     && seg.args.iter().any(|a| {
                         let low = a.to_ascii_lowercase();
                         low.starts_with("of=/dev/")
-                            && !matches!(low.as_str(), "of=/dev/null" | "of=/dev/stdout" | "of=/dev/stderr")
+                            && !matches!(
+                                low.as_str(),
+                                "of=/dev/null" | "of=/dev/stdout" | "of=/dev/stderr"
+                            )
                     }));
             if has_rm_root {
                 return deny_verdict(
@@ -3987,10 +4555,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 
             let touches_protected = text_mentions_protected(&seg.raw)
                 || (seg_is_inline_interp
-                    && heredocs
-                        .all
-                        .iter()
-                        .any(|b| text_mentions_protected(b)));
+                    && heredocs.all.iter().any(|b| text_mentions_protected(b)));
 
             if touches_protected && (seg_has_mutator || seg_is_inline_interp) {
                 return deny_verdict(
@@ -3998,6 +4563,42 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     "OP-005",
                     "Shell mutation of protected Referee Lock, Operator gate, Vestige state, compiled rules, git hooks, or Strata log is blocked.",
                 );
+            }
+            if repo_test_lock && (seg_has_mutator || seg_is_inline_interp) {
+                let text_mentions_test_file = |text: &str| -> bool {
+                    tokenize_shell_segment(text).into_iter().any(|tok| {
+                        tok.split(|c: char| {
+                            matches!(
+                                c,
+                                '"' | '\''
+                                    | '('
+                                    | ')'
+                                    | '['
+                                    | ']'
+                                    | '{'
+                                    | '}'
+                                    | ','
+                                    | ';'
+                                    | '='
+                                    | '`'
+                            ) || c.is_whitespace()
+                        })
+                        .any(|sub| {
+                            let cleaned = sub.trim_matches(['>', '<']);
+                            !cleaned.is_empty() && is_test_file_path(cleaned)
+                        })
+                    })
+                };
+                if text_mentions_test_file(&seg.raw)
+                    || (seg_is_inline_interp
+                        && heredocs.all.iter().any(|b| text_mentions_test_file(b)))
+                {
+                    return deny_verdict(
+                        started,
+                        "OP-TEST-LOCK",
+                        "Test lock enabled in `.vestige/policy.toml`: shell mutation of test files is blocked without an owner permit.",
+                    );
+                }
             }
         }
 
@@ -4366,7 +4967,7 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
     )
     .unwrap_or("")
     .to_string();
-    let input = json_val(
+    let mut input = json_val(
         &v,
         &[
             "tool_input",
@@ -4379,6 +4980,27 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
     )
     .cloned()
     .map_or_else(|| json!({}), parse_json_or_object);
+
+    if tool_name.eq_ignore_ascii_case("call_mcp_tool")
+        && let Some(raw_leaf) = json_str(&input, &["ToolName", "tool_name", "name"])
+            .map(|s| s.trim().trim_matches('"'))
+            .filter(|s| !s.is_empty())
+    {
+        let srv = json_str(&input, &["ServerName", "server_name"]).unwrap_or("");
+        tool_name = if srv.to_ascii_lowercase().contains("vestige") {
+            format!("mcp__vestige__{raw_leaf}")
+        } else {
+            raw_leaf.to_string()
+        };
+        let inner_args = json_val(&input, &["Arguments", "arguments", "args"])
+            .cloned()
+            .map(parse_json_or_object);
+        if let Some(args_obj) =
+            inner_args.filter(|val| val.as_object().is_some_and(|m| !m.is_empty()))
+        {
+            input = args_obj;
+        }
+    }
 
     if tool_name.is_empty()
         && let Some(action) = v.get("agent_action_name").and_then(Value::as_str)
@@ -4675,7 +5297,7 @@ fn exchange_rpc<R: Read, W: Write>(
     call: &Value,
 ) -> Option<Value> {
     let hello = control_token.filter(|s| !s.is_empty()).map_or_else(
-        || format!("vestige-attach/1 {token}\n"),
+        || format!("vestige-attach/1 {token} hook\n"),
         |ct| format!("vestige-attach/1 {token} control {ct}\n"),
     );
     writer.write_all(hello.as_bytes()).ok()?;
@@ -4776,7 +5398,11 @@ fn try_daemon_tool_call(
         std::thread::spawn(move || {
             let deadline = Instant::now() + budget;
             for attempt in 0..8u64 {
-                match OpenOptions::new().read(true).write(true).open(&pipe_path_owned) {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pipe_path_owned)
+                {
                     Ok(mut pipe) => {
                         let res = pipe.try_clone().ok().and_then(|cloned| {
                             let mut reader = BufReader::new(cloned);
@@ -5171,6 +5797,89 @@ fn emit_dispatch_output((code, stdout_json, stderr_msg): (i32, Option<Value>, Op
     }
 }
 
+fn completed_tools_path(data_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex = sha256_hex(trimmed.as_bytes());
+    let short = hex.get(..16).unwrap_or(&hex);
+    Some(
+        data_dir
+            .join("reflex")
+            .join(format!("completed_tools_{short}.json")),
+    )
+}
+
+fn load_session_completed_tools(data_dir: &Path, session_id: &str) -> Vec<String> {
+    let Some(path) = completed_tools_path(data_dir, session_id) else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+}
+
+fn record_session_completed_tool(data_dir: &Path, session_id: &str, tool_name: &str) {
+    let Some(path) = completed_tools_path(data_dir, session_id) else {
+        return;
+    };
+    let clean = tool_name.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let mut items = load_session_completed_tools(data_dir, session_id);
+    let mut push_unique = |tok: &str| {
+        let t = tok.trim();
+        if !t.is_empty() && !items.iter().any(|existing| existing == t) {
+            items.push(t.to_string());
+        }
+    };
+    push_unique(clean);
+    let leaf = strip_mcp_prefix(clean);
+    if leaf != clean {
+        push_unique(leaf);
+    } else if matches!(
+        clean.to_ascii_lowercase().as_str(),
+        "causal_walk" | "recall" | "remember" | "session" | "curate" | "precedent"
+    ) {
+        push_unique(&format!("mcp__vestige__{}", clean.to_ascii_lowercase()));
+    }
+    if items.len() > 64 {
+        let drop_cnt = items.len() - 64;
+        items.drain(..drop_cnt);
+    }
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_ok()
+        && let Ok(bytes) = serde_json::to_vec(&items)
+    {
+        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn clear_session_completed_tools(data_dir: &Path, session_id: &str) {
+    if let Some(path) = completed_tools_path(data_dir, session_id)
+        && path.is_file()
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn merge_session_completed_tools(req: &mut EvalReq, data_dir: &Path) {
+    if req.session_id.trim().is_empty() {
+        return;
+    }
+    for done in load_session_completed_tools(data_dir, &req.session_id) {
+        if !req.completed_tools.contains(&done) {
+            req.completed_tools.push(done);
+        }
+    }
+}
+
 fn run_gate_cmd(args: &[String]) {
     let (mut source, mut write_receipt, mut mode) =
         ("claude".to_string(), true, HookMode::from_env());
@@ -5252,18 +5961,13 @@ fn run_gate_cmd(args: &[String]) {
     if req.data_dir.is_none() {
         req.data_dir = Some(cli_data_dir.unwrap_or_else(default_store_data_dir));
     }
+    let gate_data_dir = req.data_dir.clone().unwrap_or_else(default_store_data_dir);
+    merge_session_completed_tools(&mut req, &gate_data_dir);
     let hook_t0 = Instant::now();
     let (verdict, receipt) = eval_with_permit_and_receipt(&req, write_receipt, mode);
     let gate_latency_us = u32::try_from(hook_t0.elapsed().as_micros()).unwrap_or(u32::MAX);
-    let fallback_data_dir;
-    let gate_data_dir = if let Some(dir) = req.data_dir.as_deref() {
-        dir
-    } else {
-        fallback_data_dir = default_store_data_dir();
-        &fallback_data_dir
-    };
     emit_pre_tool_telemetry(
-        gate_data_dir,
+        &gate_data_dir,
         &source,
         &req,
         &verdict,
@@ -5401,6 +6105,20 @@ fn run_dispatch_cmd(args: &[String]) {
     }
     let session_id = req.session_id.clone();
     let cwd = req.cwd.clone().unwrap_or_default();
+    let call_id = json_str(
+        &parsed,
+        &[
+            "call",
+            "tool_use_id",
+            "toolUseId",
+            "call_id",
+            "callId",
+            "/toolCall/id",
+            "/tool_call/id",
+            "/preToolUse/toolUseId",
+        ],
+    )
+    .unwrap_or("");
 
     // Emit 256-byte UDP `OperatorPostToolUsePayload` telemetry frame to Observatory BEFORE daemon reflex forwarding!
     if matches!(
@@ -5492,18 +6210,23 @@ fn run_dispatch_cmd(args: &[String]) {
             | "beforeagent"
     ) {
         reset_stop_rule_blocks(&data_dir, &session_id);
-        let prompt = json_str(&parsed, &["prompt", "lastUserInput"]).unwrap_or("");
+        let prompt = json_str(
+            &parsed,
+            &["prompt", "lastUserInput", "user_prompt", "message"],
+        )
+        .unwrap_or("");
         if with_reflex && !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
             let rfx_params = json!({
                 "event": "UserPromptSubmit",
                 "session": session_id,
+                "call": call_id,
                 "prompt": prompt,
                 "cwd": cwd,
                 "host": runtime,
                 "agent": req.agent_id.unwrap_or_default(),
             });
             let mut ctx_parts: Vec<String> = Vec::new();
-            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 300)
+            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 2_500)
                 && let Some(ctx_text) = rfx
                     .pointer("/hookSpecificOutput/additionalContext")
                     .and_then(Value::as_str)
@@ -5513,7 +6236,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 ctx_parts.push(ctx_text.to_string());
             }
             if let Some(mem_ptrs) =
-                try_daemon_prompt_memory(&data_dir, &session_id, &cwd, runtime, prompt, 250)
+                try_daemon_prompt_memory(&data_dir, &session_id, &cwd, runtime, prompt, 3_500)
             {
                 ctx_parts.push(mem_ptrs);
             }
@@ -5564,11 +6287,12 @@ fn run_dispatch_cmd(args: &[String]) {
             let rfx_params = json!({
                 "event": "Stop",
                 "session": session_id,
+                "call": call_id,
                 "cwd": cwd,
                 "host": runtime,
                 "last_assistant_message": stop_msg,
             });
-            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 300)
+            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 2_500)
                 && !no_enforce
                 && rfx.get("decision").and_then(Value::as_str) == Some("block")
             {
@@ -5612,12 +6336,36 @@ fn run_dispatch_cmd(args: &[String]) {
             "posttoolusefailure" => "PostToolUseFailure",
             "precompact" => "PreCompact",
             "sessionend" | "session_end" => "SessionEnd",
+            "postinvocation" | "post_invocation" => "PostInvocation",
             _ => "PostToolUse",
         };
+        if !session_id.is_empty() {
+            if matches!(canonical_ev, "SessionStart" | "SessionEnd") {
+                clear_session_completed_tools(&data_dir, &session_id);
+            } else if matches!(canonical_ev, "PostToolUse" | "PostInvocation") {
+                let err_non_empty = parsed.get("error").is_some_and(|e| match e {
+                    Value::String(s) => !s.trim().is_empty(),
+                    Value::Null | Value::Bool(false) => false,
+                    _ => true,
+                });
+                let tool_is_error = parsed.pointer("/tool_response/isError") == Some(&json!(true));
+                let nonzero_exit = parsed
+                    .get("exit_code")
+                    .or_else(|| parsed.get("exitCode"))
+                    .or_else(|| parsed.pointer("/tool_response/exit_code"))
+                    .or_else(|| parsed.pointer("/tool_response/exitCode"))
+                    .and_then(Value::as_i64)
+                    .is_some_and(|c| c != 0);
+                if !err_non_empty && !tool_is_error && !nonzero_exit {
+                    record_session_completed_tool(&data_dir, &session_id, &req.tool_name);
+                }
+            }
+        }
         if !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
             let rfx_params = json!({
                 "event": canonical_ev,
                 "session": session_id,
+                "call": call_id,
                 "tool": req.tool_name,
                 "command": req.command.unwrap_or_default(),
                 "file": req.file_path.unwrap_or_default(),
@@ -5630,7 +6378,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 "stdout": parsed.get("stdout").and_then(Value::as_str).unwrap_or(""),
                 "error": parsed.get("error").and_then(Value::as_str).unwrap_or(""),
             });
-            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 300) {
+            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 1_500) {
                 if !no_enforce
                     && canonical_ev == "SubagentStop"
                     && rfx.get("decision").and_then(Value::as_str) == Some("block")
@@ -5658,6 +6406,7 @@ fn run_dispatch_cmd(args: &[String]) {
     if req.data_dir.is_none() {
         req.data_dir = Some(data_dir.clone());
     }
+    merge_session_completed_tools(&mut req, &data_dir);
     let hook_t0 = Instant::now();
     let (verdict, receipt) = eval_with_permit_and_receipt(&req, write_receipt, mode);
     let gate_latency_us = u32::try_from(hook_t0.elapsed().as_micros()).unwrap_or(u32::MAX);
@@ -5681,6 +6430,7 @@ fn run_dispatch_cmd(args: &[String]) {
         let rfx_params = json!({
             "event": "PreToolUse",
             "session": session_id,
+            "call": call_id,
             "tool": req.tool_name,
             "command": req.command.unwrap_or_default(),
             "file": req.file_path.unwrap_or_default(),
@@ -5689,18 +6439,27 @@ fn run_dispatch_cmd(args: &[String]) {
             "completed_tools": req.completed_tools,
             "tool_input": req.tool_input,
         });
-        if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 250)
-            && !no_enforce
-            && rfx
-                .pointer("/hookSpecificOutput/permissionDecision")
+        if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 2_500) {
+            if !no_enforce
+                && rfx
+                    .pointer("/hookSpecificOutput/permissionDecision")
+                    .and_then(Value::as_str)
+                    == Some("deny")
+            {
+                let reason = rfx
+                    .pointer("/hookSpecificOutput/permissionDecisionReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Vestige Reflex denied this call.");
+                emit_dispatch_output(format_dispatch_pretool_deny(&rt_lower, "REFLEX", reason));
+            } else if let Some(ctx_text) = rfx
+                .pointer("/hookSpecificOutput/additionalContext")
                 .and_then(Value::as_str)
-                == Some("deny")
-        {
-            let reason = rfx
-                .pointer("/hookSpecificOutput/permissionDecisionReason")
-                .and_then(Value::as_str)
-                .unwrap_or("Vestige Reflex denied this call.");
-            emit_dispatch_output(format_dispatch_pretool_deny(&rt_lower, "REFLEX", reason));
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(out) = format_dispatch_context(&rt_lower, "PreToolUse", ctx_text)
+            {
+                println!("{out}");
+            }
         }
     }
 }

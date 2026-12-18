@@ -32,7 +32,6 @@ pub const DEFAULT_ORBIT_PITCH: f32 = 0.62;
 pub const TOP_DOWN_PLAN_PITCH: f32 = 1.48;
 pub const DEFAULT_ORBIT_DISTANCE: f32 = 7.6;
 
-
 /// Decoded inspection summary for a validated 256-byte `TelemetryFrame` across the live bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedFrameSummary {
@@ -198,7 +197,9 @@ pub fn decode_frame_summary(bytes: &[u8]) -> Option<DecodedFrameSummary> {
                 owasp_asi: String::new(),
                 target_preview: format!(
                     "parent {:016x} status {} itc {}",
-                    p.parent_branch_id, p.status_code, &itc_hex[..16]
+                    p.parent_branch_id,
+                    p.status_code,
+                    &itc_hex[..16]
                 ),
                 receipt_digest_hex: String::new(),
                 exit_code: None,
@@ -1521,19 +1522,18 @@ impl LiveBridge {
                     if p.target_resource_id != 0 {
                         let raw_tlo = (p.target_resource_id & 0xFFFF_FFFF) as u32;
                         let raw_thi = (p.target_resource_id >> 32) as u32;
-                        let (tlo, thi) = if let Some(existing_t) =
-                            self.find_node_by_uid(raw_tlo, raw_thi)
-                        {
-                            if self.nodes[existing_t].resolved_column() == 3 {
-                                (raw_tlo, raw_thi)
+                        let (tlo, thi) =
+                            if let Some(existing_t) = self.find_node_by_uid(raw_tlo, raw_thi) {
+                                if self.nodes[existing_t].resolved_column() == 3 {
+                                    (raw_tlo, raw_thi)
+                                } else {
+                                    let derived =
+                                        splitmix64(p.target_resource_id ^ 0x5441_5247_4554_3033);
+                                    ((derived & 0xFFFF_FFFF) as u32, (derived >> 32) as u32)
+                                }
                             } else {
-                                let derived =
-                                    splitmix64(p.target_resource_id ^ 0x5441_5247_4554_3033);
-                                ((derived & 0xFFFF_FFFF) as u32, (derived >> 32) as u32)
-                            }
-                        } else {
-                            (raw_tlo, raw_thi)
-                        };
+                                (raw_tlo, raw_thi)
+                            };
                         let t_created = self.upsert_node_internal(
                             tlo,
                             thi,

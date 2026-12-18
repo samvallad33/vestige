@@ -75,13 +75,15 @@ fn main() -> anyhow::Result<()> {
     };
     vestige_mcp::v3_launch::upgrade_or_refuse(&dir.join("vestige.db"))?;
     std::fs::create_dir_all(&dir)?;
-    let Some(_serve_lock) = vestige_mcp::attach::try_serve_lock(&dir)? else {
+    let Some(serve_lock) = vestige_mcp::attach::try_serve_lock(&dir)? else {
         anyhow::bail!(
             "a Vestige server is serving {}. vestige-restore writes to the log directly and the log has one writer: quit the apps running Vestige (and stop the dashboard agent if you run one), then run vestige-restore again.",
             dir.display()
         );
     };
-    let storage = vestige_mcp::strata_memory::open(&dir)?;
+    let serve_lock = std::sync::Arc::new(serve_lock);
+    let _serve_lock = std::sync::Arc::clone(&serve_lock);
+    let storage = vestige_mcp::strata_memory::open_with_serve_lock(&dir, serve_lock)?;
 
     println!("Ingesting memories...\n");
     let total = memories.len();

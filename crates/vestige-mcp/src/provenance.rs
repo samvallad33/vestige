@@ -11,7 +11,6 @@ use zeroize::Zeroizing;
 
 type SessionClockKey = (Option<[u8; 16]>, String);
 
-const HLC_SKEW_TOLERANCE_MS: u64 = 5_000;
 const MAX_SESSION_CLOCK_ENTRIES: usize = 1024;
 
 struct SessionClockTracker {
@@ -117,16 +116,16 @@ pub struct BoundGateProof {
 }
 
 /// Enforce monotonic session timestamps and cryptographic birth-certificate binding
-/// before any write commits to Strata. Fails closed on backward clock jumps beyond
-/// the 5-second HLC skew tolerance or missing provenance anchors.
+/// before any write commits to Strata. Fails closed on explicit backward clock jumps
+/// or missing provenance anchors.
 pub fn verify_pre_commit_gate(input: ProvenanceInput) -> Result<BoundGateProof, String> {
     verify_pre_commit_gate_for_store(None, true, None, input)
 }
 
 /// Store-scoped variant of [`verify_pre_commit_gate`]: isolates session clocks per
-/// Strata `segment_id` with bounded LRU capacity and 5-second HLC skew tolerance so
-/// async/WSL2/NTP/multi-tab jitter never false-trips `CLOCK_SPOOF_REJECTED`, while
-/// still rejecting explicit backward `session_ts` jumps (> 5s) fail-closed.
+/// Strata `segment_id` with bounded LRU capacity. Auto-clocked writes (`!explicit_ts`)
+/// clamp to `prev_session_ts` so async/NTP jitter never false-trips, while explicit
+/// backward `session_ts` jumps fail closed with `CLOCK_SPOOF_REJECTED`.
 pub fn verify_pre_commit_gate_for_store(
     store_segment: Option<[u8; 16]>,
     explicit_ts: bool,
@@ -140,10 +139,7 @@ pub fn verify_pre_commit_gate_for_store(
         input.prev_session_ts = guard.get(&clock_key);
     }
     if !explicit_ts {
-        let now_ms = chrono::Utc::now()
-            .timestamp_millis()
-            .max(1)
-            .cast_unsigned();
+        let now_ms = chrono::Utc::now().timestamp_millis().max(1).cast_unsigned();
         input.session_ts = now_ms.max(input.prev_session_ts.unwrap_or(0));
         if let Some(seed) = receipt_seed {
             input.active_tool_receipt = Some(
@@ -154,11 +150,6 @@ pub fn verify_pre_commit_gate_for_store(
                 .as_bytes(),
             );
         }
-    } else if let Some(prev) = input.prev_session_ts
-        && input.session_ts < prev
-        && prev.saturating_sub(input.session_ts) <= HLC_SKEW_TOLERANCE_MS
-    {
-        input.session_ts = prev;
     }
     match verify_or_autobind(input) {
         ProvenanceOutcome::Admitted(cert) => {
@@ -175,38 +166,30 @@ pub fn verify_pre_commit_gate_for_store(
     }
 }
 
-/// True when `claim` names a reserved `vestige:*` namespace or `owner-waiver` authority
-/// claim that cannot be forged through public MCP `tags`, `attributes`, or `entities`.
+/// True when `claim` names a reserved system/authority claim that cannot be forged through
+/// public MCP `tags`, `attributes`, or `entities`.
 /// Domain tags such as `"actor:BillingActor"`, `"receipt:stripe"`, and `"waiver"` are permitted.
 pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: bool) -> bool {
-    let low = claim.trim().to_ascii_lowercase();
-    if low == "owner-waiver" {
-        return true;
-    }
-    if let Some(suffix) = low.strip_prefix("vestige:") {
-        if allow_verified_commit_receipt
-            && matches!(suffix, "commit-receipt" | "commit-receipt-auto")
-        {
-            return false;
-        }
-        return true;
-    }
-    false
+    vestige_core::provenance::is_reserved_provenance_claim(claim, allow_verified_commit_receipt)
 }
 
 fn check_object_claims(
     obj: &serde_json::Map<String, Value>,
     allow_verified_commit_receipt: bool,
+    is_control_plane: bool,
 ) -> Result<(), String> {
     for field in ["tags", "attributes", "entities"] {
         if let Some(arr) = obj.get(field).and_then(Value::as_array) {
             for val in arr {
-                if let Some(claim) = val.as_str()
-                    && is_reserved_provenance_claim(claim, allow_verified_commit_receipt)
-                {
-                    return Err(format!(
-                        "PROVENANCE_CLAIM_REJECTED: reserved system/authority claim '{claim}' in '{field}' cannot be minted via public MCP remember."
-                    ));
+                if let Some(claim) = val.as_str() {
+                    if is_control_plane && claim.trim().eq_ignore_ascii_case("owner-directive") {
+                        continue;
+                    }
+                    if is_reserved_provenance_claim(claim, allow_verified_commit_receipt) {
+                        return Err(format!(
+                            "PROVENANCE_CLAIM_REJECTED: reserved system/authority claim '{claim}' in '{field}' cannot be minted via public MCP remember."
+                        ));
+                    }
                 }
             }
         }
@@ -215,18 +198,29 @@ fn check_object_claims(
 }
 
 /// Reject reserved authority/provenance claims across `tags`, `attributes`, and
-/// `entities` at top-level and inside every item of batch `items`.
+/// `entities` at top-level and inside every item of batch `items` for public MCP surfaces.
 pub fn reject_reserved_provenance_claims(
     raw_args: &Value,
     allow_verified_commit_receipt: bool,
 ) -> Result<(), String> {
+    reject_reserved_provenance_claims_for_surface(raw_args, allow_verified_commit_receipt, false)
+}
+
+/// Surface-aware variant of [`reject_reserved_provenance_claims`]: permits explicit
+/// `owner-directive` writes strictly when `is_control_plane` is true while still rejecting
+/// all other forged system actors, waivers, and receipts.
+pub fn reject_reserved_provenance_claims_for_surface(
+    raw_args: &Value,
+    allow_verified_commit_receipt: bool,
+    is_control_plane: bool,
+) -> Result<(), String> {
     if let Some(obj) = raw_args.as_object() {
-        check_object_claims(obj, allow_verified_commit_receipt)?;
+        check_object_claims(obj, allow_verified_commit_receipt, is_control_plane)?;
     }
     if let Some(items) = raw_args.get("items").and_then(Value::as_array) {
         for item in items {
             if let Some(item_obj) = item.as_object() {
-                check_object_claims(item_obj, false)?;
+                check_object_claims(item_obj, false, is_control_plane)?;
             }
         }
     }

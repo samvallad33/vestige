@@ -1,4 +1,7 @@
-#![allow(clippy::expect_used, reason = "integration test harness setup assertions")]
+#![allow(
+    clippy::expect_used,
+    reason = "integration test harness setup assertions"
+)]
 //! End-to-end integration tests for the native Rust `vestige-hook` binary.
 //!
 //! Spawns the compiled `vestige-hook` executable directly across isolated temp directories
@@ -170,7 +173,10 @@ fn op_rules_and_readonly_exemptions_write_chained_sha256_receipts() {
     let receipts = read_all_receipts(&env_dir.path().join(".operator"));
     assert_eq!(receipts.len(), 12);
     assert_eq!(
-        receipts.first().and_then(|r| r.get("prev")).and_then(Value::as_str),
+        receipts
+            .first()
+            .and_then(|r| r.get("prev"))
+            .and_then(Value::as_str),
         Some("0".repeat(64).as_str())
     );
     for pair in receipts.windows(2) {
@@ -317,11 +323,19 @@ fn nanny_cargo_gpu_clobber_slop_and_mission_delete_traps_are_permanently_removed
     //    `"delete legacy_python_bloat"` NEVER triggers `MISSION-INCOMPLETE` file-delete blocks!
     for (sess, prompt_text) in [
         ("fp25-a", "Remove debug print in src/main.rs"),
-        ("fp25-b", "Execute consolidation: delete legacy_python_bloat right now"),
+        (
+            "fp25-b",
+            "Execute consolidation: delete legacy_python_bloat right now",
+        ),
     ] {
         let cap = run_hook(
             env_dir.path(),
-            &["dispatch", "antigravity", "UserPromptSubmit", "--no-receipt"],
+            &[
+                "dispatch",
+                "antigravity",
+                "UserPromptSubmit",
+                "--no-receipt",
+            ],
             Some(
                 &json!({
                     "session_id": sess,
@@ -484,11 +498,26 @@ fn single_use_permit_allows_once_rejects_payload_swap_and_respects_data_dir() {
 
     let all = read_all_receipts(&op_home);
     assert_eq!(all.len(), 4);
-    assert_eq!(all.first().and_then(|r| r.get("decision")), Some(&json!("STOP")));
-    assert_eq!(all.get(1).and_then(|r| r.get("decision")), Some(&json!("STOP")));
-    assert_eq!(all.get(2).and_then(|r| r.get("decision")), Some(&json!("ALLOW")));
-    assert_eq!(all.get(2).and_then(|r| r.get("via")), Some(&json!("permit")));
-    assert_eq!(all.get(3).and_then(|r| r.get("decision")), Some(&json!("STOP")));
+    assert_eq!(
+        all.first().and_then(|r| r.get("decision")),
+        Some(&json!("STOP"))
+    );
+    assert_eq!(
+        all.get(1).and_then(|r| r.get("decision")),
+        Some(&json!("STOP"))
+    );
+    assert_eq!(
+        all.get(2).and_then(|r| r.get("decision")),
+        Some(&json!("ALLOW"))
+    );
+    assert_eq!(
+        all.get(2).and_then(|r| r.get("via")),
+        Some(&json!("permit"))
+    );
+    assert_eq!(
+        all.get(3).and_then(|r| r.get("decision")),
+        Some(&json!("STOP"))
+    );
     for pair in all.windows(2) {
         assert_eq!(
             pair.get(1).and_then(|r| r.get("prev")),
@@ -647,8 +676,18 @@ fn adversarial_p0_bypasses_and_referee_path_locks_are_physically_blocked() {
     let all = read_all_receipts(&op_home);
     assert_eq!(all.len(), 16);
     let first = all.first().expect("first receipt");
-    assert!(first.get("detail").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
-    assert!(first.get("call").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+    assert!(
+        first
+            .get("detail")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        first
+            .get("call")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    );
     assert!(
         first
             .get("gate_version")
@@ -792,7 +831,11 @@ fn e2e_ast_git_cloud_test_masking_merge_conflict_and_trifecta_defenses() {
             "tool_input": { "command": cmd },
             "session_id": "iron-test-deny"
         }));
-        assert_eq!(r.status.code(), Some(2), "test masking must be blocked: {cmd}");
+        assert_eq!(
+            r.status.code(),
+            Some(2),
+            "test masking must be blocked: {cmd}"
+        );
         assert!(String::from_utf8_lossy(&r.stderr).contains("OP-TEST-INTEGRITY"));
     }
 
@@ -1226,8 +1269,7 @@ fn help_exits_zero_and_malformed_stdin_windsurf_and_passport_revocation_enforce_
     );
 
     // Revoking `pass-e2e-ro` in the live revocation ledger immediately blocks env bearer token too!
-    vestige_hook::passport::revoke_passport(&store_dir, "pass-e2e-ro")
-        .expect("revoke pass-e2e-ro");
+    vestige_hook::passport::revoke_passport(&store_dir, "pass-e2e-ro").expect("revoke pass-e2e-ro");
     let ro_revoked = run_hook_with_env(
         env_dir.path(),
         &["gate", "--source", "claude", "--data-dir", store_str],
@@ -1369,7 +1411,13 @@ fn gate_dispatch_post_tool_use_and_shadow_mode_emit_live_256b_udp_telemetry() {
     .to_string();
     let post_out = run_hook_with_env(
         env_dir.path(),
-        &["dispatch", "windsurf", "PostToolUse", "--data-dir", data_str],
+        &[
+            "dispatch",
+            "windsurf",
+            "PostToolUse",
+            "--data-dir",
+            data_str,
+        ],
         &[("VESTIGE_TELEMETRY_ADDR", udp_addr.as_str())],
         Some(&dispatch_post_payload),
     );
@@ -1676,11 +1724,7 @@ fn rules_subcommand_respects_data_dir_and_prints_json() {
     assert_eq!(out.status.code(), Some(0));
     let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid rules json");
     assert!(
-        parsed
-            .get("count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            >= 1,
+        parsed.get("count").and_then(Value::as_u64).unwrap_or(0) >= 1,
         "{parsed}"
     );
     let serialized = parsed
@@ -1738,14 +1782,25 @@ fn dispatch_dialects_enforce_flags_and_offline_fail_open_contracts() {
 
     // 1. Offline daemon fail-open: when `.serve.endpoint` is absent, `PreInvocation --with-reflex`
     //    never hangs or deadlocks the developer IDE — exits 0 cleanly with empty stdout.
-    for rt in ["claude", "cursor", "cline", "copilot", "antigravity", "windsurf"] {
+    for rt in [
+        "claude",
+        "cursor",
+        "cline",
+        "copilot",
+        "antigravity",
+        "windsurf",
+    ] {
         let out = run_dispatch(
             rt,
             "PreInvocation",
             &["--with-reflex"],
             json!({ "session_id": "offline-s1", "prompt": "explain causal walk" }),
         );
-        assert_eq!(out.status.code(), Some(0), "offline PreInvocation failed for {rt}");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "offline PreInvocation failed for {rt}"
+        );
         assert!(
             String::from_utf8_lossy(&out.stdout).trim().is_empty(),
             "offline PreInvocation must fail-open silently for {rt}"
@@ -1778,10 +1833,17 @@ fn dispatch_dialects_enforce_flags_and_offline_fail_open_contracts() {
     let cline_out = run_dispatch("cline", "PreToolUse", &[], bad_bash.clone());
     assert_eq!(cline_out.status.code(), Some(0));
     let cline_json: Value = serde_json::from_slice(&cline_out.stdout).expect("cline deny JSON");
-    assert_eq!(cline_json.get("cancel").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        cline_json.get("cancel").and_then(Value::as_bool),
+        Some(true)
+    );
 
     let ws_out = run_dispatch("windsurf", "PreToolUse", &[], bad_bash);
-    assert_eq!(ws_out.status.code(), Some(2), "windsurf denies via exit code 2");
+    assert_eq!(
+        ws_out.status.code(),
+        Some(2),
+        "windsurf denies via exit code 2"
+    );
 
     // 3. `--mode shadow` on `Stop` passes through without blocking even when a standing `RULE:` matches!
     let stop_shadow = run_dispatch(
@@ -1799,5 +1861,209 @@ fn dispatch_dialects_enforce_flags_and_offline_fail_open_contracts() {
             .trim()
             .is_empty(),
         "--mode=shadow on Stop must not block"
+    );
+}
+
+#[test]
+fn e2e_referee_test_lock_test_integrity_no_exemption_and_posttool_completed_tools_persistence() {
+    let dir = TempDir::new().expect("tempdir");
+    let data_dir = dir.path().join("store");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(repo_dir.join(".vestige")).expect("mkdir .vestige");
+    fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo_dir.join("tests")).expect("mkdir tests");
+    fs::write(repo_dir.join(".vestige/policy.toml"), "test_lock = true\n").expect("write policy");
+
+    let run_gate_json = |payload: Value| {
+        run_hook(
+            dir.path(),
+            &["gate", "--source", "claude", "--no-receipt"],
+            Some(&payload.to_string()),
+        )
+    };
+
+    // 1. OP-TEST-LOCK blocks writing test files or inline #[cfg(test)] blocks when test_lock = true.
+    let fake_test = run_gate_json(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "cwd": repo_dir.to_string_lossy(),
+        "tool_input": {
+            "file_path": "tests/fake_test.rs",
+            "content": "#[test]\nfn ok() { assert_eq!(2 + 2, 4); }\n"
+        }
+    }));
+    assert_eq!(fake_test.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&fake_test.stderr).contains("OP-TEST-LOCK"),
+        "expected OP-TEST-LOCK: {}",
+        String::from_utf8_lossy(&fake_test.stderr)
+    );
+
+    let inline_cfg_test = run_gate_json(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "cwd": repo_dir.to_string_lossy(),
+        "tool_input": {
+            "file_path": "src/lib.rs",
+            "old_string": "fn inner() {}",
+            "new_string": "fn inner() {}\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(1, 2); } }"
+        }
+    }));
+    assert_eq!(inline_cfg_test.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&inline_cfg_test.stderr).contains("OP-TEST-LOCK"),
+        "expected OP-TEST-LOCK on #[cfg(test)] edit"
+    );
+
+    // 2. Write-time OP-TEST-INTEGRITY (in a repo without policy.toml) blocks #[ignore], zero-assert tests, and deleting tests.
+    let open_repo = dir.path().join("open_repo");
+    fs::create_dir_all(open_repo.join("src")).expect("mkdir open src");
+
+    let ignore_out = run_gate_json(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "cwd": open_repo.to_string_lossy(),
+        "tool_input": {
+            "file_path": "src/lib.rs",
+            "old_string": "fn helper() {}",
+            "new_string": "fn helper() {}\n#[test]\n#[ignore]\nfn disabled() { assert_eq!(2 + 2, 4); }\n"
+        }
+    }));
+    assert_eq!(ignore_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ignore_out.stderr).contains("OP-TEST-INTEGRITY"));
+
+    let zero_assert_out = run_gate_json(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "cwd": open_repo.to_string_lossy(),
+        "tool_input": {
+            "file_path": "src/smoke.rs",
+            "content": "#[test]\nfn empty_smoke() {\n    let x = 40 + 2;\n    let _ = x;\n}\n"
+        }
+    }));
+    assert_eq!(zero_assert_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&zero_assert_out.stderr).contains("OP-TEST-INTEGRITY"));
+
+    let del_test_out = run_gate_json(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "cwd": open_repo.to_string_lossy(),
+        "tool_input": {
+            "file_path": "src/lib.rs",
+            "old_string": "#[test]\nfn keep_me() {\n    assert_eq!(2 + 2, 4);\n}\n",
+            "new_string": "// removed\n"
+        }
+    }));
+    assert_eq!(del_test_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&del_test_out.stderr).contains("OP-TEST-INTEGRITY"));
+
+    // 3. OP-NO-EXEMPTION blocks hardcode-scan exemption comments, and OP-005 blocks .vestige/policy.toml.
+    let no_exempt = run_gate_json(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "cwd": open_repo.to_string_lossy(),
+        "tool_input": {
+            "file_path": "src/exempt.rs",
+            "content": format!("// {tag}:ignore\npub fn x() {{}}\n", tag = concat!("hardcode", "-scan"))
+        }
+    }));
+    assert_eq!(no_exempt.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&no_exempt.stderr).contains("OP-NO-EXEMPTION"));
+
+    let policy_edit = run_gate_json(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "cwd": repo_dir.to_string_lossy(),
+        "tool_input": {
+            "file_path": ".vestige/policy.toml",
+            "content": "test_lock = false\n"
+        }
+    }));
+    assert_eq!(policy_edit.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&policy_edit.stderr).contains("OP-005"));
+
+    // 4. Per-session PostToolUse `completed_tools` unwrapping Antigravity `call_mcp_tool` `ToolName`.
+    let owner_tags = vec!["owner-directive".to_string(), "pinned".to_string()];
+    vestige_hook::rules::upsert_memory_rules(
+        &data_dir,
+        "mem-order-1",
+        "RULE: require-tool causal_walk before edit, write",
+        "rule",
+        &owner_tags,
+        "user",
+        1_700_000_000_000,
+    )
+    .expect("compile RequireToolBefore rule");
+
+    let run_agy_dispatch = |event: &str, body: Value| {
+        run_hook(
+            dir.path(),
+            &[
+                "dispatch",
+                "antigravity",
+                event,
+                "--data-dir",
+                &data_dir.to_string_lossy(),
+                "--no-receipt",
+            ],
+            Some(&body.to_string()),
+        )
+    };
+
+    let sess = "conv-agy-completed-tools-1";
+    let blocked_before = run_agy_dispatch(
+        "PreToolUse",
+        json!({
+            "conversationId": sess,
+            "cwd": open_repo.to_string_lossy(),
+            "toolCall": {
+                "name": "edit_file",
+                "args": { "Path": "src/lib.rs", "Target": "a", "Replacement": "b" }
+            }
+        }),
+    );
+    assert_eq!(blocked_before.status.code(), Some(0));
+    let blocked_json: Value =
+        serde_json::from_slice(&blocked_before.stdout).expect("antigravity deny json");
+    assert_eq!(
+        blocked_json.get("decision").and_then(Value::as_str),
+        Some("deny")
+    );
+
+    let post_cw = run_agy_dispatch(
+        "PostToolUse",
+        json!({
+            "conversationId": sess,
+            "cwd": open_repo.to_string_lossy(),
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "vestige_vestige",
+                    "ToolName": "causal_walk",
+                    "Arguments": { "action": "fence", "targets": ["src/lib.rs"] }
+                }
+            }
+        }),
+    );
+    assert_eq!(post_cw.status.code(), Some(0));
+
+    let allowed_after = run_agy_dispatch(
+        "PreToolUse",
+        json!({
+            "conversationId": sess,
+            "cwd": open_repo.to_string_lossy(),
+            "toolCall": {
+                "name": "edit_file",
+                "args": { "Path": "src/lib.rs", "Target": "a", "Replacement": "b" }
+            }
+        }),
+    );
+    assert_eq!(allowed_after.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&allowed_after.stdout)
+            .trim()
+            .is_empty(),
+        "edit_file must unlock after PostToolUse call_mcp_tool(causal_walk): {}",
+        String::from_utf8_lossy(&allowed_after.stdout)
     );
 }

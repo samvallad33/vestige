@@ -1140,7 +1140,9 @@ impl StrataStore {
 
     /// Refresh in-memory snapshot state from any new frames appended by sibling processes.
     pub fn refresh(&mut self) -> Result<u64, StoreError> {
-        let delta = self.log.read_frames(self.last_replayed_seq.saturating_add(1))?;
+        let delta = self
+            .log
+            .read_frames(self.last_replayed_seq.saturating_add(1))?;
         if !delta.is_empty() {
             self.gate_log.extend_from_frames(&delta);
             self.replay_frames(delta)?;
@@ -1180,9 +1182,7 @@ impl StrataStore {
         Ok(self.last_replayed_seq)
     }
 
-    pub(crate) fn begin_write_tx(
-        &mut self,
-    ) -> Result<crate::log::LogExclusiveGuard, StoreError> {
+    pub(crate) fn begin_write_tx(&mut self) -> Result<crate::log::LogExclusiveGuard, StoreError> {
         self.log.ensure_writable()?;
         let already_locked = self.log.is_exclusively_locked();
         let guard = self.log.acquire_exclusive()?;
@@ -3365,9 +3365,7 @@ impl StrataStore {
                     }
                     None
                 }
-                Some(meta)
-                    if self.checkpoints.len() >= 2 && meta.head_log_seq < head.log_seq =>
-                {
+                Some(meta) if self.checkpoints.len() >= 2 && meta.head_log_seq < head.log_seq => {
                     let prior_slice = self
                         .checkpoints
                         .get(..self.checkpoints.len() - 1)

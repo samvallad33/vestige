@@ -18,7 +18,11 @@ fn slotted_egraph_collapses_bound_bypasses_and_preserves_distinct_free_vars() {
         "cat ${UNSET_VAR:-.env}",
         "env -C /tmp -u FOO cat .env",
     ] {
-        assert_eq!(canonical_eclass_hash(variant), target_hash, "mismatch for {variant}");
+        assert_eq!(
+            canonical_eclass_hash(variant),
+            target_hash,
+            "mismatch for {variant}"
+        );
     }
     assert_eq!(canonical_eclass_form("x=.env; cat $x"), "cat .env");
 

@@ -123,7 +123,12 @@ pub(in crate::retrieval) fn estimate_reichenbach_flashback_shift_q16(ix: &Index,
         let has_had_participle = toks.windows(2).any(|w| {
             w[0] == "had"
                 && w[1].len() >= 4
-                && (w[1].ends_with("ed") || w[1].ends_with("en") || matches!(w[1].as_str(), "been" | "gone" | "done" | "made" | "left" | "met"))
+                && (w[1].ends_with("ed")
+                    || w[1].ends_with("en")
+                    || matches!(
+                        w[1].as_str(),
+                        "been" | "gone" | "done" | "made" | "left" | "met"
+                    ))
         });
         let low = tr.body_for_headers.to_ascii_lowercase();
         if has_had_participle
@@ -371,9 +376,8 @@ pub(in crate::retrieval) fn coseat_belnap_bilattice_pair(
             .max_by(|&a, &b| {
                 let ea = (t_exact_mask.get(a).copied().unwrap_or(0) & q_group_mask).count_ones();
                 let eb = (t_exact_mask.get(b).copied().unwrap_or(0) & q_group_mask).count_ones();
-                ea.cmp(&eb).then_with(|| {
-                    t_scene.at_u64(a).cmp(&t_scene.at_u64(b))
-                })
+                ea.cmp(&eb)
+                    .then_with(|| t_scene.at_u64(a).cmp(&t_scene.at_u64(b)))
             })
         {
             if seen.insert(best_u) {
@@ -480,7 +484,9 @@ pub(in crate::retrieval) fn coseat_belnap_bilattice_pair(
                     && !ix.turns[ti].is_question
             })
             .max_by(|&a, &b| {
-                t_scene.at_u64(a).cmp(&t_scene.at_u64(b))
+                t_scene
+                    .at_u64(a)
+                    .cmp(&t_scene.at_u64(b))
                     .then_with(|| b.cmp(&a))
             })
         {

@@ -3,7 +3,16 @@
 
 #![allow(
     unsafe_code,
-    reason = "Edition 2024 std::env::set_var/remove_var in ENV_LOCK-serialized tests requires unsafe"
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::assert_is_empty,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::redundant_clone,
+    clippy::redundant_closure_for_method_calls,
+    reason = "feature-gated integration test harness and ENV_LOCK-serialized env mutations"
 )]
 
 use std::path::{Path, PathBuf};

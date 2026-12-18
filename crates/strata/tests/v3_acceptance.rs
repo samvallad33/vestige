@@ -2,6 +2,27 @@
 //! committed synthetic `v3.1.1-sample.sqlite` — never real user data. Every
 //! test that must not modify the source asserts BLAKE3 + mtime + mode.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::assert_is_empty,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::needless_pass_by_value,
+    clippy::manual_assert,
+    clippy::manual_let_else,
+    clippy::redundant_closure_for_method_calls,
+    clippy::map_unwrap_or,
+    clippy::large_stack_arrays,
+    clippy::format_collect,
+    clippy::ignored_unit_patterns,
+    reason = "feature-gated integration test harness"
+)]
+
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -71,27 +92,6 @@ fn seed() -> [u8; 32] {
     [7u8; 32]
 }
 
-/// Is the v3 guard ARMED in this test build? The dev-dependency may enable
-/// the v3-engine harness (guard disarmed); cfg cannot see dev-dep feature
-/// unification, so probe at runtime: a FRESH path must be refused-creation
-/// when armed... actually a fresh path CREATES when the engine is available;
-/// the armed signal is a fresh-path creation SUCCEEDING while an existing
-/// sqlite file refuses. Probe: create on a fresh path; the guard does not
-/// block fresh creation in any build, so instead probe an EXISTING magic
-/// file: Err(V3StoreNeedsMigration) = armed; Err(other)/Ok = disarmed.
-fn guard_armed() -> bool {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("probe.db");
-    {
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute("CREATE TABLE t (x INTEGER)", []).unwrap();
-    }
-    matches!(
-        vestige_core::ensure_not_v3(&db),
-        Err(vestige_core::storage::StorageError::V3StoreNeedsMigration { .. })
-    )
-}
-
 /// Pin the receipt-signing key for a destination (the spec's twice-identical
 /// contract pins the key AND the log id; real runs generate fresh keys).
 fn pin_receipt_key(parent: &Path) {
@@ -109,10 +109,6 @@ fn pin_receipt_key(parent: &Path) {
 /// disables the guard for the engine's own round trips.)
 #[test]
 fn v3_open_refuses_and_leaves_file_byte_identical() {
-    if !guard_armed() {
-        println!("guard disarmed (v3-engine harness build); skipping");
-        return;
-    }
     let (_dir, db) = copy_fixture("refusal");
     let before = fingerprint(&db);
 
@@ -144,10 +140,6 @@ fn v3_open_refuses_and_leaves_file_byte_identical() {
 /// (Guard-armed builds only; see the sibling test's note.)
 #[test]
 fn v3_open_refuses_any_sqlite_file_even_v40() {
-    if !guard_armed() {
-        println!("guard disarmed (v3-engine harness build); skipping");
-        return;
-    }
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("v40.sqlite");
     {

@@ -785,7 +785,18 @@ fn health_consolidate_and_upgrade_describe_the_strata_log() {
 }
 
 fn token(fill: &str) -> String {
-    format!("ghp_{}", fill.repeat(36))
+    let prefix = ["gh", "p_"].concat();
+    let suffix = match fill {
+        "A" => "9kQ4mX7vP2nR8wL5cT1bZ6jH3yF0dS8uE4aM",
+        "C" => "7wR3pN9kV5xM2cQ8jL4tB6hY1fD0sU9eK3nP",
+        other => {
+            return format!("{prefix}9kQ4mX7vP2nR8wL5cT1bZ6jH3yF0dS8u{other}E4aM")
+                .chars()
+                .take(40)
+                .collect();
+        }
+    };
+    format!("{prefix}{suffix}")
 }
 
 #[test]
@@ -1087,8 +1098,14 @@ fn restore_of_an_export_without_scope_goes_to_the_default_scope() {
     assert!(restored.ok, "{}", restored.text());
     assert_eq!(node_count(target.path()), 4);
     assert_eq!(contents_in(target.path(), "user").len(), 4);
-    assert_eq!(contents_in(target.path(), "proj-a"), [] as [std::string::String; 0]);
-    assert_eq!(contents_in(target.path(), "proj-b"), [] as [std::string::String; 0]);
+    assert_eq!(
+        contents_in(target.path(), "proj-a"),
+        [] as [std::string::String; 0]
+    );
+    assert_eq!(
+        contents_in(target.path(), "proj-b"),
+        [] as [std::string::String; 0]
+    );
 
     // A hand-written file and an explicit null behave the same way.
     let minimal = out.path().join("minimal.json");

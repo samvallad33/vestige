@@ -66,9 +66,7 @@ fn run_hook_raw(home_dir: &Path, data_dir: &Path, args: &[&str], stdin_body: &st
         .spawn()
         .expect("spawn vestige-hook");
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(stdin_body.as_bytes())
-            .expect("write stdin");
+        stdin.write_all(stdin_body.as_bytes()).expect("write stdin");
     }
     child.wait_with_output().expect("wait vestige-hook")
 }
@@ -271,13 +269,9 @@ fn full_payload_permit_sha256_rejects_every_field_swap_and_accepts_canonical_key
         .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
         .find_map(|e| fs::read_to_string(e.path()).ok())
         .expect("receipt jsonl");
-    let first_json: Value = serde_json::from_str(
-        receipt_line
-            .lines()
-            .next()
-            .expect("first receipt line"),
-    )
-    .expect("parse receipt");
+    let first_json: Value =
+        serde_json::from_str(receipt_line.lines().next().expect("first receipt line"))
+            .expect("parse receipt");
     let digest = first_json
         .get("action_digest")
         .and_then(Value::as_str)

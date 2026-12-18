@@ -122,7 +122,10 @@ pub(in crate::retrieval) fn apply_qpp_hodgerank_calibration_q16(ctx: &mut RankCt
         .take(5)
         .position(|&s| s == ws)
         && sp > 0
-        && ctx.s_score_q16(ws).saturating_mul(5) >= ctx.s_score_q16(ctx.final_session_indices[0]).saturating_mul(3)
+        && ctx.s_score_q16(ws).saturating_mul(5)
+            >= ctx
+                .s_score_q16(ctx.final_session_indices[0])
+                .saturating_mul(3)
     {
         ctx.final_session_indices[..=sp].rotate_right(1);
     }

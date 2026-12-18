@@ -1,4 +1,7 @@
-#![allow(clippy::expect_used, reason = "integration test harness setup assertions")]
+#![allow(
+    clippy::expect_used,
+    reason = "integration test harness setup assertions"
+)]
 //! Grammar-based shell AST wrapper fuzzing, differential `mcp__` & symlink escape
 //! E2E tests, `compiled_rules.json` SHA-256 tamper verification, and `SubagentPassport`
 //! 5-caveat attenuation + live revocation property tests for `vestige-hook`.
@@ -12,16 +15,14 @@ use std::process::{Command, Output, Stdio};
 use proptest::prelude::*;
 use serde_json::json;
 use tempfile::TempDir;
-use vestige_hook::passport::{
-    CapabilityContext, Caveat, SubagentPassport, revoke_passport,
-};
+use vestige_hook::passport::{CapabilityContext, Caveat, SubagentPassport, revoke_passport};
 use vestige_hook::rules::compiler::compile_memory_to_rules;
-use vestige_hook::rules::store::{
-    load_snapshot, rules_snapshot_path, save_snapshot_atomic, upsert_memory_rules,
-};
-use vestige_hook::rules::{
-    CompiledPredicate, CompiledRule, CompiledRuleSet, RuleEngine, RuleSurface,
-};
+#[cfg(unix)]
+use vestige_hook::rules::store::save_snapshot_atomic;
+use vestige_hook::rules::store::{load_snapshot, rules_snapshot_path, upsert_memory_rules};
+#[cfg(unix)]
+use vestige_hook::rules::{CompiledPredicate, CompiledRule, RuleSurface};
+use vestige_hook::rules::{CompiledRuleSet, RuleEngine};
 
 const HOOK_BIN: &str = env!("CARGO_BIN_EXE_vestige-hook");
 
@@ -47,8 +48,7 @@ fn run_gate_json(env_dir: &Path, payload: &serde_json::Value) -> Output {
 }
 
 fn alphabet_char(idx: usize) -> char {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     ALPHABET.get(idx).copied().map_or('A', char::from)
 }
 
@@ -284,7 +284,10 @@ fn compiled_rules_sha256_tamper_detection_explicit_rule_syntax_and_vestige_spoof
         1_700_000_000_000,
     )
     .expect("upsert casual prose");
-    assert!(prose_count.is_empty(), "casual prose must never auto-compile into active rules");
+    assert!(
+        prose_count.is_empty(),
+        "casual prose must never auto-compile into active rules"
+    );
     assert!(
         !rules_snapshot_path(dir.path()).exists(),
         "0-rule compilation must not create compiled_rules.json"

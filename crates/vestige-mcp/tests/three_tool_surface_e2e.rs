@@ -388,7 +388,8 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
 }
 
 #[test]
-fn reflex_auto_records_post_tool_use_edit_receipts_enforces_finite_stop_cap_and_blocks_shell_bypasses() {
+fn reflex_auto_records_post_tool_use_edit_receipts_enforces_finite_stop_cap_and_blocks_shell_bypasses()
+ {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("store");
     let repo_dir = dir.path().join("repo");
@@ -953,7 +954,12 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
         "Initial root commit with non-executable script",
     ]);
 
-    let root_ablate = vestige_mcp::attach::call_tool_blocking(
+    // Default 3-tool Agent server MUST refuse Admin `ablate` escalation over IPC too.
+    assert!(
+        !data_dir.join(".serve.control").exists(),
+        "default Agent server must not mint .serve.control"
+    );
+    let ipc_ablate_denied = vestige_mcp::attach::call_tool_blocking(
         &data_dir,
         "causal_walk",
         json!({
@@ -962,8 +968,57 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
             "commit": "HEAD",
             "oracle_cmd": "test -x run.sh"
         }),
-    )
-    .unwrap();
+    );
+    assert!(
+        ipc_ablate_denied.is_err(),
+        "Agent IPC must refuse control-plane ablate escalation: {ipc_ablate_denied:?}"
+    );
+
+    let ablate_store_dir = dir.path().join("store_ablate_cp");
+    std::fs::create_dir_all(&ablate_store_dir).unwrap();
+    let run_cp_ablate = |args: Value| -> Value {
+        let storage = vestige_mcp::strata_memory::open(&ablate_store_dir).unwrap();
+        let cognitive = std::sync::Arc::new(tokio::sync::Mutex::new(
+            vestige_mcp::cognitive::CognitiveEngine::new(),
+        ));
+        let server =
+            vestige_mcp::server::McpServer::new(storage, cognitive).with_control_plane_authority();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let init = vestige_mcp::protocol::types::JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(1)),
+                method: "initialize".to_string(),
+                params: Some(json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "ablate-cp", "version": "1" }
+                })),
+            };
+            let _ = server.handle_request(init).await;
+            let req = vestige_mcp::protocol::types::JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(2)),
+                method: "tools/call".to_string(),
+                params: Some(json!({ "name": "causal_walk", "arguments": args })),
+            };
+            let resp = server.handle_request(req).await.unwrap();
+            assert!(resp.error.is_none(), "{:?}", resp.error);
+            let result = resp.result.unwrap();
+            assert_ne!(result["isError"], json!(true), "{result}");
+            result["structuredContent"].clone()
+        })
+    };
+
+    let root_ablate = run_cp_ablate(json!({
+        "action": "ablate",
+        "repo_path": repo_dir.to_str().unwrap(),
+        "commit": "HEAD",
+        "oracle_cmd": "test -x run.sh"
+    }));
     assert_eq!(
         root_ablate["code"],
         json!("ROOT_COMMIT_NO_PARENT"),
@@ -992,17 +1047,12 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
             "-m",
             "Mark run.sh executable without text diff lines",
         ]);
-        let mode_ablate = vestige_mcp::attach::call_tool_blocking(
-            &data_dir,
-            "causal_walk",
-            json!({
-                "action": "ablate",
-                "repo_path": repo_dir.to_str().unwrap(),
-                "commit": "HEAD",
-                "oracle_cmd": "test -x run.sh"
-            }),
-        )
-        .unwrap();
+        let mode_ablate = run_cp_ablate(json!({
+            "action": "ablate",
+            "repo_path": repo_dir.to_str().unwrap(),
+            "commit": "HEAD",
+            "oracle_cmd": "test -x run.sh"
+        }));
         assert_eq!(
             mode_ablate["code"],
             json!("NO_TEXT_DIFF_HUNKS"),

@@ -360,8 +360,7 @@ pub fn strip_executable_code_only(input: &str) -> String {
 
         // 4. Python/shell `# ...` line comment (preserving Rust `#[...]` and `#![...]` attributes!).
         if b == b'#' {
-            let is_rust_attr =
-                next == b'[' || (next == b'!' && bytes.get(i + 2) == Some(&b'['));
+            let is_rust_attr = next == b'[' || (next == b'!' && bytes.get(i + 2) == Some(&b'['));
             let prev_ok = i == 0
                 || bytes.get(i - 1).is_some_and(|&p| {
                     p.is_ascii_whitespace() || matches!(p, b';' | b')' | b']' | b'}' | b',')
@@ -382,9 +381,7 @@ pub fn strip_executable_code_only(input: &str) -> String {
         }
 
         // 5. Python triple-quoted strings `"""..."""` and `'''...'''`.
-        if (b == b'"' || b == b'\'')
-            && bytes.get(i + 1) == Some(&b)
-            && bytes.get(i + 2) == Some(&b)
+        if (b == b'"' || b == b'\'') && bytes.get(i + 1) == Some(&b) && bytes.get(i + 2) == Some(&b)
         {
             let q = b;
             out.push(b' ');
@@ -881,8 +878,7 @@ impl DecisionWhy {
                 contains_ident_bounded(raw_code, tok)
             } else {
                 let canon_tok = canonicalize_code_spacing(tok);
-                raw_code.contains(tok)
-                    || (!canon_tok.is_empty() && canon_code.contains(&canon_tok))
+                raw_code.contains(tok) || (!canon_tok.is_empty() && canon_code.contains(&canon_tok))
             }
         };
 

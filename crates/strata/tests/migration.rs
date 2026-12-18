@@ -1,6 +1,18 @@
 //! PR-0a blocker 3: strata-verify must pass on an untouched migrated log
 //! and fail on flipped bytes, dropped frames, truncation, or the wrong key.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::assert_is_empty,
+    clippy::needless_pass_by_value,
+    clippy::manual_assert,
+    clippy::format_collect,
+    reason = "feature-gated integration test harness"
+)]
+
 use std::path::Path;
 
 use strata::verify::migration::verify_migrated_log;

@@ -835,6 +835,9 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
 
     for _sweep in 0..10 {
         for i in 0..n {
+            if !allowed.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             let mut num = source_current.get(i).copied().unwrap_or(0);
             let mut diag = sink_admittance
                 .get(i)
@@ -846,6 +849,9 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
 
             if let Some(adj_i) = cache.adj.get(i) {
                 for (edge_idx, e) in adj_i.iter().enumerate() {
+                    if !allowed.get(e.to as usize).copied().unwrap_or(false) {
+                        continue;
+                    }
                     let nbr_v = voltage.get(e.to as usize).copied().unwrap_or(0);
                     let flow = (e.conductance_q16 * nbr_v) / Q16_ONE;
                     if flow > best_edge_flow {

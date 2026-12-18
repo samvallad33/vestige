@@ -51,6 +51,8 @@ use vestige_core::memory::IngestInput;
 const PORT: u16 = 47512;
 const HOST: &str = "127.0.0.1:47512";
 const OWN_ORIGIN: &str = "http://127.0.0.1:47512";
+const TEST_DASHBOARD_TOKEN: &str = "vestige-dashboard-e2e-token-0123456789abcdef";
+const TEST_DASHBOARD_AUTH: &str = "Bearer vestige-dashboard-e2e-token-0123456789abcdef";
 
 fn strata() -> (tempfile::TempDir, Arc<Storage>) {
     let dir = tempfile::tempdir().unwrap();
@@ -86,14 +88,24 @@ fn link(storage: &Arc<Storage>, source: &str, target: &str) {
 }
 
 fn router(storage: &Arc<Storage>) -> Router {
-    vestige_mcp::dashboard::build_router(Arc::clone(storage), None, PORT).0
+    let state = vestige_mcp::dashboard::state::AppState::new(Arc::clone(storage), None);
+    vestige_mcp::dashboard::build_guarded_router(
+        state,
+        vestige_mcp::dashboard::AccessGuard::with_token(PORT, Some(TEST_DASHBOARD_TOKEN)),
+    )
+    .0
 }
 
 fn router_with_engine(storage: &Arc<Storage>) -> Router {
     let cognitive = Arc::new(tokio::sync::Mutex::new(
         vestige_mcp::cognitive::CognitiveEngine::new(),
     ));
-    vestige_mcp::dashboard::build_router(Arc::clone(storage), Some(cognitive), PORT).0
+    let state = vestige_mcp::dashboard::state::AppState::new(Arc::clone(storage), Some(cognitive));
+    vestige_mcp::dashboard::build_guarded_router(
+        state,
+        vestige_mcp::dashboard::AccessGuard::with_token(PORT, Some(TEST_DASHBOARD_TOKEN)),
+    )
+    .0
 }
 
 struct Reply {
@@ -133,9 +145,12 @@ async fn send(
     }
 }
 
-/// A same-origin request from the dashboard's own page.
+/// A same-origin authenticated request from the dashboard's own page.
 async fn own(app: &Router, method: &str, uri: &str, body: Option<&str>) -> Reply {
     let mut headers = vec![("host", HOST), ("origin", OWN_ORIGIN)];
+    if !matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        headers.push(("authorization", TEST_DASHBOARD_AUTH));
+    }
     if body.is_some() {
         headers.push(("content-type", "application/json"));
     }
@@ -308,12 +323,37 @@ async fn the_dashboards_own_origin_still_writes() {
     let before = storage.get_node(&target).unwrap().unwrap().reps;
     let app = router(&storage);
 
+    // Forged or bare Origin WITHOUT Authorization: Bearer must be rejected 401 (zero Origin bypass).
+    for origin in [OWN_ORIGIN, "http://localhost:47512"] {
+        let unauth = send(
+            &app,
+            "POST",
+            &format!("/api/memories/{target}/promote"),
+            &[("host", HOST), ("origin", origin)],
+            None,
+        )
+        .await;
+        assert_eq!(
+            unauth.status,
+            StatusCode::UNAUTHORIZED,
+            "bare Origin without Bearer token must be rejected ({origin}): {}",
+            unauth.body
+        );
+        assert_eq!(unauth.json()["code"], "auth_required");
+    }
+    assert_eq!(storage.get_node(&target).unwrap().unwrap().reps, before);
+
+    // Same-origin dashboard write WITH Authorization: Bearer succeeds.
     for origin in [OWN_ORIGIN, "http://localhost:47512"] {
         let reply = send(
             &app,
             "POST",
             &format!("/api/memories/{target}/promote"),
-            &[("host", HOST), ("origin", origin)],
+            &[
+                ("host", HOST),
+                ("origin", origin),
+                ("authorization", TEST_DASHBOARD_AUTH),
+            ],
             None,
         )
         .await;
@@ -544,8 +584,11 @@ async fn backfill_is_available_and_http_preview_writes_nothing() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 rows.extend(snapshot(&path));
-            } else if path.file_name().and_then(|n| n.to_str()) == Some("strata.lock") {
-                // Live store holds mandatory exclusive LockFileEx on Windows; skip lock file before reading.
+            } else if matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("strata.lock" | ".serve.lock")
+            ) {
+                // Live store holds mandatory exclusive LockFileEx on Windows; skip lock files before reading.
                 continue;
             } else {
                 rows.push((path.clone(), std::fs::read(path).unwrap()));
@@ -764,7 +807,10 @@ async fn traces_list_each_memorys_recorded_history_as_a_run() {
 async fn consolidate_on_a_strata_log_is_refused_not_reported_as_a_zero_pass() {
     let (_dir, storage) = strata();
     remember(&storage, "a memory consolidation would not touch", &[]);
-    let (app, state) = vestige_mcp::dashboard::build_router(Arc::clone(&storage), None, PORT);
+    let (app, state) = vestige_mcp::dashboard::build_guarded_router(
+        vestige_mcp::dashboard::state::AppState::new(Arc::clone(&storage), None),
+        vestige_mcp::dashboard::AccessGuard::with_token(PORT, Some(TEST_DASHBOARD_TOKEN)),
+    );
     let mut events = state.subscribe();
 
     let reply = own(&app, "POST", "/api/consolidate", None).await;
@@ -1069,7 +1115,11 @@ async fn observatory_coop_coep_cinema_proof_frame_and_precedent_execution_fields
     }
 
     // Intact populated Strata store must report `status: "healthy"` on `/api/health`.
-    let _health_mem = remember(&storage, "Intact Strata log health check record", &["health-probe"]);
+    let _health_mem = remember(
+        &storage,
+        "Intact Strata log health check record",
+        &["health-probe"],
+    );
     let health_res = own(&app, "GET", "/api/health", None).await;
     assert_eq!(health_res.status, StatusCode::OK, "{}", health_res.body);
     let health_json = health_res.json();
@@ -2176,4 +2226,3 @@ async fn dashboard_blocks_get_cross_site_spoofed_origin_symlinks_ws_hijack_and_e
         assert_eq!(appeal_res.status, StatusCode::FORBIDDEN);
     }
 }
-

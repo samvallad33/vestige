@@ -190,13 +190,18 @@ pub fn verify_actor_hlc_timestamp(
     guard.observe(actor_key, attempted_ms)
 }
 
-/// True only for reserved system/authority claims (`vestige:*`, `owner-waiver`, and unverified
-/// `commit-receipt` handles), allowing normal domain tags like `"actor:BillingActor"`,
-/// `"receipt:stripe"`, and `"waiver"`.
+/// True only for reserved system/authority claims (`vestige:*`, system actors, authority
+/// markers, reserved receipt prefixes, and unverified `commit-receipt` handles), allowing
+/// normal domain tags like `"actor:BillingActor"`, `"receipt:stripe"`, and `"waiver"`.
 #[must_use]
 pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: bool) -> bool {
     let low = claim.trim().to_ascii_lowercase();
-    if low.starts_with("vestige:") {
+    if let Some(suffix) = low.strip_prefix("vestige:") {
+        if allow_verified_commit_receipt
+            && matches!(suffix, "commit-receipt" | "commit-receipt-auto")
+        {
+            return false;
+        }
         return true;
     }
     if matches!(
@@ -207,7 +212,27 @@ pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: 
             | "operator-rule"
             | "owner-directive"
             | "auto-reflex-directive"
-    ) {
+            | "witness"
+            | "antibody"
+            | "actor:human-git"
+            | "actor:agent-mcp"
+            | "actor:system"
+            | "actor:vestige"
+            | "actor:operator"
+            | "actor:reflex"
+            | "actor:owner"
+            | "receipt:fake"
+            | "receipt:commit"
+            | "receipt:operator"
+            | "receipt:reflex"
+            | "receipt:strata"
+            | "receipt:vestige"
+            | "receipt:witness"
+    ) || low.starts_with("receipt:eff-")
+        || low.starts_with("receipt:rcpt-")
+        || low.starts_with("receipt:op-")
+        || low.starts_with("tree-")
+    {
         return true;
     }
     !allow_verified_commit_receipt
@@ -579,4 +604,63 @@ pub fn prove_causal_chain(
         cursor = parent;
     }
     chain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_reserved_provenance_claim;
+
+    #[test]
+    fn reserved_provenance_claims_block_spoofs_and_allow_domain_tags() {
+        for reserved in [
+            "actor:human-git",
+            "actor:agent-mcp",
+            "actor:system",
+            "actor:vestige",
+            "actor:operator",
+            "actor:reflex",
+            "actor:owner",
+            "owner-waiver",
+            "reflex-witness",
+            "operator-stop",
+            "operator-rule",
+            "owner-directive",
+            "auto-reflex-directive",
+            "witness",
+            "antibody",
+            "tree-abc123",
+            "receipt:fake",
+            "receipt:commit",
+            "receipt:operator",
+            "receipt:eff-1234",
+            "receipt:rcpt-9999",
+            "receipt:op-005",
+            "vestige:commit-receipt",
+            "vestige:internal",
+            "commit-receipt",
+        ] {
+            assert!(
+                is_reserved_provenance_claim(reserved, false),
+                "expected reserved claim rejection for {reserved}"
+            );
+        }
+
+        assert!(!is_reserved_provenance_claim(
+            "vestige:commit-receipt",
+            true
+        ));
+        assert!(!is_reserved_provenance_claim(
+            "vestige:commit-receipt-auto",
+            true
+        ));
+        assert!(!is_reserved_provenance_claim("commit-receipt", true));
+        assert!(is_reserved_provenance_claim("vestige:other", true));
+
+        for domain_tag in ["actor:BillingActor", "receipt:stripe", "waiver"] {
+            assert!(
+                !is_reserved_provenance_claim(domain_tag, false),
+                "domain tag {domain_tag} must remain permitted"
+            );
+        }
+    }
 }

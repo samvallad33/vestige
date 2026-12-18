@@ -14,7 +14,7 @@ mod glibc_compat;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -164,7 +164,8 @@ struct Cli {
 }
 
 static CLI_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
-static CLI_SERVE_LOCK: OnceLock<fs::File> = OnceLock::new();
+static CLI_SERVE_LOCK: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<fs::File>>>> =
+    OnceLock::new();
 
 #[derive(Debug, Clone, Default, Args)]
 struct SandwichInstallOptions {
@@ -2722,7 +2723,7 @@ fn run_update(
 }
 
 fn run_stats(show_tagging: bool, show_states: bool) -> anyhow::Result<()> {
-    let storage = open_storage_readonly()?;
+    let storage = open_storage()?;
     let stats = storage.get_stats()?;
 
     println!("{}\n", "=== Vestige Memory Statistics ===".cyan().bold());
@@ -3562,10 +3563,12 @@ fn run_provenance(command: ProvenanceCommands) -> anyhow::Result<()> {
 fn open_storage() -> anyhow::Result<Arc<Storage>> {
     let dir = cli_data_dir()?;
     vestige_mcp::v3_launch::upgrade_or_refuse(&dir.join("vestige.db"))?;
-    if !take_cli_lock(&dir)? {
+    let Some(lock) = take_cli_lock_arc(&dir)? else {
         return Err(served_elsewhere(&dir));
-    }
-    Ok(vestige_mcp::strata_memory::open(&dir)?)
+    };
+    Ok(vestige_mcp::strata_memory::open_with_serve_lock(
+        &dir, lock,
+    )?)
 }
 
 fn copy_dir_for_readonly_snapshot(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -3600,8 +3603,8 @@ fn open_storage_readonly() -> anyhow::Result<Arc<Storage>> {
     static SNAPSHOT_GUARDS: OnceLock<std::sync::Mutex<Vec<tempfile::TempDir>>> = OnceLock::new();
     let dir = cli_data_dir()?;
     vestige_mcp::v3_launch::upgrade_or_refuse(&dir.join("vestige.db"))?;
-    if take_cli_lock(&dir)?
-        && let Ok(direct) = vestige_mcp::strata_memory::open(&dir)
+    if let Some(lock) = take_cli_lock_arc(&dir)?
+        && let Ok(direct) = vestige_mcp::strata_memory::open_with_serve_lock(&dir, lock)
     {
         return Ok(direct);
     }
@@ -3621,19 +3624,34 @@ fn open_storage_readonly() -> anyhow::Result<Arc<Storage>> {
     Ok(storage)
 }
 
-fn take_cli_lock(dir: &Path) -> anyhow::Result<bool> {
-    if CLI_SERVE_LOCK.get().is_some() {
-        return Ok(true);
-    }
+fn take_cli_lock_arc(dir: &Path) -> anyhow::Result<Option<Arc<fs::File>>> {
     fs::create_dir_all(dir)
         .with_context(|| format!("failed to create the data directory {}", dir.display()))?;
+    let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let locks = CLI_SERVE_LOCK.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        let guard = locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(&key) {
+            return Ok(Some(Arc::clone(existing)));
+        }
+    }
     match vestige_mcp::attach::try_serve_lock(dir)? {
         Some(lock) => {
-            let _ = CLI_SERVE_LOCK.set(lock);
-            Ok(true)
+            let shared = Arc::new(lock);
+            let mut guard = locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = guard.entry(key).or_insert_with(|| Arc::clone(&shared));
+            Ok(Some(Arc::clone(entry)))
         }
-        None => Ok(false),
+        None => Ok(None),
     }
+}
+
+fn take_cli_lock(dir: &Path) -> anyhow::Result<bool> {
+    Ok(take_cli_lock_arc(dir)?.is_some())
 }
 
 fn store_holder(dir: &Path) -> String {
@@ -4654,8 +4672,7 @@ fn run_init(
             {
                 println!("{line}");
             }
-            if let Ok(proto) =
-                vestige_mcp::tools::distribution::install_git_protocol_wiring(&repo)
+            if let Ok(proto) = vestige_mcp::tools::distribution::install_git_protocol_wiring(&repo)
             {
                 println!(
                     "git protocol wired: notes_fetch={} vblame={} bisect_prove={} merge_driver={} monorepo_scopes={}",
@@ -5977,8 +5994,8 @@ fn resolve_rule_tags(
 
     let rt = current_thread_rt().ok()?;
     let mut resolved = Vec::with_capacity(tags.len());
-    if take_cli_lock(data_dir).ok()? {
-        let storage = vestige_mcp::strata_memory::open(data_dir).ok()?;
+    if let Some(lock) = take_cli_lock_arc(data_dir).ok().flatten() {
+        let storage = vestige_mcp::strata_memory::open_with_serve_lock(data_dir, lock).ok()?;
         let cognitive = Arc::new(tokio::sync::Mutex::new(
             vestige_mcp::cognitive::CognitiveEngine::new(),
         ));
@@ -6673,13 +6690,18 @@ async fn open_cli_attach_point(
 
 #[allow(
     clippy::needless_pass_by_value,
-    clippy::unnecessary_wraps,
     reason = "CLI subcommand handler receives owned clap arguments and matches Result<()> dispatch"
 )]
 fn run_gate_hook(source: String, write_receipt: bool) -> anyhow::Result<()> {
     use std::io::Read;
+    const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
     let mut raw = String::new();
-    let _ = std::io::stdin().read_to_string(&mut raw);
+    let n = std::io::stdin()
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_string(&mut raw)?;
+    if n as u64 > MAX_STDIN_BYTES {
+        anyhow::bail!("stdin payload exceeds {MAX_STDIN_BYTES} byte cap");
+    }
     let req = vestige_mcp::native_gate::request_from_hook_stdin(&source, &raw);
     let mut verdict = vestige_mcp::native_gate::evaluate_gate_request(req.clone());
     let mut decision_override = None;
@@ -6827,8 +6849,14 @@ fn run_gate_verify_gpu(script: PathBuf, summary: Option<String>) -> anyhow::Resu
 )]
 fn run_hook_dispatch(runtime: String, event: String, write_receipt: bool) -> anyhow::Result<()> {
     use std::io::Read;
+    const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
     let mut raw = String::new();
-    let _ = std::io::stdin().read_to_string(&mut raw);
+    let n = std::io::stdin()
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_string(&mut raw)?;
+    if n as u64 > MAX_STDIN_BYTES {
+        anyhow::bail!("stdin payload exceeds {MAX_STDIN_BYTES} byte cap");
+    }
     let res = vestige_mcp::native_hook::dispatch_native_hook(&runtime, &event, &raw, write_receipt);
     if let Some(err) = res.stderr_message {
         eprintln!("{err}");

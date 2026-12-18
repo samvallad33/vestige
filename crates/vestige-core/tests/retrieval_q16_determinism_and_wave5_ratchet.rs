@@ -253,7 +253,12 @@ fn stage1_to_stage7_q16_kernels_and_64slot_vcg_invariants() {
     assert_eq!(matroid_sel, vec![0, 1]);
     let mes = method_of_equal_shares_q16(3, &[0b011, 0b011, 0b100], &[90_000, 85_000, 60_000], 2);
     assert_eq!(mes, vec![0, 2]);
-    let pit_fused = fuse_channels_pit_nqc_q16(3, &[(&[10, 100, 20], 65_536), (&[5, 95, 15], 65_536)], 3, 65_536);
+    let pit_fused = fuse_channels_pit_nqc_q16(
+        3,
+        &[(&[10, 100, 20], 65_536), (&[5, 95, 15], 65_536)],
+        3,
+        65_536,
+    );
     assert!(pit_fused[1] > pit_fused[0] && pit_fused[1] > pit_fused[2]);
     let mut hedge = AdaHedgeState::new();
     hedge.observe_losses(&[40_000, 40_000, 2_000, 2_000, 40_000, 40_000]);
@@ -496,7 +501,10 @@ fn five_lexicon_code_identifier_immunity_and_zero_overlap_standing_rule_hygiene(
     assert_eq!(packer_res.turns[0].id, "t-packer");
     if let Some(packet_hit) = packer_res.turns.iter().find(|t| t.id == "t-packet") {
         assert!(
-            !packet_hit.matched.iter().any(|m| m == "packer" || m == "docker" || m == "struct"),
+            !packet_hit
+                .matched
+                .iter()
+                .any(|m| m == "packer" || m == "docker" || m == "struct"),
             "t-packet (`packet`/`strict`/`locker`) must never match `packer`/`docker`/`struct`: {:?}",
             packet_hit.matched
         );

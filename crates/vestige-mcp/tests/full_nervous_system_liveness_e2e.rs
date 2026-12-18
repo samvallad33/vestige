@@ -60,10 +60,11 @@ impl StdioMcpClient {
         std::thread::spawn(move || {
             for line in BufReader::new(raw_stderr).lines().map_while(Result::ok) {
                 if let Ok(mut guard) = stderr_buf.lock()
-                    && guard.len() < 16_384 {
-                        guard.push_str(&line);
-                        guard.push('\n');
-                    }
+                    && guard.len() < 16_384
+                {
+                    guard.push_str(&line);
+                    guard.push('\n');
+                }
             }
         });
         std::thread::spawn(move || {
@@ -121,19 +122,13 @@ impl StdioMcpClient {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    let err_txt = self
-                        .stderr_log
-                        .lock()
-                        .map_or_default(|g| g.clone());
+                    let err_txt = self.stderr_log.lock().map_or_default(|g| g.clone());
                     panic!(
                         "timed out waiting for JSON-RPC response id={id} method={method}; stderr={err_txt}"
                     );
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    let err_txt = self
-                        .stderr_log
-                        .lock()
-                        .map_or_default(|g| g.clone());
+                    let err_txt = self.stderr_log.lock().map_or_default(|g| g.clone());
                     panic!(
                         "stdout disconnected before JSON-RPC response id={id} method={method}; stderr={err_txt}"
                     );
@@ -436,7 +431,21 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
         "vestige init --wrap-mcp did not wrap downstream MCP server: {cursor_after}"
     );
 
-    // 2. Spawn live `vestige-mcp` over stdio and exercise Strata + FSRS-7 + Causal Walk + Curate + Precedent.
+    // 2. Spawn live `vestige-mcp --control-plane` (admin owner) and an Agent 3-tool client
+    // sharing the same data_dir so Agent never escalates to Admin while both exercise Strata.
+    let mut cp_mcp = StdioMcpClient::spawn(
+        Path::new(env!("CARGO_BIN_EXE_vestige-mcp")),
+        &["--control-plane"],
+        &data_dir,
+        &home,
+    );
+    assert!(cp_mcp.initialize().get("result").is_some());
+    let session_resp = cp_mcp.call_tool("session", &json!({ "action": "status" }));
+    assert!(
+        session_resp["result"]["isError"] != Value::Bool(true),
+        "control-plane session(status) failed: {session_resp}"
+    );
+
     let mut mcp = StdioMcpClient::spawn(
         Path::new(env!("CARGO_BIN_EXE_vestige-mcp")),
         &[],
@@ -466,19 +475,6 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
         blocked_session["result"]["isError"],
         Value::Bool(true),
         "session(status) must be blocked on Agent surface: {blocked_session}"
-    );
-
-    let mut cp_mcp = StdioMcpClient::spawn(
-        Path::new(env!("CARGO_BIN_EXE_vestige-mcp")),
-        &["--control-plane"],
-        &data_dir,
-        &home,
-    );
-    assert!(cp_mcp.initialize().get("result").is_some());
-    let session_resp = cp_mcp.call_tool("session", &json!({ "action": "status" }));
-    assert!(
-        session_resp["result"]["isError"] != Value::Bool(true),
-        "control-plane session(status) failed: {session_resp}"
     );
 
     // Authority-tag gate: public MCP `remember` must reject reserved `owner-directive` tag.

@@ -152,61 +152,66 @@ pub fn fold(
         return;
     };
     let started = Instant::now();
-    let global = global_for(storage);
-    let Ok(mut g) = global.lock() else {
+    let Some(global) = global_for(storage) else {
         return;
     };
-    let Some((session, agent)) = find_call_snapshot(&g, conn, call) else {
-        return;
+    let pending_ledger = {
+        let Ok(mut g) = global.lock() else {
+            return;
+        };
+        let Some((session, agent)) = find_call_snapshot(&g, conn, call) else {
+            return;
+        };
+        let seq_now = g.p.retire_seq;
+        let s = g.session(&session);
+        let written = result
+            .get("nodeId")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                result
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .and_then(|r| r.iter().rev().find_map(|x| x.get("nodeId")?.as_str()))
+            })
+            .filter(|id| is_memory_id(id))
+            .map(str::to_string);
+        if let Some(id) = written {
+            s.last_write = Some(id);
+        }
+        let turn = s.turn;
+        let explicit = named_ids(args);
+        let original = result.to_string();
+        let ctx = s.context(&agent);
+        ctx.seq_now = seq_now;
+        let folded = fold_value(ctx, turn, tool, &explicit, result);
+        let manifest = ctx.digest();
+        let held = ctx.held.len();
+        g.dirty = true;
+        if folded.is_empty() {
+            return;
+        }
+        let block = attach_fold_block(&original, &folded, result);
+        let sent = result.to_string().len();
+        let inp = Input {
+            event: "Fold".into(),
+            session,
+            host: "claude".into(),
+            tool: tool.to_string(),
+            call: call.to_string(),
+            agent,
+            ..Input::default()
+        };
+        prepare_ledger_write(
+            &mut g,
+            &inp,
+            0,
+            &[],
+            &[],
+            started.elapsed().as_millis(),
+            json!({"fold": block, "sentChars": sent, "manifest": manifest, "held": held}),
+        )
     };
-    let seq_now = g.p.retire_seq;
-    let s = g.session(&session);
-    let written = result
-        .get("nodeId")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            result
-                .get("results")
-                .and_then(Value::as_array)
-                .and_then(|r| r.iter().rev().find_map(|x| x.get("nodeId")?.as_str()))
-        })
-        .filter(|id| is_memory_id(id))
-        .map(str::to_string);
-    if let Some(id) = written {
-        s.last_write = Some(id);
-    }
-    let turn = s.turn;
-    let explicit = named_ids(args);
-    let original = result.to_string();
-    let ctx = s.context(&agent);
-    ctx.seq_now = seq_now;
-    let folded = fold_value(ctx, turn, tool, &explicit, result);
-    let manifest = ctx.digest();
-    let held = ctx.held.len();
-    g.dirty = true;
-    if folded.is_empty() {
-        return;
-    }
-    let block = attach_fold_block(&original, &folded, result);
-    let sent = result.to_string().len();
-    let inp = Input {
-        event: "Fold".into(),
-        session,
-        host: "claude".into(),
-        tool: tool.to_string(),
-        call: call.to_string(),
-        agent,
-        ..Input::default()
-    };
-    append_ledger(
-        &mut g,
-        &inp,
-        0,
-        &[],
-        &[],
-        started.elapsed().as_millis(),
-        json!({"fold": block, "sentChars": sent, "manifest": manifest, "held": held}),
-    );
+    flush_ledger_write(&pending_ledger);
 }
 
 fn attach_fold_block(original: &str, folded: &[String], result: &mut Value) -> Value {
@@ -398,106 +403,111 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
     .to_string();
     let source = field(hook, &["source"]);
     let started = Instant::now();
-    let global = global_for(storage);
-    let Ok(mut g) = global.lock() else {
+    let Some(global) = global_for(storage) else {
         return;
     };
-    let seq_now = g.p.retire_seq;
-    let s = g.session(&session);
-    let now = Utc::now().timestamp();
-    if event == "UserPromptSubmit" {
-        let prompt_hash = sha256_prefix(&field(hook, &["prompt"]), 12);
-        s.start_turn_for_prompt(now, &prompt_hash);
-    }
-    if event == "SessionStart" && matches!(source.as_str(), "clear" | "compact") {
-        s.forget_all();
-    }
-    let mut room = TURN_BUDGET
-        .saturating_sub(s.turn_chars)
-        .saturating_sub(NOTICE_RESERVE);
-    let turn = s.turn;
-    let via = format!("hook:{event}");
-    let ctx = s.context("");
-    ctx.seq_now = seq_now;
-    let (mut injected, mut skipped, mut dropped) = (Vec::new(), Vec::new(), Vec::new());
-    let mut spent = 0usize;
-    let fresh_cutoff_ms = Utc::now().timestamp_millis() - 120_000;
-    let came_back: HashSet<String> = result
-        .get("backfill_receipts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|r| {
-            v_str(r, &["direction"]) == Some("raise")
-                && r.get("timestamp_ms")
-                    .and_then(Value::as_i64)
-                    .is_none_or(|ts| ts >= fresh_cutoff_ms)
-        })
-        .filter_map(|r| v_str(r, &["memory_id"]).map(str::to_string))
-        .collect();
-    if let Some(rows) = result.get_mut("memories").and_then(Value::as_array_mut) {
-        rows.retain(|row| {
-            let Some(id) = v_str(row, &["id"]).map(str::to_string) else {
-                return true;
-            };
-            let body = v_str(row, &["content"]).unwrap_or("");
-            if !came_back.contains(&id) && ctx.get(&id).is_some_and(|h| h.chars >= body.len()) {
-                skipped.push(id);
-                return false;
-            }
-            let line = json!({"id": id, "text": body, "entities": row.get("tags")})
-                .to_string()
-                .len()
-                + 1;
-            if line > room {
-                dropped.push(id);
-                return false;
-            }
-            room -= line;
-            spent += line;
-            ctx.hold(&id, turn, &via, Some(body));
-            injected.push(id);
-            true
-        });
-    }
-    let manifest = ctx.digest();
-    let held = ctx.held.len();
-    s.turn_chars += spent;
-    if let Some(o) = result.as_object_mut() {
-        o.insert(
-            "reflex".into(),
+    let pending_ledger = {
+        let Ok(mut g) = global.lock() else {
+            return;
+        };
+        let seq_now = g.p.retire_seq;
+        let s = g.session(&session);
+        let now = Utc::now().timestamp();
+        if event == "UserPromptSubmit" {
+            let prompt_hash = sha256_prefix(&field(hook, &["prompt"]), 12);
+            s.start_turn_for_prompt(now, &prompt_hash);
+        }
+        if event == "SessionStart" && matches!(source.as_str(), "clear" | "compact") {
+            s.forget_all();
+        }
+        let mut room = TURN_BUDGET
+            .saturating_sub(s.turn_chars)
+            .saturating_sub(NOTICE_RESERVE);
+        let turn = s.turn;
+        let via = format!("hook:{event}");
+        let ctx = s.context("");
+        ctx.seq_now = seq_now;
+        let (mut injected, mut skipped, mut dropped) = (Vec::new(), Vec::new(), Vec::new());
+        let mut spent = 0usize;
+        let fresh_cutoff_ms = Utc::now().timestamp_millis() - 120_000;
+        let came_back: HashSet<String> = result
+            .get("backfill_receipts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                v_str(r, &["direction"]) == Some("raise")
+                    && r.get("timestamp_ms")
+                        .and_then(Value::as_i64)
+                        .is_none_or(|ts| ts >= fresh_cutoff_ms)
+            })
+            .filter_map(|r| v_str(r, &["memory_id"]).map(str::to_string))
+            .collect();
+        if let Some(rows) = result.get_mut("memories").and_then(Value::as_array_mut) {
+            rows.retain(|row| {
+                let Some(id) = v_str(row, &["id"]).map(str::to_string) else {
+                    return true;
+                };
+                let body = v_str(row, &["content"]).unwrap_or("");
+                if !came_back.contains(&id) && ctx.get(&id).is_some_and(|h| h.chars >= body.len()) {
+                    skipped.push(id);
+                    return false;
+                }
+                let line = json!({"id": id, "text": body, "entities": row.get("tags")})
+                    .to_string()
+                    .len()
+                    + 1;
+                if line > room {
+                    dropped.push(id);
+                    return false;
+                }
+                room -= line;
+                spent += line;
+                ctx.hold(&id, turn, &via, Some(body));
+                injected.push(id);
+                true
+            });
+        }
+        let manifest = ctx.digest();
+        let held = ctx.held.len();
+        s.turn_chars += spent;
+        if let Some(o) = result.as_object_mut() {
+            o.insert(
+                "reflex".into(),
+                json!({
+                    "injected": injected,
+                    "skippedAlreadyHeld": skipped,
+                    "droppedForTurnBudget": dropped,
+                    "turnBudgetLeft": room,
+                }),
+            );
+        }
+        g.dirty = true;
+        let inp = Input {
+            event: "MemoryHook".into(),
+            session,
+            host: field(hook, &["host", "client"]),
+            source,
+            ..Input::default()
+        };
+        prepare_ledger_write(
+            &mut g,
+            &inp,
+            spent,
+            &[],
+            &[],
+            started.elapsed().as_millis(),
             json!({
+                "hook": event,
                 "injected": injected,
-                "skippedAlreadyHeld": skipped,
-                "droppedForTurnBudget": dropped,
-                "turnBudgetLeft": room,
+                "skipped": skipped,
+                "dropped": dropped,
+                "manifest": manifest,
+                "held": held,
             }),
-        );
-    }
-    g.dirty = true;
-    let inp = Input {
-        event: "MemoryHook".into(),
-        session,
-        host: field(hook, &["host", "client"]),
-        source,
-        ..Input::default()
+        )
     };
-    append_ledger(
-        &mut g,
-        &inp,
-        spent,
-        &[],
-        &[],
-        started.elapsed().as_millis(),
-        json!({
-            "hook": event,
-            "injected": injected,
-            "skipped": skipped,
-            "dropped": dropped,
-            "manifest": manifest,
-            "held": held,
-        }),
-    );
+    flush_ledger_write(&pending_ledger);
 }
 
 fn named_ids(args: Option<&Value>) -> Vec<String> {
@@ -1045,7 +1055,7 @@ struct Recent {
     preview: String,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Persisted {
     #[serde(default)]
     files: Vec<(String, u64)>,
@@ -1382,18 +1392,42 @@ pub fn verify_reflex_state_integrity(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn load_or_default_reject_tamper<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> Result<T, String> {
+    match load_enveloped_state::<T>(path) {
+        Ok(Some(v)) => Ok(v),
+        Err(e) if e.contains("STATE_ENVELOPE_TAMPERED") => Err(e),
+        Ok(None) | Err(_) => Ok(T::default()),
+    }
+}
+
+struct PersistSnapshot {
+    dir: PathBuf,
+    saved: HashMap<String, SavedSession>,
+    persisted: Persisted,
+}
+
+fn write_persist_snapshot(snap: &PersistSnapshot) {
+    let Ok(_lock) = acquire_state_lock(&snap.dir) else {
+        return;
+    };
+    let _ = write_enveloped_atomic(&snap.dir, "sessions.json", &snap.saved);
+    let _ = write_enveloped_atomic(&snap.dir, "state.json", &snap.persisted);
+}
+
+fn write_heartbeat_disk(dir: &Path, now: i64) {
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = std::fs::write(dir.join("heartbeat"), now.to_string());
+    }
+}
+
 impl Global {
-    fn load(dir: PathBuf) -> Global {
+    fn load(dir: PathBuf) -> Result<Global, String> {
         let _lock = acquire_state_lock(&dir).ok();
-        let p = load_enveloped_state::<Persisted>(&dir.join("state.json"))
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let p: Persisted = load_or_default_reject_tamper(&dir.join("state.json"))?;
         let saved: HashMap<String, SavedSession> =
-            load_enveloped_state::<HashMap<String, SavedSession>>(&dir.join("sessions.json"))
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            load_or_default_reject_tamper(&dir.join("sessions.json"))?;
         let sessions = saved
             .into_iter()
             .map(|(id, s)| {
@@ -1426,7 +1460,7 @@ impl Global {
         if g.p.ledger_tip.is_none() {
             g.p.ledger_tip = last_ledger_digest(&g.dir.join("ledger.jsonl"));
         }
-        g
+        Ok(g)
     }
 
     fn session(&mut self, id: &str) -> &mut SessionState {
@@ -1446,15 +1480,12 @@ impl Global {
         s
     }
 
-    fn persist(&mut self, force: bool) {
+    fn take_persist_snapshot(&mut self, force: bool) -> Option<PersistSnapshot> {
         let now = Utc::now().timestamp();
         if !(force || (self.dirty && now - self.last_persist >= PERSIST_EVERY_SECS)) {
-            return;
+            return None;
         }
-        let Ok(_lock) = acquire_state_lock(&self.dir) else {
-            return;
-        };
-        let saved: HashMap<&String, SavedSession> = self
+        let saved: HashMap<String, SavedSession> = self
             .sessions
             .iter()
             .filter(|(_, s)| {
@@ -1466,7 +1497,7 @@ impl Global {
             })
             .map(|(id, s)| {
                 (
-                    id,
+                    id.clone(),
                     SavedSession {
                         turn: s.turn,
                         touched: s.touched,
@@ -1480,20 +1511,23 @@ impl Global {
                 )
             })
             .collect();
-        let _ = write_enveloped_atomic(&self.dir, "sessions.json", &saved);
-        if write_enveloped_atomic(&self.dir, "state.json", &self.p).is_ok() {
-            self.dirty = false;
-            self.last_persist = now;
-        }
+        let persisted = self.p.clone();
+        self.dirty = false;
+        self.last_persist = now;
+        Some(PersistSnapshot {
+            dir: self.dir.clone(),
+            saved,
+            persisted,
+        })
     }
 
-    fn heartbeat(&mut self) {
+    fn take_heartbeat(&mut self) -> Option<(PathBuf, i64)> {
         let now = Utc::now().timestamp();
-        if now - self.last_heartbeat >= HEARTBEAT_EVERY_SECS
-            && std::fs::create_dir_all(&self.dir).is_ok()
-            && std::fs::write(self.dir.join("heartbeat"), now.to_string()).is_ok()
-        {
+        if now - self.last_heartbeat >= HEARTBEAT_EVERY_SECS {
             self.last_heartbeat = now;
+            Some((self.dir.clone(), now))
+        } else {
+            None
         }
     }
 }
@@ -1504,14 +1538,27 @@ fn registry() -> &'static std::sync::Mutex<HashMap<PathBuf, Arc<std::sync::Mutex
     REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn global_for(storage: &Arc<Storage>) -> Arc<std::sync::Mutex<Global>> {
+fn try_global_for(storage: &Arc<Storage>) -> Result<Arc<std::sync::Mutex<Global>>, String> {
     let dir = storage.data_dir().join("reflex");
+    {
+        let reg = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = reg.get(&dir) {
+            return Ok(Arc::clone(existing));
+        }
+    }
+    let loaded = Global::load(dir.clone())?;
     let mut reg = registry()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    reg.entry(dir.clone())
-        .or_insert_with(|| Arc::new(std::sync::Mutex::new(Global::load(dir))))
-        .clone()
+    Ok(Arc::clone(reg.entry(dir).or_insert_with(|| {
+        Arc::new(std::sync::Mutex::new(loaded))
+    })))
+}
+
+fn global_for(storage: &Arc<Storage>) -> Option<Arc<std::sync::Mutex<Global>>> {
+    try_global_for(storage).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1535,14 +1582,25 @@ fn day_files(rdir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn scan(g: &mut Global, home: &Path) {
+struct ScannedReceiptBatch {
+    present_names: Vec<String>,
+    mark_started: bool,
+    skipped_old: Vec<(String, u64, Option<String>)>,
+    read_chunks: Vec<(String, u64, String)>,
+}
+
+fn read_receipt_deltas_from_disk(
+    home: &Path,
+    already_started: bool,
+    prev_files: &[(String, u64)],
+) -> Option<ScannedReceiptBatch> {
     let files = day_files(&home.join("receipts"));
     if files.is_empty() {
-        return;
+        return None;
     }
-    if !g.p.started {
-        g.p.started = true;
-        g.dirty = true;
+    let mut working_files = prev_files.to_vec();
+    let mut skipped_old = Vec::new();
+    if !already_started {
         let first = Utc::now().date_naive() - Days::new(FIRST_RUN_DAYS);
         for (name, path) in &files {
             let day = name
@@ -1550,16 +1608,18 @@ fn scan(g: &mut Global, home: &Path) {
                 .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
             if day.is_some_and(|d| d < first) {
                 let size = std::fs::metadata(path).map_or(0, |m| m.len());
-                upsert(&mut g.p.files, name, size, 4096);
-                g.p.tip = super::precedent::last_digest(path).or_else(|| g.p.tip.take());
+                upsert(&mut working_files, name, size, 4096);
+                let tip = super::precedent::last_digest(path);
+                skipped_old.push((name.clone(), size, tip));
             }
         }
     }
+    let mut read_chunks = Vec::new();
     for (name, path) in &files {
         let Ok(size) = std::fs::metadata(path).map(|m| m.len()) else {
             continue;
         };
-        let mut start = lookup(&g.p.files, name).copied().unwrap_or(0);
+        let mut start = lookup(&working_files, name).copied().unwrap_or(0);
         if start > size {
             start = 0;
         }
@@ -1580,7 +1640,35 @@ fn scan(g: &mut Global, home: &Path) {
         if end == 0 {
             continue;
         }
-        for line in String::from_utf8_lossy(buf.get(..end).unwrap_or_default()).lines() {
+        let chunk = String::from_utf8_lossy(buf.get(..end).unwrap_or_default()).into_owned();
+        read_chunks.push((name.clone(), start + usize_to_u64(end), chunk));
+    }
+    let present_names = files.into_iter().map(|(n, _)| n).collect();
+    Some(ScannedReceiptBatch {
+        present_names,
+        mark_started: !already_started,
+        skipped_old,
+        read_chunks,
+    })
+}
+
+fn apply_scanned_receipts(g: &mut Global, batch: ScannedReceiptBatch) {
+    if batch.mark_started && !g.p.started {
+        g.p.started = true;
+        g.dirty = true;
+        for (name, size, tip) in batch.skipped_old {
+            upsert(&mut g.p.files, &name, size, 4096);
+            if tip.is_some() {
+                g.p.tip = tip;
+            }
+        }
+    }
+    for (name, new_offset, chunk) in batch.read_chunks {
+        let cur_offset = lookup(&g.p.files, &name).copied().unwrap_or(0);
+        if new_offset <= cur_offset && cur_offset > 0 {
+            continue;
+        }
+        for line in chunk.lines() {
             if line.trim().is_empty() {
                 continue;
             }
@@ -1615,11 +1703,11 @@ fn scan(g: &mut Global, home: &Path) {
                 }
             }
         }
-        upsert(&mut g.p.files, name, start + usize_to_u64(end), 4096);
+        upsert(&mut g.p.files, &name, new_offset, 4096);
         g.dirty = true;
     }
-    let names: Vec<&String> = files.iter().map(|(n, _)| n).collect();
-    g.p.files.retain(|(n, _)| names.contains(&n));
+    g.p.files
+        .retain(|(n, _)| batch.present_names.iter().any(|p| p == n));
     cap_vec_tail(&mut g.p.pending, MAX_PENDING);
 }
 
@@ -2120,31 +2208,43 @@ fn spawn_background(
                 }
             }
         }
-        let Ok(mut g) = global.lock() else {
-            return;
-        };
-        let wrote: Vec<Value> = outcomes
-            .into_iter()
-            .filter_map(|o| apply(&mut g, o))
-            .collect();
-        if !wrote.is_empty() {
-            let inp = Input {
-                event: "background".into(),
-                host: "reflex".into(),
-                ..Input::default()
+        let (pending_ledger, persist_snap) = {
+            let Ok(mut g) = global.lock() else {
+                return;
             };
-            append_ledger(
-                &mut g,
-                &inp,
-                0,
-                &[],
-                &wrote,
-                started.elapsed().as_millis(),
-                json!({}),
-            );
-            g.persist(true);
+            let wrote: Vec<Value> = outcomes
+                .into_iter()
+                .filter_map(|o| apply(&mut g, o))
+                .collect();
+            let (ledger, snap) = if wrote.is_empty() {
+                (None, None)
+            } else {
+                let inp = Input {
+                    event: "background".into(),
+                    host: "reflex".into(),
+                    ..Input::default()
+                };
+                let l = prepare_ledger_write(
+                    &mut g,
+                    &inp,
+                    0,
+                    &[],
+                    &wrote,
+                    started.elapsed().as_millis(),
+                    json!({}),
+                );
+                let s = g.take_persist_snapshot(true);
+                (Some(l), s)
+            };
+            g.bg_running = false;
+            (ledger, snap)
+        };
+        if let Some(l) = pending_ledger {
+            flush_ledger_write(&l);
         }
-        g.bg_running = false;
+        if let Some(s) = persist_snap {
+            write_persist_snapshot(&s);
+        }
     });
 }
 
@@ -2447,7 +2547,12 @@ fn last_ledger_digest(path: &Path) -> Option<String> {
     v_str(&serde_json::from_str::<Value>(line).ok()?, &["digest"]).map(str::to_string)
 }
 
-fn append_ledger(
+struct PendingLedgerWrite {
+    dir: PathBuf,
+    line: String,
+}
+
+fn prepare_ledger_write(
     g: &mut Global,
     inp: &Input,
     chars: usize,
@@ -2455,14 +2560,7 @@ fn append_ledger(
     wrote: &[Value],
     ms: u128,
     extra: Value,
-) {
-    if std::fs::create_dir_all(&g.dir).is_err() {
-        return;
-    }
-    let path = g.dir.join("ledger.jsonl");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LEDGER_ROTATE_BYTES) {
-        let _ = std::fs::rename(&path, g.dir.join("ledger.jsonl.1"));
-    }
+) -> PendingLedgerWrite {
     let mut row = json!({
         "v": 1,
         "ts": now_rfc3339_secs(),
@@ -2493,16 +2591,26 @@ fn append_ledger(
     if let Some(o) = row.as_object_mut() {
         o.insert("digest".to_string(), json!(digest));
     }
-    let line = format!("{row}\n");
-    if std::fs::OpenOptions::new()
+    g.p.ledger_tip = Some(digest);
+    PendingLedgerWrite {
+        dir: g.dir.clone(),
+        line: format!("{row}\n"),
+    }
+}
+
+fn flush_ledger_write(pending: &PendingLedgerWrite) {
+    if std::fs::create_dir_all(&pending.dir).is_err() {
+        return;
+    }
+    let path = pending.dir.join("ledger.jsonl");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LEDGER_ROTATE_BYTES) {
+        let _ = std::fs::rename(&path, pending.dir.join("ledger.jsonl.1"));
+    }
+    let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .and_then(|mut f| f.write_all(line.as_bytes()))
-        .is_ok()
-    {
-        g.p.ledger_tip = Some(digest);
-    }
+        .and_then(|mut f| f.write_all(pending.line.as_bytes()));
 }
 
 fn parse_since(s: &str) -> Option<i64> {
@@ -2727,7 +2835,7 @@ pub async fn execute_with(
     if inp.action == "ledger" {
         return Ok(ledger_view(storage, &inp));
     }
-    let global = global_for(storage);
+    let global = try_global_for(storage)?;
     if inp.action == "status" {
         let g = global.lock().map_err(|e| e.to_string())?;
         return Ok(status_view(&g, home));
@@ -2738,9 +2846,11 @@ pub async fn execute_with(
     {
         c.session = Some(inp.session.clone());
     }
-    let jobs = {
+    let (dup_ledger, scan_inputs) = {
         let mut g = global.lock().map_err(|e| e.to_string())?;
-        if !inp.session.is_empty() {
+        if inp.session.is_empty() {
+            (None, Some((g.p.started, g.p.files.clone())))
+        } else {
             let now = Utc::now().timestamp();
             let s = g.session(&inp.session);
             let key = if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
@@ -2776,7 +2886,7 @@ pub async fn execute_with(
             if (!inp.call.is_empty() || once_per_turn)
                 && s.seen_before(key, !inp.call.is_empty(), now)
             {
-                append_ledger(
+                let dup = prepare_ledger_write(
                     &mut g,
                     &inp,
                     0,
@@ -2785,35 +2895,49 @@ pub async fn execute_with(
                     started.elapsed().as_millis(),
                     json!({"duplicate": true}),
                 );
-                return Ok(json!({}));
-            }
-            match inp.event.as_str() {
-                "UserPromptSubmit" => {
-                    let prompt_hash = sha256_prefix(&inp.prompt, 12);
-                    s.start_turn_for_prompt(now, &prompt_hash);
-                }
-                "SessionStart" if matches!(inp.source.as_str(), "clear" | "compact") => {
-                    s.forget_all();
-                }
-                "SubagentStart" | "SubagentStop" if !inp.agent.is_empty() => {
-                    s.contexts.remove(&inp.agent);
-                }
-                "PreToolUse" if !inp.call.is_empty() => {
-                    let manifest = s.context(&inp.agent).ids();
-                    s.snapshots.push_back(Snapshot {
-                        call: inp.call.clone(),
-                        agent: inp.agent.clone(),
-                        command: (!inp.command.is_empty()).then(|| command_hash(&inp.command)),
-                        manifest,
-                    });
-                    while s.snapshots.len() > SNAPSHOT_KEEP {
-                        s.snapshots.pop_front();
+                (Some(dup), None)
+            } else {
+                match inp.event.as_str() {
+                    "UserPromptSubmit" => {
+                        let prompt_hash = sha256_prefix(&inp.prompt, 12);
+                        s.start_turn_for_prompt(now, &prompt_hash);
                     }
+                    "SessionStart" if matches!(inp.source.as_str(), "clear" | "compact") => {
+                        s.forget_all();
+                    }
+                    "SubagentStart" | "SubagentStop" if !inp.agent.is_empty() => {
+                        s.contexts.remove(&inp.agent);
+                    }
+                    "PreToolUse" if !inp.call.is_empty() => {
+                        let manifest = s.context(&inp.agent).ids();
+                        s.snapshots.push_back(Snapshot {
+                            call: inp.call.clone(),
+                            agent: inp.agent.clone(),
+                            command: (!inp.command.is_empty()).then(|| command_hash(&inp.command)),
+                            manifest,
+                        });
+                        while s.snapshots.len() > SNAPSHOT_KEEP {
+                            s.snapshots.pop_front();
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                (None, Some((g.p.started, g.p.files.clone())))
             }
         }
-        scan(&mut g, home);
+    };
+    if let Some(dup) = dup_ledger {
+        flush_ledger_write(&dup);
+        return Ok(json!({}));
+    }
+    let scanned_receipts = scan_inputs.and_then(|(already_started, files)| {
+        read_receipt_deltas_from_disk(home, already_started, &files)
+    });
+    let jobs = {
+        let mut g = global.lock().map_err(|e| e.to_string())?;
+        if let Some(batch) = scanned_receipts {
+            apply_scanned_receipts(&mut g, batch);
+        }
         take_jobs(&mut g, &inp.session)
     };
     let (urgent, background): (Vec<Job>, Vec<Job>) = jobs
@@ -2849,7 +2973,8 @@ pub async fn execute_with(
     } else {
         crate::strata_memory::ghostlink::reflex_line(storage.as_ref(), &inp.event)
     };
-    let (text, decision, overdue) = {
+    let probes = enforce::precompute_external_probes(&inp);
+    let (text, decision, overdue, pending_ledger, persist_snap, hb) = {
         let mut g = global.lock().map_err(|e| e.to_string())?;
         let mut wrote: Vec<Value> = outcomes
             .into_iter()
@@ -2861,7 +2986,7 @@ pub async fn execute_with(
         let lead_extra = if inp.session.is_empty() {
             Vec::new()
         } else {
-            enforce::observe(&mut g, &inp, storage)
+            enforce::observe(&mut g, &inp, storage, &probes)
         };
         let lead: Vec<String> = ghost
             .into_iter()
@@ -2874,7 +2999,7 @@ pub async fn execute_with(
         let decision = if inp.session.is_empty() {
             enforce::HostDecision::default()
         } else {
-            enforce::decide(&mut g, &inp, storage, &text)
+            enforce::decide(&mut g, &inp, storage, &text, &probes)
         };
         let overdue = decision.overdue_item.clone();
         let extra = if inp.session.is_empty() {
@@ -2897,7 +3022,7 @@ pub async fn execute_with(
             }
             extra
         };
-        append_ledger(
+        let pending_ledger = prepare_ledger_write(
             &mut g,
             &inp,
             text.len(),
@@ -2923,25 +3048,43 @@ pub async fn execute_with(
                     | "PostToolBatch"
             );
         g.dirty = g.dirty || !wrote.is_empty() || overdue.is_some();
-        g.persist(force || overdue.is_some());
-        g.heartbeat();
-        (text, decision, overdue)
+        let persist_snap = g.take_persist_snapshot(force || overdue.is_some());
+        let hb = g.take_heartbeat();
+        (text, decision, overdue, pending_ledger, persist_snap, hb)
     };
+    flush_ledger_write(&pending_ledger);
+    if let Some(snap) = persist_snap {
+        write_persist_snapshot(&snap);
+    }
+    if let Some((dir, now)) = hb {
+        write_heartbeat_disk(&dir, now);
+    }
     if let Some(item) = overdue {
         match ingest(&ctx, item).await {
             Ok(id) => {
-                if let Ok(mut g) = global.lock() {
-                    append_ledger(
-                        &mut g,
-                        &inp,
-                        0,
-                        &[],
-                        &[json!({"kind": "overdue", "memory": id, "new": true})],
-                        started.elapsed().as_millis(),
-                        json!({"overdue": true}),
-                    );
-                    g.dirty = true;
-                    g.persist(true);
+                let (ov_ledger, ov_snap) = {
+                    if let Ok(mut g) = global.lock() {
+                        let l = prepare_ledger_write(
+                            &mut g,
+                            &inp,
+                            0,
+                            &[],
+                            &[json!({"kind": "overdue", "memory": id, "new": true})],
+                            started.elapsed().as_millis(),
+                            json!({"overdue": true}),
+                        );
+                        g.dirty = true;
+                        let s = g.take_persist_snapshot(true);
+                        (Some(l), s)
+                    } else {
+                        (None, None)
+                    }
+                };
+                if let Some(l) = ov_ledger {
+                    flush_ledger_write(&l);
+                }
+                if let Some(s) = ov_snap {
+                    write_persist_snapshot(&s);
                 }
             }
             Err(e) => {

@@ -33,7 +33,11 @@ fn v9_phenomenology_protention_withdrawal_grip_and_affordances_enforce_boundarie
     // FP-59: `pytest -q` / `cargo test -q` dot output `"......."` and multi-crate output with
     // one binary/doctest printing `0 passed; 0 failed` alongside 240 passing tests must NEVER rupture!
     let quiet_dots = env.evaluate(0, 24, b"........................", 1);
-    assert!(!quiet_dots.ruptured, "quiet dot output ruptured: {}", quiet_dots.reason);
+    assert!(
+        !quiet_dots.ruptured,
+        "quiet dot output ruptured: {}",
+        quiet_dots.reason
+    );
     let mixed_workspace = env.evaluate(
         0,
         240,
@@ -80,8 +84,14 @@ fn v9_phenomenology_protention_withdrawal_grip_and_affordances_enforce_boundarie
 fn v10_cybernetics_bernstein_dof_and_ashby_ultrastable_regulate_deterministically() {
     let mut gov = BernsteinDofGovernor::new(3);
     assert_eq!(gov.state_for("mod_a").phase, DofPhase::Frozen);
-    assert_eq!(gov.state_for("mod_a").max_files_allowed, FROZEN_MAX_FILES_ALLOWED);
-    assert!(gov.permits_file_count("mod_a", 4), "paired .h/.cpp + test <= 4 files permitted");
+    assert_eq!(
+        gov.state_for("mod_a").max_files_allowed,
+        FROZEN_MAX_FILES_ALLOWED
+    );
+    assert!(
+        gov.permits_file_count("mod_a", 4),
+        "paired .h/.cpp + test <= 4 files permitted"
+    );
     gov.record_outcome("mod_a", true);
     gov.record_outcome("mod_a", true);
     let released = gov.record_outcome("mod_a", true);

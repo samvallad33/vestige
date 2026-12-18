@@ -224,8 +224,7 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                     } else {
                         (0, 0)
                     };
-                    let sight_tie =
-                        s_score.sum_at_u64(bridge_boost, cands[ci]) >> 6;
+                    let sight_tie = s_score.sum_at_u64(bridge_boost, cands[ci]) >> 6;
                     let gain = p_val
                         .saturating_add(inst_gain)
                         .saturating_add(ep_gain)
@@ -353,8 +352,7 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                         secondary =
                             secondary.saturating_add(((quot[r] as u128 * cr as u128) >> 16) as u64);
                     }
-                    let sight_tie =
-                        s_score.sum_at_u64(bridge_boost, cands[ci]) >> 7;
+                    let sight_tie = s_score.sum_at_u64(bridge_boost, cands[ci]) >> 7;
                     let total = ((primary * 13) / 20)
                         .saturating_add((secondary * 7) / 20)
                         .saturating_add(sight_tie >> 2);

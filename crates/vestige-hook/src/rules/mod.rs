@@ -319,9 +319,8 @@ impl RuleEngine {
 
             let rule_guard = if predicate_is_non_vacuous(&rule.predicate) {
                 let surf_var = bdd.var(rule.surface.bdd_var_index());
-                let rule_var = bdd.var(
-                    u16::try_from(rule_idx.saturating_add(8)).unwrap_or(u16::MAX),
-                );
+                let rule_var =
+                    bdd.var(u16::try_from(rule_idx.saturating_add(8)).unwrap_or(u16::MAX));
                 bdd.and(surf_var, rule_var)
             } else {
                 robdd::FALSE_BDD
@@ -938,10 +937,7 @@ fn unwrap_leading_command_wrappers(words: &[QuotedWord]) -> &[QuotedWord] {
                     idx += 1;
                     break;
                 }
-                idx += if matches!(
-                    arg.text.as_str(),
-                    "-k" | "-s" | "--kill-after" | "--signal"
-                ) {
+                idx += if matches!(arg.text.as_str(), "-k" | "-s" | "--kill-after" | "--signal") {
                     2
                 } else {
                     1

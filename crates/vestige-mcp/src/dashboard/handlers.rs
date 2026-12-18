@@ -1254,10 +1254,11 @@ pub async fn health_check(State(state): State<AppState>) -> Result<Json<Value>, 
     let (status, strata_verified, integrity_error) =
         if crate::strata_memory::is_strata_backend(state.storage.as_ref()) {
             let storage = Arc::clone(&state.storage);
-            let check =
-                tokio::task::spawn_blocking(move || crate::strata_memory::verify_log(storage.as_ref()))
-                    .await
-                    .map_err(|err| ApiError::internal(&err))?;
+            let check = tokio::task::spawn_blocking(move || {
+                crate::strata_memory::verify_log(storage.as_ref())
+            })
+            .await
+            .map_err(|err| ApiError::internal(&err))?;
             match check {
                 Ok(_) => ("healthy", Some(true), Value::Null),
                 Err(err) => {
@@ -3006,7 +3007,7 @@ fn collect_retired_or_closed_ids(
 ) -> HashSet<String> {
     let mut retired = storage.superseded_node_ids().unwrap_or_default();
     for edge in connections {
-        if matches!(edge.link_type.as_str(), "supersedes" | "corrects") {
+        if edge.link_type == "supersedes" {
             retired.insert(edge.target_id.clone());
         } else if edge.link_type == "closed_by" || edge.link_type.starts_with("closed_by_") {
             retired.insert(edge.source_id.clone());
@@ -3037,10 +3038,7 @@ fn is_node_live_for_conflict(
 }
 
 fn recorded_tension_pairs(state: &AppState, limit: usize) -> Result<Json<Value>, ApiError> {
-    let all_connections = state
-        .storage
-        .get_all_connections()
-        .map_err(storage_error)?;
+    let all_connections = state.storage.get_all_connections().map_err(storage_error)?;
     let retired_or_closed = collect_retired_or_closed_ids(state.storage.as_ref(), &all_connections);
     let now = Utc::now();
     let mut recorded: Vec<_> = all_connections
@@ -3640,14 +3638,19 @@ fn parse_session_entry(session_id: &str, entry: &Value) -> Option<(i64, Value)> 
             normalize_epoch_ms,
         );
 
-    Some((
-        last_active_ms,
+    Some((last_active_ms, {
+        let runtime = entry
+            .get("runtime")
+            .or_else(|| entry.get("host"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
         serde_json::json!({
             "sessionId": sid,
+            "runtime": runtime,
             "injectedMemoryIds": injected,
             "lastActiveMs": last_active_ms,
-        }),
-    ))
+        })
+    }))
 }
 
 fn read_active_reflex_sessions(data_dir: &FsPath) -> Vec<Value> {
@@ -3954,13 +3957,9 @@ fn is_non_stop_pseudo_rule(rule: &str) -> bool {
 
 fn classify_decision_token(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_uppercase().as_str() {
-        "STOP" | "STOPPED" | "BLOCK" | "BLOCKED" | "DENY" | "DENIED" | "QUARANTINE" => {
-            Some("stop")
-        }
+        "STOP" | "STOPPED" | "BLOCK" | "BLOCKED" | "DENY" | "DENIED" | "QUARANTINE" => Some("stop"),
         "ALLOW" | "ALLOWED" | "PASS" | "PASSED" | "OK" => Some("allow"),
-        "RECALLED" | "SAVED" | "RECORDED" | "COMMITTED" | "SUPPRESSED" | "MEMORY" => {
-            Some("memory")
-        }
+        "RECALLED" | "SAVED" | "RECORDED" | "COMMITTED" | "SUPPRESSED" | "MEMORY" => Some("memory"),
         _ => None,
     }
 }
@@ -4539,13 +4538,14 @@ pub async fn get_observatory_why(
     }
 
     // Case B: `memory_id`, `(uid_lo, uid_hi)`, `RECALLED`/`SAVED` decision, or `file` filter.
-    let focus_kind = if mem_param.is_some() || uid_pair.is_some() || decision_class == Some("memory") {
-        "memory"
-    } else if file_param.is_some() {
-        "file"
-    } else {
-        "memory"
-    };
+    let focus_kind =
+        if mem_param.is_some() || uid_pair.is_some() || decision_class == Some("memory") {
+            "memory"
+        } else if file_param.is_some() {
+            "file"
+        } else {
+            "memory"
+        };
 
     let Some(anchor) = resolve_why_anchor_node(
         state.storage.as_ref(),
@@ -4559,7 +4559,10 @@ pub async fn get_observatory_why(
         let (unanchored_dec, unanchored_detail) = if decision_class == Some("memory") {
             ("RECORDED", "Hydrated from Strata causal memory store")
         } else {
-            ("UNANCHORED", "No matching Strata memory found for requested handle")
+            (
+                "UNANCHORED",
+                "No matching Strata memory found for requested handle",
+            )
         };
         return Ok(Json(serde_json::json!({
             "focusKind": focus_kind,

@@ -82,8 +82,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     .iter()
                     .filter(|&&sid| plan.terms.iter().any(|qt| qt.id == sid))
                     .count();
-                if !sr_entry.condition_words.is_empty()
-                    && !cond_rule_turns.contains(&sr_entry.turn)
+                if !sr_entry.condition_words.is_empty() && !cond_rule_turns.contains(&sr_entry.turn)
                 {
                     continue;
                 }
@@ -195,7 +194,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     };
     if eff_it.is_event_sequence {
         // Wave 3.3: Causal Multi-Resolution Haar Wavelet Innovation Energy + VisuShrink onset boost.
-        crate::retrieval::graph::haar_onset_q16::apply_stage04_haar_onset_q16(crate::retrieval::rank::context::Q16ScoresMut(&mut s_score));
+        crate::retrieval::graph::haar_onset_q16::apply_stage04_haar_onset_q16(
+            crate::retrieval::rank::context::Q16ScoresMut(&mut s_score),
+        );
         let _ = raise_floor(&mut s_score, lexical_smax, 0.42, |si| {
             ix.session_turns[si]
                 .iter()
@@ -1178,7 +1179,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             }
                             if vword.starts_with(pref) && vword.len().abs_diff(w.len()) <= 4 {
                                 push_nbr(vword.as_str(), 84);
-                            } else if wb.len() >= 8 && crate::wordnet::senses(w).is_empty() && vword.len() == wb.len() {
+                            } else if wb.len() >= 8
+                                && crate::wordnet::senses(w).is_empty()
+                                && vword.len() == wb.len()
+                            {
                                 let diffs = wb
                                     .iter()
                                     .zip(vword.as_bytes())

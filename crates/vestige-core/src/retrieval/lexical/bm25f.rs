@@ -515,9 +515,8 @@ pub(in crate::retrieval) fn rule_condition_word_matches(cw: &str, qw: &str) -> b
         if short.len() < 5 {
             return false;
         }
-        long.strip_prefix(short).is_some_and(|rest| {
-            in_closed_set_1(rest)
-        })
+        long.strip_prefix(short)
+            .is_some_and(|rest| in_closed_set_1(rest))
     }
     let morph_eq = |a: &str, b: &str| {
         if a == b || derives(a, b) || damerau_levenshtein_le_1(a, b) {
@@ -540,7 +539,9 @@ pub(in crate::retrieval) fn rule_condition_word_matches(cw: &str, qw: &str) -> b
         static COND_PAIR_CACHE: std::cell::RefCell<DetHashMap<(String, String), bool>> =
             std::cell::RefCell::new(DetHashMap::default());
     }
-    if crate::wordnet::is_computing_lexicon_term(qw) || crate::wordnet::is_computing_lexicon_term(cw) {
+    if crate::wordnet::is_computing_lexicon_term(qw)
+        || crate::wordnet::is_computing_lexicon_term(cw)
+    {
         return false;
     }
     let key = (cw.to_string(), qw.to_string());

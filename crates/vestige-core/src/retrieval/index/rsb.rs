@@ -255,7 +255,10 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
         let ts_cur = session_ts[s_cur];
         // Search backward for the closest preceding user initiative turn inside the 9h capture window (or same episode).
         for back_s in (0..s_cur).rev() {
-            if !scopes_compatible(&turns[ti].scope, sess_scope_of(session_turns, back_s, turns)) {
+            if !scopes_compatible(
+                &turns[ti].scope,
+                sess_scope_of(session_turns, back_s, turns),
+            ) {
                 continue;
             }
             let ts_prev = session_ts[back_s];

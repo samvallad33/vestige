@@ -287,12 +287,7 @@ fn theil_concentration_separates_spike_from_uniform() {
 #[test]
 fn page_cusum_pinpoints_exact_onset_after_background() {
     // Background negative LLR at 0, 1; onset eruption at index 2; continuation at 3.
-    let llr = vec![
-        -(Q16_ONE_I64),
-        -(Q16_ONE_I64),
-        Q16_ONE_I64,
-        Q16_ONE_I64 / 2,
-    ];
+    let llr = vec![-(Q16_ONE_I64), -(Q16_ONE_I64), Q16_ONE_I64, Q16_ONE_I64 / 2];
     assert_eq!(page_cusum_onset_mle_q16(&llr), Some(2));
 }
 

@@ -110,7 +110,10 @@ pub fn contains_token_bounded_handle(text: &str, handle: &str) -> bool {
     let bytes = text.as_bytes();
     for (start, matched) in text.match_indices(handle) {
         let end = start + matched.len();
-        let left_ok = start == 0 || bytes.get(start - 1).is_none_or(|&b| !is_handle_token_byte(b));
+        let left_ok = start == 0
+            || bytes
+                .get(start - 1)
+                .is_none_or(|&b| !is_handle_token_byte(b));
         let right_ok =
             end == bytes.len() || bytes.get(end).is_none_or(|&b| !is_handle_token_byte(b));
         if left_ok && right_ok {

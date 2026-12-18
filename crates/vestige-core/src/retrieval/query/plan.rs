@@ -1164,10 +1164,12 @@ pub(crate) fn find_unique_typo_fallback(vocab_names: &[String], w: &str) -> Opti
         if !cb.iter().all(|b| b.is_ascii_lowercase()) {
             continue;
         }
-        let is_adj_swap = allow_edit1 && cb.len() == wb.len()
+        let is_adj_swap = allow_edit1
+            && cb.len() == wb.len()
             && damerau_lev_1(wb, cb)
             && wb.iter().zip(cb).filter(|(x, y)| x != y).count() == 2;
-        let is_bounded_typo = allow_edit1 && wb.len() >= 8 && cb.len() >= 8 && damerau_lev_1(wb, cb);
+        let is_bounded_typo =
+            allow_edit1 && wb.len() >= 8 && cb.len() >= 8 && damerau_lev_1(wb, cb);
         if is_adj_swap || is_bounded_typo {
             let cst = stem(cand);
             if let Some((_, ref prev_st)) = found {

@@ -248,7 +248,10 @@ pub fn fetch_manifest() -> Result<Vec<u8>, String> {
     // 3. Backticked compound Rust type `Box<[u8; 32]>` promoted into executable code MUST block even with extra spacing.
     let new_boxed_digest = "pub struct KeyWrap { inner: Box< [u8; 32] > }";
     let type_violation = dw
-        .check_counterfactual_violation(Some("pub struct KeyWrap { inner: [u8; 32] }"), new_boxed_digest)
+        .check_counterfactual_violation(
+            Some("pub struct KeyWrap { inner: [u8; 32] }"),
+            new_boxed_digest,
+        )
         .expect("reintroducing rejected Box<[u8; 32]> type must block");
     assert_eq!(type_violation.0, "Box<[u8; 32]>");
 }
@@ -274,11 +277,7 @@ pub fn verify_seal(payload: &[u8]) -> bool {
 }
 "##;
     std::fs::write(root.join("seal.rs"), rs_initial).expect("write seal.rs");
-    let rs_anchor = capture_anchor(
-        "node-rs",
-        root,
-        &AnchorDraft::parse("seal.rs#verify_seal"),
-    );
+    let rs_anchor = capture_anchor("node-rs", root, &AnchorDraft::parse("seal.rs#verify_seal"));
     assert_eq!(
         rs_anchor.start_line,
         Some(10),
@@ -291,9 +290,8 @@ pub fn verify_seal(payload: &[u8]) -> bool {
     );
 
     // Relocate `verify_seal` down by inserting preamble functions above it.
-    let rs_moved = format!(
-        "// Added preamble\npub fn helper_a() -> u32 {{\n    42\n}}\n\n{rs_initial}"
-    );
+    let rs_moved =
+        format!("// Added preamble\npub fn helper_a() -> u32 {{\n    42\n}}\n\n{rs_initial}");
     std::fs::write(root.join("seal.rs"), rs_moved).expect("rewrite seal.rs");
     let rs_verdict = verify_anchor(&rs_anchor, root);
     assert_eq!(rs_verdict.status, AnchorStatus::Moved);

@@ -107,8 +107,7 @@ fn resolve_quarantine_target_scope(store: &StrataStore, summary: &str) -> String
         if !node.is_live() {
             continue;
         }
-        if node.content.ends_with(summary)
-            && node.tags.iter().any(|t| t == "provenance:quarantine")
+        if node.content.ends_with(summary) && node.tags.iter().any(|t| t == "provenance:quarantine")
         {
             if let Some(tagged_scope) = node
                 .tags
