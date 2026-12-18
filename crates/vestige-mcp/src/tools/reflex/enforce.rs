@@ -1270,21 +1270,62 @@ fn count_executed_tests_from_output(stdout: &str, stderr: &str) -> usize {
     total
 }
 
+fn cmd_heads_match_runner(cmd: &str, prefixes: &[&str]) -> bool {
+    let parsed = super::shell_ast::analyze_shell(cmd);
+    if parsed.simple_commands.is_empty() {
+        return false;
+    }
+    parsed.simple_commands.iter().any(|sc| {
+        let Some(exe_raw) = sc.words.first() else {
+            return false;
+        };
+        let exe = exe_raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(exe_raw.as_str())
+            .trim_end_matches(".exe")
+            .to_ascii_lowercase();
+        if matches!(
+            exe.as_str(),
+            "echo" | "printf" | "write-output" | "write-host"
+        ) {
+            return false;
+        }
+        let sub = sc.words.get(1).map_or_default(|s| s.to_ascii_lowercase());
+        let sub2 = sc.words.get(2).map_or_default(|s| s.to_ascii_lowercase());
+        prefixes.iter().any(|p| {
+            let mut parts = p.split_whitespace();
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(p_exe), Some(p_sub), Some(p_sub2)) => {
+                    exe == p_exe && sub == p_sub && sub2 == p_sub2
+                }
+                (Some(p_exe), Some(p_sub), None) => {
+                    exe == p_exe
+                        && (sub == p_sub
+                            || (p_exe == "cargo" && sub.starts_with('+') && sub2 == p_sub))
+                }
+                (Some(p_exe), None, None) => exe == p_exe,
+                _ => false,
+            }
+        })
+    })
+}
+
 fn is_build_or_test_verification_cmd(cmd: &str) -> bool {
-    let low = cmd.to_ascii_lowercase();
     is_test_execution_command(cmd)
-        || [
-            "cargo check",
-            "cargo clippy",
-            "cargo build",
-            "npm run build",
-            "pnpm build",
-            "go test",
-            "go build",
-            "tsc",
-        ]
-        .iter()
-        .any(|p| low.contains(p))
+        || cmd_heads_match_runner(
+            cmd,
+            &[
+                "cargo check",
+                "cargo clippy",
+                "cargo build",
+                "npm run build",
+                "pnpm build",
+                "go test",
+                "go build",
+                "tsc",
+            ],
+        )
 }
 
 fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
@@ -1934,13 +1975,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             }
         }
         let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
-        let active_scope = inp
-            .tool_input
-            .get("scope")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("user");
+        let active_scope = "user";
         let (
             has_open_danger,
             open_failure_count,
@@ -3617,17 +3652,18 @@ fn is_test_execution_command(cmd: &str) -> bool {
     ![" --help", " -h", " --list", " --no-run", " --version"]
         .iter()
         .any(|f| lower.contains(f))
-        && [
-            "cargo test",
-            "cargo nextest",
-            "pytest",
-            "node --test",
-            "vitest",
-            "jest",
-            "go test",
-        ]
-        .iter()
-        .any(|r| lower.contains(r))
+        && cmd_heads_match_runner(
+            cmd,
+            &[
+                "cargo test",
+                "cargo nextest",
+                "pytest",
+                "vitest",
+                "jest",
+                "go test",
+            ],
+        )
+        || (cmd_heads_match_runner(cmd, &["node"]) && lower.contains("--test"))
 }
 
 pub(super) fn isolate_unexpected_efference_diff(

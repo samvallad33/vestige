@@ -202,14 +202,15 @@ fn is_prose_fence_lang(lang: &str) -> bool {
 
 pub fn extract_prose_segments(input: &str, keep_prose_fences: bool) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut fence: Option<(char, usize, bool)> = None;
+    let mut fence: Option<(char, usize, bool, String)> = None;
     for raw_line in input.split_inclusive('\n') {
         let trimmed = raw_line.trim_start();
-        if let Some((fc, fl, skip_body)) = fence {
+        if let Some((fc, fl, skip_body, ref mut raw_buf)) = fence {
             if is_fence_close(trimmed, fc, fl) {
                 fence = None;
                 out.push('\n');
             } else if skip_body {
+                raw_buf.push_str(raw_line);
                 for _ in 0..raw_line.len().min(4) {
                     out.push(' ');
                 }
@@ -220,9 +221,24 @@ pub fn extract_prose_segments(input: &str, keep_prose_fences: bool) -> String {
                 strip_inline_code_and_links_line(raw_line, &mut out);
             }
         } else if let Some((fc, fl, info)) = parse_fence_open(trimmed) {
-            fence = Some((fc, fl, !(keep_prose_fences && is_prose_fence_lang(info))));
+            fence = Some((
+                fc,
+                fl,
+                !(keep_prose_fences && is_prose_fence_lang(info)),
+                String::new(),
+            ));
             out.push('\n');
         } else {
+            strip_inline_code_and_links_line(raw_line, &mut out);
+        }
+    }
+    // Fail closed for unclosed code fences on `keep_prose_fences` (PublicCopy) scans
+    // so an attacker cannot hide forbidden drafts behind a dangling ``` line!
+    if keep_prose_fences
+        && let Some((_, _, true, raw_buf)) = fence
+        && !raw_buf.is_empty()
+    {
+        for raw_line in raw_buf.split_inclusive('\n') {
             strip_inline_code_and_links_line(raw_line, &mut out);
         }
     }

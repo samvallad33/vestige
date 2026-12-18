@@ -3144,7 +3144,8 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                     now_ms: Utc::now().timestamp_millis().max(0).cast_unsigned(),
                     is_mutation: is_mut,
                 };
-                if let Err(code) = passport.verify_in_cwd(
+                if let Err(code) = passport.verify_with_revocation(
+                    &data_dir,
                     &secret,
                     &cap_ctx,
                     req.cwd.as_deref().map(Path::new),

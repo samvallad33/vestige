@@ -192,6 +192,24 @@ pub fn revoke_passport(data_dir: &Path, passport_id: &str) -> Result<bool, Strin
     Ok(newly_inserted)
 }
 
+/// Fail-closed check: returns `true` when `passport_id` is revoked OR when an existing
+/// `revoked-passports.json` ledger is corrupt/unreadable (preventing silent resurrection).
+fn is_revoked_or_corrupt_unlocked(data_dir: &Path, passport_id: &str) -> bool {
+    let ledger = revocation_ledger_path(data_dir);
+    if ledger.exists() {
+        let Ok(raw) = fs::read_to_string(&ledger) else {
+            return true;
+        };
+        let Ok(parsed) = serde_json::from_str::<BTreeSet<String>>(&raw) else {
+            return true;
+        };
+        if parsed.contains(passport_id) {
+            return true;
+        }
+    }
+    read_revoked_set_unlocked(data_dir).contains(passport_id)
+}
+
 /// Checks the live revocation ledger under shared file lock so concurrent revocations linearize cleanly.
 pub fn is_passport_revoked(data_dir: &Path, passport_id: &str) -> bool {
     let trimmed = passport_id.trim();
@@ -203,11 +221,11 @@ pub fn is_passport_revoked(data_dir: &Path, passport_id: &str) -> bool {
         && let Ok(lock_file) = OpenOptions::new().read(true).open(&lock_path)
     {
         let _ = lock_file.lock_shared();
-        let res = read_revoked_set_unlocked(data_dir).contains(trimmed);
+        let res = is_revoked_or_corrupt_unlocked(data_dir, trimmed);
         let _ = lock_file.unlock();
         return res;
     }
-    read_revoked_set_unlocked(data_dir).contains(trimmed)
+    is_revoked_or_corrupt_unlocked(data_dir, trimmed)
 }
 
 fn tool_leaf_lower(raw: &str) -> String {

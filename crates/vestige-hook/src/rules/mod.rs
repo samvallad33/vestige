@@ -769,6 +769,12 @@ impl RuleEngine {
 /// Anchors `ForbidPathPrefix` strictly to the repo-relative root (or canonical absolute root if
 /// `path_fragment` is absolute), so `"build"` matches `"build/Form.tsx"` and symlink escapes into
 /// `"build/..."`, while NEVER false-blocking mid-path `"src/components/build/Form.tsx"`.
+fn strip_win_verbatim_prefix(s: &str) -> &str {
+    s.strip_prefix("//?/unc/")
+        .or_else(|| s.strip_prefix("//?/"))
+        .unwrap_or(s)
+}
+
 fn path_matches_anchored_prefix(fp: &str, path_fragment: &str, cwd: Option<&Path>) -> bool {
     let raw_frag = path_fragment.trim().replace('\\', "/");
     let frag_clean = raw_frag
@@ -779,20 +785,23 @@ fn path_matches_anchored_prefix(fp: &str, path_fragment: &str, cwd: Option<&Path
         return false;
     }
 
-    let norm_fp = lexical_normalize_path(fp, cwd).to_ascii_lowercase();
+    let norm_fp_raw = lexical_normalize_path(fp, cwd).to_ascii_lowercase();
+    let norm_fp = strip_win_verbatim_prefix(&norm_fp_raw);
     let frag_is_abs = raw_frag.starts_with('/') || has_drive_prefix(&raw_frag);
     if frag_is_abs {
-        let norm_frag = lexical_normalize_path(&raw_frag, cwd)
+        let norm_frag_raw = lexical_normalize_path(&raw_frag, cwd)
             .trim_end_matches('/')
             .to_ascii_lowercase();
+        let norm_frag = strip_win_verbatim_prefix(&norm_frag_raw);
         return !norm_frag.is_empty()
             && (norm_fp == norm_frag || norm_fp.starts_with(&format!("{norm_frag}/")));
     }
 
     let repo_rel = if let Some(base) = cwd {
-        let norm_base = lexical_normalize_path(&base.to_string_lossy(), None)
+        let norm_base_raw = lexical_normalize_path(&base.to_string_lossy(), None)
             .trim_end_matches('/')
             .to_ascii_lowercase();
+        let norm_base = strip_win_verbatim_prefix(&norm_base_raw);
         if let Some(stripped) = norm_fp.strip_prefix(&format!("{norm_base}/")) {
             stripped.to_string()
         } else if norm_fp == norm_base {
@@ -801,10 +810,13 @@ fn path_matches_anchored_prefix(fp: &str, path_fragment: &str, cwd: Option<&Path
             return false;
         }
     } else {
-        lexical_normalize_path(fp, None)
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .to_ascii_lowercase()
+        strip_win_verbatim_prefix(
+            &lexical_normalize_path(fp, None)
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_ascii_lowercase(),
+        )
+        .to_string()
     };
 
     repo_rel == frag_clean || repo_rel.starts_with(&format!("{frag_clean}/"))
@@ -973,6 +985,13 @@ fn expand_all_command_segments(cmd: &str) -> Vec<Vec<QuotedWord>> {
     out
 }
 
+fn is_prose_operand_flag(prev: Option<&str>) -> bool {
+    matches!(
+        prev,
+        Some("-m" | "--message" | "--body" | "--title" | "--notes" | "-F" | "--body-file")
+    )
+}
+
 fn matches_exact_command_segment(cmd: &str, forbidden_tokens: &[String]) -> bool {
     let expected: Vec<String> = forbidden_tokens
         .iter()
@@ -993,14 +1012,22 @@ fn matches_exact_command_segment(cmd: &str, forbidden_tokens: &[String]) -> bool
             if i == 0 {
                 exe_base_lower(&w.text) == exe_base_lower(exp)
             } else {
-                !w.quoted && w.text.to_ascii_lowercase() == *exp
+                let prev = i
+                    .checked_sub(1)
+                    .and_then(|p| words.get(p))
+                    .map(|pw| pw.text.as_str());
+                if w.quoted && is_prose_operand_flag(prev) {
+                    return false;
+                }
+                w.text.to_ascii_lowercase() == *exp
             }
         })
     })
 }
 
-/// Evaluates `ForbidCommandPattern` strictly against parsed AST command heads and unquoted
-/// command/flag tokens — never matching quoted commit messages or `echo "..."` string literals!
+/// Evaluates `ForbidCommandPattern` strictly against parsed AST command heads and
+/// command/flag tokens — skipping quoted prose operand values (`git commit -m "..."`,
+/// `echo "..."`) while catching quoted bypasses (`git "push" "--force"`!).
 fn matches_ast_command_pattern(cmd: &str, forbidden_tokens: &[String]) -> bool {
     let expected: Vec<String> = forbidden_tokens
         .iter()
@@ -1019,12 +1046,22 @@ fn matches_ast_command_pattern(cmd: &str, forbidden_tokens: &[String]) -> bool {
         if exe_base_lower(&actual_head.text) != exp_head_base {
             return false;
         }
+        if matches!(exp_head_base.as_str(), "echo" | "printf") {
+            return false;
+        }
         let mut cursor = 1usize;
         for req_tok in expected.iter().skip(1) {
             let mut found = false;
             while let Some(w) = words.get(cursor) {
+                let prev = cursor
+                    .checked_sub(1)
+                    .and_then(|p| words.get(p))
+                    .map(|pw| pw.text.as_str());
                 cursor += 1;
-                if !w.quoted && w.text.to_ascii_lowercase() == *req_tok {
+                if w.quoted && is_prose_operand_flag(prev) {
+                    continue;
+                }
+                if w.text.to_ascii_lowercase() == *req_tok {
                     found = true;
                     break;
                 }
@@ -1308,9 +1345,10 @@ fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
                 return Some(verb.clone());
             }
             let tail_matches = v_words.iter().skip(1).enumerate().all(|(offset, &target)| {
-                words
-                    .get(offset + 1)
-                    .is_some_and(|w| !w.quoted && exe_base_lower(&w.text) == target)
+                let prev = words.get(offset).map(|pw| pw.text.as_str());
+                words.get(offset + 1).is_some_and(|w| {
+                    !(w.quoted && is_prose_operand_flag(prev)) && exe_base_lower(&w.text) == target
+                })
             });
             if tail_matches {
                 return Some(verb.clone());

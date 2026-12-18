@@ -1598,7 +1598,7 @@ pub fn verify_subagent_tool_ext(
         child_agent
     };
     passport
-        .verify_in_cwd(&secret, &ctx, cwd, extra_paths)
+        .verify_with_revocation(storage.data_dir(), &secret, &ctx, cwd, extra_paths)
         .map_err(|code| {
             let mut itc = [0u8; 32];
             let _ = vestige_telemetry::copy_truncated_utf8(agent_label.as_bytes(), &mut itc);
@@ -1651,6 +1651,7 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
                 k.passports
                     .remove(&format!("{}::{child_agent}", passport.parent_session_id));
             }
+            let _ = vestige_hook::passport::revoke_passport(dir, &passport.passport_id);
             let produced = k.subagent_produced.remove(child_agent).unwrap_or_default();
             let quarantined: Vec<String> = produced
                 .iter()

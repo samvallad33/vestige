@@ -259,8 +259,11 @@ fn resolve_openat_target(
 }
 
 fn is_imds_ipv4(ip: Ipv4Addr) -> bool {
-    // Cloud metadata IMDS link-local range 169.254.0.0/16 (AWS/GCP/Azure/DigitalOcean/ECS).
+    // Cloud metadata IMDS link-local range 169.254.0.0/16 (AWS/GCP/Azure/DigitalOcean/ECS),
+    // Azure WireServer (168.63.129.16), and Alibaba Cloud IMDS (100.100.100.200).
     ip.is_link_local()
+        || ip == Ipv4Addr::new(168, 63, 129, 16)
+        || ip == Ipv4Addr::new(100, 100, 100, 200)
 }
 
 fn parse_noncanonical_ipv4(host: &str) -> Option<Ipv4Addr> {
@@ -333,8 +336,20 @@ fn is_blocked_endpoint(addr: &str, port: u16) -> bool {
                 if let Some(mapped) = v6.to_ipv4_mapped() {
                     return is_imds_ipv4(mapped);
                 }
-                // AWS EC2 IPv6 IMDS (`fd00:ec2::254`) and link-local IMDS (`fe80::a9fe:a9fe`).
+                // Deprecated IPv4-compatible IPv6 (`::169.254.169.254`).
                 let segs = v6.segments();
+                if segs[..6] == [0, 0, 0, 0, 0, 0] {
+                    let compat = Ipv4Addr::new(
+                        u8::try_from(segs[6] >> 8).unwrap_or(0),
+                        u8::try_from(segs[6] & 0xFF).unwrap_or(0),
+                        u8::try_from(segs[7] >> 8).unwrap_or(0),
+                        u8::try_from(segs[7] & 0xFF).unwrap_or(0),
+                    );
+                    if is_imds_ipv4(compat) {
+                        return true;
+                    }
+                }
+                // AWS EC2 IPv6 IMDS (`fd00:ec2::254`) and link-local IMDS (`fe80::a9fe:a9fe`).
                 segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
                     || segs == [0xfe80, 0, 0, 0, 0, 0, 0xa9fe, 0xa9fe]
             }
@@ -348,12 +363,18 @@ fn is_blocked_endpoint(addr: &str, port: u16) -> bool {
 
 fn is_semantic_dry_run_flag(tok: &str) -> bool {
     let low = tok.to_ascii_lowercase();
-    matches!(
+    if matches!(
         low.as_str(),
         "--dry-run" | "--dryrun" | "--dry_run" | "--check" | "--what-if"
-    ) || low.starts_with("--dry-run=")
-        || low.starts_with("--dryrun=")
-        || low.starts_with("--dry_run=")
+    ) {
+        return true;
+    }
+    for prefix in ["--dry-run=", "--dryrun=", "--dry_run="] {
+        if let Some(val) = low.strip_prefix(prefix) {
+            return matches!(val.trim(), "true" | "1" | "yes" | "client" | "server");
+        }
+    }
+    false
 }
 
 fn strip_option_flags(segment: &str) -> Option<String> {
