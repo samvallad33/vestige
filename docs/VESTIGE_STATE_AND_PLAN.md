@@ -61,14 +61,16 @@ embedded static assets match `apps/dashboard/src/`.
 
 ## Public Architecture Summary
 
+> **Archival design note.** Historical snapshot predating `v7.2.1` native Rust `vestige-hook` and unified `crates/strata`. `packages/vestige-init` has been retired in favor of `vestige init`.
+
 Vestige is organized as:
 
-- `crates/vestige-core`: storage, search, embeddings, memory lifecycle, FSRS,
-  graph, dream, and cognitive modules
-- `crates/vestige-mcp`: MCP server, CLI, dashboard backend, tools, update flow
-- `apps/dashboard`: SvelteKit dashboard source
-- `packages/vestige-mcp-npm`: npm wrapper for the MCP binary
-- `packages/vestige-init`: installer helper
+- `crates/strata`: append-only, hash-chained, signed WAL store and verifier
+- `crates/vestige-core`: storage trait, Q16.16 zero-vector retrieval, FSRS, codebase anchors, and cognitive governors
+- `crates/vestige-hook`: native Rust `PreToolUse` / `PostToolUse` / `Stop` enforcement engine and rule compiler
+- `crates/vestige-mcp`: MCP server, `vestige` CLI, dashboard backend, and `vestige init`
+- `apps/dashboard`: SvelteKit Observatory dashboard
+- `packages/vestige-mcp-npm`: npm wrapper for the native MCP binaries
 - `docs`: user and integration documentation
 
 ## v2.1.21 Implementation Notes

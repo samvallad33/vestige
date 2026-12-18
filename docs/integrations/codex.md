@@ -161,7 +161,7 @@ codex mcp add vestige -- "$(which vestige-mcp)"
 
 ## Session capsule
 
-Codex SessionStart uses the same hook JSON this repo records in `packages/vestige-init/hooks/reflex.cjs` (`hostOutput` for every non-cursor host):
+Codex SessionStart uses the native Rust hook envelope emitted by `vestige-hook` and `vestige capsule`:
 
 ```json
 {"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"..."}}

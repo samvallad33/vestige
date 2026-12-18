@@ -1225,19 +1225,22 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
         };
         let raw_rest = seg.args.get(g + 1..).unwrap_or(&[]);
 
-        // `git config` tamper check on `core.hooksPath` (allowing `--get` / `--list` lookups).
+        // `git config` tamper check on `core.hooksPath` (allowing read-only lookups).
         if sub == "config" {
-            let is_readonly_cfg = raw_rest.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
-                )
-            });
             let non_flags: Vec<&str> = raw_rest
                 .iter()
                 .map(String::as_str)
                 .filter(|a| !a.starts_with('-'))
                 .collect();
+            let is_readonly_cfg = raw_rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
+                )
+            }) || (raw_rest
+                .iter()
+                .any(|a| matches!(a.as_str(), "--show-origin" | "--show-scope"))
+                && non_flags.len() <= 1);
             if !is_readonly_cfg
                 && non_flags.len() >= 2
                 && non_flags

@@ -12,9 +12,9 @@ When Claude Code, Cursor, Windsurf, Codex CLI, or Antigravity tries to run a she
 Agent attempts: git reset --hard HEAD~1
 Vestige hook:   BLOCKED (OP-004): `git reset --hard` wipes uncommitted work.
 
-Agent attempts: npm install suspicious-pkg
-Vestige hook:   BLOCKED (OP-SUPPLY-CHAIN): installing packages without `--ignore-scripts`
-                can run untrusted lifecycle scripts. Pass `--ignore-scripts` first.
+Agent attempts: npm install http://untrusted.example/pkg.tgz
+Vestige hook:   BLOCKED [OP-SUPPLY-CHAIN]: unencrypted remote HTTP package URL
+                is blocked. Use HTTPS from an approved registry.
 
 Agent attempts: cargo test || true
 Vestige hook:   BLOCKED (OP-TEST-INTEGRITY): `|| true` hides real test failures.

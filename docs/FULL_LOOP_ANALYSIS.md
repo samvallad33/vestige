@@ -1,5 +1,7 @@
 # FULL LOOP analysis
 
+> **Archival engineering analysis note.** Historical review of an earlier multi-crate layout and `packages/vestige-init` Python hook files that have since been consolidated into `crates/strata` and native Rust `crates/vestige-hook`.
+
 Checked Gemini's drop against `main` (`52030d69`) and `origin/feat/strata-mesh-iroh` at `bf561a07e1d867c5cafa8281acdcccbef8a2f816` (commits `ab9d9999` fold, `aed1ed49` iroh sync, `bf561a07` unused-import cleanup). The #404 agent `bc-e26544ea-16dd-5037-b82d-10bd7eafa336` is IDLE. The branch is pushed. Nothing below is inferred from an unpushed tree.
 
 `vestige_core::chain_fold` does not exist on either branch. The fold that landed is `fn fold_chains` in `crates/strata-store/src/mesh.rs` (private), fed by `crates/strata/src/replica.rs` (`ReplicaLog`) and headed by `crates/strata/src/mesh_head.rs` (`SignedHead`). A new crate `crates/strata-mesh` is the iroh transport and SPAKE2 pairing. It is not a provenance receipt type.

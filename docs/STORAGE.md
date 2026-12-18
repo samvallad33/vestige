@@ -4,7 +4,7 @@
 
 Vestige's kernel is **Strata**, an append-only, hash-chained, signed log. Every write
 is proposed, checked by the gate, and admitted as an effect. The state you read is
-re-derived by replaying the log. Nothing in the shipped 4.x binaries links SQLite.
+re-derived by replaying the log. Default v7.2.x release binaries link zero SQLite.
 
 ---
 

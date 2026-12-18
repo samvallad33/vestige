@@ -99,7 +99,7 @@ cargo build --release -p vestige-mcp
 # The release binary is at target/release/vestige-mcp
 ```
 
-Release archives hold four binaries: `vestige-mcp`, `vestige`, `vestige-upgrade` and `vestige-restore`. Linux release assets are built on Ubuntu 22.04 (glibc 2.35), so `vestige-mcp` starts on Ubuntu 22.04 and Debian 12. musl is not a release target.
+Release archives hold four binaries: `vestige-mcp`, `vestige`, `vestige-hook` and `vestige-upgrade`. Linux release assets are built on Ubuntu 22.04 with glibc 2.35 so `vestige-mcp` starts cleanly on Ubuntu 22.04 and Debian 12.
 
 ### Release Profile
 
@@ -109,12 +109,9 @@ The release profile uses `lto = true`, `codegen-units = 1`, `opt-level = "z"`, `
 
 Only a tag of the form `vX.Y.Z` builds product binaries. Any other release on this repository (Operator Lite, benchmarks, launches) builds and uploads nothing. A `verify-latest` job runs `scripts/check-latest-release.sh` after every release event and fails the run if `releases/latest` could not serve the install URL in the README.
 
-Version tags drive two independent workflows:
+Version tags drive `.github/workflows/release-and-publish.yml`, which validates manifests, builds all platform binaries, publishes the GitHub Release, pushes multi-arch GHCR images, builds and publishes PyPI wheels via OIDC, and publishes `server.json` to the official MCP Registry via GitHub OIDC.
 
-1. **Release** (`.github/workflows/release.yml`) builds and uploads the binaries. Do not fold registry publishing into its jobs.
-2. **Publish MCP Registry** (`.github/workflows/publish-mcp-registry.yml`) authenticates with `mcp-publisher login github-oidc` and publishes the repo-root `server.json` to `https://registry.modelcontextprotocol.io`.
-
-`server.json` version (and each `packages[].version`) must match the release tag with the leading `v` stripped. The release workflow also checks the versions in `package.json`, `apps/dashboard/package.json`, `packages/vestige-init/package.json`, `packages/vestige-mcp-npm/package.json`, `packages/vestige-mcpb/manifest.json` and `lhm.plugin.json`. An already-listed version is skipped rather than republished. Dry run: Actions, Publish MCP Registry, Run workflow, with `dry_run` enabled.
+`server.json` version and each `packages[].version` must match the release tag with the leading `v` stripped. The release workflow checks versions in `package.json`, `apps/dashboard/package.json`, `packages/vestige-mcp-npm/package.json`, and `packages/vestige-mcpb/manifest.json`. An already-listed version on the MCP Registry is skipped rather than republished. Dry run: Actions, Release and Publish, Run workflow, with `dry_run` enabled.
 
 GitHub OIDC for `io.github.samvallad33/*` is automatic from this repository (`id-token: write` on the registry job). No PAT, no GitHub App and no extra org or repo trust binding is required. Nothing publishes to crates.io.
 
@@ -157,7 +154,7 @@ Shared types and the storage trait. Its default build links no SQLite. Key modul
 | `security.rs` | The credential scanner behind the gate's secret refusal |
 | `codebase/` | Code anchors and `verify_anchor`, which compares exact source spans |
 | `composition.rs` | Outcome types for GhostLink weaves |
-| `neuroscience/`, `advanced/`, `search/`, `fts.rs` | v3 engine code (spreading activation, prediction-error gating, hybrid search, FTS). Kept in the tree for the `legacy-sqlite` build. The default 4.x build does not use it for recall, ranking or pairing. `neuroscience/prospective_memory.rs` still backs intention triggers |
+| `neuroscience/`, `advanced/`, `search/`, `fts.rs` | v3 engine code kept in tree for `legacy-sqlite` builds. Default v7.2.x builds route storage and receipts through Strata, while `neuroscience/prospective_memory.rs` still backs intention triggers |
 
 ### vestige-mcp
 

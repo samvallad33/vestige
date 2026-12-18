@@ -1,6 +1,6 @@
 # Tool contracts
 
-> The 19 tools a Vestige 5.0.1 server advertises, what each action takes, returns and writes
+> **Archival 5.0.1 contract note.** Current Vestige `v7.2.1` exposes strictly 3 tools on default agent connections [`recall`, `causal_walk`, `remember`] and 6 tools on control-plane connections [`session`, `remember`, `recall`, `causal_walk`, `curate`, `precedent`]. Inspect the live running contract with `vestige-mcp` `tools/list` or `session` `view='tools'`. Below is the historical 5.0.1 reference.
 
 Vestige advertises nineteen MCP tools, sorted by name. Most are action multiplexers:
 `memory`, `codebase`, `maintain`, `dedup` and `backfill` take an `action`,

@@ -11,7 +11,9 @@
 
 ## Quick install
 
-- Auto-configure supported editors: `npx @vestige/init`
+- Auto-configure supported editors: `vestige init`
+- Install on macOS or Linux: `curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.sh | sh`
+- Install on Windows PowerShell: `irm https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.ps1 | iex`
 - Install via Homebrew on macOS or Linux: `brew install samvallad33/tap/vestige`
 - Run the MCP server directly: `npx -y vestige-mcp-server`
 - Verify pull requests in GitHub Actions: `uses: samvallad33/proof-carrying-pr-action@v1`

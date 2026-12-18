@@ -1,5 +1,7 @@
 # Tweaks log
 
+> **Archival engineering log.** Historical notes referencing retired `hooks/save-gate.py` and `packages/vestige-init` files, superseded by native Rust `crates/vestige-hook`.
+
 Gemini's pasted `docs/TWEAKS_FULL_LOOP.md` describes edits already present in the drop (fail-open `main`, `MissingProvenanceReceipt`, `SubagentPassport`). Those are not diffs against this repo. This file records only changes made while wiring the drop in.
 
 ## 1. `hooks/save-gate.py` instead of `hooks/operator-stop-memory.py`
