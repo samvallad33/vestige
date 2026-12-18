@@ -87,7 +87,7 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
         let is_last = idx == last;
         match stop {
             TailStop::Trailer { trailer, .. } => {
-                validate_trailer(&trailer, &scanned, &header, &verifying)
+                validate_trailer(&trailer, &scanned, &header, &verifying, key_pin_source)
                     .map_err(|reason| format!("segment {no}: {reason}"))?;
                 prev_sealed_summary = Some((
                     *no,
@@ -196,6 +196,7 @@ fn validate_trailer(
     scanned: &ScanState,
     header: &SegmentHeader,
     verifying: &VerifyingKey,
+    key_pin_source: &str,
 ) -> Result<(), String> {
     if trailer.magic != TRAILER_MAGIC {
         return Err("trailer magic mismatch".into());
@@ -217,5 +218,5 @@ fn validate_trailer(
     let sig = Signature::from_bytes(&trailer.signature);
     verifying
         .verify_strict(&msg, &sig)
-        .map_err(|_| "trailer signature does not match pinned writer key".to_string())
+        .map_err(|_| format!("trailer signature does not match pinned {key_pin_source}"))
 }

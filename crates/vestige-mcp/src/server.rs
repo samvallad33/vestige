@@ -1286,11 +1286,7 @@ impl McpServer {
     }
 
     fn control_plane_tool_catalog() -> Vec<ToolDescription> {
-        #[cfg_attr(
-            not(feature = "connectors"),
-            allow(unused_mut, reason = "mutated when connectors feature is enabled")
-        )]
-        let mut catalog = vec![
+        vec![
             build_tool(
                 "session",
                 "Session",
@@ -1333,16 +1329,7 @@ impl McpServer {
                 "Guard stops, receipts, replay, commit proof, forgotten lessons, BLAKE3/Ed25519 verify_log, scan_secrets, and selftest. Proof may write artifacts when explicitly requested.",
                 &tools::precedent::schema(),
             ),
-        ];
-        #[cfg(feature = "connectors")]
-        catalog.push(build_tool(
-            "source_sync",
-            "Source Sync",
-            (false, false, true, true),
-            "Synchronize external connector envelopes into local Strata memory.",
-            &tools::source_sync::schema(),
-        ));
-        catalog
+        ]
     }
 
     fn handle_tools_list(&self, params: Option<&Value>, era: Era) -> Result<Value, JsonRpcError> {

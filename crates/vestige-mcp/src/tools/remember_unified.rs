@@ -752,7 +752,23 @@ pub async fn execute_with_authority(
                     let _ = storage.record_code_anchors(&migrated);
                 }
             }
-            if storage.suppress_memory(old_id).is_ok() {
+            let retired = if crate::strata_memory::is_strata_backend(storage.as_ref()) {
+                crate::strata_memory::with_store(storage.as_ref(), |store| {
+                    store.retire(
+                        old_id,
+                        primary_new_id,
+                        &strata::store::AdmissionContext {
+                            rule_id: Some(strata::store::RULE_SUPPRESS.to_string()),
+                            confirm: false,
+                            human_confirmed: false,
+                        },
+                    )
+                })
+                .is_ok_and(|r| r.is_ok())
+            } else {
+                storage.suppress_memory(old_id).is_ok()
+            };
+            if retired {
                 let _ = vestige_hook::rules::remove_memory_rules(storage.data_dir(), old_id);
                 crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), old_id);
                 explicitly_superseded_ids.push(old_id.clone());

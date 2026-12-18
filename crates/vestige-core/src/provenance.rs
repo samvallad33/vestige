@@ -204,6 +204,11 @@ pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: 
         }
         return true;
     }
+    if allow_verified_commit_receipt
+        && matches!(low.as_str(), "actor:human-git" | "actor:agent-mcp")
+    {
+        return false;
+    }
     if matches!(
         low.as_str(),
         "owner-waiver"
