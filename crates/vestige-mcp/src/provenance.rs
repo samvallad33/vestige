@@ -185,6 +185,12 @@ fn check_object_claims(
                     if is_control_plane && claim.trim().eq_ignore_ascii_case("owner-directive") {
                         continue;
                     }
+                    if is_control_plane
+                        && allow_verified_commit_receipt
+                        && claim.trim().eq_ignore_ascii_case("actor:human-git")
+                    {
+                        continue;
+                    }
                     if is_reserved_provenance_claim(claim, allow_verified_commit_receipt) {
                         return Err(format!(
                             "PROVENANCE_CLAIM_REJECTED: reserved system/authority claim '{claim}' in '{field}' cannot be minted via public MCP remember."

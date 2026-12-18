@@ -141,6 +141,55 @@ pub fn with_store<R>(
     Ok(f(&mut guard))
 }
 
+/// Retires `old_id` with `superseded_by = Some(new_id)` directly on Strata
+/// instead of pointing `superseded_by` at a synthetic `system:retire-anchor`.
+/// Returns `Ok(true)` if retired via Strata, `Ok(false)` on non-Strata backends.
+pub fn supersede_with_successor(
+    storage: &Storage,
+    old_id: &str,
+    new_id: &str,
+) -> Result<bool, String> {
+    let Some(memory) = live_memory(storage) else {
+        return Ok(false);
+    };
+    let mut store = memory.lock();
+    let Some(record) = store.get_node(old_id) else {
+        return Err(format!("not found: {old_id}"));
+    };
+    if !record.is_live() {
+        return Err(format!("{old_id} is already retired"));
+    }
+    let ctx = AdmissionContext {
+        rule_id: Some(strata::store::RULE_SUPPRESS.to_string()),
+        confirm: false,
+        human_confirmed: false,
+    };
+    let receipt = store
+        .retire(old_id, new_id, &ctx)
+        .map_err(|e| e.to_string())?;
+    if receipt.rule_id != Some(strata::store::RULE_SUPPRESS) {
+        return Err(format!(
+            "{} retire was not admitted under {}",
+            strata::store::RULE_SUPPRESS,
+            strata::store::RULE_SUPPRESS
+        ));
+    }
+    let compositions: Vec<String> = store
+        .nodes()
+        .into_iter()
+        .filter(|r| {
+            r.is_live()
+                && strata::store::composition_pair(r)
+                    .is_some_and(|(a, b)| a == old_id || b == old_id)
+        })
+        .map(|r| r.id)
+        .collect();
+    for comp in compositions {
+        let _ = retire_live(&mut store, &comp, strata::store::RULE_SUPPRESS, false);
+    }
+    Ok(true)
+}
+
 pub fn read_store<T>(storage: &Storage, f: impl FnOnce(&StrataStore) -> T) -> Option<T> {
     let memory = live_memory(storage)?;
     let store = memory.lock();

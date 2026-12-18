@@ -7,7 +7,6 @@ const appVersion = process.env.VESTIGE_DASHBOARD_VERSION ?? process.env.npm_pack
 // the embedded release binary. CI overrides it (e.g. '/vestige') so assets
 // resolve correctly when published to a GitHub Pages project subpath.
 const basePath = process.env.VESTIGE_BASE_PATH ?? '/dashboard';
-const isPublicSite = process.env.VESTIGE_PUBLIC_SITE === '1';
 
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
@@ -16,7 +15,7 @@ const config = {
 		adapter: adapter({
 			pages: 'build',
 			assets: 'build',
-			fallback: isPublicSite ? '404.html' : 'index.html',
+			fallback: 'index.html',
 			precompress: true,
 			strict: false
 		}),
