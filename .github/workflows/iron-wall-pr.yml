@@ -54,7 +54,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy Iron Wall (--workspace --all-targets --all-features -D warnings)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Supply-chain & license gate (cargo-deny)
         run: |
@@ -113,7 +113,7 @@ jobs:
         env:
           WGPU_BACKEND: vulkan
         run: |
-          cargo nextest run --profile ci --workspace --all-targets --all-features
+          cargo nextest run --locked --profile ci --workspace --all-targets --all-features
           python3 scripts/check-nextest-junit.py target/nextest/ci/junit.xml
 
       - name: Build default unstripped release binaries & verify Strata-only symbol table

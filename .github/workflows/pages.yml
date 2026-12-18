@@ -102,7 +102,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -f apps/dashboard/package.json ]; then
-            pnpm install --no-frozen-lockfile
+            pnpm install --frozen-lockfile
             pnpm --filter @vestige/dashboard check
             pnpm --filter @vestige/dashboard test
             pnpm --filter @vestige/dashboard build

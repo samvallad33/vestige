@@ -6,15 +6,42 @@ use crate::{Finding, WiringRule};
 
 const LOCAL_KERNEL_MANIFESTS: &[&str] = &[
     "crates/strata/Cargo.toml",
+    "crates/vestige-audio/Cargo.toml",
     "crates/vestige-core/Cargo.toml",
     "crates/vestige-hook/Cargo.toml",
     "crates/vestige-mcp/Cargo.toml",
     "crates/vestige-observatory/Cargo.toml",
+    "crates/vestige-telemetry/Cargo.toml",
 ];
 
-const BANNED_HTTP_CLIENTS: &[&str] = &["reqwest", "ureq", "curl", "surf"];
+const BANNED_HTTP_CLIENTS: &[&str] = &[
+    "reqwest",
+    "ureq",
+    "curl",
+    "surf",
+    "hyper",
+    "hyper-util",
+    "h2",
+    "isahc",
+    "attohttpc",
+    "minreq",
+    "cyper",
+    "tokio-tungstenite",
+];
 
-const BANNED_DB_CRATES: &[&str] = &["ru\x73qlite", "lib\x73qlite3-sys", "sqlx"];
+const BANNED_DB_CRATES: &[&str] = &[
+    "ru\x73qlite",
+    "lib\x73qlite3-sys",
+    "sqlx",
+    "libsql",
+    "turso",
+    "diesel",
+    "sea-orm",
+    "duckdb",
+    "sled",
+    "redb",
+    "rocksdb",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DepKind {

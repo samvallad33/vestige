@@ -8,3 +8,6 @@ crates/vestige-ast-audit/** @samvallad33
 crates/vestige-wiring-audit/** @samvallad33
 crates/vestige-hook/tests/enterprise_false_positive_corpus.rs @samvallad33
 crates/vestige-mcp/tests/agent_3tool_wire_lifecycle_e2e.rs @samvallad33
+scripts/** @samvallad33
+.config/nextest.toml @samvallad33
+fuzz/** @samvallad33

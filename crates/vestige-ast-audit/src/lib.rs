@@ -89,7 +89,14 @@ pub fn audit_workspace(workspace_root: &Path) -> Result<AuditReport, String> {
     }
 
     let mut files = Vec::new();
-    for subdir in ["crates", "scripts", "apps", ".github/workflows"] {
+    for subdir in [
+        "crates",
+        "scripts",
+        "apps",
+        "fuzz",
+        "tests",
+        ".github/workflows",
+    ] {
         let dir = workspace_root.join(subdir);
         if dir.exists() {
             collect_files_sorted(&dir, &mut files)?;
@@ -194,7 +201,11 @@ fn audit_rust_file(rel_path: &str, src: &str, findings: &mut Vec<Finding>) {
     let is_observatory_src = rel_path.starts_with("crates/vestige-observatory/src/");
     let is_integration_test = is_crate_integration_test_path(rel_path);
 
-    for tok in &tokens {
+    for (tok_idx, tok) in tokens.iter().enumerate() {
+        let prev_is_dot = tok_idx > 0
+            && tokens
+                .get(tok_idx - 1)
+                .is_some_and(|t| matches!(&t.kind, TokenKind::Punct(s) if s == "."));
         match &tok.kind {
             // Rule AST-001: Zero legacy scan-comment self-exemptions
             TokenKind::LineComment(text) => {
@@ -221,7 +232,8 @@ fn audit_rust_file(rel_path: &str, src: &str, findings: &mut Vec<Finding>) {
             }
             // Rule AST-002 & AST-003 on identifiers
             TokenKind::Ident(ident) => {
-                if is_q16_solver && matches!(ident.as_str(), "f32" | "f64") {
+                let clean = ident.strip_prefix("r#").unwrap_or(ident.as_str());
+                if is_q16_solver && matches!(clean, "f32" | "f64") {
                     findings.push(Finding {
                         file: rel_path.to_string(),
                         line: tok.line,
@@ -240,21 +252,35 @@ fn audit_rust_file(rel_path: &str, src: &str, findings: &mut Vec<Finding>) {
                     });
                 }
             }
-            // Rule AST-002 on float-suffixed numeric literals (e.g. `1.0f64`, `0f32`)
+            // Rule AST-002 on float literals (suffixed, decimal, or scientific notation)
             TokenKind::Number(num) => {
-                if is_q16_solver
-                    && !num.starts_with("0x")
-                    && !num.starts_with("0X")
-                    && (num.ends_with("f32") || num.ends_with("f64"))
-                {
-                    let suffix = if num.ends_with("f32") { "f32" } else { "f64" };
+                let is_hex = num.starts_with("0x") || num.starts_with("0X");
+                let is_int_suffix = num.ends_with("usize")
+                    || num.ends_with("isize")
+                    || num.ends_with("u8")
+                    || num.ends_with("u16")
+                    || num.ends_with("u32")
+                    || num.ends_with("u64")
+                    || num.ends_with("u128")
+                    || num.ends_with("i8")
+                    || num.ends_with("i16")
+                    || num.ends_with("i32")
+                    || num.ends_with("i64")
+                    || num.ends_with("i128");
+                let has_float_shape = !prev_is_dot
+                    && !is_hex
+                    && !is_int_suffix
+                    && (num.contains('.')
+                        || num.contains('e')
+                        || num.contains('E')
+                        || num.ends_with("f32")
+                        || num.ends_with("f64"));
+                if is_q16_solver && has_float_shape {
                     findings.push(Finding {
                         file: rel_path.to_string(),
                         line: tok.line,
                         rule: AstRule::Ast002Q16FloatDrift,
-                        detail: format!(
-                            "forbidden float literal suffix '{suffix}' in Q16.16 solver"
-                        ),
+                        detail: format!("forbidden float literal '{num}' in Q16.16 solver"),
                     });
                 }
             }

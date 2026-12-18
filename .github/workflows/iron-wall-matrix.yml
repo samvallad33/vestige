@@ -75,7 +75,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo nextest run --profile ci --workspace --all-targets --all-features
+          cargo nextest run --locked --profile ci --workspace --all-targets --all-features
           PY_BIN=python3
           command -v python3 >/dev/null 2>&1 || PY_BIN=python
           "$PY_BIN" scripts/check-nextest-junit.py target/nextest/ci/junit.xml
@@ -85,9 +85,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -f crates/vestige-core/tests/retrieval_q16_determinism_and_wave5_ratchet.rs ]; then
-            cargo nextest run --profile ci -p vestige-core --test retrieval_q16_determinism_and_wave5_ratchet
+            cargo nextest run --locked --profile ci -p vestige-core --test retrieval_q16_determinism_and_wave5_ratchet
           else
-            cargo nextest run --profile ci -p vestige-core --test wave5_q16_solvers_e2e --test q16_focusing_and_unicode_proptest
+            cargo nextest run --locked --profile ci -p vestige-core --test wave5_q16_solvers_e2e --test q16_focusing_and_unicode_proptest
           fi
           PY_BIN=python3
           command -v python3 >/dev/null 2>&1 || PY_BIN=python
@@ -113,5 +113,5 @@ jobs:
         if: matrix.os == 'macos-15-intel'
         run: |
           rustup target add aarch64-apple-darwin
-          cargo check --locked --workspace --all-features --target aarch64-apple-darwin
+          cargo check --locked --workspace --all-targets --all-features --target aarch64-apple-darwin
           cargo build --locked --release --target aarch64-apple-darwin -p vestige-hook -p vestige-mcp

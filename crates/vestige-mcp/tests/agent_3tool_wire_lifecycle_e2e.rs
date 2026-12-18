@@ -341,6 +341,12 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
                 ..Default::default()
             })
             .expect("seed baseline db engine memory");
+        let _ = vestige_mcp::commit_receipt::post_commit(
+            &vestige_mcp::commit_receipt::ReceiptStore::Local(storage),
+            &repo_dir,
+            None,
+        )
+        .expect("ingest test repo HEAD commit receipt");
     }
 
     // Spawn REAL `vestige-mcp` child process in pure 3-tool Agent mode.
@@ -447,6 +453,27 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
 
     // 3. Run `PreToolUse` + `PostToolUse` for editing `src/db.rs` and running `cargo test`:
     //    0 false blocks, auto-recorded `PostToolUse` edit receipt, and clean `Stop` without demanding `remember`!
+    let _ = mcp.call_tool_ok(
+        "causal_walk",
+        &json!({
+            "action": "fence",
+            "repoPath": repo_dir.to_str().unwrap(),
+            "targets": ["src/db.rs:1-3"]
+        }),
+    );
+    let _ = dispatch_hook(
+        &hook_bin,
+        "PostToolUse",
+        &data_dir,
+        &home,
+        &json!({
+            "session_id": session_id,
+            "cwd": repo_dir.to_str().unwrap(),
+            "tool_name": "mcp__vestige__causal_walk",
+            "tool_input": { "action": "fence", "files": ["src/db.rs"] },
+            "tool_response": { "fences": [] }
+        }),
+    );
     let edit_payload = json!({
         "session_id": session_id,
         "cwd": repo_dir.to_str().unwrap(),

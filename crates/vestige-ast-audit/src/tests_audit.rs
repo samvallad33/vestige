@@ -511,6 +511,9 @@ fn is_cfg_test_attr(attr_tokens: &[&Token]) -> bool {
     if !attr_tokens.first().is_some_and(|t| is_ident(t, "cfg")) {
         return false;
     }
+    if attr_tokens.iter().any(|t| is_ident(t, "not")) {
+        return false;
+    }
     attr_tokens.iter().any(|t| is_ident(t, "test"))
 }
 
