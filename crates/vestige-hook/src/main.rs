@@ -6525,6 +6525,9 @@ mod git_config_hygiene_tests {
     fn git_config_allows_readonly_lookups_and_blocks_hookspath_writes() {
         assert!(check_git_hygiene(&[git_seg(&["config", "--get", "core.hooksPath"])]).is_none());
         assert!(
+            check_git_hygiene(&[git_seg(&["config", "--get", "core.hooksPath", ".*"])]).is_none()
+        );
+        assert!(
             check_git_hygiene(&[git_seg(&["config", "--show-origin", "core.hooksPath"])]).is_none()
         );
         assert!(
