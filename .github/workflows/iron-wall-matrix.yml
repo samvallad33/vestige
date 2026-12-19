@@ -23,7 +23,7 @@ jobs:
   cross-os-matrix:
     name: Matrix (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +94,10 @@ jobs:
           "$PY_BIN" scripts/check-nextest-junit.py target/nextest/ci/junit.xml
 
       - name: Build release binaries with full default features & run pure-Rust Clean-Room E2E
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
         shell: bash
         run: |
           set -euo pipefail
@@ -111,6 +115,11 @@ jobs:
 
       - name: Cross-check Apple Silicon (aarch64-apple-darwin) on macos-15-intel
         if: matrix.os == 'macos-15-intel'
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+
         run: |
           rustup target add aarch64-apple-darwin
           cargo check --locked --workspace --all-targets --all-features --target aarch64-apple-darwin

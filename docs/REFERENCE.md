@@ -16,7 +16,9 @@ Agents re-learn the same lessons. They recommend a change you already tested and
 
 ## Install
 
-Each release archive holds four binaries: `vestige-mcp` (the MCP server your agents run), `vestige` (the CLI), `vestige-upgrade` (the v3 importer) and `vestige-restore`. Keep all four in one folder. No Docker, no signup, no compile step, and nothing downloads on first start.
+> Historical README sections retained for reference. For current `v7.2.1` setup, 3-tool agent surface, native Rust `vestige-hook`, and benchmarks, see the root `README.md`.
+
+Each release archive holds four binaries: `vestige-mcp`, `vestige`, `vestige-hook`, and `vestige-upgrade`. Keep all four in one folder. No Docker, no signup, no compile step, and nothing downloads on first start.
 
 **macOS and Linux.** The recommended installer selects your platform, verifies
 the release checksum, and puts all four binaries in `~/.local/bin`:

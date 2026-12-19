@@ -2,14 +2,14 @@
 
 ## Supported Versions
 
-Security fixes ship in the latest 5.x release (5.0.0 at the time of writing). Older releases are not patched. Upgrade to the newest 5.x release before you report a problem that may already be fixed.
+Security fixes ship in the latest 7.2.x release, currently 7.2.1. Older releases are not patched. Upgrade to the newest 7.2.x release before reporting a problem that may already be fixed.
 
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability in Vestige, please report it responsibly:
 
 1. **DO NOT** open a public GitHub issue
-2. Email the maintainer directly (see GitHub profile)
+2. Open a private GitHub Security Advisory at [samvallad33/vestige/security/advisories/new][sec-adv] or reach [@samvallad33][gh-profile] directly.
 3. Include:
    - Description of the vulnerability
    - Steps to reproduce
@@ -31,7 +31,7 @@ HTTP and the dashboard are off unless you turn them on, and both answer only on 
 
 ### What Vestige Does NOT Do
 
-- Make network requests in a default build. There is no embedding model to download and no startup version check. `vestige update` contacts GitHub only when you run it. `source_sync` (`--features connectors`) and `vestige sync --cloud` (`--features cloud-sync`) are the only calls that use the network, and neither is in a 4.x release build.
+- Make network requests in a default build. There is no embedding model to download and no startup version check. `vestige update` contacts GitHub only when you run it. `source_sync` with `--features connectors` and `vestige sync --cloud` with `--features cloud-sync` are the only calls that use the network, and neither is in a default release build.
 - Require telemetry, a hosted service or a cloud account
 - Send telemetry or analytics
 - Phone home to any server
@@ -76,11 +76,14 @@ Every write is scanned before it is admitted, in every stored field (content, ty
 
 ### Dependencies
 
-Dependencies are pinned in `Cargo.lock`. To see the current advisory status, run `cargo audit` against that lockfile. `strata-store`, `strata-kernel` and `strata-verify` set `#![forbid(unsafe_code)]`. Other crates use `unsafe` for a few operating-system calls: fsync on macOS, a disk-space check in the upgrader, and glibc shims in the server.
+Dependencies are pinned in `Cargo.lock`. To see the current advisory status, run `cargo audit` against that lockfile. Core Strata modules inside `crates/strata` set `#![forbid(unsafe_code)]`. Other crates use `unsafe` only for narrowly scoped operating-system calls: fsync on macOS, a disk-space check in the upgrader, and glibc shims in the server.
 
 ### Vestige Native Gate (`vestige-hook`)
 
-Vestige Native Gate (`vestige-hook`) is a separate layer: a stdlib-only Python hook that applies pattern rules to commands before they run, and writes its own hash-chained receipts. It blocks what its closed rule set recognizes and that is routed through hooked tools. It cannot see around hooks. Receipts are hash-chained digests, not signatures. See `crates/vestige-hook` (`vestige gate`).
+Vestige Native Gate, `vestige-hook`, is a compiled native Rust binary under `crates/vestige-hook` that enforces deterministic AST and rule checks before tool execution, writing hash-chained BLAKE3 receipts. It blocks recognized violations routed through hooked tools and writes `OP-005`, `OP-TEST-LOCK`, and `MEM-RULE` stops before files or shells execute. See `crates/vestige-hook` and `vestige gate`.
+
+[sec-adv]: https://github.com/samvallad33/vestige/security/advisories/new
+[gh-profile]: https://github.com/samvallad33
 
 ## Security Checklist
 

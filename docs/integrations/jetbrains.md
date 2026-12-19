@@ -1,6 +1,6 @@
 # JetBrains (IntelliJ, WebStorm, PyCharm, etc.)
 
-> Written for Vestige 4.x.
+> Written for Vestige 7.2.x.
 
 > Give your JetBrains AI assistant a record of what you decided, that carries across sessions.
 
@@ -80,7 +80,7 @@ Start a new session, then ask:
 
 > "Recall the `stack` tag from Vestige."
 
-It comes back, with its memory id. Vestige 4.x finds a record by an exact handle (its id or an exact tag), not by resemblance, so name the tag when you save and when you ask. See [Getting Started](../GETTING-STARTED.md#2-the-one-rule-you-find-a-memory-by-its-handle).
+It comes back, with its memory id. Vestige finds a record by an exact handle, either its id or an exact tag, rather than by resemblance, so name the tag when saving and recalling. See [Getting Started](../GETTING-STARTED.md#2-the-one-rule-you-find-a-memory-by-its-handle).
 
 ---
 

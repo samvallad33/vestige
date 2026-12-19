@@ -217,5 +217,59 @@ fn validate_trailer(
     let sig = Signature::from_bytes(&trailer.signature);
     verifying
         .verify_strict(&msg, &sig)
-        .map_err(|_| "trailer signature does not match pinned writer key".to_string())
+        .map_err(|_| "trailer signature does not match pinned strata.key".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::Signer;
+
+    #[test]
+    fn validate_trailer_rejects_bad_magic_count_root_and_foreign_signature() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let other = SigningKey::from_bytes(&[9u8; 32]);
+        let vk = sk.verifying_key();
+        let header = SegmentHeader {
+            magic: [0u8; 8],
+            version: 1,
+            segment_id: [1u8; 16],
+            prev_segment_hash: [2u8; 32],
+        };
+        let scanned = ScanState {
+            frame_count: 1,
+            last_frame_hash: [3u8; 32],
+            leaves: vec![[4u8; 32]],
+            frame_hashes: vec![[3u8; 32]],
+            end_offset: 64,
+        };
+        let root = merkle_root(&scanned.leaves);
+        let msg = signature_message(&header.segment_id, &header.prev_segment_hash, &root);
+        let good_sig = sk.sign(&msg).to_bytes();
+        let bad_sig = other.sign(&msg).to_bytes();
+        let good = SegmentTrailer {
+            magic: TRAILER_MAGIC,
+            frame_count: 1,
+            merkle_root: root,
+            signature: good_sig,
+        };
+        assert!(validate_trailer(&good, &scanned, &header, &vk).is_ok());
+
+        let mut bad_magic = good;
+        bad_magic.magic = [0u8; 8];
+        assert!(validate_trailer(&bad_magic, &scanned, &header, &vk).is_err());
+
+        let mut bad_count = good;
+        bad_count.frame_count = 2;
+        assert!(validate_trailer(&bad_count, &scanned, &header, &vk).is_err());
+
+        let mut bad_root = good;
+        bad_root.merkle_root = [9u8; 32];
+        assert!(validate_trailer(&bad_root, &scanned, &header, &vk).is_err());
+
+        let mut foreign = good;
+        foreign.signature = bad_sig;
+        let err = validate_trailer(&foreign, &scanned, &header, &vk).unwrap_err();
+        assert!(err.contains("does not match pinned strata.key"), "{err}");
+    }
 }

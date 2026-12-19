@@ -1,6 +1,8 @@
 # Cognitive Sandwich
 
-> Written for Vestige 4.2.0. The Sandwich is an optional set of Claude Code hook files that predates 4.0. Most of its layers call v3 tools and endpoints that a Strata log does not serve. Read [What works on 4.x](#what-works-on-4x) before you enable a layer.
+> **Archival legacy doc.** Cognitive Sandwich Python/shell hooks predated the native compiled Rust `vestige-hook` engine shipped in `v7.2.1`. Legacy `hooks/sanhedrin*` and `packages/vestige-init` scripts have been retired. See [HOW-HOOKS-AND-STRATA-WORK.md][hooks-doc] for current live enforcement.
+
+[hooks-doc]: HOW-HOOKS-AND-STRATA-WORK.md
 
 **An optional defense-in-depth hook set for Claude Code.**
 

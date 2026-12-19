@@ -1225,19 +1225,22 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
         };
         let raw_rest = seg.args.get(g + 1..).unwrap_or(&[]);
 
-        // `git config` tamper check on `core.hooksPath` (allowing `--get` / `--list` lookups).
+        // `git config` tamper check on `core.hooksPath` (allowing read-only lookups).
         if sub == "config" {
-            let is_readonly_cfg = raw_rest.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
-                )
-            });
             let non_flags: Vec<&str> = raw_rest
                 .iter()
                 .map(String::as_str)
                 .filter(|a| !a.starts_with('-'))
                 .collect();
+            let is_readonly_cfg = raw_rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
+                )
+            }) || (raw_rest
+                .iter()
+                .any(|a| matches!(a.as_str(), "--show-origin" | "--show-scope"))
+                && non_flags.len() <= 1);
             if !is_readonly_cfg
                 && non_flags.len() >= 2
                 && non_flags
@@ -6226,7 +6229,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 "agent": req.agent_id.unwrap_or_default(),
             });
             let mut ctx_parts: Vec<String> = Vec::new();
-            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 2_500)
+            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 12_000)
                 && let Some(ctx_text) = rfx
                     .pointer("/hookSpecificOutput/additionalContext")
                     .and_then(Value::as_str)
@@ -6236,7 +6239,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 ctx_parts.push(ctx_text.to_string());
             }
             if let Some(mem_ptrs) =
-                try_daemon_prompt_memory(&data_dir, &session_id, &cwd, runtime, prompt, 3_500)
+                try_daemon_prompt_memory(&data_dir, &session_id, &cwd, runtime, prompt, 12_000)
             {
                 ctx_parts.push(mem_ptrs);
             }
@@ -6501,5 +6504,55 @@ fn main() {
             eprintln!("Unknown vestige-hook subcommand: {other}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod git_config_hygiene_tests {
+    use super::*;
+
+    fn git_seg(args: &[&str]) -> ParsedSeg {
+        ParsedSeg {
+            raw: format!("git {}", args.join(" ")),
+            raw_toks: args.iter().map(|s| (*s).to_string()).collect(),
+            exe: "git".to_string(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            next_op: None,
+        }
+    }
+
+    #[test]
+    fn git_config_allows_readonly_lookups_and_blocks_hookspath_writes() {
+        assert!(check_git_hygiene(&[git_seg(&["config", "--get", "core.hooksPath"])]).is_none());
+        assert!(
+            check_git_hygiene(&[git_seg(&["config", "--get", "core.hooksPath", ".*"])]).is_none()
+        );
+        assert!(
+            check_git_hygiene(&[git_seg(&["config", "--show-origin", "core.hooksPath"])]).is_none()
+        );
+        assert!(
+            check_git_hygiene(&[git_seg(&["config", "--show-scope", "core.hooksPath"])]).is_none()
+        );
+        assert!(
+            check_git_hygiene(&[git_seg(&[
+                "config",
+                "--show-origin",
+                "core.hooksPath",
+                "/tmp/evil"
+            ])])
+            .is_some()
+        );
+        assert!(
+            check_git_hygiene(&[git_seg(&[
+                "config",
+                "--show-scope",
+                "core.hooksPath",
+                "/tmp/evil"
+            ])])
+            .is_some()
+        );
+        assert!(
+            check_git_hygiene(&[git_seg(&["config", "core.hooksPath", "/tmp/evil"])]).is_some()
+        );
     }
 }

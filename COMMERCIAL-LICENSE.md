@@ -6,7 +6,10 @@ Vestige open source releases are licensed under the GNU Affero General Public Li
 
 If your organization wants to embed Vestige inside a proprietary product, offer a managed or hosted multi-tenant service without AGPL-3.0 source-disclosure obligations, or deploy Vestige across regulated engineering teams with dedicated SLA support and compliance reporting, commercial licenses and OEM agreements are available.
 
-Automated software composition and legal scanners such as Snyk, FOSSA, Black Duck, FOSSology, and ClearlyDefined frequently flag `AGPL-3.0-only` dependencies for Open Source Program Office or legal review. If your team needs a commercial exception, custom deployment terms, or a design-partner pilot, reach out directly through [@samvallad33](https://github.com/samvallad33) using the maintainer contact listed on the GitHub profile.
+Automated software composition and legal scanners such as Snyk, FOSSA, Black Duck, FOSSology, and ClearlyDefined frequently flag `AGPL-3.0-only` dependencies for Open Source Program Office or legal review. Commercial exceptions, custom deployment terms, and **7 to 14 day** design-partner pilots credited toward annual agreements are arranged directly through [@samvallad33][gh-profile] on GitHub or [LinkedIn][sam-linkedin].
+
+[gh-profile]: https://github.com/samvallad33
+[sam-linkedin]: https://www.linkedin.com/in/sam-valladares-76ba6723a
 
 ## What enterprise and OEM licenses cover
 
