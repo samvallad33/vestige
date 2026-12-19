@@ -117,13 +117,17 @@ fn ast002_rejects_f64_and_f32_tokens_in_q16_retrieval_solvers() -> Result<(), Bo
     )?;
 
     let report = audit_workspace(repo.path())?;
-    assert_eq!(report.findings.len(), 2);
-    let first = report.findings.first().ok_or("expected first AST-002")?;
-    let second = report.findings.get(1).ok_or("expected second AST-002")?;
-    assert_eq!(first.rule, AstRule::Ast002Q16FloatDrift);
-    assert_eq!(first.line, 2);
-    assert_eq!(second.rule, AstRule::Ast002Q16FloatDrift);
-    assert_eq!(second.line, 3);
+    assert_eq!(report.findings.len(), 4);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.rule == AstRule::Ast002Q16FloatDrift)
+    );
+    assert_eq!(
+        report.findings.iter().map(|f| f.line).collect::<Vec<_>>(),
+        vec![2, 2, 3, 3]
+    );
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 # Codex Protocol for Vestige
 
-> Written for Vestige 4.x.
+> Written for Vestige 7.2.x.
 
 Codex can connect to Vestige through MCP, but MCP registration alone only makes the tools available. It does not make Codex call them. Use this protocol when you configure a Codex workspace that should consult Vestige before it answers.
 

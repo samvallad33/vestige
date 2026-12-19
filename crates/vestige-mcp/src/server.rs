@@ -260,14 +260,16 @@ fn audit_legacy_call_blocking(data_dir: &std::path::Path, name: &str) {
     }
 }
 
-fn audit_legacy_call(storage: &Storage, name: &str) {
+async fn audit_legacy_call(storage: &Storage, name: &str) {
     if CANONICAL_TOOLS.contains(&name) {
         return;
     }
     let data_dir = storage.data_dir().to_path_buf();
     let tool_name = name.to_owned();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        drop(handle.spawn_blocking(move || audit_legacy_call_blocking(&data_dir, &tool_name)));
+        let _ = handle
+            .spawn_blocking(move || audit_legacy_call_blocking(&data_dir, &tool_name))
+            .await;
     } else {
         audit_legacy_call_blocking(&data_dir, &tool_name);
     }
@@ -1286,11 +1288,7 @@ impl McpServer {
     }
 
     fn control_plane_tool_catalog() -> Vec<ToolDescription> {
-        #[cfg_attr(
-            not(feature = "connectors"),
-            allow(unused_mut, reason = "mutated when connectors feature is enabled")
-        )]
-        let mut catalog = vec![
+        vec![
             build_tool(
                 "session",
                 "Session",
@@ -1333,16 +1331,7 @@ impl McpServer {
                 "Guard stops, receipts, replay, commit proof, forgotten lessons, BLAKE3/Ed25519 verify_log, scan_secrets, and selftest. Proof may write artifacts when explicitly requested.",
                 &tools::precedent::schema(),
             ),
-        ];
-        #[cfg(feature = "connectors")]
-        catalog.push(build_tool(
-            "source_sync",
-            "Source Sync",
-            (false, false, true, true),
-            "Synchronize external connector envelopes into local Strata memory.",
-            &tools::source_sync::schema(),
-        ));
-        catalog
+        ]
     }
 
     fn handle_tools_list(&self, params: Option<&Value>, era: Era) -> Result<Value, JsonRpcError> {
@@ -1430,7 +1419,7 @@ impl McpServer {
             matches!(request.name.as_str(), "recall" | "causal_walk" | "remember")
                 || (self.is_hook_scoped() && is_hook_scoped_request(&request));
         if !self.is_control_plane() && !agent_request_allowed {
-            audit_legacy_call(self.storage.as_ref(), &request.name);
+            audit_legacy_call(self.storage.as_ref(), &request.name).await;
             return call_tool_error(format!(
                 "TOOL_NOT_EXPOSED_TO_AGENT: tool '{}' is disabled on the agent MCP surface. Vestige exposes strictly 3 tools to agents: 'recall' (read), 'causal_walk' (walk/fence/prove), and 'remember' (write, supersede via supersedes=[...], or close via closes=[...]).",
                 request.name
@@ -1445,14 +1434,14 @@ impl McpServer {
         ) || (self.is_hook_scoped()
             && is_hook_scoped_operation(&operation));
         if !self.is_control_plane() && !agent_operation_allowed {
-            audit_legacy_call(self.storage.as_ref(), &request.name);
+            audit_legacy_call(self.storage.as_ref(), &request.name).await;
             return call_tool_error(format!(
                 "TOOL_NOT_EXPOSED_TO_AGENT: operation '{}' via '{}' is disabled on the agent MCP surface.",
                 operation.name, request.name
             ));
         }
 
-        audit_legacy_call(self.storage.as_ref(), &request.name);
+        audit_legacy_call(self.storage.as_ref(), &request.name).await;
         let operation_name = operation.name.clone();
         let call_started = std::time::Instant::now();
 

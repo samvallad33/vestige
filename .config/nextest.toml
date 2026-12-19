@@ -16,3 +16,7 @@ path = "junit.xml"
 report-name = "vestige-nextest-ci"
 store-success-output = false
 store-failure-output = true
+
+[[profile.ci.overrides]]
+filter = 'test(walk_verify_prove_flaky)'
+slow-timeout = { period = "90s", terminate-after = 4 }

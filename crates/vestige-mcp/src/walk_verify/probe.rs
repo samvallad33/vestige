@@ -224,6 +224,7 @@ pub(super) fn run_test(test: &Test) -> anyhow::Result<TestRun> {
             ));
         }
     };
+    drop(command);
     let (kept, ended) = tail_reader(output);
 
     let started = Instant::now();

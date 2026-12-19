@@ -17,9 +17,9 @@ Vestige combines both in one local Rust binary at `$0.00` runtime API cost:
 Execute the matching steps below and run the final verification check.
 
 - [ ] **Step 1: Choose the fastest install method for the user's operating system**
-  - Universal automatic installer for Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity:
+  - Universal native Rust automatic installer for supported coding agents:
     ```bash
-    npx @vestige/init
+    vestige init
     ```
   - macOS and Linux via Homebrew:
     ```bash

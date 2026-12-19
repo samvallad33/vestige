@@ -103,13 +103,37 @@ function buildCleanRoomEnv(cleanHome, stagedBinDir) {
   const entries = (process.env.PATH || process.env.Path || '').split(path.delimiter).filter(Boolean);
   const kept = [];
   const removed = [];
+  const mixedToolExts = IS_WIN ? ['.exe', '.cmd', '.bat', ''] : [''];
+  let mixedIdx = 0;
   for (const entry of entries) {
     const norm = entry.replace(/\\/g, '/').toLowerCase();
     const isRust =
       /(?:^|\/)(?:\.?cargo|\.?rustup)(?:\/|$)/i.test(norm) ||
       norm.includes('/rustup/') ||
       norm.includes('/.cargo');
-    if (isRust || (dirHasExecutable(entry, ['cargo', 'rustc']) && !dirHasExecutable(entry, ['node', 'git', 'tar']))) {
+    const hasRustBin = dirHasExecutable(entry, ['cargo', 'rustc']);
+    if (isRust) {
+      removed.push(entry);
+    } else if (hasRustBin && dirHasExecutable(entry, ['node', 'git', 'tar'])) {
+      // On macOS Homebrew runners, /usr/local/bin holds both cargo/rustc and git.
+      // Expose only the non-Rust utilities via a clean shim dir so PATH stays Rust-free.
+      const shimDir = path.join(cleanHome, '.clean-tools', String(mixedIdx++));
+      fs.mkdirSync(shimDir, { recursive: true });
+      for (const tool of ['git', 'node', 'tar', 'python3', 'python']) {
+        for (const ext of mixedToolExts) {
+          const src = path.join(entry, `${tool}${ext}`);
+          const dst = path.join(shimDir, `${tool}${ext}`);
+          try {
+            if (fs.existsSync(src) && fs.statSync(src).isFile() && !fs.existsSync(dst)) {
+              if (IS_WIN) fs.copyFileSync(src, dst);
+              else fs.symlinkSync(src, dst);
+            }
+          } catch {}
+        }
+      }
+      kept.push(shimDir);
+      removed.push(entry);
+    } else if (hasRustBin) {
       removed.push(entry);
     } else {
       kept.push(entry);
@@ -437,8 +461,17 @@ function readJsonChecked(filePath) {
   }
 }
 
-async function verifyMcpRoundtripAndBackfill(mcpBin, storeDir, tempRepo, cleanEnv) {
+async function verifyMcpRoundtripAndBackfill(vestigeBin, mcpBin, storeDir, tempRepo, cleanEnv) {
   fs.mkdirSync(storeDir, { recursive: true });
+  const postCommit = spawnSync(
+    vestigeBin,
+    ['hook', 'post-commit', '--data-dir', storeDir, '--repo', tempRepo],
+    { cwd: tempRepo, env: cleanEnv, encoding: 'utf8', timeout: 30000, windowsHide: true },
+  );
+  assert(
+    postCommit.status === 0,
+    `vestige hook post-commit failed (${postCommit.status}): ${postCommit.stderr} ${postCommit.stdout}`,
+  );
   const client = await McpStdioClient.open({ binPath: mcpBin, dataDir: storeDir, env: cleanEnv });
   let savedId = '';
   try {
@@ -458,9 +491,9 @@ async function verifyMcpRoundtripAndBackfill(mcpBin, storeDir, tempRepo, cleanEn
       node_type: 'decision',
       scope: 'user',
       repo_path: tempRepo,
-      files: ['crates/vestige-core/src/codebase/decision_why.rs'],
+      files: ['crates/vestige-core/src/codebase/decision_why.rs:6-8'],
       tags: ['pinned', 'clean-room-e2e'],
-      content: 'Pure-Rust vestige init wires vestige-hook dispatch and vestige-mcp across detected IDE runtimes.',
+      content: 'Pure-Rust vestige init wires vestige-hook dispatch and vestige-mcp across detected IDE runtimes; validate_required in crates/vestige-core/src/codebase/decision_why.rs:6 checks DecisionWhy fields.',
       decision_why: {
         root_cause: 'Legacy Node/CJS installer packages introduced runtime false positives and required Node tarballs.',
         invariant: 'vestige init must configure vestige-mcp and vestige-hook directly from native Rust binaries while preserving existing user hooks.',
@@ -693,7 +726,7 @@ async function main() {
     );
     logStep('4/6', 'Verified pure-Rust vestige-hook gate + dispatch across Claude, Cursor, and Gemini dialects');
 
-    const savedId = await verifyMcpRoundtripAndBackfill(staged.mcpBin, storeDir, tempRepo, cleanEnv);
+    const savedId = await verifyMcpRoundtripAndBackfill(staged.vestigeBin, staged.mcpBin, storeDir, tempRepo, cleanEnv);
     logStep('5/6', `Verified pure-Rust vestige-mcp 3-tool stdio lifecycle (saved & recalled ${savedId}) + backfill audit`);
 
     const initHelp = runBin(staged.vestigeBin, ['init', '--help']);

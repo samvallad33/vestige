@@ -1,6 +1,6 @@
 # Xcode 26.3
 
-> Written for Vestige 4.x.
+> Written for Vestige 7.2.x.
 
 > Give Xcode's AI agent a record of what you decided, that carries across sessions.
 

@@ -219,10 +219,11 @@ impl IrohSession {
 async fn finish_send(send: &mut iroh::endpoint::SendStream) -> Result<(), MeshError> {
     send.finish()
         .map_err(|err| MeshError::Transport(err.to_string()))?;
-    match send.stopped().await {
-        Ok(_) => Ok(()),
-        Err(err) => Err(MeshError::Transport(err.to_string())),
-    }
+    // Match `roundtrip`: once all response bytes are queued and FIN is sent,
+    // an immediate peer teardown after reading EOF can surface a connection-close
+    // error from `stopped()` even though delivery succeeded.
+    let _ = send.stopped().await;
+    Ok(())
 }
 
 const ALPN: &[u8] = b"vestige-mesh/1";
