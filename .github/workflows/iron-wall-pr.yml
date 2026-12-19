@@ -86,6 +86,11 @@ jobs:
             vulkan-tools \
             binutils
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
       - name: Setup Node 24
         uses: actions/setup-node@v4
         with:
