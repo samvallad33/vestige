@@ -260,14 +260,16 @@ fn audit_legacy_call_blocking(data_dir: &std::path::Path, name: &str) {
     }
 }
 
-fn audit_legacy_call(storage: &Storage, name: &str) {
+async fn audit_legacy_call(storage: &Storage, name: &str) {
     if CANONICAL_TOOLS.contains(&name) {
         return;
     }
     let data_dir = storage.data_dir().to_path_buf();
     let tool_name = name.to_owned();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        drop(handle.spawn_blocking(move || audit_legacy_call_blocking(&data_dir, &tool_name)));
+        let _ = handle
+            .spawn_blocking(move || audit_legacy_call_blocking(&data_dir, &tool_name))
+            .await;
     } else {
         audit_legacy_call_blocking(&data_dir, &tool_name);
     }
@@ -1417,7 +1419,7 @@ impl McpServer {
             matches!(request.name.as_str(), "recall" | "causal_walk" | "remember")
                 || (self.is_hook_scoped() && is_hook_scoped_request(&request));
         if !self.is_control_plane() && !agent_request_allowed {
-            audit_legacy_call(self.storage.as_ref(), &request.name);
+            audit_legacy_call(self.storage.as_ref(), &request.name).await;
             return call_tool_error(format!(
                 "TOOL_NOT_EXPOSED_TO_AGENT: tool '{}' is disabled on the agent MCP surface. Vestige exposes strictly 3 tools to agents: 'recall' (read), 'causal_walk' (walk/fence/prove), and 'remember' (write, supersede via supersedes=[...], or close via closes=[...]).",
                 request.name
@@ -1432,14 +1434,14 @@ impl McpServer {
         ) || (self.is_hook_scoped()
             && is_hook_scoped_operation(&operation));
         if !self.is_control_plane() && !agent_operation_allowed {
-            audit_legacy_call(self.storage.as_ref(), &request.name);
+            audit_legacy_call(self.storage.as_ref(), &request.name).await;
             return call_tool_error(format!(
                 "TOOL_NOT_EXPOSED_TO_AGENT: operation '{}' via '{}' is disabled on the agent MCP surface.",
                 operation.name, request.name
             ));
         }
 
-        audit_legacy_call(self.storage.as_ref(), &request.name);
+        audit_legacy_call(self.storage.as_ref(), &request.name).await;
         let operation_name = operation.name.clone();
         let call_started = std::time::Instant::now();
 

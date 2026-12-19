@@ -6229,7 +6229,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 "agent": req.agent_id.unwrap_or_default(),
             });
             let mut ctx_parts: Vec<String> = Vec::new();
-            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 8_000)
+            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 12_000)
                 && let Some(ctx_text) = rfx
                     .pointer("/hookSpecificOutput/additionalContext")
                     .and_then(Value::as_str)
@@ -6239,7 +6239,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 ctx_parts.push(ctx_text.to_string());
             }
             if let Some(mem_ptrs) =
-                try_daemon_prompt_memory(&data_dir, &session_id, &cwd, runtime, prompt, 8_000)
+                try_daemon_prompt_memory(&data_dir, &session_id, &cwd, runtime, prompt, 12_000)
             {
                 ctx_parts.push(mem_ptrs);
             }
