@@ -74,7 +74,7 @@ vestige-telemetry = { workspace = true }
 # `legacy-sqlite` feature so `--no-default-features` builds a sqlite-free
 # crate (build/t5-legacy-isolation). `embeddings` and `vector-search` are
 # always-off stubs (w1b).
-vestige-core = { version = "7.2.1", path = "../vestige-core", default-features = false }
+vestige-core = { version = "7.2.2", path = "../vestige-core", default-features = false }
 vestige-hook = { path = "../vestige-hook" }
 # Witness records, DSSE envelopes and tree hashes for proof-carrying PRs. The
 # same crate builds the standalone offline verifier.

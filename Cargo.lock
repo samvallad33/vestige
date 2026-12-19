@@ -6497,7 +6497,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "strata"
-version = "7.2.1"
+version = "7.2.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -7274,18 +7274,18 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vestige-ast-audit"
-version = "7.2.1"
+version = "7.2.2"
 
 [[package]]
 name = "vestige-audio"
-version = "7.2.1"
+version = "7.2.2"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "vestige-core"
-version = "7.2.1"
+version = "7.2.2"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -7313,7 +7313,7 @@ dependencies = [
 
 [[package]]
 name = "vestige-hook"
-version = "7.2.1"
+version = "7.2.2"
 dependencies = [
  "blake3",
  "chrono",
@@ -7328,7 +7328,7 @@ dependencies = [
 
 [[package]]
 name = "vestige-mcp"
-version = "7.2.1"
+version = "7.2.2"
 dependencies = [
  "anstyle-parse",
  "anyhow",
@@ -7386,7 +7386,7 @@ dependencies = [
 
 [[package]]
 name = "vestige-observatory"
-version = "7.2.1"
+version = "7.2.2"
 dependencies = [
  "bytemuck",
  "cubecl",
@@ -7404,7 +7404,7 @@ dependencies = [
 
 [[package]]
 name = "vestige-telemetry"
-version = "7.2.1"
+version = "7.2.2"
 dependencies = [
  "bytemuck",
  "serde",
@@ -7413,7 +7413,7 @@ dependencies = [
 
 [[package]]
 name = "vestige-wiring-audit"
-version = "7.2.1"
+version = "7.2.2"
 
 [[package]]
 name = "void"
