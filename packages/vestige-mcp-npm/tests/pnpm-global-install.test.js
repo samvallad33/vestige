@@ -46,7 +46,7 @@ test('a pnpm global install exposes commands when lifecycle scripts are ignored'
 
     const env = {
       ...process.env,
-      PNPM_HOME: tempDir,
+      PNPM_HOME: globalBinDir,
       XDG_DATA_HOME: globalDir,
       PATH: `${globalBinDir}${path.delimiter}${process.env.PATH}`,
     };
