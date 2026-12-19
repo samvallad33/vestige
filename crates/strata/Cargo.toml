@@ -1,6 +1,6 @@
 [package]
 name = "strata"
-version = "7.2.1"
+version = "7.2.2"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
