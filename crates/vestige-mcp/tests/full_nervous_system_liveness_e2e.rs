@@ -261,7 +261,7 @@ fn four_crate_workspace_and_shipped_binaries_are_alive() {
         let (code, stdout, stderr) = run_cmd(&bin, &["--version"], None, &[]);
         assert_eq!(code, 0, "{} --version failed: {stderr}", bin.display());
         assert!(
-            stdout.contains("7.2.1"),
+            stdout.contains(env!("CARGO_PKG_VERSION")),
             "{} version mismatch: {stdout}",
             bin.display()
         );
@@ -277,7 +277,7 @@ fn four_crate_workspace_and_shipped_binaries_are_alive() {
         let (code, stdout, stderr) = run_cmd(&hook_bin, &["--version"], None, &[]);
         assert_eq!(code, 0, "vestige-hook --version failed: {stderr}");
         assert!(
-            stdout.contains("7.2.1"),
+            stdout.contains(env!("CARGO_PKG_VERSION")),
             "vestige-hook version mismatch: {stdout}"
         );
     }
