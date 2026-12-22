@@ -322,11 +322,22 @@ jobs:
           python3 scripts/prepare-release.py verify --assets dist/assets
           (cd dist/assets && sha256sum -c ./*.sha256)
 
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/assets/vestige-sbom.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
       - name: Attest build provenance (SLSA / Sigstore)
         if: ${{ inputs.dry_run != true }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: "dist/assets/vestige-mcp-*"
+          subject-path: |
+            dist/assets/vestige-mcp-*
+            dist/assets/vestige-sbom.cdx.json
 
       - name: Create or update GitHub Release
         if: ${{ inputs.dry_run != true }}
@@ -337,6 +348,7 @@ jobs:
           generate_release_notes: true
           files: |
             dist/assets/vestige-mcp-*
+            dist/assets/vestige-sbom.cdx.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -362,7 +374,9 @@ jobs:
         run: |
           set -euo pipefail
           MINOR="$(echo "${VER}" | awk -F. '{print $1"."$2}')"
+          CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           {
+            echo "created=${CREATED}"
             echo "tags<<EOF"
             echo "ghcr.io/samvallad33/vestige:${VER}"
             echo "ghcr.io/samvallad33/vestige:${MINOR}"
@@ -391,6 +405,16 @@ jobs:
           push: true
           build-args: |
             VESTIGE_VERSION=${{ needs.preflight.outputs.version }}
+          labels: |
+            org.opencontainers.image.title=Vestige
+            org.opencontainers.image.description=Stateful control plane for Claude Code, Cursor, and MCP agents in Rust
+            org.opencontainers.image.url=https://samvallad33.github.io/vestige/
+            org.opencontainers.image.source=https://github.com/samvallad33/vestige
+            org.opencontainers.image.version=${{ needs.preflight.outputs.version }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            io.artifacthub.package.readme-url=https://raw.githubusercontent.com/samvallad33/vestige/main/README.md
+            io.artifacthub.package.license=AGPL-3.0-only
           tags: ${{ steps.meta.outputs.tags }}
 
   build-pypi-wheels:
