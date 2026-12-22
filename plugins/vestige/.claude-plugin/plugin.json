@@ -1,0 +1,15 @@
+{
+  "name": "vestige",
+  "version": "7.2.2",
+  "description": "Vestige for Claude Code: Strata causal proof engine MCP server, Reflex hooks, and native Rust Operator gate.",
+  "author": {
+    "name": "Sam Valladares",
+    "email": "143034159+samvallad33@users.noreply.github.com",
+    "url": "https://github.com/samvallad33"
+  },
+  "homepage": "https://samvallad33.github.io/vestige/",
+  "repository": "https://github.com/samvallad33/vestige",
+  "license": "AGPL-3.0-only",
+  "keywords": ["vestige", "mcp", "memory", "strata", "reflex", "security", "guardrails"],
+  "mcpServers": "./.mcp.json"
+}
