@@ -13,6 +13,14 @@ repository.workspace = true
 publish = false
 autobins = false
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/vestige-mcp-{ target }.{ archive-format }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [features]
 default = ["codebase-git"]
 legacy-sqlite = []
