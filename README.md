@@ -6,6 +6,7 @@ Stateful control plane for Claude Code, Cursor, and MCP agents in Rust. Pre-exec
 [![License: AGPL-3.0](https://img.shields.io/github/license/samvallad33/vestige)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/samvallad33/vestige)](https://github.com/samvallad33/vestige/releases/tag/v7.2.2)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/samvallad33/vestige/badge)](https://securityscorecards.dev/viewer/?uri=github.com/samvallad33/vestige)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18505/badge)](https://www.bestpractices.dev/projects/18505)
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/vestige)](https://artifacthub.io/packages/search?repo=vestige)
 [![Glama Score](https://glama.ai/mcp/servers/samvallad33/vestige/badges/score.svg)](https://glama.ai/mcp/servers/samvallad33/vestige)
 [![Add to Cursor](https://img.shields.io/badge/Cursor-Install_MCP-000000)](cursor://anysphere.cursor-deeplink/mcp/install?name=vestige&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2ZXN0aWdlLW1jcCJdfQ==)
