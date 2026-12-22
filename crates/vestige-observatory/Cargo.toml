@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bytemuck = { workspace = true }
-cubecl = { version = "0.9", default-features = false, features = ["wgpu", "std"] }
+cubecl = { version = "0.11", default-features = false, features = ["wgpu", "std"] }
 cubecl-common = { version = "0.9", features = ["serde"] }
 vestige-telemetry = { workspace = true, default-features = false }
 wgpu = { version = "26", features = ["wgsl"] }
