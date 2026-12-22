@@ -30,8 +30,8 @@ jobs:
         include:
           - os: ubuntu-22.04
             label: ubuntu-22.04-glibc-2.35
-          - os: macos-15-intel
-            label: macos-15-intel-and-arm64-target
+          - os: macos-15
+            label: macos-15-arm64-and-intel-target
           - os: windows-latest
             label: windows-latest-msvc-full-features
     steps:
@@ -85,9 +85,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -f crates/vestige-core/tests/retrieval_q16_determinism_and_wave5_ratchet.rs ]; then
-            cargo nextest run --locked --profile ci -p vestige-core --test retrieval_q16_determinism_and_wave5_ratchet
+            cargo nextest run --locked --profile ci --all-features -p vestige-core --test retrieval_q16_determinism_and_wave5_ratchet
           else
-            cargo nextest run --locked --profile ci -p vestige-core --test wave5_q16_solvers_e2e --test q16_focusing_and_unicode_proptest
+            cargo nextest run --locked --profile ci --all-features -p vestige-core --test wave5_q16_solvers_e2e --test q16_focusing_and_unicode_proptest
           fi
           PY_BIN=python3
           command -v python3 >/dev/null 2>&1 || PY_BIN=python
@@ -113,14 +113,13 @@ jobs:
           bash scripts/check-linux-glibc.sh target/release/vestige-hook
           bash scripts/smoke-vestige-mcp.sh target/release/vestige-mcp
 
-      - name: Cross-check Apple Silicon (aarch64-apple-darwin) on macos-15-intel
-        if: matrix.os == 'macos-15-intel'
+      - name: Cross-check Intel macOS (x86_64-apple-darwin) on macos-15
+        if: matrix.os == 'macos-15'
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
 
         run: |
-          rustup target add aarch64-apple-darwin
-          cargo check --locked --workspace --all-targets --all-features --target aarch64-apple-darwin
-          cargo build --locked --release --target aarch64-apple-darwin -p vestige-hook -p vestige-mcp
+          rustup target add x86_64-apple-darwin
+          cargo check --locked --workspace --all-targets --all-features --target x86_64-apple-darwin
