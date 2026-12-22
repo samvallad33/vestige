@@ -1,0 +1,18 @@
+pkgbase = vestige-bin
+	pkgdesc = Stateful local-first Rust control plane, causal memory ledger, and proof-carrying PR engine for AI coding agents
+	pkgver = {{VERSION}}
+	pkgrel = 1
+	url = https://github.com/samvallad33/vestige
+	arch = x86_64
+	arch = aarch64
+	license = AGPL-3.0-only
+	provides = vestige
+	provides = vestige-mcp
+	provides = vestige-hook
+	conflicts = vestige
+	source_x86_64 = https://github.com/samvallad33/vestige/releases/download/v{{VERSION}}/vestige-mcp-x86_64-unknown-linux-gnu.tar.gz
+	sha256sums_x86_64 = {{SHA256_X86_64_UNKNOWN_LINUX_GNU}}
+	source_aarch64 = https://github.com/samvallad33/vestige/releases/download/v{{VERSION}}/vestige-mcp-aarch64-unknown-linux-gnu.tar.gz
+	sha256sums_aarch64 = {{SHA256_AARCH64_UNKNOWN_LINUX_GNU}}
+
+pkgname = vestige-bin
