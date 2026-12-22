@@ -4,7 +4,8 @@ Stateful control plane for Claude Code, Cursor, and MCP agents in Rust. Pre-exec
 
 [![Rust](https://img.shields.io/badge/Rust-000000)](https://github.com/samvallad33/vestige)
 [![License: AGPL-3.0](https://img.shields.io/github/license/samvallad33/vestige)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/samvallad33/vestige)](https://github.com/samvallad33/vestige/releases/tag/v7.2.1)
+[![Release](https://img.shields.io/github/v/release/samvallad33/vestige)](https://github.com/samvallad33/vestige/releases/tag/v7.2.2)
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/samvallad33/vestige/badge)](https://securityscorecards.dev/viewer/?uri=github.com/samvallad33/vestige)
 [![Glama Score](https://glama.ai/mcp/servers/samvallad33/vestige/badges/score.svg)](https://glama.ai/mcp/servers/samvallad33/vestige)
 [![Add to Cursor](https://img.shields.io/badge/Cursor-Install_MCP-000000)](cursor://anysphere.cursor-deeplink/mcp/install?name=vestige&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2ZXN0aWdlLW1jcCJdfQ==)
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-0098FF)](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%7B%22name%22%3A%22vestige%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22vestige-mcp%22%5D%7D)
@@ -31,13 +32,14 @@ Each installer verifies SHA-256 checksums and installs `vestige-mcp`, `vestige`,
 <details>
 <summary>Scoop, Docker OCI, standalone binaries, manual MCP JSON, Nix, and GitHub Actions</summary>
 
-- Scoop on Windows: `scoop bucket add vestige https://github.com/samvallad33/scoop-bucket && scoop install vestige`
-- OCI container: `docker run -i --rm ghcr.io/samvallad33/vestige:7.2.1`
-- Prebuilt binaries for macOS, Linux, Windows, and Android: [GitHub Releases v7.2.1](https://github.com/samvallad33/vestige/releases/tag/v7.2.1)
+- Scoop on Windows via Main bucket: `scoop install vestige`
+- Mise / Aqua: `mise use -g aqua:samvallad33/vestige`
+- OCI container: `docker run -i --rm ghcr.io/samvallad33/vestige:7.2.2`
+- Prebuilt binaries for macOS, Linux, Windows, and Android: [GitHub Releases v7.2.2](https://github.com/samvallad33/vestige/releases/tag/v7.2.2)
 - Nix: `nix run github:samvallad33/vestige`
 - Manual MCP config: `{"mcpServers":{"vestige":{"command":"uvx","args":["vestige-mcp"]}}}`
 - Proof-Carrying PR Action: `uses: samvallad33/proof-carrying-pr-action@v1`
-- Causal Gate and Shield PR Action: `uses: samvallad33/vestige@v7.2.1`
+- Causal Gate and Shield PR Action: `uses: samvallad33/vestige@v7.2.2`
 
 </details>
 
