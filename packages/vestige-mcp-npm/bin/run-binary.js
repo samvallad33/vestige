@@ -35,6 +35,16 @@ function installBinary() {
   if (result.status !== 0) throw new Error(`Vestige binary installation exited with status ${result.status}`);
 }
 
+function ensureExecutable(binaryPath) {
+  if (os.platform() === 'win32') return;
+  try {
+    const mode = fs.statSync(binaryPath).mode;
+    if ((mode & 0o111) === 0) {
+      fs.chmodSync(binaryPath, 0o755);
+    }
+  } catch {}
+}
+
 function runBinary(name, displayName, args) {
   const binaryName = os.platform() === 'win32' ? `${name}.exe` : name;
   let binaryPath = [path.join(__dirname, binaryName), resolveFromPlatformPackage(binaryName)]
@@ -49,9 +59,11 @@ function runBinary(name, displayName, args) {
     process.exit(1);
   }
 
+  ensureExecutable(binaryPath);
+
   const child = spawn(binaryPath, args, { stdio: 'inherit' });
   child.on('error', (err) => { console.error(`Failed to start ${displayName}:`, err.message); process.exit(1); });
   child.on('exit', (code) => process.exit(code ?? 0));
 }
 
-module.exports = { runBinary };
+module.exports = { ensureExecutable, runBinary };
