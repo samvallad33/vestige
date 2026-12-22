@@ -384,10 +384,8 @@ pub fn find_parenthetical_prose(prose: &str) -> Option<String> {
             // and 2-word technical/date/standard labels containing digits like `(SOC 2)` or `(Dec 2026)`.
             let words: Vec<&str> = trimmed.split_whitespace().collect();
             let is_single_token_tag = words.len() <= 1;
-            let is_short_numeric_label = words.len() == 2
-                && words
-                    .iter()
-                    .any(|w| w.chars().any(|c| c.is_ascii_digit()));
+            let is_short_numeric_label =
+                words.len() == 2 && words.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()));
             if !is_short_index && !is_single_token_tag && !is_short_numeric_label {
                 return Some(format!(
                     "({})",
@@ -545,9 +543,26 @@ mod parenthetical_tests {
     #[test]
     fn skips_technical_tags_and_catches_prose_asides() {
         assert_eq!(find_parenthetical_prose("Vestige (v7.2.2) is live."), None);
-        assert_eq!(find_parenthetical_prose("Licensed under (AGPL-3.0-only)."), None);
-        assert_eq!(find_parenthetical_prose("Compliance for (SOC 2) and (Dec 2026)."), None);
-        assert_eq!(find_parenthetical_prose("Benchmark suite (125 queries) passes."), None);
+        assert_eq!(
+            find_parenthetical_prose("Licensed under (AGPL-3.0-only)."),
+            None
+        );
+        assert_eq!(
+            find_parenthetical_prose("Compliance for (SOC 2) and (Dec 2026)."),
+            None
+        );
+        assert_eq!(
+            find_parenthetical_prose("Benchmark suite (125 queries) passes."),
+            None
+        );
+        assert_eq!(
+            find_parenthetical_prose("Item (a) and empty () stay allowed."),
+            None
+        );
+        assert_eq!(
+            find_parenthetical_prose("Fast engine (very good) ships today."),
+            Some("(very good)".to_string())
+        );
         assert!(
             find_parenthetical_prose("Vestige runs locally (which is why it never leaks data).")
                 .is_some()

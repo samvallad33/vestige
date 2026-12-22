@@ -469,9 +469,7 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
                 if room >= 320 {
                     let preview_cap = room.saturating_sub(180).min(240);
                     let preview: String = body.chars().take(preview_cap).collect();
-                    let stub = format!(
-                        "{preview}… [call recall(handle='{id}') for full text]"
-                    );
+                    let stub = format!("{preview}… [call recall(handle='{id}') for full text]");
                     let stub_line = json!({"id": id, "text": stub, "entities": row.get("tags")})
                         .to_string()
                         .len()

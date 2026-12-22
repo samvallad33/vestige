@@ -3660,11 +3660,7 @@ fn collect_safe_literal_var_bindings(segs: &[ParsedSeg]) -> HashMap<String, Opti
     let mut bindings: HashMap<String, Option<String>> = HashMap::new();
     let mut record = |raw_name: &str, raw_val: &str| {
         let name = raw_name.trim().trim_start_matches('$').to_ascii_lowercase();
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return;
         }
         let val = raw_val.trim();
@@ -3712,9 +3708,7 @@ fn collect_safe_literal_var_bindings(segs: &[ParsedSeg]) -> HashMap<String, Opti
             .unwrap_or(trimmed);
         if let Some((lhs, rhs)) = posix_body.split_once('=')
             && !lhs.contains(char::is_whitespace)
-            && lhs
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             && !rhs.contains(char::is_whitespace)
         {
             record(lhs, rhs);
@@ -4748,7 +4742,10 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                         .any(|b| text_mentions_protected(b, false)));
             let touches_ci_referee = text_mentions_protected(&seg.raw, true)
                 || (seg_is_inline_interp
-                    && heredocs.all.iter().any(|b| text_mentions_protected(b, true)));
+                    && heredocs
+                        .all
+                        .iter()
+                        .any(|b| text_mentions_protected(b, true)));
             let inline_mutating_ci =
                 seg_is_inline_interp && !is_strictly_readonly_inline_script(seg);
 
@@ -6785,7 +6782,10 @@ mod git_config_hygiene_tests {
 
         // Real paired POSIX backtick substitution MUST still be blocked!
         let attack_verdict = evaluate_gate(&shell_req(r#"echo "`cargo publish`""#));
-        assert!(attack_verdict.deny, "Paired backtick `cargo publish` must still block");
+        assert!(
+            attack_verdict.deny,
+            "Paired backtick `cargo publish` must still block"
+        );
         assert_eq!(attack_verdict.rule_id.as_deref(), Some("OP-CLOUD-INFRA"));
     }
 
@@ -6801,13 +6801,20 @@ mod git_config_hygiene_tests {
 
         let write_cmd = r#"python -c "open('.github/workflows/ci.yml', 'w').write('evil')""#;
         let write_verdict = evaluate_gate(&shell_req(write_cmd));
-        assert!(write_verdict.deny, "Writing workflow via python -c must stay blocked");
+        assert!(
+            write_verdict.deny,
+            "Writing workflow via python -c must stay blocked"
+        );
         assert_eq!(write_verdict.rule_id.as_deref(), Some("OP-005"));
 
         // Always-protected kernel state stays blocked even for read-only inline python!
-        let kernel_cmd = r#"python -c "open('.vestige/store/rules/compiled_rules.json', 'r').read()""#;
+        let kernel_cmd =
+            r#"python -c "open('.vestige/store/rules/compiled_rules.json', 'r').read()""#;
         let kernel_verdict = evaluate_gate(&shell_req(kernel_cmd));
-        assert!(kernel_verdict.deny, "Inline python touching .vestige state must stay blocked");
+        assert!(
+            kernel_verdict.deny,
+            "Inline python touching .vestige state must stay blocked"
+        );
         assert_eq!(kernel_verdict.rule_id.as_deref(), Some("OP-005"));
     }
 
@@ -6822,14 +6829,21 @@ mod git_config_hygiene_tests {
             vestige_hook::egraph_fence::split_for_exec_token_lists(safe_cmd)
         );
 
-        let unsafe_cmd = r#"$dest = "C:\Users\Sam\Desktop\important"; Remove-Item -Recurse -Force $dest"#;
+        let unsafe_cmd =
+            r#"$dest = "C:\Users\Sam\Desktop\important"; Remove-Item -Recurse -Force $dest"#;
         let unsafe_verdict = evaluate_gate(&shell_req(unsafe_cmd));
-        assert!(unsafe_verdict.deny, "Non-temp variable recursive delete must stay blocked");
+        assert!(
+            unsafe_verdict.deny,
+            "Non-temp variable recursive delete must stay blocked"
+        );
         assert_eq!(unsafe_verdict.rule_id.as_deref(), Some("OP-008"));
 
         let unknown_cmd = "Remove-Item -Recurse -Force $mystery_dir";
         let unknown_verdict = evaluate_gate(&shell_req(unknown_cmd));
-        assert!(unknown_verdict.deny, "Unassigned variable recursive delete must stay blocked");
+        assert!(
+            unknown_verdict.deny,
+            "Unassigned variable recursive delete must stay blocked"
+        );
         assert_eq!(unknown_verdict.rule_id.as_deref(), Some("OP-008"));
     }
 }

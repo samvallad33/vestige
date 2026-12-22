@@ -1465,3 +1465,29 @@ pub fn canonical_eclass_hash(expr: &str) -> [u8; 32] {
     hasher.update(form.as_bytes());
     *hasher.finalize().as_bytes()
 }
+
+#[cfg(test)]
+mod backtick_tests {
+    use super::extract_command_substitutions;
+
+    #[test]
+    fn skips_powershell_double_quoted_escapes_and_extracts_paired_backticks() {
+        assert!(
+            extract_command_substitutions(r#"$wf -split "`n" | Select-String "foo""#).is_empty()
+        );
+        assert!(extract_command_substitutions(r#"Write-Host "hello`r`nworld""#).is_empty());
+        assert!(extract_command_substitutions(r#"echo "unclosed `n tail""#).is_empty());
+        assert_eq!(
+            extract_command_substitutions("echo `whoami`"),
+            vec!["whoami".to_string()]
+        );
+        assert_eq!(
+            extract_command_substitutions(r#"echo "`date`" and `id`"#),
+            vec!["date".to_string(), "id".to_string()]
+        );
+        assert_eq!(
+            extract_command_substitutions(r#"echo `echo \`hi\``"#),
+            vec!["echo `hi`".to_string()]
+        );
+    }
+}
