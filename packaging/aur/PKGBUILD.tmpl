@@ -1,0 +1,20 @@
+# Maintainer: Sam Valladares <143034159+samvallad33@users.noreply.github.com>
+pkgname=vestige-bin
+pkgver={{VERSION}}
+pkgrel=1
+pkgdesc="Stateful local-first Rust control plane, causal memory ledger, and proof-carrying PR engine for AI coding agents"
+arch=('x86_64' 'aarch64')
+url="https://github.com/samvallad33/vestige"
+license=('AGPL-3.0-only')
+provides=('vestige' 'vestige-mcp' 'vestige-hook')
+conflicts=('vestige')
+source_x86_64=("https://github.com/samvallad33/vestige/releases/download/v${pkgver}/vestige-mcp-x86_64-unknown-linux-gnu.tar.gz")
+source_aarch64=("https://github.com/samvallad33/vestige/releases/download/v${pkgver}/vestige-mcp-aarch64-unknown-linux-gnu.tar.gz")
+sha256sums_x86_64=('{{SHA256_X86_64_UNKNOWN_LINUX_GNU}}')
+sha256sums_aarch64=('{{SHA256_AARCH64_UNKNOWN_LINUX_GNU}}')
+
+package() {
+  for bin in vestige-mcp vestige vestige-hook vestige-restore vestige-upgrade; do
+    install -Dm755 "${srcdir}/${bin}" "${pkgdir}/usr/bin/${bin}"
+  done
+}

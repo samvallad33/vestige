@@ -1,0 +1,42 @@
+{
+  "version": "{{VERSION}}",
+  "description": "Stateful local-first Rust control plane, causal memory ledger, and proof-carrying PR engine for AI coding agents",
+  "homepage": "https://samvallad33.github.io/vestige/",
+  "license": "AGPL-3.0-only",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/samvallad33/vestige/releases/download/v{{VERSION}}/vestige-mcp-x86_64-pc-windows-msvc.zip",
+      "hash": "{{SHA256_X86_64_PC_WINDOWS_MSVC}}"
+    },
+    "arm64": {
+      "url": "https://github.com/samvallad33/vestige/releases/download/v{{VERSION}}/vestige-mcp-aarch64-pc-windows-msvc.zip",
+      "hash": "{{SHA256_AARCH64_PC_WINDOWS_MSVC}}"
+    }
+  },
+  "bin": [
+    "vestige-mcp.exe",
+    "vestige.exe",
+    "vestige-hook.exe",
+    "vestige-restore.exe",
+    "vestige-upgrade.exe"
+  ],
+  "checkver": {
+    "github": "https://github.com/samvallad33/vestige"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/samvallad33/vestige/releases/download/v$version/vestige-mcp-x86_64-pc-windows-msvc.zip",
+        "hash": {
+          "url": "$url.sha256"
+        }
+      },
+      "arm64": {
+        "url": "https://github.com/samvallad33/vestige/releases/download/v$version/vestige-mcp-aarch64-pc-windows-msvc.zip",
+        "hash": {
+          "url": "$url.sha256"
+        }
+      }
+    }
+  }
+}
