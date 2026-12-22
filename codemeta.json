@@ -1,0 +1,40 @@
+{
+  "@context": "https://w3id.org/codemeta/3.1",
+  "@type": "SoftwareSourceCode",
+  "name": "Vestige",
+  "description": "Stateful local-first Rust control plane, tamper-evident BLAKE3 audit ledger (Strata), deterministic zero-vector causal memory, and offline Ed25519 in-toto Statement v1 DSSE proof-carrying PR engine for MCP coding agents.",
+  "version": "7.2.2",
+  "datePublished": "2026-12-20",
+  "license": "https://spdx.org/licenses/AGPL-3.0-only",
+  "codeRepository": "https://github.com/samvallad33/vestige",
+  "url": "https://samvallad33.github.io/vestige/",
+  "issueTracker": "https://github.com/samvallad33/vestige/issues",
+  "downloadUrl": "https://github.com/samvallad33/vestige/releases/tag/v7.2.2",
+  "programmingLanguage": ["Rust", "Python", "TypeScript"],
+  "operatingSystem": ["Linux", "macOS", "Windows", "Android"],
+  "applicationCategory": ["Security", "DeveloperApplication"],
+  "author": [
+    {
+      "@type": "Person",
+      "givenName": "Sam",
+      "familyName": "Valladares",
+      "identifier": "https://github.com/samvallad33"
+    }
+  ],
+  "keywords": [
+    "model-context-protocol",
+    "ai-agent-security",
+    "deterministic-retrieval",
+    "causal-memory",
+    "in-toto",
+    "dsse",
+    "blake3",
+    "ed25519",
+    "rust",
+    "coding-agents",
+    "eu-ai-act",
+    "supply-chain-security"
+  ],
+  "developmentStatus": "active",
+  "isAccessibleForFree": true
+}
