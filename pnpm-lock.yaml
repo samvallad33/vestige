@@ -23,13 +23,13 @@ importers:
         version: 1.63.0
       '@sveltejs/adapter-static':
         specifier: ^3.0.0
-        version: 3.0.10(@sveltejs/kit@2.70.3(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.59.2)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))(svelte@5.59.2)(typescript@6.0.3)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))
+        version: 3.0.10(@sveltejs/kit@2.70.3(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.61.1)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))(svelte@5.61.1)(typescript@6.0.3)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))
       '@sveltejs/kit':
         specifier: ^2.70.3
-        version: 2.70.3(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.59.2)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))(svelte@5.59.2)(typescript@6.0.3)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))
+        version: 2.70.3(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.61.1)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))(svelte@5.61.1)(typescript@6.0.3)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))
       '@sveltejs/vite-plugin-svelte':
         specifier: ^7.3.2
-        version: 7.3.2(svelte@5.59.2)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))
+        version: 7.3.2(svelte@5.61.1)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))
       '@tailwindcss/vite':
         specifier: ^4.3.5
         version: 4.3.5(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))
@@ -43,11 +43,11 @@ importers:
         specifier: ^0.1.74
         version: 0.1.74
       svelte:
-        specifier: ^5.59.2
-        version: 5.59.2
+        specifier: ^5.61.1
+        version: 5.61.1
       svelte-check:
         specifier: ^4.7.8
-        version: 4.7.8(picomatch@4.0.7)(svelte@5.59.2)(typescript@6.0.3)
+        version: 4.7.8(picomatch@4.0.7)(svelte@5.61.1)(typescript@6.0.3)
       tailwindcss:
         specifier: ^4.3.5
         version: 4.3.5
@@ -78,35 +78,6 @@ importers:
   packages/mcp-win32-x64: {}
 
   packages/vestige-client: {}
-
-  packages/vestige-guard: {}
-
-  packages/vestige-init:
-    optionalDependencies:
-      '@vestige/mcp-darwin-arm64':
-        specifier: 7.2.1
-        version: link:../mcp-darwin-arm64
-      '@vestige/mcp-darwin-x64':
-        specifier: 7.2.1
-        version: link:../mcp-darwin-x64
-      '@vestige/mcp-linux-arm64':
-        specifier: 7.2.1
-        version: link:../mcp-linux-arm64
-      '@vestige/mcp-linux-arm64-musl':
-        specifier: 7.2.1
-        version: link:../mcp-linux-arm64-musl
-      '@vestige/mcp-linux-x64':
-        specifier: 7.2.1
-        version: link:../mcp-linux-x64
-      '@vestige/mcp-linux-x64-musl':
-        specifier: 7.2.1
-        version: link:../mcp-linux-x64-musl
-      '@vestige/mcp-win32-arm64':
-        specifier: 7.2.1
-        version: link:../mcp-win32-arm64
-      '@vestige/mcp-win32-x64':
-        specifier: 7.2.1
-        version: link:../mcp-win32-x64
 
   packages/vestige-mcp-npm: {}
 
@@ -734,8 +705,8 @@ packages:
       svelte: ^4.0.0 || ^5.0.0-next.0
       typescript: ^5.0.0 || ^6.0.0
 
-  svelte@5.59.2:
-    resolution: {integrity: sha512-XsSgJYzoRJ1GfD5IOJorwRy77eIEv8I1p+3wDQGkDIEbVd8BFXCy4PTQ8diPtuazRRHq6IWidBg2m3rDrqNtcA==}
+  svelte@5.61.1:
+    resolution: {integrity: sha512-2YU/U7NOZETqZwyug2CM/tGF361yMEq6XwRvs1pArKGUixpLTbPKUN8oFuDi26Vtzj0QDuullT3NEAuRW4j0FQ==}
     engines: {node: '>=18'}
 
   tailwindcss@4.3.5:
@@ -980,15 +951,15 @@ snapshots:
     dependencies:
       acorn: 8.18.0
 
-  '@sveltejs/adapter-static@3.0.10(@sveltejs/kit@2.70.3(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.59.2)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))(svelte@5.59.2)(typescript@6.0.3)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))':
+  '@sveltejs/adapter-static@3.0.10(@sveltejs/kit@2.70.3(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.61.1)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))(svelte@5.61.1)(typescript@6.0.3)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))':
     dependencies:
-      '@sveltejs/kit': 2.70.3(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.59.2)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))(svelte@5.59.2)(typescript@6.0.3)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))
+      '@sveltejs/kit': 2.70.3(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.61.1)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))(svelte@5.61.1)(typescript@6.0.3)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))
 
-  '@sveltejs/kit@2.70.3(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.59.2)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))(svelte@5.59.2)(typescript@6.0.3)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))':
+  '@sveltejs/kit@2.70.3(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.61.1)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0)))(svelte@5.61.1)(typescript@6.0.3)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))':
     dependencies:
       '@standard-schema/spec': 1.1.0
       '@sveltejs/acorn-typescript': 1.0.13(acorn@8.18.0)
-      '@sveltejs/vite-plugin-svelte': 7.3.2(svelte@5.59.2)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))
+      '@sveltejs/vite-plugin-svelte': 7.3.2(svelte@5.61.1)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))
       '@types/cookie': 0.6.0
       acorn: 8.18.0
       cookie: 0.6.0
@@ -999,18 +970,18 @@ snapshots:
       mrmime: 2.0.1
       set-cookie-parser: 3.1.2
       sirv: 3.0.2
-      svelte: 5.59.2
+      svelte: 5.61.1
       vite: 8.4.0(@types/node@24.13.3)(jiti@2.7.0)
     optionalDependencies:
       typescript: 6.0.3
 
   '@sveltejs/load-config@0.2.3': {}
 
-  '@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.59.2)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))':
+  '@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.61.1)(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))':
     dependencies:
       deepmerge: 4.3.1
       obug: 3.0.0
-      svelte: 5.59.2
+      svelte: 5.61.1
       vite: 8.4.0(@types/node@24.13.3)(jiti@2.7.0)
       vitefu: 1.1.3(vite@8.4.0(@types/node@24.13.3)(jiti@2.7.0))
 
@@ -1347,7 +1318,7 @@ snapshots:
 
   std-env@4.3.0: {}
 
-  svelte-check@4.7.8(picomatch@4.0.7)(svelte@5.59.2)(typescript@6.0.3):
+  svelte-check@4.7.8(picomatch@4.0.7)(svelte@5.61.1)(typescript@6.0.3):
     dependencies:
       '@jridgewell/trace-mapping': 0.3.31
       '@sveltejs/load-config': 0.2.3
@@ -1355,12 +1326,12 @@ snapshots:
       fdir: 6.5.0(picomatch@4.0.7)
       picocolors: 1.1.1
       sade: 1.8.1
-      svelte: 5.59.2
+      svelte: 5.61.1
       typescript: 6.0.3
     transitivePeerDependencies:
       - picomatch
 
-  svelte@5.59.2:
+  svelte@5.61.1:
     dependencies:
       '@jridgewell/remapping': 2.3.5
       '@jridgewell/sourcemap-codec': 1.6.0
