@@ -8,6 +8,7 @@ Stateful control plane for Claude Code, Cursor, and MCP agents in Rust. Pre-exec
 [![Glama Score](https://glama.ai/mcp/servers/samvallad33/vestige/badges/score.svg)](https://glama.ai/mcp/servers/samvallad33/vestige)
 [![Add to Cursor](https://img.shields.io/badge/Cursor-Install_MCP-000000)](cursor://anysphere.cursor-deeplink/mcp/install?name=vestige&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2ZXN0aWdlLW1jcCJdfQ==)
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-0098FF)](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%7B%22name%22%3A%22vestige%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22vestige-mcp%22%5D%7D)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/samvallad33/vestige)
 
 ## Install in one command
 
