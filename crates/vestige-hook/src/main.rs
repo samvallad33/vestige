@@ -6845,5 +6845,35 @@ mod git_config_hygiene_tests {
             "Unassigned variable recursive delete must stay blocked"
         );
         assert_eq!(unknown_verdict.rule_id.as_deref(), Some("OP-008"));
+
+        // Reassigned to a different literal MUST poison and block.
+        let reassigned_cmd = r#"$dest = "C:\Users\Sam\AppData\Local\Temp\a"; $dest = "C:\Users\Sam\Desktop\b"; Remove-Item -Recurse -Force $dest"#;
+        let reassigned_verdict = evaluate_gate(&shell_req(reassigned_cmd));
+        assert!(
+            reassigned_verdict.deny,
+            "Reassigned variable must stay blocked"
+        );
+        assert_eq!(reassigned_verdict.rule_id.as_deref(), Some("OP-008"));
+
+        // Reassigned to identical literal stays safe.
+        let same_cmd = r#"$dest = "C:\Users\Sam\AppData\Local\Temp\a"; $dest = "c:\users\sam\appdata\local\temp\a"; Remove-Item -Recurse -Force $dest"#;
+        let same_verdict = evaluate_gate(&shell_req(same_cmd));
+        assert!(
+            !same_verdict.deny,
+            "Identical literal reassignment stays safe"
+        );
+    }
+
+    #[test]
+    fn collect_safe_literal_var_bindings_handles_posix_and_poisoning() {
+        let segs = parse_shell_commands(
+            r#"export tmpdir="/tmp/work"; other="$HOME"; bad-name=1; same="/tmp/ok"; same="/tmp/ok"; diff="/tmp/a"; diff="/tmp/b""#,
+        );
+        let b = collect_safe_literal_var_bindings(&segs);
+        assert_eq!(b.get("tmpdir"), Some(&Some("/tmp/work".to_string())));
+        assert_eq!(b.get("other"), Some(&None));
+        assert_eq!(b.get("same"), Some(&Some("/tmp/ok".to_string())));
+        assert_eq!(b.get("diff"), Some(&None));
+        assert_eq!(b.get("bad-name"), None);
     }
 }

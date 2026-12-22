@@ -1472,11 +1472,18 @@ mod backtick_tests {
 
     #[test]
     fn skips_powershell_double_quoted_escapes_and_extracts_paired_backticks() {
-        assert!(
-            extract_command_substitutions(r#"$wf -split "`n" | Select-String "foo""#).is_empty()
+        assert_eq!(
+            extract_command_substitutions(r#"$wf -split "`n" | Select-String "foo""#),
+            Vec::<String>::new()
         );
-        assert!(extract_command_substitutions(r#"Write-Host "hello`r`nworld""#).is_empty());
-        assert!(extract_command_substitutions(r#"echo "unclosed `n tail""#).is_empty());
+        assert_eq!(
+            extract_command_substitutions(r#"Write-Host "hello`r`nworld""#),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_command_substitutions(r#"echo "unclosed `n tail""#),
+            Vec::<String>::new()
+        );
         assert_eq!(
             extract_command_substitutions("echo `whoami`"),
             vec!["whoami".to_string()]
@@ -1486,7 +1493,7 @@ mod backtick_tests {
             vec!["date".to_string(), "id".to_string()]
         );
         assert_eq!(
-            extract_command_substitutions(r#"echo `echo \`hi\``"#),
+            extract_command_substitutions(r"echo `echo \`hi\``"),
             vec!["echo `hi`".to_string()]
         );
     }
