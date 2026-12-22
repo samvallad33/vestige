@@ -1105,6 +1105,35 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
 fn is_public_copy_path(fp: &str) -> bool {
     let low = fp.replace('\\', "/").to_ascii_lowercase();
     let base = low.rsplit('/').next().unwrap_or(&low);
+    // Internal scratch plans, agent-brain artifacts, temp files, and agent meta-rules are NOT public copy.
+    if [
+        "/.gemini/antigravity/brain/",
+        "/.vestige/",
+        "/.claude/",
+        "/.cursor/",
+        "/.opencode/",
+        "/scratch/",
+        "/appdata/local/temp/",
+        "/tmp/",
+    ]
+    .iter()
+    .any(|frag| low.contains(frag))
+        || matches!(
+            base,
+            "agents.md"
+                | "claude.md"
+                | "gemini.md"
+                | "handoff.md"
+                | "plan.md"
+                | "notes.md"
+                | "experiment_log.md"
+                | "skeptic_audit.md"
+        )
+        || base.ends_with("_plan.md")
+        || base.ends_with("-plan.md")
+    {
+        return false;
+    }
     Path::new(base).extension().is_some_and(|ext| {
         ["md", "mdx", "txt", "rst", "adoc"]
             .iter()
