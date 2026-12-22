@@ -583,9 +583,8 @@ fn extract_embedded_shell_fragments(seg: &str, command_subs_only: bool) -> Vec<S
             continue;
         }
         if c == '`' && !in_single {
-            // PowerShell uses backtick escapes inside double quotes (`n, `r, `t, `", `$, etc.).
-            // Treat a backtick as a POSIX command substitution ONLY when a closing backtick exists
-            // and it is not a PowerShell escape sequence terminating a quoted literal.
+            // Skip PowerShell escape sequences inside double quotes (`n, `r, `t, `", `$, etc.)
+            // that terminate a quoted literal or precede another backtick escape.
             let is_ps_escape_at_quote_end = in_double
                 && chars.get(i.saturating_add(1)).is_some_and(|nx| {
                     matches!(
@@ -621,15 +620,6 @@ fn extract_embedded_shell_fragments(seg: &str, command_subs_only: bool) -> Vec<S
                     frags.push(inner.trim().to_string());
                 }
                 i = j.saturating_add(1);
-            } else if in_double
-                && chars.get(i.saturating_add(1)).is_some_and(|nx| {
-                    matches!(
-                        nx.to_ascii_lowercase(),
-                        'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' | '"' | '\'' | '$'
-                    )
-                })
-            {
-                i = i.saturating_add(2);
             } else {
                 i = i.saturating_add(1);
             }
@@ -6798,6 +6788,15 @@ mod git_config_hygiene_tests {
             "Read-only python YAML validation of workflows must not trigger OP-005: {:?}",
             ro_verdict.reason
         );
+        assert!(
+            !evaluate_gate(&shell_req("echo .github/workflows/ci.yml")).deny,
+            "Plain echo mentioning workflow path must not trigger OP-005"
+        );
+        let benign_inline = r#"python -c "open('notes.txt', 'w').write('ok')""#;
+        assert!(
+            !evaluate_gate(&shell_req(benign_inline)).deny,
+            "Mutating inline python outside protected paths must not trigger OP-005"
+        );
 
         let write_cmd = r#"python -c "open('.github/workflows/ci.yml', 'w').write('evil')""#;
         let write_verdict = evaluate_gate(&shell_req(write_cmd));
@@ -6862,6 +6861,12 @@ mod git_config_hygiene_tests {
             !same_verdict.deny,
             "Identical literal reassignment stays safe"
         );
+
+        let underscore_cmd = r#"$tmp_dir = "C:\Users\Sam\AppData\Local\Temp\b"; Remove-Item -Recurse -Force $tmp_dir"#;
+        assert!(
+            !evaluate_gate(&shell_req(underscore_cmd)).deny,
+            "Temp variable with underscore must resolve cleanly"
+        );
     }
 
     #[test]
@@ -6881,6 +6886,14 @@ mod git_config_hygiene_tests {
         assert_eq!(
             extract_embedded_shell_fragments("echo `whoami`", false),
             vec!["whoami".to_string()]
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments(r#"echo "`rm foo`""#, false),
+            vec!["rm foo".to_string()]
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments("echo `n`", false),
+            vec!["n".to_string()]
         );
         assert_eq!(
             extract_embedded_shell_fragments(r"echo `echo \`hi\``", false),

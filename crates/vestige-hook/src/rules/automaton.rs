@@ -377,16 +377,13 @@ pub fn find_parenthetical_prose(prose: &str) -> Option<String> {
             && let Some(close_rel) = find_balanced_paren(after, 240)
         {
             let trimmed = after.get(..close_rel).unwrap_or("").trim();
-            let is_short_index = !trimmed.is_empty()
-                && trimmed.len() <= 2
-                && trimmed.chars().all(|c| c.is_ascii_alphanumeric());
             // Skip single-token technical tags like `(v7.2.2)`, `(2026)`, `(AGPL-3.0-only)`, `(100%)`, `(DSSE)`
             // and 2-word technical/date/standard labels containing digits like `(SOC 2)` or `(Dec 2026)`.
             let words: Vec<&str> = trimmed.split_whitespace().collect();
             let is_single_token_tag = words.len() <= 1;
             let is_short_numeric_label =
                 words.len() == 2 && words.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()));
-            if !is_short_index && !is_single_token_tag && !is_short_numeric_label {
+            if !is_single_token_tag && !is_short_numeric_label {
                 return Some(format!(
                     "({})",
                     trimmed.chars().take(48).collect::<String>()

@@ -388,7 +388,7 @@ fn extract_command_substitutions(input: &str) -> Vec<String> {
         }
         if !in_single && ch == '`' {
             // Skip PowerShell escape sequences inside double quotes (`n, `r, `t, `", `$, etc.)
-            // and require a closing backtick before treating as a POSIX command substitution.
+            // that terminate a quoted literal or precede another backtick escape.
             let is_ps_escape_at_quote_end = in_double
                 && chars.get(i.saturating_add(1)).is_some_and(|nx| {
                     matches!(
@@ -408,7 +408,7 @@ fn extract_command_substitutions(input: &str) -> Vec<String> {
             let mut found_close = false;
             while let Some(&c) = chars.get(j) {
                 if c == '\\'
-                    && let Some(&nx) = chars.get(j + 1)
+                    && let Some(&nx) = chars.get(j.saturating_add(1))
                 {
                     if matches!(nx, '`' | '\\' | '$') {
                         inner.push(nx);
@@ -431,15 +431,6 @@ fn extract_command_substitutions(input: &str) -> Vec<String> {
                     subs.push(inner.trim().to_string());
                 }
                 i = j.saturating_add(1);
-            } else if in_double
-                && chars.get(i.saturating_add(1)).is_some_and(|nx| {
-                    matches!(
-                        nx.to_ascii_lowercase(),
-                        'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' | '"' | '\'' | '$'
-                    )
-                })
-            {
-                i = i.saturating_add(2);
             } else {
                 i = i.saturating_add(1);
             }
@@ -1491,6 +1482,14 @@ mod backtick_tests {
         assert_eq!(
             extract_command_substitutions(r#"echo "`date`" and `id`"#),
             vec!["date".to_string(), "id".to_string()]
+        );
+        assert_eq!(
+            extract_command_substitutions(r#"echo "`rm foo`""#),
+            vec!["rm foo".to_string()]
+        );
+        assert_eq!(
+            extract_command_substitutions("echo `n`"),
+            vec!["n".to_string()]
         );
         assert_eq!(
             extract_command_substitutions(r"echo `echo \`hi\``"),
