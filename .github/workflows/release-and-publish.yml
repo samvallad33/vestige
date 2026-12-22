@@ -374,7 +374,9 @@ jobs:
         run: |
           set -euo pipefail
           MINOR="$(echo "${VER}" | awk -F. '{print $1"."$2}')"
+          CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           {
+            echo "created=${CREATED}"
             echo "tags<<EOF"
             echo "ghcr.io/samvallad33/vestige:${VER}"
             echo "ghcr.io/samvallad33/vestige:${MINOR}"
@@ -403,6 +405,16 @@ jobs:
           push: true
           build-args: |
             VESTIGE_VERSION=${{ needs.preflight.outputs.version }}
+          labels: |
+            org.opencontainers.image.title=Vestige
+            org.opencontainers.image.description=Stateful control plane for Claude Code, Cursor, and MCP agents in Rust
+            org.opencontainers.image.url=https://samvallad33.github.io/vestige/
+            org.opencontainers.image.source=https://github.com/samvallad33/vestige
+            org.opencontainers.image.version=${{ needs.preflight.outputs.version }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            io.artifacthub.package.readme-url=https://raw.githubusercontent.com/samvallad33/vestige/main/README.md
+            io.artifacthub.package.license=AGPL-3.0-only
           tags: ${{ steps.meta.outputs.tags }}
 
   build-pypi-wheels:
