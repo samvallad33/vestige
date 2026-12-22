@@ -2,13 +2,13 @@
   "schemaVersion": "1.0",
   "name": "io.github.samvallad33/vestige",
   "title": "Vestige",
-  "version": "7.2.1",
+  "version": "7.2.2",
   "description": "Local Rust safety kernel, 102 pre-execution command guardrails, tamper-evident BLAKE3 audit log, and deterministic cross-session memory for AI coding agents.",
   "homepage": "https://samvallad33.github.io/vestige/",
   "repository": "https://github.com/samvallad33/vestige",
   "license": "AGPL-3.0-only",
   "install": {
-    "quickStart": "npx @vestige/init",
+    "quickStart": "npx -p vestige-mcp-server vestige init",
     "homebrew": "brew install samvallad33/tap/vestige",
     "skills": "npx skills add samvallad33/vestige",
     "autonomousGuide": "https://raw.githubusercontent.com/samvallad33/vestige/main/llms-install.md"
