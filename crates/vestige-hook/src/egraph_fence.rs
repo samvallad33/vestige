@@ -387,11 +387,28 @@ fn extract_command_substitutions(input: &str) -> Vec<String> {
             continue;
         }
         if !in_single && ch == '`' {
-            let mut j = i + 1;
+            // Skip PowerShell escape sequences inside double quotes (`n, `r, `t, `", `$, etc.)
+            // that terminate a quoted literal or precede another backtick escape.
+            let is_ps_escape_at_quote_end = in_double
+                && chars.get(i.saturating_add(1)).is_some_and(|nx| {
+                    matches!(
+                        nx.to_ascii_lowercase(),
+                        'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' | '"' | '\'' | '$'
+                    )
+                })
+                && chars
+                    .get(i.saturating_add(2))
+                    .is_none_or(|after| matches!(*after, '"' | '`'));
+            if is_ps_escape_at_quote_end {
+                i = i.saturating_add(2);
+                continue;
+            }
+            let mut j = i.saturating_add(1);
             let mut inner = String::new();
+            let mut found_close = false;
             while let Some(&c) = chars.get(j) {
                 if c == '\\'
-                    && let Some(&nx) = chars.get(j + 1)
+                    && let Some(&nx) = chars.get(j.saturating_add(1))
                 {
                     if matches!(nx, '`' | '\\' | '$') {
                         inner.push(nx);
@@ -399,19 +416,24 @@ fn extract_command_substitutions(input: &str) -> Vec<String> {
                         inner.push(c);
                         inner.push(nx);
                     }
-                    j += 2;
+                    j = j.saturating_add(2);
                     continue;
                 }
                 if c == '`' {
+                    found_close = true;
                     break;
                 }
                 inner.push(c);
-                j += 1;
+                j = j.saturating_add(1);
             }
-            if !inner.trim().is_empty() {
-                subs.push(inner.trim().to_string());
+            if found_close {
+                if !inner.trim().is_empty() {
+                    subs.push(inner.trim().to_string());
+                }
+                i = j.saturating_add(1);
+            } else {
+                i = i.saturating_add(1);
             }
-            i = j + 1;
             continue;
         }
         i += 1;
@@ -1322,8 +1344,8 @@ fn unwrap_shell_and_normalize_into(
     }
 }
 
-/// Exposes normalized statement segmentation for `seccomp_fence` subshell checks.
-pub fn split_for_exec_segments(expr: &str) -> Vec<String> {
+/// Exposes normalized statement token lists without re-joining/losing quote boundaries.
+pub fn split_for_exec_token_lists(expr: &str) -> Vec<Vec<String>> {
     let mut bindings = HashMap::new();
     let mut bound_slots = HashMap::new();
     let mut local_vars = HashSet::new();
@@ -1338,7 +1360,15 @@ pub fn split_for_exec_segments(expr: &str) -> Vec<String> {
         &mut next_slot,
         &mut stmts,
     );
-    stmts.into_iter().map(|toks| toks.join(" ")).collect()
+    stmts
+}
+
+/// Exposes normalized statement segmentation for `seccomp_fence` subshell checks.
+pub fn split_for_exec_segments(expr: &str) -> Vec<String> {
+    split_for_exec_token_lists(expr)
+        .into_iter()
+        .map(|toks| toks.join(" "))
+        .collect()
 }
 
 /// Computes canonical alpha-equivalent string form via `SlottedEGraph` construction.
@@ -1425,4 +1455,45 @@ pub fn canonical_eclass_hash(expr: &str) -> [u8; 32] {
     hasher.update(b"vestige:slotted-egraph:v1");
     hasher.update(form.as_bytes());
     *hasher.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod backtick_tests {
+    use super::extract_command_substitutions;
+
+    #[test]
+    fn skips_powershell_double_quoted_escapes_and_extracts_paired_backticks() {
+        assert_eq!(
+            extract_command_substitutions(r#"$wf -split "`n" | Select-String "foo""#),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_command_substitutions(r#"Write-Host "hello`r`nworld""#),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_command_substitutions(r#"echo "unclosed `n tail""#),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_command_substitutions("echo `whoami`"),
+            vec!["whoami".to_string()]
+        );
+        assert_eq!(
+            extract_command_substitutions(r#"echo "`date`" and `id`"#),
+            vec!["date".to_string(), "id".to_string()]
+        );
+        assert_eq!(
+            extract_command_substitutions(r#"echo "`rm foo`""#),
+            vec!["rm foo".to_string()]
+        );
+        assert_eq!(
+            extract_command_substitutions("echo `n`"),
+            vec!["n".to_string()]
+        );
+        assert_eq!(
+            extract_command_substitutions(r"echo `echo \`hi\``"),
+            vec!["echo `hi`".to_string()]
+        );
+    }
 }

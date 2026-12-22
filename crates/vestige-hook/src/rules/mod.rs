@@ -1105,6 +1105,35 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
 fn is_public_copy_path(fp: &str) -> bool {
     let low = fp.replace('\\', "/").to_ascii_lowercase();
     let base = low.rsplit('/').next().unwrap_or(&low);
+    // Internal scratch plans, agent-brain artifacts, temp files, and agent meta-rules are NOT public copy.
+    if [
+        "/.gemini/antigravity/brain/",
+        "/.vestige/",
+        "/.claude/",
+        "/.cursor/",
+        "/.opencode/",
+        "/scratch/",
+        "/appdata/local/temp/",
+        "/tmp/",
+    ]
+    .iter()
+    .any(|frag| low.contains(frag))
+        || matches!(
+            base,
+            "agents.md"
+                | "claude.md"
+                | "gemini.md"
+                | "handoff.md"
+                | "plan.md"
+                | "notes.md"
+                | "experiment_log.md"
+                | "skeptic_audit.md"
+        )
+        || base.ends_with("_plan.md")
+        || base.ends_with("-plan.md")
+    {
+        return false;
+    }
     Path::new(base).extension().is_some_and(|ext| {
         ["md", "mdx", "txt", "rst", "adoc"]
             .iter()
@@ -1415,4 +1444,28 @@ fn extract_shell_wrapper_bodies(unwrapped: &[QuotedWord], raw_seg: &str) -> Vec<
         i += 1;
     }
     bodies
+}
+
+#[cfg(test)]
+mod public_copy_path_tests {
+    use super::is_public_copy_path;
+
+    #[test]
+    fn excludes_internal_scratch_and_meta_files_and_includes_public_docs() {
+        assert!(is_public_copy_path("README.md"));
+        assert!(is_public_copy_path("repo/docs/guide.md"));
+        assert!(is_public_copy_path("repo/drafts/launch.txt"));
+        assert!(is_public_copy_path("CHANGELOG.md"));
+        assert!(!is_public_copy_path("src/main.rs"));
+        assert!(!is_public_copy_path(
+            "C:/Users/Sam/.gemini/antigravity/brain/abc/vestige_site_plan.md"
+        ));
+        assert!(!is_public_copy_path("repo/scratch/notes.md"));
+        assert!(!is_public_copy_path("repo/AGENTS.md"));
+        assert!(!is_public_copy_path("repo/HANDOFF.md"));
+        assert!(!is_public_copy_path("repo/launch_plan.md"));
+        assert!(!is_public_copy_path("repo/launch-plan.md"));
+        assert!(!is_public_copy_path("C:/Users/Sam/.vestige/notes.md"));
+        assert!(!is_public_copy_path("/tmp/draft.md"));
+    }
 }

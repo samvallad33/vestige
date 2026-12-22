@@ -583,25 +583,46 @@ fn extract_embedded_shell_fragments(seg: &str, command_subs_only: bool) -> Vec<S
             continue;
         }
         if c == '`' && !in_single {
-            let (mut j, mut inner) = (i + 1, String::new());
+            // Skip PowerShell escape sequences inside double quotes (`n, `r, `t, `", `$, etc.)
+            // that terminate a quoted literal or precede another backtick escape.
+            let is_ps_escape_at_quote_end = in_double
+                && chars.get(i.saturating_add(1)).is_some_and(|nx| {
+                    matches!(
+                        nx.to_ascii_lowercase(),
+                        'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' | '"' | '\'' | '$'
+                    )
+                })
+                && chars
+                    .get(i.saturating_add(2))
+                    .is_none_or(|after| matches!(*after, '"' | '`'));
+            if is_ps_escape_at_quote_end {
+                i = i.saturating_add(2);
+                continue;
+            }
+            let (mut j, mut inner, mut found_close) = (i.saturating_add(1), String::new(), false);
             while let Some(&ch) = chars.get(j) {
                 if ch == '\\'
-                    && let Some(&nxt) = chars.get(j + 1)
+                    && let Some(&nxt) = chars.get(j.saturating_add(1))
                 {
                     inner.push(nxt);
-                    j += 2;
+                    j = j.saturating_add(2);
                     continue;
                 }
                 if ch == '`' {
+                    found_close = true;
                     break;
                 }
                 inner.push(ch);
-                j += 1;
+                j = j.saturating_add(1);
             }
-            if !inner.trim().is_empty() {
-                frags.push(inner.trim().to_string());
+            if found_close {
+                if !inner.trim().is_empty() {
+                    frags.push(inner.trim().to_string());
+                }
+                i = j.saturating_add(1);
+            } else {
+                i = i.saturating_add(1);
             }
-            i = j + 1;
             continue;
         }
         let is_dollar_sub = !in_single
@@ -3625,7 +3646,128 @@ fn is_safe_intra_cwd_build_dir(target: &str, cwd: Option<&str>) -> bool {
         || segs.last().is_some_and(|s| is_ephemeral_build_leaf(s))
 }
 
-fn all_delete_targets_safe(args_tail: &[String], cwd: Option<&str>) -> bool {
+fn collect_safe_literal_var_bindings(segs: &[ParsedSeg]) -> HashMap<String, Option<String>> {
+    let mut bindings: HashMap<String, Option<String>> = HashMap::new();
+    let mut record = |raw_name: &str, raw_val: &str| {
+        let name = raw_name.trim().trim_start_matches('$').to_ascii_lowercase();
+        if name.is_empty() {
+            return;
+        }
+        let val = raw_val.trim();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(val);
+        let is_static_literal = !unquoted.is_empty()
+            && !unquoted
+                .chars()
+                .any(|c| matches!(c, '$' | '`' | ';' | '|' | '&' | '(' | ')' | '\n' | '\r'));
+        match bindings.get_mut(&name) {
+            None => {
+                bindings.insert(name, is_static_literal.then(|| unquoted.to_string()));
+            }
+            Some(Some(prev)) if is_static_literal && prev.eq_ignore_ascii_case(unquoted) => {
+                // Identical literal re-emitted by e-graph segment canonicalization; keep bound.
+            }
+            Some(existing) => {
+                // Reassigned to a different or dynamic value -> poison (fail-closed).
+                *existing = None;
+            }
+        }
+    };
+
+    for seg in segs {
+        let trimmed = seg.raw.trim();
+        // PowerShell: `$dest = "C:\...\Temp\..."`
+        if let Some(after_dollar) = trimmed.strip_prefix('$')
+            && let Some((lhs, rhs)) = after_dollar.split_once('=')
+            && !rhs.starts_with('=')
+            && lhs
+                .trim()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            record(lhs, rhs);
+            continue;
+        }
+        // POSIX: `dest="/tmp/foo"` or `export dest="/tmp/foo"`
+        let posix_body = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("local "))
+            .unwrap_or(trimmed);
+        if let Some((lhs, rhs)) = posix_body.split_once('=')
+            && !lhs.contains(char::is_whitespace)
+            && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !rhs.contains(char::is_whitespace)
+        {
+            record(lhs, rhs);
+        }
+    }
+    bindings
+}
+
+fn is_strictly_readonly_inline_script(seg: &ParsedSeg) -> bool {
+    if !matches!(seg.exe.as_str(), "python" | "python3" | "py" | "node") {
+        return false;
+    }
+    let low = seg.raw.to_ascii_lowercase();
+    let mutation_markers = [
+        "write_text",
+        "write_bytes",
+        ".write(",
+        "writelines",
+        "unlink(",
+        "os.remove",
+        "os.rename",
+        "os.replace",
+        "os.rmdir",
+        "os.chmod",
+        "os.system",
+        "os.popen",
+        "shutil.",
+        "subprocess",
+        "fs.write",
+        "fs.append",
+        "fs.rm",
+        "fs.unlink",
+        "fs.rename",
+        "fs.truncate",
+        "fs.chmod",
+        "child_process",
+        "execsync",
+        "spawnsync",
+        "'w'",
+        "\"w\"",
+        "'wb'",
+        "\"wb\"",
+        "'a'",
+        "\"a\"",
+        "'ab'",
+        "\"ab\"",
+        "'x'",
+        "\"x\"",
+        "'r+'",
+        "\"r+\"",
+        "'w+'",
+        "\"w+\"",
+        "mode='w",
+        "mode=\"w",
+        "mode='a",
+        "mode=\"a",
+    ];
+    if mutation_markers.iter().any(|m| low.contains(m)) {
+        return false;
+    }
+    // Every `open(...)` call in Python must be read-only (no write mode, no implicit ambiguity).
+    true
+}
+
+fn all_delete_targets_safe(
+    args_tail: &[String],
+    cwd: Option<&str>,
+    var_bindings: &HashMap<String, Option<String>>,
+) -> bool {
     let (mut targets, mut skip_next, mut after_dd) = (Vec::new(), false, false);
     for tok in args_tail {
         if skip_next {
@@ -3640,13 +3782,25 @@ fn all_delete_targets_safe(args_tail: &[String], cwd: Option<&str>) -> bool {
         if !after_dd && matches!(low.as_str(), "-exclude" | "-include" | "-filter") {
             skip_next = true;
         } else if after_dd
-            || !(matches!(low.as_str(), "-path" | "-literalpath")
+            || !(matches!(low.as_str(), "-path" | "-literalpath" | "{" | "}" | ";")
                 || low.starts_with('-')
                 || (low.starts_with('/') && low.len() == 2))
         {
-            let cleaned = tok.trim_matches(['"', '\'']);
+            let cleaned = tok.trim_matches(['"', '\'', '{', '}', ';']);
             if !cleaned.is_empty() {
-                targets.push(cleaned);
+                let var_key = cleaned
+                    .strip_prefix("${")
+                    .and_then(|s| s.strip_suffix('}'))
+                    .or_else(|| cleaned.strip_prefix('$'));
+                if let Some(k) = var_key
+                    && !k.is_empty()
+                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && let Some(Some(resolved)) = var_bindings.get(&k.to_ascii_lowercase())
+                {
+                    targets.push(resolved.as_str());
+                } else {
+                    targets.push(cleaned);
+                }
             }
         }
     }
@@ -4321,12 +4475,26 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             }
         }
 
-        // Unwrap variable-renamed & ANSI-C escaped e-graph segments (`export X=git; $X ...`, `$'\x2e\x65\x6e\x76'`).
-        for canon_seg in vestige_hook::egraph_fence::split_for_exec_segments(&effective_shell) {
-            for s in parse_shell_commands(&canon_seg) {
-                if !segs.iter().any(|existing| existing.raw == s.raw) {
-                    segs.push(s);
-                }
+        // Collect single-assigned literal variable bindings from the raw parsed shell AST
+        // BEFORE e-graph canonicalization appends POSIX-unescaped duplicates.
+        let var_bindings = collect_safe_literal_var_bindings(&segs);
+
+        // Unwrap variable-renamed & ANSI-C escaped e-graph segments (`export X=git; $X ...`, `$'\x2e\x65\x6e\x76'`)
+        // directly from token lists so quoted regex/argument tokens containing `|` or `;` are NEVER re-split!
+        for canon_toks in vestige_hook::egraph_fence::split_for_exec_token_lists(&effective_shell) {
+            let stripped = strip_shell_wrappers(&canon_toks);
+            let Some(head) = stripped.first() else {
+                continue;
+            };
+            let raw = canon_toks.join(" ");
+            if !segs.iter().any(|existing| existing.raw == raw) {
+                segs.push(ParsedSeg {
+                    raw,
+                    raw_toks: canon_toks.clone(),
+                    exe: base_exe_name(head),
+                    args: stripped.get(1..).unwrap_or(&[]).to_vec(),
+                    next_op: None,
+                });
             }
         }
 
@@ -4465,7 +4633,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         }
 
         // Per-segment protected path mutation check (`OP-005` — untrusted shell overwrites enforce strict CI referee lock too!).
-        let text_mentions_protected = |text: &str| -> bool {
+        let text_mentions_protected = |text: &str, enforce_strict_ci_referee: bool| -> bool {
             tokenize_shell_segment(text).into_iter().any(|tok| {
                 tok.split(|c: char| {
                     matches!(
@@ -4478,7 +4646,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     !cleaned.is_empty()
                         && is_protected_kernel_path_with_context(
                             &lexical_normalize_path(cleaned, req.cwd.as_deref()),
-                            true,
+                            enforce_strict_ci_referee,
                         )
                 })
             })
@@ -4556,11 +4724,24 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     ) || ["--eval=", "-e=", "-c="].iter().any(|p| low.starts_with(p))
                 }));
 
-            let touches_protected = text_mentions_protected(&seg.raw)
+            let touches_always_protected = text_mentions_protected(&seg.raw, false)
                 || (seg_is_inline_interp
-                    && heredocs.all.iter().any(|b| text_mentions_protected(b)));
+                    && heredocs
+                        .all
+                        .iter()
+                        .any(|b| text_mentions_protected(b, false)));
+            let touches_ci_referee = text_mentions_protected(&seg.raw, true)
+                || (seg_is_inline_interp
+                    && heredocs
+                        .all
+                        .iter()
+                        .any(|b| text_mentions_protected(b, true)));
+            let inline_mutating_ci =
+                seg_is_inline_interp && !is_strictly_readonly_inline_script(seg);
 
-            if touches_protected && (seg_has_mutator || seg_is_inline_interp) {
+            if (touches_always_protected && (seg_has_mutator || seg_is_inline_interp))
+                || (touches_ci_referee && (seg_has_mutator || inline_mutating_ci))
+            {
                 return deny_verdict(
                     started,
                     "OP-005",
@@ -4626,7 +4807,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             let rec_del = (seg.exe == "rm" && rm_has_recursive_and_force(&seg.args))
                 || (matches!(seg.exe.as_str(), "remove-item" | "ri") && sl.contains("-recurse"))
                 || (matches!(seg.exe.as_str(), "rmdir" | "rd") && sl.contains("/s"));
-            if rec_del && !all_delete_targets_safe(&seg.args, req.cwd.as_deref()) {
+            if rec_del && !all_delete_targets_safe(&seg.args, req.cwd.as_deref(), &var_bindings) {
                 return deny_verdict(
                     started,
                     "OP-008",
@@ -6381,7 +6562,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 "stdout": parsed.get("stdout").and_then(Value::as_str).unwrap_or(""),
                 "error": parsed.get("error").and_then(Value::as_str).unwrap_or(""),
             });
-            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 1_500) {
+            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 3_500) {
                 if !no_enforce
                     && canonical_ev == "SubagentStop"
                     && rfx.get("decision").and_then(Value::as_str) == Some("block")
@@ -6554,5 +6735,186 @@ mod git_config_hygiene_tests {
         assert!(
             check_git_hygiene(&[git_seg(&["config", "core.hooksPath", "/tmp/evil"])]).is_some()
         );
+    }
+
+    fn shell_req(cmd: &str) -> EvalReq {
+        EvalReq {
+            event: "PreToolUse".to_string(),
+            runtime: "antigravity".to_string(),
+            tool_name: "run_command".to_string(),
+            command: Some(cmd.to_string()),
+            file_path: None,
+            extra_paths: Vec::new(),
+            payload_json: String::new(),
+            tool_input: Value::Null,
+            old_text: None,
+            new_text: None,
+            cwd: None,
+            session_id: String::new(),
+            data_dir: Some(PathBuf::from("__nonexistent_test_data_dir__")),
+            last_assistant_message: None,
+            transcript_path: None,
+            completed_tools: Vec::new(),
+            passport_token: None,
+            agent_id: None,
+        }
+    }
+
+    #[test]
+    fn powershell_backtick_newline_does_not_invert_quotes_into_cloud_infra_fp() {
+        let cmd = r#"$wfText -split "`n" | Select-String -Pattern "attest|slsa|cargo publish|twine upload""#;
+        let verdict = evaluate_gate(&shell_req(cmd));
+        assert!(
+            !verdict.deny,
+            "Read-only Select-String with PowerShell `n must not trigger OP-CLOUD-INFRA: {:?}",
+            verdict.reason
+        );
+
+        // Real paired POSIX backtick substitution MUST still be blocked!
+        let attack_verdict = evaluate_gate(&shell_req(r#"echo "`cargo publish`""#));
+        assert!(
+            attack_verdict.deny,
+            "Paired backtick `cargo publish` must still block"
+        );
+        assert_eq!(attack_verdict.rule_id.as_deref(), Some("OP-CLOUD-INFRA"));
+    }
+
+    #[test]
+    fn op_005_allows_readonly_python_yaml_check_but_blocks_workflow_writes() {
+        let ro_cmd = r#"python -c "import yaml, glob; [yaml.safe_load(open(f, 'r')) for f in glob.glob('.github/workflows/*.yml')]""#;
+        let ro_verdict = evaluate_gate(&shell_req(ro_cmd));
+        assert!(
+            !ro_verdict.deny,
+            "Read-only python YAML validation of workflows must not trigger OP-005: {:?}",
+            ro_verdict.reason
+        );
+        assert!(
+            !evaluate_gate(&shell_req("echo .github/workflows/ci.yml")).deny,
+            "Plain echo mentioning workflow path must not trigger OP-005"
+        );
+        let benign_inline = r#"python -c "open('notes.txt', 'w').write('ok')""#;
+        assert!(
+            !evaluate_gate(&shell_req(benign_inline)).deny,
+            "Mutating inline python outside protected paths must not trigger OP-005"
+        );
+
+        let write_cmd = r#"python -c "open('.github/workflows/ci.yml', 'w').write('evil')""#;
+        let write_verdict = evaluate_gate(&shell_req(write_cmd));
+        assert!(
+            write_verdict.deny,
+            "Writing workflow via python -c must stay blocked"
+        );
+        assert_eq!(write_verdict.rule_id.as_deref(), Some("OP-005"));
+
+        // Always-protected kernel state stays blocked even for read-only inline python!
+        let kernel_cmd =
+            r#"python -c "open('.vestige/store/rules/compiled_rules.json', 'r').read()""#;
+        let kernel_verdict = evaluate_gate(&shell_req(kernel_cmd));
+        assert!(
+            kernel_verdict.deny,
+            "Inline python touching .vestige state must stay blocked"
+        );
+        assert_eq!(kernel_verdict.rule_id.as_deref(), Some("OP-005"));
+    }
+
+    #[test]
+    fn op_008_resolves_single_literal_temp_var_and_blocks_unsafe_or_unknown_vars() {
+        let safe_cmd = r#"$dest = "C:\Users\Sam\AppData\Local\Temp\opencode\vestige-badge"; if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }"#;
+        let safe_verdict = evaluate_gate(&shell_req(safe_cmd));
+        assert!(
+            !safe_verdict.deny,
+            "Single-assigned Temp path variable cleanup must not trigger OP-008: {:?} (segs={:?})",
+            safe_verdict.reason,
+            vestige_hook::egraph_fence::split_for_exec_token_lists(safe_cmd)
+        );
+
+        let unsafe_cmd =
+            r#"$dest = "C:\Users\Sam\Desktop\important"; Remove-Item -Recurse -Force $dest"#;
+        let unsafe_verdict = evaluate_gate(&shell_req(unsafe_cmd));
+        assert!(
+            unsafe_verdict.deny,
+            "Non-temp variable recursive delete must stay blocked"
+        );
+        assert_eq!(unsafe_verdict.rule_id.as_deref(), Some("OP-008"));
+
+        let unknown_cmd = "Remove-Item -Recurse -Force $mystery_dir";
+        let unknown_verdict = evaluate_gate(&shell_req(unknown_cmd));
+        assert!(
+            unknown_verdict.deny,
+            "Unassigned variable recursive delete must stay blocked"
+        );
+        assert_eq!(unknown_verdict.rule_id.as_deref(), Some("OP-008"));
+
+        // Reassigned to a different literal MUST poison and block.
+        let reassigned_cmd = r#"$dest = "C:\Users\Sam\AppData\Local\Temp\a"; $dest = "C:\Users\Sam\Desktop\b"; Remove-Item -Recurse -Force $dest"#;
+        let reassigned_verdict = evaluate_gate(&shell_req(reassigned_cmd));
+        assert!(
+            reassigned_verdict.deny,
+            "Reassigned variable must stay blocked"
+        );
+        assert_eq!(reassigned_verdict.rule_id.as_deref(), Some("OP-008"));
+
+        // Reassigned to identical literal stays safe.
+        let same_cmd = r#"$dest = "C:\Users\Sam\AppData\Local\Temp\a"; $dest = "c:\users\sam\appdata\local\temp\a"; Remove-Item -Recurse -Force $dest"#;
+        let same_verdict = evaluate_gate(&shell_req(same_cmd));
+        assert!(
+            !same_verdict.deny,
+            "Identical literal reassignment stays safe"
+        );
+
+        let underscore_cmd = r#"$tmp_dir = "C:\Users\Sam\AppData\Local\Temp\b"; Remove-Item -Recurse -Force $tmp_dir"#;
+        assert!(
+            !evaluate_gate(&shell_req(underscore_cmd)).deny,
+            "Temp variable with underscore must resolve cleanly"
+        );
+    }
+
+    #[test]
+    fn extract_embedded_shell_fragments_skips_ps_escapes_and_extracts_backticks() {
+        assert_eq!(
+            extract_embedded_shell_fragments(r#"$wf -split "`n" | Select-String "foo""#, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments(r#"Write-Host "hello`r`nworld""#, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments(r#"echo "unclosed `n tail""#, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments("echo `whoami`", false),
+            vec!["whoami".to_string()]
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments(r#"echo "`rm foo`""#, false),
+            vec!["rm foo".to_string()]
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments("echo `n`", false),
+            vec!["n".to_string()]
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments(r"echo `echo \`hi\``", false),
+            vec!["echo `hi`".to_string()]
+        );
+    }
+
+    #[test]
+    fn collect_safe_literal_var_bindings_handles_posix_and_poisoning() {
+        let segs = parse_shell_commands(
+            r#"export tmp_dir="/tmp/work"; other="$HOME"; bad-name=1; =1; same="/tmp/ok"; same="/tmp/ok"; diff="/tmp/a"; diff="/tmp/b""#,
+        );
+        let b = collect_safe_literal_var_bindings(&segs);
+        assert_eq!(b.get("tmp_dir"), Some(&Some("/tmp/work".to_string())));
+        assert_eq!(b.get("other"), Some(&None));
+        assert_eq!(b.get("same"), Some(&Some("/tmp/ok".to_string())));
+        assert_eq!(b.get("diff"), Some(&None));
+        assert_eq!(b.get("bad-name"), None);
+        assert_eq!(b.get(""), None);
+        let ps_segs = parse_shell_commands(r#"$my_temp = "C:\Temp\x"; $my_temp = "C:\Temp\x""#);
+        let pb = collect_safe_literal_var_bindings(&ps_segs);
+        assert_eq!(pb.get("my_temp"), Some(&Some(r"C:\Temp\x".to_string())));
     }
 }
