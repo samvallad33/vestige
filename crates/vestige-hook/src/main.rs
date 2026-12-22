@@ -620,18 +620,18 @@ fn extract_embedded_shell_fragments(seg: &str, command_subs_only: bool) -> Vec<S
                 if !inner.trim().is_empty() {
                     frags.push(inner.trim().to_string());
                 }
-                i = j + 1;
+                i = j.saturating_add(1);
             } else if in_double
-                && chars.get(i + 1).is_some_and(|nx| {
+                && chars.get(i.saturating_add(1)).is_some_and(|nx| {
                     matches!(
                         nx.to_ascii_lowercase(),
                         'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' | '"' | '\'' | '$'
                     )
                 })
             {
-                i += 2;
+                i = i.saturating_add(2);
             } else {
-                i += 1;
+                i = i.saturating_add(1);
             }
             continue;
         }

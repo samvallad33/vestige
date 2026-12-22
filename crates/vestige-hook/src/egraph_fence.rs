@@ -400,10 +400,10 @@ fn extract_command_substitutions(input: &str) -> Vec<String> {
                     .get(i + 2)
                     .is_none_or(|after| matches!(*after, '"' | '`'));
             if is_ps_escape_at_quote_end {
-                i += 2;
+                i = i.saturating_add(2);
                 continue;
             }
-            let mut j = i + 1;
+            let mut j = i.saturating_add(1);
             let mut inner = String::new();
             let mut found_close = false;
             while let Some(&c) = chars.get(j) {
@@ -416,7 +416,7 @@ fn extract_command_substitutions(input: &str) -> Vec<String> {
                         inner.push(c);
                         inner.push(nx);
                     }
-                    j += 2;
+                    j = j.saturating_add(2);
                     continue;
                 }
                 if c == '`' {
@@ -424,24 +424,24 @@ fn extract_command_substitutions(input: &str) -> Vec<String> {
                     break;
                 }
                 inner.push(c);
-                j += 1;
+                j = j.saturating_add(1);
             }
             if found_close {
                 if !inner.trim().is_empty() {
                     subs.push(inner.trim().to_string());
                 }
-                i = j + 1;
+                i = j.saturating_add(1);
             } else if in_double
-                && chars.get(i + 1).is_some_and(|nx| {
+                && chars.get(i.saturating_add(1)).is_some_and(|nx| {
                     matches!(
                         nx.to_ascii_lowercase(),
                         'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' | '"' | '\'' | '$'
                     )
                 })
             {
-                i += 2;
+                i = i.saturating_add(2);
             } else {
-                i += 1;
+                i = i.saturating_add(1);
             }
             continue;
         }
