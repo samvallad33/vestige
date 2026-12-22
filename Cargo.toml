@@ -61,7 +61,7 @@ zeroize = "1"
 fixedbitset = "0.5.9"
 # Phase P3 Pure-Rust Git, OS-Sandboxed Ablation & Cryptographic Proofs
 dunce = "1.0.5"
-gix = { version = "0.90.0", default-features = false, features = ["sha1", "revision", "blob-diff", "blame", "index", "attributes"] }
+gix = { version = "0.91.0", default-features = false, features = ["sha1", "revision", "blob-diff", "blame", "index", "attributes"] }
 process-wrap = { version = "11.0.0", features = ["std"] }
 serde_json_canonicalizer = "0.4"
 # Phase P4 Maximum Token-Compression Wire Stack
