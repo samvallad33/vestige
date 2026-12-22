@@ -15,8 +15,8 @@ importers:
   apps/dashboard:
     dependencies:
       mediabunny:
-        specifier: ^1.55.5
-        version: 1.55.5
+        specifier: ^1.66.8
+        version: 1.66.8
     devDependencies:
       '@playwright/test':
         specifier: ^1.63.0
@@ -78,35 +78,6 @@ importers:
   packages/mcp-win32-x64: {}
 
   packages/vestige-client: {}
-
-  packages/vestige-guard: {}
-
-  packages/vestige-init:
-    optionalDependencies:
-      '@vestige/mcp-darwin-arm64':
-        specifier: 7.2.1
-        version: link:../mcp-darwin-arm64
-      '@vestige/mcp-darwin-x64':
-        specifier: 7.2.1
-        version: link:../mcp-darwin-x64
-      '@vestige/mcp-linux-arm64':
-        specifier: 7.2.1
-        version: link:../mcp-linux-arm64
-      '@vestige/mcp-linux-arm64-musl':
-        specifier: 7.2.1
-        version: link:../mcp-linux-arm64-musl
-      '@vestige/mcp-linux-x64':
-        specifier: 7.2.1
-        version: link:../mcp-linux-x64
-      '@vestige/mcp-linux-x64-musl':
-        specifier: 7.2.1
-        version: link:../mcp-linux-x64-musl
-      '@vestige/mcp-win32-arm64':
-        specifier: 7.2.1
-        version: link:../mcp-win32-arm64
-      '@vestige/mcp-win32-x64':
-        specifier: 7.2.1
-        version: link:../mcp-win32-x64
 
   packages/vestige-mcp-npm: {}
 
@@ -648,8 +619,8 @@ packages:
   magicast@0.5.5:
     resolution: {integrity: sha512-UicdXN8zQ3JHlxVq+28afMXPr1z7WNY6+7EJnzTdQWkTAlMLF5fNCCKxJHBQwGaNGR11581EiQmQzx73+MvszA==}
 
-  mediabunny@1.55.5:
-    resolution: {integrity: sha512-m0v6y8FGXiK+HKOc3AZqU+kJPLYsSKaLitmQNQIIHZKIGlTwQ34OF+X6Ul0K8iV4b03oPse10apwuoqbvmKeAA==}
+  mediabunny@1.66.8:
+    resolution: {integrity: sha512-/1FZuI/nWLOxvDSNTyTh5dYaVenQvAzfBm3c+jkVCiaPeuR1rSoEKS5plM8l8cJxp2TLD3BhNNtYVp4lHkh4Og==}
 
   mri@1.2.0:
     resolution: {integrity: sha512-tzzskb3bG8LvYGFF/mDTpq3jpI6Q9wc3LEmBaghu+DdCssd1FakN7Bc0hVNmEyGq1bq3RgfkCb3cmQLpNPOroA==}
@@ -1273,7 +1244,7 @@ snapshots:
       '@babel/types': 7.29.8
       source-map-js: 1.2.1
 
-  mediabunny@1.55.5:
+  mediabunny@1.66.8:
     dependencies:
       '@types/dom-mediacapture-transform': 0.1.12
       '@types/dom-webcodecs': 0.1.13

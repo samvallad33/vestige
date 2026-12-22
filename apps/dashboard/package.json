@@ -12,7 +12,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "mediabunny": "^1.55.5"
+    "mediabunny": "^1.66.8"
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",
