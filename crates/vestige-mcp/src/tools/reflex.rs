@@ -75,7 +75,8 @@ fn event_budget(event: &str) -> usize {
         "UserPromptSubmit" | "SessionStart" => 3000,
         "SubagentStart" => 1500,
         "PostToolUseFailure" => 1400,
-        "Stop" | "SubagentStop" | "PreToolUse" | "PostToolUse" | "PostToolBatch" => 600,
+        "Stop" | "SubagentStop" | "PreToolUse" | "PostToolUse" | "PostToolBatch"
+        | "PostInvocation" => 600,
         _ => 0,
     }
 }
@@ -444,11 +445,11 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
             .filter_map(|r| v_str(r, &["memory_id"]).map(str::to_string))
             .collect();
         if let Some(rows) = result.get_mut("memories").and_then(Value::as_array_mut) {
-            rows.retain(|row| {
+            rows.retain_mut(|row| {
                 let Some(id) = v_str(row, &["id"]).map(str::to_string) else {
                     return true;
                 };
-                let body = v_str(row, &["content"]).unwrap_or("");
+                let body = v_str(row, &["content"]).unwrap_or("").to_string();
                 if !came_back.contains(&id) && ctx.get(&id).is_some_and(|h| h.chars >= body.len()) {
                     skipped.push(id);
                     return false;
@@ -457,15 +458,35 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
                     .to_string()
                     .len()
                     + 1;
-                if line > room {
-                    dropped.push(id);
-                    return false;
+                if line <= room {
+                    room -= line;
+                    spent += line;
+                    ctx.hold(&id, turn, &via, Some(&body));
+                    injected.push(id);
+                    return true;
                 }
-                room -= line;
-                spent += line;
-                ctx.hold(&id, turn, &via, Some(body));
-                injected.push(id);
-                true
+                // Fold oversized memories to a compact pointer stub instead of dropping to empty.
+                if room >= 320 {
+                    let preview_cap = room.saturating_sub(180).min(240);
+                    let preview: String = body.chars().take(preview_cap).collect();
+                    let stub = format!("{preview}… [call recall(handle='{id}') for full text]");
+                    let stub_line = json!({"id": id, "text": stub, "entities": row.get("tags")})
+                        .to_string()
+                        .len()
+                        + 1;
+                    if stub_line <= room {
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.insert("content".into(), Value::String(stub.clone()));
+                        }
+                        room -= stub_line;
+                        spent += stub_line;
+                        ctx.hold(&id, turn, &via, Some(&stub));
+                        injected.push(id);
+                        return true;
+                    }
+                }
+                dropped.push(id);
+                false
             });
         }
         let manifest = ctx.digest();
