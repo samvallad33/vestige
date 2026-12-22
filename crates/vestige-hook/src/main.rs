@@ -585,28 +585,28 @@ fn extract_embedded_shell_fragments(seg: &str, command_subs_only: bool) -> Vec<S
         if c == '`' && !in_single {
             // PowerShell uses backtick escapes inside double quotes (`n, `r, `t, `", `$, etc.).
             // Treat a backtick as a POSIX command substitution ONLY when a closing backtick exists
-            // and it is not a PowerShell escape sequence terminating a quoted literal (e.g. `"`n"`).
+            // and it is not a PowerShell escape sequence terminating a quoted literal.
             let is_ps_escape_at_quote_end = in_double
-                && chars.get(i + 1).is_some_and(|nx| {
+                && chars.get(i.saturating_add(1)).is_some_and(|nx| {
                     matches!(
                         nx.to_ascii_lowercase(),
                         'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' | '"' | '\'' | '$'
                     )
                 })
                 && chars
-                    .get(i + 2)
+                    .get(i.saturating_add(2))
                     .is_none_or(|after| matches!(*after, '"' | '`'));
             if is_ps_escape_at_quote_end {
-                i += 2;
+                i = i.saturating_add(2);
                 continue;
             }
-            let (mut j, mut inner, mut found_close) = (i + 1, String::new(), false);
+            let (mut j, mut inner, mut found_close) = (i.saturating_add(1), String::new(), false);
             while let Some(&ch) = chars.get(j) {
                 if ch == '\\'
-                    && let Some(&nxt) = chars.get(j + 1)
+                    && let Some(&nxt) = chars.get(j.saturating_add(1))
                 {
                     inner.push(nxt);
-                    j += 2;
+                    j = j.saturating_add(2);
                     continue;
                 }
                 if ch == '`' {
@@ -614,7 +614,7 @@ fn extract_embedded_shell_fragments(seg: &str, command_subs_only: bool) -> Vec<S
                     break;
                 }
                 inner.push(ch);
-                j += 1;
+                j = j.saturating_add(1);
             }
             if found_close {
                 if !inner.trim().is_empty() {
@@ -6865,15 +6865,42 @@ mod git_config_hygiene_tests {
     }
 
     #[test]
+    fn extract_embedded_shell_fragments_skips_ps_escapes_and_extracts_backticks() {
+        assert_eq!(
+            extract_embedded_shell_fragments(r#"$wf -split "`n" | Select-String "foo""#, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments(r#"Write-Host "hello`r`nworld""#, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments(r#"echo "unclosed `n tail""#, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments("echo `whoami`", false),
+            vec!["whoami".to_string()]
+        );
+        assert_eq!(
+            extract_embedded_shell_fragments(r"echo `echo \`hi\``", false),
+            vec!["echo `hi`".to_string()]
+        );
+    }
+
+    #[test]
     fn collect_safe_literal_var_bindings_handles_posix_and_poisoning() {
         let segs = parse_shell_commands(
-            r#"export tmpdir="/tmp/work"; other="$HOME"; bad-name=1; same="/tmp/ok"; same="/tmp/ok"; diff="/tmp/a"; diff="/tmp/b""#,
+            r#"export tmp_dir="/tmp/work"; other="$HOME"; bad-name=1; same="/tmp/ok"; same="/tmp/ok"; diff="/tmp/a"; diff="/tmp/b""#,
         );
         let b = collect_safe_literal_var_bindings(&segs);
-        assert_eq!(b.get("tmpdir"), Some(&Some("/tmp/work".to_string())));
+        assert_eq!(b.get("tmp_dir"), Some(&Some("/tmp/work".to_string())));
         assert_eq!(b.get("other"), Some(&None));
         assert_eq!(b.get("same"), Some(&Some("/tmp/ok".to_string())));
         assert_eq!(b.get("diff"), Some(&None));
         assert_eq!(b.get("bad-name"), None);
+        let ps_segs = parse_shell_commands(r#"$my_temp = "C:\Temp\x"; $my_temp = "C:\Temp\x""#);
+        let pb = collect_safe_literal_var_bindings(&ps_segs);
+        assert_eq!(pb.get("my_temp"), Some(&Some(r"C:\Temp\x".to_string())));
     }
 }

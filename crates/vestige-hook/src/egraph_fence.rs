@@ -390,14 +390,14 @@ fn extract_command_substitutions(input: &str) -> Vec<String> {
             // Skip PowerShell escape sequences inside double quotes (`n, `r, `t, `", `$, etc.)
             // and require a closing backtick before treating as a POSIX command substitution.
             let is_ps_escape_at_quote_end = in_double
-                && chars.get(i + 1).is_some_and(|nx| {
+                && chars.get(i.saturating_add(1)).is_some_and(|nx| {
                     matches!(
                         nx.to_ascii_lowercase(),
                         'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' | '"' | '\'' | '$'
                     )
                 })
                 && chars
-                    .get(i + 2)
+                    .get(i.saturating_add(2))
                     .is_none_or(|after| matches!(*after, '"' | '`'));
             if is_ps_escape_at_quote_end {
                 i = i.saturating_add(2);
