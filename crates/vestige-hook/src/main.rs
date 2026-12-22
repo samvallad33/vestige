@@ -3650,7 +3650,7 @@ fn collect_safe_literal_var_bindings(segs: &[ParsedSeg]) -> HashMap<String, Opti
     let mut bindings: HashMap<String, Option<String>> = HashMap::new();
     let mut record = |raw_name: &str, raw_val: &str| {
         let name = raw_name.trim().trim_start_matches('$').to_ascii_lowercase();
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        if name.is_empty() {
             return;
         }
         let val = raw_val.trim();
@@ -6904,7 +6904,7 @@ mod git_config_hygiene_tests {
     #[test]
     fn collect_safe_literal_var_bindings_handles_posix_and_poisoning() {
         let segs = parse_shell_commands(
-            r#"export tmp_dir="/tmp/work"; other="$HOME"; bad-name=1; same="/tmp/ok"; same="/tmp/ok"; diff="/tmp/a"; diff="/tmp/b""#,
+            r#"export tmp_dir="/tmp/work"; other="$HOME"; bad-name=1; =1; same="/tmp/ok"; same="/tmp/ok"; diff="/tmp/a"; diff="/tmp/b""#,
         );
         let b = collect_safe_literal_var_bindings(&segs);
         assert_eq!(b.get("tmp_dir"), Some(&Some("/tmp/work".to_string())));
@@ -6912,6 +6912,7 @@ mod git_config_hygiene_tests {
         assert_eq!(b.get("same"), Some(&Some("/tmp/ok".to_string())));
         assert_eq!(b.get("diff"), Some(&None));
         assert_eq!(b.get("bad-name"), None);
+        assert_eq!(b.get(""), None);
         let ps_segs = parse_shell_commands(r#"$my_temp = "C:\Temp\x"; $my_temp = "C:\Temp\x""#);
         let pb = collect_safe_literal_var_bindings(&ps_segs);
         assert_eq!(pb.get("my_temp"), Some(&Some(r"C:\Temp\x".to_string())));
