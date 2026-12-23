@@ -245,17 +245,45 @@ fn unscope_process_key<'a>(scope: Option<&str>, stored_key: &'a str) -> Option<&
 
 fn load_persisted_runtime_locked(data_dir: &Path, k: &mut KernelState) {
     let path = kernel_runtime_path(data_dir);
-    let disk_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let disk_mtime = match std::fs::metadata(&path).and_then(|m| m.modified()) {
+        Ok(mt) => Some(mt),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            tracing::error!(error = %err, path = %path.display(), "kernel-runtime.json metadata error");
+            return;
+        }
+    };
     if k.runtime_mtime.is_some() && k.runtime_mtime == disk_mtime {
         return;
     }
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            k.runtime_mtime = None;
+            return;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, path = %path.display(), "kernel-runtime.json read error; preserving in-memory state");
+            return;
+        }
+    };
+    let snap = match serde_json::from_slice::<PersistedKernelRuntime>(&bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            let quarantined = path.with_extension("json.corrupt");
+            if let Err(q_err) = std::fs::copy(&path, &quarantined) {
+                tracing::error!(error = %q_err, src = %path.display(), dst = %quarantined.display(), "failed to quarantine corrupt kernel-runtime.json");
+            }
+            tracing::error!(
+                error = %err,
+                path = %path.display(),
+                quarantined = %quarantined.display(),
+                "kernel-runtime.json corrupt; quarantined and preserved in-memory state"
+            );
+            return;
+        }
+    };
     k.runtime_mtime = disk_mtime;
-    let Ok(bytes) = std::fs::read(&path) else {
-        return;
-    };
-    let Ok(snap) = serde_json::from_slice::<PersistedKernelRuntime>(&bytes) else {
-        return;
-    };
     for (agent, passport) in snap.passports {
         let branch_name = format!("branch:{agent}");
         k.branch_dag.fork("main", &branch_name);
@@ -285,7 +313,8 @@ fn load_persisted_runtime_locked(data_dir: &Path, k: &mut KernelState) {
 
 fn persist_runtime_locked(data_dir: &Path, k: &mut KernelState) {
     let dir = data_dir.join("reflex");
-    if std::fs::create_dir_all(&dir).is_err() {
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        tracing::error!(error = %err, dir = %dir.display(), "failed to create reflex dir for kernel-runtime.json");
         return;
     }
     let snap = PersistedKernelRuntime {
@@ -298,16 +327,35 @@ fn persist_runtime_locked(data_dir: &Path, k: &mut KernelState) {
         facet_crossings: k.facet_crossings.clone(),
         galperin_verifications: k.galperin_verifications.clone(),
     };
-    let Ok(bytes) = serde_json::to_vec(&snap) else {
-        return;
+    let bytes = match serde_json::to_vec(&snap) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to serialize kernel-runtime.json");
+            return;
+        }
     };
     let target = kernel_runtime_path(data_dir);
     let tmp = dir.join(format!("kernel-runtime.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &target).is_err() {
-        let _ = std::fs::write(&target, &bytes);
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(err) = std::fs::write(&tmp, &bytes) {
+        tracing::error!(error = %err, path = %tmp.display(), "failed to write temp kernel-runtime.json");
+        return;
     }
-    k.runtime_mtime = std::fs::metadata(&target).and_then(|m| m.modified()).ok();
+    if let Err(ren_err) = std::fs::rename(&tmp, &target) {
+        if let Err(fb_err) = std::fs::write(&target, &bytes) {
+            tracing::error!(
+                rename_error = %ren_err,
+                fallback_error = %fb_err,
+                path = %target.display(),
+                "failed to persist kernel-runtime.json; runtime_mtime not advanced"
+            );
+            let _ = std::fs::remove_file(&tmp); // SILENT-OK: best-effort temp cleanup after logged fallback error
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp); // SILENT-OK: best-effort temp cleanup after fallback write
+    }
+    if let Ok(mt) = std::fs::metadata(&target).and_then(|m| m.modified()) {
+        k.runtime_mtime = Some(mt);
+    }
 }
 
 fn kernel_registry() -> &'static Mutex<HashMap<PathBuf, KernelState>> {
@@ -608,18 +656,35 @@ fn hydrate_kernel_state_locked(storage: &Storage, k: &mut KernelState) {
     if k.hydrated {
         return;
     }
-    k.hydrated = true;
-    let Ok(mut nodes) = storage.get_all_nodes(i32::MAX, 0) else {
-        return;
+    let mut nodes = match storage.get_all_nodes(i32::MAX, 0) {
+        Ok(n) => n,
+        Err(err) => {
+            tracing::error!(error = %err, "cognitive_kernel hydrate failed on get_all_nodes; will retry");
+            return;
+        }
     };
-    let retired: HashSet<String> = storage.superseded_node_ids().unwrap_or_default();
+    let retired: HashSet<String> = match storage.superseded_node_ids() {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::error!(error = %err, "cognitive_kernel hydrate failed on superseded_node_ids; will retry");
+            return;
+        }
+    };
+    let conns = match storage.get_all_connections() {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::error!(error = %err, "cognitive_kernel hydrate failed on get_all_connections; will retry");
+            return;
+        }
+    };
+    k.hydrated = true;
     let live_ids: HashSet<String> = nodes
         .iter()
         .filter(|n| !retired.contains(&n.id))
         .map(|n| n.id.clone())
         .collect();
     let base_dir = std::env::current_dir().ok();
-    let edge_index = build_edge_index(storage.get_all_connections().unwrap_or_default());
+    let edge_index = build_edge_index(conns);
     nodes.sort_by(|a, b| {
         a.created_at
             .cmp(&b.created_at)
@@ -806,51 +871,81 @@ fn collect_active_conflict_holds_scoped(
         Some(sc) => storage.get_all_nodes_in_scope(sc, i32::MAX, 0),
         None => storage.get_all_nodes(i32::MAX, 0),
     };
-    if let Ok(nodes) = nodes_res {
-        let edge_index = build_edge_index(storage.get_all_connections().unwrap_or_default());
-        let non_tangle_ids: HashSet<String> = nodes
-            .iter()
-            .filter(|n| is_non_tangle_node(n, edges_of(&edge_index, &n.id)))
-            .map(|n| n.id.clone())
-            .collect();
-        for node in &nodes {
-            if retired.contains(&node.id) {
-                continue;
-            }
-            for e in edges_of(&edge_index, &node.id) {
-                if let Some(partner) = edge_tension_partner(&node.id, e, &non_tangle_ids)
-                    && !retired.contains(partner)
-                    && !untangled.contains(&canonical_pair(&node.id, partner))
-                {
-                    pairs.insert((node.id.clone(), partner.to_string()));
+    match nodes_res {
+        Ok(nodes) => {
+            let conns = match storage.get_all_connections() {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::error!(error = %err, "conflict hold scan failed to load connections");
+                    Vec::new()
+                }
+            };
+            let edge_index = build_edge_index(conns);
+            let non_tangle_ids: HashSet<String> = nodes
+                .iter()
+                .filter(|n| is_non_tangle_node(n, edges_of(&edge_index, &n.id)))
+                .map(|n| n.id.clone())
+                .collect();
+            for node in &nodes {
+                if retired.contains(&node.id) {
+                    continue;
+                }
+                for e in edges_of(&edge_index, &node.id) {
+                    if let Some(partner) = edge_tension_partner(&node.id, e, &non_tangle_ids)
+                        && !retired.contains(partner)
+                        && !untangled.contains(&canonical_pair(&node.id, partner))
+                    {
+                        pairs.insert((node.id.clone(), partner.to_string()));
+                    }
+                }
+                for tag in &node.tags {
+                    if let Some(partner) = tag.strip_prefix("conflict:")
+                        && !partner.is_empty()
+                        && !retired.contains(partner)
+                        && !untangled.contains(&canonical_pair(&node.id, partner))
+                    {
+                        pairs.insert((node.id.clone(), partner.to_string()));
+                    }
                 }
             }
-            for tag in &node.tags {
-                if let Some(partner) = tag.strip_prefix("conflict:")
-                    && !partner.is_empty()
-                    && !retired.contains(partner)
-                    && !untangled.contains(&canonical_pair(&node.id, partner))
-                {
-                    pairs.insert((node.id.clone(), partner.to_string()));
-                }
-            }
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "conflict hold scan failed to load nodes; retaining persisted holds");
         }
     }
 
     let in_requested_scope = |id: &str| -> bool {
         match scope_filter.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(sc) => storage.node_is_in_scope(id, sc).unwrap_or(false),
+            Some(sc) => match storage.node_is_in_scope(id, sc) {
+                Ok(in_scope) => in_scope,
+                Err(err) => {
+                    tracing::error!(error = %err, id, scope = sc, "conflict hold scope check failed closed");
+                    true
+                }
+            },
             None => true,
         }
     };
     let is_pole_live = |id: &str| {
-        !retired.contains(id)
-            && in_requested_scope(id)
-            && storage.get_node(id).ok().flatten().is_some()
-            && !is_node_closed(
-                id,
-                &storage.get_connections_for_memory(id).unwrap_or_default(),
-            )
+        if retired.contains(id) || !in_requested_scope(id) {
+            return false;
+        }
+        match storage.get_node(id) {
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(err) => {
+                tracing::error!(error = %err, id, "conflict hold pole read failed closed (retaining hold)");
+                return true;
+            }
+        }
+        let conns = match storage.get_connections_for_memory(id) {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::error!(error = %err, id, "conflict hold connection read failed closed (retaining hold)");
+                return true;
+            }
+        };
+        !is_node_closed(id, &conns)
     };
     pairs
         .into_iter()
@@ -1927,11 +2022,15 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     last_prompt: &str,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
-    let retired: BTreeSet<String> = storage
-        .superseded_node_ids()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let retired: BTreeSet<String> = match storage.superseded_node_ids() {
+        Ok(ids) => ids.into_iter().collect(),
+        Err(err) => {
+            reasons.push(format!(
+                "Output Operator warning [STORAGE-DEGRADED]: failed to load superseded_node_ids ({err}); overruling audit incomplete."
+            ));
+            BTreeSet::new()
+        }
+    };
 
     for (held_id, partner_id) in collect_active_conflict_holds(storage, &retired) {
         let (concern_a, scope_a) = pole_summary_for_stop(
@@ -2059,13 +2158,21 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
 
     let mut forbid_phrases = Vec::new();
     for id in held_ids.iter().take(24) {
-        if let Ok(Some(node)) = storage.get_node(id) {
-            for tag in &node.tags {
-                if let Some(phrase) = tag.strip_prefix("forbid:")
-                    && !phrase.trim().is_empty()
-                {
-                    forbid_phrases.push((node.id.clone(), phrase.trim().to_string()));
+        match storage.get_node(id) {
+            Ok(Some(node)) => {
+                for tag in &node.tags {
+                    if let Some(phrase) = tag.strip_prefix("forbid:")
+                        && !phrase.trim().is_empty()
+                    {
+                        forbid_phrases.push((node.id.clone(), phrase.trim().to_string()));
+                    }
                 }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                reasons.push(format!(
+                    "Output Operator warning [STORAGE-DEGRADED]: failed to load forbid-rule memory {id} ({err})."
+                ));
             }
         }
     }
@@ -2338,11 +2445,13 @@ pub fn evaluate_danger_costimulation(
         return None;
     }
     let blast = simulate_edit_blast_radius(storage, target_file, cwd);
-    let retired: BTreeSet<String> = storage
-        .superseded_node_ids()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let retired: BTreeSet<String> = match storage.superseded_node_ids() {
+        Ok(ids) => ids.into_iter().collect(),
+        Err(err) => {
+            tracing::error!(error = %err, "evaluate_danger_costimulation failed to load superseded_node_ids");
+            BTreeSet::new()
+        }
+    };
     let conflict_holds = collect_active_conflict_holds(storage, &retired);
     let anchored_conflicts: Vec<String> = blast
         .anchored_memories

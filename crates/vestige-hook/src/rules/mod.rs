@@ -19,9 +19,10 @@ use automaton::{
 
 pub use compiler::{compile_memory_to_rules, is_imperative_directive_prompt};
 pub use store::{
-    RULES_SCHEMA_VERSION, bootstrap_snapshot, discover_registered_store_dirs,
+    RULES_SCHEMA_VERSION, RuleStoreError, bootstrap_snapshot, discover_registered_store_dirs,
     extract_shell_copy_payloads, load_merged_snapshot, load_snapshot, platform_default_data_dir,
-    remove_memory_rules, rules_snapshot_path, save_snapshot_atomic, upsert_memory_rules,
+    remove_memory_rules, rules_snapshot_path, save_snapshot_atomic, try_load_merged_snapshot,
+    try_load_snapshot, upsert_memory_rules,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -193,11 +194,23 @@ struct AcPatternEntry {
     code_exempt: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleCompileError(pub robdd::BddError);
+
+impl std::fmt::Display for RuleCompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OP-RULES-CORRUPT compile error: {}", self.0)
+    }
+}
+
+impl std::error::Error for RuleCompileError {}
+
 #[derive(Debug, Clone)]
 pub struct RuleEngine {
     rules: Vec<CompiledRule>,
     guard_satisfiable: bool,
     has_bound_conflict: bool,
+    compile_error: Option<String>,
     ac_lower: AhoCorasick,
     ac_lower_lens: Vec<usize>,
     ac_lower_entries: Vec<AcPatternEntry>,
@@ -221,15 +234,15 @@ fn engine_cache() -> &'static std::sync::Mutex<EngineCacheMap> {
 }
 
 impl RuleEngine {
-    pub fn cached(set: &CompiledRuleSet) -> std::sync::Arc<Self> {
+    pub fn try_cached(set: &CompiledRuleSet) -> Result<std::sync::Arc<Self>, RuleCompileError> {
         let key = (set.sha256.clone(), set.rules.len());
         if !key.0.is_empty()
             && let Ok(guard) = engine_cache().lock()
             && let Some(found) = guard.get(&key)
         {
-            return std::sync::Arc::clone(found);
+            return Ok(std::sync::Arc::clone(found));
         }
-        let built = std::sync::Arc::new(Self::new(set));
+        let built = std::sync::Arc::new(Self::try_new(set)?);
         if !key.0.is_empty()
             && let Ok(mut guard) = engine_cache().lock()
         {
@@ -238,10 +251,54 @@ impl RuleEngine {
             }
             guard.insert(key, std::sync::Arc::clone(&built));
         }
-        built
+        Ok(built)
+    }
+
+    pub fn cached(set: &CompiledRuleSet) -> std::sync::Arc<Self> {
+        match Self::try_cached(set) {
+            Ok(engine) => engine,
+            Err(err) => {
+                eprintln!("vestige-hook: {err}");
+                let mut fallback = Self::new_with_error(set, err.to_string());
+                fallback.guard_satisfiable = false;
+                std::sync::Arc::new(fallback)
+            }
+        }
+    }
+
+    fn new_with_error(set: &CompiledRuleSet, err: String) -> Self {
+        Self {
+            rules: set.rules.clone(),
+            guard_satisfiable: false,
+            has_bound_conflict: false,
+            compile_error: Some(err),
+            ac_lower: AhoCorasick::build(&[]),
+            ac_lower_lens: Vec::new(),
+            ac_lower_entries: Vec::new(),
+            ac_exact: AhoCorasick::build(&[]),
+            ac_exact_lens: Vec::new(),
+            ac_exact_entries: Vec::new(),
+            punctuation_indices: Vec::new(),
+            parenthetical_indices: Vec::new(),
+            command_indices: Vec::new(),
+            path_indices: Vec::new(),
+            numeric_indices: Vec::new(),
+            tool_order_indices: Vec::new(),
+        }
+    }
+
+    pub fn compile_error(&self) -> Option<&str> {
+        self.compile_error.as_deref()
     }
 
     pub fn new(set: &CompiledRuleSet) -> Self {
+        Self::try_new(set).unwrap_or_else(|err| {
+            eprintln!("vestige-hook: {err}");
+            Self::new_with_error(set, err.to_string())
+        })
+    }
+
+    pub fn try_new(set: &CompiledRuleSet) -> Result<Self, RuleCompileError> {
         let (mut lower_bytes, mut lower_lens, mut lower_entries) =
             (Vec::new(), Vec::new(), Vec::new());
         let (mut exact_bytes, mut exact_lens, mut exact_entries) =
@@ -318,15 +375,20 @@ impl RuleEngine {
             }
 
             let rule_guard = if predicate_is_non_vacuous(&rule.predicate) {
-                let surf_var = bdd.var(rule.surface.bdd_var_index());
-                let rule_var =
-                    bdd.var(u16::try_from(rule_idx.saturating_add(8)).unwrap_or(u16::MAX));
-                bdd.and(surf_var, rule_var)
+                let surf_var = bdd
+                    .try_var(rule.surface.bdd_var_index())
+                    .map_err(RuleCompileError)?;
+                let rule_var = bdd
+                    .try_var(u16::try_from(rule_idx.saturating_add(8)).unwrap_or(u16::MAX))
+                    .map_err(RuleCompileError)?;
+                bdd.try_and(surf_var, rule_var).map_err(RuleCompileError)?
             } else {
                 robdd::FALSE_BDD
             };
             rule_bdds.push(rule_guard);
-            combined_guard = bdd.or(combined_guard, rule_guard);
+            combined_guard = bdd
+                .try_or(combined_guard, rule_guard)
+                .map_err(RuleCompileError)?;
         }
 
         // Check ROBDD satisfiability across active rule guards and detect contradictory numeric bounds.
@@ -366,9 +428,13 @@ impl RuleEngine {
                     && min_value > max_value
                     && let (Some(&bi), Some(&bj)) = (rule_bdds.get(i_idx), rule_bdds.get(j_idx))
                 {
-                    let surf_guard = bdd.var(ri.surface.bdd_var_index());
-                    let pair_guard = bdd.and(bi, bj);
-                    has_bound_conflict |= bdd.rules_conflict(surf_guard, pair_guard);
+                    let surf_guard = bdd
+                        .try_var(ri.surface.bdd_var_index())
+                        .map_err(RuleCompileError)?;
+                    let pair_guard = bdd.try_and(bi, bj).map_err(RuleCompileError)?;
+                    has_bound_conflict |= bdd
+                        .try_rules_conflict(surf_guard, pair_guard)
+                        .map_err(RuleCompileError)?;
                 }
             }
         }
@@ -376,10 +442,11 @@ impl RuleEngine {
         let lower_refs: Vec<&[u8]> = lower_bytes.iter().map(Vec::as_slice).collect();
         let exact_refs: Vec<&[u8]> = exact_bytes.iter().map(Vec::as_slice).collect();
 
-        Self {
+        Ok(Self {
             rules: set.rules.clone(),
             guard_satisfiable,
             has_bound_conflict,
+            compile_error: None,
             ac_lower: AhoCorasick::build(&lower_refs),
             ac_lower_lens: lower_lens,
             ac_lower_entries: lower_entries,
@@ -392,7 +459,7 @@ impl RuleEngine {
             path_indices,
             numeric_indices,
             tool_order_indices,
-        }
+        })
     }
 
     pub fn is_empty(&self) -> bool {

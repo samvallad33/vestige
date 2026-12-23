@@ -277,8 +277,14 @@ pub(super) async fn on_event(
     let Some(actor) = actor_for(ctx.storage) else {
         return out;
     };
-    let envelope =
-        serde_json::to_string(&record.seal(actor.did(), |m| actor.sign(m))).unwrap_or_default();
+    let sealed = record.seal(actor.did(), |m| actor.sign(m));
+    let envelope = match serde_json::to_string(&sealed) {
+        Ok(json_env) => json_env,
+        Err(e) => {
+            tracing::error!(error = %e, command = %record.command, "reflex aborted witness ingest: failed to serialize DSSE envelope");
+            return out;
+        }
+    };
     match ingest(ctx, witness_item(inp, &record, &envelope)).await {
         Ok(node) => {
             let short = trim_chars(&record.tree, 12);

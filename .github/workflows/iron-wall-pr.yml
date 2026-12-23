@@ -44,10 +44,10 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: Gate 1 — Rust & workspace AST zero-hardcode audit
+      - name: Gate 1 â€” Rust & workspace AST zero-hardcode audit
         run: cargo run --locked -p vestige-ast-audit -- --workspace-root .
 
-      - name: Gate 2 — Zero-island symbol wiring & banned-dependency audit
+      - name: Gate 2 â€” Zero-island symbol wiring & banned-dependency audit
         run: cargo run --locked -p vestige-wiring-audit -- --workspace-root .
 
       - name: Check formatting (rustfmt)
@@ -65,6 +65,12 @@ jobs:
         run: |
           bash scripts/check-no-private-cloud.sh
           bash scripts/check-release-no-reqwest.sh
+
+      - name: Fail-loud silent-failure gate & 600-line logic .rs ceiling
+        run: |
+          BASE_REF="${{ github.event.pull_request.base.sha || 'HEAD~1' }}"
+          python3 scripts/check-silent-failures.py --base "$BASE_REF"
+          python3 scripts/check-logic-line-ceiling.py --base "$BASE_REF" --all-new-only
 
       - name: Verify Python release & no-reqwest unit suites
         run: python3 -B -m unittest discover -s tests -p "test_*.py"

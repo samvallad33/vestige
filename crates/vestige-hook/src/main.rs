@@ -1893,7 +1893,11 @@ fn find_repo_test_lock_from_dir(start: &Path) -> Option<bool> {
         let policy_path = dir.join(".vestige").join("policy.toml");
         if policy_path.is_file() {
             let Ok(raw) = fs::read_to_string(&policy_path) else {
-                return Some(false);
+                eprintln!(
+                    "vestige-hook: unreadable {}; failing test_lock closed",
+                    policy_path.display()
+                );
+                return Some(true);
             };
             return Some(parse_policy_toml_test_lock(&raw));
         }
@@ -4482,6 +4486,13 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         // Unwrap variable-renamed & ANSI-C escaped e-graph segments (`export X=git; $X ...`, `$'\x2e\x65\x6e\x76'`)
         // directly from token lists so quoted regex/argument tokens containing `|` or `;` are NEVER re-split!
         for canon_toks in vestige_hook::egraph_fence::split_for_exec_token_lists(&effective_shell) {
+            if canon_toks.iter().any(|t| t == "__depth_limit_exceeded__") {
+                return deny_verdict(
+                    started,
+                    "OP-002",
+                    "Shell e-graph expansion exceeded maximum depth (__depth_limit_exceeded__); blocked fail-closed.",
+                );
+            }
             let stripped = strip_shell_wrappers(&canon_toks);
             let Some(head) = stripped.first() else {
                 continue;
@@ -4827,9 +4838,19 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 
     let primary_data_dir = req.data_dir.clone().unwrap_or_else(default_store_data_dir);
     let extra_dirs = resolve_extra_rule_dirs(&primary_data_dir);
-    let snap = vestige_hook::rules::load_merged_snapshot(&primary_data_dir, &extra_dirs);
+    let snap = match vestige_hook::rules::try_load_merged_snapshot(&primary_data_dir, &extra_dirs) {
+        Ok(s) => s,
+        Err(err) => {
+            return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());
+        }
+    };
     if !snap.rules.is_empty() {
-        let engine = vestige_hook::rules::RuleEngine::cached(&snap);
+        let engine = match vestige_hook::rules::RuleEngine::try_cached(&snap) {
+            Ok(e) => e,
+            Err(err) => {
+                return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());
+            }
+        };
         if engine.is_satisfiable() {
             let cwd_path = req.cwd.as_deref().map(Path::new);
             let mut violations = engine.evaluate_tool_payload(
@@ -4915,19 +4936,34 @@ fn load_persisted_passport_for_agent(
     data_dir: &Path,
     parent_session: &str,
     agent_id: &str,
-) -> Option<vestige_hook::passport::SubagentPassport> {
-    let raw = fs::read_to_string(data_dir.join("reflex/kernel-runtime.json")).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    let passports = val.get("passports")?.as_object()?;
+) -> Result<Option<vestige_hook::passport::SubagentPassport>, String> {
+    let rt_path = data_dir.join("reflex/kernel-runtime.json");
+    let raw = match fs::read_to_string(&rt_path) {
+        Ok(r) => r,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("read {} failed: {err}", rt_path.display())),
+    };
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("corrupt {}: {err}", rt_path.display()))?;
+    let Some(passports) = val.get("passports").and_then(Value::as_object) else {
+        return Ok(None);
+    };
     if !parent_session.is_empty()
         && let Some(entry) = passports.get(&format!("{parent_session}::{agent_id}"))
-        && let Ok(p) = serde_json::from_value(entry.clone())
     {
-        return Some(p);
+        let p = serde_json::from_value(entry.clone()).map_err(|err| {
+            format!("corrupt session passport `{parent_session}::{agent_id}`: {err}")
+        })?;
+        return Ok(Some(p));
     }
-    passports
-        .get(agent_id)
-        .and_then(|entry| serde_json::from_value(entry.clone()).ok())
+    match passports.get(agent_id) {
+        Some(entry) => {
+            let p = serde_json::from_value(entry.clone())
+                .map_err(|err| format!("corrupt passport `{agent_id}`: {err}"))?;
+            Ok(Some(p))
+        }
+        None => Ok(None),
+    }
 }
 
 fn verify_hook_subagent_passport(req: &EvalReq, data_dir: &Path) -> Option<String> {
@@ -4943,15 +4979,27 @@ fn verify_hook_subagent_passport(req: &EvalReq, data_dir: &Path) -> Option<Strin
         }
     } else {
         let agent_id = req.agent_id.as_deref().filter(|s| !s.trim().is_empty())?;
-        let Some(p) = load_persisted_passport_for_agent(data_dir, &req.session_id, agent_id) else {
-            return Some(format!(
-                "Unregistered subagent `{agent_id}` has no issued SubagentPassport (fail-closed)."
-            ));
-        };
-        p
+        match load_persisted_passport_for_agent(data_dir, &req.session_id, agent_id) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                return Some(format!(
+                    "Unregistered subagent `{agent_id}` has no issued SubagentPassport (fail-closed)."
+                ));
+            }
+            Err(err) => {
+                return Some(format!("SubagentPassport lookup failed closed ({err})."));
+            }
+        }
     };
 
-    let secret = vestige_hook::passport::derive_store_passport_secret(data_dir);
+    let secret = match vestige_hook::passport::try_derive_store_passport_secret(data_dir) {
+        Ok(s) => s,
+        Err(err) => {
+            return Some(format!(
+                "SubagentPassport root key unavailable fail-closed ({err})."
+            ));
+        }
+    };
     let ctx = vestige_hook::passport::CapabilityContext {
         tool_name: req.tool_name.clone(),
         target_path: req.file_path.clone(),
@@ -5581,7 +5629,8 @@ fn try_daemon_tool_call(
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let deadline = Instant::now() + budget;
-            for attempt in 0..8u64 {
+            let mut attempt = 0u64;
+            while Instant::now() < deadline {
                 match OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -5603,7 +5652,9 @@ fn try_daemon_tool_call(
                         return;
                     }
                     Err(_) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis((15 + attempt * 10).min(60)));
+                        let sleep_ms = (10 + attempt.saturating_mul(8)).min(50);
+                        attempt = attempt.saturating_add(1);
+                        std::thread::sleep(Duration::from_millis(sleep_ms));
                     }
                     Err(_) => {
                         let _ = tx.send(None);
@@ -5679,6 +5730,25 @@ fn format_compact_memory_pointers(packet: &Value, max_chars: usize) -> Option<St
     (added > 0).then_some(out)
 }
 
+fn extract_prompt_text<'a>(parsed: &'a Value) -> &'a str {
+    json_str(
+        parsed,
+        &[
+            "prompt",
+            "lastUserInput",
+            "user_prompt",
+            "userPrompt",
+            "user_message",
+            "userMessage",
+            "message",
+            "text",
+            "input",
+            "/message/content",
+        ],
+    )
+    .unwrap_or("")
+}
+
 fn try_daemon_prompt_memory(
     data_dir: &Path,
     session_id: &str,
@@ -5686,11 +5756,11 @@ fn try_daemon_prompt_memory(
     runtime: &str,
     prompt: &str,
     timeout_ms: u64,
-) -> Option<String> {
+) -> Result<Option<String>, &'static str> {
     if prompt.trim().is_empty() {
-        return None;
+        return Err("empty_prompt");
     }
-    let pkt = try_daemon_tool_call(
+    let Some(pkt) = try_daemon_tool_call(
         data_dir,
         2,
         "session",
@@ -5706,8 +5776,10 @@ fn try_daemon_prompt_memory(
             }
         }),
         timeout_ms,
-    )?;
-    format_compact_memory_pointers(&pkt, 1_200)
+    ) else {
+        return Err("daemon_timeout_or_unreachable");
+    };
+    Ok(format_compact_memory_pointers(&pkt, 1_200))
 }
 
 fn default_store_data_dir() -> PathBuf {
@@ -5738,7 +5810,7 @@ fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
     if path_str.trim().is_empty() || !path.is_file() {
         return None;
     }
-    let (buf, _) = read_tail_window(path, 16_384, true)?;
+    let (buf, _) = read_tail_window(path, 65_536, true)?;
     for line in buf.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -5763,9 +5835,10 @@ fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
         }) {
             return Some(s.to_string());
         }
-        if json_str(&v, &["role", "/message/role"]) == Some("assistant")
-            && let Some(content) = json_val(&v, &["content", "/message/content"])
-        {
+        let is_assistant = json_str(&v, &["role", "/message/role"]) == Some("assistant")
+            || (json_str(&v, &["type"]) == Some("PLANNER_RESPONSE")
+                && json_str(&v, &["source"]) == Some("MODEL"));
+        if is_assistant && let Some(content) = json_val(&v, &["content", "/message/content"]) {
             if let Some(s) = content.as_str().filter(|s| !s.trim().is_empty()) {
                 return Some(s.to_string());
             }
@@ -5815,12 +5888,44 @@ fn check_stop_compiled_rules(
         reset_stop_rule_blocks(data_dir, session_id);
         return None;
     }
-    let snap =
-        vestige_hook::rules::load_merged_snapshot(data_dir, &resolve_extra_rule_dirs(data_dir));
+    let snap = match vestige_hook::rules::try_load_merged_snapshot(
+        data_dir,
+        &resolve_extra_rule_dirs(data_dir),
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            let reason = format!("Vestige Active Rule Gate [OP-RULES-CORRUPT]: {err}");
+            return Some((
+                reason.clone(),
+                EvalVerdict {
+                    deny: true,
+                    rule_id: Some("OP-RULES-CORRUPT".into()),
+                    owasp_asi: Some("ASI01".into()),
+                    reason,
+                    latency_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                },
+            ));
+        }
+    };
     if snap.rules.is_empty() {
         return None;
     }
-    let engine = vestige_hook::rules::RuleEngine::cached(&snap);
+    let engine = match vestige_hook::rules::RuleEngine::try_cached(&snap) {
+        Ok(e) => e,
+        Err(err) => {
+            let reason = format!("Vestige Active Rule Gate [OP-RULES-CORRUPT]: {err}");
+            return Some((
+                reason.clone(),
+                EvalVerdict {
+                    deny: true,
+                    rule_id: Some("OP-RULES-CORRUPT".into()),
+                    owasp_asi: Some("ASI01".into()),
+                    reason,
+                    latency_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                },
+            ));
+        }
+    };
     if !engine.is_satisfiable() {
         return None;
     }
@@ -5979,6 +6084,28 @@ fn emit_dispatch_output((code, stdout_json, stderr_msg): (i32, Option<Value>, Op
     if code != 0 {
         std::process::exit(code);
     }
+}
+
+fn forward_subagent_tool_input(canonical_ev: &str, parsed: &Value, mut tool_input: Value) -> Value {
+    if canonical_ev == "SubagentStart"
+        && let Some(obj) = tool_input.as_object_mut()
+        && let Some(agent_type) = json_str(
+            parsed,
+            &[
+                "agent_type",
+                "agentType",
+                "subagent_type",
+                "subagentType",
+                "role",
+            ],
+        )
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.entry("agent_type".to_string())
+            .or_insert_with(|| json!(agent_type));
+    }
+    tool_input
 }
 
 fn completed_tools_path(data_dir: &Path, session_id: &str) -> Option<PathBuf> {
@@ -6222,13 +6349,46 @@ fn run_dispatch_cmd(args: &[String]) {
     let write_receipt = !args.iter().any(|a| a == "--no-receipt");
     let with_reflex = args.iter().any(|a| a == "--with-reflex");
     let mut mode = HookMode::from_env();
-    for (idx, a) in args.iter().enumerate().skip(1) {
-        if let Some(m) = a.strip_prefix("--mode=").and_then(HookMode::parse_str) {
+    let mut skip_next = false;
+    for (idx, a) in args.iter().enumerate().skip(3) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if let Some(raw_m) = a.strip_prefix("--mode=") {
+            let Some(m) = HookMode::parse_str(raw_m) else {
+                eprintln!(
+                    "OP-PARSE-FAIL: invalid --mode value `{raw_m}` (expected enforce|shadow)"
+                );
+                std::process::exit(2);
+            };
             mode = m;
-        } else if a == "--mode"
-            && let Some(m) = args.get(idx + 1).and_then(|v| HookMode::parse_str(v))
+        } else if a == "--mode" {
+            let Some(raw_m) = args.get(idx + 1) else {
+                eprintln!("OP-PARSE-FAIL: --mode requires enforce or shadow");
+                std::process::exit(2);
+            };
+            let Some(m) = HookMode::parse_str(raw_m) else {
+                eprintln!(
+                    "OP-PARSE-FAIL: invalid --mode value `{raw_m}` (expected enforce|shadow)"
+                );
+                std::process::exit(2);
+            };
+            mode = m;
+            skip_next = true;
+        } else if a == "--data-dir" {
+            if args.get(idx + 1).is_none() {
+                eprintln!("OP-PARSE-FAIL: --data-dir requires a path");
+                std::process::exit(2);
+            }
+            skip_next = true;
+        } else if !matches!(
+            a.as_str(),
+            "--no-receipt" | "--with-reflex" | "--no-enforce"
+        ) && !a.starts_with("--data-dir=")
         {
-            mode = m;
+            eprintln!("OP-PARSE-FAIL: unknown vestige-hook dispatch flag `{a}`");
+            std::process::exit(2);
         }
     }
     let no_enforce = args.iter().any(|a| a == "--no-enforce") || mode == HookMode::Shadow;
@@ -6394,11 +6554,7 @@ fn run_dispatch_cmd(args: &[String]) {
             | "beforeagent"
     ) {
         reset_stop_rule_blocks(&data_dir, &session_id);
-        let prompt = json_str(
-            &parsed,
-            &["prompt", "lastUserInput", "user_prompt", "message"],
-        )
-        .unwrap_or("");
+        let prompt = extract_prompt_text(&parsed);
         if with_reflex && !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
             let rfx_params = json!({
                 "event": "UserPromptSubmit",
@@ -6419,7 +6575,7 @@ fn run_dispatch_cmd(args: &[String]) {
             {
                 ctx_parts.push(ctx_text.to_string());
             }
-            if let Some(mem_ptrs) =
+            if let Ok(Some(mem_ptrs)) =
                 try_daemon_prompt_memory(&data_dir, &session_id, &cwd, runtime, prompt, 12_000)
             {
                 ctx_parts.push(mem_ptrs);
@@ -6502,6 +6658,9 @@ fn run_dispatch_cmd(args: &[String]) {
             | "posttoolusefailure"
             | "postinvocation"
             | "precompact"
+            | "pre_compact"
+            | "postcompact"
+            | "post_compact"
             | "sessionend"
             | "session_end"
             | "aftertool"
@@ -6518,7 +6677,8 @@ fn run_dispatch_cmd(args: &[String]) {
             "subagentstart" | "subagent_start" => "SubagentStart",
             "subagentstop" | "subagent_stop" => "SubagentStop",
             "posttoolusefailure" => "PostToolUseFailure",
-            "precompact" => "PreCompact",
+            "precompact" | "pre_compact" => "PreCompact",
+            "postcompact" | "post_compact" => "PostCompact",
             "sessionend" | "session_end" => "SessionEnd",
             "postinvocation" | "post_invocation" => "PostInvocation",
             _ => "PostToolUse",
@@ -6546,6 +6706,7 @@ fn run_dispatch_cmd(args: &[String]) {
             }
         }
         if !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
+            let fwd_tool_input = forward_subagent_tool_input(canonical_ev, &parsed, req.tool_input);
             let rfx_params = json!({
                 "event": canonical_ev,
                 "session": session_id,
@@ -6556,7 +6717,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 "cwd": cwd,
                 "host": runtime,
                 "agent": req.agent_id.unwrap_or_default(),
-                "tool_input": req.tool_input,
+                "tool_input": fwd_tool_input,
                 "tool_response": json_val(&parsed, &["tool_response", "toolResponse"]).cloned().unwrap_or_else(|| json!({})),
                 "stderr": parsed.get("stderr").and_then(Value::as_str).unwrap_or(""),
                 "stdout": parsed.get("stdout").and_then(Value::as_str).unwrap_or(""),
@@ -6916,5 +7077,47 @@ mod git_config_hygiene_tests {
         let ps_segs = parse_shell_commands(r#"$my_temp = "C:\Temp\x"; $my_temp = "C:\Temp\x""#);
         let pb = collect_safe_literal_var_bindings(&ps_segs);
         assert_eq!(pb.get("my_temp"), Some(&Some(r"C:\Temp\x".to_string())));
+    }
+
+    #[test]
+    fn forward_subagent_tool_input_propagates_top_level_agent_type() {
+        let top = json!({ "agent_id": "agent_1", "agent_type": "auditor" });
+        let out = forward_subagent_tool_input("SubagentStart", &top, json!({}));
+        assert_eq!(
+            out.get("agent_type").and_then(Value::as_str),
+            Some("auditor")
+        );
+
+        let existing = json!({ "agent_type": "Explore" });
+        let keep = forward_subagent_tool_input("SubagentStart", &top, existing);
+        assert_eq!(
+            keep.get("agent_type").and_then(Value::as_str),
+            Some("Explore")
+        );
+
+        let other = forward_subagent_tool_input("SubagentStop", &top, json!({}));
+        assert!(other.get("agent_type").is_none());
+    }
+
+    #[test]
+    fn read_transcript_last_assistant_message_handles_antigravity_planner_response() {
+        let dir =
+            std::env::temp_dir().join(format!("vestige-antigravity-stop-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("transcript.jsonl");
+        let lines = concat!(
+            r#"{"step_index":1,"source":"USER","type":"USER_INPUT","content":"hi"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"final reply text"}"#,
+            "\n",
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[]}"#,
+            "\n"
+        );
+        fs::write(&p, lines).expect("write transcript");
+        assert_eq!(
+            read_transcript_last_assistant_message(&p.to_string_lossy()).as_deref(),
+            Some("final reply text")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

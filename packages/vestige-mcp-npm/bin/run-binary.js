@@ -23,7 +23,11 @@ function resolveFromPlatformPackage(name) {
       const candidate = path.join(base, suffix, name);
       if (fs.existsSync(candidate)) return candidate;
     }
-  } catch {}
+  } catch (err) {
+    if (err && err.code !== 'MODULE_NOT_FOUND') {
+      console.error(`vestige-mcp-server: failed resolving ${pkg}: ${err.message}`);
+    }
+  }
   return null;
 }
 
@@ -42,13 +46,48 @@ function ensureExecutable(binaryPath) {
     if ((mode & 0o111) === 0) {
       fs.chmodSync(binaryPath, 0o755);
     }
-  } catch {}
+  } catch (err) {
+    console.error(`vestige-mcp-server: failed to ensure executable bit on ${binaryPath}: ${err.message}`);
+  }
+}
+
+function readExpectedVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    return pkg.version || null;
+  } catch {
+    return null;
+  }
+}
+
+function binaryMatchesVersion(binaryPath, expectedVersion) {
+  if (!expectedVersion || !fs.existsSync(binaryPath)) return false;
+  try {
+    const res = spawnSync(binaryPath, ['--version'], { encoding: 'utf8', timeout: 2000 });
+    if (res.status !== 0) return false;
+    const out = `${res.stdout || ''}${res.stderr || ''}`;
+    return out.includes(expectedVersion);
+  } catch {
+    return false;
+  }
 }
 
 function runBinary(name, displayName, args) {
   const binaryName = os.platform() === 'win32' ? `${name}.exe` : name;
-  let binaryPath = [path.join(__dirname, binaryName), resolveFromPlatformPackage(binaryName)]
-    .find((c) => c && fs.existsSync(c));
+  const localCandidate = path.join(__dirname, binaryName);
+  const pkgCandidate = resolveFromPlatformPackage(binaryName);
+  const expectedVersion = readExpectedVersion();
+  let binaryPath = null;
+  if (localCandidate && fs.existsSync(localCandidate)) {
+    if (!pkgCandidate || binaryMatchesVersion(localCandidate, expectedVersion)) {
+      binaryPath = localCandidate;
+    } else {
+      console.error(`vestige-mcp-server: ignoring stale local ${localCandidate}; using platform package binary ${pkgCandidate}`);
+      binaryPath = pkgCandidate;
+    }
+  } else if (pkgCandidate && fs.existsSync(pkgCandidate)) {
+    binaryPath = pkgCandidate;
+  }
 
   if (!binaryPath) {
     try { installBinary(); } catch (err) { console.error(`Error: ${err.message}`); process.exit(1); }
@@ -63,7 +102,13 @@ function runBinary(name, displayName, args) {
 
   const child = spawn(binaryPath, args, { stdio: 'inherit' });
   child.on('error', (err) => { console.error(`Failed to start ${displayName}:`, err.message); process.exit(1); });
-  child.on('exit', (code) => process.exit(code ?? 0));
+  child.on('exit', (code, signal) => {
+    if (signal) {
+      console.error(`${displayName} terminated by signal ${signal}`);
+      process.exit(1);
+    }
+    process.exit(code ?? 1);
+  });
 }
 
 module.exports = { ensureExecutable, runBinary };

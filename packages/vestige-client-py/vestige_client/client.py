@@ -129,7 +129,9 @@ class VestigeClient:
             owner_pid = int(pid_str)
             if not token or owner_pid <= 0:
                 return None
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            if tool == "remember":
+                raise VestigeError(f"attach call failed during mutating remember call; refusing duplicate retry: {exc}") from exc
             return None
 
         try:
@@ -174,7 +176,9 @@ class VestigeClient:
             if tool == "remember":
                 raise VestigeError("attach-timeout during mutating remember call; refusing duplicate retry") from exc
             return None
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            if tool == "remember":
+                raise VestigeError(f"attach call failed during mutating remember call; refusing duplicate retry: {exc}") from exc
             return None
 
     def _ensure_stdio(self) -> subprocess.Popen[str]:
@@ -182,7 +186,7 @@ class VestigeClient:
             env = {**os.environ, **({"VESTIGE_PASSPORT": self.passport_token} if self.passport_token else {})}
             self._proc = subprocess.Popen(
                 [self.mcp_bin, "--data-dir", str(self.data_dir)],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", env=env,
             )
             self._initialized = False
@@ -217,15 +221,18 @@ class VestigeClient:
             return self._transport(tool, arguments)
         if (attached := self._try_attach_call(tool, arguments)) is not None:
             return attached
-        if self._explicit_socket and hasattr(socket, "AF_UNIX") and self.socket_path.exists():
+        if self._explicit_socket:
+            if not hasattr(socket, "AF_UNIX"):
+                raise VestigeError("Explicit Unix socket configured but AF_UNIX is unavailable on this platform")
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                     sock.connect(str(self.socket_path))
                     sock.sendall((json.dumps({"tool": tool, "arguments": arguments}) + "\n").encode("utf-8"))
                     if data := sock.recv(65536).decode("utf-8").strip():
                         return json.loads(data)
-            except OSError:
-                pass
+                    raise VestigeError(f"Empty response from explicit socket {self.socket_path}")
+            except OSError as exc:
+                raise VestigeError(f"Explicit socket {self.socket_path} failed: {exc}") from exc
         self._ensure_stdio()
         return _unwrap_mcp_result(self._rpc_stdio("tools/call", self._decorate_params(tool, arguments)))
 

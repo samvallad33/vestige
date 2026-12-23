@@ -445,9 +445,46 @@ fn gap_seq(gap: &strata::gate::record::GapRecord) -> u64 {
 }
 
 fn read_replica_entry(path: &Path) -> Option<(String, Vec<FrameRecord>)> {
-    let key: [u8; 32] = fs::read(path.join("writer.pub")).ok()?.try_into().ok()?;
-    let verifying = VerifyingKey::from_bytes(&key).ok()?;
-    let frames = strata::read_replica_frames(path, &verifying).ok()?;
+    let key_bytes = match fs::read(path.join("writer.pub")) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!(
+                "strata-mesh: unreadable writer.pub in {}: {err}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let key: [u8; 32] = match key_bytes.try_into() {
+        Ok(k) => k,
+        Err(_) => {
+            eprintln!(
+                "strata-mesh: invalid writer.pub length in {}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let verifying = match VerifyingKey::from_bytes(&key) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!(
+                "strata-mesh: invalid Ed25519 writer.pub in {}: {err}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let frames = match strata::read_replica_frames(path, &verifying) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!(
+                "strata-mesh: replica read/verify failed for {}: {err}",
+                path.display()
+            );
+            return None;
+        }
+    };
     Some((writer_did(&key), frames))
 }
 
@@ -1192,9 +1229,16 @@ impl StrataStore {
     }
 
     fn chains(&self, extra: Option<&(String, u64)>) -> Vec<ChainIn> {
+        let local_frames = match self.log.read_frames(1) {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!("strata-mesh: local durable log read failed in chains(): {err}");
+                Vec::new()
+            }
+        };
         let mut chains = vec![ChainIn {
             writer: self.writer_did(),
-            frames: self.log.read_frames(1).unwrap_or_default(),
+            frames: local_frames,
             admitted_to: u64::MAX,
         }];
         if let Ok(entries) = fs::read_dir(self.dir.join("mesh/chains")) {
@@ -1850,5 +1894,8 @@ fn linearize(effects: &[EffectIn]) -> (Vec<usize>, Vec<Vec<usize>>) {
 }
 
 fn borsh_bytes<T: BorshSerialize>(value: &T) -> Vec<u8> {
-    borsh::to_vec(value).unwrap_or_default()
+    match borsh::to_vec(value) {
+        Ok(bytes) => bytes,
+        Err(err) => panic!("strata-mesh: borsh serialization failed: {err}"),
+    }
 }

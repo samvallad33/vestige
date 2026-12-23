@@ -83,7 +83,7 @@ impl ReplicaLog {
                 "replica refused a segment header with a bad magic or version".into(),
             ));
         }
-        let segs = list_segments(&self.dir).unwrap_or_default();
+        let segs = list_segments_or_empty_if_missing(&self.dir)?;
         let expected_prev = match segs.last() {
             None => GENESIS_PREV_SEGMENT_HASH,
             Some((_, path)) => {
@@ -211,7 +211,7 @@ impl ReplicaLog {
                 )));
             }
         }
-        let segs = list_segments(&self.dir).unwrap_or_default();
+        let segs = list_segments_or_empty_if_missing(&self.dir)?;
         let expected_prev = match segs.last() {
             None => GENESIS_PREV_SEGMENT_HASH,
             Some((_, path)) => {
@@ -263,7 +263,7 @@ impl ReplicaLog {
     pub fn sync_from_dir(&mut self, src: &Path) -> Result<(), StrataError> {
         let _lock = DirLock::acquire(&self.dir)?;
         let sources = seg_files(src)?;
-        let locals = list_segments(&self.dir).unwrap_or_default();
+        let locals = list_segments_or_empty_if_missing(&self.dir)?;
         if sources.len() < locals.len() {
             return Err(StrataError::Corrupt(
                 "equivocation: source chain is shorter than the replica".into(),
@@ -311,7 +311,7 @@ impl ReplicaLog {
             });
         }
         let sources = seg_files(src)?;
-        let locals = list_segments(&self.dir).unwrap_or_default();
+        let locals = list_segments_or_empty_if_missing(&self.dir)?;
         if sources.len() < locals.len() {
             return Err(StrataError::Corrupt(
                 "equivocation: source chain is shorter than the replica".into(),
@@ -322,7 +322,7 @@ impl ReplicaLog {
         let mut last_ack = None;
         for (index, source) in sources.iter().enumerate() {
             let incoming = fs::read(source)?;
-            let locals = list_segments(&self.dir).unwrap_or_default();
+            let locals = list_segments_or_empty_if_missing(&self.dir)?;
             match locals.get(index) {
                 Some((_, local_path)) => {
                     let local = fs::read(local_path)?;
@@ -385,7 +385,7 @@ impl ReplicaLog {
                 "replica refused a damaged extension".into(),
             ));
         }
-        let locals = list_segments(&self.dir).unwrap_or_default();
+        let locals = list_segments_or_empty_if_missing(&self.dir)?;
         let have = match locals.last() {
             Some((_, path)) => {
                 let old = fs::read(path)?;
@@ -410,8 +410,7 @@ impl ReplicaLog {
             added += 1;
         }
         if let TailStop::Trailer { trailer, .. } = stop {
-            let sealed = list_segments(&self.dir)
-                .unwrap_or_default()
+            let sealed = list_segments_or_empty_if_missing(&self.dir)?
                 .last()
                 .is_some_and(|(_, path)| {
                     fs::read(path)
@@ -425,7 +424,7 @@ impl ReplicaLog {
     }
 
     fn matches_source(&self, sources: &[PathBuf]) -> Result<bool, StrataError> {
-        let locals = list_segments(&self.dir).unwrap_or_default();
+        let locals = list_segments_or_empty_if_missing(&self.dir)?;
         if locals.len() != sources.len() {
             return Ok(false);
         }
@@ -504,7 +503,7 @@ fn check_trailer(
 
 fn frames_on_disk(dir: &Path, key: &VerifyingKey) -> Result<u64, StrataError> {
     let mut total = 0u64;
-    for (_, path) in list_segments(dir).unwrap_or_default() {
+    for (_, path) in list_segments_or_empty_if_missing(dir)? {
         let bytes = fs::read(path)?;
         let header = parse_header(&bytes)
             .ok_or_else(|| StrataError::Corrupt("replica segment header does not decode".into()))?;
@@ -521,13 +520,17 @@ fn frames_on_disk(dir: &Path, key: &VerifyingKey) -> Result<u64, StrataError> {
     Ok(total)
 }
 
+fn list_segments_or_empty_if_missing(dir: &Path) -> Result<Vec<(u32, PathBuf)>, StrataError> {
+    match list_segments(dir) {
+        Ok(segs) => Ok(segs),
+        Err(StrataError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
 fn read_frames_in(dir: &Path, key: &VerifyingKey) -> Result<Vec<FrameRecord>, StrataError> {
     refuse_signing_seed(dir)?;
-    let segs = match list_segments(dir) {
-        Ok(segs) => segs,
-        Err(StrataError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err),
-    };
+    let segs = list_segments_or_empty_if_missing(dir)?;
     let acked = log::read_head_state(dir)?.unwrap_or(0);
     let mut out = Vec::new();
     let mut prev_file_hash = GENESIS_PREV_SEGMENT_HASH;

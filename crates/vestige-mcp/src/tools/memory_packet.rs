@@ -922,9 +922,17 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
             add_pat(lower, None, Some(pi), &mut st);
             add_pat(name_lower, None, Some(pi), &mut st);
         }
-        let ac = (!st.1.is_empty())
-            .then(|| DoubleArrayAhoCorasick::with_values(st.1).ok().map(Arc::new))
-            .flatten();
+        let ac = if st.1.is_empty() {
+            None
+        } else {
+            match DoubleArrayAhoCorasick::with_values(st.1) {
+                Ok(built) => Some(Arc::new(built)),
+                Err(err) => {
+                    tracing::error!(error = %err, "entity_ac build failed; exact entity matching degraded");
+                    None
+                }
+            }
+        };
         (ac, st.2, st.3)
     };
     let entity_tags: Vec<String> = entity_surfaces.into_iter().map(|(raw, ..)| raw).collect();
@@ -1772,6 +1780,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         "entities": entities,
         "memories": selected.iter().map(|n| json!({
             "id": n.id,
+            "node_type": n.node_type,
             "content": n.content,
             "tags": n.tags,
             "stability": n.stability,

@@ -178,9 +178,20 @@ export class VestigeClient {
   async _ensureStdio() {
     if (!this._proc || this._proc.exitCode !== null) {
       const env = this.passportToken ? { ...process.env, VESTIGE_PASSPORT: this.passportToken } : { ...process.env };
-      this._proc = spawn(this.mcpBin, this.dataDir ? ["--data-dir", this.dataDir] : [], { stdio: ["pipe", "pipe", "ignore"], env });
+      this._stderrTail = [];
+      this._proc = spawn(this.mcpBin, this.dataDir ? ["--data-dir", this.dataDir] : [], { stdio: ["pipe", "pipe", "pipe"], env });
+      if (this._proc.stderr) {
+        this._proc.stderr.on("data", (chunk) => {
+          const text = chunk.toString("utf8").trim();
+          if (text) {
+            this._stderrTail.push(text);
+            if (this._stderrTail.length > 20) this._stderrTail.shift();
+          }
+        });
+      }
       const failPending = (reason) => {
-        for (const [, entry] of this._pending) entry.reject(new VestigeError(reason));
+        const tail = this._stderrTail.length ? ` | stderr: ${this._stderrTail.slice(-3).join(" / ")}` : "";
+        for (const [, entry] of this._pending) entry.reject(new VestigeError(`${reason}${tail}`));
         this._pending.clear();
       };
       this._proc.on("error", (err) => failPending(`vestige-mcp spawn error: ${err.message}`));
@@ -196,7 +207,9 @@ export class VestigeClient {
             this._pending.delete(msg.id);
             msg.error ? reject(new VestigeError(msg.error.message || "MCP error", msg.error.code)) : resolve(msg.result || {});
           }
-        } catch {}
+        } catch (err) {
+          console.error(`vestige-client: malformed JSON-RPC stdout line: ${err.message}`);
+        }
       });
       this._initialized = false;
     }
@@ -231,7 +244,9 @@ export class VestigeClient {
         throw new VestigeError("attach-timeout during mutating remember call; refusing duplicate retry", "ATTACH_TIMEOUT");
       }
     }
-    try { return await this._tryLegacySocket(tool, args); } catch {}
+    if (this._explicitSocketPath) {
+      return await this._tryLegacySocket(tool, args);
+    }
     await this._ensureStdio();
     return unwrapMcpToolResult(await this._rpcStdio("tools/call", this._decorateParams(tool, args)));
   }

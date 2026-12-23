@@ -2707,15 +2707,41 @@ fn classify_repo_rel_fence(
         return (None, None);
     }
     let exact_tag = format!("file:{clean}");
-    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let retired = match storage.superseded_node_ids() {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::error!(error = %err, file = clean, "classify_repo_rel_fence failed closed on superseded_node_ids");
+            return (
+                Some(format!(
+                    "Owner Chesterton's Fence [STORAGE-DEGRADED] on `{clean}`: could not load superseded_node_ids ({err})."
+                )),
+                None,
+            );
+        }
+    };
     let mut owner_ids = Vec::new();
     let mut advisory_ids = Vec::new();
     for id in storage.resolve_handle(&exact_tag).ids {
-        if retired.contains(&id) || !storage.node_is_in_scope(&id, active_scope).unwrap_or(false) {
+        if retired.contains(&id) {
             continue;
         }
-        let Ok(Some(node)) = storage.get_node(&id) else {
-            continue;
+        match storage.node_is_in_scope(&id, active_scope) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(err) => {
+                tracing::error!(error = %err, id, scope = active_scope, "fence scope check failed closed");
+                owner_ids.push(id);
+                continue;
+            }
+        }
+        let node = match storage.get_node(&id) {
+            Ok(Some(n)) => n,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::error!(error = %err, id, "fence node read failed closed");
+                owner_ids.push(id);
+                continue;
+            }
         };
         if node.suppression_count > 0 || !node.is_currently_valid() {
             continue;
@@ -2857,7 +2883,14 @@ fn check_counterfactual_rejected_alternatives(
     if new_body.is_empty() {
         return None;
     }
-    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let retired = match storage.superseded_node_ids() {
+        Ok(ids) => ids,
+        Err(err) => {
+            return Some(format!(
+                "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to load superseded_node_ids for `{norm_file}` ({err}); failing closed."
+            ));
+        }
+    };
     let mut handles = vec![format!("file:{norm_file}")];
     let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
     if !cand_clean.is_empty() {
@@ -2869,8 +2902,14 @@ fn check_counterfactual_rejected_alternatives(
             if !seen_ids.insert(id.clone()) || retired.contains(&id) {
                 continue;
             }
-            let Ok(Some(node)) = storage.get_node(&id) else {
-                continue;
+            let node = match storage.get_node(&id) {
+                Ok(Some(n)) => n,
+                Ok(None) => continue,
+                Err(err) => {
+                    return Some(format!(
+                        "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to read Decision-Why node `{id}` for `{norm_file}` ({err}); failing closed."
+                    ));
+                }
             };
             if node.suppression_count > 0 || !node.is_currently_valid() {
                 continue;
@@ -2891,11 +2930,17 @@ fn check_counterfactual_rejected_alternatives(
 pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     const BOOTSTRAP_TAGS: &[&str] = &["owner-directive", "standing-rule", "hard-constraint"];
     let data_dir = storage.data_dir();
-    if vestige_hook::rules::rules_snapshot_path(data_dir).exists()
-        && vestige_hook::rules::load_snapshot(data_dir).schema_version
-            >= vestige_hook::rules::RULES_SCHEMA_VERSION
-    {
-        return;
+    if vestige_hook::rules::rules_snapshot_path(data_dir).exists() {
+        match vestige_hook::rules::try_load_snapshot(data_dir) {
+            Ok(Some(snap)) if snap.schema_version >= vestige_hook::rules::RULES_SCHEMA_VERSION => {
+                return;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::error!(error = %err, dir = %data_dir.display(), "compiled_rules.json failed validation during bootstrap; refusing silent overwrite");
+                return;
+            }
+        }
     }
     let mut candidate_ids = Vec::new();
     for tag in BOOTSTRAP_TAGS {
@@ -2908,25 +2953,39 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     if candidate_ids.is_empty() {
         return;
     }
-    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let retired = match storage.superseded_node_ids() {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::error!(error = %err, "ensure_compiled_rules_bootstrapped aborted: superseded_node_ids failed");
+            return;
+        }
+    };
     let mut records: Vec<(String, String, String, Vec<String>, String, i64)> = Vec::new();
     for id in candidate_ids {
-        if !retired.contains(&id)
-            && let Ok(Some(node)) = storage.get_node(&id)
-            && node.suppression_count == 0
-            && node.tags.iter().any(|t| t == "owner-directive")
-        {
-            records.push((
-                node.id,
-                node.content,
-                node.node_type,
-                node.tags,
-                "user".to_string(),
-                node.created_at.timestamp_millis(),
-            ));
+        if !retired.contains(&id) {
+            match storage.get_node(&id) {
+                Ok(Some(node))
+                    if node.suppression_count == 0
+                        && node.tags.iter().any(|t| t == "owner-directive") =>
+                {
+                    records.push((
+                        node.id,
+                        node.content,
+                        node.node_type,
+                        node.tags,
+                        "user".to_string(),
+                        node.created_at.timestamp_millis(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::error!(error = %err, id, "ensure_compiled_rules_bootstrapped failed reading node");
+                    return;
+                }
+            }
         }
     }
-    let _ = vestige_hook::rules::bootstrap_snapshot(
+    if let Err(err) = vestige_hook::rules::bootstrap_snapshot(
         data_dir,
         records.iter().map(|(id, content, nt, tags, scope, ts)| {
             (
@@ -2938,7 +2997,9 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
                 *ts,
             )
         }),
-    );
+    ) {
+        tracing::error!(error = %err, dir = %data_dir.display(), "rulesBootstrapError: failed to bootstrap compiled rules snapshot");
+    }
 }
 
 fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::CompiledRuleSet {
@@ -3276,14 +3337,27 @@ struct SupersessionIndex {
 
 impl SupersessionIndex {
     fn load(storage: &Arc<Storage>) -> Self {
-        let pairs = storage.supersession_pairs().unwrap_or_default();
+        let pairs = match storage.supersession_pairs() {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::error!(error = %err, "SupersessionIndex::load failed on supersession_pairs");
+                Vec::new()
+            }
+        };
         let mut next_by_old = HashMap::with_capacity(pairs.len());
         for (old, new) in pairs {
             next_by_old.entry(old).or_insert(new);
         }
+        let superseded = match storage.superseded_node_ids() {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::error!(error = %err, "SupersessionIndex::load failed on superseded_node_ids");
+                HashSet::new()
+            }
+        };
         Self {
             next_by_old,
-            superseded: storage.superseded_node_ids().unwrap_or_default(),
+            superseded,
         }
     }
 }

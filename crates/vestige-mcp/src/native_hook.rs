@@ -301,7 +301,7 @@ pub fn dispatch_native_hook(
                 .or_else(|| parsed.get("lastUserInput"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let _ = capture_mission_from_prompt(&missions_dir(), session_id, cwd, prompt);
+            let _mission = capture_mission_from_prompt(&missions_dir(), session_id, cwd, prompt);
             format_host_response(runtime, event, None, None)
         }
         CanonicalEvent::PreToolUse => {
@@ -316,13 +316,23 @@ pub fn dispatch_native_hook(
                 verdict.reason = "Authorized by single-use owner permit.".into();
                 decision_override = Some("ALLOW");
             }
-            if write_receipt {
-                let _ = append_receipt_with_decision(
+            if write_receipt
+                && let Err(err) = append_receipt_with_decision(
                     &default_receipts_path(),
                     &req,
                     &verdict,
                     decision_override,
+                )
+            {
+                eprintln!("vestige-hook: CRITICAL failed to persist PreToolUse receipt: {err}");
+                let fail_verdict = GuardEvalVerdict::deny(
+                    "vestige-receipt-gate",
+                    "OP-RECEIPT-WRITE-FAILED",
+                    Some("ASI09".to_string()),
+                    format!("Failed to persist PreToolUse audit receipt (fail-closed): {err}"),
+                    verdict.latency_us,
                 );
+                return format_host_response(runtime, event, Some(&fail_verdict), None);
             }
             format_host_response(runtime, event, Some(&verdict), None)
         }

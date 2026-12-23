@@ -281,11 +281,26 @@ pub fn compute_action_digest(req: &GuardEvalRequest) -> String {
 }
 
 pub fn read_last_receipt_digest(path: &Path) -> String {
-    let Ok(mut file) = File::open(path) else {
-        return GENESIS_PREV.to_string();
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return GENESIS_PREV.to_string(),
+        Err(err) => {
+            eprintln!(
+                "vestige-gate: unreadable receipt file {} (refusing silent genesis reset): {err}",
+                path.display()
+            );
+            return format!("ERR_UNREADABLE_RECEIPT:{err}");
+        }
     };
-    let Ok(meta) = file.metadata() else {
-        return GENESIS_PREV.to_string();
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!(
+                "vestige-gate: receipt metadata error {}: {err}",
+                path.display()
+            );
+            return format!("ERR_UNREADABLE_RECEIPT:{err}");
+        }
     };
     let len = meta.len();
     if len == 0 {
@@ -295,8 +310,15 @@ pub fn read_last_receipt_digest(path: &Path) -> String {
     loop {
         let start = len.saturating_sub(window);
         let mut raw_bytes = Vec::new();
-        if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut raw_bytes).is_err() {
-            return GENESIS_PREV.to_string();
+        if let Err(err) = file
+            .seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_to_end(&mut raw_bytes))
+        {
+            eprintln!(
+                "vestige-gate: receipt tail read error {}: {err}",
+                path.display()
+            );
+            return format!("ERR_UNREADABLE_RECEIPT:{err}");
         }
         let tail_slice = if start > 0 {
             raw_bytes
@@ -355,25 +377,40 @@ fn acquire_receipt_lock(lock_path: &Path) -> Option<ReceiptLockGuard> {
     None
 }
 
-fn sorted_jsonl_files(dir: &Path) -> Option<Vec<PathBuf>> {
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
-        .collect();
+fn sorted_jsonl_files_checked(dir: &Path) -> Result<Option<Vec<PathBuf>>, std::io::Error> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "jsonl") {
+            files.push(path);
+        }
+    }
     files.sort();
-    Some(files)
+    Ok(Some(files))
 }
 
 pub fn read_last_chain_digest_in_dir(receipts_dir: &Path) -> String {
-    sorted_jsonl_files(receipts_dir)
-        .into_iter()
-        .flatten()
-        .rev()
-        .map(|p| read_last_receipt_digest(&p))
-        .find(|d| d != GENESIS_PREV)
-        .unwrap_or_else(|| GENESIS_PREV.to_string())
+    match sorted_jsonl_files_checked(receipts_dir) {
+        Ok(Some(files)) => files
+            .into_iter()
+            .rev()
+            .map(|p| read_last_receipt_digest(&p))
+            .find(|d| d != GENESIS_PREV)
+            .unwrap_or_else(|| GENESIS_PREV.to_string()),
+        Ok(None) => GENESIS_PREV.to_string(),
+        Err(err) => {
+            eprintln!(
+                "vestige-gate: unreadable receipts dir {}: {err}",
+                receipts_dir.display()
+            );
+            format!("ERR_UNREADABLE_RECEIPTS_DIR:{err}")
+        }
+    }
 }
 
 fn parse_permit_expiry_epoch(val: &Value) -> Option<i64> {
@@ -654,8 +691,19 @@ pub fn format_stop_stderr(
 }
 
 pub fn verify_receipts_chain(operator_home: &Path) -> (usize, Vec<String>) {
-    let Some(files) = sorted_jsonl_files(&operator_home.join("receipts")) else {
-        return (0, Vec::new());
+    let receipts_dir = operator_home.join("receipts");
+    let files = match sorted_jsonl_files_checked(&receipts_dir) {
+        Ok(Some(f)) => f,
+        Ok(None) => return (0, Vec::new()),
+        Err(err) => {
+            return (
+                0,
+                vec![format!(
+                    "unreadable receipts dir {}: {err}",
+                    receipts_dir.display()
+                )],
+            );
+        }
     };
     let mut checked = 0_usize;
     let mut breaks = Vec::new();
@@ -3130,7 +3178,19 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
             .unwrap_or_else(|| PathBuf::from("."));
         match vestige_hook::passport::SubagentPassport::decode_token(raw_tok) {
             Ok(passport) => {
-                let secret = vestige_hook::passport::derive_store_passport_secret(&data_dir);
+                let secret =
+                    match vestige_hook::passport::try_derive_store_passport_secret(&data_dir) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return GuardEvalVerdict::deny(
+                                "vestige-passport-gate",
+                                "OP-PASSPORT",
+                                Some("ASI03".to_string()),
+                                format!("SubagentPassport root key unavailable fail-closed: {err}"),
+                                elapsed_us(),
+                            );
+                        }
+                    };
                 let extra_paths = extract_request_candidate_paths(&req);
                 let tool_low = req.tool_name.to_ascii_lowercase();
                 let is_mut = ["write", "edit", "replace", "patch", "remember", "curate"]
@@ -3221,9 +3281,31 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
             let extra_dirs = directories::BaseDirs::new().map_or_default(|b| {
                 vestige_hook::rules::discover_registered_store_dirs(b.home_dir())
             });
-            let compiled = vestige_hook::rules::load_merged_snapshot(&dir, &extra_dirs);
+            let compiled = match vestige_hook::rules::try_load_merged_snapshot(&dir, &extra_dirs) {
+                Ok(c) => c,
+                Err(err) => {
+                    return GuardEvalVerdict::deny(
+                        "vestige-rule-gate",
+                        "OP-RULES-CORRUPT",
+                        Some("ASI01".to_string()),
+                        err.to_string(),
+                        elapsed_us(),
+                    );
+                }
+            };
             if !compiled.rules.is_empty() {
-                let engine = vestige_hook::rules::RuleEngine::new(&compiled);
+                let engine = match vestige_hook::rules::RuleEngine::try_new(&compiled) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        return GuardEvalVerdict::deny(
+                            "vestige-rule-gate",
+                            "OP-RULES-CORRUPT",
+                            Some("ASI01".to_string()),
+                            err.to_string(),
+                            elapsed_us(),
+                        );
+                    }
+                };
                 let candidate_paths = extract_request_candidate_paths(&req);
                 let cwd_path = req.cwd.as_deref().map(Path::new);
                 let payload_opt =
@@ -3364,12 +3446,43 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                         }
                     }
                     let use_daemon = dir.join(".serve.endpoint").is_file();
-                    let offline_store = (!use_daemon)
-                        .then(|| strata::store::StrataStore::open(&dir).ok())
-                        .flatten();
+                    let offline_store = if use_daemon {
+                        None
+                    } else if dir.join("log").is_dir() {
+                        match strata::store::StrataStore::open(&dir) {
+                            Ok(s) => Some(s),
+                            Err(err) => {
+                                return GuardEvalVerdict::deny(
+                                    "vestige-decision-why",
+                                    "OP-REJECTED-ALT",
+                                    Some("ASI01".to_string()),
+                                    format!(
+                                        "Failed to open Strata store for OP-REJECTED-ALT check ({}): {err}. Failing closed.",
+                                        dir.display()
+                                    ),
+                                    elapsed_us(),
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     for (clean, ftag) in &all_ftags {
                         let candidates: Vec<(String, String)> = if use_daemon {
-                            query_daemon_tag_nodes_sync(&dir, ftag)
+                            match query_daemon_tag_nodes_sync(&dir, ftag) {
+                                Ok(nodes) => nodes,
+                                Err(err) => {
+                                    return GuardEvalVerdict::deny(
+                                        "vestige-decision-why",
+                                        "OP-REJECTED-ALT",
+                                        Some("ASI01".to_string()),
+                                        format!(
+                                            "Daemon OP-REJECTED-ALT lookup failed for `{ftag}`: {err}. Failing closed."
+                                        ),
+                                        elapsed_us(),
+                                    );
+                                }
+                            }
                         } else if let Some(ref store) = offline_store {
                             let now_ms = Utc::now().timestamp_millis();
                             store
@@ -3513,13 +3626,19 @@ fn parse_native_tool_args(val: Value) -> Value {
     }
 }
 
-fn query_daemon_tag_nodes_sync(data_dir: &Path, tag: &str) -> Vec<(String, String)> {
-    let Ok(ep_raw) = fs::read_to_string(data_dir.join(".serve.endpoint")) else {
-        return Vec::new();
-    };
+fn query_daemon_tag_nodes_sync(
+    data_dir: &Path,
+    tag: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let ep_path = data_dir.join(".serve.endpoint");
+    let ep_raw =
+        fs::read_to_string(&ep_path).map_err(|e| format!("read {}: {e}", ep_path.display()))?;
     let parts: Vec<&str> = ep_raw.split_whitespace().collect();
     let [addr_part, token, pid_part] = parts.as_slice() else {
-        return Vec::new();
+        return Err(format!(
+            "malformed .serve.endpoint ({} fields)",
+            parts.len()
+        ));
     };
     let expected_welcome = format!("vestige-attached/1 {pid_part}");
     let call = json!({
@@ -3535,28 +3654,37 @@ fn query_daemon_tag_nodes_sync(data_dir: &Path, tag: &str) -> Vec<(String, Strin
             "arguments": { "query": tag, "limit": 16 }
         }
     });
-    let exchange = |reader: &mut dyn BufRead, writer: &mut dyn Write| -> Vec<(String, String)> {
-        if writer
+    let exchange = |reader: &mut dyn BufRead,
+                    writer: &mut dyn Write|
+     -> Result<Vec<(String, String)>, String> {
+        writer
             .write_all(format!("vestige-attach/1 {token}\n").as_bytes())
-            .is_err()
-            || writer.flush().is_err()
-        {
-            return Vec::new();
-        }
+            .map_err(|e| format!("write handshake: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("flush handshake: {e}"))?;
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.trim_end() != expected_welcome {
-            return Vec::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read welcome: {e}"))?;
+        if line.trim_end() != expected_welcome {
+            return Err(format!("unexpected welcome: {}", line.trim_end()));
         }
-        if writer.write_all(format!("{call}\n").as_bytes()).is_err() || writer.flush().is_err() {
-            return Vec::new();
-        }
+        writer
+            .write_all(format!("{call}\n").as_bytes())
+            .map_err(|e| format!("write recall call: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("flush recall call: {e}"))?;
         line.clear();
-        if reader.read_line(&mut line).is_err() {
-            return Vec::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read recall response: {e}"))?;
+        let resp: Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("parse recall response json: {e}"))?;
+        if let Some(err_obj) = resp.get("error") {
+            return Err(format!("daemon rpc error: {err_obj}"));
         }
-        let Ok(resp) = serde_json::from_str::<Value>(line.trim()) else {
-            return Vec::new();
-        };
         let payload = resp
             .pointer("/result/structuredContent")
             .cloned()
@@ -3564,13 +3692,15 @@ fn query_daemon_tag_nodes_sync(data_dir: &Path, tag: &str) -> Vec<(String, Strin
                 resp.pointer("/result/content/0/text")
                     .and_then(Value::as_str)
                     .and_then(|t| serde_json::from_str::<Value>(t).ok())
-            });
-        payload
-            .as_ref()
-            .and_then(|p| p.get("nodes"))
+            })
+            .ok_or_else(|| {
+                "missing structuredContent/text payload in recall response".to_string()
+            })?;
+        Ok(payload
+            .get("nodes")
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .ok_or_else(|| "missing nodes array in recall payload".to_string())?
+            .iter()
             .filter(|n| n.get("supersededBy").is_none_or(Value::is_null))
             .filter_map(|n| {
                 Some((
@@ -3578,45 +3708,43 @@ fn query_daemon_tag_nodes_sync(data_dir: &Path, tag: &str) -> Vec<(String, Strin
                     n.get("content")?.as_str()?.to_string(),
                 ))
             })
-            .collect()
+            .collect())
     };
 
     let timeout = std::time::Duration::from_millis(120);
     #[cfg(unix)]
     if *addr_part == "unix" {
-        let Ok(mut stream) = std::os::unix::net::UnixStream::connect(data_dir.join(".serve.sock"))
-        else {
-            return Vec::new();
-        };
+        let stream = std::os::unix::net::UnixStream::connect(data_dir.join(".serve.sock"))
+            .map_err(|e| format!("connect unix sock: {e}"))?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
-        let Ok(cloned) = stream.try_clone() else {
-            return Vec::new();
-        };
-        return exchange(&mut BufReader::new(cloned), &mut stream);
+        let cloned = stream
+            .try_clone()
+            .map_err(|e| format!("clone unix sock: {e}"))?;
+        let mut writer = stream;
+        return exchange(&mut BufReader::new(cloned), &mut writer);
     }
     if let Some(pipe_path) = addr_part.strip_prefix("pipe:") {
-        let Ok(mut pipe) = OpenOptions::new().read(true).write(true).open(pipe_path) else {
-            return Vec::new();
-        };
-        let Ok(cloned) = pipe.try_clone() else {
-            return Vec::new();
-        };
+        let mut pipe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_path)
+            .map_err(|e| format!("open pipe {pipe_path}: {e}"))?;
+        let cloned = pipe.try_clone().map_err(|e| format!("clone pipe: {e}"))?;
         return exchange(&mut BufReader::new(cloned), &mut pipe);
     }
-    let Ok(port) = addr_part.parse::<u16>() else {
-        return Vec::new();
-    };
+    let port = addr_part
+        .parse::<u16>()
+        .map_err(|e| format!("invalid endpoint port `{addr_part}`: {e}"))?;
     let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
-        return Vec::new();
-    };
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("connect tcp {addr}: {e}"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let Ok(cloned) = stream.try_clone() else {
-        return Vec::new();
-    };
+    let cloned = stream
+        .try_clone()
+        .map_err(|e| format!("clone tcp stream: {e}"))?;
     exchange(&mut BufReader::new(cloned), &mut stream)
 }
 

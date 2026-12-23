@@ -450,14 +450,16 @@ pub fn verify_store(dir: &Path) -> VerifyReport {
     }
 
     let mut gate_verdicts_rederived = true;
-    let stored: Vec<(u64, strata::gate::Verdict)> = gate_frames
-        .iter()
-        .filter(|f| f.kind == RecordKind::Gate)
-        .filter_map(|f| {
-            let record: GateRecord = borsh::from_slice(&f.payload).ok()?;
-            Some((f.seq, record.verdict))
-        })
-        .collect();
+    let mut stored: Vec<(u64, strata::gate::Verdict)> = Vec::new();
+    for f in gate_frames.iter().filter(|f| f.kind == RecordKind::Gate) {
+        match borsh::from_slice::<GateRecord>(&f.payload) {
+            Ok(record) => stored.push((f.seq, record.verdict)),
+            Err(_) => {
+                gate_verdicts_rederived = false;
+                failures.push(VerifyFailure::VerdictMismatch { gate_seq: f.seq });
+            }
+        }
+    }
     match rederive_verdicts(&view, &policy) {
         Ok(rederived) => {
             if rederived != stored {
@@ -566,9 +568,11 @@ pub fn verify_path(dir: &Path) -> PathReport {
         let meta_failures = live::store_meta_failures(dir);
         if !meta_failures.is_empty() {
             report.ok = false;
-            if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&report.json)
-                && let Some(obj) = value.as_object_mut()
-            {
+            let mut value: serde_json::Value = match serde_json::from_str(&report.json) {
+                Ok(v) => v,
+                Err(_) => serde_json::json!({ "ok": false, "failures": meta_failures }),
+            };
+            if let Some(obj) = value.as_object_mut() {
                 obj.insert("ok".into(), serde_json::Value::Bool(false));
                 if let Some(listed) = obj
                     .entry("failures")
@@ -577,13 +581,13 @@ pub fn verify_path(dir: &Path) -> PathReport {
                 {
                     listed.extend(meta_failures.iter().cloned().map(serde_json::Value::String));
                 }
-                #[expect(
-                    clippy::expect_used,
-                    reason = "serializing fixed VerifyReport JSON schema cannot fail"
-                )]
-                let json = serde_json::to_string_pretty(&value).expect("verify report serializes");
-                report.json = json;
             }
+            #[expect(
+                clippy::expect_used,
+                reason = "serializing fixed VerifyReport JSON schema cannot fail"
+            )]
+            let json = serde_json::to_string_pretty(&value).expect("verify report serializes");
+            report.json = json;
             report.failures.extend(meta_failures);
         }
         return report;

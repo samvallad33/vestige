@@ -707,11 +707,18 @@ impl ObservatoryGpuCore {
             create_resizable_targets(&device, w, h, &uniform_buf, &sampler, &tonemap_pipeline);
 
         #[cfg(not(target_arch = "wasm32"))]
-        let cubecl_client = std::panic::catch_unwind(|| {
+        let cubecl_client = match std::panic::catch_unwind(|| {
             use cubecl::Runtime;
             cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::DefaultDevice)
-        })
-        .ok();
+        }) {
+            Ok(c) => Some(c),
+            Err(_) => {
+                eprintln!(
+                    "vestige-observatory: CubeCL client init panicked; falling back to CPU layout"
+                );
+                None
+            }
+        };
 
         Self {
             device,
@@ -791,13 +798,18 @@ impl ObservatoryGpuCore {
                         self.cubecl_scratch[..count_usize]
                             .copy_from_slice(&bridge.nodes()[..count_usize]);
                         if let Some(client) = self.cubecl_client.as_ref() {
-                            let _ = crate::cubecl_kernels::execute_native_cubecl_bus_relaxation(
+                            if crate::cubecl_kernels::execute_native_cubecl_bus_relaxation(
                                 client,
                                 &mut self.cubecl_scratch[..count_usize],
                                 0.04,
-                            );
+                            ) {
+                                self.cubecl_last_digest = digest;
+                            } else {
+                                eprintln!(
+                                    "vestige-observatory: cubecl relaxation failed; will retry on next frame"
+                                );
+                            }
                         }
-                        self.cubecl_last_digest = digest;
                     }
                     self.queue.write_buffer(
                         &self.node_buf,

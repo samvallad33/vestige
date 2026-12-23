@@ -864,7 +864,7 @@ fn finish(
     log.seal()
         .map_err(|e| MigrationError::Strata(e.to_string()))?;
 
-    let verify_passed = verify_migrated(&log, outcome.anchor).unwrap_or(false);
+    let verify_passed = verify_migrated(&log, outcome.anchor)?;
 
     Ok(MigrationReport {
         nodes: outcome.nodes,

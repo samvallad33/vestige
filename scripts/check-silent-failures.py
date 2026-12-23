@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""CI Gate: Deny new unannotated silent-failure patterns on critical paths.
+
+Scans added lines in security, hook, receipt, passport, rule, and Strata
+storage modules for bare `.ok()`, empty `catch {}`, `unwrap_or_default()`,
+and discarded `let _ =` unless annotated with `// SILENT-OK: <reason>`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+
+CRITICAL_PREFIXES = (
+    "crates/vestige-hook/src/",
+    "crates/vestige-mcp/src/native_gate.rs",
+    "crates/vestige-mcp/src/native_hook.rs",
+    "crates/vestige-mcp/src/native_init_proxy.rs",
+    "crates/vestige-mcp/src/tools/reflex",
+    "crates/vestige-mcp/src/cognitive_kernel.rs",
+    "crates/strata/src/",
+    "packages/vestige-mcp-npm/",
+    "packages/vestige-client",
+)
+
+PATTERNS = [
+    ("bare-.ok()", re.compile(r"\.ok\(\)")),
+    ("unwrap_or_default()", re.compile(r"\.unwrap_or_default\(\)")),
+    ("discarded-let-underscore", re.compile(r"\blet\s+_\s*=")),
+    ("empty-catch", re.compile(r"catch\s*(?:\([^)]*\))?\s*\{\s*\}")),
+]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", default="HEAD~1", help="Git ref to diff against")
+    args = parser.parse_args()
+
+    res = subprocess.run(
+        ["git", "diff", "-U0", args.base, "--", *CRITICAL_PREFIXES],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        print(f"ERROR: git diff failed: {res.stderr.strip()}", file=sys.stderr)
+        return 2
+
+    current_file = ""
+    current_line_no = 0
+    cfg_test_starts: dict[str, int | None] = {}
+    findings: list[tuple[str, str, str]] = []
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+    for raw in res.stdout.splitlines():
+        if raw.startswith("+++ b/"):
+            current_file = raw[6:].strip()
+            if current_file not in cfg_test_starts:
+                try:
+                    with open(current_file, "r", encoding="utf-8", errors="replace") as fh:
+                        start_ln = None
+                        for idx, text_line in enumerate(fh, 1):
+                            if "#[cfg(test)]" in text_line:
+                                start_ln = idx
+                                break
+                        cfg_test_starts[current_file] = start_ln
+                except OSError:
+                    cfg_test_starts[current_file] = None
+            continue
+        m_hunk = hunk_re.match(raw)
+        if m_hunk:
+            current_line_no = int(m_hunk.group(1))
+            continue
+        if not raw.startswith("+") or raw.startswith("+++"):
+            continue
+        ln = current_line_no
+        current_line_no += 1
+        test_start = cfg_test_starts.get(current_file)
+        if test_start is not None and ln >= test_start:
+            continue
+        line = raw[1:]
+        if "SILENT-OK:" in line:
+            continue
+        stripped = line.strip()
+        if stripped.startswith("//") or stripped.startswith("/*"):
+            continue
+        for label, pat in PATTERNS:
+            if pat.search(line):
+                findings.append((current_file, label, stripped[:120]))
+
+    if findings:
+        print(f"FAIL: {len(findings)} new unannotated silent-failure pattern(s) detected:", file=sys.stderr)
+        for path, label, snippet in findings[:50]:
+            print(f"  - {path} [{label}]: {snippet}", file=sys.stderr)
+        print("Fix by propagating/logging the error or adding `// SILENT-OK: <reason>`.", file=sys.stderr)
+        return 1
+
+    print("check-silent-failures: OK (0 new unannotated suppressions on critical paths)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

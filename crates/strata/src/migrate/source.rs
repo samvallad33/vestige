@@ -414,7 +414,9 @@ pub fn load_snapshot(files: &SourceFiles) -> Result<SourceSnapshot, MigrationErr
         .map_or(0, |n| n.max(0).cast_unsigned());
 
     let mut walk_receipts = Vec::new();
-    if query_table_exists(&conn, "walk_receipts").unwrap_or(false) {
+    if query_table_exists(&conn, "walk_receipts")
+        .map_err(|e| MigrationError::Source(format!("check walk_receipts table: {e}")))?
+    {
         let mut stmt = conn
             .prepare(
                 "SELECT receipt_id, digest, canonical_json, engine_version, created_at
@@ -598,7 +600,9 @@ pub fn open_readonly(path: &Path) -> Result<rusqlite::Connection, MigrationError
 pub fn verify_envelope_chain(
     conn: &rusqlite::Connection,
 ) -> Result<Option<String>, MigrationError> {
-    if !query_table_exists(conn, "receipt_envelopes").unwrap_or(false) {
+    if !query_table_exists(conn, "receipt_envelopes")
+        .map_err(|e| MigrationError::Source(format!("check receipt_envelopes table: {e}")))?
+    {
         return Ok(None);
     }
 

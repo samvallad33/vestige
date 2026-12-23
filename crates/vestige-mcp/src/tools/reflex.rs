@@ -212,7 +212,9 @@ pub fn fold(
             json!({"fold": block, "sentChars": sent, "manifest": manifest, "held": held}),
         )
     };
-    flush_ledger_write(&pending_ledger);
+    if let Err(err) = flush_ledger_write(&pending_ledger) {
+        tracing::error!(error = %err, "reflex ledger write failed");
+    }
 }
 
 fn attach_fold_block(original: &str, folded: &[String], result: &mut Value) -> Value {
@@ -390,6 +392,26 @@ pub fn replay(paths: &[PathBuf]) -> Value {
     })
 }
 
+const STANDING_RULE_HOLD_DECAY_TURNS: u32 = 10;
+const MEMORY_HOLD_DECAY_TURNS: u32 = 25;
+
+fn is_standing_rule_row(row: &Value) -> bool {
+    let kind = v_str(row, &["node_type", "type"]).unwrap_or("");
+    if matches!(kind, "rule" | "correction" | "decision") {
+        return true;
+    }
+    row.get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| {
+            tags.iter().filter_map(Value::as_str).any(|t| {
+                matches!(
+                    t,
+                    "pinned" | "owner-rule" | "owner-directive" | "standing-rule" | "compiled-rule"
+                ) || t.starts_with("forbid:")
+            })
+        })
+}
+
 pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value) {
     let session = field(hook, &["session", "session_id"]);
     if session.is_empty() {
@@ -418,7 +440,7 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
             let prompt_hash = sha256_prefix(&field(hook, &["prompt"]), 12);
             s.start_turn_for_prompt(now, &prompt_hash);
         }
-        if event == "SessionStart" && matches!(source.as_str(), "clear" | "compact") {
+        if matches!(source.as_str(), "clear" | "compact") {
             s.forget_all();
         }
         let mut room = TURN_BUDGET
@@ -428,7 +450,8 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
         let via = format!("hook:{event}");
         let ctx = s.context("");
         ctx.seq_now = seq_now;
-        let (mut injected, mut skipped, mut dropped) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut injected, mut skipped, mut dropped, mut refreshed) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut spent = 0usize;
         let fresh_cutoff_ms = Utc::now().timestamp_millis() - 120_000;
         let came_back: HashSet<String> = result
@@ -450,7 +473,19 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
                     return true;
                 };
                 let body = v_str(row, &["content"]).unwrap_or("").to_string();
-                if !came_back.contains(&id) && ctx.get(&id).is_some_and(|h| h.chars >= body.len()) {
+                let decay_turns = if is_standing_rule_row(row) {
+                    STANDING_RULE_HOLD_DECAY_TURNS
+                } else {
+                    MEMORY_HOLD_DECAY_TURNS
+                };
+                let existing = ctx.get(&id).cloned();
+                let decayed = existing
+                    .as_ref()
+                    .is_some_and(|h| turn.saturating_sub(h.turn) >= decay_turns);
+                let held_fresh = existing
+                    .as_ref()
+                    .is_some_and(|h| h.chars >= body.len() && !decayed);
+                if !came_back.contains(&id) && held_fresh {
                     skipped.push(id);
                     return false;
                 }
@@ -462,6 +497,9 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
                     room -= line;
                     spent += line;
                     ctx.hold(&id, turn, &via, Some(&body));
+                    if decayed {
+                        refreshed.push(id.clone());
+                    }
                     injected.push(id);
                     return true;
                 }
@@ -481,6 +519,9 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
                         room -= stub_line;
                         spent += stub_line;
                         ctx.hold(&id, turn, &via, Some(&stub));
+                        if decayed {
+                            refreshed.push(id.clone());
+                        }
                         injected.push(id);
                         return true;
                     }
@@ -489,19 +530,37 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
                 false
             });
         }
+        let skip_reason: Option<&'static str> = if injected.is_empty() {
+            let selection = v_str(result, &["selection"]).unwrap_or("");
+            if selection == "none_empty_prompt" {
+                Some("empty_prompt")
+            } else if !skipped.is_empty() {
+                Some("all_already_held")
+            } else if !dropped.is_empty() {
+                Some("turn_budget_exhausted")
+            } else if selection == "abstained_below_floor" {
+                Some("abstained_below_floor")
+            } else {
+                Some("no_candidates")
+            }
+        } else {
+            None
+        };
         let manifest = ctx.digest();
         let held = ctx.held.len();
         s.turn_chars += spent;
         if let Some(o) = result.as_object_mut() {
-            o.insert(
-                "reflex".into(),
-                json!({
-                    "injected": injected,
-                    "skippedAlreadyHeld": skipped,
-                    "droppedForTurnBudget": dropped,
-                    "turnBudgetLeft": room,
-                }),
-            );
+            let mut rfx_meta = json!({
+                "injected": injected,
+                "skippedAlreadyHeld": skipped,
+                "droppedForTurnBudget": dropped,
+                "refreshedAfterDecay": refreshed,
+                "turnBudgetLeft": room,
+            });
+            if let (Some(obj), Some(reason)) = (rfx_meta.as_object_mut(), skip_reason) {
+                obj.insert("skipReason".into(), json!(reason));
+            }
+            o.insert("reflex".into(), rfx_meta);
         }
         g.dirty = true;
         let inp = Input {
@@ -511,6 +570,18 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
             source,
             ..Input::default()
         };
+        let mut ledger_extra = json!({
+            "hook": event,
+            "injected": injected,
+            "skipped": skipped,
+            "dropped": dropped,
+            "refreshed": refreshed,
+            "manifest": manifest,
+            "held": held,
+        });
+        if let (Some(obj), Some(reason)) = (ledger_extra.as_object_mut(), skip_reason) {
+            obj.insert("skipReason".into(), json!(reason));
+        }
         prepare_ledger_write(
             &mut g,
             &inp,
@@ -518,17 +589,12 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
             &[],
             &[],
             started.elapsed().as_millis(),
-            json!({
-                "hook": event,
-                "injected": injected,
-                "skipped": skipped,
-                "dropped": dropped,
-                "manifest": manifest,
-                "held": held,
-            }),
+            ledger_extra,
         )
     };
-    flush_ledger_write(&pending_ledger);
+    if let Err(err) = flush_ledger_write(&pending_ledger) {
+        tracing::error!(error = %err, "reflex ledger write failed");
+    }
 }
 
 fn named_ids(args: Option<&Value>) -> Vec<String> {
@@ -1170,7 +1236,13 @@ impl Context {
 
     fn hold(&mut self, id: &str, turn: u32, via: &str, body: Option<&str>) {
         let mut h = match self.held.iter().position(|(k, _)| k == id) {
-            Some(pos) => self.held.remove(pos).1,
+            Some(pos) => {
+                let mut existing = self.held.remove(pos).1;
+                existing.turn = turn;
+                existing.via = via.to_string();
+                existing.seq = self.seq_now;
+                existing
+            }
             None => Held {
                 turn,
                 via: via.to_string(),
@@ -1429,12 +1501,11 @@ struct PersistSnapshot {
     persisted: Persisted,
 }
 
-fn write_persist_snapshot(snap: &PersistSnapshot) {
-    let Ok(_lock) = acquire_state_lock(&snap.dir) else {
-        return;
-    };
-    let _ = write_enveloped_atomic(&snap.dir, "sessions.json", &snap.saved);
-    let _ = write_enveloped_atomic(&snap.dir, "state.json", &snap.persisted);
+fn write_persist_snapshot(snap: &PersistSnapshot) -> std::io::Result<()> {
+    let _lock = acquire_state_lock(&snap.dir)?;
+    write_enveloped_atomic(&snap.dir, "sessions.json", &snap.saved)?;
+    write_enveloped_atomic(&snap.dir, "state.json", &snap.persisted)?;
+    Ok(())
 }
 
 fn write_heartbeat_disk(dir: &Path, now: i64) {
@@ -2260,11 +2331,15 @@ fn spawn_background(
             g.bg_running = false;
             (ledger, snap)
         };
-        if let Some(l) = pending_ledger {
-            flush_ledger_write(&l);
+        if let Some(l) = pending_ledger
+            && let Err(err) = flush_ledger_write(&l)
+        {
+            tracing::error!(error = %err, "reflex bg ledger write failed");
         }
-        if let Some(s) = persist_snap {
-            write_persist_snapshot(&s);
+        if let Some(s) = persist_snap
+            && let Err(err) = write_persist_snapshot(&s)
+        {
+            tracing::error!(error = %err, "reflex bg persist snapshot write failed");
         }
     });
 }
@@ -2619,19 +2694,18 @@ fn prepare_ledger_write(
     }
 }
 
-fn flush_ledger_write(pending: &PendingLedgerWrite) {
-    if std::fs::create_dir_all(&pending.dir).is_err() {
-        return;
-    }
+fn flush_ledger_write(pending: &PendingLedgerWrite) -> std::io::Result<()> {
+    std::fs::create_dir_all(&pending.dir)?;
     let path = pending.dir.join("ledger.jsonl");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > LEDGER_ROTATE_BYTES) {
-        let _ = std::fs::rename(&path, pending.dir.join("ledger.jsonl.1"));
+        std::fs::rename(&path, pending.dir.join("ledger.jsonl.1"))?;
     }
-    let _ = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
-        .and_then(|mut f| f.write_all(pending.line.as_bytes()));
+        .open(&path)?;
+    f.write_all(pending.line.as_bytes())?;
+    Ok(())
 }
 
 fn parse_since(s: &str) -> Option<i64> {
@@ -2658,17 +2732,22 @@ fn ledger_view(storage: &Arc<Storage>, inp: &Input) -> Value {
 pub fn report(data_dir: &Path, since: &str) -> Value {
     let dir = data_dir.join("reflex");
     let mut view = ledger_at(&dir, since);
-    let state = std::fs::read_to_string(dir.join("state.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Persisted>(&t).ok());
-    let heartbeat = std::fs::read_to_string(dir.join("heartbeat"))
-        .ok()
-        .and_then(|t| t.trim().parse::<i64>().ok());
+    let state_res = load_enveloped_state::<Persisted>(&dir.join("state.json"));
+    let state_err = state_res.as_ref().err().cloned();
+    let state = state_res.ok().flatten();
+    let heartbeat = match std::fs::read_to_string(dir.join("heartbeat")) {
+        Ok(t) => t.trim().parse::<i64>().ok(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            tracing::warn!(error = %err, "reflex report could not read heartbeat");
+            None
+        }
+    };
     if let Some(o) = view.as_object_mut() {
         o.insert(
             "receipts".into(),
-            match state {
-                Some(p) => json!({
+            match (state, state_err) {
+                (Some(p), _) => json!({
                     "linesRead": p.lines_read,
                     "chainBreaks": p.chain_breaks,
                     "filesTracked": p.files.len(),
@@ -2677,7 +2756,8 @@ pub fn report(data_dir: &Path, since: &str) -> Value {
                     "openStops": p.open.len(),
                     "pending": p.pending.len(),
                 }),
-                None => json!({"note": "reflex has not run against this store yet"}),
+                (None, Some(err)) => json!({"error": err}),
+                (None, None) => json!({"note": "reflex has not run against this store yet"}),
             },
         );
         o.insert(
@@ -2926,6 +3006,9 @@ pub async fn execute_with(
                     "SessionStart" if matches!(inp.source.as_str(), "clear" | "compact") => {
                         s.forget_all();
                     }
+                    "PreCompact" | "PostCompact" => {
+                        s.forget_all();
+                    }
                     "SubagentStart" | "SubagentStop" if !inp.agent.is_empty() => {
                         s.contexts.remove(&inp.agent);
                     }
@@ -2948,7 +3031,9 @@ pub async fn execute_with(
         }
     };
     if let Some(dup) = dup_ledger {
-        flush_ledger_write(&dup);
+        if let Err(err) = flush_ledger_write(&dup) {
+            tracing::error!(error = %err, "reflex duplicate ledger write failed");
+        }
         return Ok(json!({}));
     }
     let scanned_receipts = scan_inputs.and_then(|(already_started, files)| {
@@ -3034,6 +3119,11 @@ pub async fn execute_with(
             let held_ctx = s.context(&inp.agent);
             let mut extra =
                 json!({"turn": turn, "manifest": held_ctx.digest(), "held": held_ctx.held.len()});
+            if inp.event == "UserPromptSubmit" && inp.prompt.trim().is_empty() {
+                if let Some(obj) = extra.as_object_mut() {
+                    obj.insert("memoryHookSkip".into(), json!("empty_prompt"));
+                }
+            }
             if let (Some(obj), Value::Object(more)) =
                 (extra.as_object_mut(), decision.ledger.clone())
             {
@@ -3073,9 +3163,16 @@ pub async fn execute_with(
         let hb = g.take_heartbeat();
         (text, decision, overdue, pending_ledger, persist_snap, hb)
     };
-    flush_ledger_write(&pending_ledger);
-    if let Some(snap) = persist_snap {
-        write_persist_snapshot(&snap);
+    if let Err(err) = flush_ledger_write(&pending_ledger) {
+        tracing::error!(error = %err, "reflex ledger write failed");
+    }
+    if let Some(snap) = persist_snap
+        && let Err(err) = write_persist_snapshot(&snap)
+    {
+        tracing::error!(error = %err, "reflex persist snapshot write failed; restoring dirty flag");
+        if let Ok(mut g) = global.lock() {
+            g.dirty = true;
+        }
     }
     if let Some((dir, now)) = hb {
         write_heartbeat_disk(&dir, now);
@@ -3101,11 +3198,18 @@ pub async fn execute_with(
                         (None, None)
                     }
                 };
-                if let Some(l) = ov_ledger {
-                    flush_ledger_write(&l);
+                if let Some(l) = ov_ledger
+                    && let Err(err) = flush_ledger_write(&l)
+                {
+                    tracing::error!(error = %err, "reflex overdue ledger write failed");
                 }
-                if let Some(s) = ov_snap {
-                    write_persist_snapshot(&s);
+                if let Some(s) = ov_snap
+                    && let Err(err) = write_persist_snapshot(&s)
+                {
+                    tracing::error!(error = %err, "reflex overdue snapshot write failed");
+                    if let Ok(mut g) = global.lock() {
+                        g.dirty = true;
+                    }
                 }
             }
             Err(e) => {

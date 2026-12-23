@@ -113,11 +113,17 @@ pub fn verify_migrated_log(dir: &Path) -> Result<MigrationVerifyReport, String> 
         ));
     }
 
-    let params_id = frames
-        .iter()
-        .find(|f| f.kind == KIND_PARAMS)
-        .and_then(|f| decode_params(&f.payload).ok())
-        .map(|params| params.params_id);
+    let params_id = match frames.iter().find(|f| f.kind == KIND_PARAMS) {
+        Some(f) => match decode_params(&f.payload) {
+            Ok(params) => Some(params.params_id),
+            Err(err) => {
+                counts_match = false;
+                failures.push(format!("KIND_PARAMS frame corrupt: {err}"));
+                None
+            }
+        },
+        None => None,
+    };
     if params_id
         .as_deref()
         .is_some_and(strata::migrate::params_carry_fsrs_states)

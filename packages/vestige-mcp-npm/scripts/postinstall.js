@@ -52,7 +52,7 @@ const psQuote = (v) => `'${String(v).replace(/'/g, "''")}'`;
 function download(url, dest) {
   return new Promise((resolve, reject) => {
     const file = fs.createWriteStream(dest);
-    const fail = (err) => { file.close(() => fs.unlink(dest, () => {})); reject(err); };
+    const fail = (err) => { file.close(() => { fs.unlink(dest, (uErr) => { if (uErr && uErr.code !== 'ENOENT') console.error(`Cleanup failed for ${dest}: ${uErr.message}`); }); reject(err); }); };
     const req = (u) => {
       https.get(u, (res) => {
         if (res.statusCode === 301 || res.statusCode === 302) {
@@ -64,7 +64,8 @@ function download(url, dest) {
           return fail(new Error(`Download failed: HTTP ${res.statusCode}`));
         }
         res.pipe(file);
-        file.on('finish', () => { file.close(); resolve(); });
+        file.on('error', fail);
+        file.on('finish', () => { file.close((closeErr) => closeErr ? fail(closeErr) : resolve()); });
       }).on('error', fail);
     };
     req(url);
@@ -113,8 +114,13 @@ function verifyChecksum(archPath, sumPath) {
         if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
       }
     }
+    for (const bin of BINARIES) {
+      const binFile = path.join(targetDir, isWindows ? `${bin}.exe` : bin);
+      if (!fs.existsSync(binFile)) {
+        throw new Error(`Expected binary missing after extraction: ${binFile}`);
+      }
+    }
     const mcpBinary = path.join(targetDir, isWindows ? 'vestige-mcp.exe' : 'vestige-mcp');
-    if (!fs.existsSync(mcpBinary)) throw new Error('vestige-mcp binary not found after extraction');
     console.log(`Vestige MCP installed successfully at ${mcpBinary}`);
   } catch (err) {
     console.error(`Installation failed: ${err.message}\nManual download: ${downloadUrl} -> ${targetDir}`);

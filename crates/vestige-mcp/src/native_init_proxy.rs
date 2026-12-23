@@ -1936,13 +1936,16 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
     if !opts.dry_run {
         fs::create_dir_all(&opts.data_dir)
             .map_err(|e| format!("failed to create {}: {e}", opts.data_dir.display()))?;
-        let _ = register_store(&opts.data_dir);
+        register_store(&opts.data_dir)
+            .map_err(|e| format!("failed to register store {}: {e}", opts.data_dir.display()))?;
         if opts.guard {
             let op_dir = opts.home_dir.join(".operator");
-            let _ = fs::create_dir_all(&op_dir);
+            fs::create_dir_all(&op_dir)
+                .map_err(|e| format!("failed to create {}: {e}", op_dir.display()))?;
             let mode_file = op_dir.join("mode");
             if !mode_file.exists() {
-                let _ = fs::write(&mode_file, "enforce\n");
+                fs::write(&mode_file, "enforce\n")
+                    .map_err(|e| format!("failed to write {}: {e}", mode_file.display()))?;
             }
         }
     }
@@ -1965,7 +1968,16 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
         let same_file = rt.hook_file.as_ref() == Some(&rt.mcp_file);
 
         if rt.mcp_shape == McpShape::CodexToml {
-            let prev = fs::read_to_string(&rt.mcp_file).unwrap_or_default();
+            let prev = match fs::read_to_string(&rt.mcp_file) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(err) => {
+                    return Err(format!(
+                        "failed to read existing Codex config {} (refusing to clobber): {err}",
+                        rt.mcp_file.display()
+                    ));
+                }
+            };
             if !prev.contains("[mcp_servers.vestige") {
                 let mcp_str = serde_json::to_string(&mcp_bin.display().to_string())
                     .unwrap_or_else(|_| "\"vestige-mcp\"".into());
@@ -2203,8 +2215,21 @@ pub fn evaluate_proxy_jsonrpc_line(
     if trimmed.is_empty() {
         return (true, String::new());
     }
-    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-        return (true, format!("{trimmed}\n"));
+    let msg: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(err) => {
+            let reason = format!("OP-PARSE-FAIL: rejected unparseable JSON-RPC line: {err}");
+            eprintln!("vestige-proxy: {reason}");
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32700,
+                    "message": reason,
+                }
+            });
+            return (false, format!("{resp}\n"));
+        }
     };
     if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
         return (true, format!("{trimmed}\n"));
@@ -2272,9 +2297,27 @@ pub fn evaluate_proxy_jsonrpc_line(
         verdict = GuardEvalVerdict::allow("vestige-owner-permit", verdict.latency_us);
     }
 
-    let receipt = write_receipt
-        .then(|| append_receipt_o1(&today_receipts_path(&operator_home_dir()), &req, &verdict).ok())
-        .flatten();
+    let receipt = if write_receipt {
+        match append_receipt_o1(&today_receipts_path(&operator_home_dir()), &req, &verdict) {
+            Ok(r) => Some(r),
+            Err(err) => {
+                let reason =
+                    format!("OP-RECEIPT-WRITE-FAILED: failed to persist proxy receipt: {err}");
+                eprintln!("vestige-proxy: {reason}");
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": reason }],
+                    }
+                });
+                return (false, format!("{resp}\n"));
+            }
+        }
+    } else {
+        None
+    };
 
     if verdict.decision != GuardDecision::Allow {
         let stop_text = format_stop_stderr(&verdict, receipt.as_ref(), &req);

@@ -33,16 +33,29 @@ pub struct ProofCardMetrics {
 }
 
 fn dir_stats(dir: &Path) -> (usize, u64) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return (0, 0);
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (0, 0),
+        Err(err) => {
+            tracing::error!(error = %err, dir = %dir.display(), "proof_card dir_stats failed");
+            return (0, 0);
+        }
     };
-    entries.flatten().fold((0, 0), |(files, bytes), entry| {
-        if let Ok(meta) = entry.metadata()
-            && meta.is_file()
-        {
-            (files + 1, bytes.saturating_add(meta.len()))
-        } else {
-            (files, bytes)
+    entries.fold((0, 0), |(files, bytes), entry_res| {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::error!(error = %err, dir = %dir.display(), "proof_card dir entry error");
+                return (files, bytes);
+            }
+        };
+        match entry.metadata() {
+            Ok(meta) if meta.is_file() => (files + 1, bytes.saturating_add(meta.len())),
+            Ok(_) => (files, bytes),
+            Err(err) => {
+                tracing::error!(error = %err, path = %entry.path().display(), "proof_card metadata error");
+                (files, bytes)
+            }
         }
     })
 }
@@ -51,20 +64,29 @@ fn count_git_proof_notes(repo: &Path) -> usize {
     if !repo.is_dir() {
         return 0;
     }
-    Command::new("git")
+    match Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(["notes", "--ref=refs/notes/vestige-proof", "list"])
         .stdin(Stdio::null())
         .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map_or(0, |out| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .count()
-        })
+    {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count(),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.trim().is_empty() && !stderr.contains("no note found") {
+                tracing::warn!(repo = %repo.display(), stderr = %stderr.trim(), "git notes list returned non-zero");
+            }
+            0
+        }
+        Err(err) => {
+            tracing::error!(error = %err, repo = %repo.display(), "failed to execute git notes list");
+            0
+        }
+    }
 }
 
 fn u64_at(v: &Value, path: &[&str]) -> u64 {
@@ -80,7 +102,8 @@ pub fn collect_proof_card(data_dir: &Path, repo: Option<&Path>, since: &str) -> 
     let rep = reflex::report(data_dir, &window);
 
     let firings = u64_at(&rep, &["firings"]);
-    let chain_checked = u64_at(&rep, &["chain", "checked"]);
+    let chain_checked =
+        u64_at(&rep, &["chain", "linesChecked"]).max(u64_at(&rep, &["chain", "checked"]));
     let chain_breaks = u64_at(&rep, &["chain", "breaks"]);
     let stops_recorded =
         u64_at(&rep, &["stopsRecorded"]).max(u64_at(&rep, &["receipts", "stopsRecorded"]));
@@ -88,11 +111,16 @@ pub fn collect_proof_card(data_dir: &Path, repo: Option<&Path>, since: &str) -> 
     let folds = u64_at(&rep, &["context", "folds"]);
     let chars_saved = u64_at(&rep, &["context", "charsSaved"]);
     let chars_told = u64_at(&rep, &["charsTold"]);
-    let duplicates_dropped = u64_at(&rep, &["context", "duplicates"]);
+    let duplicates_dropped = u64_at(&rep, &["context", "duplicateFiringsDropped"])
+        .max(u64_at(&rep, &["context", "duplicates"]));
     let sessions_active = rep
         .get("sessions")
-        .and_then(Value::as_array)
-        .map_or(0, |a| u64::try_from(a.len()).unwrap_or(u64::MAX));
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            rep.get("sessions")
+                .and_then(Value::as_array)
+                .map_or(0, |a| u64::try_from(a.len()).unwrap_or(u64::MAX))
+        });
 
     let (strata_segments, strata_bytes) = dir_stats(&data_dir.join("log"));
     let proof_notes_commits = repo.map_or(0, count_git_proof_notes);
@@ -298,4 +326,52 @@ pub fn render_proof_card_markdown(m: &ProofCardMetrics) -> String {
             .get(..24)
             .unwrap_or(&m.card_digest_blake3),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use serde_json::json;
+
+    #[test]
+    fn collect_proof_card_reads_reflex_lines_checked_and_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reflex_dir = dir.path().join("reflex");
+        fs::create_dir_all(&reflex_dir).expect("mkdir reflex");
+        let ts = Utc::now().to_rfc3339();
+        let line = json!({
+            "v": 1,
+            "ts": ts,
+            "event": "UserPromptSubmit",
+            "session": "sess-proof-card",
+            "host": "claude",
+            "tool": "",
+            "call": "",
+            "chars": 42,
+            "told": [],
+            "wrote": [],
+            "pending": 0,
+            "chainBreaks": 0,
+            "ms": 3,
+            "prev": "0000000000000000000000000000000000000000000000000000000000000000",
+            "duplicate": true,
+            "digest": "deadbeef"
+        });
+        fs::write(reflex_dir.join("ledger.jsonl"), format!("{}\n", line)).expect("write ledger");
+
+        let card = collect_proof_card(dir.path(), None, "30d");
+        assert_eq!(
+            card.chain_checked, 1,
+            "chain.linesChecked must map to chain_checked"
+        );
+        assert_eq!(
+            card.sessions_active, 1,
+            "integer sessions must map to sessions_active"
+        );
+        assert_eq!(
+            card.duplicates_dropped, 1,
+            "context.duplicateFiringsDropped must map to duplicates_dropped"
+        );
+    }
 }

@@ -1422,7 +1422,9 @@ pub fn canonical_eclass_form(expr: &str) -> String {
         }
         stmt_eclasses.push(graph.add_node(ENode::Seq(child_ids)));
     }
-    let _root = graph.add_node(ENode::Seq(stmt_eclasses));
+    let root = graph.add_node(ENode::Seq(stmt_eclasses));
+    graph.rebuild();
+    let _verified_root = graph.find(root);
 
     stmts
         .into_iter()

@@ -283,7 +283,11 @@ enum GateCommands {
     /// Show native Rust gate engine status and O(1) tail receipt head
     Status,
     /// Verify the SHA-256 hash chain of every Operator receipt day file
-    Verify,
+    Verify {
+        /// Optional store data directory to verify instead of global ~/.operator/receipts
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// Run the offline built-in gate self-test corpus (executes zero commands)
     Test,
     /// Grant one single-use owner permit from an interactive terminal (owner-only)
@@ -1244,7 +1248,7 @@ fn main() -> anyhow::Result<()> {
                 authority,
             } => run_gate_check(tool, command, file, cwd, runtime, authority),
             GateCommands::Status => print_json(&vestige_mcp::native_gate::gate_status(None)),
-            GateCommands::Verify => run_gate_verify(),
+            GateCommands::Verify { data_dir } => run_gate_verify(data_dir),
             GateCommands::Test => run_gate_test(),
             GateCommands::Approve { action_digest } => run_gate_approve(action_digest),
             GateCommands::VerifyGpu { script, summary } => run_gate_verify_gpu(script, summary),
@@ -6715,13 +6719,20 @@ fn run_gate_hook(source: String, write_receipt: bool) -> anyhow::Result<()> {
         }
     }
     let receipt = if write_receipt {
-        vestige_mcp::native_gate::append_receipt_with_decision(
+        match vestige_mcp::native_gate::append_receipt_with_decision(
             &vestige_mcp::native_gate::default_receipts_path(),
             &req,
             &verdict,
             decision_override,
-        )
-        .ok()
+        ) {
+            Ok(r) => Some(r),
+            Err(err) => {
+                eprintln!(
+                    "OPERATOR: STOPPED (OP-RECEIPT-WRITE-FAILED): failed to persist audit receipt: {err}"
+                );
+                std::process::exit(2);
+            }
+        }
     } else {
         None
     };
@@ -6769,15 +6780,25 @@ fn run_gate_check(
     clippy::unnecessary_wraps,
     reason = "matches Result<()> CLI subcommand dispatch contract"
 )]
-fn run_gate_verify() -> anyhow::Result<()> {
-    let (count, breaks) = vestige_mcp::native_gate::verify_receipts_chain(
-        &vestige_mcp::native_gate::operator_home_dir(),
-    );
+fn run_gate_verify(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let verify_root = data_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var_os("VESTIGE_DATA_DIR")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(vestige_mcp::native_gate::operator_home_dir);
+    let (count, breaks) = vestige_mcp::native_gate::verify_receipts_chain(&verify_root);
     if breaks.is_empty() {
-        println!("receipts={count} chain=OK");
+        println!("root={} receipts={count} chain=OK", verify_root.display());
         Ok(())
     } else {
-        eprintln!("receipts={count} chain=BROKEN breaks={}", breaks.len());
+        eprintln!(
+            "root={} receipts={count} chain=BROKEN breaks={}",
+            verify_root.display(),
+            breaks.len()
+        );
         for b in breaks.iter().take(10) {
             eprintln!("  {b}");
         }

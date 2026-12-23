@@ -118,7 +118,7 @@ fn normalize_absolute_posix(raw: &str) -> Option<String> {
             .or_else(|_| std::env::var("USERPROFILE"))
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .map_or_else(|| "/home/user".to_string(), |s| s.replace('\\', "/"));
+            .map(|s| s.replace('\\', "/"))?;
         expanded = if let Some(rest) = expanded.strip_prefix("~/") {
             format!("{}/{rest}", home.trim_end_matches('/'))
         } else {
@@ -342,6 +342,14 @@ fn is_blocked_endpoint(addr: &str, port: u16) -> bool {
     }
     if let Some(alt_v4) = parse_noncanonical_ipv4(unbracketed) {
         return is_imds_ipv4(alt_v4);
+    }
+    let looks_numeric_ipv4 = !unbracketed.is_empty()
+        && unbracketed
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b'x');
+    if looks_numeric_ipv4 {
+        // Fail closed on malformed numeric/octal/hex IPv4 literals.
+        return true;
     }
     false
 }

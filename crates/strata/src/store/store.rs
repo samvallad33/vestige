@@ -278,11 +278,10 @@ fn load_intent_state(dir: &Path) -> Result<IntentDurable, StoreError> {
             });
         offset += total;
     }
-    if bytes.len() > offset
-        && let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path)
-    {
-        let _ = file.set_len(offset as u64);
-        let _ = file.sync_all();
+    if bytes.len() > offset {
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.set_len(offset as u64)?;
+        file.sync_all()?;
     }
     Ok(IntentDurable {
         index,
@@ -703,16 +702,27 @@ impl GateAdmissionTracker {
             }
             RecordKind::Gate => {
                 self.gate_log.insert(gseq, log_seq);
-                if let Ok(g) = GateRecord::try_from_slice(payload) {
-                    self.gates_for
-                        .entry(g.propose_seq)
-                        .or_default()
-                        .push((gseq, g));
+                match GateRecord::try_from_slice(payload) {
+                    Ok(g) => {
+                        self.gates_for
+                            .entry(g.propose_seq)
+                            .or_default()
+                            .push((gseq, g));
+                    }
+                    Err(err) => {
+                        eprintln!("strata: corrupt GateRecord frame at log_seq={log_seq}: {err}");
+                    }
                 }
                 None
             }
             RecordKind::Effect => {
-                let effect = EffectRecord::try_from_slice(payload).ok()?;
+                let effect = match EffectRecord::try_from_slice(payload) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        eprintln!("strata: corrupt EffectRecord frame at log_seq={log_seq}: {err}");
+                        return None;
+                    }
+                };
                 let propose = self.propose_at.get(&effect.propose_seq)?;
                 if propose.action_hash != effect.action_hash {
                     return None;
@@ -3326,9 +3336,26 @@ impl StrataStore {
     }
 
     fn read_meta_from(path: &Path) -> Option<StoreMeta> {
-        let bytes = std::fs::read(path).ok()?;
-        let meta = StoreMeta::try_from_slice(&bytes).ok()?;
-        (meta.magic == *b"STRSTME1").then_some(meta)
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                eprintln!("strata: unreadable store meta {}: {err}", path.display());
+                return None;
+            }
+        };
+        let meta = match StoreMeta::try_from_slice(&bytes) {
+            Ok(m) => m,
+            Err(err) => {
+                eprintln!("strata: corrupt store meta {}: {err}", path.display());
+                return None;
+            }
+        };
+        if meta.magic != *b"STRSTME1" {
+            eprintln!("strata: bad magic in store meta {}", path.display());
+            return None;
+        }
+        Some(meta)
     }
 
     fn read_meta(&self) -> Option<StoreMeta> {

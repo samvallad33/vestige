@@ -712,6 +712,7 @@ pub fn execute_native_cubecl_bus_relaxation(
         return false;
     }
     let out_floats: &[f32] = bytemuck::cast_slice(&bytes);
+    let mut non_finite = 0usize;
     for (i, node) in nodes[..n].iter_mut().enumerate() {
         let b = i * 4;
         let nx = out_floats[b];
@@ -726,7 +727,15 @@ pub fn execute_native_cubecl_bus_relaxation(
                 node.target_retention[1] = ny;
                 node.target_retention[2] = nz;
             }
+        } else {
+            non_finite += 1;
         }
+    }
+    if non_finite > 0 {
+        eprintln!(
+            "vestige-observatory: cubecl relaxation produced {non_finite} non-finite node position(s)"
+        );
+        return false;
     }
     true
 }

@@ -2672,12 +2672,12 @@ impl MemoryStoreSend for StrataMemory {
         if !shown {
             return Ok(None);
         }
-        let verified = store.log().verify_log().is_ok();
-        Ok(Some(if verified {
-            ReceiptAttestationStatus::SignedV1
-        } else {
-            ReceiptAttestationStatus::LegacyUnsigned
-        }))
+        store.log().verify_log().map_err(|err| {
+            StorageError::Database(format!(
+                "Strata log verification failed for receipt `{receipt_id}`: {err}"
+            ))
+        })?;
+        Ok(Some(ReceiptAttestationStatus::SignedV1))
     }
 
     fn create_context_ablation_replay(

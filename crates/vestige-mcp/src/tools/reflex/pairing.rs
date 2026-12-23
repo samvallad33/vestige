@@ -708,6 +708,8 @@ fn spawn_lessons(
                 json!({"failure": failure, "causes": causes, "fadedLessons": faded_ids}),
             )
         };
-        flush_ledger_write(&pending);
+        if let Err(err) = flush_ledger_write(&pending) {
+            tracing::error!(error = %err, "reflex pairing ledger write failed");
+        }
     });
 }

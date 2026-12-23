@@ -36,6 +36,27 @@ commands = ["cargo test --workspace", "pnpm test"]
 
 The same `[witness]` table in the `vestige.toml` of your data folder applies to every repository.
 
+### 1b. Wire `PostToolUse` hook for automatic witness capture
+
+`vestige init` wires both `PreToolUse` and `PostToolUse`. If you configure hooks manually in `.claude/settings.json`, **you must register `PostToolUse`** or witness capture will never run after test commands finish:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash|Edit|Write", "hooks": [{ "type": "command", "command": "vestige-hook dispatch claude PreToolUse --data-dir /path/to/store --with-reflex" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Bash|Edit|Write", "hooks": [{ "type": "command", "command": "vestige-hook dispatch claude PostToolUse --data-dir /path/to/store --with-reflex" }] }
+    ]
+  }
+}
+```
+
+On Windows, always use forward slashes in hook paths such as `"C:/Users/<you>/.cargo/bin/vestige-hook.exe"` so Git Bash does not strip backslashes.
+
+If you keep custom allowlists per store, place them in `<data-dir>/vestige.toml` globally or `<repo>/.vestige/witness.toml` per repository.
+
 A command is witnessed when the whole command the agent ran equals an entry, after surrounding spaces
 are trimmed. `cargo test --workspace | tail -5` is a different command, because its exit code is the
 exit code of `tail`. Background runs and interrupted runs are skipped. Name the exact command in your

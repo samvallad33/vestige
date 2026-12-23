@@ -293,12 +293,38 @@ pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Strictly decode exactly 64 hex ASCII chars into a 32-byte digest buffer.
+#[inline]
+pub const fn try_decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut i = 0;
+    while i < 32 {
+        let hi = hex_nibble(bytes[i * 2]);
+        let lo = hex_nibble(bytes[i * 2 + 1]);
+        if let (Some(h), Some(l)) = (hi, lo) {
+            out[i] = (h << 4) | l;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
 /// Decode up to 64 hex ASCII chars into a 32-byte digest buffer without allocation.
 #[inline]
 #[must_use]
 pub fn decode_hex_32(hex: &str) -> [u8; 32] {
+    let trimmed = hex.trim();
+    if let Some(strict) = try_decode_hex_32(trimmed) {
+        return strict;
+    }
     let mut out = [0u8; 32];
-    let bytes = hex.trim().as_bytes();
+    let bytes = trimmed.as_bytes();
     let pairs = (bytes.len() / 2).min(32);
     let mut i = 0;
     while i < pairs {
@@ -307,6 +333,9 @@ pub fn decode_hex_32(hex: &str) -> [u8; 32] {
         if let (Some(h), Some(l)) = (hi, lo) {
             out[i] = (h << 4) | l;
         } else {
+            eprintln!(
+                "vestige-telemetry: decode_hex_32 encountered invalid hex nibble at byte {i}"
+            );
             break;
         }
         i += 1;

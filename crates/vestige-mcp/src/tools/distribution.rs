@@ -102,12 +102,23 @@ pub fn install_git_protocol_wiring(repo: &Path) -> Result<GitProtocolInstallRepo
     let mut notes_fetch_configured = false;
     if git_stdout(repo, &["config", "--get", "remote.origin.url"]).is_ok() {
         let refspec = "+refs/notes/vestige-proof:refs/notes/vestige-proof";
-        let existing =
-            git_stdout(repo, &["config", "--get-all", "remote.origin.fetch"]).unwrap_or_default();
+        let existing = match git_stdout(repo, &["config", "--get-all", "remote.origin.fetch"]) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::debug!(error = %err, "no existing remote.origin.fetch entries");
+                String::new()
+            }
+        };
         if !existing.lines().any(|l| l.trim() == refspec) {
-            let _ = git_stdout(repo, &["config", "--add", "remote.origin.fetch", refspec]);
+            match git_stdout(repo, &["config", "--add", "remote.origin.fetch", refspec]) {
+                Ok(_) => notes_fetch_configured = true,
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to add notes fetch refspec");
+                }
+            }
+        } else {
+            notes_fetch_configured = true;
         }
-        notes_fetch_configured = true;
     }
 
     let vblame_alias = "log --notes=vestige-proof --pretty=format:'%C(yellow)%h%Creset %C(cyan)%an%Creset %s %C(green)%N%Creset'";

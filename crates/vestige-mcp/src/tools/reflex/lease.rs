@@ -10,140 +10,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::cap_vec_tail;
+
+#[path = "lease_types.rs"]
+mod lease_types;
+pub use lease_types::*;
 
 const LEASE_FILE: &str = "lease.json";
 const STEER_FILE: &str = "steer.json";
 const MUTEX_FILE: &str = "cmd_mutex.json";
 const DEFAULT_MUTEX_TTL_SECS: i64 = 15 * 60;
 const MAX_STEER_HISTORY: usize = 32;
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ExecutionLease {
-    pub id: String,
-    pub active: bool,
-    #[serde(default)]
-    pub halted: bool,
-    #[serde(default)]
-    pub halt_reason: Option<String>,
-    #[serde(default)]
-    pub session_filter: Option<String>,
-    #[serde(default)]
-    pub allowed_paths: Vec<String>,
-    #[serde(default)]
-    pub denied_paths: Vec<String>,
-    #[serde(default)]
-    pub denied_command_patterns: Vec<String>,
-    #[serde(default)]
-    pub mutex_command_patterns: Vec<String>,
-    #[serde(default)]
-    pub mutex_ttl_secs: Option<i64>,
-    #[serde(default)]
-    pub max_tool_calls_per_turn: Option<u32>,
-    #[serde(default)]
-    pub max_identical_failures: Option<u32>,
-    #[serde(default)]
-    pub expires_at: Option<i64>,
-    #[serde(default)]
-    pub updated_at: i64,
-}
-
-impl ExecutionLease {
-    pub fn is_live(&self, now: i64, session: &str) -> bool {
-        self.active
-            && self.expires_at.is_none_or(|exp| now < exp)
-            && self
-                .session_filter
-                .as_deref()
-                .is_none_or(|f| f.is_empty() || f == session)
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SteerDirective {
-    pub id: String,
-    pub message: String,
-    #[serde(default)]
-    pub halt: bool,
-    #[serde(default)]
-    pub session_filter: Option<String>,
-    pub created_at: i64,
-    #[serde(default)]
-    pub delivered_sessions: Vec<String>,
-}
-
-impl SteerDirective {
-    fn pending_for(&self, session: &str) -> bool {
-        self.session_filter
-            .as_deref()
-            .is_none_or(|f| f.is_empty() || f == session)
-            && !self.delivered_sessions.iter().any(|s| s == session)
-    }
-
-    fn halt_line(&self) -> String {
-        format!(
-            "Vestige Execution Lease [OWNER HALT {}]: {}",
-            self.id, self.message
-        )
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SteerQueue {
-    #[serde(default)]
-    pub items: Vec<SteerDirective>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CommandMutex {
-    pub session: String,
-    pub pattern: String,
-    pub command_preview: String,
-    pub acquired_at: i64,
-    pub expires_at: i64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LeaseVerdict {
-    pub deny_reason: Option<String>,
-    pub halt_loop: bool,
-}
-
-impl LeaseVerdict {
-    fn deny(reason: impl Into<String>, halt_loop: bool) -> Self {
-        Self {
-            deny_reason: Some(reason.into()),
-            halt_loop,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct PreToolCheck<'a> {
-    pub data_dir: &'a Path,
-    pub session: &'a str,
-    pub is_edit: bool,
-    pub is_shell: bool,
-    pub file: &'a str,
-    pub extra_files: &'a [String],
-    pub has_dynamic_write: bool,
-    pub command: &'a str,
-    pub tool_calls_this_turn: u32,
-    pub last_fail_key: &'a str,
-    pub consecutive_same_fail: u32,
-    pub current_fail_key: &'a str,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct PostBatchCheck<'a> {
-    pub data_dir: &'a Path,
-    pub session: &'a str,
-    pub tool_calls_this_turn: u32,
-    pub consecutive_same_fail: u32,
-    pub last_fail_key: &'a str,
-}
 
 pub fn lease_path(data_dir: &Path) -> PathBuf {
     data_dir.join("reflex").join(LEASE_FILE)
@@ -163,8 +42,13 @@ fn lease_io_lock() -> &'static std::sync::Mutex<()> {
 }
 
 fn is_corrupt_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(err) => {
+            tracing::warn!(error = %err, path = %path.display(), "lease metadata check failed closed");
+            return true;
+        }
     };
     meta.file_type().is_symlink()
         || fs::read_to_string(path)
@@ -399,6 +283,35 @@ fn evaluate_common_gates(
     Ok(live_lease)
 }
 
+fn check_turn_budget(lease: &ExecutionLease, calls: u32, tail: &str) -> Option<LeaseVerdict> {
+    let limit = lease.max_tool_calls_per_turn.filter(|&n| n > 0)?;
+    (calls >= limit).then(|| {
+        LeaseVerdict::deny(
+            format!(
+                "Vestige Execution Lease [BUDGET {}]: turn reached {calls}/{limit} tool calls; {tail}.",
+                lease.id
+            ),
+            true,
+        )
+    })
+}
+
+fn check_fail_loop(
+    lease: &ExecutionLease,
+    streak: u32,
+    key: &str,
+    other: &str,
+    note: &str,
+) -> Option<LeaseVerdict> {
+    let max_fail = lease.max_identical_failures.filter(|&n| n > 0)?;
+    (streak >= max_fail && !key.is_empty() && key == other).then(|| {
+        LeaseVerdict::deny(
+            format!("Vestige Execution Lease [CIRCUIT-BREAKER {}]: `{key}` failed {streak} consecutive times without an intervening edit; {note}.", lease.id),
+            true,
+        )
+    })
+}
+
 pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
     let now = Utc::now().timestamp();
     let lease = match evaluate_common_gates(ctx.data_dir, ctx.session, now) {
@@ -406,38 +319,27 @@ pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
         Ok(None) => return LeaseVerdict::default(),
         Err(v) => return v,
     };
-
-    if let Some(limit) = lease.max_tool_calls_per_turn
-        && limit > 0
-        && ctx.tool_calls_this_turn >= limit
-    {
-        return LeaseVerdict::deny(
-            format!(
-                "Vestige Execution Lease [BUDGET {}]: turn reached {}/{} tool calls; halting loop for owner check-in.",
-                lease.id, ctx.tool_calls_this_turn, limit
-            ),
-            true,
-        );
+    if let Some(v) = check_turn_budget(
+        &lease,
+        ctx.tool_calls_this_turn,
+        "halting loop for owner check-in",
+    ) {
+        return v;
     }
-
-    if let Some(max_fail) = lease.max_identical_failures
-        && max_fail > 0
-        && ctx.consecutive_same_fail >= max_fail
-        && !ctx.last_fail_key.is_empty()
-        && ctx.last_fail_key == ctx.current_fail_key
-    {
-        let est_cents = ctx.consecutive_same_fail.saturating_mul(70);
-        return LeaseVerdict::deny(
-            format!(
-                "Vestige Execution Lease [CIRCUIT-BREAKER {}]: `{}` failed {} consecutive times without an intervening edit; halting spin loop (saved ~${}.{:02} in retry burn).",
-                lease.id,
-                ctx.current_fail_key,
-                ctx.consecutive_same_fail,
-                est_cents / 100,
-                est_cents % 100
-            ),
-            true,
-        );
+    let est = ctx.consecutive_same_fail.saturating_mul(70);
+    let note = format!(
+        "halting spin loop (saved ~${}.{:02} in retry burn)",
+        est / 100,
+        est % 100
+    );
+    if let Some(v) = check_fail_loop(
+        &lease,
+        ctx.consecutive_same_fail,
+        ctx.last_fail_key,
+        ctx.current_fail_key,
+        &note,
+    ) {
+        return v;
     }
 
     // 4. File-scope lock (`denied_paths` then `allowed_paths`).
@@ -545,7 +447,16 @@ pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
                 acquired_at: now,
                 expires_at: now + ttl,
             };
-            let _ = write_json_atomic(&mutex_path(ctx.data_dir), &lock);
+            if let Err(err) = write_json_atomic(&mutex_path(ctx.data_dir), &lock) {
+                tracing::error!(error = %err, "failed to persist cmd_mutex.json; failing closed");
+                return LeaseVerdict::deny(
+                    format!(
+                        "Vestige Execution Lease [MUTEX-WRITE-FAILED {}]: could not persist cmd_mutex.json ({err}); failing closed.",
+                        lease.id
+                    ),
+                    false,
+                );
+            }
         }
     }
 
@@ -560,31 +471,22 @@ pub fn check_post_batch(ctx: &PostBatchCheck<'_>) -> LeaseVerdict {
         Err(v) => return v,
     };
 
-    if let Some(limit) = lease.max_tool_calls_per_turn
-        && limit > 0
-        && ctx.tool_calls_this_turn >= limit
-    {
-        return LeaseVerdict::deny(
-            format!(
-                "Vestige Execution Lease [BUDGET {}]: turn reached {}/{} tool calls; halting loop before next model turn.",
-                lease.id, ctx.tool_calls_this_turn, limit
-            ),
-            true,
-        );
+    if let Some(v) = check_turn_budget(
+        &lease,
+        ctx.tool_calls_this_turn,
+        "halting loop before next model turn",
+    ) {
+        return v;
     }
 
-    if let Some(max_fail) = lease.max_identical_failures
-        && max_fail > 0
-        && ctx.consecutive_same_fail >= max_fail
-        && !ctx.last_fail_key.is_empty()
-    {
-        return LeaseVerdict::deny(
-            format!(
-                "Vestige Execution Lease [CIRCUIT-BREAKER {}]: `{}` failed {} consecutive times without an intervening edit; stopping batch loop.",
-                lease.id, ctx.last_fail_key, ctx.consecutive_same_fail
-            ),
-            true,
-        );
+    if let Some(v) = check_fail_loop(
+        &lease,
+        ctx.consecutive_same_fail,
+        ctx.last_fail_key,
+        ctx.last_fail_key,
+        "stopping batch loop",
+    ) {
+        return v;
     }
 
     LeaseVerdict::default()

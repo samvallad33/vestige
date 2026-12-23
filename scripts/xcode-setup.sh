@@ -70,14 +70,14 @@ else
     echo "  Downloading $TARBALL..."
     curl -fsSL "$URL" -o "$VESTIGE_TMPDIR/$TARBALL"
 
-    # Verify checksum if available
-    if curl -fsSL "$CHECKSUM_URL" -o "$VESTIGE_TMPDIR/$TARBALL.sha256" 2>/dev/null; then
-        echo "  Verifying checksum..."
-        (cd "$VESTIGE_TMPDIR" && shasum -a 256 -c "$TARBALL.sha256")
-        print_ok "Checksum verified"
-    else
-        print_warn "No checksum file found — skipping verification"
+    # Verify checksum (fail closed)
+    if ! curl -fsSL "$CHECKSUM_URL" -o "$VESTIGE_TMPDIR/$TARBALL.sha256"; then
+        print_err "Failed to download checksum file: $CHECKSUM_URL (refusing unverified install)"
+        exit 1
     fi
+    echo "  Verifying checksum..."
+    (cd "$VESTIGE_TMPDIR" && shasum -a 256 -c "$TARBALL.sha256")
+    print_ok "Checksum verified"
 
     # Extract and verify binary
     tar -xz -f "$VESTIGE_TMPDIR/$TARBALL" -C "$VESTIGE_TMPDIR"
@@ -119,10 +119,10 @@ else
     fi
 
     if [ "$INSTALL_DIR" != "/usr/local/bin" ] || [ -w "$INSTALL_DIR" ]; then
-        mv "$VESTIGE_TMPDIR/vestige-mcp" "$INSTALL_DIR/" 2>/dev/null || true
-        [ -f "$VESTIGE_TMPDIR/vestige" ] && mv "$VESTIGE_TMPDIR/vestige" "$INSTALL_DIR/" 2>/dev/null || true
-        [ -f "$VESTIGE_TMPDIR/vestige-restore" ] && mv "$VESTIGE_TMPDIR/vestige-restore" "$INSTALL_DIR/" 2>/dev/null || true
-        [ -f "$VESTIGE_TMPDIR/vestige-upgrade" ] && mv "$VESTIGE_TMPDIR/vestige-upgrade" "$INSTALL_DIR/" 2>/dev/null || true
+        mv "$VESTIGE_TMPDIR/vestige-mcp" "$INSTALL_DIR/"
+        [ -f "$VESTIGE_TMPDIR/vestige" ] && mv "$VESTIGE_TMPDIR/vestige" "$INSTALL_DIR/"
+        [ -f "$VESTIGE_TMPDIR/vestige-restore" ] && mv "$VESTIGE_TMPDIR/vestige-restore" "$INSTALL_DIR/"
+        [ -f "$VESTIGE_TMPDIR/vestige-upgrade" ] && mv "$VESTIGE_TMPDIR/vestige-upgrade" "$INSTALL_DIR/"
     fi
 
     VESTIGE_PATH="$INSTALL_DIR/vestige-mcp"
