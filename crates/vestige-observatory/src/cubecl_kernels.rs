@@ -731,11 +731,5 @@ pub fn execute_native_cubecl_bus_relaxation(
             non_finite += 1;
         }
     }
-    if non_finite > 0 {
-        eprintln!(
-            "vestige-observatory: cubecl relaxation produced {non_finite} non-finite node position(s)"
-        );
-        return false;
-    }
-    true
+    non_finite == 0
 }

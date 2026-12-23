@@ -100,13 +100,7 @@ impl Robdd {
     /// Canonical `mk` constructor collapsing redundant tests (`low == high`), validating bounds
     /// and strict variable ordering, and deduplicating isomorphic nodes.
     pub fn mk(&mut self, var: u16, low: BddId, high: BddId) -> BddId {
-        match self.try_mk(var, low, high) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("vestige-hook: {err}");
-                FALSE_BDD
-            }
-        }
+        self.try_mk(var, low, high).unwrap_or(FALSE_BDD)
     }
 
     fn mk_raw(&mut self, var: u32, low: BddId, high: BddId) -> Result<BddId, BddError> {
@@ -156,13 +150,7 @@ impl Robdd {
 
     /// Constructs positive literal atom `x_var` for all 16-bit indices without aliasing.
     pub fn var(&mut self, var: u16) -> BddId {
-        match self.try_var(var) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("vestige-hook: {err}");
-                FALSE_BDD
-            }
-        }
+        self.try_var(var).unwrap_or(FALSE_BDD)
     }
 
     /// Checked logical negation (`!a`).
@@ -175,13 +163,7 @@ impl Robdd {
 
     /// Logical negation (`!a`) evaluated via canonical `XOR(a, TRUE)`.
     pub fn not(&mut self, a: BddId) -> BddId {
-        match self.try_not(a) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("vestige-hook: {err}");
-                FALSE_BDD
-            }
-        }
+        self.try_not(a).unwrap_or(FALSE_BDD)
     }
 
     /// Checked logical conjunction (`a && b`).
@@ -191,13 +173,7 @@ impl Robdd {
 
     /// Logical conjunction (`a && b`).
     pub fn and(&mut self, a: BddId, b: BddId) -> BddId {
-        match self.try_and(a, b) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("vestige-hook: {err}");
-                FALSE_BDD
-            }
-        }
+        self.try_and(a, b).unwrap_or(FALSE_BDD)
     }
 
     /// Checked logical disjunction (`a || b`).
@@ -207,13 +183,7 @@ impl Robdd {
 
     /// Logical disjunction (`a || b`).
     pub fn or(&mut self, a: BddId, b: BddId) -> BddId {
-        match self.try_or(a, b) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("vestige-hook: {err}");
-                FALSE_BDD
-            }
-        }
+        self.try_or(a, b).unwrap_or(FALSE_BDD)
     }
 
     /// Checked material implication (`a -> b`).
@@ -230,13 +200,7 @@ impl Robdd {
 
     /// Material implication (`a -> b`, equivalent to `!a || b`).
     pub fn implies(&mut self, a: BddId, b: BddId) -> BddId {
-        match self.try_implies(a, b) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("vestige-hook: {err}");
-                FALSE_BDD
-            }
-        }
+        self.try_implies(a, b).unwrap_or(FALSE_BDD)
     }
 
     fn apply_op(&mut self, op: u8, a: BddId, b: BddId, depth: usize) -> Result<BddId, BddError> {
@@ -360,13 +324,7 @@ impl Robdd {
 
     /// Exact proof checking whether an ALLOW policy rule conflicts with a DENY policy rule.
     pub fn rules_conflict(&mut self, allow_bdd: BddId, deny_bdd: BddId) -> bool {
-        match self.try_rules_conflict(allow_bdd, deny_bdd) {
-            Ok(conflict) => conflict,
-            Err(err) => {
-                eprintln!("vestige-hook: {err}");
-                true
-            }
-        }
+        self.try_rules_conflict(allow_bdd, deny_bdd).unwrap_or(true)
     }
 
     /// Checked subsumption check returning `Err(BddError)` on depth overflow or invalid handles.
@@ -377,12 +335,6 @@ impl Robdd {
 
     /// Exact tautology check proving whether `general` subsumes `specific` (`specific -> general`).
     pub fn rule_subsumes(&mut self, general: BddId, specific: BddId) -> bool {
-        match self.try_rule_subsumes(general, specific) {
-            Ok(subsumed) => subsumed,
-            Err(err) => {
-                eprintln!("vestige-hook: {err}");
-                false
-            }
-        }
+        self.try_rule_subsumes(general, specific).unwrap_or(false)
     }
 }

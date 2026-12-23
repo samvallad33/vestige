@@ -333,9 +333,6 @@ pub fn decode_hex_32(hex: &str) -> [u8; 32] {
         if let (Some(h), Some(l)) = (hi, lo) {
             out[i] = (h << 4) | l;
         } else {
-            eprintln!(
-                "vestige-telemetry: decode_hex_32 encountered invalid hex nibble at byte {i}"
-            );
             break;
         }
         i += 1;

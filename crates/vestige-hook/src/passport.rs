@@ -61,15 +61,10 @@ fn generate_os_csprng_32() -> [u8; 32] {
     #[cfg(unix)]
     {
         let mut urandom_buf = [0_u8; 32];
-        match File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut urandom_buf)) {
-            Ok(()) => {
-                h.update(&urandom_buf);
-            }
-            Err(err) => {
-                eprintln!(
-                    "vestige-hook: /dev/urandom read failed, relying on OS-seeded SipHash: {err}"
-                );
-            }
+        if let Ok(mut f) = File::open("/dev/urandom")
+            && f.read_exact(&mut urandom_buf).is_ok()
+        {
+            h.update(&urandom_buf);
         }
     }
     // Mix 512 bits of OS-CSPRNG-seeded stdlib SipHash keys (BCryptGenRandom / arc4random / getrandom).
@@ -108,7 +103,7 @@ pub fn try_derive_store_passport_secret(data_dir: &Path) -> Result<[u8; 32], Pas
                     bytes.len()
                 )));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(PassportKeyError::IoError(format!(
                     "read {} failed: {err}",
@@ -196,10 +191,13 @@ pub fn try_derive_store_passport_secret(data_dir: &Path) -> Result<[u8; 32], Pas
 /// Loads or atomically provisions a 32-byte CSPRNG root secret inside `data_dir` on first boot.
 /// Panics loudly on persistent provisioning failure rather than minting an ephemeral secret;
 /// security gates must call [`try_derive_store_passport_secret`].
+#[expect(
+    clippy::expect_used,
+    reason = "compat wrapper refuses ephemeral secret fallback; security gates use try_derive_store_passport_secret"
+)]
 pub fn derive_store_passport_secret(data_dir: &Path) -> [u8; 32] {
-    try_derive_store_passport_secret(data_dir).unwrap_or_else(|err| {
-        panic!("OP-PASSPORT-KEY: fail-closed refusing ephemeral secret fallback: {err}")
-    })
+    try_derive_store_passport_secret(data_dir)
+        .expect("OP-PASSPORT-KEY: fail-closed refusing ephemeral secret fallback")
 }
 
 fn revocation_lock_path(data_dir: &Path) -> PathBuf {
@@ -331,13 +329,7 @@ pub fn try_is_passport_revoked(
 
 /// Checks the live revocation ledger under shared file lock; fails closed (`true`) on error.
 pub fn is_passport_revoked(data_dir: &Path, passport_id: &str) -> bool {
-    match try_is_passport_revoked(data_dir, passport_id) {
-        Ok(revoked) => revoked,
-        Err(err) => {
-            eprintln!("vestige-hook: fail-closed treating passport as revoked: {err}");
-            true
-        }
-    }
+    try_is_passport_revoked(data_dir, passport_id).unwrap_or(true)
 }
 
 fn tool_leaf_lower(raw: &str) -> String {
@@ -454,11 +446,7 @@ fn resolve_symlink_aware_path(raw: &str, cwd: Option<&Path>) -> Option<String> {
         let canon_base = match fs::canonicalize(base) {
             Ok(c) => c,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => base.to_path_buf(),
-            Err(err) => {
-                eprintln!(
-                    "vestige-hook: canonicalize cwd {} failed: {err}",
-                    base.display()
-                );
+            Err(_) => {
                 return None;
             }
         };
@@ -487,11 +475,7 @@ fn resolve_symlink_aware_path(raw: &str, cwd: Option<&Path>) -> Option<String> {
                     _ => break folded.clone(),
                 }
             }
-            Err(err) => {
-                eprintln!(
-                    "vestige-hook: canonicalize {} failed (fail-closed): {err}",
-                    probe.display()
-                );
+            Err(_) => {
                 return None;
             }
         }
@@ -619,10 +603,7 @@ impl SubagentPassport {
         match try_is_passport_revoked(data_dir, &self.passport_id) {
             Ok(true) => return Err("PassportRevoked"),
             Ok(false) => {}
-            Err(err) => {
-                eprintln!("vestige-hook: revocation ledger check failed closed: {err}");
-                return Err("PassportRevocationLedgerError");
-            }
+            Err(_) => return Err("PassportRevocationLedgerError"),
         }
         self.verify_in_cwd(root_secret, ctx, cwd, extra_paths)
     }

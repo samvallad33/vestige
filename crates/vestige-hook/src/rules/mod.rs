@@ -258,7 +258,6 @@ impl RuleEngine {
         match Self::try_cached(set) {
             Ok(engine) => engine,
             Err(err) => {
-                eprintln!("vestige-hook: {err}");
                 let mut fallback = Self::new_with_error(set, err.to_string());
                 fallback.guard_satisfiable = false;
                 std::sync::Arc::new(fallback)
@@ -292,10 +291,7 @@ impl RuleEngine {
     }
 
     pub fn new(set: &CompiledRuleSet) -> Self {
-        Self::try_new(set).unwrap_or_else(|err| {
-            eprintln!("vestige-hook: {err}");
-            Self::new_with_error(set, err.to_string())
-        })
+        Self::try_new(set).unwrap_or_else(|err| Self::new_with_error(set, err.to_string()))
     }
 
     pub fn try_new(set: &CompiledRuleSet) -> Result<Self, RuleCompileError> {

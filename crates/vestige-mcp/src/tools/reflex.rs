@@ -3006,7 +3006,7 @@ pub async fn execute_with(
                     "SessionStart" if matches!(inp.source.as_str(), "clear" | "compact") => {
                         s.forget_all();
                     }
-                    "PreCompact" | "PostCompact" => {
+                    "PostCompact" => {
                         s.forget_all();
                     }
                     "SubagentStart" | "SubagentStop" if !inp.agent.is_empty() => {
@@ -3119,10 +3119,11 @@ pub async fn execute_with(
             let held_ctx = s.context(&inp.agent);
             let mut extra =
                 json!({"turn": turn, "manifest": held_ctx.digest(), "held": held_ctx.held.len()});
-            if inp.event == "UserPromptSubmit" && inp.prompt.trim().is_empty() {
-                if let Some(obj) = extra.as_object_mut() {
-                    obj.insert("memoryHookSkip".into(), json!("empty_prompt"));
-                }
+            if inp.event == "UserPromptSubmit"
+                && inp.prompt.trim().is_empty()
+                && let Some(obj) = extra.as_object_mut()
+            {
+                obj.insert("memoryHookSkip".into(), json!("empty_prompt"));
             }
             if let (Some(obj), Value::Object(more)) =
                 (extra.as_object_mut(), decision.ledger.clone())

@@ -5730,7 +5730,7 @@ fn format_compact_memory_pointers(packet: &Value, max_chars: usize) -> Option<St
     (added > 0).then_some(out)
 }
 
-fn extract_prompt_text<'a>(parsed: &'a Value) -> &'a str {
+fn extract_prompt_text(parsed: &Value) -> &str {
     json_str(
         parsed,
         &[

@@ -109,15 +109,15 @@ pub fn install_git_protocol_wiring(repo: &Path) -> Result<GitProtocolInstallRepo
                 String::new()
             }
         };
-        if !existing.lines().any(|l| l.trim() == refspec) {
+        if existing.lines().any(|l| l.trim() == refspec) {
+            notes_fetch_configured = true;
+        } else {
             match git_stdout(repo, &["config", "--add", "remote.origin.fetch", refspec]) {
                 Ok(_) => notes_fetch_configured = true,
                 Err(err) => {
                     tracing::error!(error = %err, "failed to add notes fetch refspec");
                 }
             }
-        } else {
-            notes_fetch_configured = true;
         }
     }
 

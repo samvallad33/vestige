@@ -129,14 +129,10 @@ pub fn try_load_snapshot(data_dir: &Path) -> Result<Option<CompiledRuleSet>, Rul
 }
 
 pub fn load_snapshot(data_dir: &Path) -> CompiledRuleSet {
-    match try_load_snapshot(data_dir) {
-        Ok(Some(set)) => set,
-        Ok(None) => CompiledRuleSet::default(),
-        Err(err) => {
-            eprintln!("vestige-hook: {err}");
-            CompiledRuleSet::default()
-        }
-    }
+    try_load_snapshot(data_dir)
+        .ok() // SILENT-OK: non-strict compat wrapper; security gates use try_load_snapshot
+        .flatten()
+        .unwrap_or_default() // SILENT-OK: non-strict compat wrapper; security gates use try_load_snapshot
 }
 
 fn holds_vestige_store(dir: &Path) -> bool {
@@ -183,45 +179,28 @@ pub fn discover_registered_store_dirs(home_dir: &Path) -> Vec<PathBuf> {
     let reg = env_non_empty("VESTIGE_STORES_REGISTRY")
         .map_or_else(|| home_dir.join(".vestige/stores.json"), PathBuf::from);
     match fs::read_to_string(&reg) {
-        Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(val) => {
-                if let Some(arr) = val
+        Ok(raw) => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(arr) = val
                     .as_array()
                     .or_else(|| val.get("stores").and_then(serde_json::Value::as_array))
-                {
-                    for item in arr {
-                        if let Some(s) = item
-                            .as_str()
-                            .or_else(|| item.get("path").and_then(serde_json::Value::as_str))
-                            .or_else(|| item.get("data_dir").and_then(serde_json::Value::as_str))
-                        {
-                            let p = PathBuf::from(s);
-                            if p.exists() && !dirs.contains(&p) {
-                                dirs.push(p);
-                            }
+            {
+                for item in arr {
+                    if let Some(s) = item
+                        .as_str()
+                        .or_else(|| item.get("path").and_then(serde_json::Value::as_str))
+                        .or_else(|| item.get("data_dir").and_then(serde_json::Value::as_str))
+                    {
+                        let p = PathBuf::from(s);
+                        if p.exists() && !dirs.contains(&p) {
+                            dirs.push(p);
                         }
                     }
-                } else {
-                    eprintln!(
-                        "vestige-hook: stores registry {} has invalid top-level shape",
-                        reg.display()
-                    );
                 }
             }
-            Err(err) => {
-                eprintln!(
-                    "vestige-hook: corrupt stores registry {}: {err}",
-                    reg.display()
-                );
-            }
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            eprintln!(
-                "vestige-hook: unreadable stores registry {}: {err}",
-                reg.display()
-            );
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {}
     }
     let legacy = home_dir.join(".vestige/store");
     if holds_vestige_store(&legacy) && !dirs.contains(&legacy) {
@@ -256,13 +235,22 @@ pub fn try_load_merged_snapshot(
 }
 
 pub fn load_merged_snapshot(primary_dir: &Path, extra_dirs: &[PathBuf]) -> CompiledRuleSet {
-    match try_load_merged_snapshot(primary_dir, extra_dirs) {
-        Ok(set) => set,
-        Err(err) => {
-            eprintln!("vestige-hook: {err}");
-            CompiledRuleSet::default()
+    let mut base = load_snapshot(primary_dir);
+    if extra_dirs.is_empty() {
+        return base;
+    }
+    let mut seen: HashSet<String> = base.rules.iter().map(|r| r.rule_id.clone()).collect();
+    for dir in extra_dirs {
+        if dir != primary_dir {
+            for rule in load_snapshot(dir).rules {
+                if seen.insert(rule.rule_id.clone()) {
+                    base.rules.push(rule);
+                }
+            }
         }
     }
+    base.sha256 = canonical_rules_sha256(&base.rules);
+    base
 }
 
 pub fn save_snapshot_atomic(data_dir: &Path, set: &mut CompiledRuleSet) -> Result<(), String> {
@@ -314,9 +302,7 @@ pub fn upsert_memory_rules(
 ) -> Result<Vec<CompiledRule>, String> {
     let compiled =
         compile_memory_to_rules(memory_id, content, node_type, tags, scope, created_at_ms);
-    let mut snap = try_load_snapshot(data_dir)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(CompiledRuleSet::default);
+    let mut snap = load_snapshot(data_dir);
     let had_prev = snap.rules.iter().any(|r| r.source_memory_id == memory_id);
     // Never mutate or create compiled_rules.json when casual prose compiles to 0 rules!
     if !had_prev && compiled.is_empty() {

@@ -452,12 +452,11 @@ pub fn verify_store(dir: &Path) -> VerifyReport {
     let mut gate_verdicts_rederived = true;
     let mut stored: Vec<(u64, strata::gate::Verdict)> = Vec::new();
     for f in gate_frames.iter().filter(|f| f.kind == RecordKind::Gate) {
-        match borsh::from_slice::<GateRecord>(&f.payload) {
-            Ok(record) => stored.push((f.seq, record.verdict)),
-            Err(_) => {
-                gate_verdicts_rederived = false;
-                failures.push(VerifyFailure::VerdictMismatch { gate_seq: f.seq });
-            }
+        if let Ok(record) = borsh::from_slice::<GateRecord>(&f.payload) {
+            stored.push((f.seq, record.verdict));
+        } else {
+            gate_verdicts_rederived = false;
+            failures.push(VerifyFailure::VerdictMismatch { gate_seq: f.seq });
         }
     }
     match rederive_verdicts(&view, &policy) {

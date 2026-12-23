@@ -324,7 +324,7 @@ pub fn dispatch_native_hook(
                     decision_override,
                 )
             {
-                eprintln!("vestige-hook: CRITICAL failed to persist PreToolUse receipt: {err}");
+                tracing::error!(error = %err, "vestige-hook: CRITICAL failed to persist PreToolUse receipt");
                 let fail_verdict = GuardEvalVerdict::deny(
                     "vestige-receipt-gate",
                     "OP-RECEIPT-WRITE-FAILED",

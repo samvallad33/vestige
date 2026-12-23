@@ -285,20 +285,14 @@ pub fn read_last_receipt_digest(path: &Path) -> String {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return GENESIS_PREV.to_string(),
         Err(err) => {
-            eprintln!(
-                "vestige-gate: unreadable receipt file {} (refusing silent genesis reset): {err}",
-                path.display()
-            );
+            tracing::error!(error = %err, path = %path.display(), "vestige-gate: unreadable receipt file (refusing silent genesis reset)");
             return format!("ERR_UNREADABLE_RECEIPT:{err}");
         }
     };
     let meta = match file.metadata() {
         Ok(m) => m,
         Err(err) => {
-            eprintln!(
-                "vestige-gate: receipt metadata error {}: {err}",
-                path.display()
-            );
+            tracing::error!(error = %err, path = %path.display(), "vestige-gate: receipt metadata error");
             return format!("ERR_UNREADABLE_RECEIPT:{err}");
         }
     };
@@ -314,10 +308,7 @@ pub fn read_last_receipt_digest(path: &Path) -> String {
             .seek(SeekFrom::Start(start))
             .and_then(|_| file.read_to_end(&mut raw_bytes))
         {
-            eprintln!(
-                "vestige-gate: receipt tail read error {}: {err}",
-                path.display()
-            );
+            tracing::error!(error = %err, path = %path.display(), "vestige-gate: receipt tail read error");
             return format!("ERR_UNREADABLE_RECEIPT:{err}");
         }
         let tail_slice = if start > 0 {
@@ -404,10 +395,7 @@ pub fn read_last_chain_digest_in_dir(receipts_dir: &Path) -> String {
             .unwrap_or_else(|| GENESIS_PREV.to_string()),
         Ok(None) => GENESIS_PREV.to_string(),
         Err(err) => {
-            eprintln!(
-                "vestige-gate: unreadable receipts dir {}: {err}",
-                receipts_dir.display()
-            );
+            tracing::error!(error = %err, dir = %receipts_dir.display(), "vestige-gate: unreadable receipts dir");
             format!("ERR_UNREADABLE_RECEIPTS_DIR:{err}")
         }
     }

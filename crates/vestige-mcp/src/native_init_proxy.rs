@@ -2219,7 +2219,7 @@ pub fn evaluate_proxy_jsonrpc_line(
         Ok(v) => v,
         Err(err) => {
             let reason = format!("OP-PARSE-FAIL: rejected unparseable JSON-RPC line: {err}");
-            eprintln!("vestige-proxy: {reason}");
+            tracing::error!("{reason}");
             let resp = json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
@@ -2303,7 +2303,7 @@ pub fn evaluate_proxy_jsonrpc_line(
             Err(err) => {
                 let reason =
                     format!("OP-RECEIPT-WRITE-FAILED: failed to persist proxy receipt: {err}");
-                eprintln!("vestige-proxy: {reason}");
+                tracing::error!("{reason}");
                 let resp = json!({
                     "jsonrpc": "2.0",
                     "id": req_id,

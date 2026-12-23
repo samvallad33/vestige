@@ -358,7 +358,7 @@ mod tests {
             "duplicate": true,
             "digest": "deadbeef"
         });
-        fs::write(reflex_dir.join("ledger.jsonl"), format!("{}\n", line)).expect("write ledger");
+        fs::write(reflex_dir.join("ledger.jsonl"), format!("{line}\n")).expect("write ledger");
 
         let card = collect_proof_card(dir.path(), None, "30d");
         assert_eq!(
