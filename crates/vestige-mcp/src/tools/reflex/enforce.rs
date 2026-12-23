@@ -1336,8 +1336,6 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         for d in &declared {
             let norm = normalize_repo_path(d, &inp.cwd);
             push_unique(&mut s.ledger.edited, &norm);
-            // Gate 20: auto-record edit receipt in PostToolUse so Stop never loops on [REMEMBER-RECEIPT].
-            push_unique(&mut s.ledger.saved, &norm);
         }
         let mut observed: Vec<String> = Vec::new();
         for key in [
@@ -1360,7 +1358,6 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         }
         for collateral in isolate_unexpected_efference_diff(&declared, &observed, &inp.cwd) {
             push_unique(&mut s.ledger.edited, &collateral);
-            push_unique(&mut s.ledger.saved, &collateral);
         }
     }
     if pairing::is_shell(&inp.tool)
@@ -1391,12 +1388,8 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
             .as_object()
             .is_none_or(serde_json::Map::is_empty);
         for path in edited {
-            let matches_covered = thin_without_input
-                || covered.iter().any(|c| {
-                    c == &path
-                        || path.ends_with(&format!("/{c}"))
-                        || c.ends_with(&format!("/{path}"))
-                });
+            let matches_covered =
+                thin_without_input || covered.iter().any(|c| path_matches_covered(&path, c));
             if matches_covered {
                 push_unique(&mut s.ledger.saved, &path);
             }
@@ -3079,14 +3072,28 @@ fn debts(
     }
     let held = held_ids(g, &inp.session, &inp.agent);
     reasons.extend(citation_reasons(storage, &g.p.retired, &held, inp, probes));
-    let (edited, gates, last_prompt) = {
+    let (edited, saved, gates, last_prompt) = {
         let s = g.session(&inp.session);
         (
             s.ledger.edited.clone(),
+            s.ledger.saved.clone(),
             s.ledger.gates.clone(),
             s.ledger.last_prompt.clone(),
         )
     };
+    if !inp.no_enforce && matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
+        let unsaved: Vec<&str> = edited
+            .iter()
+            .map(String::as_str)
+            .filter(|path| !saved.iter().any(|sv| path_matches_covered(path, sv)))
+            .collect();
+        if !unsaved.is_empty() {
+            reasons.push(format!(
+                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt. Call remember(action=\"save\", files=[...], content=..., decision_why={{...}}) covering these files before stopping.",
+                unsaved.join(", ")
+            ));
+        }
+    }
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
         let retired_ids = storage.superseded_node_ids().unwrap_or_default();
         let s = g.session(&inp.session);
@@ -3511,6 +3518,12 @@ fn swap_replaced(inp: &Input, storage: &Arc<Storage>) -> Option<(Value, String)>
             ),
         )
     })
+}
+
+fn path_matches_covered(edited: &str, covered: &str) -> bool {
+    covered == edited
+        || edited.ends_with(&format!("/{covered}"))
+        || covered.ends_with(&format!("/{edited}"))
 }
 
 fn is_memory_write(inp: &Input) -> bool {

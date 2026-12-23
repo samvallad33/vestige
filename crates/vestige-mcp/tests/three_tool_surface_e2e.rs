@@ -505,17 +505,17 @@ fn reflex_auto_records_post_tool_use_edit_receipts_enforces_finite_stop_cap_and_
         "last_assistant_message": "Updated src/engine.rs and src/quota.rs after checking RFC 9457.",
         "cwd": repo_dir.to_str().unwrap()
     }));
-    assert_ne!(
+    assert_eq!(
         stop_after_edits["decision"],
         json!("block"),
-        "PostToolUse must auto-record edit/research receipts without blocking Stop on [REMEMBER-RECEIPT]: {stop_after_edits}"
+        "Stop must block edited files lacking a matching remember receipt: {stop_after_edits}"
     );
+    let stop_reason = stop_after_edits["reason"].as_str().unwrap_or("");
     assert!(
-        !stop_after_edits["reason"]
-            .as_str()
-            .unwrap_or("")
-            .contains("[REMEMBER-RECEIPT]"),
-        "Stop must never emit [REMEMBER-RECEIPT] block: {stop_after_edits}"
+        stop_reason.contains("[UNSAVED-EDITS]")
+            && stop_reason.contains("src/engine.rs")
+            && stop_reason.contains("src/quota.rs"),
+        "Stop block reason must cite [UNSAVED-EDITS] and both unsaved files: {stop_after_edits}"
     );
 
     // 3. Explicit 3-tool `remember` with `[RESEARCH-WHY]` + `[DECISION-WHY]` causal lineage writes cleanly.
