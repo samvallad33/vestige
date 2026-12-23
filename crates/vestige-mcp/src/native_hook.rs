@@ -1,4 +1,8 @@
-//! Unified native Rust hook dispatcher (`vestige hook dispatch <runtime> <event>`).
+//! Native hook response formatter and mission-gate helper library.
+//!
+//! NOTE: `vestige hook dispatch <runtime> <event>` delegates directly to the
+//! canonical `vestige-hook dispatch ... --with-reflex` binary in `cli.rs` to
+//! prevent split-brain drift between `vestige` and `vestige-hook`.
 
 use std::path::{Path, PathBuf};
 

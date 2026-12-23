@@ -247,12 +247,20 @@ enum HookCommands {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Native Rust universal hook dispatcher for all 24 runtimes (zero Python)
+    /// Native Rust universal hook dispatcher delegated to canonical `vestige-hook --with-reflex`
     Dispatch {
         runtime: String,
         event: String,
         #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        no_enforce: bool,
+        #[arg(long)]
         no_receipt: bool,
+        #[arg(long)]
+        with_reflex: bool,
     },
 }
 
@@ -1234,8 +1242,12 @@ fn main() -> anyhow::Result<()> {
             HookCommands::Dispatch {
                 runtime,
                 event,
+                data_dir,
+                mode,
+                no_enforce,
                 no_receipt,
-            } => run_hook_dispatch(runtime, event, !no_receipt),
+                with_reflex: _,
+            } => run_hook_dispatch(runtime, event, data_dir, mode, no_enforce, !no_receipt),
         },
         Commands::Gate { command } => match command {
             GateCommands::Hook { source, no_receipt } => run_gate_hook(source, !no_receipt),
@@ -6864,33 +6876,109 @@ fn run_gate_verify_gpu(script: PathBuf, summary: Option<String>) -> anyhow::Resu
     }))
 }
 
+fn resolve_vestige_hook_binary() -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "vestige-hook.exe"
+    } else {
+        "vestige-hook"
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
 #[allow(
     clippy::needless_pass_by_value,
     reason = "CLI subcommand handler receives owned clap arguments"
 )]
-fn run_hook_dispatch(runtime: String, event: String, write_receipt: bool) -> anyhow::Result<()> {
-    use std::io::Read;
+fn run_hook_dispatch(
+    runtime: String,
+    event: String,
+    data_dir: Option<PathBuf>,
+    mode: Option<String>,
+    no_enforce: bool,
+    write_receipt: bool,
+) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
     const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
-    let mut raw = String::new();
+    let mut raw = Vec::new();
     let n = std::io::stdin()
         .take(MAX_STDIN_BYTES + 1)
-        .read_to_string(&mut raw)?;
+        .read_to_end(&mut raw)?;
     if n as u64 > MAX_STDIN_BYTES {
         anyhow::bail!("stdin payload exceeds {MAX_STDIN_BYTES} byte cap");
     }
-    let res = vestige_mcp::native_hook::dispatch_native_hook(&runtime, &event, &raw, write_receipt);
-    if let Some(err) = res.stderr_message {
-        eprintln!("{err}");
-    }
-    if !res
-        .stdout_json
-        .as_object()
-        .is_some_and(serde_json::Map::is_empty)
+
+    let hook_bin = resolve_vestige_hook_binary();
+    let mut cmd = Command::new(&hook_bin);
+    cmd.arg("dispatch")
+        .arg(&runtime)
+        .arg(&event)
+        .arg("--with-reflex");
+    if let Some(dir) = data_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| CLI_DATA_DIR.get().cloned())
     {
-        println!("{}", serde_json::to_string(&res.stdout_json)?);
+        cmd.arg("--data-dir").arg(dir);
     }
-    if res.exit_code != 0 {
-        std::process::exit(res.exit_code);
+    if let Some(m) = mode.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("--mode").arg(m);
+    }
+    if no_enforce {
+        cmd.arg("--no-enforce");
+    }
+    if !write_receipt {
+        cmd.arg("--no-receipt");
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "OP-HOOK-BIN-MISSING: failed to spawn canonical `{}` ({err}); refusing split-brain fallback",
+                hook_bin.display()
+            );
+            std::process::exit(2);
+        }
+    };
+    let mut stdin_pipe = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("failed to open stdin pipe to vestige-hook"))?;
+    let write_res = std::thread::scope(|s| {
+        let writer = s.spawn(move || stdin_pipe.write_all(&raw));
+        let output = child.wait_with_output();
+        let wrote = writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("vestige-hook stdin writer thread panicked"))?;
+        Ok::<_, anyhow::Error>((output, wrote))
+    })?;
+    let (output_res, wrote_res) = write_res;
+    if let Err(err) = wrote_res
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(err.into());
+    }
+    let output = output_res?;
+    if !output.stderr.is_empty() {
+        std::io::stderr().write_all(&output.stderr)?;
+    }
+    if !output.stdout.is_empty() {
+        std::io::stdout().write_all(&output.stdout)?;
+    }
+    let code = output.status.code().unwrap_or(2);
+    if code != 0 {
+        std::process::exit(code);
     }
     Ok(())
 }
