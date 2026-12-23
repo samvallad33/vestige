@@ -139,6 +139,8 @@ pub(super) struct TurnLedger {
     #[serde(default)]
     pub head_before_turn: String,
     #[serde(default)]
+    pub turn_started_ms: i64,
+    #[serde(default)]
     pub last_executed_tests: usize,
     #[serde(default)]
     pub last_shell_exit_code: i32,
@@ -157,6 +159,7 @@ impl TurnLedger {
         self.researched.clear();
         self.research_saved = false;
         self.head_before_turn.clear();
+        self.turn_started_ms = chrono::Utc::now().timestamp_millis();
         self.gates.clear();
         self.commits.clear();
         self.receipt_gaps.clear();
@@ -1461,6 +1464,49 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
             let s = g.session(session);
             for text in texts {
                 settle_receipts(&mut s.ledger, &format!("{sha} {text}"));
+            }
+        }
+    }
+    let (unsaved_paths, turn_started_ms) = {
+        let s = g.session(session);
+        let paths: Vec<String> = s
+            .ledger
+            .edited
+            .iter()
+            .filter(|p| !s.ledger.saved.iter().any(|sv| path_matches_covered(p, sv)))
+            .cloned()
+            .collect();
+        (paths, s.ledger.turn_started_ms)
+    };
+    if turn_started_ms > 0 && !unsaved_paths.is_empty() {
+        let mut newly_saved = Vec::new();
+        for path in unsaved_paths {
+            let handle = format!("file:{path}");
+            let matched = storage
+                .resolve_handle(&handle)
+                .ids
+                .iter()
+                .take(16)
+                .any(|id| {
+                    let Ok(Some(node)) = storage.get_node(id) else {
+                        return false;
+                    };
+                    node.created_at.timestamp_millis() >= turn_started_ms
+                        && node.is_currently_valid()
+                        && !node.tags.iter().any(|t| {
+                            t == crate::commit_receipt::AUTO_TAG
+                                || t == crate::commit_receipt::RECEIPT_TAG
+                                || t == "operator-stop"
+                        })
+                });
+            if matched {
+                newly_saved.push(path);
+            }
+        }
+        if !newly_saved.is_empty() {
+            let s = g.session(session);
+            for path in newly_saved {
+                push_unique(&mut s.ledger.saved, &path);
             }
         }
     }

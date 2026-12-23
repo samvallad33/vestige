@@ -325,9 +325,9 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
 
     // Seed an initial owner-pinned typed slot `slot:repo:db:engine=strata` before starting the pure 3-tool server
     // so we can also prove conflict resolution purely via 3-tool `remember(..., supersedes=[...])`.
-    {
+    let baseline_id = {
         let storage = vestige_mcp::strata_memory::open(&data_dir).expect("open strata");
-        let _ = storage
+        let baseline_node = storage
             .ingest(vestige_core::IngestInput {
                 content: "Baseline storage invariant: db engine architecture uses append-only Strata WAL segments."
                     .to_string(),
@@ -347,7 +347,8 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
             None,
         )
         .expect("ingest test repo HEAD commit receipt");
-    }
+        baseline_node.id
+    };
 
     // Spawn REAL `vestige-mcp` child process in pure 3-tool Agent mode.
     let mut mcp = PureAgentMcp::spawn(&data_dir, &home);
@@ -552,7 +553,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
     );
 
     // Stop IMMEDIATELY after Edit + cargo test WITHOUT calling `remember`:
-    // automatic PostToolUse receipt recording means Stop MUST succeed cleanly!
+    // Reflex must block with [UNSAVED-EDITS] naming src/db.rs.
     let (stop1_code, stop1_out, stop1_err) = dispatch_hook(
         &hook_bin,
         "Stop",
@@ -565,8 +566,10 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
         }),
     );
     assert!(
-        !is_hook_blocked(stop1_code, &stop1_out),
-        "Stop after normal Edit + PostToolUse receipt must NOT block demanding remember: code={stop1_code} out={stop1_out} err={stop1_err}"
+        is_hook_blocked(stop1_code, &stop1_out)
+            && stop1_out.contains("[UNSAVED-EDITS]")
+            && stop1_out.contains("src/db.rs"),
+        "Stop after Edit without remember must block with [UNSAVED-EDITS] naming src/db.rs: code={stop1_code} out={stop1_out} err={stop1_err}"
     );
 
     // 4. Introduce a conflicting `slot:repo:db:engine` candidate and resolve it purely through
@@ -594,7 +597,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
             "node_type": "decision",
             "repo_path": repo_dir.to_str().unwrap(),
             "files": ["src/db.rs:1-3"],
-            "supersedes": [initial_id, challenger_id],
+            "supersedes": [baseline_id, initial_id, challenger_id],
             "tags": ["db-engine", "slot:repo:db:engine", "slot:repo:db:engine=strata-v7"],
             "decision_why": {
                 "root_cause": "Provisional sqlite-shim lacked Ed25519 WAL frame attestation.",
