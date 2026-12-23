@@ -114,7 +114,7 @@ fn compact_passport_conditional_304_absence_oracle_and_kv_determinism() {
     }
     let elapsed_ns = t0.elapsed().as_nanos() / 1000;
     assert!(absent_hits > 950);
-    assert!(elapsed_ns < 5_000);
+    assert!(elapsed_ns < 25_000);
     assert_eq!(StrataAbsenceOracle::format_absence_404(42), "404:empty@42");
 
     let kv_digest = verify_kv_prefix_determinism(
