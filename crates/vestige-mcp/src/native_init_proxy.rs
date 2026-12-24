@@ -1436,7 +1436,8 @@ fn install_opencode_plugin(
         serde_json::to_string(&data_dir.display().to_string()).unwrap_or_else(|_| "\"\"".into());
     let index_js = format!(
         r#"// vestige-managed-opencode-plugin
-import {{ spawnSync }} from "node:child_process";
+// V2 default export with the full event set; V1 named export kept for compatibility.
+import {{ spawn, spawnSync }} from "node:child_process";
 
 const HOOK_BIN = {hook_lit};
 const DATA_DIR = {data_lit};
@@ -1466,6 +1467,198 @@ function callVestigeHook(event, payload, cwd) {{
   }}
 }}
 
+function fireDispatch(event, payload, cwd) {{
+  try {{
+    const child = spawn(HOOK_BIN, ["dispatch", "opencode", event, "--data-dir", DATA_DIR, "--with-reflex"], {{
+      cwd,
+      stdio: ["pipe", "ignore", "ignore"],
+      windowsHide: true,
+    }});
+    child.on("error", () => {{}});
+    child.stdin.on("error", () => {{}});
+    child.stdin.end(JSON.stringify({{ ...payload, hook_event_name: event, cwd }}));
+    child.unref();
+  }} catch {{}}
+}}
+function additionalContext(ans) {{
+  const addl = ans?.hookSpecificOutput?.additionalContext || ans?.additionalContext || ans?.additional_context;
+  return typeof addl === "string" && addl.trim() ? addl : null;
+}}
+
+function denyReason(ans) {{
+  const decision = ans?.hookSpecificOutput?.permissionDecision || ans?.permissionDecision || ans?.decision;
+  if (ans?.deny || decision === "deny" || decision === "block") {{
+    return ans?.hookSpecificOutput?.permissionDecisionReason || ans?.reason || "Vestige blocked tool execution.";
+  }}
+  return null;
+}}
+
+function resultStdout(result) {{
+  if (!result) return "";
+  const content = result.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {{
+    return content.map((part) => (typeof part === "string" ? part : part?.text ?? part?.name ?? "")).join("\n");
+  }}
+  if (typeof result.output === "string") return result.output;
+  if (result.output !== undefined) {{
+    try {{
+      return JSON.stringify(result.output);
+    }} catch {{
+      return "";
+    }}
+  }}
+  return "";
+}}
+
+function lastUserText(event) {{
+  const messages = event?.messages;
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i--) {{
+    const m = messages[i];
+    const role = m?.role || m?.info?.role;
+    if (role !== "user") continue;
+    const parts = m?.parts || m?.content;
+    if (typeof parts === "string") return parts;
+    if (Array.isArray(parts)) {{
+      const text = parts.map((p) => (typeof p === "string" ? p : p?.text ?? "")).filter(Boolean).join("\n");
+      if (text) return text;
+    }}
+  }}
+  return "";
+}}
+
+function makeLifecycleState() {{
+  return {{ subs: new Map(), liveSubagents: new Set(), stoppedSubagents: new Set() }};
+}}
+
+function lifecycleInfo(event) {{
+  return event?.data || event?.properties?.info || event?.properties?.session || event?.info || event?.session || event?.properties || null;
+}}
+
+function lifecycleSessionID(event) {{
+  const info = lifecycleInfo(event);
+  const sid = info?.sessionID || info?.id || event?.data?.sessionID || event?.sessionID || event?.properties?.sessionID || event?.id;
+  return typeof sid === "string" && sid ? sid : null;
+}}
+function dispatchLifecycle(state, event, cwd) {{
+  const sid = lifecycleSessionID(event);
+  if (!sid) return;
+  const info = lifecycleInfo(event);
+  if (info && typeof info === "object" && "parentID" in info) {{
+    state.subs.set(sid, info.parentID ? String(info.parentID) : null);
+  }}
+  const parent = state.subs.get(sid) || null;
+  const isChild = Boolean(parent) || state.liveSubagents.has(sid);
+  const subPayload = {{ session_id: sid, agent_id: String(info?.agent || ""), cwd }};
+  if (event?.type === "session.created") {{
+    if (parent) {{
+      state.liveSubagents.add(sid);
+      state.stoppedSubagents.delete(sid);
+      fireDispatch("SubagentStart", subPayload, cwd);
+    }}
+    return;
+  }}
+  if (event?.type === "session.execution.succeeded") {{
+    if (isChild) {{
+      if (!state.stoppedSubagents.has(sid)) {{
+        state.stoppedSubagents.add(sid);
+        state.liveSubagents.delete(sid);
+        fireDispatch("SubagentStop", subPayload, cwd);
+      }}
+      return;
+    }}
+    fireDispatch("Stop", {{ session_id: sid, cwd }}, cwd);
+    return;
+  }}
+  if (event?.type === "session.execution.failed" || event?.type === "session.execution.interrupted") {{
+    if (isChild && !state.stoppedSubagents.has(sid)) {{
+      state.stoppedSubagents.add(sid);
+      state.liveSubagents.delete(sid);
+      fireDispatch("SubagentStop", subPayload, cwd);
+    }}
+    return;
+  }}
+  if (event?.type === "session.deleted" && isChild && !state.stoppedSubagents.has(sid)) {{
+    state.stoppedSubagents.add(sid);
+    state.liveSubagents.delete(sid);
+    fireDispatch("SubagentStop", subPayload, cwd);
+  }}
+}}
+
+export default {{
+  id: "vestige",
+  async setup(ctx) {{
+    const cwd = ctx?.location?.directory || process.cwd();
+    const seen = new Set();
+    const life = makeLifecycleState();
+
+    await ctx.session.hook("context", (event) => {{
+      const sid = String(event?.sessionID || "opencode-default");
+      const ev = seen.has(sid) ? "UserPromptSubmit" : "SessionStart";
+      seen.add(sid);
+      const ans = callVestigeHook(ev, {{ session_id: sid, cwd }}, cwd);
+      const addl = additionalContext(ans);
+      if (addl && Array.isArray(event?.system)) {{
+        event.system.push({{ type: "text", text: addl }});
+      }}
+    }});
+
+    await ctx.session.hook("compaction", (event) => {{
+      const sid = String(event?.sessionID || "opencode-default");
+      const ans = callVestigeHook("PreCompact", {{ session_id: sid, cwd }}, cwd);
+      const addl = additionalContext(ans);
+      if (addl && Array.isArray(event?.system)) {{
+        event.system.push({{ type: "text", text: addl }});
+      }}
+    }});
+    await ctx.tool.hook("execute.before", (event) => {{
+      const sid = String(event?.sessionID || "opencode-default");
+      const ans = callVestigeHook(
+        "PreToolUse",
+        {{ session_id: sid, tool_name: event?.tool || "", tool_input: event?.input || {{}}, cwd }},
+        cwd
+      );
+      const reason = denyReason(ans);
+      if (reason) throw new Error(reason);
+    }});
+
+    await ctx.tool.hook("execute.after", (event) => {{
+      const sid = String(event?.sessionID || "opencode-default");
+      const failed = event?.status === "error";
+      callVestigeHook(
+        failed ? "PostToolUseFailure" : "PostToolUse",
+        {{
+          session_id: sid,
+          tool_name: event?.tool || "",
+          tool_input: event?.input || {{}},
+          tool_response: {{
+            exit_code: failed ? 1 : 0,
+            stdout: failed ? String(event?.error?.message || "") : resultStdout(event?.result),
+          }},
+          cwd,
+        }},
+        cwd
+      );
+    }});
+
+    const controller = new AbortController();
+    void (async () => {{
+      try {{
+        for await (const event of ctx.event.subscribe({{
+          types: ["session.created", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.deleted"],
+          signal: controller.signal,
+        }})) {{
+          try {{
+            dispatchLifecycle(life, event, cwd);
+          }} catch {{}}
+        }}
+      }} catch {{}}
+    }})();
+    return () => controller.abort();
+  }},
+}};
+
 export const VestigePlugin = async ({{ directory, worktree }}) => {{
   const cwd = worktree || directory || process.cwd();
   const seen = new Set();
@@ -1475,40 +1668,42 @@ export const VestigePlugin = async ({{ directory, worktree }}) => {{
       const ev = seen.has(sid) ? "UserPromptSubmit" : "SessionStart";
       seen.add(sid);
       const ans = callVestigeHook(ev, {{ session_id: sid, cwd }}, cwd);
-      const ctx = ans?.hookSpecificOutput?.additionalContext || ans?.additionalContext;
-      if (typeof ctx === "string" && ctx.trim() && Array.isArray(output?.system)) {{
-        output.system.push(ctx);
+      const addl = additionalContext(ans);
+      if (addl && Array.isArray(output?.system)) {{
+        output.system.push(addl);
       }}
     }},
     "tool.execute.before": async (input, output) => {{
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
-      const ans = callVestigeHook("PreToolUse", {{
-        session_id: sid,
-        tool_name: input?.tool || "",
-        tool_input: output?.args || {{}},
-        cwd,
-      }}, cwd);
-      const decision = ans?.hookSpecificOutput?.permissionDecision || ans?.permissionDecision || ans?.decision;
-      if (ans?.deny || decision === "deny" || decision === "block") {{
-        throw new Error(ans?.hookSpecificOutput?.permissionDecisionReason || ans?.reason || "Vestige blocked tool execution.");
-      }}
+      const ans = callVestigeHook(
+        "PreToolUse",
+        {{ session_id: sid, tool_name: input?.tool || "", tool_input: output?.args || {{}}, cwd }},
+        cwd
+      );
+      const reason = denyReason(ans);
+      if (reason) throw new Error(reason);
     }},
     "tool.execute.after": async (input, output) => {{
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
-      callVestigeHook("PostToolUse", {{
-        session_id: sid,
-        tool_name: input?.tool || "",
-        tool_input: input?.args || {{}},
-        tool_response: {{ exit_code: output?.metadata?.error ? 1 : 0, stdout: String(output?.output || "") }},
-        cwd,
-      }}, cwd);
+      const failed = output?.metadata?.error;
+      callVestigeHook(
+        failed ? "PostToolUseFailure" : "PostToolUse",
+        {{
+          session_id: sid,
+          tool_name: input?.tool || "",
+          tool_input: input?.args || {{}},
+          tool_response: {{ exit_code: failed ? 1 : 0, stdout: String(output?.output || "") }},
+          cwd,
+        }},
+        cwd
+      );
     }},
     "experimental.session.compacting": async (input, output) => {{
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
       const ans = callVestigeHook("PreCompact", {{ session_id: sid, cwd }}, cwd);
-      const ctx = ans?.hookSpecificOutput?.additionalContext || ans?.additionalContext;
-      if (typeof ctx === "string" && ctx.trim() && Array.isArray(output?.context)) {{
-        output.context.push(ctx);
+      const addl = additionalContext(ans);
+      if (addl && Array.isArray(output?.context)) {{
+        output.context.push(addl);
       }}
     }},
   }};

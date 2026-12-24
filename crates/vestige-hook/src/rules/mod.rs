@@ -1218,6 +1218,7 @@ fn is_vestige_control_tool(tool_name: &str) -> bool {
     let tail = trimmed
         .strip_prefix("vestige:")
         .or_else(|| trimmed.strip_prefix("vestige."))
+        .or_else(|| trimmed.strip_prefix("vestige_"))
         .unwrap_or(&trimmed);
     matches!(
         tail,
@@ -1244,9 +1245,14 @@ fn is_cli_help_inspection(tool_name: &str, command: Option<&str>) -> bool {
 
 fn normalize_tool_token(raw: &str) -> String {
     let s = raw.trim().to_ascii_lowercase().replace('-', "_");
-    s.strip_prefix("mcp__")
+    let stripped = s
+        .strip_prefix("mcp__")
         .and_then(|rest| rest.split_once("__").map(|(_, tail)| tail.to_string()))
-        .unwrap_or(s)
+        .unwrap_or(s);
+    stripped
+        .strip_prefix("vestige_")
+        .map(str::to_string)
+        .unwrap_or(stripped)
 }
 
 fn canonical_tool_family(raw: &str) -> &'static str {
