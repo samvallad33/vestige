@@ -1316,6 +1316,71 @@ fn split_shell_segments_with_ops_depth(cmd: &str, depth: u8) -> Vec<(String, Opt
                     }
                 }
             }
+            if bin == "xargs" && toks.len() >= 2 {
+                let target = extract_xargs_target(toks.get(1..).unwrap_or(&[]));
+                if !target.is_empty() {
+                    let inner = target.join(" ");
+                    for sub in split_shell_segments_with_ops_depth(&inner, depth + 1) {
+                        push_sub(&mut expanded, &mut limit_exceeded, sub);
+                    }
+                }
+            }
+            if bin == "find" && toks.len() >= 3 {
+                let mut f_idx = 1usize;
+                while let Some(tok_i) = toks.get(f_idx) {
+                    if matches!(tok_i.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                        let mut exec_toks: Vec<&str> = Vec::new();
+                        let mut e_idx = f_idx + 1;
+                        while let Some(et) = toks.get(e_idx) {
+                            if matches!(et.as_str(), ";" | "\\;" | "+") {
+                                break;
+                            }
+                            exec_toks.push(et.as_str());
+                            e_idx += 1;
+                        }
+                        if let Some(first_exec) = exec_toks.first() {
+                            let e_bin = base_exe_name(first_exec);
+                            let mut unwrapped_script = false;
+                            if is_shell_bin(&e_bin) {
+                                for s_idx in 1..exec_toks.len() {
+                                    let fl = exec_toks[s_idx].to_ascii_lowercase();
+                                    if s_idx + 1 < exec_toks.len()
+                                        && matches!(
+                                            fl.as_str(),
+                                            "-c" | "/c"
+                                                | "/k"
+                                                | "/r"
+                                                | "-command"
+                                                | "-lc"
+                                                | "-ic"
+                                                | "-xc"
+                                                | "-ec"
+                                        )
+                                    {
+                                        for sub in split_shell_segments_with_ops_depth(
+                                            exec_toks[s_idx + 1],
+                                            depth + 1,
+                                        ) {
+                                            push_sub(&mut expanded, &mut limit_exceeded, sub);
+                                        }
+                                        unwrapped_script = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !unwrapped_script {
+                                let inner = exec_toks.join(" ");
+                                for sub in split_shell_segments_with_ops_depth(&inner, depth + 1) {
+                                    push_sub(&mut expanded, &mut limit_exceeded, sub);
+                                }
+                            }
+                        }
+                        f_idx = e_idx + 1;
+                        continue;
+                    }
+                    f_idx += 1;
+                }
+            }
         }
         if limit_exceeded {
             break;
@@ -1376,6 +1441,26 @@ fn tokenize_shell_segment_for_dialect(seg: &str, is_ps: bool) -> Vec<String> {
             cur.push_str(&decoded);
             i = next_i;
             continue;
+        }
+        if !in_single && !in_double && c == '$' {
+            let ifs_len = if chars.get(i + 1..i + 6) == Some(&['{', 'I', 'F', 'S', '}']) {
+                Some(6)
+            } else if chars.get(i + 1..i + 4) == Some(&['I', 'F', 'S'])
+                && chars
+                    .get(i + 4)
+                    .is_none_or(|nx| !(nx.is_ascii_alphanumeric() || *nx == '_'))
+            {
+                Some(4)
+            } else {
+                None
+            };
+            if let Some(skip) = ifs_len {
+                if !cur.is_empty() {
+                    toks.push(std::mem::take(&mut cur));
+                }
+                i += skip;
+                continue;
+            }
         }
         if c == '\'' && !in_double {
             in_single = !in_single;
@@ -1446,6 +1531,44 @@ fn is_protected_git_branch(branch_raw: &str) -> bool {
     matches!(b, "main" | "master" | "production")
 }
 
+fn is_dangerous_git_config_kv(key_raw: &str, val_raw: &str) -> Option<&'static str> {
+    let key = key_raw.trim().to_ascii_lowercase();
+    let val = val_raw.trim().trim_matches(['"', '\'']).trim();
+    if matches!(
+        key.as_str(),
+        "core.hookspath"
+            | "core.fsmonitor"
+            | "core.sshcommand"
+            | "core.askpass"
+            | "diff.external"
+            | "credential.helper"
+            | "core.editor"
+            | "sequence.editor"
+            | "merge.tool"
+            | "diff.tool"
+    ) || key.starts_with("filter.")
+        || key.starts_with("fsmonitor.")
+        || key.starts_with("difftool.")
+        || key.starts_with("mergetool.")
+    {
+        return Some(
+            "Git config/argument injection blocked (OP-004): overriding hook, fsmonitor, filter, editor, or external command config keys is forbidden.",
+        );
+    }
+    if key == "core.pager" && !matches!(val.to_ascii_lowercase().as_str(), "" | "cat" | "less" | "more")
+    {
+        return Some(
+            "Git config/argument injection blocked (OP-004): `core.pager` only allows empty, `cat`, `less`, or `more`.",
+        );
+    }
+    if key.starts_with("alias.") && val.starts_with('!') {
+        return Some(
+            "Git shell alias execution blocked (OP-004): `alias.*=!...` runs arbitrary shell commands.",
+        );
+    }
+    None
+}
+
 /// AST-scoped Git hygiene (`Gate 5`, `FP-31`):
 /// - Positional `git push <remote> <refspec>` so `git push prod feat/fix` is ALLOWED!
 /// - Preserves exact flag case (`git branch -d` allowed, `git restore -W Cargo.lock` allowed,
@@ -1494,21 +1617,20 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
 
         let mut g = 0usize;
         while let Some(flag_tok) = seg.args.get(g).filter(|t| t.starts_with('-')) {
-            if flag_tok == "-c"
-                && let Some(cfg_kv) = seg.args.get(g + 1)
-                && cfg_kv.to_ascii_lowercase().starts_with("core.hookspath")
-            {
-                return Some(
-                    "Git hook bypass blocked (OP-004): overriding `core.hooksPath` via `git -c` is forbidden.".into(),
-                );
-            }
-            if let Some(cfg_kv) = flag_tok.strip_prefix("-c")
-                && !cfg_kv.is_empty()
-                && cfg_kv.to_ascii_lowercase().starts_with("core.hookspath")
-            {
-                return Some(
-                    "Git hook bypass blocked (OP-004): overriding `core.hooksPath` via `git -c` is forbidden.".into(),
-                );
+            let cfg_kv_opt = if flag_tok == "-c" {
+                seg.args.get(g + 1).map(String::as_str)
+            } else if let Some(cfg_kv) = flag_tok.strip_prefix("-c").filter(|s| !s.is_empty()) {
+                Some(cfg_kv)
+            } else if flag_tok == "--config-env" {
+                seg.args.get(g + 1).map(String::as_str)
+            } else {
+                flag_tok.strip_prefix("--config-env=")
+            };
+            if let Some(cfg_kv) = cfg_kv_opt {
+                let (k, v) = cfg_kv.split_once('=').unwrap_or((cfg_kv, ""));
+                if let Some(reason) = is_dangerous_git_config_kv(k, v) {
+                    return Some(reason.into());
+                }
             }
             let takes_two = flag_tok == "-C"
                 || matches!(
@@ -1527,7 +1649,7 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
         };
         let raw_rest = seg.args.get(g + 1..).unwrap_or(&[]);
 
-        // `git config` tamper check on `core.hooksPath` (allowing read-only lookups).
+        // `git config` tamper check on `core.hooksPath` and arbitrary command-exec keys (allowing read-only lookups).
         if sub == "config" {
             let non_flags: Vec<&str> = raw_rest
                 .iter()
@@ -1545,13 +1667,10 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
                 && non_flags.len() <= 1);
             if !is_readonly_cfg
                 && non_flags.len() >= 2
-                && non_flags
-                    .first()
-                    .is_some_and(|k| k.eq_ignore_ascii_case("core.hookspath"))
+                && let (Some(k), Some(v)) = (non_flags.first(), non_flags.get(1))
+                && let Some(reason) = is_dangerous_git_config_kv(k, v)
             {
-                return Some(
-                    "Git hook tamper blocked (OP-004): modifying `core.hooksPath` via `git config` is forbidden.".into(),
-                );
+                return Some(reason.into());
             }
             continue;
         }
@@ -5124,6 +5243,396 @@ fn check_remote_pipe_exec_ast(segs: &[ParsedSeg]) -> bool {
     false
 }
 
+fn seg_is_decode_stage(seg: &ParsedSeg) -> bool {
+    match seg.exe.as_str() {
+        "base64" | "base32" => seg.args.iter().any(|a| {
+            matches!(a.as_str(), "-d" | "-D" | "--decode")
+                || a.strip_prefix('-')
+                    .filter(|s| !s.starts_with('-') && !s.is_empty())
+                    .is_some_and(|s| s.contains('d') || s.contains('D'))
+        }),
+        "xxd" => seg.args.iter().any(|a| {
+            matches!(a.as_str(), "-r" | "--revert")
+                || a.strip_prefix('-')
+                    .filter(|s| !s.starts_with('-') && !s.is_empty())
+                    .is_some_and(|s| s.contains('r'))
+        }),
+        "openssl" => {
+            seg.args.iter().any(|a| a == "enc")
+                && seg.args.iter().any(|a| matches!(a.as_str(), "-d" | "-decode"))
+        }
+        _ => false,
+    }
+}
+
+fn check_encoded_pipe_exec_ast(segs: &[ParsedSeg]) -> bool {
+    let mut pipe_had_decode = false;
+    for seg in segs {
+        if pipe_had_decode && seg_is_stdin_code_interpreter(seg) {
+            return true;
+        }
+        if seg.next_op == Some(SepOp::Pipe) {
+            pipe_had_decode |= seg_is_decode_stage(seg);
+        } else {
+            pipe_had_decode = false;
+        }
+    }
+    false
+}
+
+fn resolve_static_echo_cmdsub(seg: &str) -> Option<String> {
+    let chars: Vec<char> = seg.chars().collect();
+    let (mut out, mut in_single, mut in_double, mut changed, mut i) =
+        (String::with_capacity(seg.len()), false, false, false, 0usize);
+    while let Some(&c) = chars.get(i) {
+        if c == '\\'
+            && !in_single
+            && let Some(&nx) = chars.get(i + 1)
+        {
+            out.push(c);
+            out.push(nx);
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            let is_dollar = c == '$' && chars.get(i + 1) == Some(&'(');
+            let is_bt = c == '`';
+            if is_dollar || is_bt {
+                let start = if is_dollar { i + 2 } else { i + 1 };
+                let close_ch = if is_dollar { ')' } else { '`' };
+                if let Some(rel_end) = chars[start..].iter().position(|&ch| ch == close_ch) {
+                    let inner: String = chars[start..start + rel_end].iter().collect();
+                    let inner_t = inner.trim();
+                    if let Some(payload) = inner_t
+                        .strip_prefix("echo ")
+                        .or_else(|| inner_t.strip_prefix("echo\t"))
+                        .map(str::trim)
+                        .filter(|p| {
+                            !p.is_empty()
+                                && !p.chars().any(|ch| {
+                                    matches!(
+                                        ch,
+                                        ';' | '|'
+                                            | '&'
+                                            | '<'
+                                            | '>'
+                                            | '('
+                                            | ')'
+                                            | '$'
+                                            | '`'
+                                            | '\''
+                                            | '"'
+                                            | '\n'
+                                            | '\r'
+                                    )
+                                })
+                        })
+                    {
+                        out.push_str(payload);
+                        changed = true;
+                        i = start + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+fn expand_cmd_var_indirection(segs: &[ParsedSeg], is_ps: bool) -> Vec<ParsedSeg> {
+    let mut bindings: HashMap<String, Option<String>> = HashMap::new();
+    for seg in segs {
+        let trimmed = seg.raw.trim();
+        let posix_body = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("local "))
+            .unwrap_or(trimmed);
+        let Some((lhs, rhs)) = posix_body.split_once('=') else {
+            continue;
+        };
+        let name = lhs.trim().trim_start_matches('$').to_ascii_lowercase();
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || matches!(
+                name.as_str(),
+                "home" | "userprofile" | "root" | "pwd" | "path" | "shell" | "tmpdir" | "temp" | "tmp"
+            )
+        {
+            continue;
+        }
+        let val = rhs.trim();
+        let unquoted = val
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| val.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            .unwrap_or(val);
+        let safe = !unquoted.is_empty()
+            && !unquoted
+                .chars()
+                .any(|c| matches!(c, '$' | '`' | '\n' | '\r'));
+        match bindings.get_mut(&name) {
+            None => {
+                bindings.insert(name, safe.then(|| unquoted.to_string()));
+            }
+            Some(Some(prev)) if safe && prev == unquoted => {}
+            Some(slot) => *slot = None,
+        }
+    }
+    let mut extra = Vec::new();
+    for seg in segs {
+        let toks = strip_shell_wrappers(&seg.raw_toks);
+        let Some(head) = toks.first() else {
+            continue;
+        };
+        let var_name = head
+            .strip_prefix("${")
+            .and_then(|s| s.strip_suffix('}'))
+            .or_else(|| head.strip_prefix('$'))
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            .map(str::to_ascii_lowercase);
+        if let Some(vn) = var_name
+            && let Some(Some(val)) = bindings.get(&vn)
+        {
+            let tail = toks.get(1..).unwrap_or(&[]).join(" ");
+            let expanded = if tail.is_empty() {
+                val.clone()
+            } else {
+                format!("{val} {tail}")
+            };
+            extra.extend(parse_shell_commands_for_dialect(&expanded, is_ps));
+        }
+    }
+    extra
+}
+
+fn extract_xargs_target(args: &[String]) -> &[String] {
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--" {
+            idx += 1;
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        let takes_val = matches!(
+            arg.as_str(),
+            "-n" | "-L"
+                | "-P"
+                | "-I"
+                | "-J"
+                | "-E"
+                | "-e"
+                | "-d"
+                | "-a"
+                | "-s"
+                | "--max-args"
+                | "--max-lines"
+                | "--max-procs"
+                | "--replace"
+                | "--eof"
+                | "--delimiter"
+                | "--arg-file"
+                | "--max-chars"
+        );
+        idx += if takes_val { 2 } else { 1 };
+    }
+    args.get(idx..).unwrap_or(&[])
+}
+
+fn sed_script_uses_exec(script: &str) -> Option<&'static str> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0usize;
+    let skip_delimited = |chars: &[char], start: usize, delim: char| -> Option<usize> {
+        let mut k = start;
+        while let Some(&ch) = chars.get(k) {
+            if ch == '\\' {
+                k += 2;
+                continue;
+            }
+            if ch == delim {
+                return Some(k + 1);
+            }
+            k += 1;
+        }
+        None
+    };
+    while i < chars.len() {
+        while chars
+            .get(i)
+            .is_some_and(|c| c.is_whitespace() || matches!(*c, ';' | '{' | '}' | ':' | '!'))
+        {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip sed address specifiers (digits, $, ,, +, ~, !, whitespace, /regex/, \cregexc).
+        loop {
+            while chars
+                .get(i)
+                .is_some_and(|c| c.is_whitespace() || matches!(*c, '0'..='9' | '$' | ',' | '+' | '~' | '!'))
+            {
+                i += 1;
+            }
+            if chars.get(i) == Some(&'/') {
+                i = skip_delimited(&chars, i + 1, '/').unwrap_or(chars.len());
+                continue;
+            }
+            if chars.get(i) == Some(&'\\')
+                && let Some(&delim) = chars.get(i + 1)
+            {
+                i = skip_delimited(&chars, i + 2, delim).unwrap_or(chars.len());
+                continue;
+            }
+            break;
+        }
+        let Some(&cmd) = chars.get(i) else {
+            break;
+        };
+        if cmd == 'e' {
+            return Some(
+                "GNU sed `e` command arbitrary shell execution is blocked fail-closed (OP-002).",
+            );
+        }
+        if cmd == 's' {
+            if let Some(&delim) = chars.get(i + 1)
+                && !delim.is_whitespace()
+                && !delim.is_ascii_alphanumeric()
+            {
+                let after_pat = skip_delimited(&chars, i + 2, delim).unwrap_or(chars.len());
+                let after_rep = skip_delimited(&chars, after_pat, delim).unwrap_or(chars.len());
+                let mut f = after_rep;
+                while let Some(&fc) = chars.get(f) {
+                    if !fc.is_ascii_alphanumeric() {
+                        break;
+                    }
+                    if fc == 'e' {
+                        return Some(
+                            "GNU sed `s///e` arbitrary shell execution is blocked fail-closed (OP-002).",
+                        );
+                    }
+                    f += 1;
+                }
+                i = f;
+                continue;
+            }
+        }
+        if cmd == 'y'
+            && let Some(&delim) = chars.get(i + 1)
+            && !delim.is_whitespace()
+            && !delim.is_ascii_alphanumeric()
+        {
+            let after_src = skip_delimited(&chars, i + 2, delim).unwrap_or(chars.len());
+            i = skip_delimited(&chars, after_src, delim).unwrap_or(chars.len());
+            continue;
+        }
+        if matches!(cmd, 'a' | 'i' | 'c' | 'b' | 't' | 'T' | 'r' | 'R' | 'w' | 'W') {
+            while i < chars.len() && !matches!(chars[i], '\n' | ';') {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn check_sed_exec_flag(segs: &[ParsedSeg]) -> Option<String> {
+    for seg in segs {
+        if !matches!(seg.exe.as_str(), "sed" | "gsed") {
+            continue;
+        }
+        let mut scripts: Vec<&str> = Vec::new();
+        let mut has_script_or_file = false;
+        let mut positionals: Vec<&str> = Vec::new();
+        let mut after_dd = false;
+        let mut idx = 0usize;
+        while let Some(arg) = seg.args.get(idx).map(String::as_str) {
+            if after_dd {
+                positionals.push(arg);
+                idx += 1;
+                continue;
+            }
+            if arg == "--" {
+                after_dd = true;
+                idx += 1;
+                continue;
+            }
+            if arg == "-e" || arg == "--expression" {
+                has_script_or_file = true;
+                if let Some(s) = seg.args.get(idx + 1) {
+                    scripts.push(s.as_str());
+                }
+                idx += 2;
+                continue;
+            }
+            if let Some(s) = arg.strip_prefix("--expression=") {
+                has_script_or_file = true;
+                scripts.push(s);
+                idx += 1;
+                continue;
+            }
+            if let Some(s) = arg.strip_prefix("-e").filter(|r| !r.is_empty()) {
+                has_script_or_file = true;
+                scripts.push(s);
+                idx += 1;
+                continue;
+            }
+            if arg == "-f" || arg == "--file" {
+                has_script_or_file = true;
+                idx += 2;
+                continue;
+            }
+            if arg.starts_with("--file=") || (arg.starts_with("-f") && arg.len() > 2) {
+                has_script_or_file = true;
+                idx += 1;
+                continue;
+            }
+            if matches!(arg, "-i" | "--in-place" | "-l" | "--line-length") {
+                idx += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                idx += 1;
+                continue;
+            }
+            positionals.push(arg);
+            idx += 1;
+        }
+        if !has_script_or_file && let Some(&first_pos) = positionals.first() {
+            scripts.push(first_pos);
+        }
+        for s in scripts {
+            if let Some(reason) = sed_script_uses_exec(s) {
+                return Some(reason.into());
+            }
+        }
+    }
+    None
+}
+
 fn extract_input_redirection_targets(raw_seg: &str) -> Vec<String> {
     let chars: Vec<char> = raw_seg.chars().collect();
     let mut targets = Vec::new();
@@ -5694,6 +6203,20 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 
         let mut segs = parse_shell_commands_for_dialect(&effective_shell, is_ps);
 
+        let mut static_cmdsub_segs = Vec::new();
+        for s in &segs {
+            if let Some(resolved) = resolve_static_echo_cmdsub(&s.raw)
+                && resolved != s.raw
+            {
+                static_cmdsub_segs.extend(parse_shell_commands_for_dialect(&resolved, is_ps));
+            }
+        }
+        for rs in static_cmdsub_segs {
+            if !segs.iter().any(|existing| existing.raw == rs.raw) {
+                segs.push(rs);
+            }
+        }
+
         // If a shell interpreter (`sh`, `bash`, `zsh`, `dash`) receives a heredoc on stdin
         // (with or without whitespace before `<<EOF`), parse the heredoc body as shell commands.
         let feeds_shell_stdin = segs.iter().any(|s| {
@@ -5722,6 +6245,11 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         // Collect single-assigned literal variable bindings from the raw parsed shell AST
         // BEFORE e-graph canonicalization appends POSIX-unescaped duplicates.
         let var_bindings = collect_safe_literal_var_bindings(&segs);
+        for extra_seg in expand_cmd_var_indirection(&segs, is_ps) {
+            if !segs.iter().any(|existing| existing.raw == extra_seg.raw) {
+                segs.push(extra_seg);
+            }
+        }
 
         // Unwrap variable-renamed & ANSI-C escaped e-graph segments (`export X=git; $X ...`, `$'\x2e\x65\x6e\x76'`)
         // directly from token lists so quoted regex/argument tokens containing `|` or `;` are NEVER re-split!
@@ -5740,12 +6268,19 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             let raw = canon_toks.join(" ");
             if !segs.iter().any(|existing| existing.raw == raw) {
                 segs.push(ParsedSeg {
-                    raw,
+                    raw: raw.clone(),
                     raw_toks: canon_toks.clone(),
                     exe: base_exe_name(head),
                     args: stripped.get(1..).unwrap_or(&[]).to_vec(),
                     next_op: None,
                 });
+            }
+            if head.contains(char::is_whitespace) {
+                for ws_seg in parse_shell_commands_for_dialect(&raw, is_ps) {
+                    if !segs.iter().any(|existing| existing.raw == ws_seg.raw) {
+                        segs.push(ws_seg);
+                    }
+                }
             }
         }
 
@@ -5765,6 +6300,49 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 );
             }
             let exe = seg.exe.as_str();
+            if let Some(head_tok) = strip_shell_wrappers(&seg.raw_toks).first()
+                && (head_tok.contains("$(") || head_tok.contains('`'))
+                && resolve_static_echo_cmdsub(&seg.raw).is_none()
+            {
+                return deny_verdict(
+                    started,
+                    "OP-002",
+                    "Dynamic command substitution in executable position is blocked fail-closed.",
+                );
+            }
+            if exe.starts_with('!') && exe.len() > 1 {
+                return deny_verdict(
+                    started,
+                    "OP-002",
+                    "Shell history expansion (`!1`/`!!`) executes opaque prior commands and is blocked fail-closed.",
+                );
+            }
+            if exe == "xargs" {
+                let target = extract_xargs_target(&seg.args);
+                if let Some(t_head) = target.first() {
+                    let t_exe = base_exe_name(t_head);
+                    let invokes_interp = matches!(
+                        t_exe.as_str(),
+                        "sh" | "bash" | "zsh" | "dash" | "ksh" | "pwsh" | "powershell" | "cmd" | "eval"
+                    ) || (matches!(
+                        t_exe.as_str(),
+                        "python" | "python3" | "py" | "perl" | "ruby" | "node"
+                    ) && target
+                        .get(1..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|a| matches!(a.as_str(), "-c" | "-e" | "--eval")));
+                    if invokes_interp {
+                        return deny_verdict(
+                            started,
+                            "OP-002",
+                            format!(
+                                "`xargs` invoking shell or script interpreter `{t_exe}` is blocked fail-closed."
+                            ),
+                        );
+                    }
+                }
+            }
             if matches!(exe, "rg" | "ripgrep")
                 && seg
                     .args
@@ -5814,6 +6392,14 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 started,
                 "OP-002",
                 "Piping remote network output directly into a shell/interpreter is blocked.",
+            );
+        }
+
+        if check_encoded_pipe_exec_ast(&segs) {
+            return deny_verdict(
+                started,
+                "OP-002",
+                "Piping decoded/decompressed payload directly into a shell/interpreter is blocked.",
             );
         }
 
@@ -5872,6 +6458,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         }
 
         for (rule, hit) in [
+            ("OP-002", check_sed_exec_flag(&segs)),
             ("OP-004", check_git_hygiene(&segs)),
             ("OP-005", check_vestige_cli_tamper(&segs)),
             ("OP-CLOUD-INFRA", check_cloud_infra_destruction(&segs)),
