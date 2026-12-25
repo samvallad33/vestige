@@ -1693,7 +1693,7 @@ pub fn verify_subagent_tool_ext(
         child_agent
     };
     passport
-        .verify_in_cwd(&secret, &ctx, cwd, extra_paths)
+        .verify_with_revocation(storage.data_dir(), &secret, &ctx, cwd, extra_paths)
         .map_err(|code| {
             let mut itc = [0u8; 32];
             let _ = vestige_telemetry::copy_truncated_utf8(agent_label.as_bytes(), &mut itc);

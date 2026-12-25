@@ -1114,7 +1114,7 @@ impl McpServer {
             return Some(JsonRpcResponse::error(request.id, error));
         }
 
-        if era == Era::LegacyHandshake
+        if matches!(era, Era::LegacyHandshake | Era::LegacyDeclared)
             && !self.initialized.load(Ordering::Acquire)
             && !matches!(
                 request.method.as_str(),

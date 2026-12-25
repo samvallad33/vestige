@@ -4682,9 +4682,14 @@ fn run_init(
                 println!("removed: {item}");
             }
         } else {
-            for line in
-                vestige_mcp::commit_receipt::install_git_hooks(&repo, &env::current_exe()?, force)
-                    .map_err(|e| anyhow::anyhow!(e))?
+            let install_dd = cli_data_dir()?;
+            for line in vestige_mcp::commit_receipt::install_git_hooks_for_data_dir(
+                &repo,
+                &env::current_exe()?,
+                Some(&install_dd),
+                force,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?
             {
                 println!("{line}");
             }
@@ -6795,11 +6800,6 @@ fn run_gate_check(
 fn run_gate_verify(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
     let verify_root = data_dir
         .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| {
-            std::env::var_os("VESTIGE_DATA_DIR")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        })
         .unwrap_or_else(vestige_mcp::native_gate::operator_home_dir);
     let (count, breaks) = vestige_mcp::native_gate::verify_receipts_chain(&verify_root);
     if breaks.is_empty() {
@@ -6888,6 +6888,17 @@ fn resolve_vestige_hook_binary() -> PathBuf {
         let sibling = dir.join(bin_name);
         if sibling.is_file() {
             return sibling;
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() || dir == Path::new(".") {
+                continue;
+            }
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return cand;
+            }
         }
     }
     PathBuf::from(bin_name)
