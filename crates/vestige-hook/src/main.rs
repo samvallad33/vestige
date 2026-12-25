@@ -2799,7 +2799,79 @@ fn eval_with_permit_and_receipt(
             )
         })
         .flatten();
+    if write_receipt && receipt.is_none() && !verdict.deny && !is_fail_closed_exempt_read(req) {
+        verdict = EvalVerdict {
+            deny: true,
+            rule_id: Some("OP-RECEIPT-FAIL".into()),
+            owasp_asi: Some("ASI09".into()),
+            reason: "Operator receipt could not be written; mutating call blocked fail-closed."
+                .into(),
+            latency_us: verdict.latency_us,
+        };
+    }
     (verdict, receipt)
+}
+
+fn is_vestige_readonly_mcp_tool(tool: &str) -> bool {
+    matches!(
+        tool.trim().to_ascii_lowercase().as_str(),
+        "recall"
+            | "causal_walk"
+            | "mcp__vestige__recall"
+            | "mcp__vestige__causal_walk"
+            | "mcp__vestige_vestige__recall"
+            | "mcp__vestige_vestige__causal_walk"
+            | "mcp__vestige-mcp__recall"
+            | "mcp__vestige-mcp__causal_walk"
+    )
+}
+
+fn is_exact_native_read_tool(tool: &str) -> bool {
+    let raw = tool.trim().to_ascii_lowercase();
+    if raw.starts_with("mcp__") {
+        return false;
+    }
+    matches!(
+        raw.as_str(),
+        "read"
+            | "read_file"
+            | "read_files"
+            | "read_many_files"
+            | "view"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "cat"
+            | "grep"
+            | "grep_search"
+            | "ripgrep"
+            | "search"
+            | "search_files"
+            | "find_in_files"
+            | "glob"
+            | "find_by_name"
+            | "list_dir"
+            | "list_files"
+            | "list_code_definition_names"
+            | "ls"
+    )
+}
+
+fn is_fail_closed_exempt_read(req: &EvalReq) -> bool {
+    let raw_tool = req.tool_name.trim();
+    if raw_tool.is_empty() {
+        return false;
+    }
+    if is_exact_native_read_tool(raw_tool) || is_vestige_readonly_mcp_tool(raw_tool) {
+        return true;
+    }
+    if raw_tool.to_ascii_lowercase().starts_with("mcp__") {
+        return false;
+    }
+    is_shell_tool(raw_tool)
+        && req.command.as_deref().is_some_and(|c| {
+            !c.trim().is_empty() && is_strictly_readonly_shell_in_cwd(c, req.cwd.as_deref())
+        })
 }
 
 fn strip_mcp_prefix(tool: &str) -> &str {
@@ -5520,35 +5592,124 @@ fn emit_pre_tool_telemetry(
     emit_telemetry_udp_nonblocking(data_dir, &frame);
 }
 
-fn exchange_rpc<R: Read, W: Write>(
+#[derive(Debug, Clone)]
+enum DaemonRpcResult {
+    Ok(Value),
+    ErrorReply(String),
+    Unreachable(String),
+    Timeout(String),
+    BadReply(String),
+}
+
+#[derive(Debug, Clone)]
+enum ReflexPreToolVerdict {
+    Allow { context: Option<String> },
+    Deny { reason: String },
+    CouldNotCheck { reason: String, is_timeout: bool },
+}
+
+fn is_io_timeout(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn exchange_rpc_detailed<R: Read, W: Write>(
     reader: &mut BufReader<R>,
     writer: &mut W,
     token: &str,
     control_token: Option<&str>,
     expected_welcome: &str,
     call: &Value,
-) -> Option<Value> {
+) -> DaemonRpcResult {
     let hello = control_token.filter(|s| !s.is_empty()).map_or_else(
         || format!("vestige-attach/1 {token} hook\n"),
         |ct| format!("vestige-attach/1 {token} control {ct}\n"),
     );
-    writer.write_all(hello.as_bytes()).ok()?;
-    writer.flush().ok()?;
+    if let Err(err) = writer
+        .write_all(hello.as_bytes())
+        .and_then(|()| writer.flush())
+    {
+        return if is_io_timeout(&err) {
+            DaemonRpcResult::Timeout(format!("handshake write timed out: {err}"))
+        } else {
+            DaemonRpcResult::Unreachable(format!("handshake write failed: {err}"))
+        };
+    }
     let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
+    match reader.read_line(&mut line) {
+        Ok(0) => return DaemonRpcResult::Unreachable("daemon closed during handshake".into()),
+        Ok(_) => {}
+        Err(err) => {
+            return if is_io_timeout(&err) {
+                DaemonRpcResult::Timeout(format!("handshake read timed out: {err}"))
+            } else {
+                DaemonRpcResult::Unreachable(format!("handshake read failed: {err}"))
+            };
+        }
+    }
     if line.trim_end() != expected_welcome {
-        return None;
+        return DaemonRpcResult::BadReply(format!(
+            "unexpected daemon welcome `{}`",
+            line.trim_end()
+        ));
     }
-    writer.write_all(format!("{call}\n").as_bytes()).ok()?;
-    writer.flush().ok()?;
+    if let Err(err) = writer
+        .write_all(format!("{call}\n").as_bytes())
+        .and_then(|()| writer.flush())
+    {
+        return if is_io_timeout(&err) {
+            DaemonRpcResult::Timeout(format!("request write timed out: {err}"))
+        } else {
+            DaemonRpcResult::Unreachable(format!("request write failed: {err}"))
+        };
+    }
     line.clear();
-    reader.read_line(&mut line).ok()?;
-    let resp: Value = serde_json::from_str(line.trim()).ok()?;
-    let res = resp.get("result")?;
-    if let Some(sc) = res.get("structuredContent") {
-        return Some(sc.clone());
+    match reader.read_line(&mut line) {
+        Ok(0) => return DaemonRpcResult::Unreachable("daemon closed before replying".into()),
+        Ok(_) => {}
+        Err(err) => {
+            return if is_io_timeout(&err) {
+                DaemonRpcResult::Timeout(format!("reply read timed out: {err}"))
+            } else {
+                DaemonRpcResult::Unreachable(format!("reply read failed: {err}"))
+            };
+        }
     }
-    serde_json::from_str(res.pointer("/content/0/text")?.as_str()?).ok()
+    let resp: Value = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
+        Err(err) => return DaemonRpcResult::BadReply(format!("invalid JSON-RPC reply: {err}")),
+    };
+    if let Some(err_obj) = resp.get("error") {
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| err_obj.to_string());
+        return DaemonRpcResult::ErrorReply(msg);
+    }
+    let Some(res) = resp.get("result") else {
+        return DaemonRpcResult::BadReply("JSON-RPC reply missing result field".into());
+    };
+    if res.get("isError").and_then(Value::as_bool) == Some(true) {
+        let msg = res
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| "daemon tool call returned isError=true".into());
+        return DaemonRpcResult::ErrorReply(msg);
+    }
+    if let Some(sc) = res.get("structuredContent") {
+        return DaemonRpcResult::Ok(sc.clone());
+    }
+    let Some(text) = res.pointer("/content/0/text").and_then(Value::as_str) else {
+        return DaemonRpcResult::BadReply("JSON-RPC result missing structuredContent/text".into());
+    };
+    match serde_json::from_str::<Value>(text) {
+        Ok(v) => DaemonRpcResult::Ok(v),
+        Err(err) => DaemonRpcResult::BadReply(format!("invalid JSON in tool text reply: {err}")),
+    }
 }
 
 fn fast_ipc_ring() -> &'static Mutex<FastIpcRing> {
@@ -5561,17 +5722,20 @@ fn next_fast_ipc_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-fn try_daemon_tool_call(
+fn try_daemon_tool_call_once(
     data_dir: &Path,
     opcode: u16,
     tool_name: &str,
     arguments: &Value,
     timeout_ms: u64,
-) -> Option<Value> {
-    let ep_raw = fs::read_to_string(data_dir.join(".serve.endpoint")).ok()?;
+) -> DaemonRpcResult {
+    let ep_raw = match fs::read_to_string(data_dir.join(".serve.endpoint")) {
+        Ok(s) => s,
+        Err(err) => return DaemonRpcResult::Unreachable(format!("endpoint unavailable: {err}")),
+    };
     let parts: Vec<&str> = ep_raw.split_whitespace().collect();
     let [addr_part, token, pid_part] = parts.as_slice() else {
-        return None;
+        return DaemonRpcResult::BadReply("malformed .serve.endpoint".into());
     };
     let control_token = fs::read_to_string(data_dir.join(".serve.control"))
         .ok()
@@ -5592,26 +5756,34 @@ fn try_daemon_tool_call(
         }
     });
 
-    // Record checksum-verified 128-byte IPC frame in bounded flight-recorder ring (no immediate pop/discard!).
+    // Record checksum-verified 128-byte IPC frame in bounded flight-recorder ring.
     let frame_tag = format!("{tool_name}:{pid_part}");
     let frame = FastIpcFrame::new(next_fast_ipc_seq(), opcode, frame_tag.as_bytes());
     let encoded = frame.encode_bytes();
-    let verified = FastIpcFrame::decode_bytes(&encoded).ok()?;
-    if let Ok(mut ring) = fast_ipc_ring().lock() {
+    if let Ok(verified) = FastIpcFrame::decode_bytes(&encoded)
+        && let Ok(mut ring) = fast_ipc_ring().lock()
+    {
         ring.push_frame(verified);
     }
 
     #[cfg(unix)]
     if *addr_part == "unix" {
         let timeout = Duration::from_millis(timeout_ms.max(50));
-        let mut stream =
-            std::os::unix::net::UnixStream::connect(data_dir.join(".serve.sock")).ok()?;
+        let stream = match std::os::unix::net::UnixStream::connect(data_dir.join(".serve.sock")) {
+            Ok(s) => s,
+            Err(err) => return DaemonRpcResult::Unreachable(format!("unix connect failed: {err}")),
+        };
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
-        let mut reader = BufReader::new(stream.try_clone().ok()?);
-        return exchange_rpc(
+        let cloned = match stream.try_clone() {
+            Ok(c) => c,
+            Err(err) => return DaemonRpcResult::Unreachable(format!("unix clone failed: {err}")),
+        };
+        let mut reader = BufReader::new(cloned);
+        let mut writer = stream;
+        return exchange_rpc_detailed(
             &mut reader,
-            &mut stream,
+            &mut writer,
             token,
             control_token.as_deref(),
             &expected_welcome,
@@ -5637,17 +5809,22 @@ fn try_daemon_tool_call(
                     .open(&pipe_path_owned)
                 {
                     Ok(mut pipe) => {
-                        let res = pipe.try_clone().ok().and_then(|cloned| {
-                            let mut reader = BufReader::new(cloned);
-                            exchange_rpc(
-                                &mut reader,
-                                &mut pipe,
-                                &token_owned,
-                                control_owned.as_deref(),
-                                &welcome_owned,
-                                &call_owned,
-                            )
-                        });
+                        let res = match pipe.try_clone() {
+                            Ok(cloned) => {
+                                let mut reader = BufReader::new(cloned);
+                                exchange_rpc_detailed(
+                                    &mut reader,
+                                    &mut pipe,
+                                    &token_owned,
+                                    control_owned.as_deref(),
+                                    &welcome_owned,
+                                    &call_owned,
+                                )
+                            }
+                            Err(err) => {
+                                DaemonRpcResult::Unreachable(format!("pipe clone failed: {err}"))
+                            }
+                        };
                         let _ = tx.send(res);
                         return;
                     }
@@ -5656,25 +5833,47 @@ fn try_daemon_tool_call(
                         attempt = attempt.saturating_add(1);
                         std::thread::sleep(Duration::from_millis(sleep_ms));
                     }
-                    Err(_) => {
-                        let _ = tx.send(None);
+                    Err(err) => {
+                        let _ = tx.send(DaemonRpcResult::Unreachable(format!(
+                            "pipe open failed: {err}"
+                        )));
                         return;
                     }
                 }
             }
-            let _ = tx.send(None);
+            let _ = tx.send(DaemonRpcResult::Timeout("pipe open timed out".into()));
         });
-        return rx.recv_timeout(budget).ok().flatten();
+        return match rx.recv_timeout(budget) {
+            Ok(res) => res,
+            Err(_) => DaemonRpcResult::Timeout(format!("pipe RPC timed out after {timeout_ms}ms")),
+        };
     }
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, addr_part.parse::<u16>().ok()?));
-    let timeout = Duration::from_millis(timeout_ms);
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let port = match addr_part.parse::<u16>() {
+        Ok(p) => p,
+        Err(err) => return DaemonRpcResult::BadReply(format!("invalid endpoint port: {err}")),
+    };
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let timeout = Duration::from_millis(timeout_ms.max(50));
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(err) => {
+            return if is_io_timeout(&err) {
+                DaemonRpcResult::Timeout(format!("tcp connect timed out: {err}"))
+            } else {
+                DaemonRpcResult::Unreachable(format!("tcp connect failed: {err}"))
+            };
+        }
+    };
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
-    exchange_rpc(
+    let cloned = match stream.try_clone() {
+        Ok(c) => c,
+        Err(err) => return DaemonRpcResult::Unreachable(format!("tcp clone failed: {err}")),
+    };
+    let mut reader = BufReader::new(cloned);
+    exchange_rpc_detailed(
         &mut reader,
         &mut stream,
         token,
@@ -5682,6 +5881,45 @@ fn try_daemon_tool_call(
         &expected_welcome,
         &call,
     )
+}
+
+fn try_daemon_tool_call_detailed(
+    data_dir: &Path,
+    opcode: u16,
+    tool_name: &str,
+    arguments: &Value,
+    timeout_ms: u64,
+    startup_retry_ms: u64,
+) -> DaemonRpcResult {
+    let retry_deadline = Instant::now() + Duration::from_millis(startup_retry_ms);
+    let mut attempt = 0u64;
+    loop {
+        let res = try_daemon_tool_call_once(data_dir, opcode, tool_name, arguments, timeout_ms);
+        match res {
+            DaemonRpcResult::Unreachable(_)
+                if startup_retry_ms > 0 && Instant::now() < retry_deadline =>
+            {
+                let sleep_ms = (35 + attempt.saturating_mul(25)).min(120);
+                attempt = attempt.saturating_add(1);
+                let remaining = retry_deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn try_daemon_tool_call(
+    data_dir: &Path,
+    opcode: u16,
+    tool_name: &str,
+    arguments: &Value,
+    timeout_ms: u64,
+) -> Option<Value> {
+    match try_daemon_tool_call_detailed(data_dir, opcode, tool_name, arguments, timeout_ms, 0) {
+        DaemonRpcResult::Ok(v) => Some(v),
+        _ => None,
+    }
 }
 
 fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option<Value> {
@@ -5692,6 +5930,161 @@ fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option
         &json!({ "action": "reflex", "params": params }),
         timeout_ms,
     )
+}
+
+fn try_daemon_reflex_detailed(
+    data_dir: &Path,
+    params: &Value,
+    timeout_ms: u64,
+    startup_retry_ms: u64,
+) -> DaemonRpcResult {
+    try_daemon_tool_call_detailed(
+        data_dir,
+        1,
+        "session",
+        &json!({ "action": "reflex", "params": params }),
+        timeout_ms,
+        startup_retry_ms,
+    )
+}
+
+fn evaluate_reflex_pretool_reply(
+    rpc: DaemonRpcResult,
+    expected_call: &str,
+    expected_session: &str,
+) -> ReflexPreToolVerdict {
+    let rfx = match rpc {
+        DaemonRpcResult::Ok(v) => v,
+        DaemonRpcResult::Timeout(msg) => {
+            return ReflexPreToolVerdict::CouldNotCheck {
+                reason: format!("Vestige reflex timed out ({msg})."),
+                is_timeout: true,
+            };
+        }
+        DaemonRpcResult::Unreachable(msg) => {
+            return ReflexPreToolVerdict::CouldNotCheck {
+                reason: format!("Vestige reflex server unreachable ({msg})."),
+                is_timeout: false,
+            };
+        }
+        DaemonRpcResult::ErrorReply(msg) => {
+            return ReflexPreToolVerdict::CouldNotCheck {
+                reason: format!("Vestige reflex server returned error ({msg})."),
+                is_timeout: false,
+            };
+        }
+        DaemonRpcResult::BadReply(msg) => {
+            return ReflexPreToolVerdict::CouldNotCheck {
+                reason: format!("Vestige reflex server returned malformed reply ({msg})."),
+                is_timeout: false,
+            };
+        }
+    };
+
+    if rfx
+        .pointer("/hookSpecificOutput/permissionDecision")
+        .and_then(Value::as_str)
+        == Some("deny")
+    {
+        let reason = rfx
+            .pointer("/hookSpecificOutput/permissionDecisionReason")
+            .and_then(Value::as_str)
+            .unwrap_or("Vestige Reflex denied this call.")
+            .to_string();
+        return ReflexPreToolVerdict::Deny { reason };
+    }
+    if rfx.get("continue").and_then(Value::as_bool) == Some(false) {
+        let reason = rfx
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("Vestige Reflex halted loop.")
+            .to_string();
+        return ReflexPreToolVerdict::Deny { reason };
+    }
+
+    let Some(verdict_obj) = rfx.get("vestigeVerdict").and_then(Value::as_object) else {
+        return ReflexPreToolVerdict::CouldNotCheck {
+            reason: "Vestige reflex reply missing explicit vestigeVerdict.".into(),
+            is_timeout: false,
+        };
+    };
+    let verdict_str = verdict_obj
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reply_call = verdict_obj
+        .get("call")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reply_session = verdict_obj
+        .get("session")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reply_event = verdict_obj
+        .get("event")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    if verdict_str == "deny" {
+        let reason = rfx
+            .pointer("/hookSpecificOutput/permissionDecisionReason")
+            .and_then(Value::as_str)
+            .unwrap_or("Vestige Reflex denied this call.")
+            .to_string();
+        return ReflexPreToolVerdict::Deny { reason };
+    }
+    if verdict_str != "allow" {
+        return ReflexPreToolVerdict::CouldNotCheck {
+            reason: format!("Vestige reflex returned non-allow verdict `{verdict_str}`."),
+            is_timeout: false,
+        };
+    }
+    if reply_call != expected_call {
+        return ReflexPreToolVerdict::CouldNotCheck {
+            reason: format!(
+                "Vestige reflex call id mismatch (expected `{expected_call}`, got `{reply_call}`)."
+            ),
+            is_timeout: false,
+        };
+    }
+    if reply_session.is_empty() || reply_session != expected_session {
+        return ReflexPreToolVerdict::CouldNotCheck {
+            reason: format!(
+                "Vestige reflex session mismatch (expected `{expected_session}`, got `{reply_session}`)."
+            ),
+            is_timeout: false,
+        };
+    }
+    if reply_event != "PreToolUse" {
+        return ReflexPreToolVerdict::CouldNotCheck {
+            reason: format!("Vestige reflex event mismatch (got `{reply_event}`)."),
+            is_timeout: false,
+        };
+    }
+    let context = rfx
+        .pointer("/hookSpecificOutput/additionalContext")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    ReflexPreToolVerdict::Allow { context }
+}
+
+fn arm_hook_watchdog() {
+    let ms = std::env::var("VESTIGE_HOOK_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(15_000);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        let _ = writeln!(
+            std::io::stderr(),
+            "Vestige gate (OP-HOOK-TIMEOUT): internal hook timeout after {ms}ms blocked fail-closed."
+        );
+        let _ = std::io::stderr().flush();
+        std::process::exit(2);
+    });
 }
 
 fn format_compact_memory_pointers(packet: &Value, max_chars: usize) -> Option<String> {
@@ -6771,39 +7164,65 @@ fn run_dispatch_cmd(args: &[String]) {
         ));
         return;
     }
-    if !session_id.is_empty() && with_reflex {
-        let rfx_params = json!({
-            "event": "PreToolUse",
-            "session": session_id,
-            "call": call_id,
-            "tool": req.tool_name,
-            "command": req.command.unwrap_or_default(),
-            "file": req.file_path.unwrap_or_default(),
-            "cwd": req.cwd.unwrap_or_default(),
-            "host": runtime,
-            "completed_tools": req.completed_tools,
-            "tool_input": req.tool_input,
-        });
-        if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 2_500) {
-            if !no_enforce
-                && rfx
-                    .pointer("/hookSpecificOutput/permissionDecision")
-                    .and_then(Value::as_str)
-                    == Some("deny")
-            {
-                let reason = rfx
-                    .pointer("/hookSpecificOutput/permissionDecisionReason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Vestige Reflex denied this call.");
-                emit_dispatch_output(format_dispatch_pretool_deny(&rt_lower, "REFLEX", reason));
-            } else if let Some(ctx_text) = rfx
-                .pointer("/hookSpecificOutput/additionalContext")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && let Some(out) = format_dispatch_context(&rt_lower, "PreToolUse", ctx_text)
-            {
-                println!("{out}");
+    if with_reflex {
+        let outcome = if session_id.trim().is_empty() {
+            ReflexPreToolVerdict::CouldNotCheck {
+                reason: "Empty session_id in PreToolUse hook payload; blocked fail-closed.".into(),
+                is_timeout: false,
+            }
+        } else {
+            let effective_call_id = if call_id.trim().is_empty() {
+                format!("vh-{}-{}", std::process::id(), now_telemetry_us())
+            } else {
+                call_id.trim().to_string()
+            };
+            let rfx_params = json!({
+                "event": "PreToolUse",
+                "session": session_id,
+                "call": effective_call_id,
+                "tool": req.tool_name,
+                "command": req.command.as_deref().unwrap_or(""),
+                "file": req.file_path.as_deref().unwrap_or(""),
+                "cwd": req.cwd.as_deref().unwrap_or(""),
+                "host": runtime,
+                "completed_tools": req.completed_tools,
+                "tool_input": req.tool_input,
+            });
+            let startup_retry_ms = if is_fail_closed_exempt_read(&req) {
+                0
+            } else {
+                2_000
+            };
+            let rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, 2_500, startup_retry_ms);
+            evaluate_reflex_pretool_reply(rpc, &effective_call_id, &session_id)
+        };
+        match outcome {
+            ReflexPreToolVerdict::Allow { context } => {
+                if let Some(ctx_text) = context
+                    && let Some(out) = format_dispatch_context(&rt_lower, "PreToolUse", &ctx_text)
+                {
+                    println!("{out}");
+                }
+            }
+            ReflexPreToolVerdict::Deny { reason } => {
+                if !no_enforce {
+                    emit_dispatch_output(format_dispatch_pretool_deny(
+                        &rt_lower, "REFLEX", &reason,
+                    ));
+                }
+            }
+            ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
+                if !no_enforce && !is_fail_closed_exempt_read(&req) {
+                    if is_timeout {
+                        eprintln!("Vestige gate (OP-HOOK-TIMEOUT): {reason}");
+                        std::process::exit(2);
+                    }
+                    emit_dispatch_output(format_dispatch_pretool_deny(
+                        &rt_lower,
+                        "OP-FAIL-CLOSED",
+                        &reason,
+                    ));
+                }
             }
         }
     }
@@ -6828,6 +7247,14 @@ fn run_rules_cmd(args: &[String]) {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Vestige gate (OP-INTERNAL-PANIC): hook panicked fail-closed: {info}"
+        );
+        let _ = std::io::stderr().flush();
+        std::process::exit(2);
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         println!("vestige-hook {VERSION}");
@@ -6838,10 +7265,16 @@ fn main() {
         "--help" | "-h" | "help" => println!(
             "vestige-hook {VERSION}\nUsage:\n  vestige-hook gate [--source <runtime>] [--data-dir <dir>] [--mode enforce|shadow] [--completed-tools <csv>] [--no-receipt]\n  vestige-hook dispatch <runtime> <event> [--data-dir <dir>] [--mode enforce|shadow] [--with-reflex] [--no-enforce] [--no-receipt]\n  vestige-hook rules [--data-dir <dir>]\n  vestige-hook verify-gpu <script.py> [--summary <text>]\n  vestige-hook --version | --help"
         ),
-        "gate" => run_gate_cmd(&args),
+        "gate" => {
+            arm_hook_watchdog();
+            run_gate_cmd(&args);
+        }
         "rules" => run_rules_cmd(&args),
         "verify-gpu" => run_verify_gpu_cmd(&args),
-        "dispatch" => run_dispatch_cmd(&args),
+        "dispatch" => {
+            arm_hook_watchdog();
+            run_dispatch_cmd(&args);
+        }
         other => {
             eprintln!("Unknown vestige-hook subcommand: {other}");
             std::process::exit(2);

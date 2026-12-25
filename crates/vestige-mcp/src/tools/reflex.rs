@@ -2910,7 +2910,27 @@ fn status_view(g: &Global, home: &Path) -> Value {
 // ---------------------------------------------------------------------------
 
 fn shape(inp: &Input, text: &str, decision: &enforce::HostDecision) -> Value {
-    enforce::host_json(&inp.event, &inp.format, text, decision)
+    let mut out = enforce::host_json(&inp.event, &inp.format, text, decision);
+    if inp.event == "PreToolUse"
+        && let Some(obj) = out.as_object_mut()
+    {
+        let verdict = match decision.permission_decision.as_deref() {
+            Some("deny") => "deny",
+            _ if decision.halt_loop => "deny",
+            _ if inp.session.is_empty() => "could_not_check",
+            _ => "allow",
+        };
+        obj.insert(
+            "vestigeVerdict".into(),
+            json!({
+                "verdict": verdict,
+                "call": inp.call,
+                "session": inp.session,
+                "event": inp.event,
+            }),
+        );
+    }
+    out
 }
 
 pub async fn execute(
@@ -2984,7 +3004,8 @@ pub async fn execute_with(
                     | "PreCompact"
                     | "PostCompact"
             );
-            if (!inp.call.is_empty() || once_per_turn)
+            if inp.event != "PreToolUse"
+                && (!inp.call.is_empty() || once_per_turn)
                 && s.seen_before(key, !inp.call.is_empty(), now)
             {
                 let dup = prepare_ledger_write(
@@ -3014,6 +3035,7 @@ pub async fn execute_with(
                     }
                     "PreToolUse" if !inp.call.is_empty() => {
                         let manifest = s.context(&inp.agent).ids();
+                        s.snapshots.retain(|snap| snap.call != inp.call);
                         s.snapshots.push_back(Snapshot {
                             call: inp.call.clone(),
                             agent: inp.agent.clone(),
