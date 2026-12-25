@@ -3584,6 +3584,8 @@ fn is_write_tool(tool: &str) -> bool {
             | "insert_content"
             | "replace_file_content"
             | "multi_replace_file_content"
+            | "fs_write"
+            | "fswrite"
     )
 }
 
@@ -6175,15 +6177,27 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         && !effective_is_shell
         && !is_vestige
         && !is_known_benign_ui_tool(&req.tool_name)
+        && !vestige_hook::rules::is_known_host_tool(&req.tool_name)
     {
-        return deny_verdict(
-            started,
-            "OP-UNKNOWN-TOOL",
-            format!(
-                "Unrecognized tool `{}` may mutate state and cannot be verified; blocked fail-closed.",
-                req.tool_name
-            ),
-        );
+        // A tool we do not know is held to every shell rule for a script it carries and every write
+        // rule for a file it names. With neither, there is nothing local to check, so it is allowed.
+        if let Some(script) = vestige_hook::rules::unknown_tool_script(&req.tool_input) {
+            let mut as_shell = req.clone();
+            as_shell.tool_name = "Bash".to_string();
+            as_shell.command = Some(script.to_string());
+            return evaluate_gate(&as_shell);
+        }
+        let named = vestige_hook::rules::unknown_tool_paths(&req.tool_input);
+        if !named.is_empty() || !candidate_paths.is_empty() {
+            let mut as_write = req.clone();
+            as_write.tool_name = if vestige_hook::rules::is_reader_tool(&req.tool_name) {
+                "Read".to_string()
+            } else {
+                "Write".to_string()
+            };
+            as_write.extra_paths.extend(named);
+            return evaluate_gate(&as_write);
+        }
     }
 
     let repo_test_lock = read_repo_test_lock_enabled(req.cwd.as_deref(), &candidate_paths);
@@ -7154,6 +7168,7 @@ fn extract_extra_paths(input: &Value, primary: Option<&str>) -> Vec<String> {
                         "Path",
                         "target_file",
                         "TargetFile",
+                        "filePath",
                         "file",
                     ],
                 )
@@ -7216,6 +7231,7 @@ fn extract_primary_path_val(input: &Value) -> Option<&Value> {
         "path",
         "Path",
         "TargetFile",
+        "filePath",
         "target_file",
         "AbsolutePath",
         "FilePath",
@@ -8102,7 +8118,26 @@ fn evaluate_reflex_pretool_reply(
 
 const ENFORCEMENT_OFF_MSG: &str = "Vestige enforcement is OFF (--no-enforce or shadow mode).";
 
+/// Fail closed for a hook that could not finish. Antigravity ignores any non-zero exit, so it needs a
+/// normal JSON answer; every other host blocks on exit 2.
+fn exit_fail_closed(rt_lower: &str, is_stop: bool, msg: &str) -> ! {
+    if rt_lower == "antigravity" {
+        let decision = if is_stop { "continue" } else { "deny" };
+        let out = json!({ "decision": decision, "reason": msg });
+        let mut so = std::io::stdout();
+        let _ = writeln!(so, "{out}");
+        let _ = so.flush();
+        std::process::exit(0);
+    }
+    let _ = writeln!(std::io::stderr(), "{msg}");
+    let _ = std::io::stderr().flush();
+    std::process::exit(2);
+}
+
 fn arm_hook_watchdog() {
+    let argv: Vec<String> = std::env::args().map(|a| a.to_ascii_lowercase()).collect();
+    let rt_lower = argv.get(2).cloned().unwrap_or_default();
+    let is_stop = argv.get(3).is_some_and(|e| e.ends_with("stop"));
     let ms = std::env::var("VESTIGE_HOOK_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -8111,12 +8146,13 @@ fn arm_hook_watchdog() {
         .min(12_000);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(ms));
-        let _ = writeln!(
-            std::io::stderr(),
-            "Vestige gate (OP-HOOK-TIMEOUT): internal hook timeout after {ms}ms blocked fail-closed."
+        exit_fail_closed(
+            &rt_lower,
+            is_stop,
+            &format!(
+                "Vestige gate (OP-HOOK-TIMEOUT): internal hook timeout after {ms}ms blocked fail-closed."
+            ),
         );
-        let _ = std::io::stderr().flush();
-        std::process::exit(2);
     });
 }
 
@@ -8874,6 +8910,12 @@ fn format_dispatch_deny(
     msg: &str,
 ) -> (i32, Option<Value>, Option<String>) {
     match rt_lower {
+        // Antigravity only keeps the agent running on "continue"; any other value lets it stop.
+        "antigravity" if is_stop => (
+            0,
+            Some(json!({ "decision": "continue", "reason": msg })),
+            None,
+        ),
         "antigravity" | "gemini" | "gemini-cli" => {
             (0, Some(json!({ "decision": "deny", "reason": msg })), None)
         }
@@ -8887,6 +8929,7 @@ fn format_dispatch_deny(
             }),
             None,
         ),
+        "copilot" if is_stop => (0, Some(json!({ "decision": "block", "reason": msg })), None),
         "copilot" => (
             0,
             Some(json!({ "permissionDecision": "deny", "permissionDecisionReason": msg })),
@@ -8949,6 +8992,23 @@ fn format_dispatch_context(rt_lower: &str, canonical_ev: &str, ctx_text: &str) -
                 "additionalContext": ctx_text
             }
         })),
+    }
+}
+
+/// Cursor treats a silent hook as a failed one and blocks the call, so an allow must be said aloud.
+fn emit_dispatch_allow(rt_lower: &str, out: Option<Value>) {
+    let out = if rt_lower == "cursor" {
+        let mut map = match out {
+            Some(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        map.insert("permission".into(), json!("allow"));
+        Some(Value::Object(map))
+    } else {
+        out
+    };
+    if let Some(val) = out {
+        println!("{val}");
     }
 }
 
@@ -9665,10 +9725,13 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
                 DaemonRpcResult::Timeout(msg) => {
                     if !no_enforce {
-                        eprintln!(
-                            "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on Stop ({msg}); blocked fail-closed."
+                        exit_fail_closed(
+                            &rt_lower,
+                            true,
+                            &format!(
+                                "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on Stop ({msg}); blocked fail-closed."
+                            ),
                         );
-                        std::process::exit(2);
                     }
                     emit_dispatch_output((
                         0,
@@ -9748,13 +9811,26 @@ fn run_dispatch_cmd(args: &[String]) {
         let tool_is_error = parsed.pointer("/tool_response/isError") == Some(&json!(true))
             || parsed.pointer("/tool_response/is_error") == Some(&json!(true))
             || parsed.get("is_error") == Some(&json!(true))
-            || parsed.get("isError") == Some(&json!(true));
+            || parsed.get("isError") == Some(&json!(true))
+            || parsed
+                .pointer("/tool_response/error")
+                .is_some_and(|e| !e.is_null() && e.as_str() != Some(""));
         let exit_code_val = parsed
             .get("exit_code")
             .or_else(|| parsed.get("exitCode"))
             .or_else(|| parsed.pointer("/tool_response/exit_code"))
             .or_else(|| parsed.pointer("/tool_response/exitCode"))
-            .and_then(Value::as_i64);
+            .or_else(|| parsed.pointer("/tool_response/data/exitCode"))
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                // Gemini CLI reports a failed command only as an "Exit Code: N" line.
+                parsed
+                    .pointer("/tool_response/llmContent")
+                    .and_then(Value::as_str)?
+                    .lines()
+                    .rev()
+                    .find_map(|l| l.trim().strip_prefix("Exit Code:")?.trim().parse().ok())
+            });
         let nonzero_exit = exit_code_val.is_some_and(|c| c != 0);
         let forward_ev = if matches!(canonical_ev, "PostToolUse" | "PostInvocation")
             && (err_non_empty || tool_is_error || nonzero_exit)
@@ -9930,10 +10006,13 @@ fn run_dispatch_cmd(args: &[String]) {
                     }
                     DaemonRpcResult::Timeout(msg) => {
                         if !no_enforce {
-                            eprintln!(
-                                "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on SubagentStop ({msg}); blocked fail-closed."
+                            exit_fail_closed(
+                                &rt_lower,
+                                true,
+                                &format!(
+                                    "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on SubagentStop ({msg}); blocked fail-closed."
+                                ),
                             );
-                            std::process::exit(2);
                         }
                     }
                     DaemonRpcResult::Unreachable(_)
@@ -10125,11 +10204,9 @@ fn run_dispatch_cmd(args: &[String]) {
         };
         match outcome {
             ReflexPreToolVerdict::Allow { context } => {
-                if let Some(ctx_text) = context
-                    && let Some(out) = format_dispatch_context(&rt_lower, "PreToolUse", &ctx_text)
-                {
-                    println!("{out}");
-                }
+                let ctx_out =
+                    context.and_then(|ctx| format_dispatch_context(&rt_lower, "PreToolUse", &ctx));
+                emit_dispatch_allow(&rt_lower, ctx_out);
             }
             ReflexPreToolVerdict::Deny { reason } => {
                 if !no_enforce {
@@ -10141,8 +10218,11 @@ fn run_dispatch_cmd(args: &[String]) {
             ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
                 if !no_enforce && !is_fail_closed_exempt_read(&req) {
                     if is_timeout {
-                        eprintln!("Vestige gate (OP-HOOK-TIMEOUT): {reason}");
-                        std::process::exit(2);
+                        exit_fail_closed(
+                            &rt_lower,
+                            false,
+                            &format!("Vestige gate (OP-HOOK-TIMEOUT): {reason}"),
+                        );
                     }
                     emit_dispatch_pretool_deny_with_sys(
                         &rt_lower,
@@ -10150,6 +10230,8 @@ fn run_dispatch_cmd(args: &[String]) {
                         &reason,
                         recovery_sys_msg.as_deref(),
                     );
+                } else {
+                    emit_dispatch_allow(&rt_lower, None);
                 }
             }
         }

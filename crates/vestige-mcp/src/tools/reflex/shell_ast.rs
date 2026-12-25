@@ -47,7 +47,23 @@ pub fn analyze_shell(command: &str) -> ShellAnalysis {
 /// Extract static write targets plus whether the command contains any dynamic,
 /// process-substitution, `eval`, or unparseable write target (`fail closed`).
 pub fn extract_write_targets(command: &str) -> (Vec<String>, bool) {
-    let analysis = analyze_shell(command);
+    let mut analysis = analyze_shell(command);
+    // `cd dir && write x` writes dir/x.
+    let mut cds = analysis
+        .simple_commands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.words.first().is_some_and(|w| w == "cd" || w == "pushd"));
+    if let (Some((0, cd)), None) = (cds.next(), cds.next())
+        && let Some(dir) = cd.words.get(1).filter(|d| !d.starts_with(['-', '~', '$']))
+    {
+        let dir = dir.trim_end_matches(['/', '\\']).to_string();
+        for t in &mut analysis.write_targets {
+            if !t.starts_with(['/', '~', '$']) && t.as_bytes().get(1) != Some(&b':') {
+                *t = format!("{dir}/{t}");
+            }
+        }
+    }
     (analysis.write_targets, analysis.has_dynamic_write)
 }
 
@@ -936,6 +952,12 @@ fn extract_mutating_command_targets(
             }
         }
         "git" => {
+            if let Some((sub, idx)) = git_subcommand(unquoted)
+                && sub.eq_ignore_ascii_case("mv")
+                && let Some(dest) = raw_words.get(idx..).and_then(<[String]>::last)
+            {
+                record_target_word(dest, analysis);
+            }
             if let Some((sub, idx)) = git_subcommand(unquoted)
                 && sub.eq_ignore_ascii_case("apply")
                 && raw_words

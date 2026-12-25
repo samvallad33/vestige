@@ -544,7 +544,7 @@ fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec> {
             Some(xdg.join("opencode")),
             xdg.join("opencode/opencode.json"),
             McpShape::OpenCodeMcp,
-            Some(xdg.join("opencode/plugins/vestige/index.js")),
+            Some(xdg.join("opencode/plugins/vestige.js")),
             HookShape::OpenCodePlugin,
             CLAUDE_STD,
         ),
@@ -1517,9 +1517,6 @@ fn install_opencode_plugin(
     dry_run: bool,
     changes: &mut Vec<NativeInitFileChange>,
 ) -> Result<(), String> {
-    let Some(plugin_dir) = plugin_index_path.parent() else {
-        return Ok(());
-    };
     let hook_lit = serde_json::to_string(&hook_bin.display().to_string())
         .unwrap_or_else(|_| "\"vestige-hook\"".into());
     let data_lit =
@@ -1574,6 +1571,7 @@ export const VestigePlugin = async ({{ directory, worktree }}) => {{
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
       const ans = callVestigeHook("PreToolUse", {{
         session_id: sid,
+        tool_use_id: input?.callID,
         tool_name: input?.tool || "",
         tool_input: output?.args || {{}},
         cwd,
@@ -1587,9 +1585,10 @@ export const VestigePlugin = async ({{ directory, worktree }}) => {{
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
       callVestigeHook("PostToolUse", {{
         session_id: sid,
+        tool_use_id: input?.callID,
         tool_name: input?.tool || "",
         tool_input: input?.args || {{}},
-        tool_response: {{ exit_code: output?.metadata?.error ? 1 : 0, stdout: String(output?.output || "") }},
+        tool_response: {{ exit_code: output?.metadata?.exit ?? (output?.metadata?.error ? 1 : 0), stdout: String(output?.output || "") }},
         cwd,
       }}, cwd);
     }},
@@ -1614,21 +1613,6 @@ export const VestigePlugin = async ({{ directory, worktree }}) => {{
         dry_run,
         changes,
     )?;
-
-    let mut pkg = Map::new();
-    pkg.insert("name".into(), json!("vestige-opencode-plugin"));
-    pkg.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
-    pkg.insert("private".into(), json!(true));
-    pkg.insert("type".into(), json!("module"));
-    pkg.insert("main".into(), json!("index.js"));
-    write_json_doc(
-        &plugin_dir.join("package.json"),
-        pkg,
-        "opencode",
-        "plugin_manifest",
-        dry_run,
-        changes,
-    )?;
     Ok(())
 }
 
@@ -1646,7 +1630,14 @@ fn uninstall_opencode_plugin(
             changes,
         )?;
         remove_file_if_present(
-            &plugin_dir.join("package.json"),
+            &plugin_dir.join("vestige/index.js"),
+            "opencode",
+            "uninstall_plugin",
+            dry_run,
+            changes,
+        )?;
+        remove_file_if_present(
+            &plugin_dir.join("vestige/package.json"),
             "opencode",
             "uninstall_plugin",
             dry_run,
@@ -1771,11 +1762,7 @@ fn merge_hooks_into_json(
                 let marker = format!("dispatch {} {ev}", rt.id);
                 let fail_closed = matches!(
                     ev,
-                    "preToolUse"
-                        | "beforeShellExecution"
-                        | "beforeMCPExecution"
-                        | "beforeReadFile"
-                        | "stop"
+                    "preToolUse" | "beforeShellExecution" | "beforeMCPExecution" | "beforeReadFile"
                 );
                 let mut entry = Map::from_iter([
                     ("command".into(), json!(mk_cmd(ev))),

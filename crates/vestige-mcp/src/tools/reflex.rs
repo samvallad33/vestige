@@ -1039,6 +1039,7 @@ impl Input {
                         "path",
                         "Path",
                         "TargetFile",
+                        "filePath",
                         "target_file",
                         "AbsolutePath",
                         "FilePath",

@@ -1400,7 +1400,11 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         || inp.tool_response.get("run_in_background") == Some(&Value::Bool(true));
     let is_bg = inp.background || resp_bg;
     let host_low = inp.host.trim().to_ascii_lowercase();
-    let is_claude_code = matches!(host_low.as_str(), "claude" | "claude-code" | "claude_code");
+    // These hosts report a failed command through `error` or a failure event, never an exit code.
+    let is_claude_code = matches!(
+        host_low.as_str(),
+        "claude" | "claude-code" | "claude_code" | "antigravity" | "gemini" | "gemini-cli"
+    );
     let claude_bash_implicit_ok = is_claude_code
         && inp.event == "PostToolUse"
         && inp.error.trim().is_empty()
@@ -1463,7 +1467,7 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
                 continue;
             }
             let norm = normalize_repo_path(&raw_t, &inp.cwd);
-            if !norm.is_empty() {
+            if !norm.is_empty() && is_savable_repo_path(&raw_t, &inp.cwd) {
                 push_unique(&mut s.ledger.edited, &norm);
                 s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
             }
@@ -1480,6 +1484,9 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
     if is_edit_tool(&inp.tool) && !mcp_has_error && no_error_exit {
         let declared = extract_all_candidate_paths(&inp.file, &inp.tool_input);
         for d in &declared {
+            if !is_savable_repo_path(d, &inp.cwd) {
+                continue;
+            }
             let norm = normalize_repo_path(d, &inp.cwd);
             push_unique(&mut s.ledger.edited, &norm);
             s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
@@ -1504,6 +1511,9 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
             }
         }
         for collateral in isolate_unexpected_efference_diff(&declared, &observed, &inp.cwd) {
+            if !is_savable_repo_path(&collateral, &inp.cwd) {
+                continue;
+            }
             push_unique(&mut s.ledger.edited, &collateral);
             s.ledger
                 .saved
@@ -2520,6 +2530,20 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     }
     // Lease & SubagentPassport gates already ran in `pre_tool_security_gates`.
     let is_real_file_edit = is_edit_tool(&inp.tool);
+    // A lesson belongs to the edited file's repo, wherever the agent is standing.
+    if is_real_file_edit
+        && let Some(target) = extract_all_candidate_paths(&inp.file, &inp.tool_input)
+            .iter()
+            .map(|p| p.replace('\\', "/"))
+            .find(|p| p.starts_with('/') || has_win_drive_prefix(p))
+        && let Some(root) = find_git_root_for(&canonicalize_deepest_path(&target))
+        && find_git_root_for(&inp.cwd).as_deref() != Some(root.as_str())
+    {
+        let mut in_repo = inp.clone();
+        in_repo.cwd = root;
+        pre_tool_decision(g, &in_repo, storage, d);
+        return;
+    }
     let carries_command = !inp.command.trim().is_empty() || inp.command_unreadable;
     let effective_is_shell = pairing::is_shell(&inp.tool)
         || (!is_real_file_edit
@@ -2551,12 +2575,31 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             && !effective_is_shell
             && !is_vestige_tool_name(&inp.tool)
             && !is_known_safe_readonly_tool(&inp.tool)
+            && !vestige_hook::rules::is_known_host_tool(&inp.tool)
         {
-            d.deny_pre_tool(format!(
-                "Vestige Input Gate [OP-UNKNOWN-TOOL]: unrecognized tool `{}` may mutate state and cannot be verified; blocked fail-closed.",
-                inp.tool
-            ));
-            return;
+            // Unknown tool: hold a script to every shell rule and a named file to every write rule.
+            if let Some(script) = vestige_hook::rules::unknown_tool_script(&inp.tool_input) {
+                let mut as_shell = inp.clone();
+                as_shell.command = script.to_string();
+                as_shell.tool = "Bash".to_string();
+                pre_tool_decision(g, &as_shell, storage, d);
+                return;
+            }
+            let mut named = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+            named.extend(vestige_hook::rules::unknown_tool_paths(&inp.tool_input));
+            if !named.is_empty() {
+                let mut as_write = inp.clone();
+                as_write.tool = if vestige_hook::rules::is_reader_tool(&inp.tool) {
+                    "Read".to_string()
+                } else {
+                    "Write".to_string()
+                };
+                if let Some(map) = as_write.tool_input.as_object_mut() {
+                    map.insert("paths".to_string(), json!(named));
+                }
+                pre_tool_decision(g, &as_write, storage, d);
+                return;
+            }
         }
     }
     let is_ro_exempt = is_known_safe_readonly_tool(&inp.tool)
@@ -3393,6 +3436,7 @@ fn extract_all_candidate_paths(primary: &str, tool_input: &Value) -> Vec<String>
         "path",
         "Path",
         "TargetFile",
+        "filePath",
         "target_file",
         "AbsolutePath",
         "FilePath",
@@ -4095,6 +4139,20 @@ fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &st
     }
 }
 
+/// True when the file is exactly what git has checked out and this session has not committed:
+/// the value came from a branch switch, pull or the repo itself, not from the agent.
+fn came_from_git(ledger: &TurnLedger, base: &str, rel: &str) -> bool {
+    ledger.commits.is_empty()
+        && ledger.unreceipted.is_empty()
+        && std::process::Command::new("git")
+            .args(["-C", base, "diff", "--quiet", "HEAD", "--", rel])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+}
+
 fn verify_and_restore_effect_snapshots(
     ledger: &mut TurnLedger,
     storage: &Storage,
@@ -4132,6 +4190,7 @@ fn verify_and_restore_effect_snapshots(
                 cwd,
             )
             .is_some()
+                && !came_from_git(ledger, &base, &rel)
             {
                 if !ledger
                     .rejected_disk_debts
@@ -4186,43 +4245,34 @@ fn verify_and_restore_effect_snapshots(
             Some(&new_s),
             cwd,
         ) {
-            match preserve_reverted_bytes(data_dir, &rel, &cur_bytes) {
-                Ok(saved_path) => {
-                    if let Err(err) = std::fs::write(&abs, &prev_snap.bytes) {
-                        if !ledger
-                            .rejected_disk_debts
-                            .iter()
-                            .any(|(k, _)| k == &abs_key)
-                        {
-                            ledger
-                                .rejected_disk_debts
-                                .push((abs_key.clone(), rel.clone()));
-                        }
-                        alerts.push(format!(
-                            "Vestige Effect Gate [OP-REJECTED-ALT]: failed restoring `{rel}` after backing up removed bytes to `{saved_path}` ({err}). {deny}"
-                        ));
-                    } else {
-                        ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
-                        alerts.push(format!(
-                            "Vestige Effect Gate [OP-REJECTED-ALT-REVERTED]: `{rel}` was modified by an opaque or background write introducing a rejected alternative and was restored to its pre-call snapshot (removed bytes preserved at `{saved_path}`). {deny}"
-                        ));
-                    }
-                }
-                Err(backup_err) => {
-                    if !ledger
+            // Never write the user's file: the change may be their own work or a branch switch.
+            // The debt holds Stop until the value is gone.
+            let _ = preserve_reverted_bytes(data_dir, &rel, &cur_bytes);
+            if came_from_git(ledger, &base, &rel) {
+                ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
+            } else {
+                if !ledger
+                    .rejected_disk_debts
+                    .iter()
+                    .any(|(k, _)| k == &abs_key)
+                {
+                    ledger
                         .rejected_disk_debts
-                        .iter()
-                        .any(|(k, _)| k == &abs_key)
-                    {
-                        ledger
-                            .rejected_disk_debts
-                            .push((abs_key.clone(), rel.clone()));
-                    }
-                    alerts.push(format!(
-                        "Vestige Effect Gate [OP-BACKUP-FAILED]: refused to restore `{rel}` because backup copy could not be confirmed ({backup_err}); file left untouched on disk. {deny}"
-                    ));
+                        .push((abs_key.clone(), rel.clone()));
                 }
+                alerts.push(format!(
+                    "Vestige Effect Gate [OP-REJECTED-ALT]: `{rel}` now contains a rejected value. Your file was not changed. Remove the value before finishing. {deny}"
+                ));
             }
+            ledger.effect_snapshots.insert(
+                abs_key.clone(),
+                FileEffectSnapshot {
+                    rel_path: rel,
+                    abs_path: abs_key,
+                    blake3_hex: cur_hex,
+                    bytes: cur_bytes,
+                },
+            );
         } else {
             let cur_s = String::from_utf8_lossy(&cur_bytes);
             if check_counterfactual_rejected_alternatives(
@@ -4651,6 +4701,10 @@ fn debts(
         .unpaired
         .iter()
         .filter(|u| matches_agent(&u.agent))
+        // Only a failed test or build has a passing rerun that can clear it.
+        .filter(|u| {
+            is_test_execution_command(&u.command) || is_build_or_test_verification_cmd(&u.command)
+        })
         .cloned()
         .collect();
     if prev_blocks >= 2 {
@@ -5691,6 +5745,28 @@ fn strip_dir_prefix_rel(full: &str, base: &str) -> Option<String> {
     None
 }
 
+/// True when `remember` can save a lesson for this file: it is inside the git repo being worked in.
+fn is_savable_repo_path(raw: &str, cwd: &str) -> bool {
+    let norm = normalize_repo_path(raw, cwd);
+    let is_abs = |p: &str| p.starts_with('/') || has_win_drive_prefix(p);
+    if norm.is_empty() || is_abs(&norm) {
+        return false;
+    }
+    if cwd.trim().is_empty() {
+        return true;
+    }
+    let Some(root) = find_git_root_for(cwd) else {
+        return false;
+    };
+    let raw_n = raw.trim().replace('\\', "/");
+    !is_abs(&raw_n)
+        || strip_dir_prefix_rel(
+            &canonicalize_deepest_path(&lexical_collapse_slashes(&raw_n)),
+            &root,
+        )
+        .is_some()
+}
+
 fn normalize_repo_path(raw: &str, cwd: &str) -> String {
     let base = raw.trim().split('#').next().unwrap_or("");
     let no_range = match base.rsplit_once(':') {
@@ -5833,6 +5909,8 @@ pub(super) fn is_edit_tool(tool: &str) -> bool {
             | "str_replace_editor"
             | "apply_patch"
             | "apply_diff"
+            | "fs_write"
+            | "fswrite"
     )
 }
 
