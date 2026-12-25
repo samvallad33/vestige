@@ -4167,6 +4167,8 @@ struct OfflineLesson {
     invariant: String,
     #[serde(default)]
     rejected: Vec<OfflineRejectedAlt>,
+    #[serde(default)]
+    repo_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -4320,6 +4322,36 @@ fn check_offline_lessons(
         .and_then(|c| find_git_root_dir(Path::new(c)))
         .map(|p| p.to_string_lossy().into_owned());
     let git_root = git_root_owned.as_deref();
+    let cur_root_norm = git_root.or(req.cwd.as_deref()).map(|p| {
+        let canon = fs::canonicalize(p)
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string());
+        let norm = strip_windows_verbatim_prefix(&lexical_normalize_path(&canon, Some(".")))
+            .trim_end_matches('/')
+            .to_string();
+        if cfg!(windows) {
+            norm.to_ascii_lowercase()
+        } else {
+            norm
+        }
+    });
+    let lesson_matches_repo = |lesson: &OfflineLesson| -> bool {
+        if lesson.repo_roots.is_empty() {
+            return true;
+        }
+        let Some(ref cur) = cur_root_norm else {
+            return true;
+        };
+        lesson.repo_roots.iter().any(|r| {
+            let clean = strip_windows_verbatim_prefix(&r.trim().replace('\\', "/"));
+            let norm = if cfg!(windows) {
+                clean.trim_end_matches('/').to_ascii_lowercase()
+            } else {
+                clean.trim_end_matches('/').to_string()
+            };
+            norm == *cur
+        })
+    };
 
     if is_write {
         let new_text = req.new_text.as_deref().unwrap_or("");
@@ -4327,7 +4359,8 @@ fn check_offline_lessons(
         if !new_text.is_empty() {
             for cand_fp in req.all_paths() {
                 for lesson in &lessons {
-                    if !path_matches_lesson_file(
+                    if !lesson_matches_repo(lesson)
+                        || !path_matches_lesson_file(
                         cand_fp,
                         &lesson.file,
                         req.cwd.as_deref(),
@@ -4375,6 +4408,9 @@ fn check_offline_lessons(
             }
             let tokens = tokenize_shell_segment_for_dialect(&seg.raw, is_ps);
             for lesson in &lessons {
+                if !lesson_matches_repo(lesson) {
+                    continue;
+                }
                 let targets_lesson = tokens.iter().any(|tok| {
                     tok.split(|c: char| {
                         matches!(

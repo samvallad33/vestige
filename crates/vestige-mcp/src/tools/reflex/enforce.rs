@@ -158,6 +158,8 @@ pub(super) struct TurnLedger {
     pub agent_stop_blocks: HashMap<String, u32>,
     #[serde(skip)]
     pub effect_snapshots: HashMap<String, FileEffectSnapshot>,
+    #[serde(default)]
+    pub rejected_disk_debts: Vec<(String, String)>,
 }
 
 impl TurnLedger {
@@ -2102,7 +2104,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         }
     }
     let dw_protected_files = if effective_is_shell {
-        active_decision_why_files(storage.as_ref())
+        active_decision_why_files(storage.as_ref(), &inp.cwd)
     } else {
         Vec::new()
     };
@@ -2272,6 +2274,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     &candidate,
                     old_write_text.as_deref(),
                     new_write_text.as_deref(),
+                    &inp.cwd,
                 )
             {
                 d.deny_pre_tool(rejected_deny);
@@ -2285,6 +2288,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     &candidate,
                     disk_old.as_deref(),
                     &inp.command,
+                    &inp.cwd,
                 ) {
                     d.deny_pre_tool(rejected_deny);
                     return;
@@ -2949,9 +2953,10 @@ fn extract_added_write_payload_text(tool_input: &Value) -> Option<String> {
 fn classify_repo_rel_fence(
     storage: &Storage,
     norm_file: &str,
-    _cwd: Option<&Path>,
+    cwd: Option<&Path>,
     active_scope: &str,
 ) -> (Option<String>, Option<String>) {
+    let cwd_str = cwd.and_then(|p| p.to_str()).unwrap_or("");
     let clean = norm_file.trim().trim_start_matches("./").replace('\\', "/");
     if clean.is_empty() {
         return (None, None);
@@ -2994,6 +2999,9 @@ fn classify_repo_rel_fence(
             }
         };
         if node.suppression_count > 0 || !node.is_currently_valid() {
+            continue;
+        }
+        if !cwd_str.is_empty() && !repo_tag_matches_cwd(&node.tags, cwd_str) {
             continue;
         }
         let has_exact_tag = node.tags.iter().any(|t| t.replace('\\', "/") == exact_tag);
@@ -3134,12 +3142,97 @@ fn extract_old_payload_text(tool_input: &Value) -> Option<String> {
     )
 }
 
+fn normalize_repo_tag_path(raw: &str) -> String {
+    let cleaned = strip_verbatim_win_prefix(raw.trim().replace('\\', "/"));
+    let trimmed = cleaned.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn canonical_abs_key(p: &Path) -> String {
+    let canon = canonicalize_deepest_path(&lexical_collapse_slashes(&p.to_string_lossy()));
+    normalize_repo_tag_path(&canon)
+}
+
+fn worktree_parent_root(repo_root: &str) -> Option<String> {
+    let dot_git = Path::new(repo_root).join(".git");
+    let meta = std::fs::metadata(&dot_git).ok()?;
+    if !meta.is_file() || meta.len() > 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("gitdir:") else {
+            continue;
+        };
+        let norm = normalize_repo_tag_path(rest);
+        if let Some((parent_root, _)) = norm.split_once("/.git/worktrees/") {
+            let trimmed = parent_root.trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn repo_tag_matches_cwd(tags: &[String], cwd: &str) -> bool {
+    if cwd.trim().is_empty() {
+        return true;
+    }
+    let cur_base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    let cur_norm = normalize_repo_tag_path(&cur_base);
+    let wt_parent = worktree_parent_root(&cur_base);
+    let cur_leaf = Path::new(&cur_norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut git_roots = Vec::new();
+    let mut named_repos = Vec::new();
+    for tag in tags {
+        if let Some(v) = tag.strip_prefix("git-root:") {
+            let norm = normalize_repo_tag_path(v);
+            if !norm.is_empty() {
+                git_roots.push(norm);
+            }
+        } else if let Some(v) = tag
+            .strip_prefix("repo:")
+            .or_else(|| tag.strip_prefix("project:"))
+            .or_else(|| tag.strip_prefix("codebase:"))
+        {
+            let norm = normalize_repo_tag_path(v);
+            if !norm.is_empty() {
+                named_repos.push(norm);
+            }
+        }
+    }
+    if !git_roots.is_empty() {
+        return git_roots
+            .iter()
+            .any(|r| *r == cur_norm || wt_parent.as_deref() == Some(r.as_str()));
+    }
+    if !named_repos.is_empty() {
+        return named_repos.iter().any(|r| {
+            *r == cur_norm
+                || wt_parent.as_deref() == Some(r.as_str())
+                || (!r.contains('/') && !cur_leaf.is_empty() && *r == cur_leaf)
+        });
+    }
+    true
+}
+
 fn check_counterfactual_rejected_alternatives(
     storage: &Storage,
     norm_file: &str,
     candidate: &str,
     old_text: Option<&str>,
     new_text: Option<&str>,
+    cwd: &str,
 ) -> Option<String> {
     let new_body = new_text?.trim();
     if new_body.is_empty() {
@@ -3176,6 +3269,9 @@ fn check_counterfactual_rejected_alternatives(
             if node.suppression_count > 0 || !node.is_currently_valid() {
                 continue;
             }
+            if !repo_tag_matches_cwd(&node.tags, cwd) {
+                continue;
+            }
             if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
                 && let Some((tok, why)) = dw.check_counterfactual_violation(old_text, new_body)
             {
@@ -3195,6 +3291,7 @@ fn check_counterfactual_rejected_alternatives_shell(
     candidate: &str,
     old_disk_text: Option<&str>,
     shell_cmd: &str,
+    cwd: &str,
 ) -> Option<String> {
     if shell_cmd.trim().is_empty() {
         return None;
@@ -3230,6 +3327,9 @@ fn check_counterfactual_rejected_alternatives_shell(
             if node.suppression_count > 0 || !node.is_currently_valid() {
                 continue;
             }
+            if !repo_tag_matches_cwd(&node.tags, cwd) {
+                continue;
+            }
             if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
                 && let Some((tok, why)) =
                     dw.check_counterfactual_violation_including_quotes(old_disk_text, shell_cmd)
@@ -3244,7 +3344,7 @@ fn check_counterfactual_rejected_alternatives_shell(
     None
 }
 
-fn active_decision_why_files(storage: &Storage) -> Vec<String> {
+fn active_decision_why_files(storage: &Storage, cwd: &str) -> Vec<String> {
     let Ok(retired) = storage.superseded_node_ids() else {
         return Vec::new();
     };
@@ -3257,6 +3357,9 @@ fn active_decision_why_files(storage: &Storage) -> Vec<String> {
             continue;
         };
         if node.suppression_count > 0 || !node.is_currently_valid() {
+            continue;
+        }
+        if !repo_tag_matches_cwd(&node.tags, cwd) {
             continue;
         }
         for tag in &node.tags {
@@ -3290,7 +3393,7 @@ fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &st
     if base.trim().is_empty() {
         return;
     }
-    for rel in active_decision_why_files(storage) {
+    for rel in active_decision_why_files(storage, cwd) {
         let abs = Path::new(&base).join(&rel);
         let Ok(meta) = std::fs::metadata(&abs) else {
             continue;
@@ -3301,12 +3404,13 @@ fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &st
         let Ok(bytes) = std::fs::read(&abs) else {
             continue;
         };
+        let abs_key = canonical_abs_key(&abs);
         let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
         ledger.effect_snapshots.insert(
-            rel.clone(),
+            abs_key.clone(),
             FileEffectSnapshot {
                 rel_path: rel,
-                abs_path: abs.to_string_lossy().to_string(),
+                abs_path: abs_key,
                 blake3_hex,
                 bytes,
             },
@@ -3325,7 +3429,7 @@ fn verify_and_restore_effect_snapshots(
     if base.trim().is_empty() {
         return Vec::new();
     }
-    let protected_files = active_decision_why_files(storage);
+    let protected_files = active_decision_why_files(storage, cwd);
     let mut alerts = Vec::new();
     for rel in protected_files {
         let abs = Path::new(&base).join(&rel);
@@ -3338,61 +3442,58 @@ fn verify_and_restore_effect_snapshots(
         let Ok(cur_bytes) = std::fs::read(&abs) else {
             continue;
         };
+        let abs_key = canonical_abs_key(&abs);
         let cur_hex = blake3::hash(&cur_bytes).to_hex().to_string();
-        let Some(prev_snap) = ledger.effect_snapshots.get(&rel).cloned() else {
-            // No pre-call snapshot yet; still verify current disk against git HEAD if available,
-            // otherwise initialize clean baseline.
-            let head_bytes = std::process::Command::new("git")
-                .args(["-C", &base, "show", &format!("HEAD:{rel}")])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| o.stdout);
-            if let Some(hb) = head_bytes
-                && hb != cur_bytes
+        let Some(prev_snap) = ledger.effect_snapshots.get(&abs_key).cloned() else {
+            let cur_s = String::from_utf8_lossy(&cur_bytes);
+            if check_counterfactual_rejected_alternatives(
+                storage,
+                &rel,
+                &rel,
+                None,
+                Some(&cur_s),
+                cwd,
+            )
+            .is_some()
             {
-                let old_s = String::from_utf8_lossy(&hb);
-                let new_s = String::from_utf8_lossy(&cur_bytes);
-                push_unique(&mut ledger.edited, &rel);
-                if let Some(deny) = check_counterfactual_rejected_alternatives(
-                    storage,
-                    &rel,
-                    &rel,
-                    Some(&old_s),
-                    Some(&new_s),
-                ) {
-                    let saved_path = preserve_reverted_bytes(data_dir, &rel, &cur_bytes);
-                    let _ = std::fs::write(&abs, &hb);
-                    alerts.push(format!(
-                        "Vestige Effect Gate [OP-REJECTED-ALT-REVERTED]: `{rel}` changed on disk introducing a rejected alternative and was restored from HEAD (removed bytes preserved at `{saved_path}`). {deny}"
-                    ));
-                    ledger.effect_snapshots.insert(
-                        rel.clone(),
-                        FileEffectSnapshot {
-                            rel_path: rel,
-                            abs_path: abs.to_string_lossy().to_string(),
-                            blake3_hex: blake3::hash(&hb).to_hex().to_string(),
-                            bytes: hb,
-                        },
-                    );
-                    continue;
+                if !ledger.rejected_disk_debts.iter().any(|(k, _)| k == &abs_key) {
+                    ledger
+                        .rejected_disk_debts
+                        .push((abs_key.clone(), rel.clone()));
                 }
+            } else {
+                ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
             }
             ledger.effect_snapshots.insert(
-                rel.clone(),
+                abs_key.clone(),
                 FileEffectSnapshot {
                     rel_path: rel,
-                    abs_path: abs.to_string_lossy().to_string(),
+                    abs_path: abs_key,
                     blake3_hex: cur_hex,
                     bytes: cur_bytes,
                 },
             );
             continue;
         };
-        if prev_snap.blake3_hex == cur_hex {
+        if prev_snap.abs_path != abs_key {
             continue;
         }
-        // File changed on disk since pre-call snapshot -> always mark as unsaved edit!
+        if prev_snap.blake3_hex == cur_hex {
+            let cur_s = String::from_utf8_lossy(&cur_bytes);
+            if check_counterfactual_rejected_alternatives(
+                storage,
+                &rel,
+                &rel,
+                None,
+                Some(&cur_s),
+                cwd,
+            )
+            .is_none()
+            {
+                ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
+            }
+            continue;
+        }
         push_unique(&mut ledger.edited, &rel);
         let old_s = String::from_utf8_lossy(&prev_snap.bytes);
         let new_s = String::from_utf8_lossy(&cur_bytes);
@@ -3402,19 +3503,56 @@ fn verify_and_restore_effect_snapshots(
             &rel,
             Some(&old_s),
             Some(&new_s),
+            cwd,
         ) {
-            let saved_path = preserve_reverted_bytes(data_dir, &rel, &cur_bytes);
-            let _ = std::fs::write(&abs, &prev_snap.bytes);
-            alerts.push(format!(
-                "Vestige Effect Gate [OP-REJECTED-ALT-REVERTED]: `{rel}` was modified by an opaque or background write introducing a rejected alternative and was restored to its pre-call snapshot (removed bytes preserved at `{saved_path}`). {deny}"
-            ));
+            match preserve_reverted_bytes(data_dir, &rel, &cur_bytes) {
+                Ok(saved_path) => {
+                    if let Err(err) = std::fs::write(&abs, &prev_snap.bytes) {
+                        if !ledger.rejected_disk_debts.iter().any(|(k, _)| k == &abs_key) {
+                            ledger
+                                .rejected_disk_debts
+                                .push((abs_key.clone(), rel.clone()));
+                        }
+                        alerts.push(format!(
+                            "Vestige Effect Gate [OP-REJECTED-ALT]: failed restoring `{rel}` after backing up removed bytes to `{saved_path}` ({err}). {deny}"
+                        ));
+                    } else {
+                        ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
+                        alerts.push(format!(
+                            "Vestige Effect Gate [OP-REJECTED-ALT-REVERTED]: `{rel}` was modified by an opaque or background write introducing a rejected alternative and was restored to its pre-call snapshot (removed bytes preserved at `{saved_path}`). {deny}"
+                        ));
+                    }
+                }
+                Err(backup_err) => {
+                    if !ledger.rejected_disk_debts.iter().any(|(k, _)| k == &abs_key) {
+                        ledger
+                            .rejected_disk_debts
+                            .push((abs_key.clone(), rel.clone()));
+                    }
+                    alerts.push(format!(
+                        "Vestige Effect Gate [OP-BACKUP-FAILED]: refused to restore `{rel}` because backup copy could not be confirmed ({backup_err}); file left untouched on disk. {deny}"
+                    ));
+                }
+            }
         } else {
-            // Harmless change: keep on disk, advance baseline snapshot, and keep in ledger.edited.
+            let cur_s = String::from_utf8_lossy(&cur_bytes);
+            if check_counterfactual_rejected_alternatives(
+                storage,
+                &rel,
+                &rel,
+                None,
+                Some(&cur_s),
+                cwd,
+            )
+            .is_none()
+            {
+                ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
+            }
             ledger.effect_snapshots.insert(
-                rel.clone(),
+                abs_key.clone(),
                 FileEffectSnapshot {
                     rel_path: rel,
-                    abs_path: abs.to_string_lossy().to_string(),
+                    abs_path: abs_key,
                     blake3_hex: cur_hex,
                     bytes: cur_bytes,
                 },
@@ -3424,9 +3562,13 @@ fn verify_and_restore_effect_snapshots(
     alerts
 }
 
-fn preserve_reverted_bytes(data_dir: &Path, rel_path: &str, removed_bytes: &[u8]) -> String {
+fn preserve_reverted_bytes(
+    data_dir: &Path,
+    rel_path: &str,
+    removed_bytes: &[u8],
+) -> Result<String, String> {
     let dir = data_dir.join("reflex").join("reverted");
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create reverted dir failed: {e}"))?;
     let safe_name: String = rel_path
         .chars()
         .map(|c| {
@@ -3439,8 +3581,17 @@ fn preserve_reverted_bytes(data_dir: &Path, rel_path: &str, removed_bytes: &[u8]
         .collect();
     let ts = Utc::now().timestamp_millis();
     let dest = dir.join(format!("{ts}_{safe_name}.removed"));
-    let _ = std::fs::write(&dest, removed_bytes);
-    dest.to_string_lossy().to_string()
+    let mut f = std::fs::File::create(&dest).map_err(|e| format!("create backup failed: {e}"))?;
+    std::io::Write::write_all(&mut f, removed_bytes)
+        .map_err(|e| format!("write backup failed: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("sync backup failed: {e}"))?;
+    drop(f);
+    let read_back = std::fs::read(&dest).map_err(|e| format!("verify backup read failed: {e}"))?;
+    if read_back != removed_bytes {
+        return Err("backup read-back byte mismatch".into());
+    }
+    Ok(dest.to_string_lossy().to_string())
 }
 
 fn extract_shell_write_candidates(
@@ -3558,6 +3709,13 @@ pub fn sync_offline_lessons_snapshot(storage: &Storage) {
         if rejected.is_empty() {
             continue;
         }
+        let repo_roots: Vec<String> = node
+            .tags
+            .iter()
+            .filter_map(|t| t.strip_prefix("git-root:"))
+            .map(normalize_repo_tag_path)
+            .filter(|s| !s.is_empty())
+            .collect();
         for tag in &node.tags {
             if let Some(rel) = tag.strip_prefix("file:") {
                 let clean = rel.trim().trim_start_matches("./").replace('\\', "/");
@@ -3567,6 +3725,7 @@ pub fn sync_offline_lessons_snapshot(storage: &Storage) {
                         "file": clean,
                         "invariant": dw.invariant,
                         "rejected": rejected,
+                        "repo_roots": repo_roots,
                     }));
                 }
             }
@@ -3783,14 +3942,44 @@ fn debts(
         && !inp.cwd.is_empty()
         && matches!(inp.event.as_str(), "Stop" | "SubagentStop")
     {
-        let s = g.session(&inp.session);
-        let reverted = verify_and_restore_effect_snapshots(
-            &mut s.ledger,
-            storage.as_ref(),
-            &inp.cwd,
-            storage.data_dir(),
-        );
+        let (reverted, disk_debts) = {
+            let s = g.session(&inp.session);
+            let rev = verify_and_restore_effect_snapshots(
+                &mut s.ledger,
+                storage.as_ref(),
+                &inp.cwd,
+                storage.data_dir(),
+            );
+            (rev, s.ledger.rejected_disk_debts.clone())
+        };
         reasons.extend(reverted);
+        let mut remaining_disk_debts = Vec::new();
+        let disk_base = find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone());
+        for (abs_key, rel) in disk_debts {
+            let full = Path::new(&disk_base).join(&rel);
+            let full_key = canonical_abs_key(&full);
+            if full_key != abs_key {
+                remaining_disk_debts.push((abs_key, rel));
+                continue;
+            }
+            if let Ok(disk_bytes) = std::fs::read(&full) {
+                let disk_s = String::from_utf8_lossy(&disk_bytes);
+                if let Some(deny) = check_counterfactual_rejected_alternatives(
+                    storage.as_ref(),
+                    &rel,
+                    &rel,
+                    None,
+                    Some(&disk_s),
+                    &inp.cwd,
+                ) {
+                    reasons.push(format!(
+                        "Turn blocked [OP-REJECTED-ALT-DEBT]: `{rel}` on disk contains a rejected value forbidden by an active lesson. Remove the rejected value or supersede the lesson before stopping. {deny}"
+                    ));
+                    remaining_disk_debts.push((abs_key, rel));
+                }
+            }
+        }
+        g.session(&inp.session).ledger.rejected_disk_debts = remaining_disk_debts;
     }
     let (edited, saved, gates, last_prompt) = {
         let s = g.session(&inp.session);

@@ -37,6 +37,7 @@ mod witness;
 pub use enforce::{
     coach_replay_jsonl, ensure_compiled_rules_bootstrapped, sync_offline_lessons_snapshot,
 };
+pub(crate) use enforce::repo_tag_matches_cwd;
 pub use stale::record as record_retirement;
 pub(crate) use witness::{actor_for, config_for, session_tag};
 

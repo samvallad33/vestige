@@ -1875,9 +1875,13 @@ pub fn simulate_edit_blast_radius(
     let mut historical_failures = Vec::new();
     let (mut ef, mut ep, mut nf) = (0u64, 0u64, 0u64);
 
+    let cwd_str = cwd.and_then(|p| p.to_str()).unwrap_or("");
     let has_dir_sep = norm.contains('/');
     let mut eval_node = |id: &String, tags: &[String], _node_type: &str, _content: &str| {
         if retired.contains(id) {
+            return;
+        }
+        if !cwd_str.is_empty() && !crate::tools::reflex::repo_tag_matches_cwd(tags, cwd_str) {
             return;
         }
         let touches_file = tags.iter().any(|t| {

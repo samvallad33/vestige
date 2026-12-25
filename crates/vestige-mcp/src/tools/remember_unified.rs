@@ -372,6 +372,32 @@ pub async fn execute_with_authority(
     let mut anchor_drafts: Vec<AnchorDraft> = Vec::new();
     let repo_dir_opt = fence_base_dir(&raw_args, &parsed);
 
+    if let Some(repo_dir) = repo_dir_opt
+        && Path::new(repo_dir).is_dir()
+        && is_git_worktree(repo_dir)
+    {
+        let mut cur = std::fs::canonicalize(repo_dir).unwrap_or_else(|_| PathBuf::from(repo_dir));
+        let mut git_root = cur.clone();
+        for _ in 0..32 {
+            if cur.join(".git").exists() {
+                git_root = cur.clone();
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent.to_path_buf();
+        }
+        let mut norm_root = git_root.to_string_lossy().replace('\\', "/");
+        if let Some(rest) = norm_root.strip_prefix("//?/") {
+            norm_root = rest.to_string();
+        }
+        let clean_root = norm_root.trim_end_matches('/');
+        if !clean_root.is_empty() {
+            push_unique(&mut extra_tags, format!("git-root:{clean_root}"));
+        }
+    }
+
     if is_codebase && let Some(files) = &parsed.files {
         for f in files {
             let norm = normalize_file_anchor(f);
