@@ -420,6 +420,11 @@ fn parse_permit_expiry_epoch(val: &Value) -> Option<i64> {
 }
 
 pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) -> bool {
+    if action_digest.is_empty()
+        || !action_digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
     let permits = operator_home.join("permits");
     let permit_path = permits.join(format!("{action_digest}.json"));
     let Ok(raw) = fs::read_to_string(&permit_path) else {

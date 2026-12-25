@@ -6723,7 +6723,10 @@ fn run_gate_hook(source: String, write_receipt: bool) -> anyhow::Result<()> {
     if n as u64 > MAX_STDIN_BYTES {
         anyhow::bail!("stdin payload exceeds {MAX_STDIN_BYTES} byte cap");
     }
-    let req = vestige_mcp::native_gate::request_from_hook_stdin(&source, &raw);
+    let mut req = vestige_mcp::native_gate::request_from_hook_stdin(&source, &raw);
+    if req.runtime == "self-test" {
+        req.runtime = "external".to_string();
+    }
     let mut verdict = vestige_mcp::native_gate::evaluate_gate_request(req.clone());
     let mut decision_override = None;
     if verdict.decision == vestige_core::GuardDecision::Deny {
@@ -6777,7 +6780,11 @@ fn run_gate_check(
 ) -> anyhow::Result<()> {
     let req = vestige_core::GuardEvalRequest {
         event: "PreToolUse".into(),
-        runtime,
+        runtime: if runtime == "self-test" {
+            "external".into()
+        } else {
+            runtime
+        },
         tool_name: tool,
         command,
         file_path: file,

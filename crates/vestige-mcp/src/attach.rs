@@ -29,6 +29,8 @@ use crate::server::McpServer;
 pub const LOCK_FILE: &str = ".serve.lock";
 pub const ENDPOINT_FILE: &str = ".serve.endpoint";
 pub const CONTROL_FILE: &str = ".serve.control";
+pub const HOOK_TOKEN_FILE: &str = ".serve.hook";
+pub const DASHBOARD_TOKEN_FILE: &str = ".serve.dashboard";
 pub const SOCKET_FILE: &str = ".serve.sock";
 /// Distinct role-scoped socket filenames and leader lock under `run/`.
 pub const AGENT_SOCKET_FILE: &str = "agent.sock";
@@ -536,12 +538,32 @@ fn publish_control_token(data_dir: &Path, control_token: &str) -> io::Result<()>
     )
 }
 
+fn publish_role_token(data_dir: &Path, file: &str, tok: &str) -> io::Result<()> {
+    write_private_atomic(data_dir, file, format!("{tok}\n").as_bytes())
+}
+
+pub fn read_dashboard_token(data_dir: &Path) -> Option<String> {
+    fs::read_to_string(data_dir.join(DASHBOARD_TOKEN_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 32)
+}
+
+pub fn read_hook_token(data_dir: &Path) -> Option<String> {
+    fs::read_to_string(data_dir.join(HOOK_TOKEN_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 32)
+}
+
 /// Remove the endpoint file while it still names `endpoint`, and this
 /// owner's socket. The caller holds the lock, so no other owner can have
 /// published in between.
 fn retire_endpoint(data_dir: &Path, endpoint: &Endpoint, retire_control: bool) {
     if read_endpoint(data_dir).as_ref() == Some(endpoint) {
         let _ = fs::remove_file(data_dir.join(ENDPOINT_FILE));
+        let _ = fs::remove_file(data_dir.join(HOOK_TOKEN_FILE));
+        let _ = fs::remove_file(data_dir.join(DASHBOARD_TOKEN_FILE));
         if retire_control {
             let _ = fs::remove_file(data_dir.join(CONTROL_FILE));
         }
@@ -694,12 +716,18 @@ impl AttachPoint {
         } else {
             None
         };
+        let hook_token = new_token()?;
+        publish_role_token(data_dir, HOOK_TOKEN_FILE, &hook_token)?;
+        let dash_token = new_token()?;
+        publish_role_token(data_dir, DASHBOARD_TOKEN_FILE, &dash_token)?;
         publish_endpoint(data_dir, &endpoint)?;
         let gate = Arc::new(Gate::default());
         let allow_control = role == EndpointRole::Admin;
         let accept = tokio::spawn(accept_loop(
             listener,
             Arc::from(endpoint.token.as_str()),
+            Arc::from(hook_token.as_str()),
+            Arc::from(dash_token.as_str()),
             control_token,
             Arc::clone(&gate),
             Arc::new(Services {
@@ -755,6 +783,8 @@ type PendingHandshakes = Arc<Mutex<VecDeque<(u64, Arc<Notify>)>>>;
 async fn accept_loop(
     mut listener: Listener,
     token: Arc<str>,
+    hook_token: Arc<str>,
+    dashboard_token: Arc<str>,
     control_token: Option<Arc<str>>,
     gate: Arc<Gate>,
     services: Arc<Services>,
@@ -786,12 +816,14 @@ async fn accept_loop(
         }
         let pending = Arc::clone(&pending);
         let token = Arc::clone(&token);
+        let hook_token = Arc::clone(&hook_token);
+        let dashboard_token = Arc::clone(&dashboard_token);
         let control_token = control_token.clone();
         let gate = Arc::clone(&gate);
         let services = Arc::clone(&services);
         tokio::spawn(async move {
             let admitted = tokio::select! {
-                admitted = admit(read, write, &token, control_token.as_deref(), &gate) => admitted,
+                admitted = admit(read, write, &token, &hook_token, &dashboard_token, control_token.as_deref(), &gate) => admitted,
                 () = evict.notified() => None,
             };
             pending
@@ -884,6 +916,8 @@ async fn admit(
     read: ReadHalf,
     writer: WriteHalf,
     token: &str,
+    hook_token: &str,
+    dashboard_token: &str,
     control_token: Option<&str>,
     gate: &Arc<Gate>,
 ) -> Option<Admitted> {
@@ -903,7 +937,13 @@ async fn admit(
         (None, _, _) => Request::Session {
             control_plane: false,
         },
-        (Some("hook"), None, None) => Request::HookScoped,
+        (Some("hook"), Some(presented_hook), None) => {
+            if !bool::from(presented_hook.as_bytes().ct_eq(hook_token.as_bytes())) {
+                debug!("attach refused: invalid hook-scoped token");
+                return None;
+            }
+            Request::HookScoped
+        }
         (Some("control"), Some(presented_ctrl), None) => {
             let Some(expected) = control_token else {
                 debug!("attach refused: control-plane disabled on this endpoint");
@@ -917,9 +957,15 @@ async fn admit(
                 control_plane: true,
             }
         }
-        (Some("dashboard"), Some(port), None) => Request::Dashboard {
-            port: port.parse().ok()?,
-        },
+        (Some("dashboard"), Some(port), Some(presented_dash)) => {
+            if !bool::from(presented_dash.as_bytes().ct_eq(dashboard_token.as_bytes())) {
+                debug!("attach refused: invalid dashboard token");
+                return None;
+            }
+            Request::Dashboard {
+                port: port.parse().ok()?,
+            }
+        }
         _ => {
             debug!("attach refused: unknown request");
             return None;
@@ -984,7 +1030,8 @@ pub async fn attach(data_dir: &Path) -> Option<Attachment> {
 }
 
 pub async fn attach_hook_scoped(data_dir: &Path) -> Option<Attachment> {
-    attach_with_request(data_dir, " hook").await
+    let hook = read_hook_token(data_dir)?;
+    attach_with_request(data_dir, &format!(" hook {hook}")).await
 }
 
 pub async fn attach_control(data_dir: &Path) -> Option<Attachment> {
@@ -1414,7 +1461,17 @@ impl DashboardLease {
 }
 
 pub async fn request_dashboard(data_dir: &Path, port: u16) -> io::Result<DashboardLease> {
-    let request = format!(" dashboard {port}");
+    let Some(dash_token) = read_dashboard_token(data_dir) else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "missing or unreadable {} in {}",
+                DASHBOARD_TOKEN_FILE,
+                data_dir.display()
+            ),
+        ));
+    };
+    let request = format!(" dashboard {port} {dash_token}");
     let Some((reader, writer, answer, endpoint)) =
         greet(data_dir, &request, Duration::from_secs(30)).await
     else {

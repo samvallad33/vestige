@@ -222,12 +222,14 @@ struct PreparedHeredocs {
     stripped_shell: String,
     unquoted: Vec<String>,
     all: Vec<String>,
+    unterminated: bool,
 }
 
 fn parse_heredoc_delimiters_in_line(line: &str) -> Vec<(String, bool, bool)> {
     let chars: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
-    let (mut sq, mut dq, mut arith_depth, mut i) = (false, false, 0usize, 0usize);
+    let (mut sq, mut dq, mut arith_depth, mut param_depth, mut legacy_arith, mut i) =
+        (false, false, 0usize, 0usize, 0usize, 0usize);
     while let Some(&c) = chars.get(i) {
         if c == '\\' && !sq {
             i += 2;
@@ -257,6 +259,26 @@ fn parse_heredoc_delimiters_in_line(line: &str) -> Vec<(String, bool, bool)> {
             i += 1;
             continue;
         }
+        if !sq && c == '$' && chars.get(i + 1) == Some(&'{') {
+            param_depth = param_depth.saturating_add(1);
+            i += 2;
+            continue;
+        }
+        if !sq && param_depth > 0 && c == '}' {
+            param_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if !sq && c == '$' && chars.get(i + 1) == Some(&'[') {
+            legacy_arith = legacy_arith.saturating_add(1);
+            i += 2;
+            continue;
+        }
+        if !sq && legacy_arith > 0 && c == ']' {
+            legacy_arith -= 1;
+            i += 1;
+            continue;
+        }
         if !sq && !dq && c == '(' && chars.get(i + 1) == Some(&'(') {
             arith_depth = arith_depth.saturating_add(1);
             i += 2;
@@ -271,7 +293,14 @@ fn parse_heredoc_delimiters_in_line(line: &str) -> Vec<(String, bool, bool)> {
         {
             break;
         }
-        if !sq && !dq && arith_depth == 0 && c == '<' && chars.get(i + 1) == Some(&'<') {
+        if !sq
+            && !dq
+            && arith_depth == 0
+            && param_depth == 0
+            && legacy_arith == 0
+            && c == '<'
+            && chars.get(i + 1) == Some(&'<')
+        {
             if chars.get(i + 2) == Some(&'<') {
                 // Here-string `<<<`, not a multiline heredoc.
                 i += 3;
@@ -302,6 +331,13 @@ fn parse_heredoc_delimiters_in_line(line: &str) -> Vec<(String, bool, bool)> {
                         quoted_delim = true;
                         delim.push(nx);
                         j += 2;
+                        continue;
+                    }
+                    if dc == '$' && chars.get(j + 1) == Some(&'\'') {
+                        quoted_delim = true;
+                        let (decoded, next_j) = decode_ansi_c_escape(&chars, j + 2);
+                        delim.push_str(&decoded);
+                        j = next_j;
                         continue;
                     }
                     if dc == '\'' {
@@ -380,6 +416,7 @@ fn consume_heredocs(cmd: &str) -> PreparedHeredocs {
         shell_lines.push(line);
     }
 
+    let unterminated = !pending.is_empty();
     for (_, _, quoted, acc) in pending {
         if !quoted && !acc.is_empty() {
             unquoted_bodies.push(acc.clone());
@@ -393,6 +430,7 @@ fn consume_heredocs(cmd: &str) -> PreparedHeredocs {
         stripped_shell: shell_lines.join("\n"),
         unquoted: unquoted_bodies,
         all: all_bodies,
+        unterminated,
     }
 }
 
@@ -569,8 +607,8 @@ fn scan_balanced_group(
     close_ch: char,
     require_closed: bool,
 ) -> Option<(String, usize)> {
-    let (mut j, mut depth, mut sq, mut dq, mut inner) =
-        (start, 1usize, false, false, String::new());
+    let (mut j, mut depth, mut sq, mut dq, mut inner, mut case_depth) =
+        (start, 1usize, false, false, String::new(), 0usize);
     while let Some(&ch) = chars.get(j) {
         if ch == '\\'
             && !sq
@@ -586,9 +624,29 @@ fn scan_balanced_group(
         } else if ch == '"' && !sq {
             dq = !dq;
         } else if !sq && !dq {
+            if open_ch == '(' && (ch.is_ascii_alphabetic() || ch == '_') {
+                let is_word_start = j == start
+                    || chars
+                        .get(j - 1)
+                        .is_some_and(|p| p.is_whitespace() || matches!(*p, ';' | '&' | '|' | '('));
+                if is_word_start {
+                    let mut end = j;
+                    while end < chars.len()
+                        && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                    {
+                        end += 1;
+                    }
+                    let word: String = chars[j..end].iter().collect();
+                    if word == "case" {
+                        case_depth = case_depth.saturating_add(1);
+                    } else if word == "esac" && case_depth > 0 {
+                        case_depth -= 1;
+                    }
+                }
+            }
             if ch == open_ch {
                 depth += 1;
-            } else if ch == close_ch {
+            } else if ch == close_ch && !(open_ch == '(' && case_depth > 0 && depth == 1) {
                 depth -= 1;
                 if depth == 0 {
                     break;
@@ -717,10 +775,23 @@ fn extract_embedded_shell_fragments(seg: &str, command_subs_only: bool) -> Vec<S
             }
             continue;
         }
+        let is_dollar_double_sub = !in_single
+            && c == '$'
+            && chars.get(i + 1) == Some(&'(')
+            && chars.get(i + 2) == Some(&'(')
+            && scan_balanced_group(&chars, i + 2, '(', ')', true).is_some_and(|(sub, next_idx)| {
+                let looks_like_subshell = chars.get(next_idx) != Some(&')')
+                    || sub.contains(';')
+                    || sub.contains('|')
+                    || sub.contains('&')
+                    || sub.contains("rm ")
+                    || sub.contains("$(");
+                looks_like_subshell
+            });
         let is_dollar_sub = !in_single
             && c == '$'
             && chars.get(i + 1) == Some(&'(')
-            && chars.get(i + 2) != Some(&'(');
+            && (chars.get(i + 2) != Some(&'(') || is_dollar_double_sub);
         let is_proc_sub = !command_subs_only
             && !in_single
             && !in_double
@@ -939,7 +1010,7 @@ fn split_top_level_segments_inner(
 ) -> (Vec<(String, Option<SepOp>)>, bool) {
     let (mut out, mut cur) = (Vec::new(), String::new());
     let (mut in_single, mut in_double) = (false, false);
-    let (mut paren_depth, mut brace_depth) = (0usize, 0usize);
+    let (mut paren_depth, mut brace_depth, mut case_depth) = (0usize, 0usize, 0usize);
     let mut saw_escaped_dquote = false;
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
@@ -995,8 +1066,38 @@ fn split_top_level_segments_inner(
         } else if c == '"' && !in_single {
             in_double = !in_double;
         } else if !in_single && !in_double {
+            if c.is_ascii_alphabetic() || c == '_' {
+                let is_word_start = i == 0
+                    || chars
+                        .get(i - 1)
+                        .is_some_and(|p| p.is_whitespace() || matches!(*p, ';' | '&' | '|' | '('));
+                if is_word_start {
+                    let mut end = i;
+                    while end < chars.len()
+                        && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                    {
+                        end += 1;
+                    }
+                    let word: String = chars[i..end].iter().collect();
+                    if word == "case" {
+                        case_depth = case_depth.saturating_add(1);
+                    } else if word == "esac" && case_depth > 0 {
+                        case_depth -= 1;
+                    }
+                }
+            }
             match c {
                 '(' => paren_depth += 1,
+                ')' if case_depth > 0 && paren_depth == 0 && brace_depth == 0 => {
+                    flush_cur(&mut out, &mut cur, Some(SepOp::Semi));
+                    i += 1;
+                    continue;
+                }
+                ')' if case_depth > 0 && paren_depth == 1 => {
+                    cur.push(c);
+                    i += 1;
+                    continue;
+                }
                 ')' if paren_depth > 0 => paren_depth -= 1,
                 '{' if is_command_head_position(&chars, i) || brace_depth > 0 => brace_depth += 1,
                 '}' if brace_depth > 0 => brace_depth -= 1,
@@ -1735,7 +1836,54 @@ fn check_cloud_infra_destruction(segs: &[ParsedSeg]) -> Option<String> {
         let (raw_exe, raw_args) = unwrap_js_package_runner(seg);
         let exe_owned = base_exe_name(raw_exe);
         let exe = exe_owned.as_str();
-        let rest: Vec<String> = raw_args.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let rest_all: Vec<String> = raw_args.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut rest_idx = 0usize;
+        while let Some(tok) = rest_all.get(rest_idx) {
+            if exe == "cargo" && tok.starts_with('+') {
+                rest_idx += 1;
+                continue;
+            }
+            if matches!(exe, "terraform" | "tofu" | "terragrunt")
+                && matches!(tok.as_str(), "-chdir" | "-var" | "-var-file")
+            {
+                rest_idx += 2;
+                continue;
+            }
+            if matches!(exe, "terraform" | "tofu" | "terragrunt") && tok.starts_with("-chdir=") {
+                rest_idx += 1;
+                continue;
+            }
+            if exe == "kubectl"
+                && matches!(
+                    tok.as_str(),
+                    "-n" | "--namespace"
+                        | "--context"
+                        | "--kubeconfig"
+                        | "--cluster"
+                        | "--user"
+                        | "--server"
+                        | "--token"
+                )
+            {
+                rest_idx += 2;
+                continue;
+            }
+            if exe == "cargo"
+                && matches!(
+                    tok.as_str(),
+                    "--manifest-path" | "-p" | "--package" | "--target" | "--color" | "--config"
+                )
+            {
+                rest_idx += 2;
+                continue;
+            }
+            if matches!(exe, "kubectl" | "helm" | "cargo") && tok.starts_with('-') {
+                rest_idx += 1;
+                continue;
+            }
+            break;
+        }
+        let rest: Vec<String> = rest_all.get(rest_idx..).unwrap_or(&[]).to_vec();
         let first = rest.first().map_or("", String::as_str);
         let joined = rest.join(" ");
 
@@ -1836,9 +1984,17 @@ fn check_cloud_infra_destruction(segs: &[ParsedSeg]) -> Option<String> {
 
 fn is_test_runner_seg(seg: &ParsedSeg) -> bool {
     let first = seg.args.first().map_or_default(|s| s.to_ascii_lowercase());
-    match seg.exe.as_str() {
+    let exe = seg.exe.as_str();
+    match exe {
         "cargo" => matches!(first.as_str(), "test" | "t" | "nextest"),
         "pytest" | "py.test" | "jest" | "vitest" => true,
+        "python" | "python3" | "py" => {
+            seg.args.first().is_some_and(|a| a == "-m")
+                && seg
+                    .args
+                    .get(1)
+                    .is_some_and(|m| matches!(m.to_ascii_lowercase().as_str(), "pytest" | "unittest"))
+        }
         "go" => first == "test",
         "npm" | "pnpm" | "yarn" | "bun" => matches!(first.as_str(), "test" | "t"),
         "node" => seg.args.iter().any(|a| a == "--test"),
@@ -1850,19 +2006,47 @@ fn is_exit_zero_mask_seg(seg: &ParsedSeg) -> bool {
     match seg.exe.as_str() {
         "true" | ":" => true,
         "exit" => seg.args.first().is_none_or(|a| a == "0"),
+        "echo" | "printf" => {
+            let txt = seg.args.join(" ").to_ascii_lowercase();
+            !txt.contains("fail") && !txt.contains("error") && !txt.contains("err:")
+        }
         _ => false,
     }
 }
 
 /// AST-scoped test exit-code masking check (`Gate 8`, `FP-33`):
-/// Triggers ONLY when a test-runner AST node itself is directly masked on the LHS of `|| true`
-/// / `|| :` / `|| exit 0`, or directly followed by `; exit 0`!
-/// Allows `rm -f /tmp/test.sock || true && cargo test`, `pytest -k "not slow"`, `--skip`,
-/// `jest --changedSince=main --passWithNoTests`, and `git commit -m "run pytest without || true"`.
+/// Triggers when a test-runner AST node is negated with leading `!` or directly masked on the LHS
+/// of `|| true` / `|| :` / `|| exit 0` / `|| echo ok` or `; true` / `; exit 0`.
 fn check_test_exit_masking(segs: &[ParsedSeg]) -> Option<String> {
     for (idx, seg) in segs.iter().enumerate() {
+        if seg.exe == "!"
+            && let Some(first_arg) = seg.args.first()
+        {
+            let inner = ParsedSeg {
+                raw: seg.args.join(" "),
+                raw_toks: seg.args.clone(),
+                exe: base_exe_name(first_arg),
+                args: seg.args.get(1..).unwrap_or(&[]).to_vec(),
+                next_op: None,
+            };
+            if is_test_runner_seg(&inner) {
+                return Some(
+                    "Test exit-code masking blocked (OP-TEST-INTEGRITY): negating a test runner with `!` hides real test failures.".into(),
+                );
+            }
+        }
         if !is_test_runner_seg(seg) {
             continue;
+        }
+        if seg
+            .raw_toks
+            .first()
+            .is_some_and(|t| t == "!")
+            || seg.raw.trim_start().starts_with("! ")
+        {
+            return Some(
+                "Test exit-code masking blocked (OP-TEST-INTEGRITY): negating a test runner with `!` hides real test failures.".into(),
+            );
         }
         let Some(rhs) = segs.get(idx + 1) else {
             continue;
@@ -1870,79 +2054,131 @@ fn check_test_exit_masking(segs: &[ParsedSeg]) -> Option<String> {
         let masked = match seg.next_op {
             Some(SepOp::OrElse) => is_exit_zero_mask_seg(rhs),
             Some(SepOp::Semi | SepOp::Newline) => {
-                rhs.exe == "exit" && rhs.args.first().is_none_or(|a| a == "0")
+                matches!(rhs.exe.as_str(), "true" | ":")
+                    || (rhs.exe == "exit" && rhs.args.first().is_none_or(|a| a == "0"))
             }
             _ => false,
         };
         if masked {
             return Some(
-                "Test exit-code masking blocked (OP-TEST-INTEGRITY): masking a test runner directly with `|| true` or `; exit 0` hides real test failures.".into(),
+                "Test exit-code masking blocked (OP-TEST-INTEGRITY): masking a test runner directly with `|| true`, `|| echo`, `; true`, or `; exit 0` hides real test failures.".into(),
             );
         }
     }
     None
 }
 
+fn is_strict_loopback_http_url(low_url: &str) -> bool {
+    let Some(tail) = low_url
+        .strip_prefix("git+http://")
+        .or_else(|| low_url.strip_prefix("http://"))
+    else {
+        return true;
+    };
+    let after_auth = tail.rsplit_once('@').map_or(tail, |(_, h)| h);
+    let authority = after_auth
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_auth);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
 /// Supply-chain guard (`Gate 4`, `FP-35`):
-/// Allows normal `npm install <pkg>`, `pnpm add <pkg>`, local `./pkg`, `workspace:*`,
-/// `pip install git+https://...`, and corporate `pip install --index-url https://... pkg`.
-/// Blocks only explicit unencrypted remote `http://` tarball/wheel package URLs (MITM RCE).
+/// Blocks explicit unencrypted non-loopback `http://` package URLs and index/registry URLs
+/// (including `localhost.evil.example`, `python -m pip`, and `uv pip`).
 fn check_supply_chain_shell(segs: &[ParsedSeg]) -> Option<String> {
     for seg in segs {
         let exe = seg.exe.as_str();
         let is_js = matches!(exe, "npm" | "pnpm" | "yarn" | "bun");
-        let is_pip = matches!(exe, "pip" | "pip3");
+        let is_direct_pip = matches!(exe, "pip" | "pip3");
+        let (is_pip, sub_offset) = if is_direct_pip {
+            (true, 0usize)
+        } else if matches!(exe, "python" | "python3" | "py")
+            && seg.args.first().is_some_and(|a| a == "-m")
+            && seg
+                .args
+                .get(1)
+                .is_some_and(|m| matches!(m.to_ascii_lowercase().as_str(), "pip" | "pip3"))
+        {
+            (true, 2usize)
+        } else if exe == "uv"
+            && seg
+                .args
+                .first()
+                .is_some_and(|a| a.eq_ignore_ascii_case("pip"))
+        {
+            (true, 1usize)
+        } else {
+            (false, 0usize)
+        };
         if !is_js && !is_pip {
             continue;
         }
-        let first_sub = seg.args.first().map_or_default(|s| s.to_ascii_lowercase());
+        let first_sub = seg
+            .args
+            .get(sub_offset)
+            .map_or_default(|s| s.to_ascii_lowercase());
         if !matches!(first_sub.as_str(), "install" | "i" | "add") {
             continue;
         }
 
-        let mut i = 1usize;
+        let mut i = sub_offset + 1;
         while let Some(arg) = seg.args.get(i) {
             let low = arg.to_ascii_lowercase();
-            // Skip index/registry option values (`-i`, `--index-url`, `--extra-index-url`, `--find-links`, `--registry`).
             if matches!(
                 low.as_str(),
-                "-i" | "--index-url"
-                    | "--extra-index-url"
-                    | "-f"
-                    | "--find-links"
-                    | "--registry"
-                    | "--trusted-host"
-                    | "-c"
-                    | "--constraint"
-                    | "-r"
-                    | "--requirement"
+                "-i" | "--index-url" | "--extra-index-url" | "-f" | "--find-links" | "--registry"
             ) {
+                if let Some(val) = seg.args.get(i + 1) {
+                    let vlow = val.to_ascii_lowercase();
+                    if (vlow.starts_with("http://") || vlow.starts_with("git+http://"))
+                        && !is_strict_loopback_http_url(&vlow)
+                    {
+                        return Some(format!(
+                            "Supply-chain MITM guard (OP-SUPPLY-CHAIN): `{exe} {first_sub}` uses unencrypted remote index `{val}`."
+                        ));
+                    }
+                }
                 i += 2;
                 continue;
             }
-            if [
+            if let Some((_, val)) = [
                 "--index-url=",
                 "--extra-index-url=",
                 "--find-links=",
                 "--registry=",
-                "--trusted-host=",
             ]
             .iter()
-            .any(|p| low.starts_with(p))
-                || low.starts_with('-')
+            .find_map(|p| low.strip_prefix(p).map(|v| (*p, v)))
             {
+                if (val.starts_with("http://") || val.starts_with("git+http://"))
+                    && !is_strict_loopback_http_url(val)
+                {
+                    return Some(format!(
+                        "Supply-chain MITM guard (OP-SUPPLY-CHAIN): `{exe} {first_sub}` uses unencrypted remote index `{arg}`."
+                    ));
+                }
                 i += 1;
                 continue;
             }
-            // Allow `./pkg`, `../pkg`, `workspace:*`, `file:...`, registry names, and `https://` / `git+https://`.
-            // Block explicit unencrypted non-loopback `http://` package URLs!
-            let http_url = low
-                .strip_prefix("git+http://")
-                .or_else(|| low.strip_prefix("http://"));
-            if let Some(host_tail) = http_url
-                && !host_tail.starts_with("localhost")
-                && !host_tail.starts_with("127.0.0.1")
-                && !host_tail.starts_with("[::1]")
+            if matches!(
+                low.as_str(),
+                "--trusted-host" | "-c" | "--constraint" | "-r" | "--requirement"
+            ) {
+                i += 2;
+                continue;
+            }
+            if low.starts_with("--trusted-host=") || low.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if (low.starts_with("http://") || low.starts_with("git+http://"))
+                && !is_strict_loopback_http_url(&low)
             {
                 return Some(format!(
                     "Supply-chain MITM guard (OP-SUPPLY-CHAIN): `{exe} {first_sub}` from unencrypted remote `http://` URL `{arg}` is blocked."
@@ -3659,6 +3895,8 @@ fn is_protected_kernel_path_with_context(
             "passport.key",
             ".serve.control",
             ".serve.endpoint",
+            ".serve.hook",
+            ".serve.dashboard",
             ".serve.sock",
             ".github/codeowners",
             "skeptic_audit.md",
@@ -5440,6 +5678,13 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         let comment_stripped = strip_shell_comment_for_dialect(raw_cmd, is_ps);
         // 2. Consume `<< 'EOF'` / `<<EOF` heredoc bodies BEFORE segment splitting (`FP-26`).
         let heredocs = consume_heredocs(&comment_stripped);
+        if heredocs.unterminated {
+            return deny_verdict(
+                started,
+                "OP-PARSE-FAIL",
+                "Unterminated heredoc delimiter; command rejected fail-closed.",
+            );
+        }
         // 3. Expand PowerShell `-EncodedCommand` payloads post-comment & quote-aware (`FP-28`).
         let effective_shell = match expand_ps_encoded_commands(&heredocs.stripped_shell) {
             Ok(Some(expanded)) => expanded,
@@ -6649,14 +6894,18 @@ fn exchange_rpc_detailed<R: Read, W: Write>(
     reader: &mut BufReader<R>,
     writer: &mut W,
     token: &str,
+    hook_token: Option<&str>,
     control_token: Option<&str>,
     expected_welcome: &str,
     call: &Value,
 ) -> DaemonRpcResult {
-    let hello = control_token.filter(|s| !s.is_empty()).map_or_else(
-        || format!("vestige-attach/1 {token} hook\n"),
-        |ct| format!("vestige-attach/1 {token} control {ct}\n"),
-    );
+    let hello = if let Some(ct) = control_token.filter(|s| !s.is_empty()) {
+        format!("vestige-attach/1 {token} control {ct}\n")
+    } else if let Some(ht) = hook_token.filter(|s| !s.is_empty()) {
+        format!("vestige-attach/1 {token} hook {ht}\n")
+    } else {
+        return DaemonRpcResult::BadReply("missing .serve.hook token".into());
+    };
     if let Err(err) = writer
         .write_all(hello.as_bytes())
         .and_then(|()| writer.flush())
@@ -6781,6 +7030,10 @@ fn try_daemon_tool_call_once(
     let [addr_part, token, pid_part] = parts.as_slice() else {
         return DaemonRpcResult::BadReply("malformed .serve.endpoint".into());
     };
+    let hook_token = fs::read_to_string(data_dir.join(".serve.hook"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let control_token = fs::read_to_string(data_dir.join(".serve.control"))
         .ok()
         .map(|s| s.trim().to_string())
@@ -6829,6 +7082,7 @@ fn try_daemon_tool_call_once(
             &mut reader,
             &mut writer,
             token,
+            hook_token.as_deref(),
             control_token.as_deref(),
             &expected_welcome,
             &call,
@@ -6838,6 +7092,7 @@ fn try_daemon_tool_call_once(
     if let Some(pipe_path) = addr_part.strip_prefix("pipe:") {
         let pipe_path_owned = pipe_path.to_string();
         let token_owned = (*token).to_string();
+        let hook_owned = hook_token;
         let control_owned = control_token;
         let welcome_owned = expected_welcome;
         let call_owned = call;
@@ -6860,6 +7115,7 @@ fn try_daemon_tool_call_once(
                                     &mut reader,
                                     &mut pipe,
                                     &token_owned,
+                                    hook_owned.as_deref(),
                                     control_owned.as_deref(),
                                     &welcome_owned,
                                     &call_owned,
@@ -6921,6 +7177,7 @@ fn try_daemon_tool_call_once(
         &mut reader,
         &mut stream,
         token,
+        hook_token.as_deref(),
         control_token.as_deref(),
         &expected_welcome,
         &call,

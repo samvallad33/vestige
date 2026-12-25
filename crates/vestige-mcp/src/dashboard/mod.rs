@@ -282,7 +282,7 @@ impl AccessGuard {
             || (self.port == 0 && is_ephemeral_loopback_origin(origin))
     }
 
-    fn check(&self, method: &Method, headers: &HeaderMap) -> Result<(), Refusal> {
+    fn check(&self, method: &Method, path: &str, headers: &HeaderMap) -> Result<(), Refusal> {
         let host = headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
@@ -312,6 +312,12 @@ impl AccessGuard {
         };
 
         let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+        let path_low = path.to_ascii_lowercase();
+        let is_public_health = safe && path_low == "/api/health";
+        let is_ws = path_low == "/ws" || path_low == "/api/observatory/ws";
+        let is_api_or_ws = path_low.starts_with("/api/") || is_ws;
+        let require_read_auth =
+            std::env::var("VESTIGE_DASHBOARD_REQUIRE_READ_AUTH").ok().as_deref() == Some("1");
         let fetch_site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
         if !safe && matches!(fetch_site, Some(fs) if fs != "same-origin" && fs != "none") {
             return Err(Refusal::forbidden(
@@ -323,6 +329,7 @@ impl AccessGuard {
             || (matches!(fetch_site, Some("same-site")) && origin.is_none())
         {
             let navigation = safe
+                && !is_api_or_ws
                 && headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) == Some("navigate");
             if !navigation {
                 return Err(Refusal::forbidden(
@@ -332,8 +339,12 @@ impl AccessGuard {
             }
         }
 
-        let how = "a request that changes memory must carry Authorization: Bearer <token> (VESTIGE_AUTH_TOKEN, else the auth_token file beside this process's data directory)";
-        if safe {
+        let how = "API, WebSocket, and mutating dashboard requests must carry Authorization: Bearer <token> (VESTIGE_AUTH_TOKEN, else the auth_token file beside this process's data directory)";
+        let same_origin_ws = is_ws && origin.is_some() && !require_read_auth;
+        if is_public_health
+            || same_origin_ws
+            || (safe && !is_ws && (!is_api_or_ws || !require_read_auth))
+        {
             return Ok(());
         }
         if !headers.contains_key(header::AUTHORIZATION) {
@@ -389,7 +400,7 @@ impl IntoResponse for Refusal {
 }
 
 async fn guard_access(State(guard): State<AccessGuard>, request: Request, next: Next) -> Response {
-    match guard.check(request.method(), request.headers()) {
+    match guard.check(request.method(), request.uri().path(), request.headers()) {
         Ok(()) => next.run(request).await,
         Err(refusal) => {
             tracing::debug!(
