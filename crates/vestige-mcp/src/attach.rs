@@ -678,6 +678,9 @@ impl AttachPoint {
                 "run/leader.lock is held by another owner",
             )
         })?;
+        if role == EndpointRole::Agent {
+            let _ = fs::remove_file(data_dir.join(CONTROL_FILE));
+        }
         let (listener, addr) = Listener::bind(data_dir).await?;
         let endpoint = Endpoint {
             addr,
@@ -807,7 +810,10 @@ async fn accept_loop(
             let pid = std::process::id();
             match request {
                 Request::Session { control_plane } => {
-                    let welcome = format!("{WELCOME} {pid}\n");
+                    let welcome = format!(
+                        "{WELCOME} {pid} proto=2 ver={}\n",
+                        env!("CARGO_PKG_VERSION")
+                    );
                     if writer.write_all(welcome.as_bytes()).await.is_err()
                         || writer.flush().await.is_err()
                     {
@@ -822,7 +828,10 @@ async fn accept_loop(
                     }
                 }
                 Request::HookScoped => {
-                    let welcome = format!("{WELCOME} {pid}\n");
+                    let welcome = format!(
+                        "{WELCOME} {pid} proto=2 ver={}\n",
+                        env!("CARGO_PKG_VERSION")
+                    );
                     if writer.write_all(welcome.as_bytes()).await.is_err()
                         || writer.flush().await.is_err()
                     {
@@ -948,10 +957,15 @@ async fn greet(
         .ok()?
         .ok()?;
     let hello = format!("{HELLO} {}{request}\n", endpoint.token);
-    writer.write_all(hello.as_bytes()).await.ok()?;
-    writer.flush().await.ok()?;
-    let mut reader = BufReader::new(read);
-    let answer = read_handshake_line(&mut reader, answer_within).await?;
+    let (reader, writer, answer) = tokio::time::timeout(answer_within, async move {
+        writer.write_all(hello.as_bytes()).await.ok()?;
+        writer.flush().await.ok()?;
+        let mut reader = BufReader::new(read);
+        let answer = read_handshake_line(&mut reader, answer_within).await?;
+        Some((reader, writer, answer))
+    })
+    .await
+    .ok()??;
     Some((reader, writer, answer, endpoint))
 }
 

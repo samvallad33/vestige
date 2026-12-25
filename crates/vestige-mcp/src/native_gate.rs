@@ -822,10 +822,23 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
     {
         return false;
     }
-    if lower.starts_with("git branch") {
-        return lower.split_whitespace().skip(2).all(|a| {
+    if matches!(first, "rg" | "ripgrep")
+        && lower.split_whitespace().skip(1).any(|t| {
+            matches!(t, "--pre" | "--pre-glob")
+                || t.starts_with("--pre=")
+                || t.starts_with("--pre-glob=")
+        })
+    {
+        return false;
+    }
+    if lower.contains(['(', ')', '{', '}', '@', '$']) {
+        return false;
+    }
+    let toks: Vec<&str> = lower.split_whitespace().collect();
+    if first == "git" && toks.get(1) == Some(&"branch") {
+        return toks.iter().skip(2).all(|a| {
             matches!(
-                a,
+                *a,
                 "-a" | "--all"
                     | "-r"
                     | "--remotes"
@@ -841,6 +854,15 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
             )
         });
     }
+    let exact_git_ro = first == "git"
+        && toks
+            .get(1)
+            .is_some_and(|sub| matches!(*sub, "status" | "log" | "diff" | "show" | "rev-parse"))
+        && !toks.iter().any(|t| {
+            matches!(*t, "--ext-diff" | "-x" | "--exec")
+                || t.starts_with("--ext-diff=")
+                || t.starts_with("--exec=")
+        });
     matches!(
         first,
         "get-childitem"
@@ -860,41 +882,15 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
             | "which"
             | "where"
             | "whoami"
-    ) || [
-        "git status",
-        "git log",
-        "git diff",
-        "git show",
-        "git rev-parse",
-        "git remote -v",
-        "gh run list",
-        "gh run view",
-    ]
-    .iter()
-    .any(|p| lower.starts_with(p))
+    ) || exact_git_ro
+        || (first == "gh"
+            && toks.get(1) == Some(&"run")
+            && toks.get(2).is_some_and(|s| matches!(*s, "list" | "view")))
+        || toks.as_slice() == ["git", "remote", "-v"]
 }
 
 fn is_shell_tool(tool: &str) -> bool {
-    matches!(
-        tool.to_ascii_lowercase().as_str(),
-        "bash"
-            | "shell"
-            | "shell_command"
-            | "local_shell"
-            | "exec"
-            | "exec_command"
-            | "execute"
-            | "execute_command"
-            | "execute_bash"
-            | "container.exec"
-            | "run_shell_command"
-            | "run_command"
-            | "run_commands"
-            | "send_command_input"
-            | "terminal"
-            | "run_terminal_cmd"
-            | "powershell"
-    )
+    vestige_hook::rules::is_shell_tool_name(tool)
 }
 
 fn is_read_tool(tool: &str) -> bool {
@@ -3181,10 +3177,29 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                     };
                 let extra_paths = extract_request_candidate_paths(&req);
                 let tool_low = req.tool_name.to_ascii_lowercase();
-                let is_mut = ["write", "edit", "replace", "patch", "remember", "curate"]
-                    .iter()
-                    .any(|k| tool_low.contains(k))
-                    || req.command.is_some();
+                let is_known_read = !tool_low.starts_with("mcp__")
+                    && matches!(
+                        tool_low.as_str(),
+                        "read"
+                            | "read_file"
+                            | "read_files"
+                            | "view_file"
+                            | "grep"
+                            | "grep_search"
+                            | "glob"
+                            | "find_by_name"
+                            | "list_dir"
+                    )
+                    || matches!(
+                        tool_low.as_str(),
+                        "recall"
+                            | "causal_walk"
+                            | "mcp__vestige__recall"
+                            | "mcp__vestige__causal_walk"
+                            | "mcp__vestige_vestige__recall"
+                            | "mcp__vestige_vestige__causal_walk"
+                    );
+                let is_mut = !is_known_read;
                 let cap_ctx = vestige_hook::passport::CapabilityContext {
                     tool_name: req.tool_name.clone(),
                     target_path: req.file_path.clone(),
@@ -3192,7 +3207,8 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                     now_ms: Utc::now().timestamp_millis().max(0).cast_unsigned(),
                     is_mutation: is_mut,
                 };
-                if let Err(code) = passport.verify_in_cwd(
+                if let Err(code) = passport.verify_with_revocation(
+                    &data_dir,
                     &secret,
                     &cap_ctx,
                     req.cwd.as_deref().map(Path::new),
@@ -3655,8 +3671,11 @@ fn query_daemon_tag_nodes_sync(
         reader
             .read_line(&mut line)
             .map_err(|e| format!("read welcome: {e}"))?;
-        if line.trim_end() != expected_welcome {
-            return Err(format!("unexpected welcome: {}", line.trim_end()));
+        let trimmed = line.trim_end();
+        let ok_welcome = trimmed == expected_welcome
+            || trimmed.starts_with(&format!("{expected_welcome} "));
+        if !ok_welcome {
+            return Err(format!("unexpected welcome: {}", trimmed));
         }
         writer
             .write_all(format!("{call}\n").as_bytes())
