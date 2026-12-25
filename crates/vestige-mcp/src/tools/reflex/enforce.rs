@@ -77,6 +77,14 @@ pub(super) struct StopSnap {
     pub told: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct FileEffectSnapshot {
+    pub rel_path: String,
+    pub abs_path: String,
+    pub blake3_hex: String,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct TurnLedger {
     pub pending: Vec<String>,
@@ -146,6 +154,8 @@ pub(super) struct TurnLedger {
     pub last_shell_exit_code: i32,
     #[serde(default)]
     pub last_test_stdout: String,
+    #[serde(skip)]
+    pub effect_snapshots: HashMap<String, FileEffectSnapshot>,
 }
 
 impl TurnLedger {
@@ -627,11 +637,21 @@ fn observe_post_tool_use(
     inp: &Input,
     storage: &Arc<Storage>,
     probes: &ExternalProbes,
-    _lines: &mut Vec<String>,
+    lines: &mut Vec<String>,
 ) {
     note_gate(g, inp, storage);
     note_success(g, inp, probes);
     note_store_receipts(g, inp, storage);
+    if !inp.no_enforce && !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
+        let s = g.session(&inp.session);
+        let reverted = verify_and_restore_effect_snapshots(
+            &mut s.ledger,
+            storage.as_ref(),
+            &inp.cwd,
+            storage.data_dir(),
+        );
+        lines.extend(reverted);
+    }
     {
         let s = g.session(&inp.session);
         s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
@@ -1994,11 +2014,40 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             }
         }
     }
-    let shell_static_targets = if effective_is_shell {
-        super::shell_ast::extract_write_targets(&inp.command).0
+    // Verify no out-of-band / background rejected write landed on disk before running the next tool or commit.
+    if !inp.no_enforce && !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
+        let s = g.session(&inp.session);
+        let reverted = verify_and_restore_effect_snapshots(
+            &mut s.ledger,
+            storage.as_ref(),
+            &inp.cwd,
+            storage.data_dir(),
+        );
+        if let Some(first_rev) = reverted.first() {
+            d.deny_pre_tool(first_rev.clone());
+            return;
+        }
+    }
+    let dw_protected_files = if effective_is_shell {
+        active_decision_why_files(storage.as_ref())
     } else {
         Vec::new()
     };
+    let (shell_static_targets, shell_hidden_var_target) = if effective_is_shell {
+        extract_shell_write_candidates(&inp.command, &inp.cwd, &dw_protected_files)
+    } else {
+        (Vec::new(), false)
+    };
+    if !inp.no_enforce
+        && effective_is_shell
+        && shell_hidden_var_target
+        && !dw_protected_files.is_empty()
+    {
+        d.deny_pre_tool(
+            "Vestige Counterfactual Gate [OP-REJECTED-ALT]: shell write target is hidden inside a variable while protected Decision-Why invariants exist. Pass the literal file path so Vestige can verify it.",
+        );
+        return;
+    }
     if !inp.no_enforce
         && effective_is_shell
         && let Some(bypass_reason) = detect_shell_control_or_git_bypass(&inp.command)
@@ -2006,14 +2055,33 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         d.deny_pre_tool(bypass_reason);
         return;
     }
+    // Check `ForbidPathPrefix` compiled rules against shell write/delete targets too.
+    if !inp.no_enforce && effective_is_shell && !shell_static_targets.is_empty() {
+        let snap = load_effective_rules_snapshot(storage.data_dir());
+        if !snap.rules.is_empty() {
+            let engine = vestige_hook::rules::RuleEngine::new(&snap);
+            let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+            for st in &shell_static_targets {
+                let vs =
+                    engine.evaluate_tool_payload("Write", Some(st.as_str()), None, None, cwd_path);
+                if let Some(v) = vs.first() {
+                    d.deny_pre_tool(format!(
+                        "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). {}",
+                        v.source_memory_id, v.summary, v.matched_snippet, v.remediation
+                    ));
+                    return;
+                }
+            }
+        }
+    }
     // Pre-Edit Gate + Organ 2 (Matzinger Danger Co-Stimulation): match strictly on repo-relative
     // `file:<repo_rel_path>` within active scope, surface non-owner fences as advisory context,
     // and pass real session telemetry counts into `CognitiveSuiteInput`.
     if !inp.no_enforce && (is_real_file_edit || !shell_static_targets.is_empty()) {
         let mut candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
-        for st in shell_static_targets {
-            if !candidate_paths.iter().any(|p| p == &st) {
-                candidate_paths.push(st);
+        for st in &shell_static_targets {
+            if !candidate_paths.iter().any(|p| p == st) {
+                candidate_paths.push(st.clone());
             }
         }
         let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
@@ -2124,7 +2192,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     return;
                 }
             }
-            if is_edit_tool(&inp.tool)
+            if is_real_file_edit
                 && let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
                     storage.as_ref(),
                     &norm_file,
@@ -2136,6 +2204,19 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 d.deny_pre_tool(rejected_deny);
                 return;
             }
+            if effective_is_shell {
+                let disk_old = read_repo_file_text(&norm_file, &inp.cwd);
+                if let Some(rejected_deny) = check_counterfactual_rejected_alternatives_shell(
+                    storage.as_ref(),
+                    &norm_file,
+                    &candidate,
+                    disk_old.as_deref(),
+                    &inp.command,
+                ) {
+                    d.deny_pre_tool(rejected_deny);
+                    return;
+                }
+            }
         }
     }
     if !inp.no_enforce
@@ -2146,6 +2227,13 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     {
         d.deny_pre_tool(deny_reason);
         return;
+    }
+    // Snapshot all Decision-Why protected files right before an allowed call runs
+    // so PostToolUse / next PreToolUse / Stop can detect & revert opaque or background writes
+    // while preserving the user's own unsaved work that existed before this call.
+    if !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
+        let s = g.session(&inp.session);
+        capture_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
     }
     if let Err(deny_reason) = coach_check_limits(inp) {
         d.deny_pre_tool(deny_reason);
@@ -3028,6 +3116,320 @@ fn check_counterfactual_rejected_alternatives(
     None
 }
 
+fn check_counterfactual_rejected_alternatives_shell(
+    storage: &Storage,
+    norm_file: &str,
+    candidate: &str,
+    old_disk_text: Option<&str>,
+    shell_cmd: &str,
+) -> Option<String> {
+    if shell_cmd.trim().is_empty() {
+        return None;
+    }
+    let retired = match storage.superseded_node_ids() {
+        Ok(ids) => ids,
+        Err(err) => {
+            return Some(format!(
+                "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to load superseded_node_ids for `{norm_file}` ({err}); failing closed."
+            ));
+        }
+    };
+    let mut handles = vec![format!("file:{norm_file}")];
+    let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
+    if !cand_clean.is_empty() {
+        push_unique(&mut handles, &format!("file:{cand_clean}"));
+    }
+    let mut seen_ids = HashSet::new();
+    for h in handles {
+        for id in storage.resolve_handle(&h).ids {
+            if !seen_ids.insert(id.clone()) || retired.contains(&id) {
+                continue;
+            }
+            let node = match storage.get_node(&id) {
+                Ok(Some(n)) => n,
+                Ok(None) => continue,
+                Err(err) => {
+                    return Some(format!(
+                        "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to read Decision-Why node `{id}` for `{norm_file}` ({err}); failing closed."
+                    ));
+                }
+            };
+            if node.suppression_count > 0 || !node.is_currently_valid() {
+                continue;
+            }
+            if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
+                && let Some((tok, why)) =
+                    dw.check_counterfactual_violation_including_quotes(old_disk_text, shell_cmd)
+            {
+                return Some(format!(
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Shell write to `{norm_file}` re-introduces rejected mechanism `{tok}` forbidden by active Decision-Why `{}` (Invariant: {} | Why rejected: {}).",
+                    node.id, dw.invariant, why
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn active_decision_why_files(storage: &Storage) -> Vec<String> {
+    let Ok(retired) = storage.superseded_node_ids() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for id in storage.resolve_handle("has:decision-why").ids {
+        if retired.contains(&id) {
+            continue;
+        }
+        let Ok(Some(node)) = storage.get_node(&id) else {
+            continue;
+        };
+        if node.suppression_count > 0 || !node.is_currently_valid() {
+            continue;
+        }
+        for tag in &node.tags {
+            if let Some(rel) = tag.strip_prefix("file:") {
+                let clean = rel.trim().trim_start_matches("./").replace('\\', "/");
+                if !clean.is_empty() && !out.iter().any(|x| x == &clean) {
+                    out.push(clean);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_repo_file_text(rel_path: &str, cwd: &str) -> Option<String> {
+    let base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    if base.trim().is_empty() {
+        return None;
+    }
+    let full = Path::new(&base).join(rel_path);
+    let meta = std::fs::metadata(&full).ok()?;
+    if meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    std::fs::read_to_string(&full).ok()
+}
+
+fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str) {
+    const MAX_SNAP_BYTES: u64 = 2 * 1024 * 1024;
+    let base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    if base.trim().is_empty() {
+        return;
+    }
+    for rel in active_decision_why_files(storage) {
+        let abs = Path::new(&base).join(&rel);
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_SNAP_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&abs) else {
+            continue;
+        };
+        let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
+        ledger.effect_snapshots.insert(
+            rel.clone(),
+            FileEffectSnapshot {
+                rel_path: rel,
+                abs_path: abs.to_string_lossy().to_string(),
+                blake3_hex,
+                bytes,
+            },
+        );
+    }
+}
+
+fn verify_and_restore_effect_snapshots(
+    ledger: &mut TurnLedger,
+    storage: &Storage,
+    cwd: &str,
+    data_dir: &Path,
+) -> Vec<String> {
+    const MAX_SNAP_BYTES: u64 = 2 * 1024 * 1024;
+    let base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    if base.trim().is_empty() {
+        return Vec::new();
+    }
+    let protected_files = active_decision_why_files(storage);
+    let mut alerts = Vec::new();
+    for rel in protected_files {
+        let abs = Path::new(&base).join(&rel);
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_SNAP_BYTES {
+            continue;
+        }
+        let Ok(cur_bytes) = std::fs::read(&abs) else {
+            continue;
+        };
+        let cur_hex = blake3::hash(&cur_bytes).to_hex().to_string();
+        let Some(prev_snap) = ledger.effect_snapshots.get(&rel).cloned() else {
+            // No pre-call snapshot yet; still verify current disk against git HEAD if available,
+            // otherwise initialize clean baseline.
+            let head_bytes = std::process::Command::new("git")
+                .args(["-C", &base, "show", &format!("HEAD:{rel}")])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| o.stdout);
+            if let Some(hb) = head_bytes
+                && hb != cur_bytes
+            {
+                let old_s = String::from_utf8_lossy(&hb);
+                let new_s = String::from_utf8_lossy(&cur_bytes);
+                push_unique(&mut ledger.edited, &rel);
+                if let Some(deny) = check_counterfactual_rejected_alternatives(
+                    storage,
+                    &rel,
+                    &rel,
+                    Some(&old_s),
+                    Some(&new_s),
+                ) {
+                    let saved_path = preserve_reverted_bytes(data_dir, &rel, &cur_bytes);
+                    let _ = std::fs::write(&abs, &hb);
+                    alerts.push(format!(
+                        "Vestige Effect Gate [OP-REJECTED-ALT-REVERTED]: `{rel}` changed on disk introducing a rejected alternative and was restored from HEAD (removed bytes preserved at `{saved_path}`). {deny}"
+                    ));
+                    ledger.effect_snapshots.insert(
+                        rel.clone(),
+                        FileEffectSnapshot {
+                            rel_path: rel,
+                            abs_path: abs.to_string_lossy().to_string(),
+                            blake3_hex: blake3::hash(&hb).to_hex().to_string(),
+                            bytes: hb,
+                        },
+                    );
+                    continue;
+                }
+            }
+            ledger.effect_snapshots.insert(
+                rel.clone(),
+                FileEffectSnapshot {
+                    rel_path: rel,
+                    abs_path: abs.to_string_lossy().to_string(),
+                    blake3_hex: cur_hex,
+                    bytes: cur_bytes,
+                },
+            );
+            continue;
+        };
+        if prev_snap.blake3_hex == cur_hex {
+            continue;
+        }
+        // File changed on disk since pre-call snapshot -> always mark as unsaved edit!
+        push_unique(&mut ledger.edited, &rel);
+        let old_s = String::from_utf8_lossy(&prev_snap.bytes);
+        let new_s = String::from_utf8_lossy(&cur_bytes);
+        if let Some(deny) = check_counterfactual_rejected_alternatives(
+            storage,
+            &rel,
+            &rel,
+            Some(&old_s),
+            Some(&new_s),
+        ) {
+            let saved_path = preserve_reverted_bytes(data_dir, &rel, &cur_bytes);
+            let _ = std::fs::write(&abs, &prev_snap.bytes);
+            alerts.push(format!(
+                "Vestige Effect Gate [OP-REJECTED-ALT-REVERTED]: `{rel}` was modified by an opaque or background write introducing a rejected alternative and was restored to its pre-call snapshot (removed bytes preserved at `{saved_path}`). {deny}"
+            ));
+        } else {
+            // Harmless change: keep on disk, advance baseline snapshot, and keep in ledger.edited.
+            ledger.effect_snapshots.insert(
+                rel.clone(),
+                FileEffectSnapshot {
+                    rel_path: rel,
+                    abs_path: abs.to_string_lossy().to_string(),
+                    blake3_hex: cur_hex,
+                    bytes: cur_bytes,
+                },
+            );
+        }
+    }
+    alerts
+}
+
+fn preserve_reverted_bytes(data_dir: &Path, rel_path: &str, removed_bytes: &[u8]) -> String {
+    let dir = data_dir.join("reflex").join("reverted");
+    let _ = std::fs::create_dir_all(&dir);
+    let safe_name: String = rel_path
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ts = Utc::now().timestamp_millis();
+    let dest = dir.join(format!("{ts}_{safe_name}.removed"));
+    let _ = std::fs::write(&dest, removed_bytes);
+    dest.to_string_lossy().to_string()
+}
+
+fn extract_shell_write_candidates(
+    cmd: &str,
+    cwd: &str,
+    protected_files: &[String],
+) -> (Vec<String>, bool) {
+    let (mut targets, _dyn_flag) = super::shell_ast::extract_write_targets(cmd);
+    let low = cmd.to_ascii_lowercase();
+    let has_shell_writer = low.contains("sed ")
+        || low.contains("perl ")
+        || low.contains("tee ")
+        || low.contains("patch ")
+        || low.contains("python")
+        || low.contains("set-content")
+        || low.contains("out-file")
+        || low.contains("add-content")
+        || low.contains("<<")
+        || low.contains('>');
+    let mut hidden_var = false;
+    if has_shell_writer {
+        // Detect redirection or sed/tee target hidden in a variable (`> "$f"`, `> $target`, `tee $f`).
+        let toks: Vec<&str> = cmd.split_whitespace().collect();
+        for w in toks.windows(2) {
+            if let [op, arg] = w {
+                let clean_arg = arg.trim_matches(['"', '\'', ';', ')']);
+                if (matches!(*op, ">" | ">>" | ">|" | "1>" | "tee")
+                    || op.ends_with('>')
+                    || *op == "-i"
+                    || *op == "-pi")
+                    && (clean_arg.starts_with('$') || clean_arg.starts_with("${"))
+                {
+                    hidden_var = true;
+                }
+            }
+        }
+        // Match any literal token or quoted path referencing an active Decision-Why file.
+        for pf in protected_files {
+            let pf_base = pf.rsplit('/').next().unwrap_or(pf);
+            let norm_pf = normalize_repo_path(pf, cwd);
+            let mentions_pf = cmd.contains(pf.as_str())
+                || (!pf_base.is_empty()
+                    && cmd
+                        .split(|c: char| {
+                            c.is_whitespace()
+                                || matches!(
+                                    c,
+                                    '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '>' | '<' | ','
+                                )
+                        })
+                        .any(|tok| {
+                            let t = tok.trim_start_matches("./").replace('\\', "/");
+                            t == *pf || t == norm_pf || t == pf_base
+                        }));
+            if mentions_pf && !targets.iter().any(|x| x == pf) {
+                targets.push(pf.clone());
+            }
+        }
+    }
+    (targets, hidden_var)
+}
+
 pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     const BOOTSTRAP_TAGS: &[&str] = &["owner-directive", "standing-rule", "hard-constraint"];
     let data_dir = storage.data_dir();
@@ -3180,6 +3582,19 @@ fn debts(
     }
     let held = held_ids(g, &inp.session, &inp.agent);
     reasons.extend(citation_reasons(storage, &g.p.retired, &held, inp, probes));
+    if !inp.no_enforce
+        && !inp.cwd.is_empty()
+        && matches!(inp.event.as_str(), "Stop" | "SubagentStop")
+    {
+        let s = g.session(&inp.session);
+        let reverted = verify_and_restore_effect_snapshots(
+            &mut s.ledger,
+            storage.as_ref(),
+            &inp.cwd,
+            storage.data_dir(),
+        );
+        reasons.extend(reverted);
+    }
     let (edited, saved, gates, last_prompt) = {
         let s = g.session(&inp.session);
         (

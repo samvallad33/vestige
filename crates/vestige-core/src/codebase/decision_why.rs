@@ -894,4 +894,41 @@ impl DecisionWhy {
         }
         None
     }
+
+    /// Shell-write counterfactual check (`sed -i '...'`, `python -c "..."`, heredocs, `tee`, `patch`):
+    /// inspects the full command text INCLUDING text inside quotes because shell writers carry
+    /// replacement code inside quoted arguments.
+    pub fn check_counterfactual_violation_including_quotes(
+        &self,
+        old_file_text: Option<&str>,
+        shell_cmd: &str,
+    ) -> Option<(String, String)> {
+        if shell_cmd.trim().is_empty() {
+            return None;
+        }
+        let canon_new = canonicalize_code_spacing(shell_cmd);
+        let lexed_old = old_file_text.map(strip_executable_code_only);
+        let canon_old = lexed_old.as_deref().map(canonicalize_code_spacing);
+
+        let matches_token = |raw_text: &str, canon_text: &str, tok: &str| {
+            if is_ident_only(tok) {
+                contains_ident_bounded(raw_text, tok)
+            } else {
+                let canon_tok = canonicalize_code_spacing(tok);
+                raw_text.contains(tok) || (!canon_tok.is_empty() && canon_text.contains(&canon_tok))
+            }
+        };
+
+        for (tok, why) in self.rejected_tokens() {
+            let in_new = matches_token(shell_cmd, &canon_new, &tok);
+            let in_old = lexed_old
+                .as_deref()
+                .zip(canon_old.as_deref())
+                .is_some_and(|(ro, co)| matches_token(ro, co, &tok));
+            if in_new && !in_old {
+                return Some((tok, why));
+            }
+        }
+        None
+    }
 }
