@@ -4,7 +4,6 @@
 //! `vestige capsule` fails open: missing/legacy stores or malformed input exit 0 with empty stdout.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -177,7 +176,11 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
             .entry(write.record.id.clone())
             .or_insert(write.frame_seq);
     }
-    let since = if request.full() { None } else { request.since };
+    let since = if request.full() {
+        None
+    } else {
+        request.since.filter(|&bound| bound <= head.last_acked_seq)
+    };
     let keep = |id: &str| since.is_none_or(|bound| created.get(id).is_some_and(|seq| *seq > bound));
 
     let mut owner = Vec::new();
@@ -188,7 +191,7 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
         if !in_scope(&record.scope, &request.scope) {
             continue;
         }
-        if record.tags.iter().any(|tag| tag == rulebook::OWNER_TAG) && keep(&record.id) {
+        if record.tags.iter().any(|tag| tag == rulebook::OWNER_TAG) && record.is_live() {
             owner.push(record.content.clone());
         }
         if !record.is_live() {
@@ -206,8 +209,8 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
         if record.valid_from_ms > clock || clock >= record.valid_until_ms {
             continue;
         }
-        if record.node_type == "decision"
-            && keep(&record.id)
+        let is_pinned = record.tags.iter().any(|tag| tag == "pinned");
+        if (is_pinned || (record.node_type == "decision" && keep(&record.id)))
             && codebase_ok(&record.tags, request.codebase.as_deref())
         {
             decisions.push(decision_line(store, &record));
@@ -230,28 +233,26 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
     owner.sort();
 
     let mut due = Vec::new();
-    if since.is_none() {
-        for intention in store.intentions() {
-            if intention.status != "active"
-                || !in_scope(
-                    intention.scope.as_deref().unwrap_or("").trim(),
-                    &request.scope,
-                )
-            {
-                continue;
-            }
-            let Some(deadline) = intention.deadline_ms.filter(|&d| d <= clock) else {
-                continue;
-            };
-            let receipt = origin_receipt(store, &intention.id);
-            let opening = opening_line(&intention.content);
-            due.push(format!(
-                "- `vst:intention:{}`{receipt} deadline={deadline} {opening}",
-                intention.id
-            ));
+    for intention in store.intentions() {
+        if intention.status != "active"
+            || !in_scope(
+                intention.scope.as_deref().unwrap_or("").trim(),
+                &request.scope,
+            )
+        {
+            continue;
         }
-        due.sort();
+        let Some(deadline) = intention.deadline_ms.filter(|&d| d <= clock) else {
+            continue;
+        };
+        let receipt = origin_receipt(store, &intention.id);
+        let opening = opening_line(&intention.content);
+        due.push(format!(
+            "- `vst:intention:{}`{receipt} deadline={deadline} {opening}",
+            intention.id
+        ));
     }
+    due.sort();
 
     let dropped = if request.source == "compact" {
         dropped_lines(store, &request.scope)
@@ -471,28 +472,25 @@ fn fit(harness: &str, body: &str) -> String {
         return body.to_string();
     }
     let mut kept: Vec<&str> = Vec::new();
-    let mut omitted: Vec<String> = Vec::new();
+    let mut omitted_count = 0usize;
     let mut used = 0usize;
     for line in body.lines() {
         let extra = line.len() + usize::from(!kept.is_empty());
         if used + extra > cap {
-            omitted.extend(handles_in(line));
+            if !line.trim().is_empty() {
+                omitted_count += 1;
+            }
             continue;
         }
         used += extra;
         kept.push(line);
     }
-    omitted.sort();
-    omitted.dedup();
     let mut text = kept.join("\n");
-    if omitted.is_empty() {
+    if omitted_count == 0 {
         return text;
     }
-    let mut note = String::from("omitted:");
-    for handle in &omitted {
-        let _ = write!(note, " `{handle}`");
-    }
     loop {
+        let note = format!("+{omitted_count} older decisions omitted");
         let extra = note.len() + usize::from(!text.is_empty());
         if text.len() + extra <= cap {
             if !text.is_empty() {
@@ -501,12 +499,15 @@ fn fit(harness: &str, body: &str) -> String {
             text.push_str(&note);
             return text;
         }
-        if kept.pop().is_none() {
+        let Some(dropped) = kept.pop() else {
             return if note.len() <= cap {
                 note
             } else {
                 String::new()
             };
+        };
+        if !dropped.trim().is_empty() {
+            omitted_count += 1;
         }
         text = kept.join("\n");
     }
@@ -529,10 +530,22 @@ pub fn execute(
             stdout,
             stderr: String::new(),
         },
-        Err(err) => RunOutput {
-            stdout: String::new(),
-            stderr: format!("capsule: {err}\n"),
-        },
+        Err(err) => {
+            let notice =
+                format!("[VESTIGE-MEMORY-UNAVAILABLE]: failed to load memory capsule ({err})");
+            let adapted = adapt(harness, &notice);
+            let stdout = if adapted.is_empty() {
+                format!("{notice}\n")
+            } else if adapted.ends_with('\n') {
+                adapted
+            } else {
+                format!("{adapted}\n")
+            };
+            RunOutput {
+                stdout,
+                stderr: format!("capsule: {err}\n"),
+            }
+        }
     }
 }
 
@@ -670,6 +683,26 @@ pub fn run_cli(data_dir: &Path, harness: &str, event: &str, mode: Option<&str>) 
     std::process::exit(0);
 }
 
+fn is_untrusted_transcript_record(val: &Value) -> bool {
+    let is_untrusted_role = |s: &str| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "assistant" | "user" | "tool_result" | "tool_use"
+        )
+    };
+    val.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(is_untrusted_role)
+        || val
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(is_untrusted_role)
+        || val
+            .pointer("/message/role")
+            .and_then(Value::as_str)
+            .is_some_and(is_untrusted_role)
+}
+
 fn since_from_transcript(path: &Path) -> Option<u64> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
@@ -677,16 +710,37 @@ fn since_from_transcript(path: &Path) -> Option<u64> {
     }
     let text = std::fs::read_to_string(path).ok()?;
     let mut last = None;
-    let mut rest = text.as_str();
-    while let Some(idx) = rest.find("vst:head:") {
-        let Some(tail) = rest.get(idx + "vst:head:".len()..) else {
-            break;
-        };
-        let seq: String = tail.chars().take(16).collect();
-        if is_hex(&seq, 16) {
-            last = u64::from_str_radix(&seq, 16).ok();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        rest = tail.get(seq.len().min(tail.len())..).unwrap_or("");
+        // Never trust `vst:head:` tokens spoofed inside assistant/user transcript messages.
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            if is_untrusted_transcript_record(&parsed) {
+                continue;
+            }
+            let is_system_hook = parsed.get("type").and_then(Value::as_str).is_some_and(|t| {
+                t.eq_ignore_ascii_case("system") || t.eq_ignore_ascii_case("hook")
+            });
+            if !is_system_hook {
+                continue;
+            }
+        } else {
+            let low = trimmed.to_ascii_lowercase();
+            if low.starts_with("assistant:") || low.starts_with("user:") {
+                continue;
+            }
+        }
+        for handle in handles_in(trimmed) {
+            if let Some(rest) = handle.strip_prefix("vst:head:")
+                && let Some((seq_hex, _)) = rest.split_once(':')
+                && is_hex(seq_hex, 16)
+                && let Ok(seq) = u64::from_str_radix(seq_hex, 16)
+            {
+                last = Some(seq);
+            }
+        }
     }
     last
 }

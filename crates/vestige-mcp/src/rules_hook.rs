@@ -223,6 +223,16 @@ pub fn nodes_from_recall(value: &Value) -> Vec<RuleNode> {
         .into_iter()
         .flatten()
         .filter(|node| !is_uncompiled_auto_reflex_noise(node))
+        .filter(|node| {
+            !node
+                .get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .any(|t| t.eq_ignore_ascii_case("quarantined"))
+                })
+        })
         .filter_map(|node| {
             let tags = node
                 .get("tags")
@@ -325,6 +335,13 @@ pub fn render_context(
             {
                 continue;
             }
+            if node
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("quarantined"))
+            {
+                continue;
+            }
             let entry = by_id
                 .entry(node.id.clone())
                 .or_insert_with(|| (node.clone(), Vec::new()));
@@ -348,6 +365,14 @@ pub fn render_context(
                 .iter()
                 .chain(node.tags.iter())
                 .any(|t| t == "owner-directive" || t.starts_with("forbid:"));
+            let is_hard_constraint = matched
+                .iter()
+                .chain(node.tags.iter())
+                .any(|t| t.eq_ignore_ascii_case("hard-constraint"));
+            let is_pinned = matched
+                .iter()
+                .chain(node.tags.iter())
+                .any(|t| t == PINNED_TAG);
             let matches_active_repo = !requested_non_pin.is_empty()
                 && matched.iter().chain(node.tags.iter()).any(|t| {
                     let tl = t.to_ascii_lowercase();
@@ -364,11 +389,15 @@ pub fn render_context(
                     tl.starts_with("codebase:") || tl.starts_with("project:")
                 });
             let p = if is_owner {
+                5
+            } else if is_hard_constraint {
+                4
+            } else if has_foreign_repo_anchor {
+                -1
+            } else if is_pinned {
                 3
             } else if matches_active_repo {
                 2
-            } else if has_foreign_repo_anchor {
-                -1
             } else {
                 i32::from(node.node_type == "correction")
             };
