@@ -36,7 +36,7 @@ pub fn schema() -> Value {
     if let Some(obj) = schema.as_object_mut() {
         obj.insert(
             "description".to_string(),
-            json!("Pass handle: a full memory id or an exact tag. Every other field belongs to the legacy engine's lookup, reason and contradictions modes; Strata returns similarity_disabled for them. reason takes query, depth, limit, scope/includeCrossScope, the retention/score/type/tag/validAt/source filters and token_budget, and rejects lookup-only controls. contradictions takes topic, since, min_trust, limit and scope/includeCrossScope, and rejects token_budget and the lookup/reason filters instead of silently ignoring them."),
+            json!("Requires an exact id or handle (a full memory id, unique 8+ char id prefix, or exact tag such as file:<path> or op-receipt-<digest>). Free-text search is not supported on Strata."),
         );
         obj.remove("required");
         if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {

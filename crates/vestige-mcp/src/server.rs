@@ -349,40 +349,75 @@ fn shown_memory(tool_name: &str, args: Option<&Value>, result: &Value) -> Option
 }
 
 pub(crate) fn static_instructions() -> String {
+    static_instructions_for_surface(ToolSurface::Agent3Tool)
+}
+
+pub(crate) fn static_instructions_for_surface(surface: ToolSurface) -> String {
     let mode = std::env::var("VESTIGE_SYSTEM_PROMPT_MODE").unwrap_or_default();
+    let is_control_plane = surface == ToolSurface::ControlPlane;
     let mut instructions = if mode.eq_ignore_ascii_case("full") {
-        "Vestige is the Causal Proof Engine and the operating system for AI agents: zero vectors, \
-         zero RAG, no lookalike text. \
-         Every retrieval MUST be composed into a recommendation, never summarized.\
-         \n\nCOMPOSITION MANDATE: When you receive memories from recall or ghostlink, your response MUST follow this shape. \
-         (a) Composing: [memory IDs], followed by a brief composition rationale \
-         about how the memories relate, NOT a restatement of their contents). \
-         (b) Never-composed detected: list pairs curate(action='bridge') proves from recorded \
-         edges (bridge) or forces with no recorded relation (divergent), or write 'None.' \
-         (c) Recommendation: what the user should DO, as a concrete executable action. \
-         If your draft begins 'Memory A says X. Memory B says Y.' STOP and rewrite.\
-         \n\nBLOCKING PHRASE: If retrieved high-trust memories (retention > 0.7, reps > 0) \
-         contradict what you were about to say, start your response with 'Vestige is blocking this:' \
-         and surface the contradiction before proceeding. FSRS scores reflect memory history, not truth; verify against current evidence.\
-         \n\nFEEDBACK: If the user confirms a memory was helpful, call curate(action='promote'). \
-         If they correct it, call curate(action='demote'). Do not ask permission, just act."
-            .to_string()
-    } else {
+        if is_control_plane {
+            "Vestige is the Causal Proof Engine and the operating system for AI agents: zero vectors, \
+             zero RAG, no lookalike text. \
+             Every retrieval MUST be composed into a recommendation, never summarized.\
+             \n\nCOMPOSITION MANDATE: When you receive memories from recall or ghostlink, your response MUST follow this shape. \
+             (a) Composing: [memory IDs], followed by a brief composition rationale \
+             about how the memories relate, NOT a restatement of their contents). \
+             (b) Never-composed detected: list pairs curate(action='bridge') proves from recorded \
+             edges (bridge) or forces with no recorded relation (divergent), or write 'None.' \
+             (c) Recommendation: what the user should DO, as a concrete executable action. \
+             If your draft begins 'Memory A says X. Memory B says Y.' STOP and rewrite.\
+             \n\nBLOCKING PHRASE: If retrieved high-trust memories (retention > 0.7, reps > 0) \
+             contradict what you were about to say, start your response with 'Vestige is blocking this:' \
+             and surface the contradiction before proceeding. FSRS scores reflect memory history, not truth; verify against current evidence.\
+             \n\nFEEDBACK: If the user confirms a memory was helpful, call curate(action='promote'). \
+             If they correct it, call curate(action='demote'). Do not ask permission, just act."
+                .to_string()
+        } else {
+            "Vestige is the Causal Proof Engine and the operating system for AI agents: zero vectors, \
+             zero RAG, no lookalike text. \
+             Compose retrievals into concrete recommendations rather than summarizing isolated facts. \
+             If retrieved high-trust memories contradict what you were about to say, start your response \
+             with 'Vestige is blocking this:' and surface the contradiction before proceeding. \
+             FSRS scores reflect memory history, not truth; verify against current evidence."
+                .to_string()
+        }
+    } else if is_control_plane {
         "Vestige is the Causal Proof Engine and the operating system for AI agents. Its kernel, \
          Strata, is an append-only, hash-chained, signed log: zero vectors, zero RAG, \
-         no lookalike text. Memories are found by exact handle (a full id or an exact tag) and every \
+         no lookalike text. Memories require an exact id or handle (a full id or an exact tag); free-text search is not supported, and every \
          result carries its proof (memory id, edge path, receipt). \
          Compose retrievals into recommendations \
          rather than listing their contents when the user is making a decision. \
          On user feedback, call curate(action='promote') for helpful retrievals and \
-         curate(action='demote') for wrong ones — do not ask permission, just act."
+         curate(action='demote') for wrong ones; do not ask permission, just act."
+            .to_string()
+    } else {
+        "Vestige is the Causal Proof Engine and the operating system for AI agents. Its kernel, \
+         Strata, is an append-only, hash-chained, signed log: zero vectors, zero RAG, \
+         no lookalike text. Expose and call strictly the 3 agent tools: recall, causal_walk, and remember. \
+         Compose retrievals into recommendations rather than listing their contents when the user is making a decision."
             .to_string()
     };
-    instructions.push_str("\nUse session for boot, intentions and status; remember for gated saves and inline salience receipts; recall for exact handles or ids; causal_walk for recorded evidence; curate for memory changes; precedent for receipts and verification.");
-    instructions.push_str("\nCAUSAL_WALK CONTRACT (ENFORCED — HARD-FAIL ON MISSING FIELDS): causal_walk follows lineage edges (derived_from, evidence_of, closes, corrects) freely to full depth, and at most ONE touched edge. On ANY codebase/decision/pattern save (or any save mentioning source files), remember(action='save') REJECTS the write unless ALL FIVE are supplied: (1) repo_path pointing to an existing directory, (2) non-empty repo-relative files=[...] verified against repo_path, (3) exact path/to/file.ext:line frames inside content, (4) non-empty domain tags=[...], and (5) explicit typed links=[{'kind':'derived_from'|'evidence_of'|'closes'|'supersedes','to':'<id>'}] OR an ingested HEAD commit receipt in Strata.");
-    instructions.push_str("\nPROVE & WALK: On failures, run causal_walk(action='walk', start_points=[version_range/stack_frame/failing_test]) before guessing (returns diverse_causes, interaction_pairs, zombie_oscillations, trust_audit, env_drift). BEFORE editing guarded lines, run causal_walk(action='fence', repoPath='<repo>', targets=['file:start-end']) for Chesterton's Fence + zombie patch-id checks. When an expected cause is missing, run causal_walk(action='why_not', from_handle=..., expected_id=...). To prove every hunk in a fix commit is Halpern-Pearl necessary and catch tautological tests, run causal_walk(action='ablate', repoPath='<repo>', commit='HEAD', oracle_cmd='<cmd>'). After green tests, call causal_walk(action='prove', commit='<sha>', repoPath='<repo>', out='notes'). Respect active Execution Leases (vestige lease / vestige steer) and never bypass Operator stops.");
-    instructions.push_str("\nDiscover actions with session(action='status', view='tools'); pass tool='<name>' for its exact schema. Choose calls that serve the task; no tool-call quota is required.");
-    instructions.push_str("\nUse recall(id='<memory-id>') to read a memory. Native stability is a ranking signal, not proof of truth. Verify retrieved claims against current evidence.");
+
+    if is_control_plane {
+        instructions.push_str("\nUse session for boot, intentions and status; remember for gated saves and inline salience receipts; recall(handle=...) for exact handles or ids (free-text search is not supported); causal_walk for recorded evidence; curate for memory changes; precedent for receipts and verification.");
+    } else {
+        instructions.push_str("\nTOOLS: Use recall(handle=...) ONLY with an exact id or handle (e.g. recall(handle=\"mem-...\"), recall(handle=\"file:src/lib.rs\"), recall(handle=\"op-receipt-<digest>\")) — free-text search is not supported. Use remember(action=\"save\", ...) for gated saves, supersessions (supersedes=[...]), and closures (closes=[...]). Use causal_walk for recorded causal evidence and pre-edit guards.");
+    }
+
+    instructions.push_str("\nCAUSAL_WALK CONTRACT (ENFORCED — HARD-FAIL ON MISSING FIELDS): causal_walk follows lineage edges (derived_from, evidence_of, closes, corrects) freely to full depth, and at most ONE touched edge. On ANY codebase/decision/pattern save (or any save mentioning source files), remember(action=\"save\") REJECTS the write unless ALL FIVE are supplied: (1) repo_path pointing to an existing directory, (2) non-empty repo-relative files=[...] verified against repo_path, (3) exact path/to/file.ext:line frames inside content, (4) non-empty domain tags=[...], and (5) explicit typed links=[{\"kind\":\"derived_from\"|\"evidence_of\"|\"closes\"|\"supersedes\",\"to\":\"<id>\"}] OR an ingested HEAD commit receipt in Strata.");
+
+    instructions.push_str("\nRULE & LESSON SYNTAX (remember): To save enforceable rules, set node_type=\"rule\" and write lines using: RULE: forbid-command <cmd>, RULE: forbid-path <path>, RULE: forbid <phrase>, RULE: forbid-tool <tool>, or RULE: require-tool A before B. Wrap rejected values in backticks inside decision_why.rejected_alternatives so Vestige enforces them automatically.");
+
+    if is_control_plane {
+        instructions.push_str("\nPROVE & WALK: On failures, run causal_walk(action='walk', start_points=[version_range/stack_frame/failing_test]) before guessing (returns diverse_causes, interaction_pairs, zombie_oscillations, trust_audit, env_drift). BEFORE editing guarded lines, run causal_walk(action='fence', repoPath='<repo>', targets=['file:start-end']) for Chesterton's Fence + zombie patch-id checks. When an expected cause is missing, run causal_walk(action='why_not', from_handle=..., expected_id=...). To prove every hunk in a fix commit is Halpern-Pearl necessary and catch tautological tests, run causal_walk(action='ablate', repoPath='<repo>', commit='HEAD', oracle_cmd='<cmd>'). After green tests, call causal_walk(action='prove', commit='<sha>', repoPath='<repo>', out='notes'). Respect active Execution Leases (vestige lease / vestige steer) and never bypass Operator stops.");
+        instructions.push_str("\nDiscover actions with session(action='status', view='tools'); pass tool='<name>' for its exact schema. Choose calls that serve the task; no tool-call quota is required.");
+    } else {
+        instructions.push_str("\nPROVE & WALK: On failures, run causal_walk(action=\"walk\", from_handle=\"...\", start_points=[...]) before guessing. BEFORE editing guarded lines, run causal_walk(action=\"fence\", repoPath=\"<repo>\", targets=[\"file:start-end\"]) for Chesterton's Fence and zombie checks. After green tests, call causal_walk(action=\"prove\", commit=\"<sha>\", repoPath=\"<repo>\", out=\"notes\"). Choose calls that serve the task; no tool-call quota is required.");
+    }
+
+    instructions.push_str("\nUse recall(handle=\"<memory-id>\") to read a memory. Native stability is a ranking signal, not proof of truth. Verify retrieved claims against current evidence.");
     instructions
 }
 
@@ -739,7 +774,7 @@ fn withhold_on_strata(tools: &mut Vec<ToolDescription>) {
         let removed = strip_withheld_actions(&tool.name, &mut tool.input_schema);
         if tool.name == "recall" {
             tool.description = Some(
-                "Exact handle (id, 8+ char prefix, tag) or exact-token BM25 over stored text. No embeddings.".to_string(),
+                "Requires an exact id or handle (full memory id, unique 8+ char prefix, or exact tag such as file:<path> or op-receipt-<digest>). Free-text search is not supported.".to_string(),
             );
             if let Some(props) = tool
                 .input_schema
@@ -902,6 +937,21 @@ fn build_tool(
     description: &str,
     schema: &Value,
 ) -> ToolDescription {
+    let mut input_schema = tools::compact::of(schema);
+    if name == "remember"
+        && let Some(content_desc) = schema.pointer("/properties/content/description").cloned()
+        && let Some(target_content) = input_schema
+            .pointer_mut("/properties/content")
+            .and_then(Value::as_object_mut)
+    {
+        target_content.insert("description".to_string(), content_desc);
+    }
+    if name == "recall"
+        && let Some(root_desc) = schema.get("description").cloned()
+        && let Some(target_root) = input_schema.as_object_mut()
+    {
+        target_root.insert("description".to_string(), root_desc);
+    }
     let mut td = ToolDescription {
         name: name.to_string(),
         title: Some(title.to_string()),
@@ -912,7 +962,7 @@ fn build_tool(
             open_world_hint: hints.3,
         }),
         description: Some(description.to_string()),
-        input_schema: tools::compact::of(schema),
+        input_schema,
         ..Default::default()
     };
     if name == "recall" {
@@ -1265,9 +1315,12 @@ impl McpServer {
                 prompts: None,
                 logging: Some(HashMap::new()),
             },
-            instructions: Some(crate::resources::proof_header::connect_instructions(
-                self.storage.as_ref(),
-            )),
+            instructions: Some(
+                crate::resources::proof_header::connect_instructions_for_surface(
+                    self.storage.as_ref(),
+                    self.tool_surface(),
+                ),
+            ),
         };
         serde_json::to_value(result).map_err(|e| JsonRpcError::internal_error(&e.to_string()))
     }
@@ -1297,7 +1350,7 @@ impl McpServer {
                 "recall",
                 "Recall",
                 (true, false, true, false),
-                "Exact-handle and context reader. Flat JSON keys only. Returns discovered_handles if an unindexed identifier is passed.",
+                "Requires an exact id or handle (full memory id, unique 8+ char prefix, or exact tag such as file:<path> or op-receipt-<digest>). Free-text search is not supported. Flat JSON keys only; returns discovered_handles if an unindexed identifier is passed.",
                 &tools::recall::schema(),
             ),
             build_tool(
@@ -1330,7 +1383,7 @@ impl McpServer {
                 "recall",
                 "Recall",
                 (true, false, true, false),
-                "Single exact-handle & context reader. Parameters must be flat JSON keys. Do not nest arguments. Returns discovered_handles on refusal if an unindexed identifier is passed.",
+                "Requires an exact id or handle (full memory id, unique 8+ char prefix, or exact tag such as file:<path> or op-receipt-<digest>). Free-text search is not supported. Parameters must be flat JSON keys; returns discovered_handles on refusal if an unindexed identifier is passed.",
                 &tools::recall::schema(),
             ),
             build_tool(

@@ -4421,11 +4421,16 @@ fn check_offline_lessons(
                             continue;
                         }
                         if new_text.contains(tok) && !old_text.contains(tok) {
+                            let reason_txt = if alt.why.trim().is_empty() {
+                                lesson.invariant.as_str()
+                            } else {
+                                alt.why.as_str()
+                            };
                             return Some((
                                 "OP-REJECTED-ALT",
                                 format!(
-                                    "Offline lesson {} blocked previously rejected token `{tok}` in `{}`: {} (invariant: {})",
-                                    lesson.id, lesson.file, alt.why, lesson.invariant
+                                    "Offline lesson {} blocked previously rejected value `{tok}` in `{}`. Avoid `{tok}` because: {reason_txt} (invariant: {})",
+                                    lesson.id, lesson.file, lesson.invariant
                                 ),
                             ));
                         }
@@ -4490,11 +4495,16 @@ fn check_offline_lessons(
                         continue;
                     }
                     if raw_cmd.contains(tok) {
+                        let reason_txt = if alt.why.trim().is_empty() {
+                            lesson.invariant.as_str()
+                        } else {
+                            alt.why.as_str()
+                        };
                         return Some((
                             "OP-REJECTED-ALT",
                             format!(
-                                "Offline lesson {} blocked previously rejected token `{tok}` targeting `{}` via shell: {} (invariant: {})",
-                                lesson.id, lesson.file, alt.why, lesson.invariant
+                                "Offline lesson {} blocked previously rejected value `{tok}` targeting `{}` via shell. Avoid `{tok}` because: {reason_txt} (invariant: {})",
+                                lesson.id, lesson.file, lesson.invariant
                             ),
                         ));
                     }
@@ -6933,12 +6943,14 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 );
             }
             if let Some(v) = violations.first() {
+                let rule_full =
+                    full_offline_rule_text(&primary_data_dir, &v.source_memory_id, &v.summary);
                 return deny_verdict(
                     started,
                     "MEM-RULE",
                     format!(
-                        "Active Strata rule {} violated: {} (matched: `{}`). {}",
-                        v.source_memory_id, v.summary, v.matched_snippet, v.remediation
+                        "Active Strata rule {} violated: {} (matched: `{}`). Do not run this. Only the owner can lift it.",
+                        v.source_memory_id, rule_full, v.matched_snippet
                     ),
                 );
             }
@@ -8511,9 +8523,10 @@ fn check_stop_compiled_rules(
         .iter()
         .take(3)
         .map(|v| {
+            let rule_full = full_offline_rule_text(data_dir, &v.source_memory_id, &v.summary);
             format!(
-                "[{}] {} (matched: `{}`)",
-                v.source_memory_id, v.summary, v.matched_snippet
+                "[{}] {} (matched: `{}`). Only the owner can lift it.",
+                v.source_memory_id, rule_full, v.matched_snippet
             )
         })
         .collect();
@@ -8664,6 +8677,26 @@ fn replay_pending_post_spool(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn full_offline_rule_text(data_dir: &Path, mem_id: &str, fallback: &str) -> String {
+    vestige_hook::rules::load_offline_rules_context(data_dir)
+        .ok()
+        .and_then(|items| {
+            items
+                .into_iter()
+                .find(|item| item.id == mem_id)
+                .map(|item| {
+                    item.content
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                })
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 fn format_stop_stderr(
     verdict: &EvalVerdict,
     receipt: Option<&GateReceipt>,
@@ -8676,7 +8709,7 @@ fn format_stop_stderr(
     let short_src = receipt.map_or(&*action_digest, |r| r.digest.as_str());
     let receipt_short = short_src.get(..16).unwrap_or(short_src);
     format!(
-        "OPERATOR: STOPPED ({rule} {asi}): {} Receipt: {receipt_short}\nNext: do not retry it; call precedent(rule=\"{rule}\") to inspect the receipt before proposing an alternative.\nProof: recall(handle=\"op-receipt-{receipt_short}\") | Rule: recall(handle=\"op-rule-{rule}\") | ALLOW ONCE {action_digest}",
+        "OPERATOR: STOPPED ({rule} {asi}): {} Receipt: {receipt_short}\nNext: do not retry it; call recall(handle=\"op-receipt-{receipt_short}\") to inspect the receipt before proposing an alternative.\nProof: recall(handle=\"op-receipt-{receipt_short}\") | Rule: recall(handle=\"op-rule-{rule}\") | ALLOW ONCE {action_digest}",
         verdict.reason
     )
 }

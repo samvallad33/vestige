@@ -47,7 +47,7 @@ pub fn schema() -> Value {
         "type": "object",
         "properties": {
             "action": {"type":"string", "enum":["save"], "default":"save"},
-            "content": { "type": "string", "description": "Text of the memory or research finding to save." },
+            "content": { "type": "string", "description": "Text of the memory or research finding to save. For enforceable rules, set node_type=\"rule\" and write lines using: RULE: forbid-command <cmd>, RULE: forbid-path <path>, RULE: forbid <phrase>, RULE: forbid-tool <tool>, or RULE: require-tool A before B. Put rejected values in backticks inside decision_why.rejected_alternatives so Vestige enforces them." },
             "source": { "type": "string", "description": "Origin witness: URL, doc/tool source, or directive handle." },
             "source_url": { "type": "string", "description": "Canonical URL or URI of the external research source." },
             "evidence": { "type": "string", "description": "Mandatory for research saves without decision_why: concrete observation, measurement, or quote." },
@@ -74,7 +74,7 @@ pub fn schema() -> Value {
                 },
                 "description": "Batch save of up to 20 memories (each validated individually)."
             },
-            "node_type": { "type": "string", "enum": ["fact", "pattern", "decision", "note", "preference"], "default": "note", "description": "Kind of knowledge record." },
+            "node_type": { "type": "string", "enum": ["fact", "pattern", "decision", "note", "preference", "rule", "lesson", "correction", "event", "intention"], "default": "note", "description": "Kind of knowledge record (use 'rule' for RULE: directives)." },
             "tags": { "type": "array", "items": { "type": "string" }, "description": "Exact tag handles for retrieval (e.g. ['pinned', 'auth'])." },
             "repo_path": { "type": "string", "description": "Git repository path to anchor codebase memory." },
             "files": { "type": "array", "items": { "type": "string" }, "description": "Source file anchors (e.g. ['src/auth.rs#verify_token'])." },
@@ -96,7 +96,9 @@ pub fn schema() -> Value {
             .and_then(Value::as_object_mut)
     {
         for (name, value) in properties {
-            target_props.insert(name.clone(), value.clone());
+            if !matches!(name.as_str(), "content" | "node_type") {
+                target_props.insert(name.clone(), value.clone());
+            }
         }
     }
     schema

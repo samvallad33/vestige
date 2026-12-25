@@ -2372,6 +2372,95 @@ fn pre_tool_security_gates(
     false
 }
 
+fn full_rule_text(storage: &Storage, mem_id: &str, fallback: &str) -> String {
+    storage
+        .get_node(mem_id)
+        .ok()
+        .flatten()
+        .map(|node| {
+            node.content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn find_real_link_id(storage: &Storage, files: &[&str], sha: Option<&str>) -> Option<String> {
+    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let is_usable = |id: &str, skip_stop: bool| -> bool {
+        !id.is_empty()
+            && !retired.contains(id)
+            && storage.get_node(id).ok().flatten().is_some_and(|n| {
+                n.suppression_count == 0
+                    && n.is_currently_valid()
+                    && (!skip_stop || !n.tags.iter().any(|t| t == "operator-stop"))
+            })
+    };
+    if let Some(s) = sha.filter(|s| !s.trim().is_empty()) {
+        for id in storage.resolve_handle(&format!("commit:{s}")).ids {
+            if is_usable(&id, true) {
+                return Some(id);
+            }
+        }
+    }
+    for f in files {
+        let clean = f.trim().trim_start_matches("./").replace('\\', "/");
+        if clean.is_empty() {
+            continue;
+        }
+        for id in storage.resolve_handle(&format!("file:{clean}")).ids {
+            if is_usable(&id, true) {
+                return Some(id);
+            }
+        }
+    }
+    if let Ok(nodes) = storage.get_all_nodes(20, 0) {
+        if let Some(n) = nodes.iter().find(|n| is_usable(&n.id, true)) {
+            return Some(n.id.clone());
+        }
+        if let Some(n) = nodes.iter().find(|n| is_usable(&n.id, false)) {
+            return Some(n.id.clone());
+        }
+    }
+    None
+}
+
+fn build_ready_remember_call_json(
+    repo_path: &str,
+    files: &[String],
+    content: &str,
+    tags: &[String],
+    link_id: Option<&str>,
+) -> String {
+    let links = match link_id {
+        Some(id) => serde_json::json!([{ "kind": "derived_from", "to": id }]),
+        None => serde_json::json!([]),
+    };
+    serde_json::json!({
+        "action": "save",
+        "node_type": "decision",
+        "repo_path": repo_path,
+        "files": files,
+        "tags": tags,
+        "content": content,
+        "decision_why": {
+            "root_cause": "Describe the bug or requirement that prompted this change",
+            "invariant": "Describe the condition future edits must preserve",
+            "rejected_alternatives": [{
+                "alternative": "Leaving previous unguarded implementation unchanged",
+                "why_rejected": "Failed to satisfy the required invariant for this change"
+            }],
+            "verification": "Describe the test command and observed pass output"
+        },
+        "links": links,
+    })
+    .to_string()
+}
+
 fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut HostDecision) {
     // Owner Execution Lease, instant mid-session HALT, SubagentPassport, and control-plane gates.
     if pre_tool_security_gates(g, inp, storage, d) {
@@ -2404,7 +2493,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 format!(" under {rule} at {}", super::hhmm(&ts))
             };
             d.deny_pre_tool(format!(
-                "Operator already stopped this exact command{when} (receipt {d16}, memory {node}). Call precedent(handle=\"op-receipt-{d16}\") and take the safe path it named, or ask the owner for a one-time permit."
+                "Operator already stopped this exact command{when} (receipt {d16}, memory {node}). Call recall(handle=\"op-receipt-{d16}\") and take the safe path it named, or ask the owner for a one-time permit."
             ));
             return;
         }
@@ -2526,9 +2615,10 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 violations = engine.evaluate_tool_order(eval_tool, cmd_opt, &completed);
             }
             if let Some(v) = violations.first() {
+                let rule_full = full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
                 d.deny_pre_tool(format!(
-                    "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). {}",
-                    v.source_memory_id, v.summary, v.matched_snippet, v.remediation
+                    "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). Do not run this. Only the owner can lift it.",
+                    v.source_memory_id, rule_full, v.matched_snippet
                 ));
                 return;
             }
@@ -2585,9 +2675,11 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 let vs =
                     engine.evaluate_tool_payload("Write", Some(st.as_str()), None, None, cwd_path);
                 if let Some(v) = vs.first() {
+                    let rule_full =
+                        full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
                     d.deny_pre_tool(format!(
-                        "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). {}",
-                        v.source_memory_id, v.summary, v.matched_snippet, v.remediation
+                        "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). Do not run this. Only the owner can lift it.",
+                        v.source_memory_id, rule_full, v.matched_snippet
                     ));
                     return;
                 }
@@ -2714,8 +2806,21 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                             .collect();
                         detail.push(format!("governors=[{}]", codes.join(",")));
                     }
+                    let repo_root = if inp.cwd.trim().is_empty() {
+                        ".".to_string()
+                    } else {
+                        find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
+                    };
+                    let line_count = read_repo_file_text(&norm_file, &inp.cwd)
+                        .map_or(1, |s| s.lines().count().max(1));
+                    let fence_json = serde_json::json!({
+                        "action": "fence",
+                        "repoPath": repo_root,
+                        "targets": [format!("{norm_file}:1-{line_count}")],
+                    })
+                    .to_string();
                     d.deny_pre_tool(format!(
-                        "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call `causal_walk(action=\"fence\", ...)` on `{norm_file}` before editing.",
+                        "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call: causal_walk({fence_json}) before editing.",
                         detail.join("; ")
                     ));
                     return;
@@ -3817,9 +3922,14 @@ fn check_counterfactual_rejected_alternatives(
             if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
                 && let Some((tok, why)) = dw.check_counterfactual_violation(old_text, new_body)
             {
+                let reason_txt = if why.trim().is_empty() {
+                    dw.invariant.as_str()
+                } else {
+                    why.as_str()
+                };
                 return Some(format!(
-                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Edit to `{norm_file}` re-introduces rejected mechanism `{tok}` forbidden by active Decision-Why `{}` (Invariant: {} | Why rejected: {}). Obey the invariant or supersede `{}` via `remember(..., supersedes=['...'])` with new verification proof.",
-                    node.id, dw.invariant, why, node.id
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Edit to `{norm_file}` re-introduces rejected value `{tok}` forbidden by active Decision-Why `{}`. Avoid `{tok}` because: {reason_txt} (Invariant: {}). Obey the invariant or supersede `{}` via `remember(..., supersedes=['...'])` with new verification proof.",
+                    node.id, dw.invariant, node.id
                 ));
             }
         }
@@ -3876,9 +3986,14 @@ fn check_counterfactual_rejected_alternatives_shell(
                 && let Some((tok, why)) =
                     dw.check_counterfactual_violation_including_quotes(old_disk_text, shell_cmd)
             {
+                let reason_txt = if why.trim().is_empty() {
+                    dw.invariant.as_str()
+                } else {
+                    why.as_str()
+                };
                 return Some(format!(
-                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Shell write to `{norm_file}` re-introduces rejected mechanism `{tok}` forbidden by active Decision-Why `{}` (Invariant: {} | Why rejected: {}).",
-                    node.id, dw.invariant, why
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Shell write to `{norm_file}` re-introduces rejected value `{tok}` forbidden by active Decision-Why `{}`. Avoid `{tok}` because: {reason_txt} (Invariant: {}).",
+                    node.id, dw.invariant
                 ));
             }
         }
@@ -4465,9 +4580,11 @@ fn debts(
                         ) {
                             continue;
                         }
+                        let rule_full =
+                            full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
                         reasons.push(format!(
-                            "Turn blocked [MEM-RULE {}]: {} (matched: `{}`). Rewrite before stopping.",
-                            v.source_memory_id, v.summary, v.matched_snippet
+                            "Turn blocked [MEM-RULE {}]: {} (matched: `{}`). Rewrite before stopping. Only the owner can lift it.",
+                            v.source_memory_id, rule_full, v.matched_snippet
                         ));
                     }
                 }
@@ -4540,7 +4657,7 @@ fn debts(
             continue;
         }
         let mut block_msg = format!(
-            "Turn blocked: {cmd_display} exited {} and has no passing rerun [waive:{waive_id}].",
+            "Turn blocked: {cmd_display} exited {} and has no passing rerun [waive:{waive_id}]. Fix it, then rerun exactly: `{cmd_display}`",
             u.exit_code
         );
         if !seen_unpaired.insert(block_msg.clone()) {
@@ -4593,21 +4710,95 @@ fn debts(
         }
     }
     settle_from_store(g, &inp.session, storage);
-    let (shas, gaps) = {
+    let (shas, gaps, commits_snap, gates_snap) = {
         let s = g.session(&inp.session);
-        (s.ledger.unreceipted.clone(), s.ledger.receipt_gaps.clone())
+        (
+            s.ledger.unreceipted.clone(),
+            s.ledger.receipt_gaps.clone(),
+            s.ledger.commits.clone(),
+            s.ledger.gates.clone(),
+        )
     };
     for sha in shas {
         if vestige_hook::rules::waivers::is_waived(&waivers, &[&sha]) {
             continue;
         }
+        let repo_root = if inp.cwd.trim().is_empty() {
+            ".".to_string()
+        } else {
+            find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
+        };
+        let facts_opt = commits_snap
+            .iter()
+            .find(|c| c.sha.eq_ignore_ascii_case(&sha))
+            .cloned()
+            .or_else(|| {
+                (!inp.cwd.trim().is_empty())
+                    .then(|| crate::commit_receipt::read(Path::new(&repo_root), &sha))
+                    .flatten()
+            });
+        let commit_call_suffix = {
+            let (files_vec, file_ranges, parents_str, branch_str, author_str) =
+                if let Some(ref facts) = facts_opt {
+                    let fvec: Vec<String> = facts.files.iter().map(|f| f.path.clone()).collect();
+                    let franges: Vec<String> = facts
+                        .file_lines()
+                        .into_iter()
+                        .map(|l| if l.contains(':') { l } else { format!("{l}:1") })
+                        .collect();
+                    let pstr = if facts.parents.is_empty() {
+                        "none".to_string()
+                    } else {
+                        facts.parents.join(", ")
+                    };
+                    let bstr = facts.branch.clone().unwrap_or_else(|| "HEAD".to_string());
+                    let astr = if facts.author.trim().is_empty() {
+                        "author".to_string()
+                    } else {
+                        facts.author.clone()
+                    };
+                    (fvec, franges, pstr, bstr, astr)
+                } else {
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        "none".to_string(),
+                        "HEAD".to_string(),
+                        "author".to_string(),
+                    )
+                };
+            let file_refs: Vec<&str> = files_vec.iter().map(String::as_str).collect();
+            let gates_str = if gates_snap.is_empty() {
+                "none".to_string()
+            } else {
+                gates_snap.join(", ")
+            };
+            let ranges_str = if file_ranges.is_empty() {
+                "no file diffs".to_string()
+            } else {
+                file_ranges.join(", ")
+            };
+            let content = format!(
+                "Recorded commit {sha} (parent: {parents_str}; branch: {branch_str}; author: {author_str}) updating {ranges_str}; gates: {gates_str}."
+            );
+            let tags = vec![format!("commit:{sha}"), "code-change".to_string()];
+            let link_id = find_real_link_id(storage.as_ref(), &file_refs, Some(&sha));
+            let ready_json = build_ready_remember_call_json(
+                &repo_root,
+                &files_vec,
+                &content,
+                &tags,
+                link_id.as_deref(),
+            );
+            format!(" Call: remember({ready_json})")
+        };
         match gaps.iter().find(|(s, _)| s.eq_ignore_ascii_case(&sha)) {
             Some((_, missing)) => reasons.push(format!(
-                "Turn blocked: the receipt for git commit {sha} leaves out {}. Call remember(...) with them.",
+                "Turn blocked: the receipt for git commit {sha} leaves out {}.{commit_call_suffix}",
                 missing.join(", ")
             )),
             None => reasons.push(format!(
-                "Turn blocked: git commit {sha} has no receipt naming that SHA (RULE 6: SHA, parent, branch, author, files with git diff -U0 ranges, gate output)."
+                "Turn blocked: git commit {sha} has no receipt naming that SHA (RULE 6: SHA, parent, branch, author, files with git diff -U0 ranges, gate output).{commit_call_suffix}"
             )),
         }
     }
@@ -4681,8 +4872,37 @@ fn debts(
             .collect();
         if !unsaved.is_empty() {
             let wid = vestige_hook::rules::waivers::short_waiver_id("edit", &unsaved.join(","));
+            let repo_root = if inp.cwd.trim().is_empty() {
+                ".".to_string()
+            } else {
+                find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
+            };
+            let files_vec: Vec<String> = unsaved.iter().map(|s| (*s).to_string()).collect();
+            let anchors: Vec<String> = files_vec
+                .iter()
+                .map(|f| {
+                    if f.contains(':') {
+                        f.clone()
+                    } else {
+                        format!("{f}:1")
+                    }
+                })
+                .collect();
+            let content = format!(
+                "Updated {} to record what changed and why.",
+                anchors.join(", ")
+            );
+            let tags = vec!["code-change".to_string()];
+            let link_id = find_real_link_id(storage.as_ref(), &unsaved, None);
+            let ready_json = build_ready_remember_call_json(
+                &repo_root,
+                &files_vec,
+                &content,
+                &tags,
+                link_id.as_deref(),
+            );
             reasons.push(format!(
-                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt [waive:{wid}]. Call remember(action=\"save\", files=[...], content=..., decision_why={{...}}) covering these files before stopping.",
+                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt [waive:{wid}]. Call: remember({ready_json})",
                 unsaved.join(", ")
             ));
         }
