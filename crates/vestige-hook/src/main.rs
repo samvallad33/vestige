@@ -6,7 +6,7 @@
     reason = "native hook binary emits protocol JSON on stdout and block diagnostics on stderr"
 )]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -4007,6 +4007,7 @@ fn is_protected_kernel_path_with_context(
             ".cursor/hooks.json",
             "compiled_rules.json",
             "compiled_rules.last_good.json",
+            "rules_context.json",
             "offline_lessons.json",
             "offline.key",
             "waivers.json",
@@ -7898,16 +7899,6 @@ fn try_daemon_tool_call(
     }
 }
 
-fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option<Value> {
-    try_daemon_tool_call(
-        data_dir,
-        1,
-        "session",
-        &json!({ "action": "reflex", "params": params }),
-        timeout_ms,
-    )
-}
-
 fn try_daemon_reflex_detailed(
     data_dir: &Path,
     params: &Value,
@@ -8063,40 +8054,136 @@ fn arm_hook_watchdog() {
     });
 }
 
-fn format_compact_memory_pointers(packet: &Value, max_chars: usize) -> Option<String> {
-    let rows = packet.get("memories").and_then(Value::as_array)?;
-    if rows.is_empty() {
-        return None;
-    }
-    let mut out =
-        String::from("Vestige memory pointers (call recall(handle='<id>') for full text):");
-    let mut added = 0usize;
-    for row in rows.iter().take(3) {
-        let Some(id) = row.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let raw_text = row
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let clean: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if clean.is_empty() {
-            continue;
+fn format_compact_memory_pointers(
+    packet: &Value,
+    max_chars: usize,
+) -> (Option<String>, Option<String>) {
+    let cap = max_chars.min(9_000);
+    let mut rule_items: Vec<vestige_hook::rules::OfflineRuleContextItem> = Vec::new();
+    let mut shown_rule_ids: HashSet<String> = HashSet::new();
+    if let Some(rules_arr) = packet.get("rules").and_then(Value::as_array) {
+        for r in rules_arr {
+            if let Ok(item) =
+                serde_json::from_value::<vestige_hook::rules::OfflineRuleContextItem>(r.clone())
+            {
+                shown_rule_ids.insert(item.id.clone());
+                rule_items.push(item);
+            }
         }
-        let clipped: String = if clean.chars().count() > 220 {
-            let head: String = clean.chars().take(217).collect();
-            format!("{head}...")
-        } else {
-            clean
-        };
-        let line = format!("\n- {id}: {clipped}");
-        if out.len() + line.len() > max_chars {
-            break;
-        }
-        out.push_str(&line);
-        added += 1;
     }
-    (added > 0).then_some(out)
+    let (rules_block, omitted_ids) = vestige_hook::rules::render_authoritative_rules_block(
+        &rule_items,
+        "Vestige rules (in force):",
+        cap,
+    );
+    let sys_msg = (!omitted_ids.is_empty()).then(|| {
+        format!(
+            "Vestige rule budget capped (9,000 chars): omitted rules [{}].",
+            omitted_ids.join(", ")
+        )
+    });
+
+    let ptr_budget = if rules_block.is_empty() {
+        cap.min(1_200)
+    } else {
+        cap.saturating_sub(rules_block.chars().count() + 2)
+            .min(1_200)
+    };
+    let mut ptr_block: Option<String> = None;
+    if ptr_budget >= 120
+        && let Some(rows) = packet.get("memories").and_then(Value::as_array)
+        && !rows.is_empty()
+    {
+        let mut out =
+            String::from("Vestige memory pointers (call recall(handle='<id>') for full text):");
+        let mut added = 0usize;
+        for row in rows {
+            if added >= 3 {
+                break;
+            }
+            let Some(id) = row.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if shown_rule_ids.contains(id) {
+                continue;
+            }
+            let raw_text = row
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let clean: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if clean.is_empty() {
+                continue;
+            }
+            let clipped: String = if clean.chars().count() > 220 {
+                let head: String = clean.chars().take(217).collect();
+                format!("{head}...")
+            } else {
+                clean
+            };
+            let line = format!("\n- {id}: {clipped}");
+            if out.len() + line.len() > ptr_budget {
+                break;
+            }
+            out.push_str(&line);
+            added += 1;
+        }
+        if added > 0 {
+            ptr_block = Some(out);
+        }
+    }
+
+    let combined = match (rules_block.is_empty(), ptr_block) {
+        (false, Some(ptrs)) => Some(format!("{rules_block}\n\n{ptrs}")),
+        (false, None) => Some(rules_block),
+        (true, Some(ptrs)) => Some(ptrs),
+        (true, None) => None,
+    };
+    (combined, sys_msg)
+}
+
+fn render_offline_rules_fallback(data_dir: &Path, cwd: &str) -> (Option<String>, Option<String>) {
+    match vestige_hook::rules::load_offline_rules_context(data_dir) {
+        Ok(items) => {
+            let cwd_opt = (!cwd.trim().is_empty()).then_some(cwd);
+            let filtered: Vec<_> = items
+                .into_iter()
+                .filter(|it| vestige_hook::rules::offline_rule_matches_cwd(it, cwd_opt))
+                .collect();
+            let (block, omitted) = vestige_hook::rules::render_authoritative_rules_block(
+                &filtered,
+                "Vestige rules (in force, offline signed copy):",
+                9_000,
+            );
+            let ctx = (!block.is_empty()).then_some(block);
+            let mut sys = String::from(
+                "Vestige server is unreachable; loaded signed local rules copy (offline mode).",
+            );
+            if !omitted.is_empty() {
+                let _ = write!(sys, " Omitted rules (budget cap): {}.", omitted.join(", "));
+            }
+            (ctx, Some(sys))
+        }
+        Err(err) => (
+            None,
+            Some(format!(
+                "Vestige server is unreachable and offline signed rules copy failed verification ({err})."
+            )),
+        ),
+    }
+}
+
+fn attach_system_message(out_val: Option<Value>, sys_msg: Option<&str>) -> Option<Value> {
+    let Some(sm) = sys_msg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return out_val;
+    };
+    match out_val {
+        Some(Value::Object(mut map)) => {
+            map.insert("systemMessage".into(), json!(sm));
+            Some(Value::Object(map))
+        }
+        _ => Some(json!({ "systemMessage": sm })),
+    }
 }
 
 fn extract_prompt_text(parsed: &Value) -> &str {
@@ -8125,7 +8212,7 @@ fn try_daemon_prompt_memory(
     runtime: &str,
     prompt: &str,
     timeout_ms: u64,
-) -> Result<Option<String>, &'static str> {
+) -> Result<(Option<String>, Option<String>), &'static str> {
     if prompt.trim().is_empty() {
         return Err("empty_prompt");
     }
@@ -8148,7 +8235,7 @@ fn try_daemon_prompt_memory(
     ) else {
         return Err("daemon_timeout_or_unreachable");
     };
-    Ok(format_compact_memory_pointers(&pkt, 1_200))
+    Ok(format_compact_memory_pointers(&pkt, 9_000))
 }
 
 fn default_store_data_dir() -> PathBuf {
@@ -9135,33 +9222,85 @@ fn run_dispatch_cmd(args: &[String]) {
     ) {
         reset_stop_rule_blocks(&data_dir, &session_id);
         let prompt = extract_prompt_text(&parsed);
-        if with_reflex && !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
-            let rfx_params = json!({
-                "event": "UserPromptSubmit",
-                "session": session_id,
-                "call": call_id,
-                "prompt": prompt,
-                "cwd": cwd,
-                "host": runtime,
-                "agent": req.agent_id.unwrap_or_default(),
-            });
+        if with_reflex && !session_id.is_empty() {
             let mut ctx_parts: Vec<String> = Vec::new();
-            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 12_000)
-                && let Some(ctx_text) = rfx
-                    .pointer("/hookSpecificOutput/additionalContext")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                ctx_parts.push(ctx_text.to_string());
+            let mut sys_msgs: Vec<String> = Vec::new();
+            let mut daemon_answered = false;
+            if data_dir.join(".serve.endpoint").is_file() {
+                let rfx_params = json!({
+                    "event": "UserPromptSubmit",
+                    "session": session_id,
+                    "call": call_id,
+                    "prompt": prompt,
+                    "cwd": cwd,
+                    "host": runtime,
+                    "agent": req.agent_id.unwrap_or_default(),
+                });
+                let rfx_ctx = match try_daemon_reflex_detailed(&data_dir, &rfx_params, 12_000, 0) {
+                    DaemonRpcResult::Ok(rfx) => {
+                        daemon_answered = true;
+                        if let Some(sm) = rfx
+                            .get("systemMessage")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            sys_msgs.push(sm.to_string());
+                        }
+                        rfx.pointer("/hookSpecificOutput/additionalContext")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    }
+                    _ => None,
+                };
+                match try_daemon_prompt_memory(
+                    &data_dir,
+                    &session_id,
+                    &cwd,
+                    runtime,
+                    prompt,
+                    12_000,
+                ) {
+                    Ok((mem_opt, mem_sys)) => {
+                        daemon_answered = true;
+                        if let Some(sm) = mem_sys {
+                            sys_msgs.push(sm);
+                        }
+                        if let Some(mem_ptrs) = mem_opt {
+                            ctx_parts.push(mem_ptrs);
+                        }
+                    }
+                    Err("empty_prompt") => {}
+                    Err("daemon_timeout_or_unreachable") => {
+                        daemon_answered = false;
+                    }
+                    Err(_) => {}
+                }
+                if let Some(rc) = rfx_ctx {
+                    let used: usize = ctx_parts.iter().map(String::len).sum();
+                    if used + 2 + rc.len() <= 9_000 {
+                        ctx_parts.push(rc);
+                    }
+                }
             }
-            if let Ok(Some(mem_ptrs)) =
-                try_daemon_prompt_memory(&data_dir, &session_id, &cwd, runtime, prompt, 12_000)
-            {
-                ctx_parts.push(mem_ptrs);
+            if !daemon_answered {
+                let (off_ctx, off_sys) = render_offline_rules_fallback(&data_dir, &cwd);
+                if let Some(oc) = off_ctx {
+                    ctx_parts.push(oc);
+                }
+                if let Some(os) = off_sys {
+                    sys_msgs.push(os);
+                }
             }
             let combined = ctx_parts.join("\n\n");
-            if let Some(out) = format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined) {
+            let sys_combined = (!sys_msgs.is_empty()).then(|| sys_msgs.join(" "));
+            let out_val = attach_system_message(
+                format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined),
+                sys_combined.as_deref(),
+            );
+            if let Some(out) = out_val {
                 println!("{out}");
             }
         }
@@ -9535,6 +9674,8 @@ fn run_dispatch_cmd(args: &[String]) {
                 &parsed,
                 req.tool_input,
             ));
+            let hook_source = json_str(&parsed, &["source"]).unwrap_or("");
+            let hook_trigger = json_str(&parsed, &["trigger"]).unwrap_or("");
             let rfx_params = json!({
                 "event": forward_ev,
                 "session": session_id,
@@ -9545,6 +9686,8 @@ fn run_dispatch_cmd(args: &[String]) {
                 "cwd": cwd,
                 "host": runtime,
                 "agent": req.agent_id.unwrap_or_default(),
+                "source": hook_source,
+                "trigger": hook_trigger,
                 "tool_input": fwd_tool_input,
                 "tool_response": json_val(&parsed, &["tool_response", "toolResponse"]).cloned().unwrap_or_else(|| json!({})),
                 "stderr": fwd_stderr,
@@ -9571,19 +9714,10 @@ fn run_dispatch_cmd(args: &[String]) {
                         .pointer("/hookSpecificOutput/additionalContext")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let mut out_val = format_dispatch_context(&rt_lower, canonical_ev, ctx_text);
-                    if canonical_ev == "SubagentStop"
-                        && let Some(sm) = sys_msg
-                    {
-                        match &mut out_val {
-                            Some(Value::Object(map)) => {
-                                map.insert("systemMessage".into(), json!(sm));
-                            }
-                            _ => {
-                                out_val = Some(json!({ "systemMessage": sm }));
-                            }
-                        }
-                    }
+                    let out_val = attach_system_message(
+                        format_dispatch_context(&rt_lower, canonical_ev, ctx_text),
+                        sys_msg,
+                    );
                     if let Some(out) = out_val {
                         println!("{out}");
                     }
@@ -9594,6 +9728,21 @@ fn run_dispatch_cmd(args: &[String]) {
                 | DaemonRpcResult::BadReply(_) => {
                     if matches!(forward_ev, "PostToolUse" | "PostToolUseFailure") {
                         spool_pending_post(&data_dir, &session_id, &rfx_params);
+                    } else if with_reflex
+                        && matches!(canonical_ev, "SessionStart" | "SubagentStart")
+                    {
+                        let (off_ctx, off_sys) = render_offline_rules_fallback(&data_dir, &cwd);
+                        let out_val = attach_system_message(
+                            format_dispatch_context(
+                                &rt_lower,
+                                canonical_ev,
+                                off_ctx.as_deref().unwrap_or(""),
+                            ),
+                            off_sys.as_deref(),
+                        );
+                        if let Some(out) = out_val {
+                            println!("{out}");
+                        }
                     }
                 }
             }

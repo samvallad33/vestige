@@ -3221,6 +3221,7 @@ fn run_universal_import(
             )
             .map_err(|e| anyhow::anyhow!(e))?;
         }
+        vestige_mcp::tools::reflex::sync_offline_lessons_snapshot(storage.as_ref());
     }
     print_json(&out.receipt)
 }
@@ -6124,7 +6125,12 @@ fn session_start_output(
             rule_groups.push((tag.clone(), nodes.clone()));
         }
     }
-    let rules = rules_hook::render_context(&rule_groups, &input.source, limits);
+    let rules = rules_hook::render_context_with_data_dir(
+        &rule_groups,
+        &input.source,
+        limits,
+        Some(&data_dir),
+    );
     let flags = rules_hook::rules_file_flags(&cwd, &failed);
     let context = vestige_mcp::rulebook::inject(&owner, rules.as_deref(), &flags, limits.max_bytes);
     serde_json::to_string(&rules_hook::hook_output(&context)).ok()

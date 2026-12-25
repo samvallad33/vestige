@@ -656,6 +656,7 @@ fn execute_edit(
             chrono::Utc::now().timestamp_millis(),
         );
     }
+    crate::tools::reflex::sync_offline_lessons_snapshot(storage.as_ref());
     let embedding_status = if strata {
         "refused"
     } else if storage

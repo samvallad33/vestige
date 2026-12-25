@@ -317,7 +317,7 @@ pub async fn execute(
                     resolved.push(((*extra).to_string(), nodes));
                 }
             }
-            let context = crate::rules_hook::render_context(
+            let context = crate::rules_hook::render_context_with_data_dir(
                 &resolved,
                 "startup",
                 crate::rules_hook::Limits {
@@ -326,6 +326,7 @@ pub async fn execute(
                         .unwrap_or(crate::rules_hook::DEFAULT_MAX_ITEMS),
                     max_bytes: crate::rules_hook::DEFAULT_MAX_BYTES,
                 },
+                Some(storage.data_dir()),
             );
             let mut out = json!({
                 "action": "start",

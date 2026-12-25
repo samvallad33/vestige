@@ -141,6 +141,8 @@ pub(super) struct TurnLedger {
     pub completed_tools: Vec<String>,
     #[serde(skip)]
     pub pending_steer_halt: Option<String>,
+    #[serde(skip)]
+    pub pending_context_omit_warning: Option<String>,
     #[serde(default)]
     pub quarantined_subagent_error: Option<String>,
     #[serde(default)]
@@ -538,6 +540,21 @@ pub(super) fn observe(
         }
         "SessionStart" => {
             ensure_compiled_rules_bootstrapped(storage.as_ref());
+            let cwd_opt = (!inp.cwd.is_empty()).then_some(inp.cwd.as_str());
+            if let Some(rendered) = crate::rules_hook::render_authoritative_context(
+                storage.as_ref(),
+                cwd_opt,
+                "Vestige rules (in force):",
+                7_600,
+            ) {
+                lines.push(rendered.text);
+                if !rendered.omitted_ids.is_empty() {
+                    g.session(&inp.session).ledger.pending_context_omit_warning = Some(format!(
+                        "Vestige rule budget capped (9,000 chars): omitted rules [{}].",
+                        rendered.omitted_ids.join(", ")
+                    ));
+                }
+            }
             lines.extend(resume_lines(g, inp));
             lines.extend(instruction_file_lines(g, inp, storage));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
@@ -587,7 +604,11 @@ pub(super) fn observe(
         }
         "StopFailure" => note_stop_failure(g, inp),
         "SubagentStart" => {
-            lines.extend(subagent_lines(g));
+            let (sub_lines, omit_warn) = subagent_lines(g, inp, storage.as_ref());
+            if let Some(warn) = omit_warn {
+                g.session(&inp.session).ledger.pending_context_omit_warning = Some(warn);
+            }
+            lines.extend(sub_lines);
             if !inp.agent.is_empty() {
                 let parent_held: Vec<String> =
                     held_ids(g, &inp.session, "").into_iter().take(16).collect();
@@ -851,6 +872,21 @@ pub(super) fn decide(
         "WorktreeRemove" => worktree_decision(probes, &mut d),
         "PostToolBatch" => batch_decision(g, inp, storage, &mut d),
         _ => {}
+    }
+    if matches!(inp.event.as_str(), "SessionStart" | "SubagentStart")
+        && let Some(warn) = g
+            .session(&inp.session)
+            .ledger
+            .pending_context_omit_warning
+            .take()
+    {
+        match &mut d.system_message {
+            Some(existing) if !existing.is_empty() => {
+                existing.push(' ');
+                existing.push_str(&warn);
+            }
+            _ => d.system_message = Some(warn),
+        }
     }
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
         let blocks = g.session(&inp.session).ledger.stop_blocks;
@@ -1219,7 +1255,24 @@ fn resume_lines(g: &mut Global, inp: &Input) -> Vec<String> {
     )]
 }
 
-fn subagent_lines(g: &mut Global) -> Vec<String> {
+fn subagent_lines(g: &mut Global, inp: &Input, storage: &Storage) -> (Vec<String>, Option<String>) {
+    let mut out = Vec::new();
+    let mut omit_warn = None;
+    let cwd_opt = (!inp.cwd.is_empty()).then_some(inp.cwd.as_str());
+    if let Some(rendered) = crate::rules_hook::render_authoritative_context(
+        storage,
+        cwd_opt,
+        "Vestige rules (in force):",
+        7_600,
+    ) {
+        out.push(rendered.text);
+        if !rendered.omitted_ids.is_empty() {
+            omit_warn = Some(format!(
+                "Vestige rule budget capped (9,000 chars): omitted rules [{}].",
+                rendered.omitted_ids.join(", ")
+            ));
+        }
+    }
     let rules: Vec<String> =
         g.p.rules
             .iter()
@@ -1233,18 +1286,18 @@ fn subagent_lines(g: &mut Global) -> Vec<String> {
         debts.extend(s.ledger.pending.iter().cloned());
         intents.extend(s.ledger.intentions.iter().map(|i| i.id.clone()));
     }
-    if rules.is_empty() && debts.is_empty() && intents.is_empty() {
-        return Vec::new();
+    if !(rules.is_empty() && debts.is_empty() && intents.is_empty()) {
+        out.push(trim_chars(
+            &format!(
+                "Vestige ledger: parent rulebook {}; open debts {}; intentions {}.",
+                list_or_none(&rules),
+                list_or_none(&debts),
+                list_or_none(&intents)
+            ),
+            1_200,
+        ));
     }
-    vec![trim_chars(
-        &format!(
-            "Vestige ledger: parent rulebook {}; open debts {}; intentions {}.",
-            list_or_none(&rules),
-            list_or_none(&debts),
-            list_or_none(&intents)
-        ),
-        1500,
-    )]
+    (out, omit_warn)
 }
 
 fn response_has_mcp_error(resp: &Value) -> bool {
@@ -4159,34 +4212,54 @@ fn extract_shell_write_candidates(
     (targets, hidden_var)
 }
 
-pub fn sync_offline_lessons_snapshot(storage: &Storage) {
-    let data_dir = storage.data_dir();
-    let rules_dir = data_dir.join("rules");
-    if std::fs::create_dir_all(&rules_dir).is_err() {
-        return;
+fn load_or_create_offline_key(rules_dir: &Path) -> Option<[u8; 32]> {
+    if std::fs::create_dir_all(rules_dir).is_err() {
+        return None;
     }
     let key_path = rules_dir.join("offline.key");
-    let key_bytes: [u8; 32] = match std::fs::read(&key_path) {
+    match std::fs::read(&key_path) {
         Ok(b) if b.len() == 32 => {
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&b);
-            arr
+            Some(arr)
         }
         _ => {
             let mut arr = [0u8; 32];
             if getrandom::fill(&mut arr).is_err() {
-                return;
+                return None;
             }
             if std::fs::write(&key_path, arr).is_err() {
-                return;
+                return None;
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
             }
-            arr
+            Some(arr)
         }
+    }
+}
+
+pub fn sync_offline_rules_context_snapshot(storage: &Storage) {
+    let rules_dir = storage.data_dir().join("rules");
+    let Some(key_bytes) = load_or_create_offline_key(&rules_dir) else {
+        return;
+    };
+    let items = crate::rules_hook::collect_authoritative_rules(storage, None);
+    let _ = vestige_hook::rules::write_offline_rules_context_with_key(
+        storage.data_dir(),
+        &key_bytes,
+        &items,
+    );
+}
+
+pub fn sync_offline_lessons_snapshot(storage: &Storage) {
+    sync_offline_rules_context_snapshot(storage);
+    let data_dir = storage.data_dir();
+    let rules_dir = data_dir.join("rules");
+    let Some(key_bytes) = load_or_create_offline_key(&rules_dir) else {
+        return;
     };
     let Ok(retired) = storage.superseded_node_ids() else {
         return;

@@ -1,6 +1,6 @@
 //! `vestige hook session-start`: exact-tag rule injection across SessionStart and compaction boundaries.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -9,13 +9,12 @@ pub const PINNED_TAG: &str = "pinned";
 pub const RULES_FILE: &str = ".vestige-rules";
 pub const RULE_TYPES: [&str; 3] = ["rule", "decision", "correction"];
 pub const DEFAULT_MAX_ITEMS: usize = 64;
-pub const DEFAULT_MAX_BYTES: usize = 9_600;
+pub const DEFAULT_MAX_BYTES: usize = 9_000;
 pub const RULES_FILENAMES: [&str; 4] = ["CLAUDE.md", "AGENTS.md", "GEMINI.md", ".cursorrules"];
 
 const MAX_FILE_TAGS: usize = 32;
 const MAX_TAG_BYTES: usize = 200;
 const MAX_RULES_FILE_BYTES: u64 = 16 * 1024;
-const MAX_LINE_CHARS: usize = 600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStartInput {
@@ -329,11 +328,134 @@ impl Default for Limits {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedRules {
+    pub text: String,
+    pub omitted_ids: Vec<String>,
+}
+
+pub fn collect_compiled_source_ids(data_dir: &Path) -> HashSet<String> {
+    let snap = vestige_hook::rules::try_load_snapshot(data_dir)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            vestige_hook::rules::try_load_last_good_snapshot(data_dir)
+                .ok()
+                .flatten()
+        });
+    snap.map_or_else(HashSet::new, |s| {
+        s.rules.into_iter().map(|r| r.source_memory_id).collect()
+    })
+}
+
+pub fn is_foreign_repo_tags(tags: &[String], repo_roots: &[String], cwd: Option<&str>) -> bool {
+    let probe = vestige_hook::rules::OfflineRuleContextItem {
+        id: String::new(),
+        node_type: String::new(),
+        content: String::new(),
+        enforced: false,
+        tags: tags.to_vec(),
+        repo_roots: repo_roots.to_vec(),
+    };
+    !vestige_hook::rules::offline_rule_matches_cwd(&probe, cwd)
+}
+
+pub fn collect_authoritative_rules(
+    storage: &vestige_core::Storage,
+    cwd: Option<&str>,
+) -> Vec<vestige_hook::rules::OfflineRuleContextItem> {
+    let Ok(all_nodes) = storage.get_all_nodes(i32::MAX, 0) else {
+        return Vec::new();
+    };
+    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let compiled_ids = collect_compiled_source_ids(storage.data_dir());
+    let mut items = Vec::new();
+    for node in all_nodes {
+        if retired.contains(&node.id)
+            || node.suppression_count > 0
+            || !node.is_currently_valid()
+            || node.tags.iter().any(|t| {
+                t.eq_ignore_ascii_case("quarantined")
+                    || t == crate::commit_receipt::RECEIPT_TAG
+                    || t == crate::commit_receipt::AUTO_TAG
+                    || t == "operator-stop"
+            })
+        {
+            continue;
+        }
+        let has_auth = node.tags.iter().any(|t| {
+            vestige_hook::rules::is_authority_tag(t)
+                || t.trim().eq_ignore_ascii_case("writing-style")
+                || t.trim()
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("forbid:"))
+        });
+        let is_rule_type = node.node_type.eq_ignore_ascii_case("rule");
+        let is_auto_noise = node.tags.iter().any(|t| {
+            t.eq_ignore_ascii_case("auto-reflex-directive") || t.eq_ignore_ascii_case("auto-hook")
+        }) && !has_auth
+            && !is_rule_type;
+        if is_auto_noise {
+            continue;
+        }
+        let has_decision_why_inv = node.node_type.eq_ignore_ascii_case("decision")
+            && vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
+                .is_some_and(|dw| !dw.invariant.trim().is_empty());
+        if !(has_auth || is_rule_type || has_decision_why_inv) {
+            continue;
+        }
+        let repo_roots: Vec<String> = node
+            .tags
+            .iter()
+            .filter_map(|t| t.strip_prefix("git-root:"))
+            .map(str::to_string)
+            .collect();
+        if cwd.is_some() && is_foreign_repo_tags(&node.tags, &repo_roots, cwd) {
+            continue;
+        }
+        let enforced = compiled_ids.contains(&node.id);
+        items.push(vestige_hook::rules::OfflineRuleContextItem {
+            id: node.id,
+            node_type: node.node_type,
+            content: node.content,
+            enforced,
+            tags: node.tags,
+            repo_roots,
+        });
+    }
+    items.sort_by(|a, b| a.enforced.cmp(&b.enforced).then_with(|| a.id.cmp(&b.id)));
+    items
+}
+
+pub fn render_authoritative_context(
+    storage: &vestige_core::Storage,
+    cwd: Option<&str>,
+    header: &str,
+    max_chars: usize,
+) -> Option<RenderedRules> {
+    let items = collect_authoritative_rules(storage, cwd);
+    let (text, omitted_ids) =
+        vestige_hook::rules::render_authoritative_rules_block(&items, header, max_chars);
+    (!text.is_empty()).then_some(RenderedRules { text, omitted_ids })
+}
+
 pub fn render_context(
     resolved: &[(String, Vec<RuleNode>)],
     source: &str,
     limits: Limits,
 ) -> Option<String> {
+    render_context_with_data_dir(resolved, source, limits, None)
+}
+
+pub fn render_context_with_data_dir(
+    resolved: &[(String, Vec<RuleNode>)],
+    source: &str,
+    limits: Limits,
+    data_dir: Option<&Path>,
+) -> Option<String> {
+    let compiled_ids = data_dir
+        .map(collect_compiled_source_ids)
+        .unwrap_or_default();
     let mut by_id: BTreeMap<String, (RuleNode, Vec<String>)> = BTreeMap::new();
     for (tag, nodes) in resolved {
         for node in nodes {
@@ -424,9 +546,12 @@ pub fn render_context(
             .then_with(|| tb.cmp(ta))
             .then_with(|| b.id.cmp(&a.id))
     });
-    let rules: Vec<(RuleNode, Vec<String>)> = keyed_rules
+    let mut rules: Vec<(RuleNode, Vec<String>, bool)> = keyed_rules
         .into_iter()
-        .map(|(_, _, node, matched)| (node, matched))
+        .map(|(_, _, node, matched)| {
+            let enforced = compiled_ids.contains(&node.id);
+            (node, matched, enforced)
+        })
         .collect();
 
     let tags: Vec<&str> = resolved.iter().map(|(tag, _)| tag.as_str()).collect();
@@ -445,24 +570,29 @@ pub fn render_context(
          and recall(handle='op-receipt-<id>') or causal_walk(from_handle='<id>') its receipt on the hash-chained log.{compact_note}",
         tags.join(", "),
     );
+    let max_bytes = limits.max_bytes.min(9_000);
+    let full_lines: Vec<String> = rules
+        .iter()
+        .map(|(node, matched, enforced)| rule_line(node, matched, *enforced))
+        .collect();
+    let full_len: usize = full_lines.iter().map(|l| 1 + l.len()).sum();
+    if full_len + text.len() > max_bytes || rules.len() > limits.max_items {
+        // Inline-context rules come first when over budget so unenforced guidance is preserved.
+        rules.sort_by_key(|(_, _, enforced)| *enforced);
+    }
+
     let reserve = 240;
     let mut shown = 0usize;
-    for (node, matched) in &rules {
+    let mut omitted_ids = Vec::new();
+    for (node, matched, enforced) in &rules {
         if shown >= limits.max_items {
-            break;
+            omitted_ids.push(node.id.clone());
+            continue;
         }
-        let line = rule_line(node, matched);
-        if text.len() + 1 + line.len() + reserve > limits.max_bytes {
-            if shown == 0 {
-                let room = limits.max_bytes.saturating_sub(text.len() + 1 + reserve);
-                let cut = cut_to_bytes(&line, room);
-                if !cut.is_empty() {
-                    text.push('\n');
-                    text.push_str(&cut);
-                    shown = 1;
-                }
-            }
-            break;
+        let line = rule_line(node, matched, *enforced);
+        if text.len() + 1 + line.len() + reserve > max_bytes {
+            omitted_ids.push(node.id.clone());
+            continue;
         }
         text.push('\n');
         text.push_str(&line);
@@ -471,33 +601,32 @@ pub fn render_context(
     if shown == 0 {
         return None;
     }
-    if shown < total {
+    if !omitted_ids.is_empty() || shown < total {
         let _ = std::fmt::Write::write_fmt(
             &mut text,
             format_args!(
-                "\n{} more under these tags left out (limit {} entries, {} bytes); \
+                "\n{} more under these tags left out (limit {} entries, {} bytes; omitted: [{}]); \
                  recall(handle='<tag>') lists every one.",
-                total - shown,
+                total.saturating_sub(shown),
                 limits.max_items,
-                limits.max_bytes
+                max_bytes,
+                omitted_ids.join(", "),
             ),
         );
     }
     Some(text)
 }
 
-fn rule_line(node: &RuleNode, matched: &[String]) -> String {
+fn rule_line(node: &RuleNode, matched: &[String], enforced: bool) -> String {
     let content = node
         .content
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let content = if content.chars().count() > MAX_LINE_CHARS {
-        let mut cut: String = content.chars().take(MAX_LINE_CHARS).collect();
-        cut.push_str(" [...]");
-        cut
+    let label = if enforced {
+        "[enforced]"
     } else {
-        content
+        "[inline context, not enforced]"
     };
     let date = node
         .created_at
@@ -505,22 +634,11 @@ fn rule_line(node: &RuleNode, matched: &[String]) -> String {
         .and_then(|at| at.get(..10))
         .map_or_else(String::new, |day| format!(", {day}"));
     format!(
-        "- {} [{}, tag {}{date}] {content}",
+        "- {} {label} [{}, tag {}{date}] {content}",
         node.id,
         node.node_type,
         matched.join(" + "),
     )
-}
-
-fn cut_to_bytes(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.get(..end).unwrap_or("").to_string()
 }
 
 pub fn hook_output(context: &str) -> Value {

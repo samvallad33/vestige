@@ -146,6 +146,23 @@ fn is_auto_hook_prose(node: &KnowledgeNode) -> bool {
             .any(|t| vestige_hook::rules::is_authority_tag(t))
 }
 
+fn is_commit_receipt_node(node: &KnowledgeNode) -> bool {
+    node.tags
+        .iter()
+        .any(|t| t == crate::commit_receipt::RECEIPT_TAG || t == crate::commit_receipt::AUTO_TAG)
+}
+
+fn prompt_names_commit_sha(prompt: &str) -> bool {
+    prompt
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == ':' || c == '-' || c == '_'))
+        .any(|tok| {
+            let hex = tok.strip_prefix("commit:").unwrap_or(tok);
+            (7..=40).contains(&hex.len())
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && hex.bytes().any(|b| b.is_ascii_digit())
+        })
+}
+
 fn push_prefilter_token(cur: &mut String, out: &mut Vec<String>) {
     if cur.len() >= 2 && !is_prefilter_stopword(cur) {
         let raw = std::mem::take(cur);
@@ -515,6 +532,7 @@ fn select_prefilter_candidates(
     active_ws: &ActiveWorkspace,
     entities: &BTreeSet<String>,
     index_hits: &BTreeSet<String>,
+    include_commit_receipts: bool,
 ) -> Vec<usize> {
     let n = snapshot.nodes.len();
     let q_terms = tokenize_query_with_derivations(prompt);
@@ -533,6 +551,7 @@ fn select_prefilter_candidates(
     let node_allowed = |idx: usize| {
         snapshot.nodes.get(idx).is_some_and(|node| {
             !is_auto_hook_prose(node)
+                && (include_commit_receipts || !is_commit_receipt_node(node))
                 && workspace_relation(node, active_ws, prompt_lower)
                     != WorkspaceRelation::ForeignRepo
         })
@@ -1314,10 +1333,18 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             .clamp(1, 24),
     )
     .unwrap_or(8);
+    let cwd_opt = args.get("cwd").and_then(Value::as_str);
     let prompt_lower = prompt.to_lowercase();
-    let active_ws = resolve_active_workspace(args.get("cwd").and_then(Value::as_str), prompt);
+    let active_ws = resolve_active_workspace(cwd_opt, prompt);
     let is_foreign_repo = |node: &KnowledgeNode| {
         workspace_relation(node, &active_ws, &prompt_lower) == WorkspaceRelation::ForeignRepo
+    };
+    let include_commit_receipts = prompt_names_commit_sha(prompt);
+    let node_visible = |node: &KnowledgeNode| {
+        is_valid_now(node)
+            && !is_auto_hook_prose(node)
+            && !is_foreign_repo(node)
+            && (include_commit_receipts || !is_commit_receipt_node(node))
     };
     let mut named: BTreeSet<String> = BTreeSet::new();
     let mut entities: BTreeSet<String> = BTreeSet::new();
@@ -1391,6 +1418,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             &active_ws,
             &entities,
             &index_hits,
+            include_commit_receipts,
         );
         let subset_engine = build_retrieval_engine_subset(
             nodes,
@@ -1495,9 +1523,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         .filter_map(|item| pos_by_id.get(item.id.as_str()).copied())
         .filter(|&idx| {
             nodes.get(idx).is_some_and(|node| {
-                is_valid_now(node)
-                    && !is_auto_hook_prose(node)
-                    && !is_foreign_repo(node)
+                node_visible(node)
                     && (node_has_matched_entity(node) || node_has_lexical_overlap(node))
             })
         })
@@ -1509,8 +1535,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         .filter_map(|(id, s)| {
             let idx = *pos_by_id.get(id.as_str())?;
             let node = nodes.get(idx)?;
-            (is_valid_now(node) && !is_auto_hook_prose(node) && !is_foreign_repo(node))
-                .then_some(*s)
+            node_visible(node).then_some(*s)
         })
         .fold(0.0_f64, f64::max);
     let min_lex_raw_score = if n_docs > 32 {
@@ -1525,11 +1550,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         let Some(node) = nodes.get(index) else {
             continue;
         };
-        if !is_valid_now(node)
-            || is_auto_hook_prose(node)
-            || is_foreign_repo(node)
-            || !seen_idx.insert(index)
-        {
+        if !node_visible(node) || !seen_idx.insert(index) {
             continue;
         }
         // Preserve Wave 5's exact calibrated seating rank `rk` (supersession/temporal slot 0)
@@ -1571,12 +1592,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         let Some(node) = nodes.get(index) else {
             continue;
         };
-        if is_valid_now(node)
-            && !is_auto_hook_prose(node)
-            && !is_foreign_repo(node)
-            && seen_idx.insert(index)
-            && standing_rule_indexes.contains(&index)
-        {
+        if node_visible(node) && seen_idx.insert(index) && standing_rule_indexes.contains(&index) {
             #[allow(
                 clippy::cast_possible_truncation,
                 reason = "score_micro is a bounded non-negative micro-score scaled by 1e6"
@@ -1610,7 +1626,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         .filter(|index| {
             nodes
                 .get(*index)
-                .is_some_and(|n| !is_foreign_repo(n) && lexical::allows_person(n, &named))
+                .is_some_and(|n| node_visible(n) && lexical::allows_person(n, &named))
         })
         .collect();
     let mut seen_out: HashSet<usize> = indexes.iter().copied().collect();
@@ -1619,9 +1635,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             for &index in idxs {
                 if seen_out.insert(index)
                     && let Some(node) = nodes.get(index)
-                    && is_valid_now(node)
-                    && !is_auto_hook_prose(node)
-                    && !is_foreign_repo(node)
+                    && node_visible(node)
                     && lexical::allows_person(node, &named)
                 {
                     indexes.push(index);
@@ -1647,9 +1661,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         for index in idx_candidates {
             if let Some(node) = nodes.get(index)
                 && !seen_out.contains(&index)
-                && is_valid_now(node)
-                && !is_auto_hook_prose(node)
-                && !is_foreign_repo(node)
+                && node_visible(node)
                 && lexical::allows_person(node, &named)
             {
                 let strong_index =
@@ -1702,10 +1714,10 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             (
                 (
                     is_guarded,
+                    owner_pin_on_target,
                     exact_or_guarded,
                     !lowered,
                     ws_match,
-                    owner_pin_on_target,
                     raised,
                     sc > 0,
                     sc,
@@ -1746,7 +1758,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         fast_bridges(nodes, snapshot.nodes_by_entity.as_ref(), &seed_indexes, 4)
             .iter()
             .filter_map(|b| {
-                nodes.get(b.index).filter(|n| !is_foreign_repo(n)).map(
+                nodes.get(b.index).filter(|n| node_visible(n)).map(
                     |n| json!({ "id": n.id, "content": n.content, "tags": n.tags, "path": b.path }),
                 )
             })
@@ -1780,8 +1792,10 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             })
         })
         .collect();
+    let rules_rows = crate::rules_hook::collect_authoritative_rules(storage, cwd_opt);
     Ok(json!({
         "memory_count": count,
+        "rules": rules_rows,
         "entities": entities,
         "memories": selected.iter().map(|n| json!({
             "id": n.id,

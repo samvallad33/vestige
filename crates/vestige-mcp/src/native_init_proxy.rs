@@ -944,6 +944,7 @@ fn is_vestige_hook_command_text(cmd: &str) -> bool {
         || lower.contains("agy-bridge")
         || lower.contains("operator-stop-memory")
         || lower.contains("vestige capsule")
+        || (lower.contains("vestige") && lower.contains("capsule --data-dir"))
         || lower.contains("vestige hook ")
         || lower.contains("vestige gate ")
 }
@@ -1717,13 +1718,14 @@ fn merge_hooks_into_json(
             let Some(hooks_obj) = ensure_obj_field(doc, "hooks") else {
                 return;
             };
-            if rt.id == "claude-code" {
+            if matches!(rt.id, "claude-code" | "codex") {
                 // SessionStart fires before MCP servers connect, so boot
                 // context comes from the capsule, which opens the store itself.
                 let command = format!(
-                    "{} capsule --data-dir {} --harness claude-code --event session-start",
+                    "{} capsule --data-dir {} --harness {} --event session-start",
                     quote(&vestige_bin.display().to_string()),
-                    quote(&data_str)
+                    quote(&data_str),
+                    rt.id
                 );
                 push_event_hook(
                     hooks_obj,

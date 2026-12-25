@@ -54,7 +54,7 @@ const MAX_COMMANDS: usize = 2000;
 const RECENT_KEEP: usize = 20;
 const RECENT_SHOWN: usize = 5;
 const RECENT_DAYS: i64 = 7;
-const TURN_BUDGET: usize = 13_500;
+const TURN_BUDGET: usize = 24_000;
 const NOTICE_RESERVE: usize = 1500;
 const MANIFEST_KEEP: usize = 400;
 const MANIFEST_IN_STOP: usize = 40;
@@ -75,8 +75,7 @@ const STALE_MARK: &str = "stale\u{0}";
 
 fn event_budget(event: &str) -> usize {
     match event {
-        "UserPromptSubmit" | "SessionStart" => 3000,
-        "SubagentStart" => 1500,
+        "UserPromptSubmit" | "SessionStart" | "SubagentStart" => 9_000,
         "PostToolUseFailure" => 1400,
         "Stop" | "SubagentStop" | "PreToolUse" | "PostToolUse" | "PostToolBatch"
         | "PostInvocation" => 600,
@@ -395,7 +394,6 @@ pub fn replay(paths: &[PathBuf]) -> Value {
     })
 }
 
-const STANDING_RULE_HOLD_DECAY_TURNS: u32 = 10;
 const MEMORY_HOLD_DECAY_TURNS: u32 = 25;
 
 fn is_standing_rule_row(row: &Value) -> bool {
@@ -476,12 +474,12 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
                 let Some(id) = v_str(row, &["id"]).map(str::to_string) else {
                     return true;
                 };
+                if is_standing_rule_row(row) {
+                    injected.push(id);
+                    return true;
+                }
                 let body = v_str(row, &["content"]).unwrap_or("").to_string();
-                let decay_turns = if is_standing_rule_row(row) {
-                    STANDING_RULE_HOLD_DECAY_TURNS
-                } else {
-                    MEMORY_HOLD_DECAY_TURNS
-                };
+                let decay_turns = MEMORY_HOLD_DECAY_TURNS;
                 let existing = ctx.get(&id).cloned();
                 let decayed = existing
                     .as_ref()
@@ -2560,11 +2558,26 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
     let retired = g.p.retired.clone();
     let seq_now = g.p.retire_seq;
     let s = g.session(&inp.session);
-    let cap = budget.min(TURN_BUDGET.saturating_sub(s.turn_chars));
+    let cap = if matches!(inp.event.as_str(), "SessionStart" | "SubagentStart") {
+        budget
+    } else {
+        budget.min(TURN_BUDGET.saturating_sub(s.turn_chars))
+    };
     if cap == 0 {
         return (String::new(), Vec::new());
     }
-    let mut lines: Vec<(String, Option<String>)> = lead.iter().map(|l| (l.clone(), None)).collect();
+    let mut passport_tail: Option<(String, Option<String>)> = None;
+    let mut lines: Vec<(String, Option<String>)> = lead
+        .iter()
+        .filter_map(|l| {
+            if inp.event == "SubagentStart" && l.starts_with("SubagentPassport issued:") {
+                passport_tail = Some((l.clone(), None));
+                None
+            } else {
+                Some((l.clone(), None))
+            }
+        })
+        .collect();
     match inp.event.as_str() {
         "SessionStart" if inp.source == "compact" => {
             for n in s.stops.iter().filter(|n| s.told.contains(&n.d16)) {
@@ -2635,6 +2648,8 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
     for note in &s.notes {
         lines.push((note.clone(), Some(format!("{NOTE_MARK}{note}"))));
     }
+    let passport_reserve = passport_tail.as_ref().map_or(0, |(p, _)| p.len() + 1);
+    let body_cap = cap.saturating_sub(passport_reserve);
     let mut text = String::new();
     let mut told = Vec::new();
     for (line, d16) in lines {
@@ -2643,7 +2658,7 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
         } else {
             line.len() + 1
         };
-        if text.len() + add > cap {
+        if text.len() + add > body_cap {
             break;
         }
         if !text.is_empty() {
@@ -2652,6 +2667,22 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
         text.push_str(&line);
         if let Some(d) = d16 {
             told.push(d);
+        }
+    }
+    if let Some((passport_line, d16)) = passport_tail {
+        let add = if text.is_empty() {
+            passport_line.len()
+        } else {
+            passport_line.len() + 1
+        };
+        if text.len() + add <= cap {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&passport_line);
+            if let Some(d) = d16 {
+                told.push(d);
+            }
         }
     }
     s.turn_chars += text.len();

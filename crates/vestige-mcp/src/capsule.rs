@@ -15,7 +15,7 @@ use strata::store::effect_receipt_id;
 use crate::rulebook;
 use crate::strata_memory::{self, read_store};
 
-pub const CONTEXT_CAP: usize = 10_000;
+pub const CONTEXT_CAP: usize = 9_000;
 pub const COMMAND: &str = "vestige capsule --harness claude-code --event session-start";
 pub const SOURCES: [&str; 5] = ["startup", "resume", "clear", "compact", "fork"];
 pub const MATCHER: &str = "startup|resume|clear|compact|fork";
@@ -57,6 +57,7 @@ pub struct Request {
     pub mode: String,
     pub scope: String,
     pub codebase: Option<String>,
+    pub cwd: Option<String>,
     pub branch: Option<String>,
     pub head_commit: Option<String>,
     pub changed_files: Vec<String>,
@@ -93,6 +94,7 @@ impl Request {
             mode: text("mode").unwrap_or_else(|| "normal".into()),
             scope: text("scope").unwrap_or_else(|| "user".into()),
             codebase,
+            cwd: text("cwd"),
             branch: text("branch"),
             head_commit: text("head_commit").or_else(|| text("headCommit")),
             changed_files,
@@ -130,19 +132,27 @@ pub fn session_tool(
     if !accepted_source(&request.source) {
         return Ok(skipped_capsule("refused_source"));
     }
+    let compiled_ids = crate::rules_hook::collect_compiled_source_ids(storage.data_dir());
     let before = read_store(storage, |store| store.log().head());
-    let body = read_store(storage, |store| render(store, &request)).unwrap_or_default();
+    let (body, omitted_rules) = read_store(storage, |store| render(store, &request, &compiled_ids))
+        .unwrap_or_else(|| (String::new(), Vec::new()));
     let after = read_store(storage, |store| store.log().head());
     if before != after {
         return Err("capsule render appended a frame".into());
     }
     let handles = handles_in(&body);
-    Ok(json!({
+    let mut out = json!({
         "format": "capsule",
         "body": body,
         "handles": handles,
         "appended": false,
-    }))
+    });
+    if !omitted_rules.is_empty()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("omitted_rules".into(), json!(omitted_rules));
+    }
+    Ok(out)
 }
 
 fn origin_receipt(store: &strata::store::StrataStore, id: &str) -> String {
@@ -156,7 +166,11 @@ fn opening_line(content: &str) -> String {
     content.chars().filter(|c| *c != '\n').take(80).collect()
 }
 
-fn render(store: &strata::store::StrataStore, request: &Request) -> String {
+fn render(
+    store: &strata::store::StrataStore,
+    request: &Request,
+    compiled_ids: &std::collections::HashSet<String>,
+) -> (String, Vec<String>) {
     let head = store.log().head();
     let checkpoint = store
         .checkpoints()
@@ -184,6 +198,7 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
     let keep = |id: &str| since.is_none_or(|bound| created.get(id).is_some_and(|seq| *seq > bound));
 
     let mut owner = Vec::new();
+    let mut owner_rules: Vec<(bool, String, String)> = Vec::new();
     let mut decisions = Vec::new();
     let mut changed = Vec::new();
     let mut retired = Vec::new();
@@ -209,23 +224,64 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
         if record.valid_from_ms > clock || clock >= record.valid_until_ms {
             continue;
         }
-        let is_pinned = record
-            .tags
-            .iter()
-            .any(|tag| vestige_hook::rules::is_authority_tag(tag));
-        if (is_pinned || (record.node_type == "decision" && keep(&record.id)))
-            && codebase_ok(&record.tags, request.codebase.as_deref())
-        {
+        if record.tags.iter().any(|t| {
+            t.eq_ignore_ascii_case("quarantined")
+                || t == crate::commit_receipt::RECEIPT_TAG
+                || t == crate::commit_receipt::AUTO_TAG
+                || t == "operator-stop"
+        }) {
+            continue;
+        }
+        let is_auth = record.tags.iter().any(|tag| {
+            vestige_hook::rules::is_authority_tag(tag)
+                || tag.trim().eq_ignore_ascii_case("writing-style")
+                || tag
+                    .trim()
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("forbid:"))
+        });
+        let is_rule_type = record.node_type.eq_ignore_ascii_case("rule");
+        let is_auto_noise = record.tags.iter().any(|t| {
+            t.eq_ignore_ascii_case("auto-reflex-directive") || t.eq_ignore_ascii_case("auto-hook")
+        }) && !is_auth
+            && !is_rule_type;
+        if is_auto_noise {
+            continue;
+        }
+        let anchors = store.anchors_for(&record.id);
+        let eligible_repo = record_repo_ok(&record.tags, request, !anchors.is_empty());
+        if eligible_repo && (is_auth || is_rule_type) {
+            let enforced = compiled_ids.contains(&record.id);
+            let label = if enforced {
+                "[enforced]"
+            } else {
+                "[inline context, not enforced]"
+            };
+            let clean = record
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !clean.is_empty() {
+                let receipt = origin_receipt(store, &record.id);
+                owner_rules.push((
+                    enforced,
+                    record.id.clone(),
+                    format!("- `vst:{}`{receipt} {label} {clean}", record.id),
+                ));
+            }
+        }
+        if (record.node_type == "decision" && (keep(&record.id) || is_auth)) && eligible_repo {
             decisions.push(decision_line(store, &record));
         }
         if keep(&record.id) && !request.changed_files.is_empty() {
-            for anchor in store.anchors_for(&record.id) {
+            for anchor in &anchors {
                 if request
                     .changed_files
                     .iter()
                     .any(|path| path == &anchor.file_path)
                 {
-                    changed.push(anchor_line(store, &record.id, &anchor));
+                    changed.push(anchor_line(store, &record.id, anchor));
                 }
             }
         }
@@ -234,6 +290,8 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
     changed.sort();
     retired.sort();
     owner.sort();
+    owner_rules.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let owner_rule_lines: Vec<String> = owner_rules.into_iter().map(|(_, _, line)| line).collect();
 
     let mut due = Vec::new();
     for intention in store.intentions() {
@@ -263,10 +321,10 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
         Vec::new()
     };
 
-    let book = rulebook::apply_owner(
+    let book = rulebook::agent_rulebook(&rulebook::apply_owner(
         rulebook::default_rulebook(),
         owner.iter().map(String::as_str),
-    );
+    ));
     let mut lines = vec![
         format!("capsule version={}:{}", rulebook::VERSION, rulebook::HANDLE),
         format!("head `{token}` clock={clock:020} digest={digest}"),
@@ -284,6 +342,12 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
     if let Some(bound) = since {
         lines.push(format!("delta since={bound:016x}"));
     }
+    lines.push("## owner rules".into());
+    if owner_rule_lines.is_empty() {
+        lines.push("none".into());
+    } else {
+        lines.extend(owner_rule_lines);
+    }
     lines.push("## rulebook".into());
     lines.push(book);
     for (title, rows) in [
@@ -300,7 +364,7 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
             lines.extend(rows.iter().cloned());
         }
     }
-    lines.join("\n")
+    (lines.join("\n"), Vec::new())
 }
 
 fn in_scope(record_scope: &str, want: &str) -> bool {
@@ -311,11 +375,26 @@ fn in_scope(record_scope: &str, want: &str) -> bool {
     }) == want
 }
 
-fn codebase_ok(tags: &[String], codebase: Option<&str>) -> bool {
-    codebase.is_none_or(|name| {
+fn record_repo_ok(tags: &[String], request: &Request, has_anchors: bool) -> bool {
+    if let Some(name) = request.codebase.as_deref() {
         let want = format!("codebase:{name}");
-        tags.iter().any(|tag| tag == &want)
-    })
+        let has_any_repo = tags.iter().any(|t| {
+            t.starts_with("codebase:")
+                || t.starts_with("project:")
+                || t.starts_with("git-root:")
+                || t.starts_with("repo:")
+        });
+        return !has_any_repo || tags.iter().any(|t| t == &want);
+    }
+    if has_anchors {
+        return true;
+    }
+    let repo_roots: Vec<String> = tags
+        .iter()
+        .filter_map(|t| t.strip_prefix("git-root:"))
+        .map(str::to_string)
+        .collect();
+    !crate::rules_hook::is_foreign_repo_tags(tags, &repo_roots, request.cwd.as_deref())
 }
 
 fn decision_line(store: &strata::store::StrataStore, record: &strata::store::NodeRecord) -> String {
@@ -333,11 +412,16 @@ fn decision_line(store: &strata::store::StrataStore, record: &strata::store::Nod
         })
         .collect();
     anchors.sort();
+    let full = record
+        .content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
         "- `vst:{}`{receipt}{} {}",
         record.id,
         anchors.join(""),
-        opening_line(&record.content)
+        full
     )
 }
 
@@ -445,7 +529,7 @@ fn is_hex(text: &str, len: usize) -> bool {
 }
 
 pub fn adapt(harness: &str, body: &str) -> String {
-    let body = fit(harness, body);
+    let (body, omitted) = fit(harness, body);
     match harness {
         "plain" => {
             if body.is_empty() {
@@ -454,66 +538,168 @@ pub fn adapt(harness: &str, body: &str) -> String {
                 format!("{body}\n")
             }
         }
-        "claude-code" | "codex" => serde_json::to_string(&json!({
-            "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": body,
+        "claude-code" | "codex" => {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "hookSpecificOutput".into(),
+                json!({
+                    "hookEventName": "SessionStart",
+                    "additionalContext": body,
+                }),
+            );
+            if !omitted.is_empty() {
+                obj.insert(
+                    "systemMessage".into(),
+                    json!(format!(
+                        "Vestige rule budget capped (9,000 chars): omitted owner rules [{}].",
+                        omitted.join(", ")
+                    )),
+                );
             }
-        }))
-        .unwrap_or_default(),
+            serde_json::to_string(&Value::Object(obj)).unwrap_or_default()
+        }
         _ => String::new(),
     }
 }
 
-fn fit(harness: &str, body: &str) -> String {
+fn extract_capsule_sections(body: &str) -> (Vec<&str>, Vec<(&str, Vec<&str>)>) {
+    let mut preamble = Vec::new();
+    let mut sections: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in body.lines() {
+        if let Some(hdr) = line.strip_prefix("## ") {
+            sections.push((hdr.trim(), Vec::new()));
+        } else if let Some((_, rows)) = sections.last_mut() {
+            rows.push(line);
+        } else {
+            preamble.push(line);
+        }
+    }
+    (preamble, sections)
+}
+
+fn rebuild_capsule_sections(preamble: &[&str], sections: &[(&str, Vec<&str>)]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !preamble.is_empty() {
+        parts.push(preamble.join("\n"));
+    }
+    for (hdr, rows) in sections {
+        let mut s = format!("## {hdr}");
+        for r in rows {
+            s.push('\n');
+            s.push_str(r);
+        }
+        parts.push(s);
+    }
+    parts.join("\n")
+}
+
+fn fit(harness: &str, body: &str) -> (String, Vec<String>) {
     let cap = match harness {
         "claude-code" | "codex" => CONTEXT_CAP,
         "plain" => usize::MAX,
         _ => 0,
     };
     if body.len() <= cap {
-        return body.to_string();
+        return (body.to_string(), Vec::new());
     }
-    let mut kept: Vec<&str> = Vec::new();
-    let mut omitted_count = 0usize;
-    let mut used = 0usize;
-    for line in body.lines() {
-        let extra = line.len() + usize::from(!kept.is_empty());
-        if used + extra > cap {
-            if !line.trim().is_empty() {
-                omitted_count += 1;
+    let (preamble, mut sections) = extract_capsule_sections(body);
+    let compact_rulebook = |secs: &mut Vec<(&str, Vec<&str>)>| {
+        if let Some((_, rows)) = secs.iter_mut().find(|(h, _)| *h == "rulebook") {
+            let mut compacted = Vec::new();
+            for line in rows.iter().copied() {
+                if !line.starts_with("## ") && !line.starts_with("- ") {
+                    compacted.push(line);
+                }
             }
-            continue;
-        }
-        used += extra;
-        kept.push(line);
-    }
-    let mut text = kept.join("\n");
-    if omitted_count == 0 {
-        return text;
-    }
-    loop {
-        let note = format!("+{omitted_count} older decisions omitted");
-        let extra = note.len() + usize::from(!text.is_empty());
-        if text.len() + extra <= cap {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&note);
-            return text;
-        }
-        let Some(dropped) = kept.pop() else {
-            return if note.len() <= cap {
-                note
+            if compacted.is_empty() {
+                compacted.push("omitted (`vst:rulebook:1`)");
             } else {
-                String::new()
-            };
-        };
-        if !dropped.trim().is_empty() {
-            omitted_count += 1;
+                compacted.push("... (`vst:rulebook:1` shortened to fit owner rules)");
+            }
+            *rows = compacted;
         }
-        text = kept.join("\n");
+    };
+    compact_rulebook(&mut sections);
+    let mut candidate = rebuild_capsule_sections(&preamble, &sections);
+    if candidate.len() <= cap {
+        return (candidate, Vec::new());
     }
+    // Strip the built-in rulebook body completely before touching any owner rule or decision.
+    if let Some((_, rows)) = sections.iter_mut().find(|(h, _)| *h == "rulebook") {
+        *rows = vec!["omitted (`vst:rulebook:1`)"];
+    }
+    candidate = rebuild_capsule_sections(&preamble, &sections);
+    if candidate.len() <= cap {
+        return (candidate, Vec::new());
+    }
+    for drop_name in [
+        "dropped",
+        "retired",
+        "due obligations",
+        "changed files",
+        "pinned decisions",
+        "rulebook",
+    ] {
+        sections.retain(|(h, _)| *h != drop_name);
+        candidate = rebuild_capsule_sections(&preamble, &sections);
+        if candidate.len() <= cap {
+            return (candidate, Vec::new());
+        }
+    }
+    let owner_rows: Vec<&str> = sections
+        .iter()
+        .find(|(h, _)| *h == "owner rules")
+        .map(|(_, rows)| rows.clone())
+        .unwrap_or_default();
+    let base = if preamble.is_empty() {
+        String::from("## owner rules")
+    } else {
+        format!("{}\n## owner rules", preamble.join("\n"))
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    let mut omitted: Vec<String> = Vec::new();
+    let mut used = base.len();
+    for line in &owner_rows {
+        let extra = 1 + line.len();
+        let footer_est = 32 + (owner_rows.len() - kept.len()) * 24;
+        if used + extra + footer_est <= cap {
+            kept.push(line);
+            used += extra;
+        } else {
+            let id_tok = line
+                .strip_prefix("- `vst:")
+                .and_then(|s| s.split('`').next())
+                .unwrap_or("rule");
+            omitted.push(id_tok.to_string());
+        }
+    }
+    let mut final_text = if kept.is_empty() {
+        base.clone()
+    } else {
+        format!("{base}\n{}", kept.join("\n"))
+    };
+    while !omitted.is_empty() {
+        let footer = format!("\nOmitted rules (budget cap): {}", omitted.join(", "));
+        if final_text.len() + footer.len() <= cap {
+            final_text.push_str(&footer);
+            break;
+        }
+        let Some(popped) = kept.pop() else {
+            final_text = final_text.chars().take(cap).collect();
+            break;
+        };
+        let id_tok = popped
+            .strip_prefix("- `vst:")
+            .and_then(|s| s.split('`').next())
+            .unwrap_or("rule");
+        omitted.insert(0, id_tok.to_string());
+        final_text = if kept.is_empty() {
+            base.clone()
+        } else {
+            format!("{base}\n{}", kept.join("\n"))
+        };
+    }
+    (final_text, omitted)
 }
 
 pub struct RunOutput {
@@ -586,6 +772,9 @@ fn execute_inner(
     {
         request.since = since_from_transcript(Path::new(path));
     }
+    if request.cwd.is_none() {
+        request.cwd = Some(cwd.to_string_lossy().into_owned());
+    }
     let (mode, branch, commit, files) = git_facts(&cwd);
     if let Some(flag) = mode_flag {
         request.mode = flag.to_string();
@@ -643,6 +832,7 @@ fn request_value(request: &Request) -> Value {
         "mode": request.mode,
         "scope": request.scope,
         "codebase": request.codebase,
+        "cwd": request.cwd,
         "branch": request.branch,
         "head_commit": request.head_commit,
         "changed_files": request.changed_files,
