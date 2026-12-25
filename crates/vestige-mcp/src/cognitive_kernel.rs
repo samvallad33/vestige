@@ -1746,7 +1746,7 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
                 .subagent_produced
                 .get(child_agent)
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_default(); // SILENT-OK: an agent with no writes has an empty list
             let quarantined: Vec<String> = produced
                 .iter()
                 .filter_map(|x| x.strip_prefix("UNVERIFIED:").map(str::to_string))

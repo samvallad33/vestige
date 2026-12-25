@@ -1,9 +1,15 @@
 //! `vestige hook session-start`: exact-tag rule injection across SessionStart and compaction boundaries.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+mod checkout;
+mod flags;
+
+use checkout::{find_checkout, repo_name};
+pub use flags::{hook_output, rules_file_flags};
+
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub const PINNED_TAG: &str = "pinned";
 pub const RULES_FILE: &str = ".vestige-rules";
@@ -103,112 +109,6 @@ pub fn parse_rules_text(text: &str) -> Vec<String> {
         .map(str::to_string)
         .take(MAX_FILE_TAGS)
         .collect()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Checkout {
-    toplevel: PathBuf,
-    common_dir: Option<PathBuf>,
-}
-
-fn find_checkout(cwd: &Path) -> Option<Checkout> {
-    for dir in cwd.ancestors() {
-        let dot_git = dir.join(".git");
-        if dot_git.is_dir() {
-            return Some(Checkout {
-                toplevel: dir.to_path_buf(),
-                common_dir: Some(dot_git),
-            });
-        }
-        if dot_git.is_file() {
-            return Some(Checkout {
-                toplevel: dir.to_path_buf(),
-                common_dir: linked_common_dir(dir, &dot_git),
-            });
-        }
-    }
-    None
-}
-
-fn linked_common_dir(toplevel: &Path, dot_git_file: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(dot_git_file).ok()?;
-    let gitdir = text
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
-        .trim();
-    let gitdir = toplevel.join(gitdir);
-    Some(match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(common) => gitdir.join(common.trim()),
-        Err(_) => gitdir,
-    })
-}
-
-fn repo_name(cwd: &Path, checkout: Option<&Checkout>) -> Option<String> {
-    let Some(checkout) = checkout else {
-        return folder_name(cwd);
-    };
-    if let Some(common) = &checkout.common_dir {
-        if let Some(name) = origin_name(&common.join("config")) {
-            return Some(name);
-        }
-        let common = normalize(common);
-        if common.file_name().is_some_and(|name| name == ".git")
-            && let Some(name) = common.parent().and_then(folder_name)
-        {
-            return Some(name);
-        }
-    }
-    folder_name(&checkout.toplevel)
-}
-
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn folder_name(path: &Path) -> Option<String> {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-}
-
-fn origin_name(config: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(config).ok()?;
-    let mut in_origin = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_origin = line == "[remote \"origin\"]";
-            continue;
-        }
-        if !in_origin {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "url" {
-            continue;
-        }
-        let url = value.trim().trim_end_matches('/');
-        let last = url.rsplit(['/', ':', '\\']).next()?;
-        let name = last.strip_suffix(".git").unwrap_or(last).trim();
-        if !name.is_empty() {
-            return Some(name.to_string());
-        }
-    }
-    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,9 +353,7 @@ pub fn render_context_with_data_dir(
     limits: Limits,
     data_dir: Option<&Path>,
 ) -> Option<String> {
-    let compiled_ids = data_dir
-        .map(collect_compiled_source_ids)
-        .unwrap_or_default();
+    let compiled_ids = data_dir.map_or_default(collect_compiled_source_ids);
     let mut by_id: BTreeMap<String, (RuleNode, Vec<String>)> = BTreeMap::new();
     for (tag, nodes) in resolved {
         for node in nodes {
@@ -639,100 +537,4 @@ fn rule_line(node: &RuleNode, matched: &[String], enforced: bool) -> String {
         node.node_type,
         matched.join(" + "),
     )
-}
-
-pub fn hook_output(context: &str) -> Value {
-    json!({
-        "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": context,
-        }
-    })
-}
-
-pub fn rules_file_flags(cwd: &Path, failed: &[(String, String)]) -> Vec<String> {
-    let mut out = Vec::new();
-    for name in RULES_FILENAMES {
-        if let Ok(text) = std::fs::read_to_string(cwd.join(name)) {
-            out.extend(flags_in(name, cwd, &text, failed));
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn flags_in(name: &str, cwd: &Path, text: &str, failed: &[(String, String)]) -> Vec<String> {
-    let mut failed_map: HashMap<&str, &str> = HashMap::with_capacity(failed.len());
-    for (command, receipt) in failed {
-        failed_map
-            .entry(command.as_str())
-            .or_insert(receipt.as_str());
-    }
-    let mut out = Vec::new();
-    let mut fenced = false;
-    for (number, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            if !trimmed.is_empty()
-                && !trimmed.starts_with('#')
-                && let Some(receipt) = failed_map.get(trimmed)
-            {
-                out.push(format!(
-                    "{name}:{} command `{trimmed}` failed, receipt `{receipt}`",
-                    number + 1
-                ));
-            }
-            continue;
-        }
-        for token in backtick_tokens(line) {
-            if !path_token(&token) {
-                continue;
-            }
-            let candidate = if Path::new(&token).is_absolute() {
-                PathBuf::from(&token)
-            } else {
-                cwd.join(&token)
-            };
-            if !candidate.exists() {
-                out.push(format!(
-                    "{name}:{} path `{token}` is not in the tree",
-                    number + 1
-                ));
-            }
-        }
-    }
-    out
-}
-
-fn backtick_tokens(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = line;
-    while let Some(start) = rest.find('`') {
-        let Some(after) = rest.get(start + 1..) else {
-            break;
-        };
-        let Some(end) = after.find('`') else {
-            break;
-        };
-        if let Some(tok) = after.get(..end) {
-            out.push(tok.to_string());
-        }
-        rest = after.get(end + 1..).unwrap_or("");
-    }
-    out
-}
-
-fn path_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= 240
-        && !token.contains([' ', '\t', ':', '*', '?', '`'])
-        && !token.starts_with("http")
-        && !token.starts_with("vst")
-        && !token.starts_with('$')
-        && (token.contains('/') || token.contains('.'))
 }

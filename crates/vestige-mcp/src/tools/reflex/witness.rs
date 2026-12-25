@@ -250,16 +250,7 @@ pub(super) async fn on_event(
         if has_error_flag {
             return out;
         }
-        if !inp.tool_response.is_null() {
-            let explicit_exit = inp
-                .tool_response
-                .get("exit_code")
-                .or_else(|| inp.tool_response.get("exitCode"))
-                .and_then(Value::as_i64);
-            if explicit_exit != Some(0) {
-                return out;
-            }
-        } else {
+        if inp.tool_response.is_null() {
             // Direct internal PostToolUse without a tool_response object (e.g. legacy stdio hook
             // fixtures): require a matching PreToolUse, no failure markers, and verifiable pass output.
             if pending.is_none()
@@ -278,6 +269,15 @@ pub(super) async fn on_event(
                     .is_some_and(|t| !t.ran_none())
                     || stdout_trimmed.contains("test result: ok.");
             if stdout_trimmed.is_empty() || has_failure_marker || !verified_pass_output {
+                return out;
+            }
+        } else {
+            let explicit_exit = inp
+                .tool_response
+                .get("exit_code")
+                .or_else(|| inp.tool_response.get("exitCode"))
+                .and_then(Value::as_i64);
+            if explicit_exit != Some(0) {
                 return out;
             }
         }

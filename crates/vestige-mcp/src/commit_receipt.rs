@@ -791,14 +791,13 @@ pub fn pre_commit(
                 ));
             }
         }
-        Some(_) => {}
         None if !diff_failed => {
             problems.push(
                 "staged diff check failed (fail-closed): git diff --cached returned an error"
                     .to_string(),
             );
         }
-        None => {}
+        Some(_) | None => {}
     }
     let cfg = crate::tools::reflex::config_for(data_dir, Some(repo));
     if !cfg.commands.is_empty() && !staged_is_docs_only(repo) {
@@ -878,12 +877,10 @@ pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
 
 fn hook_script(kind: &str, exe: &Path, data_dir: Option<&Path>) -> String {
     let exe = exe.display().to_string().replace('\'', "'\\''");
-    let data_dir_line = data_dir
-        .map(|d| {
-            let escaped = d.display().to_string().replace('\'', "'\\''");
-            format!("VESTIGE_HOOK_DATA_DIR='{escaped}'\n")
-        })
-        .unwrap_or_default();
+    let data_dir_line = data_dir.map_or_default(|d| {
+        let escaped = d.display().to_string().replace('\'', "'\\''");
+        format!("VESTIGE_HOOK_DATA_DIR='{escaped}'\n")
+    });
     let data_dir_flag = if data_dir.is_some() {
         " --data-dir \"$VESTIGE_HOOK_DATA_DIR\""
     } else {

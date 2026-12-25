@@ -382,7 +382,7 @@ pub async fn execute_with_authority(
         let mut git_root = cur.clone();
         for _ in 0..32 {
             if cur.join(".git").exists() {
-                git_root = cur.clone();
+                git_root = cur;
                 break;
             }
             let Some(parent) = cur.parent() else {
@@ -1508,13 +1508,12 @@ fn enforce_supersession_and_closure_authority(
             }
         } else if is_decision_why {
             let old_rejected: Vec<String> = DecisionWhy::parse_from_content(&old_node.content)
-                .map(|dw| {
+                .map_or_default(|dw| {
                     dw.rejected_tokens()
                         .into_iter()
                         .map(|(tok, _)| tok.to_ascii_lowercase())
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             let old_has_blocking_checks = !old_rejected.is_empty();
             if old_has_blocking_checks {
                 let successor_content = raw_args
@@ -1526,13 +1525,12 @@ fn enforce_supersession_and_closure_authority(
                     .or_else(|| raw_args.get("decisionWhy"))
                     .and_then(|v| serde_json::from_value::<DecisionWhy>(v.clone()).ok())
                     .or_else(|| DecisionWhy::parse_from_content(successor_content))
-                    .map(|dw| {
+                    .map_or_default(|dw| {
                         dw.rejected_tokens()
                             .into_iter()
                             .map(|(tok, _)| tok.to_ascii_lowercase())
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    });
                 let carries_all_rejected = old_rejected
                     .iter()
                     .all(|tok| successor_rejected.contains(tok));

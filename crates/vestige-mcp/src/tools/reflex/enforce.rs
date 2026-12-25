@@ -646,12 +646,7 @@ fn observe_post_tool_use(
     note_store_receipts(g, inp, storage);
     if !inp.no_enforce && !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
         let s = g.session(&inp.session);
-        let reverted = verify_and_restore_effect_snapshots(
-            &mut s.ledger,
-            storage.as_ref(),
-            &inp.cwd,
-            storage.data_dir(),
-        );
+        let reverted = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
         lines.extend(reverted);
     }
     {
@@ -1356,8 +1351,8 @@ fn is_build_or_test_verification_cmd(cmd: &str) -> bool {
     let Some(head) = toks.first().map(String::as_str) else {
         return false;
     };
-    let sub = toks.get(1).map(String::as_str).unwrap_or("");
-    let sub2 = toks.get(2).map(String::as_str).unwrap_or("");
+    let sub = toks.get(1).map_or("", String::as_str);
+    let sub2 = toks.get(2).map_or("", String::as_str);
     match head {
         "cargo" => {
             let eff = if sub.starts_with('+') { sub2 } else { sub };
@@ -1672,8 +1667,7 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
 }
 
 fn parse_command_program_and_args(cmd: &str) -> Vec<String> {
-    cmd.trim()
-        .split_whitespace()
+    cmd.split_whitespace()
         .skip_while(|t| {
             t.contains('=') && !t.starts_with('-') && !t.contains('/') && !t.contains('\\')
         })
@@ -1812,7 +1806,7 @@ fn collect_rsb_cause_ids(
     scan_limit: usize,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: on error old lessons stay in force, which is stricter
     let mut push_live = |id: &str| {
         if !retired.contains(id)
             && !out.iter().any(|x| x == id)
@@ -1903,7 +1897,7 @@ fn collect_rsb_cause_ids(
 }
 
 fn format_rsb_cause_detail(storage: &Storage, id: &str) -> Option<String> {
-    let node = storage.get_node(id).ok().flatten()?;
+    let node = storage.get_node(id).ok().flatten()?; // SILENT-OK: an unreadable memory is left out of the message text
     if node.suppression_count > 0 || !node.is_currently_valid() {
         return None;
     }
@@ -1983,7 +1977,7 @@ fn note_failure(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
     let current_words = pairing::words_of(&inp.tool, &inp.command);
     let turn = g.session(&inp.session).turn;
     let s = g.session(&inp.session);
-    for existing in s.ledger.unpaired.iter_mut() {
+    for existing in &mut s.ledger.unpaired {
         if existing.agent == agent
             && ((!command.is_empty() && existing.command == command)
                 || (!current_words.is_empty() && existing.command == current_words))
@@ -2405,7 +2399,7 @@ fn pre_tool_security_gates(
 fn full_rule_text(storage: &Storage, mem_id: &str, fallback: &str) -> String {
     storage
         .get_node(mem_id)
-        .ok()
+        .ok() // SILENT-OK: an unreadable memory is left out of the message text
         .flatten()
         .map(|node| {
             node.content
@@ -2420,15 +2414,13 @@ fn full_rule_text(storage: &Storage, mem_id: &str, fallback: &str) -> String {
 }
 
 fn find_real_link_id(storage: &Storage, files: &[&str], sha: Option<&str>) -> Option<String> {
-    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: on error old lessons stay in force, which is stricter
     let is_usable = |id: &str, skip_stop: bool| -> bool {
         !id.is_empty()
             && !retired.contains(id)
-            && storage.get_node(id).ok().flatten().is_some_and(|n| {
-                n.suppression_count == 0
-                    && n.is_currently_valid()
-                    && (!skip_stop || !n.tags.iter().any(|t| t == "operator-stop"))
-            })
+            && matches!(storage.get_node(id), Ok(Some(ref n)) if n.suppression_count == 0
+                && n.is_currently_valid()
+                && (!skip_stop || !n.tags.iter().any(|t| t == "operator-stop")))
     };
     if let Some(s) = sha.filter(|s| !s.trim().is_empty()) {
         for id in storage.resolve_handle(&format!("commit:{s}")).ids {
@@ -2690,12 +2682,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     // Verify no out-of-band / background rejected write landed on disk before running the next tool or commit.
     if !inp.no_enforce && !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
         let s = g.session(&inp.session);
-        let reverted = verify_and_restore_effect_snapshots(
-            &mut s.ledger,
-            storage.as_ref(),
-            &inp.cwd,
-            storage.data_dir(),
-        );
+        let reverted = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
         if let Some(first_rev) = reverted.first() {
             d.deny_pre_tool(first_rev.clone());
             return;
@@ -3651,7 +3638,7 @@ fn classify_repo_rel_fence(
             .collect::<Vec<_>>()
             .join(" | ");
         let entry = if clean_text.is_empty() {
-            node.id.clone()
+            node.id
         } else {
             format!("{}: {}", node.id, clean_text)
         };
@@ -3732,10 +3719,12 @@ fn compute_file_fence_sigs(
 
 fn is_readonly_corrupt_fallback(cmd: &str) -> bool {
     let toks: Vec<&str> = cmd.split_whitespace().collect();
-    if toks.is_empty() || cmd.contains([';', '|', '&', '>', '<', '`', '\n']) || cmd.contains("$(") {
+    let Some(first) = toks.first().map(|t| t.to_ascii_lowercase()) else {
+        return false;
+    };
+    if cmd.contains([';', '|', '&', '>', '<', '`', '\n']) || cmd.contains("$(") {
         return false;
     }
-    let first = toks[0].to_ascii_lowercase();
     matches!(
         first.as_str(),
         "ls" | "dir" | "pwd" | "cat" | "head" | "tail"
@@ -3870,11 +3859,11 @@ fn canonical_abs_key(p: &Path) -> String {
 
 fn worktree_parent_root(repo_root: &str) -> Option<String> {
     let dot_git = Path::new(repo_root).join(".git");
-    let meta = std::fs::metadata(&dot_git).ok()?;
+    let meta = std::fs::metadata(&dot_git).ok()?; // SILENT-OK: no readable .git file means not a linked worktree
     if !meta.is_file() || meta.len() > 1024 {
         return None;
     }
-    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let text = std::fs::read_to_string(&dot_git).ok()?; // SILENT-OK: no readable .git file means not a linked worktree
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix("gitdir:") else {
             continue;
@@ -4101,11 +4090,11 @@ fn read_repo_file_text(rel_path: &str, cwd: &str) -> Option<String> {
         return None;
     }
     let full = Path::new(&base).join(rel_path);
-    let meta = std::fs::metadata(&full).ok()?;
+    let meta = std::fs::metadata(&full).ok()?; // SILENT-OK: a missing file has no previous text
     if meta.len() > 2 * 1024 * 1024 {
         return None;
     }
-    std::fs::read_to_string(&full).ok()
+    std::fs::read_to_string(&full).ok() // SILENT-OK: a missing file has no previous text
 }
 
 fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str) {
@@ -4153,12 +4142,7 @@ fn came_from_git(ledger: &TurnLedger, base: &str, rel: &str) -> bool {
             .is_ok_and(|st| st.success())
 }
 
-fn verify_and_restore_effect_snapshots(
-    ledger: &mut TurnLedger,
-    storage: &Storage,
-    cwd: &str,
-    data_dir: &Path,
-) -> Vec<String> {
+fn verify_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str) -> Vec<String> {
     const MAX_SNAP_BYTES: u64 = 2 * 1024 * 1024;
     let base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
     if base.trim().is_empty() {
@@ -4247,7 +4231,6 @@ fn verify_and_restore_effect_snapshots(
         ) {
             // Never write the user's file: the change may be their own work or a branch switch.
             // The debt holds Stop until the value is gone.
-            let _ = preserve_reverted_bytes(data_dir, &rel, &cur_bytes);
             if came_from_git(ledger, &base, &rel) {
                 ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
             } else {
@@ -4299,38 +4282,6 @@ fn verify_and_restore_effect_snapshots(
         }
     }
     alerts
-}
-
-fn preserve_reverted_bytes(
-    data_dir: &Path,
-    rel_path: &str,
-    removed_bytes: &[u8],
-) -> Result<String, String> {
-    let dir = data_dir.join("reflex").join("reverted");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create reverted dir failed: {e}"))?;
-    let safe_name: String = rel_path
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let ts = Utc::now().timestamp_millis();
-    let dest = dir.join(format!("{ts}_{safe_name}.removed"));
-    let mut f = std::fs::File::create(&dest).map_err(|e| format!("create backup failed: {e}"))?;
-    std::io::Write::write_all(&mut f, removed_bytes)
-        .map_err(|e| format!("write backup failed: {e}"))?;
-    f.sync_all()
-        .map_err(|e| format!("sync backup failed: {e}"))?;
-    drop(f);
-    let read_back = std::fs::read(&dest).map_err(|e| format!("verify backup read failed: {e}"))?;
-    if read_back != removed_bytes {
-        return Err("backup read-back byte mismatch".into());
-    }
-    Ok(dest.to_string_lossy().to_string())
 }
 
 fn extract_shell_write_candidates(
@@ -4421,7 +4372,11 @@ fn load_or_create_offline_key(rules_dir: &Path) -> Option<[u8; 32]> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+                if let Err(err) =
+                    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+                {
+                    tracing::warn!(error = %err, "could not restrict the offline rules key to its owner");
+                }
             }
             Some(arr)
         }
@@ -4434,11 +4389,13 @@ pub fn sync_offline_rules_context_snapshot(storage: &Storage) {
         return;
     };
     let items = crate::rules_hook::collect_authoritative_rules(storage, None);
-    let _ = vestige_hook::rules::write_offline_rules_context_with_key(
+    if let Err(err) = vestige_hook::rules::write_offline_rules_context_with_key(
         storage.data_dir(),
         &key_bytes,
         &items,
-    );
+    ) {
+        tracing::warn!(error = %err, "could not write the offline rules copy");
+    }
 }
 
 pub fn sync_offline_lessons_snapshot(storage: &Storage) {
@@ -4511,11 +4468,12 @@ pub fn sync_offline_lessons_snapshot(storage: &Storage) {
     if let Ok(encoded) = serde_json::to_vec_pretty(&envelope) {
         let tmp = rules_dir.join(format!("offline_lessons.json.tmp.{}", std::process::id()));
         let dest = rules_dir.join("offline_lessons.json");
-        if std::fs::write(&tmp, &encoded).is_ok() {
-            if std::fs::rename(&tmp, &dest).is_err() {
-                let _ = std::fs::remove_file(&dest);
-                let _ = std::fs::rename(&tmp, &dest);
-            }
+        if std::fs::write(&tmp, &encoded).is_ok()
+            && std::fs::rename(&tmp, &dest).is_err()
+            && let Err(err) =
+                std::fs::remove_file(&dest).and_then(|()| std::fs::rename(&tmp, &dest))
+        {
+            tracing::warn!(error = %err, "could not replace the offline lessons copy");
         }
     }
 }
@@ -4529,10 +4487,9 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
             Ok(Some(snap)) if snap.schema_version >= vestige_hook::rules::RULES_SCHEMA_VERSION => {
                 return;
             }
-            Ok(_) => {}
-            Err(vestige_hook::rules::RuleStoreError::SchemaMismatch { .. }) => {}
+            Ok(_) | Err(vestige_hook::rules::RuleStoreError::SchemaMismatch { .. }) => {}
             Err(err) => {
-                let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir);
+                let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir); // SILENT-OK: extra copy only; the rules are rebuilt from the signed log
                 tracing::error!(error = %err, dir = %data_dir.display(), "compiled_rules.json corrupt during bootstrap; preserving bytes and rebuilding from Strata");
             }
         }
@@ -4628,7 +4585,13 @@ fn try_load_effective_rules_snapshot(
 }
 
 fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::CompiledRuleSet {
-    try_load_effective_rules_snapshot(primary_dir).unwrap_or_default()
+    match try_load_effective_rules_snapshot(primary_dir) {
+        Ok(rules) => rules,
+        Err(err) => {
+            tracing::error!(error = %err, "active rules could not be loaded");
+            vestige_hook::rules::CompiledRuleSet::default()
+        }
+    }
 }
 
 fn debts(
@@ -4753,10 +4716,10 @@ fn debts(
                 .filter(|cid| !u.shown_cause_ids.contains(cid))
                 .cloned()
                 .collect();
-            if !unseen.is_empty() {
-                unseen
-            } else {
+            if unseen.is_empty() {
                 u.cause_ids.clone()
+            } else {
+                unseen
             }
         } else {
             u.cause_ids.clone()
@@ -4892,12 +4855,7 @@ fn debts(
     {
         let (reverted, disk_debts) = {
             let s = g.session(&inp.session);
-            let rev = verify_and_restore_effect_snapshots(
-                &mut s.ledger,
-                storage.as_ref(),
-                &inp.cwd,
-                storage.data_dir(),
-            );
+            let rev = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
             (rev, s.ledger.rejected_disk_debts.clone())
         };
         reasons.extend(reverted);
@@ -5047,7 +5005,7 @@ pub(super) fn apply_valve(blocks: u32, reasons: &[String]) -> (Option<String>, u
     let next = blocks.saturating_add(1);
     let mut out = format!("Stop block #{next} | Open debts ({}):", reasons.len());
     for (idx, reason) in reasons.iter().enumerate() {
-        let _ =
+        let _ = // SILENT-OK: writing to a String cannot fail
             std::fmt::Write::write_fmt(&mut out, format_args!("\n{}. {}", idx + 1, reason.trim()));
     }
     out.push_str("\nTake the next step now.");

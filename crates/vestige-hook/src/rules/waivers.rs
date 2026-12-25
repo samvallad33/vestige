@@ -78,7 +78,7 @@ fn compute_waiver_mac_hex(
     let mac = blake3::keyed_hash(key, &payload);
     let mut out = String::with_capacity(64);
     for b in mac.as_bytes() {
-        let _ = write!(out, "{b:02x}");
+        let _ = write!(out, "{b:02x}"); // SILENT-OK: writing to a String cannot fail
     }
     Ok(out)
 }
@@ -143,6 +143,8 @@ pub fn load_active_waivers(data_dir: &Path) -> Result<Vec<WaiverEntry>, String> 
     Ok(file.entries)
 }
 
+static NONCE: AtomicU64 = AtomicU64::new(1);
+
 pub fn add_owner_waiver_with_key(
     data_dir: &Path,
     new_key: &[u8; 32],
@@ -176,7 +178,8 @@ pub fn add_owner_waiver_with_key(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+                fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("restrict {}: {e}", key_path.display()))?;
             }
             *new_key
         }
@@ -205,14 +208,13 @@ pub fn add_owner_waiver_with_key(
         fs::create_dir_all(parent)
             .map_err(|e| format!("create reflex dir {}: {e}", parent.display()))?;
     }
-    static NONCE: AtomicU64 = AtomicU64::new(1);
     let n = NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
     let body = serde_json::to_string_pretty(&wf).map_err(|e| format!("serialize: {e}"))?;
     fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     if fs::rename(&tmp, &path).is_err() {
         let res = fs::write(&path, &body);
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&tmp); // SILENT-OK: leftover temp file only; the write result is reported
         res.map_err(|e| format!("write {}: {e}", path.display()))?;
     }
     Ok(entry)

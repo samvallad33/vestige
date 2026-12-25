@@ -4,6 +4,9 @@
 pub mod automaton;
 pub mod compiler;
 pub mod mission;
+pub mod offline;
+pub mod payloads;
+pub mod prose;
 pub mod robdd;
 pub mod store;
 pub mod waivers;
@@ -18,18 +21,18 @@ use automaton::{
     find_parenthetical_prose, is_word_boundary, normalize_for_scan,
 };
 
-pub use compiler::{
-    compile_memory_to_rules, is_imperative_directive_prompt, validate_rule_lines,
-    validate_rule_lines_with_authority,
+pub use compiler::{compile_memory_to_rules, is_imperative_directive_prompt};
+pub use offline::{
+    OfflineRuleContextItem, load_offline_rules_context, offline_rule_matches_cwd,
+    render_authoritative_rules_block, rules_context_path, write_offline_rules_context_with_key,
 };
+pub use payloads::extract_shell_copy_payloads;
+pub use prose::{validate_rule_lines, validate_rule_lines_with_authority};
 pub use store::{
-    OfflineRuleContextItem, RULES_SCHEMA_VERSION, RuleStoreError, bootstrap_snapshot,
-    bootstrap_snapshot_preserving_live, discover_registered_store_dirs,
-    extract_shell_copy_payloads, load_merged_snapshot, load_offline_rules_context, load_snapshot,
-    offline_rule_matches_cwd, platform_default_data_dir, preserve_corrupt_snapshot_copy,
-    remove_memory_rules, render_authoritative_rules_block, rules_context_path, rules_snapshot_path,
-    save_snapshot_atomic, try_load_last_good_snapshot, try_load_merged_snapshot, try_load_snapshot,
-    upsert_memory_rules, write_offline_rules_context_with_key,
+    RULES_SCHEMA_VERSION, RuleStoreError, bootstrap_snapshot, bootstrap_snapshot_preserving_live,
+    discover_registered_store_dirs, load_merged_snapshot, load_snapshot, platform_default_data_dir,
+    preserve_corrupt_snapshot_copy, remove_memory_rules, rules_snapshot_path, save_snapshot_atomic,
+    try_load_last_good_snapshot, try_load_merged_snapshot, try_load_snapshot, upsert_memory_rules,
 };
 
 pub fn is_authority_tag(tag: &str) -> bool {
@@ -983,7 +986,7 @@ fn added_lines_only(
         let p = Path::new(&norm);
         match std::fs::metadata(p) {
             Ok(meta) if meta.is_file() && meta.len() <= 256 * 1024 => {
-                std::fs::read_to_string(p).ok()
+                std::fs::read_to_string(p).ok() // SILENT-OK: an unreadable file has no text to check
             }
             _ => None,
         }
@@ -1500,7 +1503,7 @@ pub(crate) fn is_public_copy_path_in_cwd(fp: &str, cwd: Option<&Path>) -> bool {
         || rel_for_folder_check.contains("/drafts/")
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code, reason = "short form used only by tests"))]
 fn is_public_copy_path(fp: &str) -> bool {
     let low = fp.replace('\\', "/").to_ascii_lowercase();
     let base = low.rsplit('/').next().unwrap_or(&low);
@@ -1640,11 +1643,14 @@ pub fn unknown_tool_paths(input: &serde_json::Value) -> Vec<String> {
                 }
             }
             serde_json::Value::Array(items) if depth < 8 => {
-                items.iter().for_each(|i| walk(key, i, depth + 1, out));
+                for i in items {
+                    walk(key, i, depth + 1, out);
+                }
             }
             serde_json::Value::Object(map) if depth < 8 => {
-                map.iter()
-                    .for_each(|(k, i)| walk(&k.to_ascii_lowercase(), i, depth + 1, out));
+                for (k, i) in map {
+                    walk(&k.to_ascii_lowercase(), i, depth + 1, out);
+                }
             }
             _ => {}
         }

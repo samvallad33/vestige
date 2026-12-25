@@ -524,6 +524,10 @@ fn tokenize_query_with_derivations(prompt: &str) -> HashSet<String> {
     terms
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent filter chosen by the caller"
+)]
 fn select_prefilter_candidates(
     snapshot: &PacketSnapshot,
     scope: &str,

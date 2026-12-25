@@ -998,7 +998,7 @@ fn remove_legacy_hooks(doc: &mut Map<String, Value>) {
             };
             let before = inner.len();
             inner.retain(|leaf| {
-                !is_legacy_vestige_hook(leaf) && !(is_perm_req && value_is_vestige_hook_leaf(leaf))
+                !(is_legacy_vestige_hook(leaf) || (is_perm_req && value_is_vestige_hook_leaf(leaf)))
             });
             !inner.is_empty() || before == 0
         });
@@ -2098,13 +2098,12 @@ fn check_claude_code_min_version() -> Result<(), String> {
         }
     };
     #[cfg(not(windows))]
-    let out = match std::process::Command::new("claude")
+    let Ok(out) = std::process::Command::new("claude")
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Ok(()),
+    else {
+        return Ok(());
     };
     if !out.status.success() {
         return Ok(());

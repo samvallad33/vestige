@@ -630,12 +630,13 @@ fn scan_balanced_group(
                         .is_some_and(|p| p.is_whitespace() || matches!(*p, ';' | '&' | '|' | '('));
                 if is_word_start {
                     let mut end = j;
-                    while end < chars.len()
-                        && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                    while chars
+                        .get(end)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
                     {
                         end += 1;
                     }
-                    let word: String = chars[j..end].iter().collect();
+                    let word: String = chars.get(j..end).unwrap_or_default().iter().collect(); // SILENT-OK: the range is always inside the text
                     if word == "case" {
                         case_depth = case_depth.saturating_add(1);
                     } else if word == "esac" && case_depth > 0 {
@@ -779,13 +780,12 @@ fn extract_embedded_shell_fragments(seg: &str, command_subs_only: bool) -> Vec<S
             && chars.get(i + 1) == Some(&'(')
             && chars.get(i + 2) == Some(&'(')
             && scan_balanced_group(&chars, i + 2, '(', ')', true).is_some_and(|(sub, next_idx)| {
-                let looks_like_subshell = chars.get(next_idx) != Some(&')')
+                chars.get(next_idx) != Some(&')')
                     || sub.contains(';')
                     || sub.contains('|')
                     || sub.contains('&')
                     || sub.contains("rm ")
-                    || sub.contains("$(");
-                looks_like_subshell
+                    || sub.contains("$(")
             });
         let is_dollar_sub = !in_single
             && c == '$'
@@ -1072,12 +1072,13 @@ fn split_top_level_segments_inner(
                         .is_some_and(|p| p.is_whitespace() || matches!(*p, ';' | '&' | '|' | '('));
                 if is_word_start {
                     let mut end = i;
-                    while end < chars.len()
-                        && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                    while chars
+                        .get(end)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
                     {
                         end += 1;
                     }
-                    let word: String = chars[i..end].iter().collect();
+                    let word: String = chars.get(i..end).unwrap_or_default().iter().collect(); // SILENT-OK: the range is always inside the text
                     if word == "case" {
                         case_depth = case_depth.saturating_add(1);
                     } else if word == "esac" && case_depth > 0 {
@@ -1237,12 +1238,8 @@ fn split_shell_segments_with_ops_depth(cmd: &str, depth: u8) -> Vec<(String, Opt
                             toks.get(idx + 1).map(String::as_str)
                         } else if let Some(rest) = tok_i.strip_prefix("--extcmd=") {
                             Some(rest)
-                        } else if let Some(rest) =
-                            tok_i.strip_prefix("-x").filter(|r| !r.is_empty())
-                        {
-                            Some(rest)
                         } else {
-                            None
+                            tok_i.strip_prefix("-x").filter(|r| !r.is_empty())
                         };
                         if let Some(cmd_inner) = ext_cmd.filter(|s| !s.trim().is_empty()) {
                             for sub in split_shell_segments_with_ops_depth(cmd_inner, depth + 1) {
@@ -1341,9 +1338,9 @@ fn split_shell_segments_with_ops_depth(cmd: &str, depth: u8) -> Vec<(String, Opt
                             let e_bin = base_exe_name(first_exec);
                             let mut unwrapped_script = false;
                             if is_shell_bin(&e_bin) {
-                                for s_idx in 1..exec_toks.len() {
-                                    let fl = exec_toks[s_idx].to_ascii_lowercase();
-                                    if s_idx + 1 < exec_toks.len()
+                                for (s_idx, tok) in exec_toks.iter().enumerate().skip(1) {
+                                    let fl = tok.to_ascii_lowercase();
+                                    if let Some(script) = exec_toks.get(s_idx + 1)
                                         && matches!(
                                             fl.as_str(),
                                             "-c" | "/c"
@@ -1356,10 +1353,9 @@ fn split_shell_segments_with_ops_depth(cmd: &str, depth: u8) -> Vec<(String, Opt
                                                 | "-ec"
                                         )
                                     {
-                                        for sub in split_shell_segments_with_ops_depth(
-                                            exec_toks[s_idx + 1],
-                                            depth + 1,
-                                        ) {
+                                        for sub in
+                                            split_shell_segments_with_ops_depth(script, depth + 1)
+                                        {
                                             push_sub(&mut expanded, &mut limit_exceeded, sub);
                                         }
                                         unwrapped_script = true;
@@ -4154,11 +4150,7 @@ fn check_vestige_cli_tamper(segs: &[ParsedSeg]) -> Option<String> {
             );
             idx += if takes_val { 2 } else { 1 };
         }
-        let sub = seg
-            .args
-            .get(idx)
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
+        let sub = seg.args.get(idx).map_or_default(|s| s.to_ascii_lowercase());
         let rest = seg.args.get(idx + 1..).unwrap_or(&[]);
         if sub == "uninstall" {
             return Some(
@@ -4372,8 +4364,7 @@ fn check_offline_lessons(
     let git_root = git_root_owned.as_deref();
     let cur_root_norm = git_root.or(req.cwd.as_deref()).map(|p| {
         let canon = fs::canonicalize(p)
-            .map(|c| c.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| p.to_string());
+            .map_or_else(|_| p.to_string(), |c| c.to_string_lossy().into_owned());
         let norm = strip_windows_verbatim_prefix(&lexical_normalize_path(&canon, Some(".")))
             .trim_end_matches('/')
             .to_string();
@@ -5415,8 +5406,15 @@ fn resolve_static_echo_cmdsub(seg: &str) -> Option<String> {
             if is_dollar || is_bt {
                 let start = if is_dollar { i + 2 } else { i + 1 };
                 let close_ch = if is_dollar { ')' } else { '`' };
-                if let Some(rel_end) = chars[start..].iter().position(|&ch| ch == close_ch) {
-                    let inner: String = chars[start..start + rel_end].iter().collect();
+                if let Some(rel_end) = chars
+                    .get(start..)
+                    .and_then(|rest| rest.iter().position(|&ch| ch == close_ch))
+                {
+                    let inner: String = chars
+                        .get(start..start + rel_end)
+                        .unwrap_or_default()
+                        .iter()
+                        .collect();
                     let inner_t = inner.trim();
                     if let Some(payload) = inner_t
                         .strip_prefix("echo ")
@@ -5593,8 +5591,8 @@ fn sed_script_uses_exec(script: &str) -> Option<&'static str> {
         if i >= chars.len() {
             break;
         }
-        if chars[i] == '#' {
-            while i < chars.len() && chars[i] != '\n' {
+        if chars.get(i) == Some(&'#') {
+            while chars.get(i).is_some_and(|c| *c != '\n') {
                 i += 1;
             }
             continue;
@@ -5626,28 +5624,27 @@ fn sed_script_uses_exec(script: &str) -> Option<&'static str> {
                 "GNU sed `e` command arbitrary shell execution is blocked fail-closed (OP-002).",
             );
         }
-        if cmd == 's' {
-            if let Some(&delim) = chars.get(i + 1)
-                && !delim.is_whitespace()
-                && !delim.is_ascii_alphanumeric()
-            {
-                let after_pat = skip_delimited(&chars, i + 2, delim).unwrap_or(chars.len());
-                let after_rep = skip_delimited(&chars, after_pat, delim).unwrap_or(chars.len());
-                let mut f = after_rep;
-                while let Some(&fc) = chars.get(f) {
-                    if !fc.is_ascii_alphanumeric() {
-                        break;
-                    }
-                    if fc == 'e' {
-                        return Some(
-                            "GNU sed `s///e` arbitrary shell execution is blocked fail-closed (OP-002).",
-                        );
-                    }
-                    f += 1;
+        if cmd == 's'
+            && let Some(&delim) = chars.get(i + 1)
+            && !delim.is_whitespace()
+            && !delim.is_ascii_alphanumeric()
+        {
+            let after_pat = skip_delimited(&chars, i + 2, delim).unwrap_or(chars.len());
+            let after_rep = skip_delimited(&chars, after_pat, delim).unwrap_or(chars.len());
+            let mut f = after_rep;
+            while let Some(&fc) = chars.get(f) {
+                if !fc.is_ascii_alphanumeric() {
+                    break;
                 }
-                i = f;
-                continue;
+                if fc == 'e' {
+                    return Some(
+                        "GNU sed `s///e` arbitrary shell execution is blocked fail-closed (OP-002).",
+                    );
+                }
+                f += 1;
             }
+            i = f;
+            continue;
         }
         if cmd == 'y'
             && let Some(&delim) = chars.get(i + 1)
@@ -5662,7 +5659,7 @@ fn sed_script_uses_exec(script: &str) -> Option<&'static str> {
             cmd,
             'a' | 'i' | 'c' | 'b' | 't' | 'T' | 'r' | 'R' | 'w' | 'W'
         ) {
-            while i < chars.len() && !matches!(chars[i], '\n' | ';') {
+            while chars.get(i).is_some_and(|c| !matches!(*c, '\n' | ';')) {
                 i += 1;
             }
             continue;
@@ -7287,8 +7284,8 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         Value::Null | Value::Object(_) => false,
         Value::String(s) => {
             let parsed = serde_json::from_str::<Value>(s).ok();
-            !parsed.is_some_and(|p| p.is_object())
-                && !(s.contains("*** ") || s.contains("diff --git ") || s.contains("+++ "))
+            let is_patch = s.contains("*** ") || s.contains("diff --git ") || s.contains("+++ ");
+            !(is_patch || parsed.is_some_and(|p| p.is_object()))
         }
         _ => true,
     });
@@ -7733,8 +7730,7 @@ fn exchange_rpc_detailed<R: Read, W: Write>(
         let msg = err_obj
             .get("message")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| err_obj.to_string());
+            .map_or_else(|| err_obj.to_string(), str::to_string);
         return DaemonRpcResult::ErrorReply(msg);
     }
     let Some(res) = resp.get("result") else {
@@ -7744,8 +7740,10 @@ fn exchange_rpc_detailed<R: Read, W: Write>(
         let msg = res
             .pointer("/content/0/text")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| "daemon tool call returned isError=true".into());
+            .map_or_else(
+                || "daemon tool call returned isError=true".into(),
+                str::to_string,
+            );
         return DaemonRpcResult::ErrorReply(msg);
     }
     if let Some(sc) = res.get("structuredContent") {
@@ -8509,7 +8507,7 @@ enum TranscriptReadOutcome {
     ReadError { path: String, reason: String },
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code, reason = "short form used only by tests"))]
 fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
     match read_transcript_last_assistant_message_detailed(path_str) {
         TranscriptReadOutcome::Found(s) => Some(s),
@@ -9585,7 +9583,6 @@ fn run_dispatch_cmd(args: &[String]) {
                                 ctx_parts.push(mem_ptrs);
                             }
                         }
-                        Err("empty_prompt") => {}
                         Err("daemon_timeout_or_unreachable") => {
                             daemon_answered = false;
                         }
@@ -9621,10 +9618,10 @@ fn run_dispatch_cmd(args: &[String]) {
             if let Some(out) = out_val {
                 println!("{out}");
             }
-        } else if no_enforce {
-            if let Some(out) = attach_system_message(None, Some(ENFORCEMENT_OFF_MSG)) {
-                println!("{out}");
-            }
+        } else if no_enforce
+            && let Some(out) = attach_system_message(None, Some(ENFORCEMENT_OFF_MSG))
+        {
+            println!("{out}");
         }
         return;
     }
@@ -9742,16 +9739,16 @@ fn run_dispatch_cmd(args: &[String]) {
                 DaemonRpcResult::Unreachable(_)
                 | DaemonRpcResult::ErrorReply(_)
                 | DaemonRpcResult::BadReply(_) => {
-                    if !no_enforce {
-                        emit_dispatch_output(format_dispatch_stop_block(
-                            &rt_lower,
-                            "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on Stop; blocked fail-closed.",
-                        ));
-                    } else {
+                    if no_enforce {
                         emit_dispatch_output((
                             0,
                             Some(json!({ "systemMessage": ENFORCEMENT_OFF_MSG })),
                             None,
+                        ));
+                    } else {
+                        emit_dispatch_output(format_dispatch_stop_block(
+                            &rt_lower,
+                            "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on Stop; blocked fail-closed.",
                         ));
                     }
                 }
@@ -10114,10 +10111,11 @@ fn run_dispatch_cmd(args: &[String]) {
                     }
                 }
             }
-        } else if no_enforce && canonical_ev == "SessionStart" {
-            if let Some(out) = attach_system_message(None, Some(ENFORCEMENT_OFF_MSG)) {
-                println!("{out}");
-            }
+        } else if no_enforce
+            && canonical_ev == "SessionStart"
+            && let Some(out) = attach_system_message(None, Some(ENFORCEMENT_OFF_MSG))
+        {
+            println!("{out}");
         }
         return;
     }

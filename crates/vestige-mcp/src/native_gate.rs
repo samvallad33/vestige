@@ -3678,7 +3678,7 @@ fn query_daemon_tag_nodes_sync(
         let ok_welcome =
             trimmed == expected_welcome || trimmed.starts_with(&format!("{expected_welcome} "));
         if !ok_welcome {
-            return Err(format!("unexpected welcome: {}", trimmed));
+            return Err(format!("unexpected welcome: {trimmed}"));
         }
         writer
             .write_all(format!("{call}\n").as_bytes())

@@ -649,8 +649,7 @@ fn fit(harness: &str, body: &str) -> (String, Vec<String>) {
     let owner_rows: Vec<&str> = sections
         .iter()
         .find(|(h, _)| *h == "owner rules")
-        .map(|(_, rows)| rows.clone())
-        .unwrap_or_default();
+        .map_or_default(|(_, rows)| rows.clone());
     let base = if preamble.is_empty() {
         String::from("## owner rules")
     } else {

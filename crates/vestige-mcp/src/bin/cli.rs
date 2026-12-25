@@ -1035,7 +1035,7 @@ enum LeaseCommands {
     Status,
 }
 
-fn run_waive(id: String, reason: String) -> anyhow::Result<()> {
+fn run_waive(id: &str, reason: &str) -> anyhow::Result<()> {
     use std::io::{BufRead, IsTerminal};
 
     let clean_id = id.trim();
@@ -1072,7 +1072,7 @@ fn run_waive(id: String, reason: String) -> anyhow::Result<()> {
     getrandom::fill(&mut key)
         .map_err(|e| anyhow::anyhow!("failed generating offline waiver key: {e}"))?;
     let entry =
-        vestige_hook::rules::waivers::add_owner_waiver_with_key(&data_dir, &key, clean_id, &reason)
+        vestige_hook::rules::waivers::add_owner_waiver_with_key(&data_dir, &key, clean_id, reason)
             .map_err(|e| anyhow::anyhow!(e))?;
     println!(
         "Owner waiver recorded for `{}` at {}.",
@@ -1811,7 +1811,7 @@ fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!(e))?;
             print_json(&report)
         }
-        Commands::Waive { id, reason } => run_waive(id, reason),
+        Commands::Waive { id, reason } => run_waive(&id, &reason),
         Commands::BenchProof {
             markdown,
             json,
@@ -3206,7 +3206,7 @@ fn run_universal_import(
                 content: frame.text.clone(),
                 node_type: "fact".to_string(),
                 source: Some(frame.writer_id.clone()),
-                tags: tags.clone(),
+                tags,
                 source_envelope: Some(env),
                 ..Default::default()
             })?;
@@ -4984,7 +4984,7 @@ fn run_ingest(
     println!("{}", confirmation.green().bold());
     if let Some(enf) = value.get("enforcement").and_then(Value::as_str) {
         if let Some(lbl) = value.get("enforcement_label").and_then(Value::as_str) {
-            kv("Enforcement", &format!("{enf} {lbl}"));
+            kv("Enforcement", format!("{enf} {lbl}"));
         } else {
             kv("Enforcement", enf);
         }
@@ -4994,7 +4994,7 @@ fn run_ingest(
             let rid = r.get("rule_id").and_then(Value::as_str).unwrap_or("");
             let sum = r.get("summary").and_then(Value::as_str).unwrap_or("");
             let wh = r.get("where").and_then(Value::as_str).unwrap_or("");
-            kv("Enforced Rule", &format!("{rid} [{wh}]: {sum}"));
+            kv("Enforced Rule", format!("{rid} [{wh}]: {sum}"));
         }
     }
     if let Some(ctx_only) = value.get("context_only").and_then(Value::as_array) {
@@ -5002,7 +5002,7 @@ fn run_ingest(
             if let Some(line) = c.as_str() {
                 kv(
                     "Context Only",
-                    &format!("[inline context, not enforced] {line}"),
+                    format!("[inline context, not enforced] {line}"),
                 );
             }
         }

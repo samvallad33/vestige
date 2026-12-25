@@ -3358,7 +3358,7 @@ impl StrataStore {
     }
 
     fn read_meta_from(path: &Path) -> Option<StoreMeta> {
-        Self::read_meta_checked(path).ok().flatten()
+        Self::read_meta_checked(path).ok().flatten() // SILENT-OK: callers that must see the error use read_meta_checked
     }
 
     fn read_meta(&self) -> Option<StoreMeta> {
