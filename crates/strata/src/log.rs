@@ -1232,6 +1232,16 @@ fn sync_writer_with_disk(
     }
 
     let recorded_wm = read_head_state(dir)?.unwrap_or(0);
+    if let Some(sig) = read_active_head_sig(dir)?
+        && !sig.verify_strict(&signing.verifying_key())
+    {
+        return Err(halt_err(
+            recorded_wm,
+            sig.segment_no,
+            0,
+            "head.sig: Ed25519 signature does not match strata.key during writer catch-up",
+        ));
+    }
     let start_idx = usize::try_from(w.segment_no).unwrap_or(0);
     let (mut frames_before, mut prev_hash_expected) = if start_idx < segs.len() {
         (
@@ -2550,14 +2560,25 @@ impl StrataLog {
         let holding_lock = self.inner.has_outer_tx_lock();
         let result = {
             let files = self.inner.lock_files();
-            walk_segments(
-                &self.inner.dir,
-                &self.inner.signing,
-                files.frames_total,
-                wm,
-                holding_lock,
-                |_| {},
-            )
+            if let Some(sig) = read_active_head_sig(&self.inner.dir)?
+                && !sig.verify_strict(&self.inner.signing.verifying_key())
+            {
+                Err(halt_err(
+                    wm,
+                    sig.segment_no,
+                    0,
+                    "head.sig: Ed25519 signature does not match strata.key",
+                ))
+            } else {
+                walk_segments(
+                    &self.inner.dir,
+                    &self.inner.signing,
+                    files.frames_total,
+                    wm,
+                    holding_lock,
+                    |_| {},
+                )
+            }
         };
         if let Err(err) = &result {
             self.latch_halt(err);

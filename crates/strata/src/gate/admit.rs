@@ -75,46 +75,59 @@ pub(crate) fn admission_check(
     let mut window_alarms: std::collections::BTreeMap<u64, i64> = std::collections::BTreeMap::new();
     let mut window_alerts: Vec<(u64, AlertRecord)> = Vec::new();
     let check_alarms = pinned.is_some();
+    let mut malformed_control = false;
     log.visit_events_before(effect_seq, &mut |ev| {
         if ev.seq <= effect.propose_seq {
             return true;
         }
         match ev.kind {
             RecordKind::Gate => {
-                if let Some(gate) = ev.gate()
-                    && gate.propose_seq == effect.propose_seq
-                {
+                let Some(gate) = ev.gate() else {
+                    malformed_control = true;
+                    return false;
+                };
+                if gate.propose_seq == effect.propose_seq {
                     candidate = Some((ev.seq, gate));
                 }
             }
             RecordKind::LessonAlarm if check_alarms => {
-                if let Some(a) = ev.lesson_alarm()
-                    && a.propose_seq == effect.propose_seq
-                {
+                let Some(a) = ev.lesson_alarm() else {
+                    malformed_control = true;
+                    return false;
+                };
+                if a.propose_seq == effect.propose_seq {
                     window_alarms.insert(a.lesson_id, a.retention_milli);
                 }
             }
             RecordKind::Alert if check_alarms => {
-                if let Some(alert) = ev.alert()
-                    && (alert.reader_seq == effect.propose_seq
-                        || propose.context.contains(&alert.reader_seq)
-                        || propose.context.contains(&alert.canary_id))
+                let Some(alert) = ev.alert() else {
+                    malformed_control = true;
+                    return false;
+                };
+                if alert.reader_seq == effect.propose_seq
+                    || propose.context.contains(&alert.reader_seq)
+                    || propose.context.contains(&alert.canary_id)
                 {
                     window_alerts.push((ev.seq, alert));
                 }
             }
             RecordKind::AlertAck if check_alarms => {
-                if let Some(ack) = ev.alert_ack() {
-                    window_alerts.retain(|(aseq, alert)| {
-                        !(*aseq <= ack.up_to_seq
-                            && ack.canary_id.is_none_or(|cid| cid == alert.canary_id))
-                    });
-                }
+                let Some(ack) = ev.alert_ack() else {
+                    malformed_control = true;
+                    return false;
+                };
+                window_alerts.retain(|(aseq, alert)| {
+                    !(*aseq <= ack.up_to_seq
+                        && ack.canary_id.is_none_or(|cid| cid == alert.canary_id))
+                });
             }
             _ => {}
         }
         true
     });
+    if malformed_control {
+        return Err(Rejected::InputsDrift);
+    }
     let window_canary_hits = u32::try_from(window_alerts.len()).unwrap_or(u32::MAX);
     let matching_alarm = window_alarms
         .values()
