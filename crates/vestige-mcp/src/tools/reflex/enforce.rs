@@ -4962,7 +4962,14 @@ pub(super) fn apply_valve(blocks: u32, reasons: &[String]) -> (Option<String>, u
     if reasons.is_empty() {
         return (None, blocks, false);
     }
-    (Some(reasons.join(" ")), blocks.saturating_add(1), false)
+    let next = blocks.saturating_add(1);
+    let mut out = format!("Stop block #{next} | Open debts ({}):", reasons.len());
+    for (idx, reason) in reasons.iter().enumerate() {
+        let _ =
+            std::fmt::Write::write_fmt(&mut out, format_args!("\n{}. {}", idx + 1, reason.trim()));
+    }
+    out.push_str("\nTake the next step now.");
+    (Some(out), next, false)
 }
 
 fn citation_reasons(

@@ -2045,6 +2045,105 @@ fn run_native_runtime_uninstall(
     })
 }
 
+const MIN_CLAUDE_CODE_VERSION: (u32, u32, u32) = (2, 1, 295);
+
+fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    for tok in raw.split_whitespace() {
+        let trimmed = tok
+            .trim_start_matches('v')
+            .trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        let mut parts = trimmed.split('.');
+        let (Some(maj_s), Some(min_s), Some(pat_s)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(maj), Ok(min), Ok(pat)) = (
+            maj_s.parse::<u32>(),
+            min_s.parse::<u32>(),
+            pat_s.parse::<u32>(),
+        ) {
+            return Some((maj, min, pat));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn resolve_claude_binary() -> Option<(PathBuf, bool)> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for (name, via_cmd) in [
+            ("claude.exe", false),
+            ("claude.com", false),
+            ("claude.cmd", true),
+            ("claude.bat", true),
+        ] {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some((cand, via_cmd));
+            }
+        }
+    }
+    None
+}
+
+fn check_claude_code_min_version() -> Result<(), String> {
+    #[cfg(windows)]
+    let out = {
+        let Some((bin, via_cmd)) = resolve_claude_binary() else {
+            return Ok(());
+        };
+        let mut cmd = if via_cmd {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C"]).arg(&bin).arg("--version");
+            c
+        } else {
+            let mut c = std::process::Command::new(&bin);
+            c.arg("--version");
+            c
+        };
+        match cmd.stdin(std::process::Stdio::null()).output() {
+            Ok(o) => o,
+            Err(_) => return Ok(()),
+        }
+    };
+    #[cfg(not(windows))]
+    let out = match std::process::Command::new("claude")
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Ok(()),
+    };
+    if !out.status.success() {
+        return Ok(());
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let Some(ver) = parse_semver_triple(&text) else {
+        return Ok(());
+    };
+    if ver < MIN_CLAUDE_CODE_VERSION {
+        return Err(format!(
+            "Claude Code {}.{}.{} is too old for Vestige hooks (minimum required: {}.{}.{}). Upgrade Claude Code and re-run `vestige init`.",
+            ver.0,
+            ver.1,
+            ver.2,
+            MIN_CLAUDE_CODE_VERSION.0,
+            MIN_CLAUDE_CODE_VERSION.1,
+            MIN_CLAUDE_CODE_VERSION.2
+        ));
+    }
+    Ok(())
+}
+
 /// Configure (or `--uninstall`) MCP server + native Rust `vestige-hook` lifecycle hooks across detected/requested runtimes.
 pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitReport, String> {
     let mcp_bin = find_sibling_or_installed_binary("vestige-mcp", &opts.home_dir);
@@ -2099,6 +2198,10 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
         };
         if !selected {
             continue;
+        }
+
+        if rt.id == "claude-code" {
+            check_claude_code_min_version()?;
         }
 
         detected_runtimes.push(rt.id.to_string());

@@ -8098,12 +8098,15 @@ fn evaluate_reflex_pretool_reply(
     ReflexPreToolVerdict::Allow { context }
 }
 
+const ENFORCEMENT_OFF_MSG: &str = "Vestige enforcement is OFF (--no-enforce or shadow mode).";
+
 fn arm_hook_watchdog() {
     let ms = std::env::var("VESTIGE_HOOK_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(15_000);
+        .unwrap_or(12_000)
+        .min(12_000);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(ms));
         let _ = writeln!(
@@ -8113,6 +8116,124 @@ fn arm_hook_watchdog() {
         let _ = std::io::stderr().flush();
         std::process::exit(2);
     });
+}
+
+fn resolve_mcp_binary_for_autostart() -> Result<PathBuf, String> {
+    if let Some(raw) = std::env::var_os("VESTIGE_MCP_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(raw);
+        return if p.is_file() {
+            Ok(p)
+        } else {
+            Err(format!("VESTIGE_MCP_BIN not found: {}", p.display()))
+        };
+    }
+    let exe_name = if cfg!(windows) {
+        "vestige-mcp.exe"
+    } else {
+        "vestige-mcp"
+    };
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(dir) = cur.parent()
+    {
+        let sibling = dir.join(exe_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    Ok(PathBuf::from(exe_name))
+}
+
+struct AutostartLockGuard(PathBuf);
+
+impl Drop for AutostartLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn wait_for_endpoint(data_dir: &Path, timeout_ms: u64) -> bool {
+    let ep = data_dir.join(".serve.endpoint");
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if fs::metadata(&ep).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fs::metadata(&ep).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn try_autostart_daemon(data_dir: &Path) -> Result<bool, String> {
+    let bin = resolve_mcp_binary_for_autostart()?;
+    if let Err(e) = fs::create_dir_all(data_dir) {
+        return Err(format!("create data dir failed: {e}"));
+    }
+    let lock_path = data_dir.join(".serve.autostart.lock");
+    if let Ok(meta) = fs::metadata(&lock_path)
+        && let Ok(age) = meta.modified().and_then(|m| {
+            std::time::SystemTime::now()
+                .duration_since(m)
+                .map_err(|_| std::io::Error::other("clock skew"))
+        })
+        && age > Duration::from_secs(15)
+    {
+        let _ = fs::remove_file(&lock_path);
+    }
+    let mut lock_file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(wait_for_endpoint(data_dir, 1_800));
+        }
+        Err(err) => return Err(format!("autostart lock failed: {err}")),
+    };
+    let _guard = AutostartLockGuard(lock_path);
+    let _ = writeln!(lock_file, "{}", std::process::id());
+    let _ = lock_file.flush();
+    drop(lock_file);
+
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("--data-dir")
+        .arg(data_dir)
+        .arg("--daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0200 | 0x0000_0008);
+    }
+    if let Err(err) = cmd.spawn() {
+        return Err(format!("spawn `{}` failed: {err}", bin.display()));
+    }
+    Ok(wait_for_endpoint(data_dir, 2_500))
+}
+
+fn emit_dispatch_pretool_deny_with_sys(
+    rt_lower: &str,
+    rule: &str,
+    reason: &str,
+    system_message: Option<&str>,
+) {
+    let (code, mut stdout_json, stderr_msg) = format_dispatch_pretool_deny(rt_lower, rule, reason);
+    if let (Some(sm), Some(Value::Object(map))) = (system_message, &mut stdout_json)
+        && !sm.trim().is_empty()
+    {
+        map.insert("systemMessage".into(), json!(sm));
+    }
+    emit_dispatch_output((code, stdout_json, stderr_msg));
+}
+
+fn append_system_message(base: Option<&str>, extra: &str) -> String {
+    match base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prev) if !prev.contains(extra) => format!("{prev} {extra}"),
+        Some(prev) => prev.to_string(),
+        None => extra.to_string(),
+    }
 }
 
 fn format_compact_memory_pointers(
@@ -8519,21 +8640,31 @@ fn check_stop_compiled_rules(
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::write(&counter_path, next_blocks.to_string());
-    let details: Vec<String> = violations
-        .iter()
-        .take(3)
-        .map(|v| {
-            let rule_full = full_offline_rule_text(data_dir, &v.source_memory_id, &v.summary);
-            format!(
-                "[{}] {} (matched: `{}`). Only the owner can lift it.",
-                v.source_memory_id, rule_full, v.matched_snippet
-            )
-        })
-        .collect();
-    let reason = format!(
-        "Vestige Active Rule Gate [MEM-RULE] (block #{next_blocks}): {}",
-        details.join("; ")
+    let mut reason = format!(
+        "Stop block #{next_blocks} | Open debts ({}):",
+        violations.len()
     );
+    for (idx, v) in violations.iter().take(3).enumerate() {
+        let rule_full = full_offline_rule_text(data_dir, &v.source_memory_id, &v.summary);
+        let _ = write!(
+            reason,
+            "\n{}. Vestige Active Rule Gate [MEM-RULE] [{}] {} (matched: `{}`). Clear with: rewrite your final reply without `{}` (or the owner can run `vestige waive {}` in a terminal).",
+            idx + 1,
+            v.source_memory_id,
+            rule_full,
+            v.matched_snippet,
+            v.matched_snippet,
+            v.rule_id
+        );
+    }
+    if violations.len() > 3 {
+        let _ = write!(
+            reason,
+            "\n... and {} more active rule violation(s).",
+            violations.len() - 3
+        );
+    }
+    reason.push_str("\nTake the next step now.");
     Some((
         reason.clone(),
         EvalVerdict {
@@ -9309,6 +9440,16 @@ fn run_dispatch_cmd(args: &[String]) {
             let mut sys_msgs: Vec<String> = Vec::new();
             let mut daemon_answered = false;
             if data_dir.join(".serve.endpoint").is_file() {
+                let shared_deadline = Instant::now() + Duration::from_millis(8_000);
+                let remaining_ms = || -> u64 {
+                    u64::try_from(
+                        shared_deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis(),
+                    )
+                    .unwrap_or(0)
+                    .min(8_000)
+                };
                 let rfx_params = json!({
                     "event": "UserPromptSubmit",
                     "session": session_id,
@@ -9318,47 +9459,55 @@ fn run_dispatch_cmd(args: &[String]) {
                     "host": runtime,
                     "agent": req.agent_id.unwrap_or_default(),
                 });
-                let rfx_ctx = match try_daemon_reflex_detailed(&data_dir, &rfx_params, 12_000, 0) {
-                    DaemonRpcResult::Ok(rfx) => {
-                        daemon_answered = true;
-                        if let Some(sm) = rfx
-                            .get("systemMessage")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            sys_msgs.push(sm.to_string());
+                let rem1 = remaining_ms();
+                let rfx_ctx = if rem1 > 0 {
+                    match try_daemon_reflex_detailed(&data_dir, &rfx_params, rem1, 0) {
+                        DaemonRpcResult::Ok(rfx) => {
+                            daemon_answered = true;
+                            if let Some(sm) = rfx
+                                .get("systemMessage")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                sys_msgs.push(sm.to_string());
+                            }
+                            rfx.pointer("/hookSpecificOutput/additionalContext")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
                         }
-                        rfx.pointer("/hookSpecificOutput/additionalContext")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
+                        _ => None,
                     }
-                    _ => None,
+                } else {
+                    None
                 };
-                match try_daemon_prompt_memory(
-                    &data_dir,
-                    &session_id,
-                    &cwd,
-                    runtime,
-                    prompt,
-                    12_000,
-                ) {
-                    Ok((mem_opt, mem_sys)) => {
-                        daemon_answered = true;
-                        if let Some(sm) = mem_sys {
-                            sys_msgs.push(sm);
+                let rem2 = remaining_ms();
+                if rem2 > 0 {
+                    match try_daemon_prompt_memory(
+                        &data_dir,
+                        &session_id,
+                        &cwd,
+                        runtime,
+                        prompt,
+                        rem2,
+                    ) {
+                        Ok((mem_opt, mem_sys)) => {
+                            daemon_answered = true;
+                            if let Some(sm) = mem_sys {
+                                sys_msgs.push(sm);
+                            }
+                            if let Some(mem_ptrs) = mem_opt {
+                                ctx_parts.push(mem_ptrs);
+                            }
                         }
-                        if let Some(mem_ptrs) = mem_opt {
-                            ctx_parts.push(mem_ptrs);
+                        Err("empty_prompt") => {}
+                        Err("daemon_timeout_or_unreachable") => {
+                            daemon_answered = false;
                         }
+                        Err(_) => {}
                     }
-                    Err("empty_prompt") => {}
-                    Err("daemon_timeout_or_unreachable") => {
-                        daemon_answered = false;
-                    }
-                    Err(_) => {}
                 }
                 if let Some(rc) = rfx_ctx {
                     let used: usize = ctx_parts.iter().map(String::len).sum();
@@ -9376,6 +9525,9 @@ fn run_dispatch_cmd(args: &[String]) {
                     sys_msgs.push(os);
                 }
             }
+            if no_enforce {
+                sys_msgs.push(ENFORCEMENT_OFF_MSG.to_string());
+            }
             let combined = ctx_parts.join("\n\n");
             let sys_combined = (!sys_msgs.is_empty()).then(|| sys_msgs.join(" "));
             let out_val = attach_system_message(
@@ -9383,6 +9535,10 @@ fn run_dispatch_cmd(args: &[String]) {
                 sys_combined.as_deref(),
             );
             if let Some(out) = out_val {
+                println!("{out}");
+            }
+        } else if no_enforce {
+            if let Some(out) = attach_system_message(None, Some(ENFORCEMENT_OFF_MSG)) {
                 println!("{out}");
             }
         }
@@ -9469,7 +9625,10 @@ fn run_dispatch_cmd(args: &[String]) {
             let startup_retry_ms = if no_enforce { 0 } else { 1_500 };
             match try_daemon_reflex_detailed(&data_dir, &rfx_params, 2_500, startup_retry_ms) {
                 DaemonRpcResult::Ok(rfx) => {
-                    let sys_msg = rfx.get("systemMessage").and_then(Value::as_str);
+                    let base_sys = rfx.get("systemMessage").and_then(Value::as_str);
+                    let eff_sys =
+                        no_enforce.then(|| append_system_message(base_sys, ENFORCEMENT_OFF_MSG));
+                    let sys_msg = eff_sys.as_deref().or(base_sys);
                     if !no_enforce && rfx.get("decision").and_then(Value::as_str) == Some("block") {
                         let reason = rfx
                             .get("reason")
@@ -9487,6 +9646,11 @@ fn run_dispatch_cmd(args: &[String]) {
                         );
                         std::process::exit(2);
                     }
+                    emit_dispatch_output((
+                        0,
+                        Some(json!({ "systemMessage": ENFORCEMENT_OFF_MSG })),
+                        None,
+                    ));
                 }
                 DaemonRpcResult::Unreachable(_)
                 | DaemonRpcResult::ErrorReply(_)
@@ -9496,9 +9660,21 @@ fn run_dispatch_cmd(args: &[String]) {
                             &rt_lower,
                             "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on Stop; blocked fail-closed.",
                         ));
+                    } else {
+                        emit_dispatch_output((
+                            0,
+                            Some(json!({ "systemMessage": ENFORCEMENT_OFF_MSG })),
+                            None,
+                        ));
                     }
                 }
             }
+        } else if no_enforce {
+            emit_dispatch_output((
+                0,
+                Some(json!({ "systemMessage": ENFORCEMENT_OFF_MSG })),
+                None,
+            ));
         }
         return;
     }
@@ -9791,7 +9967,10 @@ fn run_dispatch_cmd(args: &[String]) {
                         emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
                         return;
                     }
-                    let sys_msg = rfx.get("systemMessage").and_then(Value::as_str);
+                    let base_sys = rfx.get("systemMessage").and_then(Value::as_str);
+                    let eff_sys = (no_enforce && canonical_ev == "SessionStart")
+                        .then(|| append_system_message(base_sys, ENFORCEMENT_OFF_MSG));
+                    let sys_msg = eff_sys.as_deref().or(base_sys);
                     let ctx_text = rfx
                         .pointer("/hookSpecificOutput/additionalContext")
                         .and_then(Value::as_str)
@@ -9814,19 +9993,27 @@ fn run_dispatch_cmd(args: &[String]) {
                         && matches!(canonical_ev, "SessionStart" | "SubagentStart")
                     {
                         let (off_ctx, off_sys) = render_offline_rules_fallback(&data_dir, &cwd);
+                        let eff_sys = (no_enforce && canonical_ev == "SessionStart").then(|| {
+                            append_system_message(off_sys.as_deref(), ENFORCEMENT_OFF_MSG)
+                        });
+                        let sys_msg = eff_sys.as_deref().or(off_sys.as_deref());
                         let out_val = attach_system_message(
                             format_dispatch_context(
                                 &rt_lower,
                                 canonical_ev,
                                 off_ctx.as_deref().unwrap_or(""),
                             ),
-                            off_sys.as_deref(),
+                            sys_msg,
                         );
                         if let Some(out) = out_val {
                             println!("{out}");
                         }
                     }
                 }
+            }
+        } else if no_enforce && canonical_ev == "SessionStart" {
+            if let Some(out) = attach_system_message(None, Some(ENFORCEMENT_OFF_MSG)) {
+                println!("{out}");
             }
         }
         return;
@@ -9857,6 +10044,7 @@ fn run_dispatch_cmd(args: &[String]) {
         return;
     }
     if with_reflex {
+        let mut recovery_sys_msg: Option<String> = None;
         let outcome = if session_id.trim().is_empty() {
             ReflexPreToolVerdict::CouldNotCheck {
                 reason: "Empty session_id in PreToolUse hook payload; blocked fail-closed.".into(),
@@ -9888,12 +10076,27 @@ fn run_dispatch_cmd(args: &[String]) {
                 "completed_tools": req.completed_tools,
                 "tool_input": sanitize_tool_input_for_ipc(&req.tool_input),
             });
-            let startup_retry_ms = if is_fail_closed_exempt_read(&req) {
-                0
-            } else {
-                2_000
-            };
-            let rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, 2_500, startup_retry_ms);
+            let exempt_read = is_fail_closed_exempt_read(&req);
+            let mut rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, 2_500, 0);
+            if matches!(rpc, DaemonRpcResult::Unreachable(_)) && !exempt_read && !no_enforce {
+                let start_res = try_autostart_daemon(&data_dir);
+                if matches!(start_res, Ok(true)) {
+                    rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, 2_500, 2_000);
+                }
+                if let DaemonRpcResult::Unreachable(ref umsg) = rpc {
+                    let recovery_cmd =
+                        format!("vestige-mcp --data-dir \"{}\" --daemon", data_dir.display());
+                    let start_note = match start_res {
+                        Ok(false) => "auto-start timed out waiting for endpoint".to_string(),
+                        Err(e) => format!("auto-start failed: {e}"),
+                        Ok(true) => "auto-started daemon did not answer".to_string(),
+                    };
+                    let inner_msg = format!("{umsg}; {start_note}. Start it with: {recovery_cmd}");
+                    recovery_sys_msg =
+                        Some(format!("Vestige reflex server unreachable ({inner_msg})"));
+                    rpc = DaemonRpcResult::Unreachable(inner_msg);
+                }
+            }
             evaluate_reflex_pretool_reply(rpc, &effective_call_id, &session_id)
         };
         match outcome {
@@ -9917,11 +10120,12 @@ fn run_dispatch_cmd(args: &[String]) {
                         eprintln!("Vestige gate (OP-HOOK-TIMEOUT): {reason}");
                         std::process::exit(2);
                     }
-                    emit_dispatch_output(format_dispatch_pretool_deny(
+                    emit_dispatch_pretool_deny_with_sys(
                         &rt_lower,
                         "OP-FAIL-CLOSED",
                         &reason,
-                    ));
+                        recovery_sys_msg.as_deref(),
+                    );
                 }
             }
         }
