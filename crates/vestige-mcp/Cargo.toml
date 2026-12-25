@@ -170,7 +170,7 @@ owo-colors = "4.4"
 
 # SQLite (for backup WAL checkpoint) — only in `legacy-sqlite` builds
 # (build/t5-legacy-isolation).
-rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 
 # Dashboard (v2.0) - HTTP server + WebSocket + embedded SvelteKit
 axum = { version = "0.8", default-features = false, features = ["json", "query", "tokio", "http1", "ws"] }
@@ -196,14 +196,14 @@ process-wrap = { version = "11.0.0", features = ["job-object"] }
 
 [dev-dependencies]
 blake3 = "1"
-ctor = "0.4"
+ctor = "1.0"
 # rusqlite is the optional normal dependency above. `legacy-sqlite` enables it,
 # and the sqlite integration tests require that feature. A dev-dependency would
 # put SQLite on the default feature graph.
 sha2 = "0.11"
 tempfile = "3"
 serde_json = "1"
-jsonschema = { version = "0.29", default-features = false }
+jsonschema = { version = "0.66", default-features = false }
 
 # Integration tests drive the Storage-backed server/tools; the e2e binary
 # test also reads the SQLite file directly (backup WAL). Skipped in a
