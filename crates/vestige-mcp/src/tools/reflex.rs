@@ -827,6 +827,16 @@ struct Input {
     open_intentions: Value,
     no_enforce: bool,
     completed_tools: Vec<String>,
+    command_unreadable: bool,
+}
+
+fn is_unfilled_placeholder(t: &str) -> bool {
+    t.starts_with("${")
+        && t.ends_with('}')
+        && t.len() > 3
+        && t[2..t.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 fn json_field(args: &Value, key: &str) -> Value {
@@ -840,7 +850,7 @@ fn decode_json(v: &Value, depth: u8) -> Value {
     match v {
         Value::String(s) => {
             let t = s.trim();
-            if t.starts_with("${") && t.ends_with('}') {
+            if is_unfilled_placeholder(t) {
                 return Value::Null;
             }
             if (t.starts_with('{') || t.starts_with('['))
@@ -890,7 +900,7 @@ fn raw(args: &Value, keys: &[&str]) -> String {
     for k in keys {
         if let Some(s) = args.pointer(k).and_then(Value::as_str) {
             let t = s.trim();
-            if t.starts_with("${") && t.ends_with('}') && !t.contains('\n') {
+            if is_unfilled_placeholder(t) {
                 continue;
             }
             return s.to_string();
@@ -903,8 +913,8 @@ fn field(args: &Value, keys: &[&str]) -> String {
     for k in keys {
         if let Some(s) = args.get(*k).and_then(Value::as_str) {
             let t = s.trim();
-            if !t.is_empty() && !t.starts_with("${") {
-                return trim_chars(t, 4000);
+            if !t.is_empty() && !is_unfilled_placeholder(t) {
+                return t.to_string();
             }
         }
     }
@@ -915,7 +925,7 @@ fn clipped_text(args: &Value, keys: &[&str], max_chars: usize) -> String {
     for k in keys {
         if let Some(s) = args.get(*k).and_then(Value::as_str) {
             let t = s.trim();
-            if !t.is_empty() && (!t.starts_with("${") || t.contains('\n')) {
+            if !t.is_empty() && !is_unfilled_placeholder(t) {
                 return trim_chars(s, max_chars);
             }
         }
@@ -938,13 +948,23 @@ impl Input {
         let a = args.unwrap_or(&empty);
         let nested = json_field(a, "tool_input");
         let command = {
-            let c = field(a, &["command"]);
+            let c = field(a, &["command", "command_line", "CommandLine"]);
             if c.is_empty() {
-                field(&nested, &["command", "cmd"])
+                field(&nested, &["command", "cmd", "command_line", "CommandLine"])
             } else {
                 c
             }
         };
+        let command_unreadable = command.is_empty()
+            && (["command", "cmd", "command_line", "CommandLine"]
+                .iter()
+                .any(|k| {
+                    nested
+                        .get(*k)
+                        .or_else(|| a.get(*k))
+                        .is_some_and(|v| !v.is_null() && !v.is_string())
+                })
+                || (!nested.is_null() && !nested.is_object()));
         let action = field(a, &["action"]);
         let host = field(a, &["host", "client"]);
         let file = field(a, &["file", "file_path"]);
@@ -978,7 +998,20 @@ impl Input {
                 &["interrupt", "is_interrupt", "interrupted"],
             ),
             file: if file.is_empty() {
-                field(&nested, &["file_path", "path", "notebook_path"])
+                field(
+                    &nested,
+                    &[
+                        "file_path",
+                        "path",
+                        "Path",
+                        "TargetFile",
+                        "target_file",
+                        "AbsolutePath",
+                        "FilePath",
+                        "File",
+                        "notebook_path",
+                    ],
+                )
             } else {
                 file
             },
@@ -1024,6 +1057,7 @@ impl Input {
                         .map(str::to_string)
                         .collect()
                 }),
+            command_unreadable,
         }
     }
 }

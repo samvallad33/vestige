@@ -124,6 +124,33 @@ struct EvalReq {
 }
 
 impl EvalReq {
+    fn has_unreadable_command(&self) -> bool {
+        if self
+            .tool_input
+            .get("__vestige_unreadable_input__")
+            .is_some()
+        {
+            return true;
+        }
+        if self.command.is_some() {
+            return false;
+        }
+        [
+            "command",
+            "command_line",
+            "CommandLine",
+            "Input",
+            "input",
+            "cmd",
+        ]
+        .iter()
+        .any(|k| {
+            self.tool_input
+                .get(*k)
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+        })
+    }
+
     fn all_paths(&self) -> Vec<&str> {
         let mut out = Vec::new();
         for p in self
@@ -206,10 +233,24 @@ struct PreparedHeredocs {
 fn parse_heredoc_delimiters_in_line(line: &str) -> Vec<(String, bool, bool)> {
     let chars: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
-    let (mut sq, mut dq, mut i) = (false, false, 0usize);
+    let (mut sq, mut dq, mut arith_depth, mut i) = (false, false, 0usize, 0usize);
     while let Some(&c) = chars.get(i) {
         if c == '\\' && !sq {
             i += 2;
+            continue;
+        }
+        if !sq && !dq && c == '$' && chars.get(i + 1) == Some(&'\'') {
+            i += 2;
+            while let Some(&ac) = chars.get(i) {
+                if ac == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if ac == '\'' {
+                    break;
+                }
+            }
             continue;
         }
         if c == '\'' && !dq {
@@ -222,11 +263,21 @@ fn parse_heredoc_delimiters_in_line(line: &str) -> Vec<(String, bool, bool)> {
             i += 1;
             continue;
         }
+        if !sq && !dq && c == '(' && chars.get(i + 1) == Some(&'(') {
+            arith_depth = arith_depth.saturating_add(1);
+            i += 2;
+            continue;
+        }
+        if !sq && !dq && arith_depth > 0 && c == ')' && chars.get(i + 1) == Some(&')') {
+            arith_depth -= 1;
+            i += 2;
+            continue;
+        }
         if !sq && !dq && c == '#' && (i == 0 || chars.get(i - 1).is_some_and(|p| p.is_whitespace()))
         {
             break;
         }
-        if !sq && !dq && c == '<' && chars.get(i + 1) == Some(&'<') {
+        if !sq && !dq && arith_depth == 0 && c == '<' && chars.get(i + 1) == Some(&'<') {
             if chars.get(i + 2) == Some(&'<') {
                 // Here-string `<<<`, not a multiline heredoc.
                 i += 3;
@@ -909,10 +960,16 @@ fn split_top_level_segments_inner(
                 '}' if brace_depth > 0 => brace_depth -= 1,
                 _ if paren_depth == 0 && brace_depth == 0 => {
                     let next = chars.get(i + 1).copied();
-                    // Keep `2>&1`, `>&2`, `<&0`, `&>file`, `&>>file` redirections intact!
+                    // Keep `2>&1`, `>&2`, `<&0`, `>|`, `&>file`, `&>>file` redirections intact!
                     if (c == '>' || c == '<') && next == Some('&') {
                         cur.push(c);
                         cur.push('&');
+                        i += 2;
+                        continue;
+                    }
+                    if c == '>' && next == Some('|') {
+                        cur.push('>');
+                        cur.push('|');
                         i += 2;
                         continue;
                     }
@@ -1024,12 +1081,45 @@ fn split_shell_segments_with_ops_depth(cmd: &str, depth: u8) -> Vec<(String, Opt
         }
         if let Some(tok0) = toks.first() {
             let bin = base_exe_name(tok0);
+            if bin == "git" && toks.len() >= 3 {
+                let is_difftool = toks.iter().skip(1).any(|t| {
+                    t.eq_ignore_ascii_case("difftool") || t.eq_ignore_ascii_case("mergetool")
+                });
+                if is_difftool {
+                    for idx in 1..toks.len() {
+                        let Some(tok_i) = toks.get(idx) else {
+                            break;
+                        };
+                        let low = tok_i.to_ascii_lowercase();
+                        let ext_cmd = if matches!(low.as_str(), "-x" | "--extcmd") {
+                            toks.get(idx + 1).map(String::as_str)
+                        } else if let Some(rest) = tok_i.strip_prefix("--extcmd=") {
+                            Some(rest)
+                        } else if let Some(rest) =
+                            tok_i.strip_prefix("-x").filter(|r| !r.is_empty())
+                        {
+                            Some(rest)
+                        } else {
+                            None
+                        };
+                        if let Some(cmd_inner) = ext_cmd.filter(|s| !s.trim().is_empty()) {
+                            for sub in split_shell_segments_with_ops_depth(cmd_inner, depth + 1) {
+                                push_sub(&mut expanded, &mut limit_exceeded, sub);
+                            }
+                        }
+                    }
+                }
+            }
+            let is_shell_var = matches!(
+                tok0.trim().to_ascii_lowercase().as_str(),
+                "$shell" | "${shell}" | "$comspec" | "${comspec}" | "$0"
+            );
             if bin == "eval" && toks.len() >= 2 {
                 let inner = toks.get(1..).unwrap_or(&[]).join(" ");
                 for sub in split_shell_segments_with_ops_depth(&inner, depth + 1) {
                     push_sub(&mut expanded, &mut limit_exceeded, sub);
                 }
-            } else if toks.len() >= 2 && is_shell_bin(&bin) {
+            } else if toks.len() >= 2 && (is_shell_bin(&bin) || is_shell_var) {
                 for idx in 1..toks.len() {
                     let Some(tok_i) = toks.get(idx) else {
                         break;
@@ -1061,10 +1151,12 @@ fn split_shell_segments_with_ops_depth(cmd: &str, depth: u8) -> Vec<(String, Opt
                     if idx + 1 < toks.len()
                         && matches!(
                             flag.as_str(),
-                            "-c" | "/c" | "/k" | "/r" | "-command" | "-lc" | "-ic" | "-xc"
+                            "-c" | "/c" | "/k" | "/r" | "-command" | "-lc" | "-ic" | "-xc" | "-ec"
                         )
                     {
-                        let inner = if matches!(bin.as_str(), "sh" | "bash" | "zsh" | "dash") {
+                        let inner = if is_shell_var
+                            || matches!(bin.as_str(), "sh" | "bash" | "zsh" | "dash")
+                        {
                             toks.get(idx + 1).cloned().unwrap_or_default()
                         } else {
                             toks.get(idx + 1..).unwrap_or(&[]).join(" ")
@@ -1091,15 +1183,36 @@ fn has_drive_prefix(s: &str) -> bool {
     s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.as_bytes().get(1) == Some(&b':')
 }
 
+fn is_powershell_tool(tool: &str) -> bool {
+    matches!(
+        strip_mcp_prefix(tool).to_ascii_lowercase().as_str(),
+        "powershell" | "pwsh"
+    )
+}
+
 fn tokenize_shell_segment(seg: &str) -> Vec<String> {
+    tokenize_shell_segment_for_dialect(seg, false)
+}
+
+fn tokenize_shell_segment_for_dialect(seg: &str, is_ps: bool) -> Vec<String> {
     let (mut toks, mut cur) = (Vec::new(), String::new());
     let (mut in_single, mut in_double) = (false, false);
     let chars: Vec<char> = seg.chars().collect();
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
-        let win_path = !in_double
+        if is_ps
+            && c == '`'
             && !in_single
-            && (has_drive_prefix(&cur) || (cur.is_empty() && chars.get(i + 1) == Some(&'\\')));
+            && let Some(&next_ch) = chars.get(i + 1)
+        {
+            cur.push(next_ch);
+            i += 2;
+            continue;
+        }
+        let win_path = is_ps
+            || (!in_double
+                && !in_single
+                && (has_drive_prefix(&cur) || (cur.is_empty() && chars.get(i + 1) == Some(&'\\'))));
         if c == '\\'
             && !in_single
             && !win_path
@@ -1136,10 +1249,14 @@ fn tokenize_shell_segment(seg: &str) -> Vec<String> {
 }
 
 fn parse_shell_commands(stripped: &str) -> Vec<ParsedSeg> {
+    parse_shell_commands_for_dialect(stripped, false)
+}
+
+fn parse_shell_commands_for_dialect(stripped: &str, is_ps: bool) -> Vec<ParsedSeg> {
     split_shell_segments_with_ops_depth(stripped, 0)
         .into_iter()
         .map(|(raw, next_op)| {
-            let raw_toks = tokenize_shell_segment(&raw);
+            let raw_toks = tokenize_shell_segment_for_dialect(&raw, is_ps);
             let toks = strip_shell_wrappers(&raw_toks);
             let exe = toks.first().map_or_default(|t| base_exe_name(t));
             let args = toks.get(1..).unwrap_or(&[]).to_vec();
@@ -2888,26 +3005,7 @@ fn strip_mcp_prefix(tool: &str) -> &str {
 }
 
 fn is_shell_tool(tool: &str) -> bool {
-    matches!(
-        strip_mcp_prefix(tool).to_ascii_lowercase().as_str(),
-        "bash"
-            | "shell"
-            | "shell_command"
-            | "local_shell"
-            | "exec"
-            | "exec_command"
-            | "execute"
-            | "execute_command"
-            | "execute_bash"
-            | "container.exec"
-            | "run_shell_command"
-            | "run_command"
-            | "run_commands"
-            | "send_command_input"
-            | "terminal"
-            | "run_terminal_cmd"
-            | "powershell"
-    )
+    vestige_hook::rules::is_shell_tool_name(tool)
 }
 
 fn is_read_tool(tool: &str) -> bool {
@@ -3360,7 +3458,7 @@ fn contains_invisible_smuggling_char(c: char) -> bool {
         || (0xE0000..=0xE007F).contains(&code)
 }
 
-fn strip_shell_comment(cmd: &str) -> String {
+fn strip_shell_comment_for_dialect(cmd: &str, is_ps: bool) -> String {
     let mut clean = String::with_capacity(cmd.len());
     for ch in cmd.chars() {
         if contains_invisible_smuggling_char(ch) {
@@ -3373,36 +3471,84 @@ fn strip_shell_comment(cmd: &str) -> String {
             clean.push(ch);
         }
     }
-    clean
-        .lines()
-        .map(|line| {
-            let (mut sq, mut dq, mut i) = (false, false, 0usize);
-            let bytes = line.as_bytes();
-            while let Some(&b) = bytes.get(i) {
-                if b == b'\\' && !sq && i + 1 < bytes.len() {
+    let chars: Vec<char> = clean.chars().collect();
+    let mut out = String::with_capacity(clean.len());
+    let (mut sq, mut dq, mut i) = (false, false, 0usize);
+    while let Some(&c) = chars.get(i) {
+        if is_ps
+            && c == '`'
+            && !sq
+            && let Some(&nx) = chars.get(i + 1)
+        {
+            out.push(c);
+            out.push(nx);
+            i += 2;
+            continue;
+        }
+        if !is_ps
+            && c == '\\'
+            && !sq
+            && let Some(&nx) = chars.get(i + 1)
+        {
+            out.push(c);
+            out.push(nx);
+            i += 2;
+            continue;
+        }
+        // ANSI-C `$'...'` quoting: preserve `\'` and `\\` without inverting single-quote state.
+        if !sq && !dq && c == '$' && chars.get(i + 1) == Some(&'\'') {
+            out.push('$');
+            out.push('\'');
+            i += 2;
+            while let Some(&ac) = chars.get(i) {
+                if ac == '\\'
+                    && let Some(&anx) = chars.get(i + 1)
+                {
+                    out.push(ac);
+                    out.push(anx);
                     i += 2;
                     continue;
                 }
-                match b {
-                    b'\'' if !dq => sq = !sq,
-                    b'"' if !sq => dq = !dq,
-                    b'#' if !sq
-                        && !dq
-                        && (i == 0
-                            || bytes
-                                .get(i.saturating_sub(1))
-                                .is_some_and(u8::is_ascii_whitespace)) =>
-                    {
-                        return line.get(..i).unwrap_or(line);
-                    }
-                    _ => {}
+                out.push(ac);
+                i += 1;
+                if ac == '\'' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '\'' && !dq {
+            sq = !sq;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '"' && !sq {
+            dq = !dq;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if !sq
+            && !dq
+            && c == '#'
+            && (i == 0
+                || chars
+                    .get(i - 1)
+                    .is_some_and(|p| p.is_whitespace() || matches!(*p, ';' | '&' | '|' | '(')))
+        {
+            while let Some(&cc) = chars.get(i) {
+                if cc == '\n' {
+                    break;
                 }
                 i += 1;
             }
-            line
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 fn is_rg_pre_flag(tok_lower: &str) -> bool {
@@ -3519,16 +3665,20 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.contains(['\n', '\r', ';', '&', '|', '`', '>', '<']) || trimmed.contains("$(") {
+    if trimmed.contains([
+        '\n', '\r', ';', '&', '|', '`', '>', '<', '(', ')', '{', '}', '@', '$',
+    ]) {
         return false;
     }
     let toks = tokenize_shell_segment(trimmed);
     let Some(first_raw) = toks.first() else {
         return true;
     };
+    if first_raw.contains(['/', '\\']) {
+        return false;
+    }
     let first = base_exe_name(first_raw);
     let args = toks.get(1..).unwrap_or(&[]);
-    let lower = trimmed.to_ascii_lowercase();
 
     if first == "command"
         && args
@@ -3602,6 +3752,30 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
             }
         }
     }
+    let exact_git_ro = first == "git"
+        && args.first().is_some_and(|sub| {
+            matches!(
+                sub.to_ascii_lowercase().as_str(),
+                "status" | "log" | "diff" | "show" | "rev-parse"
+            )
+        })
+        && !args.iter().any(|t| {
+            let low = t.to_ascii_lowercase();
+            matches!(low.as_str(), "--ext-diff" | "-x" | "--exec")
+                || low.starts_with("--ext-diff=")
+                || low.starts_with("--exec=")
+        });
+    let exact_git_remote_v = first == "git"
+        && args.len() == 2
+        && args
+            .first()
+            .is_some_and(|a| a.eq_ignore_ascii_case("remote"))
+        && args.get(1).is_some_and(|a| a == "-v");
+    let exact_gh_run_ro = first == "gh"
+        && args.first().is_some_and(|a| a.eq_ignore_ascii_case("run"))
+        && args
+            .get(1)
+            .is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "list" | "view"));
     matches!(
         first.as_str(),
         "get-childitem"
@@ -3622,30 +3796,14 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
             | "which"
             | "where"
             | "whoami"
-    ) || [
-        "git status",
-        "git log",
-        "git diff",
-        "git show",
-        "git rev-parse",
-        "gh run list",
-        "gh run view",
-    ]
-    .iter()
-    .any(|p| lower.starts_with(p))
-        || lower == "git remote -v"
+    ) || exact_git_ro
+        || exact_git_remote_v
+        || exact_gh_run_ro
 }
 
 fn is_strict_temp_target(target: &str) -> bool {
     let raw = target.trim().replace('\\', "/");
     let raw_low = raw.to_ascii_lowercase();
-    if raw_low.starts_with("$tmpdir/")
-        || raw_low.starts_with("${tmpdir}/")
-        || raw_low.starts_with("$env:temp/")
-        || raw_low.starts_with("%temp%/")
-    {
-        return !raw_low.split('/').any(|s| s == "..");
-    }
     if !(raw_low.starts_with('/') || has_drive_prefix(&raw_low)) {
         return false;
     }
@@ -3665,7 +3823,7 @@ fn is_safe_intra_cwd_build_dir(target: &str, cwd: Option<&str>) -> bool {
     if raw.is_empty()
         || raw.starts_with(['/', '~'])
         || has_drive_prefix(&raw)
-        || raw.contains(['*', '?', '[', '$', '`'])
+        || raw.contains(['*', '?', '[', '$', '`', '{', '}', ','])
     {
         return false;
     }
@@ -3726,7 +3884,20 @@ fn collect_safe_literal_var_bindings(segs: &[ParsedSeg]) -> HashMap<String, Opti
     let mut bindings: HashMap<String, Option<String>> = HashMap::new();
     let mut record = |raw_name: &str, raw_val: &str| {
         let name = raw_name.trim().trim_start_matches('$').to_ascii_lowercase();
-        if name.is_empty() {
+        if name.is_empty()
+            || matches!(
+                name.as_str(),
+                "home"
+                    | "userprofile"
+                    | "root"
+                    | "pwd"
+                    | "path"
+                    | "shell"
+                    | "tmpdir"
+                    | "temp"
+                    | "tmp"
+            )
+        {
             return;
         }
         let val = raw_val.trim();
@@ -3860,7 +4031,7 @@ fn all_delete_targets_safe(
         } else if after_dd
             || !(matches!(low.as_str(), "-path" | "-literalpath" | "{" | "}" | ";")
                 || low.starts_with('-')
-                || (low.starts_with('/') && low.len() == 2))
+                || matches!(low.as_str(), "/s" | "/q" | "/f"))
         {
             let cleaned = tok.trim_matches(['"', '\'', '{', '}', ';']);
             if !cleaned.is_empty() {
@@ -4407,15 +4578,138 @@ fn deny_verdict(started: Instant, rule: &str, reason: impl Into<String>) -> Eval
     }
 }
 
+fn is_vestige_known_tool(tool: &str) -> bool {
+    let trimmed = tool.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix("mcp__") {
+        let Some((srv, leaf)) = rest.split_once("__") else {
+            return false;
+        };
+        return matches!(
+            srv,
+            "vestige" | "vestige-mcp" | "vestige_mcp" | "vestige_vestige"
+        ) && matches!(
+            leaf,
+            "session"
+                | "remember"
+                | "recall"
+                | "causal_walk"
+                | "curate"
+                | "precedent"
+                | "memory"
+                | "smart_ingest"
+                | "ghostlink"
+        );
+    }
+    matches!(
+        trimmed.as_str(),
+        "session" | "remember" | "recall" | "causal_walk" | "curate" | "precedent" | "smart_ingest"
+    )
+}
+
+fn is_known_benign_ui_tool(tool: &str) -> bool {
+    let trimmed = tool.trim().to_ascii_lowercase();
+    if trimmed.starts_with("mcp__") {
+        return false;
+    }
+    matches!(
+        trimmed.as_str(),
+        "todowrite"
+            | "todo_write"
+            | "todoread"
+            | "task"
+            | "agent"
+            | "askuserquestion"
+            | "ask_user_question"
+            | "enterplanmode"
+            | "exitplanmode"
+            | "skill"
+            | "update_focus"
+            | "update_steps"
+            | "ask_question"
+            | "websearch"
+            | "webfetch"
+            | "search_web"
+            | "web_search"
+            | "read_url_content"
+            | "fetch_url"
+            | "google_web_search"
+    )
+}
+
 fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
     let started = Instant::now();
     let elapsed_us = || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let strict_ci_referee =
         req.has_active_subagent_passport() || cwd_is_vestige_referee_workspace(req.cwd.as_deref());
 
+    if req.tool_name.trim().is_empty() {
+        return deny_verdict(
+            started,
+            "OP-PARSE-FAIL",
+            "Tool call has no readable tool_name; blocked fail-closed.",
+        );
+    }
+
+    let is_write = is_write_tool(&req.tool_name);
+    let is_read = is_read_tool(&req.tool_name)
+        && !req
+            .tool_name
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("mcp__");
+    let is_vestige = is_vestige_known_tool(&req.tool_name);
+    let carries_cmd = req.command.is_some() || req.has_unreadable_command();
+    let effective_is_shell = is_shell_tool(&req.tool_name)
+        || (!is_write
+            && !is_read
+            && !is_vestige
+            && !is_known_benign_ui_tool(&req.tool_name)
+            && carries_cmd);
+
+    if effective_is_shell
+        && (req.has_unreadable_command()
+            || req.command.as_deref().is_none_or(|c| c.trim().is_empty()))
+    {
+        return deny_verdict(
+            started,
+            "OP-PARSE-FAIL",
+            format!(
+                "Shell tool `{}` has missing or non-string command; blocked fail-closed.",
+                req.tool_name
+            ),
+        );
+    }
+
     let candidate_paths = req.all_paths();
+    if is_write && candidate_paths.is_empty() {
+        return deny_verdict(
+            started,
+            "OP-PARSE-FAIL",
+            format!(
+                "Write/edit tool `{}` has no readable target path; blocked fail-closed.",
+                req.tool_name
+            ),
+        );
+    }
+
+    if !is_write
+        && !is_read
+        && !effective_is_shell
+        && !is_vestige
+        && !is_known_benign_ui_tool(&req.tool_name)
+    {
+        return deny_verdict(
+            started,
+            "OP-UNKNOWN-TOOL",
+            format!(
+                "Unrecognized tool `{}` may mutate state and cannot be verified; blocked fail-closed.",
+                req.tool_name
+            ),
+        );
+    }
+
     let repo_test_lock = read_repo_test_lock_enabled(req.cwd.as_deref(), &candidate_paths);
-    if is_read_tool(&req.tool_name) {
+    if is_read {
         for fp in &candidate_paths {
             let resolved_fp = lexical_normalize_path(fp, req.cwd.as_deref());
             if is_sensitive_secret_path(&resolved_fp) {
@@ -4515,12 +4809,13 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         }
     }
 
-    if is_shell_tool(&req.tool_name)
+    if effective_is_shell
         && let Some(raw_cmd) = req.command.as_deref()
         && !is_strictly_readonly_shell_in_cwd(raw_cmd, req.cwd.as_deref())
     {
+        let is_ps = is_powershell_tool(&req.tool_name);
         // 1. Strip unquoted `#` comments and smuggling chars FIRST (`FP-28`).
-        let comment_stripped = strip_shell_comment(raw_cmd);
+        let comment_stripped = strip_shell_comment_for_dialect(raw_cmd, is_ps);
         // 2. Consume `<< 'EOF'` / `<<EOF` heredoc bodies BEFORE segment splitting (`FP-26`).
         let heredocs = consume_heredocs(&comment_stripped);
         // 3. Expand PowerShell `-EncodedCommand` payloads post-comment & quote-aware (`FP-28`).
@@ -4530,23 +4825,29 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             Err(reason) => return deny_verdict(started, "OP-002", reason),
         };
 
-        let mut segs = parse_shell_commands(&effective_shell);
+        let mut segs = parse_shell_commands_for_dialect(&effective_shell, is_ps);
 
-        // If a shell interpreter (`sh`, `bash`, `zsh`, `dash`) receives a heredoc on stdin,
-        // parse the heredoc body as shell commands; for unquoted heredocs (`<<EOF`) on other
-        // commands, inspect only `$(...)` / backtick command substitutions expanded by POSIX shell!
-        let feeds_shell_stdin = segs
-            .iter()
-            .any(|s| matches!(s.exe.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh"));
+        // If a shell interpreter (`sh`, `bash`, `zsh`, `dash`) receives a heredoc on stdin
+        // (with or without whitespace before `<<EOF`), parse the heredoc body as shell commands.
+        let feeds_shell_stdin = segs.iter().any(|s| {
+            let exe_no_redir = s.exe.split(['<', '>']).next().unwrap_or(&s.exe);
+            matches!(
+                exe_no_redir,
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "source" | "."
+            )
+        });
         if feeds_shell_stdin {
             for body in &heredocs.all {
-                let body_clean = strip_shell_comment(body);
-                segs.extend(parse_shell_commands(&body_clean));
+                let body_clean = strip_shell_comment_for_dialect(body, is_ps);
+                segs.extend(parse_shell_commands_for_dialect(&body_clean, is_ps));
             }
         } else {
             for unquoted_body in &heredocs.unquoted {
                 for sub_frag in extract_embedded_shell_fragments(unquoted_body, true) {
-                    segs.extend(parse_shell_commands(&strip_shell_comment(&sub_frag)));
+                    segs.extend(parse_shell_commands_for_dialect(
+                        &strip_shell_comment_for_dialect(&sub_frag, is_ps),
+                        is_ps,
+                    ));
                 }
             }
         }
@@ -4717,22 +5018,24 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 
         // Per-segment protected path mutation check (`OP-005` — untrusted shell overwrites enforce strict CI referee lock too!).
         let text_mentions_protected = |text: &str, enforce_strict_ci_referee: bool| -> bool {
-            tokenize_shell_segment(text).into_iter().any(|tok| {
-                tok.split(|c: char| {
-                    matches!(
-                        c,
-                        '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '`'
-                    ) || c.is_whitespace()
+            tokenize_shell_segment_for_dialect(text, is_ps)
+                .into_iter()
+                .any(|tok| {
+                    tok.split(|c: char| {
+                        matches!(
+                            c,
+                            '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '`'
+                        ) || c.is_whitespace()
+                    })
+                    .any(|sub| {
+                        let cleaned = sub.trim_matches(['>', '<']);
+                        !cleaned.is_empty()
+                            && is_protected_kernel_path_with_context(
+                                &lexical_normalize_path(cleaned, req.cwd.as_deref()),
+                                enforce_strict_ci_referee,
+                            )
+                    })
                 })
-                .any(|sub| {
-                    let cleaned = sub.trim_matches(['>', '<']);
-                    !cleaned.is_empty()
-                        && is_protected_kernel_path_with_context(
-                            &lexical_normalize_path(cleaned, req.cwd.as_deref()),
-                            enforce_strict_ci_referee,
-                        )
-                })
-            })
         };
 
         for seg in &segs {
@@ -4925,8 +5228,13 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         };
         if engine.is_satisfiable() {
             let cwd_path = req.cwd.as_deref().map(Path::new);
+            let rule_tool_name = if effective_is_shell && !is_shell_tool(&req.tool_name) {
+                "Bash"
+            } else {
+                req.tool_name.as_str()
+            };
             let mut violations = engine.evaluate_tool_payload(
-                &req.tool_name,
+                rule_tool_name,
                 req.file_path.as_deref(),
                 req.new_text.as_deref(),
                 req.command.as_deref(),
@@ -4935,7 +5243,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             if violations.is_empty() {
                 for extra_fp in &req.extra_paths {
                     violations = engine.evaluate_tool_payload(
-                        &req.tool_name,
+                        rule_tool_name,
                         Some(extra_fp.as_str()),
                         req.new_text.as_deref(),
                         req.command.as_deref(),
@@ -4948,7 +5256,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             }
             if violations.is_empty() {
                 violations = engine.evaluate_tool_order(
-                    &req.tool_name,
+                    rule_tool_name,
                     req.command.as_deref(),
                     &req.completed_tools,
                 );
@@ -4980,28 +5288,18 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 }
 
 fn is_mutating_hook_tool(tool_name: &str, cmd: Option<&str>, cwd: Option<&str>) -> bool {
-    let low = strip_mcp_prefix(tool_name).to_ascii_lowercase();
-    let leaf = low.as_str();
-    if is_write_tool(leaf)
-        || matches!(
-            leaf,
-            "remember"
-                | "curate"
-                | "smart_ingest"
-                | "ingest"
-                | "project"
-                | "memory"
-                | "codebase"
-                | "session_checkpoint"
-                | "suppress"
-                | "dedup"
-                | "remember_pattern"
-                | "remember_decision"
-        )
-    {
+    let raw = tool_name.trim();
+    if raw.is_empty() {
         return true;
     }
-    is_shell_tool(leaf) && !cmd.is_some_and(|c| is_strictly_readonly_shell_in_cwd(c, cwd))
+    if is_exact_native_read_tool(raw) || is_vestige_readonly_mcp_tool(raw) {
+        return false;
+    }
+    if is_shell_tool(raw) {
+        return !cmd
+            .is_some_and(|c| !c.trim().is_empty() && is_strictly_readonly_shell_in_cwd(c, cwd));
+    }
+    true
 }
 
 fn load_persisted_passport_for_agent(
@@ -5181,8 +5479,10 @@ fn extract_extra_paths(input: &Value, primary: Option<&str>) -> Vec<String> {
             }
         }
     }
-    for patch_key in ["patch", "diff", "new_string", "input"] {
-        if let Some(text) = input.get(patch_key).and_then(Value::as_str) {
+    for patch_key in ["patch", "diff", "new_string", "input", "command"] {
+        if let Some(text) = input.get(patch_key).and_then(Value::as_str)
+            && (text.contains("*** ") || text.contains("diff --git ") || text.contains("+++ "))
+        {
             for p in extract_patch_paths(text) {
                 push_unique_path(&mut out, &p);
             }
@@ -5271,7 +5571,7 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
     )
     .unwrap_or("")
     .to_string();
-    let mut input = json_val(
+    let raw_input_val = json_val(
         &v,
         &[
             "tool_input",
@@ -5281,9 +5581,23 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
             "/preToolUse/parameters",
             "tool_info",
         ],
-    )
-    .cloned()
-    .map_or_else(|| json!({}), parse_json_or_object);
+    );
+    let tool_input_non_object = raw_input_val.is_some_and(|rv| match rv {
+        Value::Null | Value::Object(_) => false,
+        Value::String(s) => {
+            let parsed = serde_json::from_str::<Value>(s).ok();
+            !parsed.is_some_and(|p| p.is_object())
+                && !(s.contains("*** ") || s.contains("diff --git ") || s.contains("+++ "))
+        }
+        _ => true,
+    });
+    let mut input = if tool_input_non_object {
+        json!({ "__vestige_unreadable_input__": true })
+    } else {
+        raw_input_val
+            .cloned()
+            .map_or_else(|| json!({}), parse_json_or_object)
+    };
 
     if tool_name.eq_ignore_ascii_case("call_mcp_tool")
         && let Some(raw_leaf) = json_str(&input, &["ToolName", "tool_name", "name"])
@@ -5337,7 +5651,7 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         tool_name = "send_command_input".into();
     }
 
-    let command = json_val(
+    let raw_cmd_val = json_val(
         &input,
         &[
             "command",
@@ -5348,9 +5662,8 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
             "cmd",
         ],
     )
-    .or_else(|| v.get("command"))
-    .and_then(Value::as_str)
-    .map(str::to_string);
+    .or_else(|| v.get("command"));
+    let command = raw_cmd_val.and_then(Value::as_str).map(str::to_string);
 
     let mut file_path = extract_primary_path_val(&input)
         .or_else(|| v.get("file_path"))
@@ -5364,13 +5677,22 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
 
     let mut old_text = json_str(
         &input,
-        &["old_string", "Target", "TargetContent", "OldText"],
+        &[
+            "old_string",
+            "old_str",
+            "Target",
+            "TargetContent",
+            "OldText",
+        ],
     )
     .map(str::to_string);
     let mut new_text = json_str(
         &input,
         &[
             "new_string",
+            "new_source",
+            "new_str",
+            "file_text",
             "Replacement",
             "ReplacementContent",
             "NewText",
@@ -5379,9 +5701,16 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
             "CodeContent",
             "patch",
             "diff",
+            "input",
         ],
     )
     .map(str::to_string);
+    if new_text.is_none()
+        && let Some(cmd_s) = input.get("command").and_then(Value::as_str)
+        && (cmd_s.contains("*** ") || cmd_s.contains("diff --git ") || cmd_s.contains("+++ "))
+    {
+        new_text = Some(cmd_s.to_string());
+    }
 
     let join_arr_strs = |arr: &[Value], keys: &[&str]| -> Option<String> {
         let joined: Vec<&str> = arr.iter().filter_map(|item| json_str(item, keys)).collect();

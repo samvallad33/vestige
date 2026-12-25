@@ -1890,17 +1890,61 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         }
     }
     // Lease & SubagentPassport gates already ran in `pre_tool_security_gates`.
+    let is_real_file_edit = is_edit_tool(&inp.tool);
+    let carries_command = !inp.command.trim().is_empty() || inp.command_unreadable;
+    let effective_is_shell = pairing::is_shell(&inp.tool)
+        || (!is_real_file_edit
+            && !is_vestige_tool_name(&inp.tool)
+            && !is_known_safe_readonly_tool(&inp.tool)
+            && carries_command);
+    if !inp.no_enforce {
+        if inp.tool.trim().is_empty() {
+            d.deny_pre_tool(
+                "Vestige Input Gate [OP-PARSE-FAIL]: tool call has no readable tool_name; blocked fail-closed.",
+            );
+            return;
+        }
+        if effective_is_shell && (inp.command_unreadable || inp.command.trim().is_empty()) {
+            d.deny_pre_tool(format!(
+                "Vestige Input Gate [OP-PARSE-FAIL]: shell tool `{}` has missing or unreadable command; blocked fail-closed.",
+                inp.tool
+            ));
+            return;
+        }
+        if is_real_file_edit && extract_all_candidate_paths(&inp.file, &inp.tool_input).is_empty() {
+            d.deny_pre_tool(format!(
+                "Vestige Input Gate [OP-PARSE-FAIL]: edit/write tool `{}` has no readable target path; blocked fail-closed.",
+                inp.tool
+            ));
+            return;
+        }
+        if !is_real_file_edit
+            && !effective_is_shell
+            && !is_vestige_tool_name(&inp.tool)
+            && !is_known_safe_readonly_tool(&inp.tool)
+        {
+            d.deny_pre_tool(format!(
+                "Vestige Input Gate [OP-UNKNOWN-TOOL]: unrecognized tool `{}` may mutate state and cannot be verified; blocked fail-closed.",
+                inp.tool
+            ));
+            return;
+        }
+    }
     if !inp.no_enforce && !is_vestige_tool_name(&inp.tool) {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
         let snap = load_effective_rules_snapshot(storage.data_dir());
         if !snap.rules.is_empty() {
             let engine = vestige_hook::rules::RuleEngine::new(&snap);
-            let is_real_file_edit = is_edit_tool(&inp.tool);
             let write_text = is_real_file_edit
                 .then(|| extract_added_write_payload_text(&inp.tool_input))
                 .flatten();
             let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
             let cmd_opt = (!inp.command.is_empty()).then_some(inp.command.as_str());
+            let eval_tool = if effective_is_shell && !pairing::is_shell(&inp.tool) {
+                "Bash"
+            } else {
+                inp.tool.as_str()
+            };
             let candidate_paths = if is_real_file_edit {
                 extract_all_candidate_paths(&inp.file, &inp.tool_input)
             } else {
@@ -1910,7 +1954,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 Vec::new()
             } else if candidate_paths.is_empty() {
                 engine.evaluate_tool_payload(
-                    &inp.tool,
+                    eval_tool,
                     None,
                     write_text.as_deref(),
                     cmd_opt,
@@ -1921,7 +1965,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     .iter()
                     .find_map(|p| {
                         let v = engine.evaluate_tool_payload(
-                            &inp.tool,
+                            eval_tool,
                             Some(p.as_str()),
                             write_text.as_deref(),
                             cmd_opt,
@@ -1931,7 +1975,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     })
                     .unwrap_or_default()
             };
-            if violations.is_empty() && (is_real_file_edit || cmd_opt.is_some()) {
+            if violations.is_empty() {
                 let mut completed = g
                     .sessions
                     .get(&inp.session)
@@ -1939,7 +1983,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 for t in &inp.completed_tools {
                     push_unique(&mut completed, t);
                 }
-                violations = engine.evaluate_tool_order(&inp.tool, cmd_opt, &completed);
+                violations = engine.evaluate_tool_order(eval_tool, cmd_opt, &completed);
             }
             if let Some(v) = violations.first() {
                 d.deny_pre_tool(format!(
@@ -1950,13 +1994,13 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             }
         }
     }
-    let shell_static_targets = if pairing::is_shell(&inp.tool) {
+    let shell_static_targets = if effective_is_shell {
         super::shell_ast::extract_write_targets(&inp.command).0
     } else {
         Vec::new()
     };
     if !inp.no_enforce
-        && pairing::is_shell(&inp.tool)
+        && effective_is_shell
         && let Some(bypass_reason) = detect_shell_control_or_git_bypass(&inp.command)
     {
         d.deny_pre_tool(bypass_reason);
@@ -1965,7 +2009,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     // Pre-Edit Gate + Organ 2 (Matzinger Danger Co-Stimulation): match strictly on repo-relative
     // `file:<repo_rel_path>` within active scope, surface non-owner fences as advisory context,
     // and pass real session telemetry counts into `CognitiveSuiteInput`.
-    if !inp.no_enforce && (is_edit_tool(&inp.tool) || !shell_static_targets.is_empty()) {
+    if !inp.no_enforce && (is_real_file_edit || !shell_static_targets.is_empty()) {
         let mut candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
         for st in shell_static_targets {
             if !candidate_paths.iter().any(|p| p == &st) {
@@ -1973,13 +2017,8 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             }
         }
         let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
-        let active_scope = inp
-            .tool_input
-            .get("scope")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("user");
+        // Ignore caller-supplied `tool_input.scope`; use server-controlled active scope only.
+        let active_scope = "user";
         let (
             has_open_danger,
             open_failure_count,
@@ -2152,19 +2191,21 @@ pub(super) fn is_vestige_tool_name(tool: &str) -> bool {
         let Some((srv, leaf)) = rest.split_once("__") else {
             return false;
         };
-        return srv.to_ascii_lowercase().contains("vestige")
-            && matches!(
-                leaf,
-                "session"
-                    | "remember"
-                    | "recall"
-                    | "causal_walk"
-                    | "curate"
-                    | "precedent"
-                    | "memory"
-                    | "smart_ingest"
-                    | "ghostlink"
-            );
+        return matches!(
+            srv.to_ascii_lowercase().as_str(),
+            "vestige" | "vestige-mcp" | "vestige_mcp" | "vestige_vestige"
+        ) && matches!(
+            leaf,
+            "session"
+                | "remember"
+                | "recall"
+                | "causal_walk"
+                | "curate"
+                | "precedent"
+                | "memory"
+                | "smart_ingest"
+                | "ghostlink"
+        );
     }
     if trimmed.starts_with("mcp_") {
         return trimmed.to_ascii_lowercase().starts_with("mcp_vestige");
@@ -2609,6 +2650,9 @@ fn extract_all_candidate_paths(primary: &str, tool_input: &Value) -> Vec<String>
         "Path",
         "TargetFile",
         "target_file",
+        "AbsolutePath",
+        "FilePath",
+        "File",
         "file",
         "notebook_path",
     ];
@@ -2635,7 +2679,7 @@ fn extract_all_candidate_paths(primary: &str, tool_input: &Value) -> Vec<String>
                 }
             }
         }
-        for patch_key in ["patch", "diff"] {
+        for patch_key in ["patch", "diff", "input", "command"] {
             if let Some(text) = obj.get(patch_key).and_then(Value::as_str)
                 && (text.contains("*** ") || text.contains("diff --git ") || text.contains("+++ "))
             {
@@ -2675,6 +2719,9 @@ fn extract_added_write_payload_text(tool_input: &Value) -> Option<String> {
     for key in [
         "new_text",
         "new_string",
+        "new_source",
+        "new_str",
+        "file_text",
         "content",
         "Content",
         "Replacement",
@@ -2689,7 +2736,7 @@ fn extract_added_write_payload_text(tool_input: &Value) -> Option<String> {
             parts.push(s.to_string());
         }
     }
-    for diff_key in ["patch", "diff"] {
+    for diff_key in ["patch", "diff", "input", "command"] {
         if let Some(s) = obj
             .get(diff_key)
             .and_then(Value::as_str)
@@ -2721,6 +2768,9 @@ fn extract_added_write_payload_text(tool_input: &Value) -> Option<String> {
             for k in [
                 "new_string",
                 "new_text",
+                "new_source",
+                "new_str",
+                "file_text",
                 "content",
                 "Content",
                 "Replacement",
@@ -2905,9 +2955,21 @@ fn extract_payload_text(
 fn extract_old_payload_text(tool_input: &Value) -> Option<String> {
     extract_payload_text(
         tool_input,
-        &["old_text", "old_string", "Target", "TargetContent"],
+        &[
+            "old_text",
+            "old_string",
+            "old_str",
+            "Target",
+            "TargetContent",
+        ],
         "TargetContent",
-        &["old_string", "old_text", "Target", "TargetContent"],
+        &[
+            "old_string",
+            "old_text",
+            "old_str",
+            "Target",
+            "TargetContent",
+        ],
     )
 }
 
@@ -3780,6 +3842,111 @@ pub(super) fn isolate_unexpected_efference_diff(
         .collect()
 }
 
+fn strip_verbatim_win_prefix(s: String) -> String {
+    if let Some(rest) = s.strip_prefix("//?/") {
+        rest.to_string()
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        rest.replace('\\', "/")
+    } else {
+        s
+    }
+}
+
+fn has_win_drive_prefix(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.as_bytes().get(1) == Some(&b':')
+}
+
+fn lexical_collapse_slashes(raw: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    let leading_slash = norm.starts_with('/');
+    let has_drive = has_win_drive_prefix(&norm);
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.len() > usize::from(has_drive) && parts.last().copied() != Some("..") {
+                    parts.pop();
+                } else if !leading_slash && !has_drive {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+fn canonicalize_deepest_path(p: &str) -> String {
+    let path = Path::new(p);
+    let mut probe = path;
+    let mut suffix = Vec::new();
+    while !probe.exists() {
+        let (Some(name), Some(parent)) = (probe.file_name(), probe.parent()) else {
+            return p.to_string();
+        };
+        suffix.push(name);
+        probe = parent;
+    }
+    if probe.exists()
+        && let Ok(mut canon) = std::fs::canonicalize(probe)
+    {
+        for comp in suffix.into_iter().rev() {
+            canon.push(comp);
+        }
+        return strip_verbatim_win_prefix(canon.to_string_lossy().replace('\\', "/"));
+    }
+    p.to_string()
+}
+
+fn find_git_root_for(start: &str) -> Option<String> {
+    if start.trim().is_empty() {
+        return None;
+    }
+    let canon = canonicalize_deepest_path(&lexical_collapse_slashes(start));
+    let mut cur = Path::new(&canon);
+    if cur.is_file() {
+        cur = cur.parent()?;
+    }
+    for _ in 0..32 {
+        if cur.join(".git").exists() {
+            return Some(strip_verbatim_win_prefix(
+                cur.to_string_lossy().replace('\\', "/"),
+            ));
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    None
+}
+
+fn strip_dir_prefix_rel(full: &str, base: &str) -> Option<String> {
+    let base_clean = base.trim_end_matches('/');
+    if base_clean.is_empty() {
+        return None;
+    }
+    if full.len() > base_clean.len()
+        && full.as_bytes().get(base_clean.len()) == Some(&b'/')
+        && full
+            .get(..base_clean.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(base_clean))
+    {
+        return Some(
+            full.get(base_clean.len() + 1..)
+                .unwrap_or("")
+                .trim_start_matches("./")
+                .to_string(),
+        );
+    }
+    None
+}
+
 fn normalize_repo_path(raw: &str, cwd: &str) -> String {
     let base = raw.trim().split('#').next().unwrap_or("");
     let no_range = match base.rsplit_once(':') {
@@ -3792,26 +3959,84 @@ fn normalize_repo_path(raw: &str, cwd: &str) -> String {
         }
         _ => base,
     };
-    let trimmed = no_range.replace('\\', "/");
-    let stripped = trimmed.strip_prefix("./").unwrap_or(&trimmed);
-    if cwd.is_empty() {
-        return stripped.to_string();
+    let trimmed = no_range.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return String::new();
     }
-    let cwd_norm = cwd.trim().replace('\\', "/");
-    let cwd_prefix = cwd_norm.trim_end_matches('/');
-    if stripped.len() > cwd_prefix.len()
-        && stripped.as_bytes().get(cwd_prefix.len()) == Some(&b'/')
-        && stripped
-            .get(..cwd_prefix.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(cwd_prefix))
+    let is_abs = trimmed.starts_with('/') || has_win_drive_prefix(&trimmed);
+    let combined = if is_abs || cwd.trim().is_empty() {
+        lexical_collapse_slashes(&trimmed)
+    } else {
+        lexical_collapse_slashes(&format!("{}/{}", cwd.trim().replace('\\', "/"), trimmed))
+    };
+    let resolved = if is_abs || !cwd.trim().is_empty() {
+        canonicalize_deepest_path(&combined)
+    } else {
+        combined
+    };
+    if let Some(git_root) = find_git_root_for(&resolved).or_else(|| find_git_root_for(cwd))
+        && let Some(rel) = strip_dir_prefix_rel(&resolved, &git_root)
     {
-        return stripped
-            .get(cwd_prefix.len() + 1..)
-            .unwrap_or("")
-            .trim_start_matches("./")
-            .to_string();
+        return rel;
     }
-    stripped.to_string()
+    if !cwd.trim().is_empty() {
+        let cwd_canon = canonicalize_deepest_path(&lexical_collapse_slashes(cwd.trim()));
+        if let Some(rel) = strip_dir_prefix_rel(&resolved, &cwd_canon) {
+            return rel;
+        }
+    }
+    resolved.trim_start_matches("./").to_string()
+}
+
+fn is_known_safe_readonly_tool(tool: &str) -> bool {
+    let trimmed = tool.trim().to_ascii_lowercase();
+    if trimmed.starts_with("mcp__") {
+        return false;
+    }
+    matches!(
+        trimmed.as_str(),
+        "read"
+            | "read_file"
+            | "read_files"
+            | "read_many_files"
+            | "view"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "cat"
+            | "grep"
+            | "grep_search"
+            | "ripgrep"
+            | "search"
+            | "search_files"
+            | "find_in_files"
+            | "glob"
+            | "find_by_name"
+            | "list_dir"
+            | "list_files"
+            | "list_code_definition_names"
+            | "ls"
+            | "websearch"
+            | "webfetch"
+            | "search_web"
+            | "web_search"
+            | "read_url_content"
+            | "fetch_url"
+            | "google_web_search"
+            | "todowrite"
+            | "todo_write"
+            | "todoread"
+            | "task"
+            | "agent"
+            | "askuserquestion"
+            | "ask_user_question"
+            | "enterplanmode"
+            | "exitplanmode"
+            | "skill"
+            | "update_focus"
+            | "update_steps"
+            | "ask_question"
+    )
 }
 
 fn anti_spiral_pre_tool_check(g: &Global, inp: &Input, current_fail_key: &str) -> Option<String> {

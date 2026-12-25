@@ -727,26 +727,40 @@ impl RuleEngine {
         if family == "shell"
             && let Some(cmd) = command
         {
-            for &idx in &self.command_indices {
-                if let Some(rule) = self.rules.get(idx)
-                    && let CompiledPredicate::ForbidCommandPattern { tokens, exact_only } =
-                        &rule.predicate
-                {
-                    let matched = if *exact_only {
-                        matches_exact_command_segment(cmd, tokens)
-                    } else {
-                        matches_ast_command_pattern(cmd, tokens)
-                    };
-                    if matched {
-                        violations.push(make_violation(
-                            rule,
-                            rule.surface,
-                            cmd.chars().take(80).collect::<String>(),
-                            format!(
-                                "Command matches forbidden pattern per rule {}.",
-                                rule.source_memory_id
-                            ),
-                        ));
+            let expanded = expand_all_command_segments(cmd);
+            if expanded.truncated
+                && let Some(&first_idx) = self.command_indices.first()
+                && let Some(rule) = self.rules.get(first_idx)
+            {
+                violations.push(make_violation(
+                    rule,
+                    rule.surface,
+                    cmd.chars().take(80).collect::<String>(),
+                    "Shell command exceeded maximum analyzable segment limit; blocked fail-closed."
+                        .to_string(),
+                ));
+            } else {
+                for &idx in &self.command_indices {
+                    if let Some(rule) = self.rules.get(idx)
+                        && let CompiledPredicate::ForbidCommandPattern { tokens, exact_only } =
+                            &rule.predicate
+                    {
+                        let matched = if *exact_only {
+                            matches_exact_command_segment_expanded(&expanded.segments, tokens)
+                        } else {
+                            matches_ast_command_pattern_expanded(&expanded.segments, tokens)
+                        };
+                        if matched {
+                            violations.push(make_violation(
+                                rule,
+                                rule.surface,
+                                cmd.chars().take(80).collect::<String>(),
+                                format!(
+                                    "Command matches forbidden pattern per rule {}.",
+                                    rule.source_memory_id
+                                ),
+                            ));
+                        }
                     }
                 }
             }
@@ -1013,11 +1027,25 @@ fn unwrap_leading_command_wrappers(words: &[QuotedWord]) -> &[QuotedWord] {
     words.get(idx..).unwrap_or(&[])
 }
 
-fn expand_all_command_segments(cmd: &str) -> Vec<Vec<QuotedWord>> {
+struct ExpandedSegments {
+    segments: Vec<Vec<QuotedWord>>,
+    truncated: bool,
+}
+
+fn expand_all_command_segments(cmd: &str) -> ExpandedSegments {
+    const MAX_SEGMENTS: usize = 256;
+    const MAX_CMD_BYTES: usize = 262_144;
+    if cmd.len() > MAX_CMD_BYTES {
+        return ExpandedSegments {
+            segments: Vec::new(),
+            truncated: true,
+        };
+    }
     let norm = normalize_for_scan(cmd, false);
     let mut queue: VecDeque<String> = split_shell_segments(&norm).into();
     let mut out = Vec::new();
-    for _ in 0..256 {
+    let mut truncated = false;
+    for _ in 0..MAX_SEGMENTS {
         let Some(seg) = queue.pop_front() else {
             break;
         };
@@ -1033,10 +1061,27 @@ fn expand_all_command_segments(cmd: &str) -> Vec<Vec<QuotedWord>> {
         }
         out.push(unwrapped.to_vec());
     }
-    out
+    if !queue.is_empty() {
+        truncated = true;
+    }
+    ExpandedSegments {
+        segments: out,
+        truncated,
+    }
 }
 
-fn matches_exact_command_segment(cmd: &str, forbidden_tokens: &[String]) -> bool {
+fn is_message_value_flag(head_base: &str, flag: &str) -> bool {
+    matches!(head_base, "git" | "gh")
+        && matches!(
+            flag,
+            "-m" | "--message" | "-t" | "--title" | "-b" | "--body" | "-F" | "--file"
+        )
+}
+
+fn matches_exact_command_segment_expanded(
+    segments: &[Vec<QuotedWord>],
+    forbidden_tokens: &[String],
+) -> bool {
     let expected: Vec<String> = forbidden_tokens
         .iter()
         .map(|t| t.trim_matches(['"', '\'']).to_ascii_lowercase())
@@ -1045,7 +1090,7 @@ fn matches_exact_command_segment(cmd: &str, forbidden_tokens: &[String]) -> bool
     if expected.is_empty() {
         return false;
     }
-    expand_all_command_segments(cmd).iter().any(|words| {
+    segments.iter().any(|words| {
         if words.len() != expected.len() {
             return false;
         }
@@ -1056,15 +1101,19 @@ fn matches_exact_command_segment(cmd: &str, forbidden_tokens: &[String]) -> bool
             if i == 0 {
                 exe_base_lower(&w.text) == exe_base_lower(exp)
             } else {
-                !w.quoted && w.text.to_ascii_lowercase() == *exp
+                w.text.to_ascii_lowercase() == *exp
             }
         })
     })
 }
 
-/// Evaluates `ForbidCommandPattern` strictly against parsed AST command heads and unquoted
-/// command/flag tokens — never matching quoted commit messages or `echo "..."` string literals!
-fn matches_ast_command_pattern(cmd: &str, forbidden_tokens: &[String]) -> bool {
+/// Evaluates `ForbidCommandPattern` strictly against parsed AST command heads and
+/// command/flag tokens, matching quoted subcommands like `gh "pr" merge` while
+/// skipping commit/PR message values after `-m`/`--message`.
+fn matches_ast_command_pattern_expanded(
+    segments: &[Vec<QuotedWord>],
+    forbidden_tokens: &[String],
+) -> bool {
     let expected: Vec<String> = forbidden_tokens
         .iter()
         .map(|t| t.trim_matches(['"', '\'']).to_ascii_lowercase())
@@ -1075,7 +1124,7 @@ fn matches_ast_command_pattern(cmd: &str, forbidden_tokens: &[String]) -> bool {
     };
     let exp_head_base = exe_base_lower(exp_head);
 
-    expand_all_command_segments(cmd).iter().any(|words| {
+    segments.iter().any(|words| {
         let Some(actual_head) = words.first() else {
             return false;
         };
@@ -1086,8 +1135,15 @@ fn matches_ast_command_pattern(cmd: &str, forbidden_tokens: &[String]) -> bool {
         for req_tok in expected.iter().skip(1) {
             let mut found = false;
             while let Some(w) = words.get(cursor) {
+                let prev_is_msg_flag = cursor > 1
+                    && words
+                        .get(cursor - 1)
+                        .is_some_and(|p| is_message_value_flag(&exp_head_base, &p.text));
                 cursor += 1;
-                if !w.quoted && w.text.to_ascii_lowercase() == *req_tok {
+                if prev_is_msg_flag {
+                    continue;
+                }
+                if w.text.to_ascii_lowercase() == *req_tok {
                     found = true;
                     break;
                 }
@@ -1113,6 +1169,50 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
             cur.push(ch);
             cur.push(nx);
             i += 2;
+            continue;
+        }
+        // ANSI-C `$'...'` quoting: handle `\'` and `\\` without inverting single-quote state.
+        if !in_single && !in_double && ch == '$' && chars.get(i + 1) == Some(&'\'') {
+            cur.push('$');
+            cur.push('\'');
+            i += 2;
+            while let Some(&ac) = chars.get(i) {
+                if ac == '\\'
+                    && let Some(&anx) = chars.get(i + 1)
+                {
+                    cur.push(ac);
+                    cur.push(anx);
+                    i += 2;
+                    continue;
+                }
+                cur.push(ac);
+                i += 1;
+                if ac == '\'' {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Unquoted `#` starts a shell comment until end of line; apostrophes inside comments must not hide later lines.
+        if !in_single
+            && !in_double
+            && ch == '#'
+            && (i == 0
+                || chars
+                    .get(i - 1)
+                    .is_some_and(|p| p.is_whitespace() || matches!(*p, ';' | '&' | '|' | '(')))
+        {
+            if cur.trim().is_empty() {
+                cur.clear();
+            } else {
+                segments.push(std::mem::take(&mut cur));
+            }
+            while let Some(&cc) = chars.get(i) {
+                i += 1;
+                if cc == '\n' {
+                    break;
+                }
+            }
             continue;
         }
         if ch == '\'' && !in_double {
@@ -1249,7 +1349,36 @@ fn normalize_tool_token(raw: &str) -> String {
         .unwrap_or(s)
 }
 
+/// Single shared shell tool list used across `vestige-hook` and `vestige-mcp`.
+pub fn is_shell_tool_name(raw: &str) -> bool {
+    matches!(
+        normalize_tool_token(raw).as_str(),
+        "bash"
+            | "shell"
+            | "shell_command"
+            | "local_shell"
+            | "exec"
+            | "exec_command"
+            | "execute"
+            | "execute_command"
+            | "execute_bash"
+            | "container.exec"
+            | "run_shell_command"
+            | "run_command"
+            | "run_commands"
+            | "send_command_input"
+            | "terminal"
+            | "run_terminal_cmd"
+            | "powershell"
+            | "pwsh"
+            | "monitor"
+    )
+}
+
 fn canonical_tool_family(raw: &str) -> &'static str {
+    if is_shell_tool_name(raw) {
+        return "shell";
+    }
     match normalize_tool_token(raw).as_str() {
         "grep" | "grep_search" | "ripgrep" | "search" | "search_files" | "find_in_files" => "grep",
         "glob" | "find_by_name" | "list_dir" | "list_files" | "list_resources" => "glob",
@@ -1271,9 +1400,6 @@ fn canonical_tool_family(raw: &str) -> &'static str {
         | "apply_diff" => "edit",
         "write" | "write_file" | "writefile" | "write_to_file" | "create" | "create_file"
         | "notebookedit" | "notebook_edit" => "write",
-        "bash" | "shell" | "local_shell" | "run_command" | "run_shell_command"
-        | "run_terminal_cmd" | "execute" | "execute_command" | "exec" | "exec_command"
-        | "terminal" | "powershell" | "send_command_input" | "container.exec" => "shell",
         "causal_walk" | "prove" => "causal_walk",
         "session" | "session_start" => "session",
         "recall" | "smart_recall" => "recall",
@@ -1381,7 +1507,11 @@ fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
     if verbs.is_empty() {
         return None;
     }
-    for words in expand_all_command_segments(cmd) {
+    let expanded = expand_all_command_segments(cmd);
+    if expanded.truncated {
+        return verbs.first().cloned();
+    }
+    for words in expanded.segments {
         let Some(head_word) = words.first() else {
             continue;
         };
@@ -1402,7 +1532,7 @@ fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
             let tail_matches = v_words.iter().skip(1).enumerate().all(|(offset, &target)| {
                 words
                     .get(offset + 1)
-                    .is_some_and(|w| !w.quoted && exe_base_lower(&w.text) == target)
+                    .is_some_and(|w| exe_base_lower(&w.text) == target)
             });
             if tail_matches {
                 return Some(verb.clone());
@@ -1416,6 +1546,11 @@ fn extract_shell_wrapper_bodies(unwrapped: &[QuotedWord], raw_seg: &str) -> Vec<
     let mut bodies = Vec::new();
     if let Some(head) = unwrapped.first() {
         let base = exe_base_lower(&head.text);
+        let is_shell_var = head.text.starts_with('$')
+            && matches!(
+                head.text.trim().to_ascii_lowercase().as_str(),
+                "$shell" | "${shell}" | "$comspec" | "${comspec}" | "$0"
+            );
         if base == "eval" && unwrapped.len() >= 2 {
             let joined = unwrapped
                 .iter()
@@ -1426,15 +1561,17 @@ fn extract_shell_wrapper_bodies(unwrapped: &[QuotedWord], raw_seg: &str) -> Vec<
             if !joined.trim().is_empty() {
                 bodies.push(joined);
             }
-        } else if matches!(
-            base.as_str(),
-            "sh" | "bash" | "zsh" | "dash" | "pwsh" | "powershell" | "cmd"
-        ) {
+        } else if is_shell_var
+            || matches!(
+                base.as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "pwsh" | "powershell" | "cmd"
+            )
+        {
             for (idx, w) in unwrapped.iter().enumerate().skip(1) {
                 let low = w.text.to_ascii_lowercase();
                 if matches!(
                     low.as_str(),
-                    "-c" | "-lc" | "-ic" | "-xc" | "-command" | "/c" | "/k" | "/r"
+                    "-c" | "-lc" | "-ic" | "-xc" | "-ec" | "-command" | "/c" | "/k" | "/r"
                 ) {
                     if let Some(script) = unwrapped.get(idx + 1)
                         && !script.text.trim().is_empty()

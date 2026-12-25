@@ -44,24 +44,7 @@ pub(super) struct Failure {
 }
 
 pub(super) fn is_shell(tool: &str) -> bool {
-    let leaf = tool.rsplit("__").next().unwrap_or(tool);
-    matches!(
-        leaf.to_ascii_lowercase().as_str(),
-        "bash"
-            | "powershell"
-            | "shell"
-            | "local_shell"
-            | "exec"
-            | "exec_command"
-            | "execute"
-            | "execute_command"
-            | "run_shell_command"
-            | "run_command"
-            | "run_terminal_cmd"
-            | "terminal"
-            | "send_command_input"
-            | "container.exec"
-    )
+    vestige_hook::rules::is_shell_tool_name(tool)
 }
 
 fn segment(command: &str) -> Vec<String> {
