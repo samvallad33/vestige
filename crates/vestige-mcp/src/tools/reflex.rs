@@ -1026,6 +1026,10 @@ impl Input {
                 a,
                 &["interrupt", "is_interrupt", "interrupted"],
                 &["interrupt", "is_interrupt", "interrupted"],
+            ) || is_true(
+                &raw_tool_response,
+                &["interrupt", "is_interrupt", "interrupted"],
+                &["interrupt", "is_interrupt", "interrupted"],
             ),
             file: if file.is_empty() {
                 field(

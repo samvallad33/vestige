@@ -1392,10 +1392,30 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
     let mcp_has_error = response_has_mcp_error(&inp.tool_response);
     let resp_exit = explicit_exit_zero_or_unknown(&inp.tool_response);
     let no_error_exit = inp.exit_code.is_none_or(|c| c == 0) && resp_exit != Some(false);
-    let shell_exit_zero = !mcp_has_error
-        && !inp.background
+    let resp_bg = inp
+        .tool_response
+        .get("backgroundTaskId")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        || inp.tool_response.get("background") == Some(&Value::Bool(true))
+        || inp.tool_response.get("run_in_background") == Some(&Value::Bool(true));
+    let is_bg = inp.background || resp_bg;
+    let host_low = inp.host.trim().to_ascii_lowercase();
+    let is_claude_code = matches!(host_low.as_str(), "claude" | "claude-code" | "claude_code");
+    let claude_bash_implicit_ok = is_claude_code
+        && inp.event == "PostToolUse"
+        && inp.error.trim().is_empty()
+        && inp.error_raw.trim().is_empty()
+        && !inp.interrupt
+        && !is_bg
+        && !mcp_has_error
         && no_error_exit
-        && (inp.exit_code == Some(0) || resp_exit == Some(true));
+        && inp.exit_code.is_none()
+        && resp_exit.is_none();
+    let shell_exit_zero = !mcp_has_error
+        && !is_bg
+        && !inp.interrupt
+        && no_error_exit
+        && (inp.exit_code == Some(0) || resp_exit == Some(true) || claude_bash_implicit_ok);
     let is_passing_shell_verify = pairing::is_shell(&inp.tool) && shell_exit_zero;
     if is_prove(inp) {
         s.ledger
@@ -1420,7 +1440,7 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
             s.ledger.reset_spiral_state();
         }
     }
-    if pairing::is_shell(&inp.tool) && !mcp_has_error && !inp.background && no_error_exit {
+    if pairing::is_shell(&inp.tool) && !mcp_has_error && !is_bg && !inp.interrupt && no_error_exit {
         if shell_exit_zero {
             s.ledger.last_shell_exit_code = 0;
             if is_test_execution_command(&inp.command) {
@@ -4297,24 +4317,30 @@ fn extract_shell_write_candidates(
                 }
             }
         }
-        // Match any literal token or quoted path referencing an active Decision-Why file.
+        // Match any literal whole-path token referencing an active Decision-Why file (never substring).
         for pf in protected_files {
-            let pf_base = pf.rsplit('/').next().unwrap_or(pf);
+            let pf_norm_raw = pf.trim_start_matches("./").replace('\\', "/");
             let norm_pf = normalize_repo_path(pf, cwd);
-            let mentions_pf = cmd.contains(pf.as_str())
-                || (!pf_base.is_empty()
-                    && cmd
-                        .split(|c: char| {
-                            c.is_whitespace()
-                                || matches!(
-                                    c,
-                                    '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '>' | '<' | ','
-                                )
-                        })
-                        .any(|tok| {
-                            let t = tok.trim_start_matches("./").replace('\\', "/");
-                            t == *pf || t == norm_pf || t == pf_base
-                        }));
+            let suffix = format!("/{pf_norm_raw}");
+            let mentions_pf = cmd
+                .split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '>' | '<' | ',' | '='
+                        )
+                })
+                .any(|tok| {
+                    let t = tok.trim_start_matches("./").replace('\\', "/");
+                    if t.is_empty() {
+                        return false;
+                    }
+                    let t_norm = normalize_repo_path(&t, cwd);
+                    t == pf_norm_raw
+                        || (!norm_pf.is_empty()
+                            && (t == norm_pf || (!t_norm.is_empty() && t_norm == norm_pf)))
+                        || (!pf_norm_raw.is_empty() && t.ends_with(&suffix))
+                });
             if mentions_pf && !targets.iter().any(|x| x == pf) {
                 targets.push(pf.clone());
             }
@@ -4475,12 +4501,12 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
             return;
         }
     };
+    let mut live_ids: HashSet<String> = HashSet::new();
     let mut records: Vec<(String, String, String, Vec<String>, String, i64)> = Vec::new();
     for node in all_nodes {
-        if !retired.contains(&node.id)
-            && node.suppression_count == 0
-            && node.is_currently_valid()
-            && !vestige_hook::rules::compile_memory_to_rules(
+        if !retired.contains(&node.id) && node.suppression_count == 0 && node.is_currently_valid() {
+            live_ids.insert(node.id.clone());
+            if !vestige_hook::rules::compile_memory_to_rules(
                 &node.id,
                 &node.content,
                 &node.node_type,
@@ -4489,19 +4515,20 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
                 node.created_at.timestamp_millis(),
             )
             .is_empty()
-        {
-            records.push((
-                node.id,
-                node.content,
-                node.node_type,
-                node.tags,
-                "user".to_string(),
-                node.created_at.timestamp_millis(),
-            ));
+            {
+                records.push((
+                    node.id,
+                    node.content,
+                    node.node_type,
+                    node.tags,
+                    "user".to_string(),
+                    node.created_at.timestamp_millis(),
+                ));
+            }
         }
     }
     if (!records.is_empty() || snap_exists)
-        && let Err(err) = vestige_hook::rules::bootstrap_snapshot(
+        && let Err(err) = vestige_hook::rules::bootstrap_snapshot_preserving_live(
             data_dir,
             records.iter().map(|(id, content, nt, tags, scope, ts)| {
                 (
@@ -4513,6 +4540,7 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
                     *ts,
                 )
             }),
+            Some(&live_ids),
         )
     {
         tracing::error!(error = %err, dir = %data_dir.display(), "rulesBootstrapError: failed to bootstrap compiled rules snapshot");

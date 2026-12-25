@@ -74,7 +74,7 @@ pub fn schema() -> Value {
                 },
                 "description": "Batch save of up to 20 memories (each validated individually)."
             },
-            "node_type": { "type": "string", "enum": ["fact", "pattern", "decision", "note", "preference", "rule", "lesson", "correction", "event", "intention"], "default": "note", "description": "Kind of knowledge record (use 'rule' for RULE: directives)." },
+            "node_type": { "type": "string", "default": "note", "description": "Kind of knowledge record (e.g. fact, pattern, decision, note, preference, rule, lesson, correction, event, intention; use 'rule' for RULE: directives)." },
             "tags": { "type": "array", "items": { "type": "string" }, "description": "Exact tag handles for retrieval (e.g. ['pinned', 'auth'])." },
             "repo_path": { "type": "string", "description": "Git repository path to anchor codebase memory." },
             "files": { "type": "array", "items": { "type": "string" }, "description": "Source file anchors (e.g. ['src/auth.rs#verify_token'])." },

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.2.4] - 2026-12-25
+
+### Fail-Closed Hardening, Zero Passive Warnings & Complete Nervous System Wiring
+- **Step A, Effect snapshot safety (`crates/vestige-mcp/src/tools/reflex/enforce.rs`):** Key snapshots by absolute path, scope lessons to the current repo, keep disk state intact when no pre-call snapshot exists while recording an open debt, and confirm backup copy on disk before any revert.
+- **Step B, Unified rule enforcement (`crates/vestige-hook/src/rules`, `crates/vestige-core/src/codebase/decision_why.rs`):** Unified `is_authority_tag()`, accepted markdown and backticked prose `RULE:` forms, refused non-compiling or unsupported-unit rules loudly, labelled prose-only authority rules and decisions `[inline context, not enforced]`, applied phrase rules to repo-relative code/shell-written files, resolved subfolder `forbid-path` roots, added `forbid:X` tag compilation, preserved corrupt rule snapshots while rebuilding from all live memories, and prevented agents from locking out core tools or `remember`/`recall`/`causal_walk`.
+- **Step C, Infinite Stop persistence & RSB recovery (`enforce.rs`, `vestige-hook`, `native_init_proxy.rs`):** Removed Stop block caps so open debts block every time until cleared or waived by the owner in a real terminal (`vestige waive <id>`), persisted debts across restarts/compaction, added `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=0` in `vestige init`, traced failures backward via RSB, tightened rerun matching, added `pending_post` replay spooling, and raised IPC limits.
+- **Step D, Full inline rule delivery:** Injected authoritative owner/pinned/rule invariants in full (up to 9,000 chars) at `SessionStart`, `UserPromptSubmit`, and `SubagentStart` ahead of memory pointers, excluded unrelated commit receipts, persisted signed offline rules context for dead-server fallback, and wired Codex capsule installation.
+- **Step E, Live-server owner ingest & commit receipts (`attach.rs`, `server.rs`, `commit_receipt.rs`, `cli.rs`):** Added narrow `.serve.owner_ingest` and `.serve.commit_receipt` channels so `vestige ingest` and git post-commit receipts succeed while the server is running without enabling `--control-plane`, protected tokens under `OP-005`, and passed `Stdio::null()` on git subprocesses inside `vestige-mcp`.
+- **Step F, Dynamic instructions & copy-pasteable block messages:** Built MCP instructions from exposed tools, documented exact `RULE:` syntax and handle-only `recall`, preserved `remember` schema descriptions through compaction, printed ready-to-send `remember` and `causal_walk` calls on blocks, displayed full `MEM-RULE` text and exact `OP-REJECTED-ALT` reasons, and switched `format_stop_stderr` from `precedent` to `recall`.
+- **Step G, Timeouts, auto-start recovery & off switches:** Clamped hook watchdog default and max to `12,000ms`, shared an `8,000ms` budget across `UserPromptSubmit` RPCs, added `vestige-mcp --daemon` and locked detached auto-start retry with recovery commands in both reason and `systemMessage`, surfaced `ENFORCEMENT_OFF_MSG` when `--no-enforce` or `--mode shadow` is active, added `plugins/vestige/hooks/hooks.json` covering all 9 Claude Code hook events with `onFailure: "block"` on `PreToolUse`, enforced Claude Code `>= 2.1.295` in `vestige init`, and formatted every Stop block with block number, numbered open debts, clearing calls, and `Take the next step now.`
+- **Note on v7.2.4:** `v7.2.3` remains an immutable public tag. See `docs/KNOWN_LIMITS.md` for Claude Code's 8-consecutive-block host limit, non-Stop hosts, and script edits outside watched files.
+
 ## [7.2.1] - 2026-12-09
 
 ### Forensic Security Hardening, Crash Recovery & 4-Gate Parity

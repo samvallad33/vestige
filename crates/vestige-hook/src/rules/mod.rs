@@ -24,12 +24,12 @@ pub use compiler::{
 };
 pub use store::{
     OfflineRuleContextItem, RULES_SCHEMA_VERSION, RuleStoreError, bootstrap_snapshot,
-    discover_registered_store_dirs, extract_shell_copy_payloads, load_merged_snapshot,
-    load_offline_rules_context, load_snapshot, offline_rule_matches_cwd, platform_default_data_dir,
-    preserve_corrupt_snapshot_copy, remove_memory_rules, render_authoritative_rules_block,
-    rules_context_path, rules_snapshot_path, save_snapshot_atomic, try_load_last_good_snapshot,
-    try_load_merged_snapshot, try_load_snapshot, upsert_memory_rules,
-    write_offline_rules_context_with_key,
+    bootstrap_snapshot_preserving_live, discover_registered_store_dirs,
+    extract_shell_copy_payloads, load_merged_snapshot, load_offline_rules_context, load_snapshot,
+    offline_rule_matches_cwd, platform_default_data_dir, preserve_corrupt_snapshot_copy,
+    remove_memory_rules, render_authoritative_rules_block, rules_context_path, rules_snapshot_path,
+    save_snapshot_atomic, try_load_last_good_snapshot, try_load_merged_snapshot, try_load_snapshot,
+    upsert_memory_rules, write_offline_rules_context_with_key,
 };
 
 pub fn is_authority_tag(tag: &str) -> bool {

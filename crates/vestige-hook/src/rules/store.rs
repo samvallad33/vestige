@@ -509,22 +509,49 @@ pub fn bootstrap_snapshot<'a, I>(data_dir: &Path, memories: I) -> Result<Compile
 where
     I: IntoIterator<Item = (&'a str, &'a str, &'a str, &'a [String], &'a str, i64)>,
 {
+    bootstrap_snapshot_preserving_live(data_dir, memories, None)
+}
+
+/// Rebuild `compiled_rules.json` from live memories while optionally carrying forward
+/// rules from a valid prior snapshot whose `source_memory_id` is still present in `live_ids`.
+/// Prevents schema-version bumps from silently wiping valid legacy heuristic rules.
+pub fn bootstrap_snapshot_preserving_live<'a, I>(
+    data_dir: &Path,
+    memories: I,
+    live_ids: Option<&HashSet<String>>,
+) -> Result<CompiledRuleSet, String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str, &'a str, &'a [String], &'a str, i64)>,
+{
     let _lock = acquire_rules_lock(data_dir)?;
-    let mut snap = match try_load_snapshot(data_dir) {
-        Ok(Some(s)) => s,
-        Ok(None) => CompiledRuleSet::default(),
-        Err(RuleStoreError::SchemaMismatch { .. }) => CompiledRuleSet::default(),
+    let (mut snap, prior_rules) = match try_load_snapshot(data_dir) {
+        Ok(Some(s)) => {
+            let prev = s.rules.clone();
+            (s, prev)
+        }
+        Ok(None) => (CompiledRuleSet::default(), Vec::new()),
+        Err(RuleStoreError::SchemaMismatch { .. }) => (CompiledRuleSet::default(), Vec::new()),
         Err(_) => {
             let _ = preserve_corrupt_snapshot_copy(data_dir);
-            CompiledRuleSet::default()
+            (CompiledRuleSet::default(), Vec::new())
         }
     };
     let mut seen_ids = HashSet::new();
-    snap.rules = memories
+    let mut rebuilt: Vec<CompiledRule> = memories
         .into_iter()
         .flat_map(|(id, c, nt, tags, sc, ts)| compile_memory_to_rules(id, c, nt, tags, sc, ts))
         .filter(|r| seen_ids.insert(r.rule_id.clone()))
         .collect();
+    if let Some(live) = live_ids {
+        for old_rule in prior_rules {
+            if live.contains(&old_rule.source_memory_id)
+                && seen_ids.insert(old_rule.rule_id.clone())
+            {
+                rebuilt.push(old_rule);
+            }
+        }
+    }
+    snap.rules = rebuilt;
     save_snapshot_atomic_locked(data_dir, &mut snap)?;
     Ok(snap)
 }
