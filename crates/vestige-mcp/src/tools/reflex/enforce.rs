@@ -154,25 +154,24 @@ pub(super) struct TurnLedger {
     pub last_shell_exit_code: i32,
     #[serde(default)]
     pub last_test_stdout: String,
+    #[serde(default)]
+    pub agent_stop_blocks: HashMap<String, u32>,
     #[serde(skip)]
     pub effect_snapshots: HashMap<String, FileEffectSnapshot>,
 }
 
 impl TurnLedger {
     pub(super) fn begin_turn(&mut self) {
+        // Carry unpaid debts (`edited`, `saved`, `unpaired`, `unreceipted`, `commits`,
+        // `receipt_gaps`) across new prompts so a second prompt cannot silently erase them.
         self.pending.clear();
         self.stop_blocks = 0;
-        self.unreceipted.clear();
-        self.unpaired.clear();
-        self.edited.clear();
-        self.saved.clear();
+        self.agent_stop_blocks.clear();
         self.researched.clear();
         self.research_saved = false;
         self.head_before_turn.clear();
         self.turn_started_ms = chrono::Utc::now().timestamp_millis();
         self.gates.clear();
-        self.commits.clear();
-        self.receipt_gaps.clear();
         self.last_prompt.clear();
         self.tool_calls_this_turn = 0;
         self.reset_spiral_state();
@@ -253,6 +252,7 @@ pub(super) struct HostDecision {
     pub stop_reason: Option<String>,
     pub exit_code: Option<i32>,
     pub overdue_item: Option<Value>,
+    pub system_message: Option<String>,
     pub ledger: Value,
 }
 
@@ -341,6 +341,9 @@ fn write_top_level(v: &mut serde_json::Map<String, Value>, event: &str, d: &Host
         {
             v.insert("stopReason".into(), json!(reason));
         }
+    }
+    if let Some(msg) = &d.system_message {
+        v.insert("systemMessage".into(), json!(msg));
     }
     if event == "WorktreeRemove"
         && let Some(code) = d.exit_code
@@ -1294,20 +1297,53 @@ fn count_executed_tests_from_output(stdout: &str, stderr: &str) -> usize {
 }
 
 fn is_build_or_test_verification_cmd(cmd: &str) -> bool {
-    let low = cmd.to_ascii_lowercase();
-    is_test_execution_command(cmd)
-        || [
-            "cargo check",
-            "cargo clippy",
-            "cargo build",
-            "npm run build",
-            "pnpm build",
-            "go test",
-            "go build",
-            "tsc",
-        ]
-        .iter()
-        .any(|p| low.contains(p))
+    let trimmed = cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.contains([';', '|', '&', '\n', '\r', '`'])
+        || trimmed.contains("$(")
+    {
+        return false;
+    }
+    let toks: Vec<String> = trimmed
+        .split_whitespace()
+        .skip_while(|t| {
+            t.contains('=') && !t.starts_with('-') && !t.contains('/') && !t.contains('\\')
+        })
+        .map(|t| {
+            let clean = t.trim_matches(['"', '\'']);
+            let leaf = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+            leaf.strip_suffix(".exe")
+                .unwrap_or(leaf)
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let Some(head) = toks.first().map(String::as_str) else {
+        return false;
+    };
+    let sub = toks.get(1).map(String::as_str).unwrap_or("");
+    let sub2 = toks.get(2).map(String::as_str).unwrap_or("");
+    match head {
+        "cargo" => {
+            let eff = if sub.starts_with('+') { sub2 } else { sub };
+            matches!(eff, "test" | "nextest" | "check" | "clippy" | "build")
+        }
+        "pytest" | "vitest" | "jest" | "mocha" | "tsc" => true,
+        "go" => matches!(sub, "test" | "build" | "vet"),
+        "python" | "python3" | "py" => sub == "-m" && matches!(sub2, "pytest" | "unittest"),
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            matches!(sub, "test" | "build")
+                || (sub == "run" && matches!(sub2, "test" | "build" | "check" | "lint"))
+        }
+        _ => false,
+    }
+}
+
+fn explicit_exit_zero_or_unknown(resp: &Value) -> Option<bool> {
+    let raw = resp
+        .get("exit_code")
+        .or_else(|| resp.get("exitCode"))
+        .and_then(Value::as_i64);
+    raw.map(|c| c == 0)
 }
 
 fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
@@ -1323,9 +1359,11 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         .unpaired
         .retain(|u| u.agent != agent || live.contains(&u.sig));
     let mcp_has_error = response_has_mcp_error(&inp.tool_response);
-    let is_passing_test_or_build = pairing::is_shell(&inp.tool)
-        && !mcp_has_error
-        && is_build_or_test_verification_cmd(&inp.command);
+    let exit_ok = !mcp_has_error
+        && !inp.background
+        && explicit_exit_zero_or_unknown(&inp.tool_response) != Some(false);
+    let is_passing_test_or_build =
+        pairing::is_shell(&inp.tool) && exit_ok && is_build_or_test_verification_cmd(&inp.command);
     if is_prove(inp) || is_passing_test_or_build {
         s.ledger.unpaired.retain(|u| u.agent != agent);
         s.open_failures.retain(|o| o.agent != agent);
@@ -1393,6 +1431,12 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
             sha.clone_from(&facts.sha);
             s.ledger.commits.retain(|c| c.sha != facts.sha);
             s.ledger.commits.push(facts.clone());
+        }
+        if is_git_commit(&inp.command)
+            && !sha.trim().is_empty()
+            && !sha.eq_ignore_ascii_case(&s.ledger.head_before_turn)
+        {
+            push_unique(&mut s.ledger.unreceipted, &sha);
         }
         s.ledger.head_before_turn = sha;
     }
@@ -1736,11 +1780,32 @@ fn stop_decision(
     d: &mut HostDecision,
 ) {
     let reasons = debts(g, inp, storage, probes);
-    let blocks = g.session(&inp.session).ledger.stop_blocks;
+    let agent_key = if inp.agent.is_empty() {
+        "__main__".to_string()
+    } else {
+        inp.agent.clone()
+    };
+    let blocks = g
+        .session(&inp.session)
+        .ledger
+        .agent_stop_blocks
+        .get(&agent_key)
+        .copied()
+        .unwrap_or(0);
     let (reason, next, overdue) = apply_valve(blocks, &reasons);
-    g.session(&inp.session).ledger.stop_blocks = next;
+    {
+        let s = g.session(&inp.session);
+        s.ledger.agent_stop_blocks.insert(agent_key, next);
+        if inp.agent.is_empty() {
+            s.ledger.stop_blocks = next;
+        }
+    }
     if overdue {
         d.overdue_item = Some(overdue_item(inp, &reasons, next));
+        let summary = trim_chars(&reasons.join(" "), 500);
+        d.system_message = Some(format!(
+            "Vestige bounded Stop escape triggered after {next} blocks with unpaid debts (recorded as OVERDUE in Strata): {summary}"
+        ));
     }
     d.block_reason = reason;
 }
@@ -1952,7 +2017,15 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     }
     if !inp.no_enforce && !is_vestige_tool_name(&inp.tool) {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
-        let snap = load_effective_rules_snapshot(storage.data_dir());
+        let snap = match try_load_effective_rules_snapshot(storage.data_dir()) {
+            Ok(s) => s,
+            Err(err) => {
+                d.deny_pre_tool(format!(
+                    "Vestige Active Rule Gate [OP-RULES-CORRUPT]: failed to load compiled rules ({err}); failing closed."
+                ));
+                return;
+            }
+        };
         if !snap.rules.is_empty() {
             let engine = vestige_hook::rules::RuleEngine::new(&snap);
             let write_text = is_real_file_edit
@@ -3430,8 +3503,107 @@ fn extract_shell_write_candidates(
     (targets, hidden_var)
 }
 
+pub fn sync_offline_lessons_snapshot(storage: &Storage) {
+    let data_dir = storage.data_dir();
+    let rules_dir = data_dir.join("rules");
+    if std::fs::create_dir_all(&rules_dir).is_err() {
+        return;
+    }
+    let key_path = rules_dir.join("offline.key");
+    let key_bytes: [u8; 32] = match std::fs::read(&key_path) {
+        Ok(b) if b.len() == 32 => {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&b);
+            arr
+        }
+        _ => {
+            let mut arr = [0u8; 32];
+            if getrandom::fill(&mut arr).is_err() {
+                return;
+            }
+            if std::fs::write(&key_path, arr).is_err() {
+                return;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+            }
+            arr
+        }
+    };
+    let Ok(retired) = storage.superseded_node_ids() else {
+        return;
+    };
+    let mut lessons = Vec::new();
+    for id in storage.resolve_handle("has:decision-why").ids {
+        if retired.contains(&id) {
+            continue;
+        }
+        let Ok(Some(node)) = storage.get_node(&id) else {
+            continue;
+        };
+        if node.suppression_count > 0 || !node.is_currently_valid() {
+            continue;
+        }
+        let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
+        else {
+            continue;
+        };
+        let rejected: Vec<Value> = dw
+            .rejected_tokens()
+            .into_iter()
+            .map(|(tok, why)| json!({ "token": tok, "why": why }))
+            .collect();
+        if rejected.is_empty() {
+            continue;
+        }
+        for tag in &node.tags {
+            if let Some(rel) = tag.strip_prefix("file:") {
+                let clean = rel.trim().trim_start_matches("./").replace('\\', "/");
+                if !clean.is_empty() {
+                    lessons.push(json!({
+                        "id": node.id,
+                        "file": clean,
+                        "invariant": dw.invariant,
+                        "rejected": rejected,
+                    }));
+                }
+            }
+        }
+    }
+    let lessons_val = Value::Array(lessons);
+    let Ok(canonical_lessons) = serde_json::to_vec(&lessons_val) else {
+        return;
+    };
+    let mac_hex = blake3::keyed_hash(&key_bytes, &canonical_lessons)
+        .to_hex()
+        .to_string();
+    let envelope = json!({
+        "version": 1u32,
+        "mac_hex": mac_hex,
+        "lessons": lessons_val,
+    });
+    if let Ok(encoded) = serde_json::to_vec_pretty(&envelope) {
+        let tmp = rules_dir.join(format!("offline_lessons.json.tmp.{}", std::process::id()));
+        let dest = rules_dir.join("offline_lessons.json");
+        if std::fs::write(&tmp, &encoded).is_ok() {
+            if std::fs::rename(&tmp, &dest).is_err() {
+                let _ = std::fs::remove_file(&dest);
+                let _ = std::fs::rename(&tmp, &dest);
+            }
+        }
+    }
+}
+
 pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
-    const BOOTSTRAP_TAGS: &[&str] = &["owner-directive", "standing-rule", "hard-constraint"];
+    const BOOTSTRAP_TAGS: &[&str] = &[
+        "owner-directive",
+        "standing-rule",
+        "hard-constraint",
+        "pinned",
+    ];
+    sync_offline_lessons_snapshot(storage);
     let data_dir = storage.data_dir();
     if vestige_hook::rules::rules_snapshot_path(data_dir).exists() {
         match vestige_hook::rules::try_load_snapshot(data_dir) {
@@ -3440,8 +3612,7 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
             }
             Ok(_) => {}
             Err(err) => {
-                tracing::error!(error = %err, dir = %data_dir.display(), "compiled_rules.json failed validation during bootstrap; refusing silent overwrite");
-                return;
+                tracing::error!(error = %err, dir = %data_dir.display(), "compiled_rules.json corrupt during bootstrap; rebuilding from Strata");
             }
         }
     }
@@ -3469,7 +3640,17 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
             match storage.get_node(&id) {
                 Ok(Some(node))
                     if node.suppression_count == 0
-                        && node.tags.iter().any(|t| t == "owner-directive") =>
+                        && node.is_currently_valid()
+                        && (node.node_type.eq_ignore_ascii_case("rule")
+                            || node.tags.iter().any(|t| {
+                                matches!(
+                                    t.as_str(),
+                                    "owner-directive"
+                                        | "standing-rule"
+                                        | "hard-constraint"
+                                        | "pinned"
+                                )
+                            })) =>
                 {
                     records.push((
                         node.id,
@@ -3488,24 +3669,28 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
             }
         }
     }
-    if let Err(err) = vestige_hook::rules::bootstrap_snapshot(
-        data_dir,
-        records.iter().map(|(id, content, nt, tags, scope, ts)| {
-            (
-                id.as_str(),
-                content.as_str(),
-                nt.as_str(),
-                tags.as_slice(),
-                scope.as_str(),
-                *ts,
-            )
-        }),
-    ) {
+    if !records.is_empty()
+        && let Err(err) = vestige_hook::rules::bootstrap_snapshot(
+            data_dir,
+            records.iter().map(|(id, content, nt, tags, scope, ts)| {
+                (
+                    id.as_str(),
+                    content.as_str(),
+                    nt.as_str(),
+                    tags.as_slice(),
+                    scope.as_str(),
+                    *ts,
+                )
+            }),
+        )
+    {
         tracing::error!(error = %err, dir = %data_dir.display(), "rulesBootstrapError: failed to bootstrap compiled rules snapshot");
     }
 }
 
-fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::CompiledRuleSet {
+fn try_load_effective_rules_snapshot(
+    primary_dir: &Path,
+) -> Result<vestige_hook::rules::CompiledRuleSet, vestige_hook::rules::RuleStoreError> {
     let mut extra_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(raw) = std::env::var("VESTIGE_EXTRA_DATA_DIRS") {
         let sep = if cfg!(windows) { ';' } else { ':' };
@@ -3516,7 +3701,11 @@ fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::Com
             }
         }
     }
-    vestige_hook::rules::load_merged_snapshot(primary_dir, &extra_dirs)
+    vestige_hook::rules::try_load_merged_snapshot(primary_dir, &extra_dirs)
+}
+
+fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::CompiledRuleSet {
+    try_load_effective_rules_snapshot(primary_dir).unwrap_or_default()
 }
 
 fn debts(
@@ -3528,13 +3717,21 @@ fn debts(
     let mut reasons = Vec::new();
     if !inp.no_enforce && !inp.last_assistant_message.trim().is_empty() {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
-        let snap = load_effective_rules_snapshot(storage.data_dir());
-        if !snap.rules.is_empty() {
-            let engine = vestige_hook::rules::RuleEngine::new(&snap);
-            for v in engine.evaluate_stop_message(&inp.last_assistant_message) {
+        match try_load_effective_rules_snapshot(storage.data_dir()) {
+            Ok(snap) => {
+                if !snap.rules.is_empty() {
+                    let engine = vestige_hook::rules::RuleEngine::new(&snap);
+                    for v in engine.evaluate_stop_message(&inp.last_assistant_message) {
+                        reasons.push(format!(
+                            "Turn blocked [MEM-RULE {}]: {} (matched: `{}`). Rewrite before stopping.",
+                            v.source_memory_id, v.summary, v.matched_snippet
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
                 reasons.push(format!(
-                    "Turn blocked [MEM-RULE {}]: {} (matched: `{}`). Rewrite before stopping.",
-                    v.source_memory_id, v.summary, v.matched_snippet
+                    "Turn blocked [OP-RULES-CORRUPT]: failed to load compiled rules ({err})."
                 ));
             }
         }

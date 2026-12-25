@@ -34,7 +34,9 @@ pub mod shell_ast;
 mod stale;
 mod witness;
 
-pub use enforce::{coach_replay_jsonl, ensure_compiled_rules_bootstrapped};
+pub use enforce::{
+    coach_replay_jsonl, ensure_compiled_rules_bootstrapped, sync_offline_lessons_snapshot,
+};
 pub use stale::record as record_retirement;
 pub(crate) use witness::{actor_for, config_for, session_tag};
 
@@ -1524,8 +1526,8 @@ fn load_or_default_reject_tamper<T: serde::de::DeserializeOwned + Default>(
 ) -> Result<T, String> {
     match load_enveloped_state::<T>(path) {
         Ok(Some(v)) => Ok(v),
-        Err(e) if e.contains("STATE_ENVELOPE_TAMPERED") => Err(e),
-        Ok(None) | Err(_) => Ok(T::default()),
+        Ok(None) => Ok(T::default()),
+        Err(e) => Err(format!("STATE_CORRUPT: {e}")),
     }
 }
 

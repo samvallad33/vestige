@@ -100,14 +100,32 @@ pub(super) fn mask(line: &str) -> String {
                 "<path>".to_string()
             } else if w.len() >= 7 && w.chars().all(|c| c.is_ascii_hexdigit()) {
                 "<hex>".to_string()
-            } else {
+            } else if is_volatile_number(w) {
                 w.chars()
                     .map(|c| if c.is_ascii_digit() { '#' } else { c })
                     .collect()
+            } else {
+                w.to_string()
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Numbers that differ between two runs of one failure: timestamps, epoch
+/// values, long ids and durations. Ports, status codes and error numbers are
+/// what tell two failures apart, so they stay. Keeping a number can only cost a
+/// match; masking it can hand back another failure's fix.
+fn is_volatile_number(word: &str) -> bool {
+    if word.chars().filter(char::is_ascii_digit).count() >= 6 {
+        return true;
+    }
+    let bare = word.trim_end_matches([',', '.', ')', ']', ';', ':']);
+    ["ms", "s"].iter().any(|unit| {
+        bare.strip_suffix(unit).is_some_and(|number| {
+            !number.is_empty() && number.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+    })
 }
 
 pub(super) fn parse_exit_code_line(line: &str) -> Option<i64> {
