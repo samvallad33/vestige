@@ -1,4 +1,6 @@
 # vestige-mcp-server
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-samvallad33-vestige-7aa63619/badge.svg)](https://www.tensorblock.co/mcp/servers/github-samvallad33-vestige-7aa63619)
+
 
 **The Causal Proof Engine. The operating system for AI agents.**
 
