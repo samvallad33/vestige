@@ -4891,12 +4891,8 @@ fn run_ingest(
         "--ago-days and --created-at are mutually exclusive"
     );
 
-    let storage = open_storage()?;
-    if is_strata(&storage) && (ago_days.is_some() || created_at_ts.is_some()) {
-        anyhow::bail!(
-            "unavailable_in_4_0: ingest --ago-days/--created-at is not available on Strata in Vestige 4.0: the Strata store does not expose a creation-time rewrite yet, so the memory would keep the time it was written. Nothing was written; drop the flag to ingest with the current time."
-        );
-    }
+    let dir = cli_data_dir()?;
+    vestige_mcp::v3_launch::upgrade_or_refuse(&dir.join("vestige.db"))?;
     let mut args = json!({
         "content": content,
         "node_type": node_type,
@@ -4912,35 +4908,58 @@ fn run_ingest(
         }
     }
 
-    let cognitive = Arc::new(tokio::sync::Mutex::new(
-        vestige_mcp::cognitive::CognitiveEngine::new(),
-    ));
-    let value = tokio::runtime::Runtime::new()?
-        .block_on(
-            vestige_mcp::tools::remember_unified::execute_with_authority(
-                &storage,
-                &cognitive,
-                Some(args),
-                true,
-            ),
-        )
-        .map_err(|err| anyhow::anyhow!(err))?;
+    let value = if let Some(lock) = take_cli_lock_arc(&dir)? {
+        let storage = vestige_mcp::strata_memory::open_with_serve_lock(&dir, lock)?;
+        if is_strata(&storage) && (ago_days.is_some() || created_at_ts.is_some()) {
+            anyhow::bail!(
+                "unavailable_in_4_0: ingest --ago-days/--created-at is not available on Strata in Vestige 4.0: the Strata store does not expose a creation-time rewrite yet, so the memory would keep the time it was written. Nothing was written; drop the flag to ingest with the current time."
+            );
+        }
+        let cognitive = Arc::new(tokio::sync::Mutex::new(
+            vestige_mcp::cognitive::CognitiveEngine::new(),
+        ));
+        let v = tokio::runtime::Runtime::new()?
+            .block_on(
+                vestige_mcp::tools::remember_unified::execute_with_authority(
+                    &storage,
+                    &cognitive,
+                    Some(args),
+                    true,
+                ),
+            )
+            .map_err(|err| anyhow::anyhow!(err))?;
 
-    if !is_strata(&storage)
-        && let Some(id) = value.get("nodeId").and_then(Value::as_str)
-    {
-        if let Some(days) = ago_days {
-            let when = chrono::Duration::try_days(days)
-                .and_then(|delta| Utc::now().checked_sub_signed(delta))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("--ago-days value {days} is out of the supported range")
-                })?;
-            storage.set_created_at(id, when)?;
+        if !is_strata(&storage)
+            && let Some(id) = v.get("nodeId").and_then(Value::as_str)
+        {
+            if let Some(days) = ago_days {
+                let when = chrono::Duration::try_days(days)
+                    .and_then(|delta| Utc::now().checked_sub_signed(delta))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("--ago-days value {days} is out of the supported range")
+                    })?;
+                storage.set_created_at(id, when)?;
+            }
+            if let Some(when) = created_at_ts {
+                storage.set_created_at(id, when)?;
+            }
         }
-        if let Some(when) = created_at_ts {
-            storage.set_created_at(id, when)?;
+        v
+    } else if vestige_mcp::attach::probe_owner_blocking(&dir).is_some() {
+        if ago_days.is_some() || created_at_ts.is_some() {
+            anyhow::bail!(
+                "unavailable_in_4_0: ingest --ago-days/--created-at is not available on Strata in Vestige 4.0: the Strata store does not expose a creation-time rewrite yet, so the memory would keep the time it was written. Nothing was written; drop the flag to ingest with the current time."
+            );
         }
-    }
+        vestige_mcp::attach::call_owner_ingest_blocking(&dir, args).map_err(|err| {
+            anyhow::anyhow!(
+                "live server owner-ingest failed for {}: {err}",
+                dir.display()
+            )
+        })?
+    } else {
+        return Err(served_elsewhere(&dir));
+    };
 
     let decision = jstr(&value, "decision", "create");
     let node_id = value

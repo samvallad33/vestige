@@ -1584,11 +1584,7 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
             .take(16)
         {
             if let Some(node) = storage.get_node(id).ok().flatten()
-                && !node.tags.iter().any(|t| {
-                    t == crate::commit_receipt::AUTO_TAG
-                        || t == crate::commit_receipt::RECEIPT_TAG
-                        || t == "operator-stop"
-                })
+                && !node.tags.iter().any(|t| t == "operator-stop")
             {
                 texts.push(node.content);
             }

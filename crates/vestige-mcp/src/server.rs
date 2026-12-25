@@ -939,6 +939,8 @@ fn build_tool(
 pub enum SessionAuthority {
     Agent,
     HookScoped,
+    OwnerIngest,
+    CommitReceipt,
     ControlPlane,
 }
 
@@ -1032,6 +1034,16 @@ impl McpServer {
         self
     }
 
+    pub fn with_owner_ingest_authority(mut self) -> Self {
+        self.authority = SessionAuthority::OwnerIngest;
+        self
+    }
+
+    pub fn with_commit_receipt_authority(mut self) -> Self {
+        self.authority = SessionAuthority::CommitReceipt;
+        self
+    }
+
     pub fn with_control_plane_authority(mut self) -> Self {
         self.authority = SessionAuthority::ControlPlane;
         self
@@ -1045,9 +1057,20 @@ impl McpServer {
         self.authority == SessionAuthority::HookScoped
     }
 
+    pub fn is_owner_ingest(&self) -> bool {
+        self.authority == SessionAuthority::OwnerIngest
+    }
+
+    pub fn is_commit_receipt(&self) -> bool {
+        self.authority == SessionAuthority::CommitReceipt
+    }
+
     pub fn tool_surface(&self) -> ToolSurface {
         match self.authority {
-            SessionAuthority::Agent | SessionAuthority::HookScoped => ToolSurface::Agent3Tool,
+            SessionAuthority::Agent
+            | SessionAuthority::HookScoped
+            | SessionAuthority::OwnerIngest
+            | SessionAuthority::CommitReceipt => ToolSurface::Agent3Tool,
             SessionAuthority::ControlPlane => ToolSurface::ControlPlane,
         }
     }
@@ -1415,24 +1438,44 @@ impl McpServer {
             tools::compact::unfold_arguments(&request.name, arguments);
         }
 
-        let agent_request_allowed =
-            matches!(request.name.as_str(), "recall" | "causal_walk" | "remember")
-                || (self.is_hook_scoped() && is_hook_scoped_request(&request));
-        if !self.is_control_plane() && !agent_request_allowed {
-            audit_legacy_call(self.storage.as_ref(), &request.name).await;
-            return call_tool_error(format!(
-                "TOOL_NOT_EXPOSED_TO_AGENT: tool '{}' is disabled on the agent MCP surface. Vestige exposes strictly 3 tools to agents: 'recall' (read), 'causal_walk' (walk/fence/prove), and 'remember' (write, supersede via supersedes=[...], or close via closes=[...]).",
-                request.name
-            ));
+        let narrow_remember_only = self.is_owner_ingest() || self.is_commit_receipt();
+        if narrow_remember_only {
+            let action = request
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("action"))
+                .and_then(Value::as_str);
+            if request.name != "remember" || !matches!(action, None | Some("save")) {
+                audit_legacy_call(self.storage.as_ref(), &request.name).await;
+                return call_tool_error(format!(
+                    "TOOL_NOT_EXPOSED_TO_AGENT: tool '{}' (action {:?}) is disabled on this single-purpose remember channel.",
+                    request.name,
+                    action.unwrap_or("save")
+                ));
+            }
+        } else {
+            let agent_request_allowed =
+                matches!(request.name.as_str(), "recall" | "causal_walk" | "remember")
+                    || (self.is_hook_scoped() && is_hook_scoped_request(&request));
+            if !self.is_control_plane() && !agent_request_allowed {
+                audit_legacy_call(self.storage.as_ref(), &request.name).await;
+                return call_tool_error(format!(
+                    "TOOL_NOT_EXPOSED_TO_AGENT: tool '{}' is disabled on the agent MCP surface. Vestige exposes strictly 3 tools to agents: 'recall' (read), 'causal_walk' (walk/fence/prove), and 'remember' (write, supersede via supersedes=[...], or close via closes=[...]).",
+                    request.name
+                ));
+            }
         }
 
         let operation =
             unified_operation(&request).map_err(|e| JsonRpcError::invalid_params(&e))?;
-        let agent_operation_allowed = matches!(
-            operation.name.as_str(),
-            "recall" | "causal_walk" | "remember"
-        ) || (self.is_hook_scoped()
-            && is_hook_scoped_operation(&operation));
+        let agent_operation_allowed = if narrow_remember_only {
+            operation.name == "remember"
+        } else {
+            matches!(
+                operation.name.as_str(),
+                "recall" | "causal_walk" | "remember"
+            ) || (self.is_hook_scoped() && is_hook_scoped_operation(&operation))
+        };
         if !self.is_control_plane() && !agent_operation_allowed {
             audit_legacy_call(self.storage.as_ref(), &request.name).await;
             return call_tool_error(format!(
@@ -1939,12 +1982,20 @@ impl McpServer {
                 tools::session_unified::memory_prs(&self.storage, request.arguments.as_ref().unwrap_or(&Value::Null))
             }
             "session" => tools::session_unified::execute(&self.storage, &self.cognitive, request.arguments).await,
+            "remember" if self.is_commit_receipt() => {
+                tools::remember_unified::execute_commit_receipt(
+                    &self.storage,
+                    &self.cognitive,
+                    request.arguments,
+                )
+                .await
+            }
             "remember" => {
                 tools::remember_unified::execute_with_authority(
                     &self.storage,
                     &self.cognitive,
                     request.arguments,
-                    self.is_control_plane(),
+                    self.is_control_plane() || self.is_owner_ingest(),
                 )
                 .await
             }

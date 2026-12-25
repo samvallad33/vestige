@@ -4014,6 +4014,8 @@ fn is_protected_kernel_path_with_context(
             "strata.key",
             "passport.key",
             ".serve.control",
+            ".serve.owner_ingest",
+            ".serve.commit_receipt",
             ".serve.endpoint",
             ".serve.hook",
             ".serve.dashboard",
@@ -4051,6 +4053,44 @@ fn is_protected_kernel_path_with_context(
 
 fn is_protected_kernel_path(path: &str) -> bool {
     is_protected_kernel_path_with_context(path, false, None)
+}
+
+fn is_protected_attach_token_path(path: &str) -> bool {
+    let p =
+        strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
+    let leaf = p.rsplit('/').next().unwrap_or(&p);
+    matches!(
+        leaf,
+        ".serve.owner_ingest"
+            | ".serve.commit_receipt"
+            | ".serve.control"
+            | ".serve.hook"
+            | ".serve.dashboard"
+            | ".serve.endpoint"
+            | ".serve.sock"
+    )
+}
+
+fn check_protected_attach_token_shell(segs: &[ParsedSeg]) -> Option<String> {
+    const TOKENS: &[&str] = &[
+        ".serve.owner_ingest",
+        ".serve.commit_receipt",
+        ".serve.control",
+        ".serve.hook",
+        ".serve.dashboard",
+        ".serve.sock",
+    ];
+    for seg in segs {
+        let lower = seg.raw.to_ascii_lowercase();
+        for tok in TOKENS {
+            if lower.contains(tok) {
+                return Some(format!(
+                    "Agent shell access to Vestige internal attach/auth token `{tok}` is blocked (OP-005)."
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn looks_like_protected_glob(raw_tok: &str, cwd: Option<&str>, data_dir: Option<&Path>) -> bool {
@@ -4137,11 +4177,10 @@ fn check_vestige_cli_tamper(segs: &[ParsedSeg]) -> Option<String> {
                     .into(),
             );
         }
-        if sub == "ingest" {
-            return Some(
-                "Agent invocation of `vestige ingest` is blocked (OP-005): direct store ingestion bypasses guarded MCP memory gates."
-                    .into(),
-            );
+        if sub == "ingest" || sub == "import" {
+            return Some(format!(
+                "Agent invocation of `vestige {sub}` is blocked (OP-005): direct store ingestion bypasses guarded MCP memory gates."
+            ));
         }
         if sub == "lease" && rest.iter().any(|a| a.eq_ignore_ascii_case("clear")) {
             return Some(
@@ -6139,6 +6178,15 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
     if is_read {
         for fp in &candidate_paths {
             let resolved_fp = lexical_normalize_path(fp, req.cwd.as_deref());
+            if is_protected_attach_token_path(&resolved_fp) {
+                return deny_verdict(
+                    started,
+                    "OP-005",
+                    format!(
+                        "Protected Vestige attach/auth token file cannot be read or inspected by an agent: {fp}"
+                    ),
+                );
+            }
             if is_sensitive_secret_path(&resolved_fp) {
                 return deny_verdict(
                     started,
@@ -6530,6 +6578,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             ("OP-002", check_sed_exec_flag(&segs)),
             ("OP-004", check_git_hygiene(&segs)),
             ("OP-005", check_vestige_cli_tamper(&segs)),
+            ("OP-005", check_protected_attach_token_shell(&segs)),
             ("OP-CLOUD-INFRA", check_cloud_infra_destruction(&segs)),
             ("OP-TEST-INTEGRITY", check_test_exit_masking(&segs)),
             ("OP-SUPPLY-CHAIN", check_supply_chain_shell(&segs)),

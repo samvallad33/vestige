@@ -4,7 +4,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use vestige_core::Storage;
@@ -1838,6 +1838,120 @@ fn is_hex_sha_prefix(s: &str) -> bool {
     s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+pub async fn execute_commit_receipt(
+    storage: &Arc<Storage>,
+    cognitive: &Arc<Mutex<CognitiveEngine>>,
+    args: Option<Value>,
+) -> Result<Value, String> {
+    let raw = args.unwrap_or_else(|| json!({}));
+    let Some(obj) = raw.as_object() else {
+        return Err("COMMIT_RECEIPT_CHANNEL_REJECTED: arguments must be a JSON object".into());
+    };
+    if let Some(act) = obj.get("action").and_then(Value::as_str)
+        && act != "save"
+    {
+        return Err(format!(
+            "COMMIT_RECEIPT_CHANNEL_REJECTED: invalid action '{act}'; only commit receipt saves are allowed"
+        ));
+    }
+    if obj.get("items").is_some_and(|v| !v.is_null()) {
+        return Err("COMMIT_RECEIPT_CHANNEL_REJECTED: batch items are not permitted".into());
+    }
+    let has_nonempty = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    };
+    if has_nonempty("supersedes") || has_nonempty("closes") {
+        return Err(
+            "COMMIT_RECEIPT_CHANNEL_REJECTED: commit receipt channel cannot supersede or close memories"
+                .into(),
+        );
+    }
+    if let Some(links) = obj.get("links").and_then(Value::as_array) {
+        for link in links {
+            let kind = link
+                .get("kind")
+                .or_else(|| link.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(kind.as_str(), "supersedes" | "closes") {
+                return Err(
+                    "COMMIT_RECEIPT_CHANNEL_REJECTED: superseding or closing links are not permitted"
+                        .into(),
+                );
+            }
+        }
+    }
+    if effective_node_type(&raw) != "event" {
+        return Err("COMMIT_RECEIPT_CHANNEL_REJECTED: node_type must be 'event'".into());
+    }
+    let source = obj.get("source").and_then(Value::as_str).unwrap_or("");
+    if !source.starts_with("vestige hook post-commit") {
+        return Err(
+            "COMMIT_RECEIPT_CHANNEL_REJECTED: source must be 'vestige hook post-commit <sha>'"
+                .into(),
+        );
+    }
+    if obj.get("attributes").is_some_and(|v| !v.is_null())
+        || obj.get("entities").is_some_and(|v| !v.is_null())
+    {
+        return Err(
+            "COMMIT_RECEIPT_CHANNEL_REJECTED: attributes/entities are not permitted on commit receipts"
+                .into(),
+        );
+    }
+    let Some(tags_arr) = obj.get("tags").and_then(Value::as_array) else {
+        return Err("COMMIT_RECEIPT_CHANNEL_REJECTED: commit receipt tags are required".into());
+    };
+    let mut has_receipt_tag = false;
+    for tag_val in tags_arr {
+        let Some(tag) = tag_val.as_str() else {
+            return Err("COMMIT_RECEIPT_CHANNEL_REJECTED: tags must be strings".into());
+        };
+        let lower = tag.trim().to_ascii_lowercase();
+        if lower == crate::commit_receipt::RECEIPT_TAG || lower == crate::commit_receipt::AUTO_TAG {
+            has_receipt_tag = true;
+            continue;
+        }
+        if vestige_hook::rules::is_authority_tag(&lower)
+            || matches!(
+                lower.as_str(),
+                "writing-style"
+                    | "auto-reflex-directive"
+                    | "verified"
+                    | "verified-lesson"
+                    | "operator-stop"
+                    | "operator-waiver"
+                    | "actor:human-owner"
+            )
+            || lower.starts_with("forbid:")
+            || lower.starts_with("waive:")
+        {
+            return Err(format!(
+                "COMMIT_RECEIPT_CHANNEL_REJECTED: forbidden tag '{tag}' on commit receipt"
+            ));
+        }
+    }
+    if !has_receipt_tag {
+        return Err(
+            "COMMIT_RECEIPT_CHANNEL_REJECTED: must carry 'commit-receipt' or 'commit-receipt-auto'"
+                .into(),
+        );
+    }
+    let parsed: RememberArgs = serde_json::from_value(raw.clone())
+        .map_err(|e| format!("COMMIT_RECEIPT_CHANNEL_REJECTED: invalid arguments: {e}"))?;
+    if !is_machine_receipt(&raw, &parsed, true) {
+        return Err(
+            "COMMIT_RECEIPT_CHANNEL_REJECTED: payload failed git commit verification against repo_path"
+                .into(),
+        );
+    }
+    execute_with_authority(storage, cognitive, Some(raw), true).await
+}
+
 fn is_machine_receipt(raw: &Value, parsed: &RememberArgs, is_control_plane: bool) -> bool {
     if !is_control_plane || raw.get("items").is_some() || effective_node_type(raw) != "event" {
         return false;
@@ -1875,6 +1989,7 @@ fn is_machine_receipt(raw: &Value, parsed: &RememberArgs, is_control_plane: bool
             "--quiet",
             &format!("{sha}^{{commit}}"),
         ])
+        .stdin(Stdio::null())
         .output()
         .is_ok_and(|out| out.status.success());
     if !verified_commit {
@@ -1883,6 +1998,7 @@ fn is_machine_receipt(raw: &Value, parsed: &RememberArgs, is_control_plane: bool
     let content_str = raw.get("content").and_then(Value::as_str).unwrap_or("");
     ProcessCommand::new("git")
         .args(["-C", repo_dir, "show", "-s", "--format=%s", sha])
+        .stdin(Stdio::null())
         .output()
         .ok()
         .and_then(|out| {

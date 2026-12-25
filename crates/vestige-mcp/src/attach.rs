@@ -31,6 +31,8 @@ pub const ENDPOINT_FILE: &str = ".serve.endpoint";
 pub const CONTROL_FILE: &str = ".serve.control";
 pub const HOOK_TOKEN_FILE: &str = ".serve.hook";
 pub const DASHBOARD_TOKEN_FILE: &str = ".serve.dashboard";
+pub const OWNER_INGEST_TOKEN_FILE: &str = ".serve.owner_ingest";
+pub const COMMIT_RECEIPT_TOKEN_FILE: &str = ".serve.commit_receipt";
 pub const SOCKET_FILE: &str = ".serve.sock";
 /// Distinct role-scoped socket filenames and leader lock under `run/`.
 pub const AGENT_SOCKET_FILE: &str = "agent.sock";
@@ -556,6 +558,20 @@ pub fn read_hook_token(data_dir: &Path) -> Option<String> {
         .filter(|s| s.len() >= 32)
 }
 
+pub fn read_owner_ingest_token(data_dir: &Path) -> Option<String> {
+    fs::read_to_string(data_dir.join(OWNER_INGEST_TOKEN_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 32)
+}
+
+pub fn read_commit_receipt_token(data_dir: &Path) -> Option<String> {
+    fs::read_to_string(data_dir.join(COMMIT_RECEIPT_TOKEN_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 32)
+}
+
 /// Remove the endpoint file while it still names `endpoint`, and this
 /// owner's socket. The caller holds the lock, so no other owner can have
 /// published in between.
@@ -564,6 +580,8 @@ fn retire_endpoint(data_dir: &Path, endpoint: &Endpoint, retire_control: bool) {
         let _ = fs::remove_file(data_dir.join(ENDPOINT_FILE));
         let _ = fs::remove_file(data_dir.join(HOOK_TOKEN_FILE));
         let _ = fs::remove_file(data_dir.join(DASHBOARD_TOKEN_FILE));
+        let _ = fs::remove_file(data_dir.join(OWNER_INGEST_TOKEN_FILE));
+        let _ = fs::remove_file(data_dir.join(COMMIT_RECEIPT_TOKEN_FILE));
         if retire_control {
             let _ = fs::remove_file(data_dir.join(CONTROL_FILE));
         }
@@ -720,15 +738,24 @@ impl AttachPoint {
         publish_role_token(data_dir, HOOK_TOKEN_FILE, &hook_token)?;
         let dash_token = new_token()?;
         publish_role_token(data_dir, DASHBOARD_TOKEN_FILE, &dash_token)?;
+        let owner_ingest_token = new_token()?;
+        publish_role_token(data_dir, OWNER_INGEST_TOKEN_FILE, &owner_ingest_token)?;
+        let commit_receipt_token = new_token()?;
+        publish_role_token(data_dir, COMMIT_RECEIPT_TOKEN_FILE, &commit_receipt_token)?;
         publish_endpoint(data_dir, &endpoint)?;
         let gate = Arc::new(Gate::default());
         let allow_control = role == EndpointRole::Admin;
+        let tokens = Arc::new(RoleTokens {
+            endpoint: Arc::from(endpoint.token.as_str()),
+            hook: Arc::from(hook_token.as_str()),
+            dashboard: Arc::from(dash_token.as_str()),
+            owner_ingest: Arc::from(owner_ingest_token.as_str()),
+            commit_receipt: Arc::from(commit_receipt_token.as_str()),
+            control: control_token,
+        });
         let accept = tokio::spawn(accept_loop(
             listener,
-            Arc::from(endpoint.token.as_str()),
-            Arc::from(hook_token.as_str()),
-            Arc::from(dash_token.as_str()),
-            control_token,
+            tokens,
             Arc::clone(&gate),
             Arc::new(Services {
                 make_server: Box::new(make_server),
@@ -780,12 +807,18 @@ impl Drop for AttachPoint {
 
 type PendingHandshakes = Arc<Mutex<VecDeque<(u64, Arc<Notify>)>>>;
 
+struct RoleTokens {
+    endpoint: Arc<str>,
+    hook: Arc<str>,
+    dashboard: Arc<str>,
+    owner_ingest: Arc<str>,
+    commit_receipt: Arc<str>,
+    control: Option<Arc<str>>,
+}
+
 async fn accept_loop(
     mut listener: Listener,
-    token: Arc<str>,
-    hook_token: Arc<str>,
-    dashboard_token: Arc<str>,
-    control_token: Option<Arc<str>>,
+    tokens: Arc<RoleTokens>,
     gate: Arc<Gate>,
     services: Arc<Services>,
     allow_control: bool,
@@ -815,15 +848,12 @@ async fn accept_loop(
             queue.push_back((id, Arc::clone(&evict)));
         }
         let pending = Arc::clone(&pending);
-        let token = Arc::clone(&token);
-        let hook_token = Arc::clone(&hook_token);
-        let dashboard_token = Arc::clone(&dashboard_token);
-        let control_token = control_token.clone();
+        let tokens = Arc::clone(&tokens);
         let gate = Arc::clone(&gate);
         let services = Arc::clone(&services);
         tokio::spawn(async move {
             let admitted = tokio::select! {
-                admitted = admit(read, write, &token, &hook_token, &dashboard_token, control_token.as_deref(), &gate) => admitted,
+                admitted = admit(read, write, &tokens, &gate) => admitted,
                 () = evict.notified() => None,
             };
             pending
@@ -874,6 +904,36 @@ async fn accept_loop(
                         debug!("hook-scoped attached session ended with an I/O error: {err}");
                     }
                 }
+                Request::OwnerIngest => {
+                    let welcome = format!(
+                        "{WELCOME} {pid} proto=2 ver={}\n",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    if writer.write_all(welcome.as_bytes()).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    let srv = (services.make_server)().with_owner_ingest_authority();
+                    if let Err(err) = run_io(srv, None, reader, writer).await {
+                        debug!("owner-ingest attached session ended with an I/O error: {err}");
+                    }
+                }
+                Request::CommitReceipt => {
+                    let welcome = format!(
+                        "{WELCOME} {pid} proto=2 ver={}\n",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    if writer.write_all(welcome.as_bytes()).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    let srv = (services.make_server)().with_commit_receipt_authority();
+                    if let Err(err) = run_io(srv, None, reader, writer).await {
+                        debug!("commit-receipt attached session ended with an I/O error: {err}");
+                    }
+                }
                 Request::Dashboard { port } => {
                     let started = match &services.dashboard {
                         Some(start) => start(port).await,
@@ -902,6 +962,8 @@ async fn accept_loop(
 enum Request {
     Session { control_plane: bool },
     HookScoped,
+    OwnerIngest,
+    CommitReceipt,
     Dashboard { port: u16 },
 }
 
@@ -915,10 +977,7 @@ struct Admitted {
 async fn admit(
     read: ReadHalf,
     writer: WriteHalf,
-    token: &str,
-    hook_token: &str,
-    dashboard_token: &str,
-    control_token: Option<&str>,
+    tokens: &RoleTokens,
     gate: &Arc<Gate>,
 ) -> Option<Admitted> {
     let mut reader = BufReader::new(read);
@@ -929,7 +988,7 @@ async fn admit(
         .unwrap_or("")
         .split(' ');
     let presented = words.next().unwrap_or("");
-    if !bool::from(presented.as_bytes().ct_eq(token.as_bytes())) {
+    if !bool::from(presented.as_bytes().ct_eq(tokens.endpoint.as_bytes())) {
         debug!("attach refused: wrong or missing token");
         return None;
     }
@@ -938,14 +997,36 @@ async fn admit(
             control_plane: false,
         },
         (Some("hook"), Some(presented_hook), None) => {
-            if !bool::from(presented_hook.as_bytes().ct_eq(hook_token.as_bytes())) {
+            if !bool::from(presented_hook.as_bytes().ct_eq(tokens.hook.as_bytes())) {
                 debug!("attach refused: invalid hook-scoped token");
                 return None;
             }
             Request::HookScoped
         }
+        (Some("owner_ingest"), Some(presented_owner), None) => {
+            if !bool::from(
+                presented_owner
+                    .as_bytes()
+                    .ct_eq(tokens.owner_ingest.as_bytes()),
+            ) {
+                debug!("attach refused: invalid owner-ingest token");
+                return None;
+            }
+            Request::OwnerIngest
+        }
+        (Some("commit_receipt"), Some(presented_commit), None) => {
+            if !bool::from(
+                presented_commit
+                    .as_bytes()
+                    .ct_eq(tokens.commit_receipt.as_bytes()),
+            ) {
+                debug!("attach refused: invalid commit-receipt token");
+                return None;
+            }
+            Request::CommitReceipt
+        }
         (Some("control"), Some(presented_ctrl), None) => {
-            let Some(expected) = control_token else {
+            let Some(expected) = tokens.control.as_deref() else {
                 debug!("attach refused: control-plane disabled on this endpoint");
                 return None;
             };
@@ -958,7 +1039,7 @@ async fn admit(
             }
         }
         (Some("dashboard"), Some(port), Some(presented_dash)) => {
-            if !bool::from(presented_dash.as_bytes().ct_eq(dashboard_token.as_bytes())) {
+            if !bool::from(presented_dash.as_bytes().ct_eq(tokens.dashboard.as_bytes())) {
                 debug!("attach refused: invalid dashboard token");
                 return None;
             }
@@ -1032,6 +1113,16 @@ pub async fn attach(data_dir: &Path) -> Option<Attachment> {
 pub async fn attach_hook_scoped(data_dir: &Path) -> Option<Attachment> {
     let hook = read_hook_token(data_dir)?;
     attach_with_request(data_dir, &format!(" hook {hook}")).await
+}
+
+pub async fn attach_owner_ingest(data_dir: &Path) -> Option<Attachment> {
+    let owner = read_owner_ingest_token(data_dir)?;
+    attach_with_request(data_dir, &format!(" owner_ingest {owner}")).await
+}
+
+pub async fn attach_commit_receipt(data_dir: &Path) -> Option<Attachment> {
+    let commit = read_commit_receipt_token(data_dir)?;
+    attach_with_request(data_dir, &format!(" commit_receipt {commit}")).await
 }
 
 pub async fn attach_control(data_dir: &Path) -> Option<Attachment> {
@@ -1588,6 +1679,70 @@ pub fn call_tool_blocking(data_dir: &Path, name: &str, arguments: Value) -> io::
     })
     .join()
     .map_err(|_| io::Error::other("call_tool thread panicked"))?
+}
+
+async fn call_narrow_remember(
+    attachment: Option<Attachment>,
+    data_dir: &Path,
+    channel: &str,
+    arguments: Value,
+) -> io::Result<Value> {
+    let Some(attachment) = attachment else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            format!(
+                "no Vestige server accepted a {channel} attach for {} (missing or unreadable role token)",
+                data_dir.display()
+            ),
+        ));
+    };
+    tokio::time::timeout(CALL_TIMEOUT, call_over(attachment, "remember", arguments))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "remember ({channel}) did not answer within {}s",
+                    CALL_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+}
+
+pub async fn call_owner_ingest(data_dir: &Path, arguments: Value) -> io::Result<Value> {
+    let attachment = attach_owner_ingest(data_dir).await;
+    call_narrow_remember(attachment, data_dir, "owner_ingest", arguments).await
+}
+
+pub fn call_owner_ingest_blocking(data_dir: &Path, arguments: Value) -> io::Result<Value> {
+    let dir = data_dir.to_path_buf();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(io::Error::other)?
+            .block_on(call_owner_ingest(&dir, arguments))
+    })
+    .join()
+    .map_err(|_| io::Error::other("call_owner_ingest thread panicked"))?
+}
+
+pub async fn call_commit_receipt(data_dir: &Path, arguments: Value) -> io::Result<Value> {
+    let attachment = attach_commit_receipt(data_dir).await;
+    call_narrow_remember(attachment, data_dir, "commit_receipt", arguments).await
+}
+
+pub fn call_commit_receipt_blocking(data_dir: &Path, arguments: Value) -> io::Result<Value> {
+    let dir = data_dir.to_path_buf();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(io::Error::other)?
+            .block_on(call_commit_receipt(&dir, arguments))
+    })
+    .join()
+    .map_err(|_| io::Error::other("call_commit_receipt thread panicked"))?
 }
 
 async fn call_over(attachment: Attachment, name: &str, arguments: Value) -> io::Result<Value> {

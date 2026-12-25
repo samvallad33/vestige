@@ -479,7 +479,7 @@ impl ReceiptStore {
     pub fn remember(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
         match self {
             ReceiptStore::Owner(dir) => {
-                crate::attach::call_tool_blocking(dir, "remember", args).map_err(|e| e.to_string())
+                crate::attach::call_commit_receipt_blocking(dir, args).map_err(|e| e.to_string())
             }
             ReceiptStore::Local(storage) => {
                 let rt = tokio::runtime::Builder::new_current_thread()
