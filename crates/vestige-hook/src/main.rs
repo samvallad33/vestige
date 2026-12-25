@@ -8326,7 +8326,28 @@ fn format_compact_memory_pointers(
 
 fn render_offline_rules_fallback(data_dir: &Path, cwd: &str) -> (Option<String>, Option<String>) {
     match vestige_hook::rules::load_offline_rules_context(data_dir) {
-        Ok(items) => {
+        Ok(mut items) => {
+            if items.is_empty()
+                && !vestige_hook::rules::rules_context_path(data_dir).exists()
+                && let Ok(Some(snap)) = vestige_hook::rules::try_load_snapshot(data_dir)
+            {
+                items = snap
+                    .rules
+                    .into_iter()
+                    .map(|r| vestige_hook::rules::OfflineRuleContextItem {
+                        id: r.source_memory_id,
+                        node_type: "rule".to_string(),
+                        content: r.summary,
+                        enforced: true,
+                        tags: if r.explicit_owner {
+                            vec!["owner-directive".to_string()]
+                        } else {
+                            Vec::new()
+                        },
+                        repo_roots: Vec::new(),
+                    })
+                    .collect();
+            }
             let cwd_opt = (!cwd.trim().is_empty()).then_some(cwd);
             let filtered: Vec<_> = items
                 .into_iter()
@@ -9529,11 +9550,12 @@ fn run_dispatch_cmd(args: &[String]) {
                 sys_msgs.push(ENFORCEMENT_OFF_MSG.to_string());
             }
             let combined = ctx_parts.join("\n\n");
+            let ctx_out = format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined);
+            if ctx_out.is_none() && !daemon_answered && !combined.trim().is_empty() {
+                sys_msgs.push(combined);
+            }
             let sys_combined = (!sys_msgs.is_empty()).then(|| sys_msgs.join(" "));
-            let out_val = attach_system_message(
-                format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined),
-                sys_combined.as_deref(),
-            );
+            let out_val = attach_system_message(ctx_out, sys_combined.as_deref());
             if let Some(out) = out_val {
                 println!("{out}");
             }
