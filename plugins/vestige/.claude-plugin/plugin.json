@@ -1,6 +1,6 @@
 {
   "name": "vestige",
-  "version": "7.2.2",
+  "version": "7.2.3",
   "description": "Vestige for Claude Code: Strata causal proof engine MCP server, Reflex hooks, and native Rust Operator gate.",
   "author": {
     "name": "Sam Valladares",
