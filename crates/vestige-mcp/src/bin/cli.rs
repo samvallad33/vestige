@@ -3103,10 +3103,11 @@ fn run_universal_import(
     );
 
     if !dry_run {
-        let storage = open_storage()?;
+        // Validate every RULE: line BEFORE writing any imported frame to Strata.
+        let mut prepared_frames = Vec::with_capacity(out.frames.len());
         for frame in &out.frames {
             if frame.quarantined.is_some() {
-                let _ = vestige_mcp::provenance_log::quarantine(storage.as_ref(), &frame.text);
+                prepared_frames.push((frame, Vec::new(), true));
                 continue;
             }
             let mut tags = vec![
@@ -3116,20 +3117,54 @@ fn run_universal_import(
             if let Some(commit) = &frame.commit_anchor {
                 tags.push(format!("commit:{commit}"));
             }
+            if !frame.metadata_json.is_empty()
+                && let Ok(raw_v) = serde_json::from_str::<Value>(&frame.metadata_json)
+                && let Some(raw_tags) = raw_v.get("tags").and_then(Value::as_array)
+            {
+                for t in raw_tags.iter().filter_map(Value::as_str) {
+                    let clean = t.trim().to_string();
+                    if !clean.is_empty() && !tags.contains(&clean) {
+                        tags.push(clean);
+                    }
+                }
+            }
+            vestige_hook::rules::validate_rule_lines_with_authority(&frame.text, &tags)
+                .map_err(|e| anyhow::anyhow!("INVALID_RULE_SYNTAX: {e}"))?;
+            prepared_frames.push((frame, tags, false));
+        }
+
+        let storage = open_storage()?;
+        vestige_mcp::tools::reflex::ensure_compiled_rules_bootstrapped(storage.as_ref());
+        let now_ms = Utc::now().timestamp_millis();
+        for (frame, tags, is_q) in prepared_frames {
+            if is_q {
+                let _ = vestige_mcp::provenance_log::quarantine(storage.as_ref(), &frame.text);
+                continue;
+            }
             let mut env = SourceEnvelope::default();
             env.source_system = Some(out.receipt.connector_slug.clone());
             env.source_id = Some(frame.source_id.clone());
             env.source_project = Some(collection.clone());
             env.content_hash = Some(frame.frame_hash.clone());
             env.synced_at = Some(Utc::now());
-            storage.ingest(IngestInput {
+            let ingested = storage.ingest(IngestInput {
                 content: frame.text.clone(),
                 node_type: "fact".to_string(),
                 source: Some(frame.writer_id.clone()),
-                tags,
+                tags: tags.clone(),
                 source_envelope: Some(env),
                 ..Default::default()
             })?;
+            let _ = vestige_hook::rules::upsert_memory_rules(
+                storage.data_dir(),
+                &ingested.id,
+                &ingested.content,
+                &ingested.node_type,
+                &ingested.tags,
+                "user",
+                now_ms,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
         }
     }
     print_json(&out.receipt)
@@ -4872,6 +4907,31 @@ fn run_ingest(
         format!("Memory created ({})", truncate(&content, 60))
     };
     println!("{}", confirmation.green().bold());
+    if let Some(enf) = value.get("enforcement").and_then(Value::as_str) {
+        if let Some(lbl) = value.get("enforcement_label").and_then(Value::as_str) {
+            kv("Enforcement", &format!("{enf} {lbl}"));
+        } else {
+            kv("Enforcement", enf);
+        }
+    }
+    if let Some(rules) = value.get("enforced_rules").and_then(Value::as_array) {
+        for r in rules {
+            let rid = r.get("rule_id").and_then(Value::as_str).unwrap_or("");
+            let sum = r.get("summary").and_then(Value::as_str).unwrap_or("");
+            let wh = r.get("where").and_then(Value::as_str).unwrap_or("");
+            kv("Enforced Rule", &format!("{rid} [{wh}]: {sum}"));
+        }
+    }
+    if let Some(ctx_only) = value.get("context_only").and_then(Value::as_array) {
+        for c in ctx_only {
+            if let Some(line) = c.as_str() {
+                kv(
+                    "Context Only",
+                    &format!("[inline context, not enforced] {line}"),
+                );
+            }
+        }
+    }
     print_auto_connect(&value);
     Ok(())
 }
@@ -5973,6 +6033,12 @@ fn session_start_output(
     }
     let mut tags = rules_hook::rule_tags(&cwd, repo_tag);
     let rule_tag_count = tags.len();
+    for extra in rules_hook::EXTRA_AUTHORITY_TAGS {
+        if !tags.iter().any(|t| t == extra) {
+            tags.push((*extra).to_string());
+        }
+    }
+    let extra_auth_end = tags.len();
     for extra in [
         vestige_mcp::rulebook::OWNER_TAG,
         vestige_mcp::rulebook::RUN_FAILED_TAG,
@@ -5996,11 +6062,14 @@ fn session_start_output(
                 .map(|n| (n.content.trim().to_string(), n.id.clone()))
         })
         .collect();
-    let rules = rules_hook::render_context(
-        resolved.get(..rule_tag_count).unwrap_or(&resolved),
-        &input.source,
-        limits,
-    );
+    let mut rule_groups: Vec<(String, Vec<rules_hook::RuleNode>)> =
+        resolved.get(..rule_tag_count).unwrap_or(&resolved).to_vec();
+    for (tag, nodes) in resolved.get(rule_tag_count..extra_auth_end).unwrap_or(&[]) {
+        if !nodes.is_empty() {
+            rule_groups.push((tag.clone(), nodes.clone()));
+        }
+    }
+    let rules = rules_hook::render_context(&rule_groups, &input.source, limits);
     let flags = rules_hook::rules_file_flags(&cwd, &failed);
     let context = vestige_mcp::rulebook::inject(&owner, rules.as_deref(), &flags, limits.max_bytes);
     serde_json::to_string(&rules_hook::hook_output(&context)).ok()

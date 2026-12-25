@@ -209,7 +209,10 @@ fn render(store: &strata::store::StrataStore, request: &Request) -> String {
         if record.valid_from_ms > clock || clock >= record.valid_until_ms {
             continue;
         }
-        let is_pinned = record.tags.iter().any(|tag| tag == "pinned");
+        let is_pinned = record
+            .tags
+            .iter()
+            .any(|tag| vestige_hook::rules::is_authority_tag(tag));
         if (is_pinned || (record.node_type == "decision" && keep(&record.id)))
             && codebase_ok(&record.tags, request.codebase.as_deref())
         {

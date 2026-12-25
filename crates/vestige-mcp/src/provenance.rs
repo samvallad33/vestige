@@ -187,7 +187,13 @@ fn check_object_claims(
                     if is_control_plane
                         && (matches!(
                             low.as_str(),
-                            "owner-directive" | "owner" | "owner-rule" | "pinned" | "verified"
+                            "owner-directive"
+                                | "owner"
+                                | "owner-rule"
+                                | "pinned"
+                                | "hard-constraint"
+                                | "standing-rule"
+                                | "verified"
                         ) || low.starts_with("fix-"))
                     {
                         continue;

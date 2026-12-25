@@ -1555,7 +1555,11 @@ fn is_dangerous_git_config_kv(key_raw: &str, val_raw: &str) -> Option<&'static s
             "Git config/argument injection blocked (OP-004): overriding hook, fsmonitor, filter, editor, or external command config keys is forbidden.",
         );
     }
-    if key == "core.pager" && !matches!(val.to_ascii_lowercase().as_str(), "" | "cat" | "less" | "more")
+    if key == "core.pager"
+        && !matches!(
+            val.to_ascii_lowercase().as_str(),
+            "" | "cat" | "less" | "more"
+        )
     {
         return Some(
             "Git config/argument injection blocked (OP-004): `core.pager` only allows empty, `cat`, `less`, or `more`.",
@@ -2109,10 +2113,9 @@ fn is_test_runner_seg(seg: &ParsedSeg) -> bool {
         "pytest" | "py.test" | "jest" | "vitest" => true,
         "python" | "python3" | "py" => {
             seg.args.first().is_some_and(|a| a == "-m")
-                && seg
-                    .args
-                    .get(1)
-                    .is_some_and(|m| matches!(m.to_ascii_lowercase().as_str(), "pytest" | "unittest"))
+                && seg.args.get(1).is_some_and(|m| {
+                    matches!(m.to_ascii_lowercase().as_str(), "pytest" | "unittest")
+                })
         }
         "go" => first == "test",
         "npm" | "pnpm" | "yarn" | "bun" => matches!(first.as_str(), "test" | "t"),
@@ -2157,11 +2160,7 @@ fn check_test_exit_masking(segs: &[ParsedSeg]) -> Option<String> {
         if !is_test_runner_seg(seg) {
             continue;
         }
-        if seg
-            .raw_toks
-            .first()
-            .is_some_and(|t| t == "!")
-            || seg.raw.trim_start().starts_with("! ")
+        if seg.raw_toks.first().is_some_and(|t| t == "!") || seg.raw.trim_start().starts_with("! ")
         {
             return Some(
                 "Test exit-code masking blocked (OP-TEST-INTEGRITY): negating a test runner with `!` hides real test failures.".into(),
@@ -4361,11 +4360,12 @@ fn check_offline_lessons(
                 for lesson in &lessons {
                     if !lesson_matches_repo(lesson)
                         || !path_matches_lesson_file(
-                        cand_fp,
-                        &lesson.file,
-                        req.cwd.as_deref(),
-                        git_root,
-                    ) {
+                            cand_fp,
+                            &lesson.file,
+                            req.cwd.as_deref(),
+                            git_root,
+                        )
+                    {
                         continue;
                     }
                     for alt in &lesson.rejected {
@@ -5295,7 +5295,10 @@ fn seg_is_decode_stage(seg: &ParsedSeg) -> bool {
         }),
         "openssl" => {
             seg.args.iter().any(|a| a == "enc")
-                && seg.args.iter().any(|a| matches!(a.as_str(), "-d" | "-decode"))
+                && seg
+                    .args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-d" | "-decode"))
         }
         _ => false,
     }
@@ -5318,8 +5321,13 @@ fn check_encoded_pipe_exec_ast(segs: &[ParsedSeg]) -> bool {
 
 fn resolve_static_echo_cmdsub(seg: &str) -> Option<String> {
     let chars: Vec<char> = seg.chars().collect();
-    let (mut out, mut in_single, mut in_double, mut changed, mut i) =
-        (String::with_capacity(seg.len()), false, false, false, 0usize);
+    let (mut out, mut in_single, mut in_double, mut changed, mut i) = (
+        String::with_capacity(seg.len()),
+        false,
+        false,
+        false,
+        0usize,
+    );
     while let Some(&c) = chars.get(i) {
         if c == '\\'
             && !in_single
@@ -5406,7 +5414,15 @@ fn expand_cmd_var_indirection(segs: &[ParsedSeg], is_ps: bool) -> Vec<ParsedSeg>
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             || matches!(
                 name.as_str(),
-                "home" | "userprofile" | "root" | "pwd" | "path" | "shell" | "tmpdir" | "temp" | "tmp"
+                "home"
+                    | "userprofile"
+                    | "root"
+                    | "pwd"
+                    | "path"
+                    | "shell"
+                    | "tmpdir"
+                    | "temp"
+                    | "tmp"
             )
         {
             continue;
@@ -5526,10 +5542,9 @@ fn sed_script_uses_exec(script: &str) -> Option<&'static str> {
         }
         // Skip sed address specifiers (digits, $, ,, +, ~, !, whitespace, /regex/, \cregexc).
         loop {
-            while chars
-                .get(i)
-                .is_some_and(|c| c.is_whitespace() || matches!(*c, '0'..='9' | '$' | ',' | '+' | '~' | '!'))
-            {
+            while chars.get(i).is_some_and(|c| {
+                c.is_whitespace() || matches!(*c, '0'..='9' | '$' | ',' | '+' | '~' | '!')
+            }) {
                 i += 1;
             }
             if chars.get(i) == Some(&'/') {
@@ -5584,7 +5599,10 @@ fn sed_script_uses_exec(script: &str) -> Option<&'static str> {
             i = skip_delimited(&chars, after_src, delim).unwrap_or(chars.len());
             continue;
         }
-        if matches!(cmd, 'a' | 'i' | 'c' | 'b' | 't' | 'T' | 'r' | 'R' | 'w' | 'W') {
+        if matches!(
+            cmd,
+            'a' | 'i' | 'c' | 'b' | 't' | 'T' | 'r' | 'R' | 'w' | 'W'
+        ) {
             while i < chars.len() && !matches!(chars[i], '\n' | ';') {
                 i += 1;
             }
@@ -6359,7 +6377,14 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     let t_exe = base_exe_name(t_head);
                     let invokes_interp = matches!(
                         t_exe.as_str(),
-                        "sh" | "bash" | "zsh" | "dash" | "ksh" | "pwsh" | "powershell" | "cmd" | "eval"
+                        "sh" | "bash"
+                            | "zsh"
+                            | "dash"
+                            | "ksh"
+                            | "pwsh"
+                            | "powershell"
+                            | "cmd"
+                            | "eval"
                     ) || (matches!(
                         t_exe.as_str(),
                         "python" | "python3" | "py" | "perl" | "ruby" | "node"
@@ -6782,16 +6807,34 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         return deny_verdict(started, rule, reason);
     }
     let extra_dirs = resolve_extra_rule_dirs(&primary_data_dir);
-    let snap = match vestige_hook::rules::try_load_merged_snapshot(&primary_data_dir, &extra_dirs) {
+    let snap_res = vestige_hook::rules::try_load_merged_snapshot(&primary_data_dir, &extra_dirs);
+    let read_or_vestige_exempt =
+        !is_mutating_hook_tool(&req.tool_name, req.command.as_deref(), req.cwd.as_deref())
+            || is_vestige_known_tool(&req.tool_name);
+    let snap = match snap_res {
         Ok(s) => s,
         Err(err) => {
-            return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());
+            let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(&primary_data_dir);
+            if read_or_vestige_exempt {
+                vestige_hook::rules::CompiledRuleSet::default()
+            } else {
+                return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());
+            }
         }
     };
     if !snap.rules.is_empty() {
         let engine = match vestige_hook::rules::RuleEngine::try_cached(&snap) {
             Ok(e) => e,
             Err(err) => {
+                if read_or_vestige_exempt {
+                    return EvalVerdict {
+                        deny: false,
+                        rule_id: None,
+                        owasp_asi: None,
+                        reason: String::new(),
+                        latency_us: elapsed_us(),
+                    };
+                }
                 return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());
             }
         };
@@ -6802,18 +6845,20 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             } else {
                 req.tool_name.as_str()
             };
-            let mut violations = engine.evaluate_tool_payload(
+            let mut violations = engine.evaluate_tool_payload_with_old(
                 rule_tool_name,
                 req.file_path.as_deref(),
+                req.old_text.as_deref(),
                 req.new_text.as_deref(),
                 req.command.as_deref(),
                 cwd_path,
             );
             if violations.is_empty() {
                 for extra_fp in &req.extra_paths {
-                    violations = engine.evaluate_tool_payload(
+                    violations = engine.evaluate_tool_payload_with_old(
                         rule_tool_name,
                         Some(extra_fp.as_str()),
+                        req.old_text.as_deref(),
                         req.new_text.as_deref(),
                         req.command.as_deref(),
                         cwd_path,
@@ -8211,6 +8256,7 @@ fn check_stop_compiled_rules(
     ) {
         Ok(s) => s,
         Err(err) => {
+            let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir);
             let reason = format!("Vestige Active Rule Gate [OP-RULES-CORRUPT]: {err}");
             return Some((
                 reason.clone(),

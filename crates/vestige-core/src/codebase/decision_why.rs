@@ -824,10 +824,18 @@ impl DecisionWhy {
     pub fn rejected_tokens(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for item in &self.rejected_alternatives {
+            let mut found_for_item = false;
             for tok in extract_backticked_tokens(&item.alternative) {
+                found_for_item = true;
                 if !out.iter().any(|(existing, _)| existing == &tok) {
                     out.push((tok, item.why_rejected.clone()));
                 }
+            }
+            if !found_for_item
+                && let Some(plain_tok) = extract_plain_code_alternative(&item.alternative)
+                && !out.iter().any(|(existing, _)| existing == &plain_tok)
+            {
+                out.push((plain_tok, item.why_rejected.clone()));
             }
         }
         out
@@ -931,4 +939,54 @@ impl DecisionWhy {
         }
         None
     }
+}
+
+fn is_plain_code_like_token(tok: &str) -> bool {
+    let t = tok.trim();
+    if t.chars().count() < 2 {
+        return false;
+    }
+    if t.starts_with("--")
+        || t.contains('_')
+        || t.contains("::")
+        || t.contains("->")
+        || t.contains("=>")
+        || t.contains('/')
+        || t.ends_with("()")
+        || (t.contains('(') && t.ends_with(')'))
+        || (t.contains('.') && !t.ends_with('.'))
+    {
+        return true;
+    }
+    // camelCase or PascalCase code identifier
+    let has_upper = t.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = t.bytes().any(|b| b.is_ascii_lowercase());
+    has_upper && has_lower && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn extract_plain_code_alternative(alt: &str) -> Option<String> {
+    let trimmed = alt.trim();
+    if trimmed.len() < 2 || trimmed.len() > 160 {
+        return None;
+    }
+    // Assignment / declaration expression like `MAX_RETRIES = 5` or `port: 8080`
+    if let Some((lhs, rhs)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) {
+        let lhs_t = lhs.trim();
+        let rhs_t = rhs.trim();
+        let lhs_word_count = lhs_t.split_whitespace().count();
+        if (1..=2).contains(&lhs_word_count)
+            && !lhs_t.is_empty()
+            && !rhs_t.is_empty()
+            && (is_plain_code_like_token(lhs_t)
+                || rhs_t.bytes().any(|b| b.is_ascii_digit())
+                || rhs_t.starts_with('"')
+                || rhs_t.starts_with('\''))
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    if !trimmed.contains(char::is_whitespace) && is_plain_code_like_token(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    None
 }

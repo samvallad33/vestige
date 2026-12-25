@@ -274,7 +274,7 @@ pub async fn execute(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let tags = crate::rules_hook::rule_tags(effective_cwd, args.repo_tag);
+            let mut tags = crate::rules_hook::rule_tags(effective_cwd, args.repo_tag);
             let mut resolved = Vec::with_capacity(tags.len());
             for tag in &tags {
                 let mut recall_args = json!({"handle": tag});
@@ -292,6 +292,30 @@ pub async fn execute(
                 .await
                 .unwrap_or_default();
                 resolved.push((tag.clone(), crate::rules_hook::nodes_from_recall(&val)));
+            }
+            for extra in crate::rules_hook::EXTRA_AUTHORITY_TAGS {
+                if tags.iter().any(|t| t == extra) {
+                    continue;
+                }
+                let mut recall_args = json!({"handle": extra});
+                if let Some(sc) = start_scope
+                    && let Some(obj) = recall_args.as_object_mut()
+                {
+                    obj.insert("scope".to_string(), json!(sc));
+                }
+                let val = tools::recall::execute(
+                    storage,
+                    cognitive,
+                    &OutputConfig::default(),
+                    Some(recall_args),
+                )
+                .await
+                .unwrap_or_default();
+                let nodes = crate::rules_hook::nodes_from_recall(&val);
+                if !nodes.is_empty() {
+                    tags.push((*extra).to_string());
+                    resolved.push(((*extra).to_string(), nodes));
+                }
             }
             let context = crate::rules_hook::render_context(
                 &resolved,

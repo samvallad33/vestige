@@ -316,8 +316,10 @@ impl AccessGuard {
         let is_public_health = safe && path_low == "/api/health";
         let is_ws = path_low == "/ws" || path_low == "/api/observatory/ws";
         let is_api_or_ws = path_low.starts_with("/api/") || is_ws;
-        let require_read_auth =
-            std::env::var("VESTIGE_DASHBOARD_REQUIRE_READ_AUTH").ok().as_deref() == Some("1");
+        let require_read_auth = std::env::var("VESTIGE_DASHBOARD_REQUIRE_READ_AUTH")
+            .ok()
+            .as_deref()
+            == Some("1");
         let fetch_site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
         if !safe && matches!(fetch_site, Some(fs) if fs != "same-origin" && fs != "none") {
             return Err(Refusal::forbidden(

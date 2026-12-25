@@ -863,9 +863,12 @@ pub async fn execute_with_authority(
 
     let now_ms = Utc::now().timestamp_millis();
     let mut compiled_rule_ids: Vec<String> = Vec::new();
+    let mut enforced_rule_entries: Vec<Value> = Vec::new();
+    let mut context_only_lines: Vec<String> = Vec::new();
     let mut intake_reports = Vec::new();
     let mut all_conflict_holds: Vec<String> = Vec::new();
     let mut auto_superseded_links = Vec::new();
+    let mut bootstrapped_rules = false;
     for nid in &new_node_ids {
         if !effective_subagent.is_empty() {
             let staged_entry = if content_marks_unverified {
@@ -904,6 +907,10 @@ pub async fn execute_with_authority(
                 let _ = storage.save_intention(&intent_rec);
             }
             if !machine_receipt && !is_subagent_quarantined && prov_admitted {
+                if !bootstrapped_rules {
+                    crate::tools::reflex::ensure_compiled_rules_bootstrapped(storage.as_ref());
+                    bootstrapped_rules = true;
+                }
                 let compiled = vestige_hook::rules::upsert_memory_rules(
                     storage.data_dir(),
                     &node.id,
@@ -914,8 +921,23 @@ pub async fn execute_with_authority(
                     now_ms,
                 )?;
                 for rule in compiled {
-                    push_unique(&mut compiled_rule_ids, rule.rule_id);
+                    push_unique(&mut compiled_rule_ids, rule.rule_id.clone());
+                    enforced_rule_entries.push(json!({
+                        "rule_id": rule.rule_id,
+                        "source_memory_id": rule.source_memory_id,
+                        "summary": rule.summary,
+                        "where": format!("{:?}", rule.surface),
+                    }));
                 }
+                collect_context_only_lines(
+                    &node.id,
+                    &node.content,
+                    &node.node_type,
+                    &node.tags,
+                    scope,
+                    now_ms,
+                    &mut context_only_lines,
+                );
             }
             let report = crate::cognitive_kernel::compile_ingest_write(
                 storage.as_ref(),
@@ -1090,6 +1112,57 @@ pub async fn execute_with_authority(
         if !compiled_rule_ids.is_empty() {
             obj.insert("compiled_rule_ids".to_string(), json!(compiled_rule_ids));
         }
+        let enforced_lessons: Vec<Value> =
+            validated_decision_why.as_ref().map_or_else(Vec::new, |dw| {
+                dw.rejected_tokens()
+                    .into_iter()
+                    .map(|(token, reason)| {
+                        json!({
+                            "token": token,
+                            "why_rejected": reason,
+                            "where": "PreToolUse/PostToolUse/Stop (OP-REJECTED-ALT)",
+                        })
+                    })
+                    .collect()
+            });
+        if let Some(ref dw) = validated_decision_why {
+            let enforced_toks: Vec<(String, String)> = dw.rejected_tokens();
+            for alt in &dw.rejected_alternatives {
+                let has_enforced = enforced_toks
+                    .iter()
+                    .any(|(_, why)| why == &alt.why_rejected)
+                    && alt.alternative.chars().any(|c| {
+                        c == '`' || c == '_' || c == '=' || c == '/' || c == ':' || c == '-'
+                    });
+                if enforced_toks.is_empty() || !has_enforced {
+                    push_unique(
+                        &mut context_only_lines,
+                        format!("{} (no enforceable code token)", alt.alternative),
+                    );
+                }
+            }
+        }
+        if !enforced_rule_entries.is_empty() || !enforced_lessons.is_empty() {
+            obj.insert("enforcement".to_string(), json!("enforced"));
+            if !enforced_rule_entries.is_empty() {
+                obj.insert("enforced_rules".to_string(), json!(enforced_rule_entries));
+            }
+            if !enforced_lessons.is_empty() {
+                obj.insert("enforced_lessons".to_string(), json!(enforced_lessons));
+            }
+            if !context_only_lines.is_empty() {
+                obj.insert("context_only".to_string(), json!(context_only_lines));
+            }
+        } else {
+            obj.insert("enforcement".to_string(), json!("context"));
+            obj.insert(
+                "enforcement_label".to_string(),
+                json!("[inline context, not enforced]"),
+            );
+            if !context_only_lines.is_empty() {
+                obj.insert("context_only".to_string(), json!(context_only_lines));
+            }
+        }
         if !standing_policies.is_empty() {
             obj.insert("standing_policies".to_string(), json!(standing_policies));
         }
@@ -1258,15 +1331,71 @@ fn normalize_raw_links_and_collect(
     }
 }
 
+fn extract_string_tags(val: Option<&Value>) -> Vec<String> {
+    val.and_then(|v| v.get("tags"))
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+}
+
+fn collect_context_only_lines(
+    node_id: &str,
+    content: &str,
+    node_type: &str,
+    tags: &[String],
+    scope: &str,
+    now_ms: i64,
+    out: &mut Vec<String>,
+) {
+    let trimmed_content = content.trim();
+    if trimmed_content.is_empty() {
+        return;
+    }
+    let has_policy_intent = node_type.eq_ignore_ascii_case("rule")
+        || tags
+            .iter()
+            .any(|t| vestige_hook::rules::is_authority_tag(t));
+    if !has_policy_intent {
+        return;
+    }
+    for raw_line in trimmed_content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with("[DECISION WHY]")
+            || line.starts_with("Root Cause:")
+            || line.starts_with("Invariant:")
+            || line.starts_with("Rejected Alternatives:")
+            || line.starts_with("Verification:")
+        {
+            continue;
+        }
+        let compiled_line = vestige_hook::rules::compile_memory_to_rules(
+            node_id, line, node_type, tags, scope, now_ms,
+        );
+        if compiled_line.is_empty() {
+            push_unique(out, line.to_string());
+        }
+    }
+}
+
 fn validate_remember_rule_syntax(raw: &Value) -> Result<(), String> {
+    let top_tags = extract_string_tags(Some(raw));
     if let Some(content) = raw.get("content").and_then(Value::as_str) {
-        vestige_hook::rules::compiler::validate_rule_lines(content)
+        vestige_hook::rules::validate_rule_lines_with_authority(content, &top_tags)
             .map_err(|e| format!("INVALID_RULE_SYNTAX: {e}"))?;
     }
     if let Some(items) = raw.get("items").and_then(Value::as_array) {
         for (idx, item) in items.iter().enumerate() {
+            let mut item_tags = top_tags.clone();
+            for t in extract_string_tags(Some(item)) {
+                push_unique(&mut item_tags, t);
+            }
             if let Some(content) = item.get("content").and_then(Value::as_str) {
-                vestige_hook::rules::compiler::validate_rule_lines(content)
+                vestige_hook::rules::validate_rule_lines_with_authority(content, &item_tags)
                     .map_err(|e| format!("INVALID_RULE_SYNTAX: [item #{idx}] {e}"))?;
             }
         }
@@ -1276,7 +1405,12 @@ fn validate_remember_rule_syntax(raw: &Value) -> Result<(), String> {
 
 fn content_contains_rule_directive(content: &str) -> bool {
     content.lines().any(|line| {
-        let trimmed = line.trim().trim_start_matches(['-', '*', ' ', '\t']).trim();
+        let trimmed = line
+            .trim()
+            .trim_start_matches(['-', '*', '>', '+', ' ', '\t'])
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')')
+            .trim()
+            .trim_start_matches(['*', '_']);
         trimmed
             .get(..5)
             .is_some_and(|head| head.eq_ignore_ascii_case("RULE:"))
@@ -1288,10 +1422,7 @@ fn is_hard_blocking_rule_node(node: &vestige_core::KnowledgeNode, has_compiled_r
         || node.node_type.trim().eq_ignore_ascii_case("rule")
         || content_contains_rule_directive(&node.content)
         || node.tags.iter().any(|t| {
-            matches!(
-                t.trim().to_ascii_lowercase().as_str(),
-                "owner-directive" | "owner" | "owner-rule" | "standing-rule" | "hard-constraint"
-            )
+            vestige_hook::rules::is_authority_tag(t) && !t.trim().eq_ignore_ascii_case("pinned")
         })
 }
 

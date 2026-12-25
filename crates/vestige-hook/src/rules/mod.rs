@@ -7,8 +7,8 @@ pub mod mission;
 pub mod robdd;
 pub mod store;
 
-use std::collections::VecDeque;
-use std::path::Path;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -17,13 +17,23 @@ use automaton::{
     find_parenthetical_prose, is_word_boundary, normalize_for_scan,
 };
 
-pub use compiler::{compile_memory_to_rules, is_imperative_directive_prompt};
+pub use compiler::{
+    compile_memory_to_rules, is_imperative_directive_prompt, validate_rule_lines,
+    validate_rule_lines_with_authority,
+};
 pub use store::{
     RULES_SCHEMA_VERSION, RuleStoreError, bootstrap_snapshot, discover_registered_store_dirs,
     extract_shell_copy_payloads, load_merged_snapshot, load_snapshot, platform_default_data_dir,
-    remove_memory_rules, rules_snapshot_path, save_snapshot_atomic, try_load_merged_snapshot,
-    try_load_snapshot, upsert_memory_rules,
+    preserve_corrupt_snapshot_copy, remove_memory_rules, rules_snapshot_path, save_snapshot_atomic,
+    try_load_last_good_snapshot, try_load_merged_snapshot, try_load_snapshot, upsert_memory_rules,
 };
+
+pub fn is_authority_tag(tag: &str) -> bool {
+    matches!(
+        tag.trim().to_ascii_lowercase().as_str(),
+        "owner-directive" | "owner" | "owner-rule" | "pinned" | "hard-constraint" | "standing-rule"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +49,21 @@ impl RuleSurface {
     pub fn matches_surface(self, target: RuleSurface) -> bool {
         self == target
             || (self == RuleSurface::AllOutput && matches!(target, RuleSurface::PublicCopy))
+    }
+
+    pub fn matches_surface_for_predicate(
+        self,
+        target: RuleSurface,
+        predicate: &CompiledPredicate,
+    ) -> bool {
+        match predicate {
+            CompiledPredicate::ForbidLiteral { .. } => {
+                self == target
+                    || (self == RuleSurface::AllOutput
+                        && matches!(target, RuleSurface::PublicCopy | RuleSurface::ToolFileWrite))
+            }
+            _ => self.matches_surface(target),
+        }
     }
 
     const fn bdd_var_index(self) -> u16 {
@@ -500,7 +525,9 @@ impl RuleEngine {
                             return true;
                         };
                         if entry.code_exempt != want_ce
-                            || !rule.surface.matches_surface(surface)
+                            || !rule
+                                .surface
+                                .matches_surface_for_predicate(surface, &rule.predicate)
                             || hit_rules.contains(&entry.rule_idx)
                             || (entry.word_boundary && !is_word_boundary(hay_low, m.start, m.end))
                         {
@@ -545,7 +572,9 @@ impl RuleEngine {
                             return true;
                         };
                         if entry.code_exempt == want_ce
-                            && rule.surface.matches_surface(surface)
+                            && rule
+                                .surface
+                                .matches_surface_for_predicate(surface, &rule.predicate)
                             && !hit_rules.contains(&entry.rule_idx)
                             && (!entry.word_boundary || is_word_boundary(hay, m.start, m.end))
                         {
@@ -569,7 +598,9 @@ impl RuleEngine {
             let Some(rule) = self.rules.get(idx) else {
                 continue;
             };
-            if rule.surface.matches_surface(surface)
+            if rule
+                .surface
+                .matches_surface_for_predicate(surface, &rule.predicate)
                 && !hit_rules.contains(&idx)
                 && let CompiledPredicate::ForbidPunctuation {
                     codepoint,
@@ -601,7 +632,9 @@ impl RuleEngine {
         {
             for &idx in &self.parenthetical_indices {
                 if let Some(rule) = self.rules.get(idx)
-                    && rule.surface.matches_surface(surface)
+                    && rule
+                        .surface
+                        .matches_surface_for_predicate(surface, &rule.predicate)
                     && !hit_rules.contains(&idx)
                 {
                     hit_rules.push(idx);
@@ -622,7 +655,11 @@ impl RuleEngine {
             let Some(rule) = self.rules.get(idx) else {
                 continue;
             };
-            if !rule.surface.matches_surface(surface) || hit_rules.contains(&idx) {
+            if !rule
+                .surface
+                .matches_surface_for_predicate(surface, &rule.predicate)
+                || hit_rules.contains(&idx)
+            {
                 continue;
             }
             let (terms, bound, unit, is_floor, desc) = match &rule.predicate {
@@ -683,6 +720,18 @@ impl RuleEngine {
         command: Option<&str>,
         cwd: Option<&Path>,
     ) -> Vec<RuleViolation> {
+        self.evaluate_tool_payload_with_old(tool_name, file_path, None, content, command, cwd)
+    }
+
+    pub fn evaluate_tool_payload_with_old(
+        &self,
+        tool_name: &str,
+        file_path: Option<&str>,
+        old_content: Option<&str>,
+        content: Option<&str>,
+        command: Option<&str>,
+        cwd: Option<&Path>,
+    ) -> Vec<RuleViolation> {
         if !self.guard_satisfiable || self.rules.is_empty() || is_vestige_control_tool(tool_name) {
             return Vec::new();
         }
@@ -711,22 +760,29 @@ impl RuleEngine {
             if let Some(body) = content
                 && !body.trim().is_empty()
             {
-                if file_path.is_some_and(is_public_copy_path) {
+                let added = added_lines_only(old_content, body, file_path, cwd);
+                if !added.trim().is_empty() {
+                    if file_path.is_some_and(|fp| is_public_copy_path_in_cwd(fp, cwd)) {
+                        extend_unique_violations(
+                            &mut violations,
+                            self.evaluate_text(&added, RuleSurface::PublicCopy),
+                        );
+                    }
                     extend_unique_violations(
                         &mut violations,
-                        self.evaluate_text(body, RuleSurface::PublicCopy),
+                        self.evaluate_text(&added, RuleSurface::ToolFileWrite),
                     );
                 }
-                extend_unique_violations(
-                    &mut violations,
-                    self.evaluate_text(body, RuleSurface::ToolFileWrite),
-                );
             }
         }
 
         if family == "shell"
             && let Some(cmd) = command
         {
+            extend_unique_violations(
+                &mut violations,
+                self.evaluate_text(cmd, RuleSurface::ToolShell),
+            );
             let expanded = expand_all_command_segments(cmd);
             if expanded.truncated
                 && let Some(&first_idx) = self.command_indices.first()
@@ -866,25 +922,93 @@ fn path_matches_anchored_prefix(fp: &str, path_fragment: &str, cwd: Option<&Path
             && (norm_fp == norm_frag || norm_fp.starts_with(&format!("{norm_frag}/")));
     }
 
-    let repo_rel = if let Some(base) = cwd {
-        let norm_base = lexical_normalize_path(&base.to_string_lossy(), None)
+    let mut bases: Vec<String> = Vec::new();
+    let mut push_base = |dir: &Path| {
+        let b = lexical_normalize_path(&dir.to_string_lossy(), None)
             .trim_end_matches('/')
             .to_ascii_lowercase();
-        if let Some(stripped) = norm_fp.strip_prefix(&format!("{norm_base}/")) {
-            stripped.to_string()
-        } else if norm_fp == norm_base {
-            String::new()
-        } else {
-            return false;
+        if !b.is_empty() && !bases.contains(&b) {
+            bases.push(b);
         }
-    } else {
-        lexical_normalize_path(fp, None)
+    };
+    if let Some(base) = cwd {
+        push_base(base);
+        if let Some(root) = find_git_root_for_path(base) {
+            push_base(&root);
+        }
+    }
+    if let Some(fp_parent) = Path::new(&norm_fp).parent()
+        && let Some(root) = find_git_root_for_path(fp_parent)
+    {
+        push_base(&root);
+    }
+
+    if bases.is_empty() {
+        let repo_rel = lexical_normalize_path(fp, None)
             .trim_start_matches("./")
             .trim_start_matches('/')
-            .to_ascii_lowercase()
-    };
+            .to_ascii_lowercase();
+        return repo_rel == frag_clean || repo_rel.starts_with(&format!("{frag_clean}/"));
+    }
 
-    repo_rel == frag_clean || repo_rel.starts_with(&format!("{frag_clean}/"))
+    for norm_base in bases {
+        let repo_rel = if let Some(stripped) = norm_fp.strip_prefix(&format!("{norm_base}/")) {
+            stripped
+        } else if norm_fp == norm_base {
+            ""
+        } else {
+            continue;
+        };
+        if repo_rel == frag_clean || repo_rel.starts_with(&format!("{frag_clean}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn added_lines_only(
+    old_content: Option<&str>,
+    new_body: &str,
+    file_path: Option<&str>,
+    cwd: Option<&Path>,
+) -> String {
+    let baseline_owned: Option<String> = if let Some(old) = old_content {
+        Some(old.to_string())
+    } else if let Some(fp) = file_path {
+        let norm = lexical_normalize_path(fp, cwd);
+        let p = Path::new(&norm);
+        match std::fs::metadata(p) {
+            Ok(meta) if meta.is_file() && meta.len() <= 256 * 1024 => {
+                std::fs::read_to_string(p).ok()
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let Some(baseline) = baseline_owned else {
+        return new_body.to_string();
+    };
+    if baseline.is_empty() {
+        return new_body.to_string();
+    }
+    let mut old_counts: HashMap<&str, usize> = HashMap::new();
+    for line in baseline.lines() {
+        let key = line.trim_end_matches('\r');
+        *old_counts.entry(key).or_insert(0) += 1;
+    }
+    let mut added: Vec<&str> = Vec::new();
+    for line in new_body.lines() {
+        let key = line.trim_end_matches('\r');
+        if let Some(cnt) = old_counts.get_mut(key)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            continue;
+        }
+        added.push(key);
+    }
+    added.join("\n")
 }
 
 #[derive(Clone, Debug)]
@@ -1265,6 +1389,114 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
     segments
 }
 
+pub(crate) fn find_git_root_for_path(start: &Path) -> Option<PathBuf> {
+    let abs = if start.exists() {
+        std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf())
+    } else {
+        let mut probe = start;
+        let mut ancestor = None;
+        for _ in 0..32 {
+            if probe.exists() {
+                ancestor = Some(probe);
+                break;
+            }
+            let Some(p) = probe.parent() else {
+                break;
+            };
+            probe = p;
+        }
+        ancestor.map_or_else(
+            || start.to_path_buf(),
+            |p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+        )
+    };
+    let mut cur = abs.as_path();
+    for _ in 0..32 {
+        if cur.join(".git").exists() {
+            let s = cur.to_string_lossy().replace('\\', "/");
+            let clean = s.strip_prefix("//?/").unwrap_or(&s);
+            return Some(PathBuf::from(clean));
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    None
+}
+
+pub(crate) fn is_public_copy_path_in_cwd(fp: &str, cwd: Option<&Path>) -> bool {
+    let norm_full = lexical_normalize_path(fp, cwd).to_ascii_lowercase();
+    let base = norm_full.rsplit('/').next().unwrap_or(&norm_full);
+    if [
+        "/.gemini/antigravity/brain/",
+        "/.vestige/",
+        "/.claude/",
+        "/.cursor/",
+        "/.opencode/",
+    ]
+    .iter()
+    .any(|frag| norm_full.contains(frag))
+        || matches!(
+            base,
+            "agents.md"
+                | "claude.md"
+                | "gemini.md"
+                | "handoff.md"
+                | "plan.md"
+                | "notes.md"
+                | "experiment_log.md"
+                | "skeptic_audit.md"
+        )
+        || base.ends_with("_plan.md")
+        || base.ends_with("-plan.md")
+    {
+        return false;
+    }
+
+    let git_root = Path::new(&norm_full)
+        .parent()
+        .and_then(find_git_root_for_path)
+        .or_else(|| cwd.and_then(find_git_root_for_path));
+    let rel_for_folder_check = if let Some(root) = git_root {
+        let nr = lexical_normalize_path(&root.to_string_lossy(), None)
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if let Some(stripped) = norm_full.strip_prefix(&format!("{nr}/")) {
+            format!("/{stripped}")
+        } else {
+            norm_full.clone()
+        }
+    } else if let Some(c) = cwd {
+        let nc = lexical_normalize_path(&c.to_string_lossy(), None)
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if let Some(stripped) = norm_full.strip_prefix(&format!("{nc}/")) {
+            format!("/{stripped}")
+        } else {
+            norm_full.clone()
+        }
+    } else {
+        norm_full.clone()
+    };
+
+    if ["/scratch/", "/appdata/local/temp/", "/tmp/"]
+        .iter()
+        .any(|frag| rel_for_folder_check.contains(frag))
+    {
+        return false;
+    }
+    Path::new(base).extension().is_some_and(|ext| {
+        ["md", "mdx", "txt", "rst", "adoc"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    }) || base.starts_with("readme")
+        || base.starts_with("changelog")
+        || rel_for_folder_check.contains("/docs/")
+        || rel_for_folder_check.contains("/drafts/")
+}
+
+#[allow(dead_code)]
 fn is_public_copy_path(fp: &str) -> bool {
     let low = fp.replace('\\', "/").to_ascii_lowercase();
     let base = low.rsplit('/').next().unwrap_or(&low);
@@ -1450,11 +1682,14 @@ fn has_drive_prefix(s: &str) -> bool {
 }
 
 fn lexical_normalize_path(raw: &str, cwd: Option<&Path>) -> String {
-    let trimmed = raw.trim().replace('\\', "/");
+    let raw_fwd = raw.trim().replace('\\', "/");
+    let trimmed = raw_fwd.strip_prefix("//?/").unwrap_or(&raw_fwd).to_string();
     let combined = if trimmed.starts_with(['/', '~']) || has_drive_prefix(&trimmed) {
         trimmed
     } else if let Some(base) = cwd {
-        format!("{}/{}", base.to_string_lossy().replace('\\', "/"), trimmed)
+        let base_fwd = base.to_string_lossy().replace('\\', "/");
+        let base_clean = base_fwd.strip_prefix("//?/").unwrap_or(&base_fwd);
+        format!("{}/{}", base_clean.trim_end_matches('/'), trimmed)
     } else {
         trimmed
     };
@@ -1479,7 +1714,7 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&Path>) -> String {
     } else {
         parts.join("/")
     };
-    if cwd.is_some() || leading_slash {
+    if cwd.is_some() || leading_slash || has_drive {
         let mut probe = Path::new(&lex);
         let mut suffix = Vec::new();
         while !probe.exists() {
@@ -1495,10 +1730,11 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&Path>) -> String {
             for comp in suffix.into_iter().rev() {
                 canon.push(comp);
             }
-            return canon.to_string_lossy().replace('\\', "/");
+            let s = canon.to_string_lossy().replace('\\', "/");
+            return s.strip_prefix("//?/").unwrap_or(&s).to_string();
         }
     }
-    lex
+    lex.strip_prefix("//?/").unwrap_or(&lex).to_string()
 }
 
 /// Matches forbidden/gated shell verbs strictly at the unwrapped command head (`FP-43`),

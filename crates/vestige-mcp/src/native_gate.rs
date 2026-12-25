@@ -420,9 +420,7 @@ fn parse_permit_expiry_epoch(val: &Value) -> Option<i64> {
 }
 
 pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) -> bool {
-    if action_digest.is_empty()
-        || !action_digest.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if action_digest.is_empty() || !action_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let permits = operator_home.join("permits");
@@ -3677,8 +3675,8 @@ fn query_daemon_tag_nodes_sync(
             .read_line(&mut line)
             .map_err(|e| format!("read welcome: {e}"))?;
         let trimmed = line.trim_end();
-        let ok_welcome = trimmed == expected_welcome
-            || trimmed.starts_with(&format!("{expected_welcome} "));
+        let ok_welcome =
+            trimmed == expected_welcome || trimmed.starts_with(&format!("{expected_welcome} "));
         if !ok_welcome {
             return Err(format!("unexpected welcome: {}", trimmed));
         }

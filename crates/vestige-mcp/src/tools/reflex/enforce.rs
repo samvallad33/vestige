@@ -672,7 +672,8 @@ fn observe_post_tool_use(
             cap_vec_tail(&mut s.ledger.completed_tools, 128);
         }
         if is_causal_walk_fence(inp) && !mcp_has_error {
-            record_fenced_files(&mut s.ledger.fenced_files, inp);
+            let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+            record_fenced_files(storage.as_ref(), &mut s.ledger.fenced_files, inp, cwd_path);
         }
         if is_recall_or_walk(inp) && !mcp_has_error {
             s.ledger.spiral_investigated = true;
@@ -2017,21 +2018,31 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             return;
         }
     }
+    let is_ro_exempt = is_known_safe_readonly_tool(&inp.tool)
+        || is_vestige_tool_name(&inp.tool)
+        || (!is_real_file_edit && effective_is_shell && is_readonly_corrupt_fallback(&inp.command));
     if !inp.no_enforce && !is_vestige_tool_name(&inp.tool) {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
         let snap = match try_load_effective_rules_snapshot(storage.data_dir()) {
             Ok(s) => s,
             Err(err) => {
-                d.deny_pre_tool(format!(
-                    "Vestige Active Rule Gate [OP-RULES-CORRUPT]: failed to load compiled rules ({err}); failing closed."
-                ));
-                return;
+                if is_ro_exempt {
+                    vestige_hook::rules::CompiledRuleSet::default()
+                } else {
+                    d.deny_pre_tool(format!(
+                        "Vestige Active Rule Gate [OP-RULES-CORRUPT]: failed to load compiled rules ({err}); failing closed."
+                    ));
+                    return;
+                }
             }
         };
         if !snap.rules.is_empty() {
             let engine = vestige_hook::rules::RuleEngine::new(&snap);
             let write_text = is_real_file_edit
                 .then(|| extract_added_write_payload_text(&inp.tool_input))
+                .flatten();
+            let old_text_for_rule = is_real_file_edit
+                .then(|| extract_old_payload_text(&inp.tool_input))
                 .flatten();
             let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
             let cmd_opt = (!inp.command.is_empty()).then_some(inp.command.as_str());
@@ -2048,9 +2059,10 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             let mut violations = if !is_real_file_edit && cmd_opt.is_none() {
                 Vec::new()
             } else if candidate_paths.is_empty() {
-                engine.evaluate_tool_payload(
+                engine.evaluate_tool_payload_with_old(
                     eval_tool,
                     None,
+                    old_text_for_rule.as_deref(),
                     write_text.as_deref(),
                     cmd_opt,
                     cwd_path,
@@ -2059,9 +2071,10 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 candidate_paths
                     .iter()
                     .find_map(|p| {
-                        let v = engine.evaluate_tool_payload(
+                        let v = engine.evaluate_tool_payload_with_old(
                             eval_tool,
                             Some(p.as_str()),
+                            old_text_for_rule.as_deref(),
                             write_text.as_deref(),
                             cmd_opt,
                             cwd_path,
@@ -2195,11 +2208,20 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         let old_write_text = extract_old_payload_text(&inp.tool_input);
         for candidate in candidate_paths {
             let norm_file = normalize_repo_path(&candidate, &inp.cwd);
+            let required_sigs =
+                compute_file_fence_sigs(storage.as_ref(), &norm_file, cwd_path, active_scope);
             let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
-                s.ledger
-                    .fenced_files
-                    .iter()
-                    .any(|f| f == &norm_file || f == &candidate)
+                if required_sigs.is_empty() {
+                    s.ledger.fenced_files.iter().any(|f| {
+                        f == &norm_file
+                            || f == &candidate
+                            || f.starts_with(&format!("{norm_file}#"))
+                    })
+                } else {
+                    required_sigs
+                        .iter()
+                        .all(|sig| s.ledger.fenced_files.iter().any(|f| f == sig))
+                }
             });
             if !already_fenced {
                 if let Some(danger_deny) = crate::cognitive_kernel::evaluate_danger_costimulation(
@@ -2974,8 +2996,8 @@ fn classify_repo_rel_fence(
             );
         }
     };
-    let mut owner_ids = Vec::new();
-    let mut advisory_ids = Vec::new();
+    let mut owner_entries = Vec::new();
+    let mut advisory_entries = Vec::new();
     for id in storage.resolve_handle(&exact_tag).ids {
         if retired.contains(&id) {
             continue;
@@ -2985,7 +3007,7 @@ fn classify_repo_rel_fence(
             Ok(false) => continue,
             Err(err) => {
                 tracing::error!(error = %err, id, scope = active_scope, "fence scope check failed closed");
-                owner_ids.push(id);
+                owner_entries.push(id);
                 continue;
             }
         }
@@ -2994,7 +3016,7 @@ fn classify_repo_rel_fence(
             Ok(None) => continue,
             Err(err) => {
                 tracing::error!(error = %err, id, "fence node read failed closed");
-                owner_ids.push(id);
+                owner_entries.push(id);
                 continue;
             }
         };
@@ -3008,40 +3030,121 @@ fn classify_repo_rel_fence(
         if !has_exact_tag {
             continue;
         }
-        let has_decision_why = node.node_type == "decision"
+        let has_decision_why = node.node_type.eq_ignore_ascii_case("decision")
             && (node.tags.iter().any(|t| t == "has:decision-why")
                 || vestige_core::codebase::decision_why::DecisionWhy::parse_from_content(
                     &node.content,
                 )
                 .is_some());
         let is_owner_fence = has_decision_why
-            || node.tags.iter().any(|t| {
-                matches!(
-                    t.as_str(),
-                    "owner-directive" | "owner" | "hard-constraint" | "standing-rule"
-                )
-            });
-        if is_owner_fence {
-            owner_ids.push(node.id);
+            || node.node_type.eq_ignore_ascii_case("rule")
+            || node
+                .tags
+                .iter()
+                .any(|t| vestige_hook::rules::is_authority_tag(t));
+        let clean_text = node
+            .content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let entry = if clean_text.is_empty() {
+            node.id.clone()
         } else {
-            advisory_ids.push(node.id);
+            format!("{}: {}", node.id, clean_text)
+        };
+        if is_owner_fence {
+            owner_entries.push(entry);
+        } else {
+            advisory_entries.push(entry);
         }
     }
-    let owner_line = (!owner_ids.is_empty()).then(|| {
-        let preview: Vec<&str> = owner_ids.iter().take(3).map(String::as_str).collect();
+    let owner_line = (!owner_entries.is_empty()).then(|| {
         format!(
             "Owner Chesterton's Fence on `{clean}`: [{}]",
-            preview.join(", ")
+            owner_entries.join(" || ")
         )
     });
-    let advisory_line = (!advisory_ids.is_empty()).then(|| {
-        let preview: Vec<&str> = advisory_ids.iter().take(3).map(String::as_str).collect();
+    let advisory_line = (!advisory_entries.is_empty()).then(|| {
         format!(
-            "Vestige Pre-Edit Advisory (`{clean}`): active scoped context [{}].",
-            preview.join(", ")
+            "Context only, not enforced: Vestige Pre-Edit Advisory (`{clean}`): [{}].",
+            advisory_entries.join(" || ")
         )
     });
     (owner_line, advisory_line)
+}
+
+fn compute_file_fence_sigs(
+    storage: &Storage,
+    norm_file: &str,
+    cwd: Option<&Path>,
+    active_scope: &str,
+) -> Vec<String> {
+    let cwd_str = cwd.and_then(|p| p.to_str()).unwrap_or("");
+    let clean = norm_file.trim().trim_start_matches("./").replace('\\', "/");
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let exact_tag = format!("file:{clean}");
+    let Ok(retired) = storage.superseded_node_ids() else {
+        return vec![clean];
+    };
+    let mut sigs = Vec::new();
+    for id in storage.resolve_handle(&exact_tag).ids {
+        if retired.contains(&id) {
+            continue;
+        }
+        if !matches!(storage.node_is_in_scope(&id, active_scope), Ok(true)) {
+            continue;
+        }
+        let Ok(Some(node)) = storage.get_node(&id) else {
+            continue;
+        };
+        if node.suppression_count > 0
+            || !node.is_currently_valid()
+            || (!cwd_str.is_empty() && !repo_tag_matches_cwd(&node.tags, cwd_str))
+            || !node.tags.iter().any(|t| t.replace('\\', "/") == exact_tag)
+        {
+            continue;
+        }
+        let has_dw = node.node_type.eq_ignore_ascii_case("decision")
+            && (node.tags.iter().any(|t| t == "has:decision-why")
+                || vestige_core::codebase::decision_why::DecisionWhy::parse_from_content(
+                    &node.content,
+                )
+                .is_some());
+        let is_owner = has_dw
+            || node.node_type.eq_ignore_ascii_case("rule")
+            || node
+                .tags
+                .iter()
+                .any(|t| vestige_hook::rules::is_authority_tag(t));
+        if is_owner {
+            let h = blake3::hash(node.content.as_bytes()).to_hex();
+            let short = h.as_str().get(..12).unwrap_or(h.as_str());
+            sigs.push(format!("{clean}#{}#{short}", node.id));
+        }
+    }
+    sigs
+}
+
+fn is_readonly_corrupt_fallback(cmd: &str) -> bool {
+    let toks: Vec<&str> = cmd.split_whitespace().collect();
+    if toks.is_empty() || cmd.contains([';', '|', '&', '>', '<', '`', '\n']) || cmd.contains("$(") {
+        return false;
+    }
+    let first = toks[0].to_ascii_lowercase();
+    matches!(
+        first.as_str(),
+        "ls" | "dir" | "pwd" | "cat" | "head" | "tail"
+    ) || (first == "git"
+        && toks.get(1).is_some_and(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "status" | "log" | "diff" | "show" | "branch" | "rev-parse"
+            )
+        }))
 }
 
 fn advisory_pre_edit_fence_lines(g: &Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
@@ -3059,11 +3162,18 @@ fn advisory_pre_edit_fence_lines(g: &Global, inp: &Input, storage: &Arc<Storage>
     let mut out = Vec::new();
     for candidate in extract_all_candidate_paths(&inp.file, &inp.tool_input) {
         let norm_file = normalize_repo_path(&candidate, &inp.cwd);
+        let required_sigs =
+            compute_file_fence_sigs(storage.as_ref(), &norm_file, cwd_path, active_scope);
         let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
-            s.ledger
-                .fenced_files
-                .iter()
-                .any(|f| f == &norm_file || f == &candidate)
+            if required_sigs.is_empty() {
+                s.ledger.fenced_files.iter().any(|f| {
+                    f == &norm_file || f == &candidate || f.starts_with(&format!("{norm_file}#"))
+                })
+            } else {
+                required_sigs
+                    .iter()
+                    .all(|sig| s.ledger.fenced_files.iter().any(|f| f == sig))
+            }
         });
         if already_fenced {
             continue;
@@ -3456,7 +3566,11 @@ fn verify_and_restore_effect_snapshots(
             )
             .is_some()
             {
-                if !ledger.rejected_disk_debts.iter().any(|(k, _)| k == &abs_key) {
+                if !ledger
+                    .rejected_disk_debts
+                    .iter()
+                    .any(|(k, _)| k == &abs_key)
+                {
                     ledger
                         .rejected_disk_debts
                         .push((abs_key.clone(), rel.clone()));
@@ -3508,7 +3622,11 @@ fn verify_and_restore_effect_snapshots(
             match preserve_reverted_bytes(data_dir, &rel, &cur_bytes) {
                 Ok(saved_path) => {
                     if let Err(err) = std::fs::write(&abs, &prev_snap.bytes) {
-                        if !ledger.rejected_disk_debts.iter().any(|(k, _)| k == &abs_key) {
+                        if !ledger
+                            .rejected_disk_debts
+                            .iter()
+                            .any(|(k, _)| k == &abs_key)
+                        {
                             ledger
                                 .rejected_disk_debts
                                 .push((abs_key.clone(), rel.clone()));
@@ -3524,7 +3642,11 @@ fn verify_and_restore_effect_snapshots(
                     }
                 }
                 Err(backup_err) => {
-                    if !ledger.rejected_disk_debts.iter().any(|(k, _)| k == &abs_key) {
+                    if !ledger
+                        .rejected_disk_debts
+                        .iter()
+                        .any(|(k, _)| k == &abs_key)
+                    {
                         ledger
                             .rejected_disk_debts
                             .push((abs_key.clone(), rel.clone()));
@@ -3756,35 +3878,21 @@ pub fn sync_offline_lessons_snapshot(storage: &Storage) {
 }
 
 pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
-    const BOOTSTRAP_TAGS: &[&str] = &[
-        "owner-directive",
-        "standing-rule",
-        "hard-constraint",
-        "pinned",
-    ];
     sync_offline_lessons_snapshot(storage);
     let data_dir = storage.data_dir();
-    if vestige_hook::rules::rules_snapshot_path(data_dir).exists() {
+    let snap_exists = vestige_hook::rules::rules_snapshot_path(data_dir).exists();
+    if snap_exists {
         match vestige_hook::rules::try_load_snapshot(data_dir) {
             Ok(Some(snap)) if snap.schema_version >= vestige_hook::rules::RULES_SCHEMA_VERSION => {
                 return;
             }
             Ok(_) => {}
+            Err(vestige_hook::rules::RuleStoreError::SchemaMismatch { .. }) => {}
             Err(err) => {
-                tracing::error!(error = %err, dir = %data_dir.display(), "compiled_rules.json corrupt during bootstrap; rebuilding from Strata");
+                let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir);
+                tracing::error!(error = %err, dir = %data_dir.display(), "compiled_rules.json corrupt during bootstrap; preserving bytes and rebuilding from Strata");
             }
         }
-    }
-    let mut candidate_ids = Vec::new();
-    for tag in BOOTSTRAP_TAGS {
-        for id in storage.resolve_handle(tag).ids {
-            if !candidate_ids.contains(&id) {
-                candidate_ids.push(id);
-            }
-        }
-    }
-    if candidate_ids.is_empty() {
-        return;
     }
     let retired = match storage.superseded_node_ids() {
         Ok(ids) => ids,
@@ -3793,42 +3901,39 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
             return;
         }
     };
+    let all_nodes = match storage.get_all_nodes(i32::MAX, 0) {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            tracing::error!(error = %err, "ensure_compiled_rules_bootstrapped aborted: get_all_nodes failed");
+            return;
+        }
+    };
     let mut records: Vec<(String, String, String, Vec<String>, String, i64)> = Vec::new();
-    for id in candidate_ids {
-        if !retired.contains(&id) {
-            match storage.get_node(&id) {
-                Ok(Some(node))
-                    if node.suppression_count == 0
-                        && node.is_currently_valid()
-                        && (node.node_type.eq_ignore_ascii_case("rule")
-                            || node.tags.iter().any(|t| {
-                                matches!(
-                                    t.as_str(),
-                                    "owner-directive"
-                                        | "standing-rule"
-                                        | "hard-constraint"
-                                        | "pinned"
-                                )
-                            })) =>
-                {
-                    records.push((
-                        node.id,
-                        node.content,
-                        node.node_type,
-                        node.tags,
-                        "user".to_string(),
-                        node.created_at.timestamp_millis(),
-                    ));
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::error!(error = %err, id, "ensure_compiled_rules_bootstrapped failed reading node");
-                    return;
-                }
-            }
+    for node in all_nodes {
+        if !retired.contains(&node.id)
+            && node.suppression_count == 0
+            && node.is_currently_valid()
+            && !vestige_hook::rules::compile_memory_to_rules(
+                &node.id,
+                &node.content,
+                &node.node_type,
+                &node.tags,
+                "user",
+                node.created_at.timestamp_millis(),
+            )
+            .is_empty()
+        {
+            records.push((
+                node.id,
+                node.content,
+                node.node_type,
+                node.tags,
+                "user".to_string(),
+                node.created_at.timestamp_millis(),
+            ));
         }
     }
-    if !records.is_empty()
+    if (!records.is_empty() || snap_exists)
         && let Err(err) = vestige_hook::rules::bootstrap_snapshot(
             data_dir,
             records.iter().map(|(id, content, nt, tags, scope, ts)| {
@@ -3860,7 +3965,21 @@ fn try_load_effective_rules_snapshot(
             }
         }
     }
-    vestige_hook::rules::try_load_merged_snapshot(primary_dir, &extra_dirs)
+    match vestige_hook::rules::try_load_merged_snapshot(primary_dir, &extra_dirs) {
+        Ok(set) => Ok(set),
+        Err(err) => {
+            if let Ok(Some(backup)) = vestige_hook::rules::try_load_last_good_snapshot(primary_dir)
+            {
+                tracing::error!(
+                    error = %err,
+                    dir = %primary_dir.display(),
+                    "primary compiled_rules.json failed verification; serving signed last_good backup"
+                );
+                return Ok(backup);
+            }
+            Err(err)
+        }
+    }
 }
 
 fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::CompiledRuleSet {
@@ -4564,7 +4683,13 @@ fn is_recall_or_walk(inp: &Input) -> bool {
     matches!(tool_leaf(&inp.tool), "recall" | "causal_walk" | "prove")
 }
 
-fn record_fenced_files(fenced: &mut Vec<String>, inp: &Input) {
+fn record_fenced_files(
+    storage: &Storage,
+    fenced: &mut Vec<String>,
+    inp: &Input,
+    cwd: Option<&Path>,
+) {
+    let active_scope = "user";
     let mut push_path = |raw: &str| {
         let trimmed = raw.trim();
         let stripped = trimmed
@@ -4572,9 +4697,22 @@ fn record_fenced_files(fenced: &mut Vec<String>, inp: &Input) {
             .or_else(|| trimmed.strip_prefix("FILE:"))
             .unwrap_or(trimmed);
         let norm = normalize_repo_path(stripped, &inp.cwd);
-        if !norm.is_empty() && !fenced.iter().any(|f| f == &norm) {
-            fenced.push(norm);
-            cap_vec_tail(fenced, 64);
+        if norm.is_empty() {
+            return;
+        }
+        let sigs = compute_file_fence_sigs(storage, &norm, cwd, active_scope);
+        if sigs.is_empty() {
+            if !fenced.iter().any(|f| f == &norm) {
+                fenced.push(norm);
+                cap_vec_tail(fenced, 256);
+            }
+        } else {
+            for sig in sigs {
+                if !fenced.iter().any(|f| f == &sig) {
+                    fenced.push(sig);
+                    cap_vec_tail(fenced, 256);
+                }
+            }
         }
     };
     if !inp.file.is_empty() {

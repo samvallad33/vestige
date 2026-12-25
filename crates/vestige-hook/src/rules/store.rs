@@ -9,8 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use crate::rules::compiler::{compile_memory_to_rules, validate_rule_lines};
-use crate::rules::{CompiledPredicate, CompiledRule, CompiledRuleSet, RuleSurface};
+use crate::rules::compiler::{compile_memory_to_rules, validate_rule_lines_with_authority};
+use crate::rules::{
+    CompiledPredicate, CompiledRule, CompiledRuleSet, RuleSurface, is_public_copy_path_in_cwd,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleStoreError {
@@ -46,7 +48,8 @@ impl std::fmt::Display for RuleStoreError {
 impl std::error::Error for RuleStoreError {}
 
 const MAX_READ_BODY_FILE_BYTES: usize = 256 * 1024;
-pub const RULES_SCHEMA_VERSION: u32 = 3;
+pub const RULES_SCHEMA_VERSION: u32 = 4;
+const RULES_MIN_COMPAT_SCHEMA_VERSION: u32 = 3;
 
 pub fn rules_snapshot_path(data_dir: &Path) -> PathBuf {
     data_dir.join("rules").join("compiled_rules.json")
@@ -58,6 +61,77 @@ fn rules_lock_path(data_dir: &Path) -> PathBuf {
 
 fn rules_backup_path(data_dir: &Path) -> PathBuf {
     data_dir.join("rules").join("compiled_rules.last_good.json")
+}
+
+fn rules_backup_sig_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("rules").join("compiled_rules.last_good.sig")
+}
+
+pub fn preserve_corrupt_snapshot_copy(data_dir: &Path) -> Option<PathBuf> {
+    let path = rules_snapshot_path(data_dir);
+    let bytes = fs::read(&path).ok()?;
+    let h = blake3::hash(&bytes).to_hex();
+    let short_h = h.as_str().get(..12).unwrap_or(h.as_str());
+    let dest = data_dir
+        .join("rules")
+        .join(format!("compiled_rules.corrupt.{short_h}.json"));
+    if !dest.exists() {
+        let _ = fs::write(&dest, &bytes);
+    }
+    Some(dest)
+}
+
+fn compute_last_good_mac(data_dir: &Path, json: &[u8]) -> [u8; 32] {
+    let key_path = data_dir.join("rules").join("offline.key");
+    if let Ok(key) = fs::read(&key_path)
+        && key.len() == 32
+    {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&key);
+        return *blake3::keyed_hash(&arr, json).as_bytes();
+    }
+    *blake3::hash(json).as_bytes()
+}
+
+pub fn try_load_last_good_snapshot(
+    data_dir: &Path,
+) -> Result<Option<CompiledRuleSet>, RuleStoreError> {
+    let backup = rules_backup_path(data_dir);
+    let raw = match fs::read(&backup) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(RuleStoreError::IoError(format!(
+                "read {} failed: {err}",
+                backup.display()
+            )));
+        }
+    };
+    let sig_path = rules_backup_sig_path(data_dir);
+    if let Ok(sig_bytes) = fs::read(&sig_path) {
+        let expected_hex = String::from_utf8_lossy(&sig_bytes).trim().to_string();
+        let actual = compute_last_good_mac(data_dir, &raw);
+        let actual_hex = actual.iter().fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        if !expected_hex.is_empty() && expected_hex != actual_hex {
+            return Err(RuleStoreError::Sha256Mismatch {
+                expected: expected_hex,
+                actual: actual_hex,
+            });
+        }
+    }
+    let parsed: CompiledRuleSet = serde_json::from_slice(&raw)
+        .map_err(|e| RuleStoreError::CorruptJson(format!("{}: {e}", backup.display())))?;
+    let computed_sha = canonical_rules_sha256(&parsed.rules);
+    if parsed.sha256 != computed_sha {
+        return Err(RuleStoreError::Sha256Mismatch {
+            expected: parsed.sha256,
+            actual: computed_sha,
+        });
+    }
+    Ok(Some(parsed))
 }
 
 struct RulesLockGuard {
@@ -183,10 +257,10 @@ pub fn try_load_snapshot(data_dir: &Path) -> Result<Option<CompiledRuleSet>, Rul
     }
     let parsed: CompiledRuleSet = serde_json::from_slice(&raw)
         .map_err(|e| RuleStoreError::CorruptJson(format!("{}: {e}", path.display())))?;
-    if parsed.schema_version < RULES_SCHEMA_VERSION {
+    if parsed.schema_version < RULES_MIN_COMPAT_SCHEMA_VERSION {
         return Err(RuleStoreError::SchemaMismatch {
             found: parsed.schema_version,
-            expected: RULES_SCHEMA_VERSION,
+            expected: RULES_MIN_COMPAT_SCHEMA_VERSION,
         });
     }
     let computed_sha = canonical_rules_sha256(&parsed.rules);
@@ -356,8 +430,18 @@ fn save_snapshot_atomic_locked(data_dir: &Path, set: &mut CompiledRuleSet) -> Re
     }
 
     write_file_atomic(&path, &json, "rules snapshot")?;
-    // Write verified last-good backup ONLY after primary snapshot succeeds so failed saves never wipe it.
+    // Write verified last-good backup + MAC ONLY after primary snapshot succeeds so failed saves never wipe it.
     write_file_atomic(&rules_backup_path(data_dir), &json, "rules backup")?;
+    let mac = compute_last_good_mac(data_dir, &json);
+    let mac_hex = mac.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    let _ = write_file_atomic(
+        &rules_backup_sig_path(data_dir),
+        mac_hex.as_bytes(),
+        "rules backup sig",
+    );
     Ok(())
 }
 
@@ -376,7 +460,7 @@ pub fn upsert_memory_rules(
     scope: &str,
     created_at_ms: i64,
 ) -> Result<Vec<CompiledRule>, String> {
-    validate_rule_lines(content)?;
+    validate_rule_lines_with_authority(content, tags)?;
     let compiled =
         compile_memory_to_rules(memory_id, content, node_type, tags, scope, created_at_ms);
     // Never mutate or create compiled_rules.json when casual prose compiles to 0 rules and no snapshot exists yet.
@@ -384,9 +468,12 @@ pub fn upsert_memory_rules(
         return Ok(compiled);
     }
     let _lock = acquire_rules_lock(data_dir)?;
-    let mut snap = try_load_snapshot(data_dir)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(CompiledRuleSet::default);
+    let mut snap = match try_load_snapshot(data_dir) {
+        Ok(Some(s)) => s,
+        Ok(None) => CompiledRuleSet::default(),
+        Err(RuleStoreError::SchemaMismatch { .. }) => CompiledRuleSet::default(),
+        Err(e) => return Err(e.to_string()),
+    };
     let had_prev = snap.rules.iter().any(|r| r.source_memory_id == memory_id);
     if !had_prev && compiled.is_empty() {
         return Ok(compiled);
@@ -402,9 +489,12 @@ pub fn remove_memory_rules(data_dir: &Path, memory_id: &str) -> Result<usize, St
         return Ok(0);
     }
     let _lock = acquire_rules_lock(data_dir)?;
-    let mut snap = try_load_snapshot(data_dir)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(CompiledRuleSet::default);
+    let mut snap = match try_load_snapshot(data_dir) {
+        Ok(Some(s)) => s,
+        Ok(None) => CompiledRuleSet::default(),
+        Err(RuleStoreError::SchemaMismatch { .. }) => CompiledRuleSet::default(),
+        Err(e) => return Err(e.to_string()),
+    };
     let before = snap.rules.len();
     snap.rules.retain(|r| r.source_memory_id != memory_id);
     let removed = before.saturating_sub(snap.rules.len());
@@ -419,10 +509,15 @@ where
     I: IntoIterator<Item = (&'a str, &'a str, &'a str, &'a [String], &'a str, i64)>,
 {
     let _lock = acquire_rules_lock(data_dir)?;
-    let mut snap = try_load_snapshot(data_dir)
-        .ok()
-        .flatten()
-        .unwrap_or_else(CompiledRuleSet::default);
+    let mut snap = match try_load_snapshot(data_dir) {
+        Ok(Some(s)) => s,
+        Ok(None) => CompiledRuleSet::default(),
+        Err(RuleStoreError::SchemaMismatch { .. }) => CompiledRuleSet::default(),
+        Err(_) => {
+            let _ = preserve_corrupt_snapshot_copy(data_dir);
+            CompiledRuleSet::default()
+        }
+    };
     let mut seen_ids = HashSet::new();
     snap.rules = memories
         .into_iter()
@@ -454,9 +549,10 @@ fn find_subcommand_after<'a>(
 }
 
 pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSurface, String)> {
+    let mut payloads = extract_shell_file_write_payloads(cmd, cwd);
     let tokens = tokenize_shell(cmd.trim());
     if tokens.is_empty() {
-        return Vec::new();
+        return payloads;
     }
     let is_gh_publish = find_subcommand_after(&tokens, "gh", &["-R", "--repo", "--hostname"])
         .is_some_and(|(res, act)| {
@@ -474,10 +570,9 @@ pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSu
         find_subcommand_after(&tokens, "git", &["-C", "-c", "--git-dir", "--work-tree"])
             .is_some_and(|(sub, _)| sub.eq_ignore_ascii_case("commit"));
     if !is_gh_publish && !is_git_commit {
-        return Vec::new();
+        return payloads;
     }
 
-    let mut payloads = Vec::new();
     let mut i = 0usize;
     while let Some(tok) = tokens.get(i) {
         let low = tok.to_ascii_lowercase();
@@ -525,6 +620,143 @@ pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSu
         i += 1;
     }
     payloads
+}
+
+fn extract_shell_file_write_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSurface, String)> {
+    let mut out = Vec::new();
+    // 1. Capture inline heredoc bodies routed to a file (`<<EOF > path` or `<<'EOF' > path`).
+    if let Some(hd_pos) = cmd.find("<<")
+        && let Some(after_hd) = cmd.get(hd_pos + 2..)
+    {
+        let header_end = after_hd.find('\n').unwrap_or(after_hd.len());
+        let header = after_hd.get(..header_end).unwrap_or("");
+        let body = after_hd.get(header_end..).unwrap_or("").trim();
+        if !body.is_empty()
+            && let Some(target) = extract_redirect_target(header)
+        {
+            push_file_copy_surfaces(&mut out, &target, body, cwd);
+        }
+    }
+    // 2. Capture shell echo/printf/cat/tee/Set-Content redirections (`echo '...' > README.md`).
+    let tokens = tokenize_shell_preserving_redirs(cmd);
+    let mut i = 0usize;
+    let mut redirect_target: Option<String> = None;
+    let mut cmd_text_parts: Vec<String> = Vec::new();
+    while let Some(tok) = tokens.get(i) {
+        if matches!(tok.as_str(), ">" | ">>" | "1>" | "1>>" | ">|")
+            && let Some(nxt) = tokens.get(i + 1)
+        {
+            redirect_target = Some(nxt.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = tok
+            .strip_prefix(">>")
+            .or_else(|| tok.strip_prefix("1>>"))
+            .or_else(|| tok.strip_prefix(">|"))
+            .or_else(|| tok.strip_prefix("1>"))
+            .or_else(|| tok.strip_prefix('>'))
+            && !rest.is_empty()
+        {
+            redirect_target = Some(rest.to_string());
+            i += 1;
+            continue;
+        }
+        let low = tok.to_ascii_lowercase();
+        if matches!(low.as_str(), "tee" | "out-file")
+            && let Some(nxt) = tokens.get(i + 1)
+            && !nxt.starts_with('-')
+        {
+            redirect_target = Some(nxt.clone());
+        } else if matches!(low.as_str(), "set-content" | "add-content")
+            && let Some(nxt) = tokens.get(i + 1)
+        {
+            if !nxt.starts_with('-') {
+                redirect_target = Some(nxt.clone());
+            } else if matches!(nxt.to_ascii_lowercase().as_str(), "-path" | "-literalpath")
+                && let Some(p) = tokens.get(i + 2)
+            {
+                redirect_target = Some(p.clone());
+            }
+        } else if !matches!(
+            low.as_str(),
+            "echo" | "printf" | "-n" | "-e" | "|" | ";" | "&&" | "||" | "-value"
+        ) {
+            cmd_text_parts.push(tok.clone());
+        }
+        i += 1;
+    }
+    if let Some(target) = redirect_target
+        && !cmd_text_parts.is_empty()
+    {
+        let joined = cmd_text_parts.join(" ");
+        push_file_copy_surfaces(&mut out, &target, &joined, cwd);
+    }
+    out
+}
+
+fn push_file_copy_surfaces(
+    out: &mut Vec<(RuleSurface, String)>,
+    target: &str,
+    payload: &str,
+    cwd: Option<&Path>,
+) {
+    if is_public_copy_path_in_cwd(target, cwd) {
+        out.push((RuleSurface::PublicCopy, payload.to_string()));
+    }
+    out.push((RuleSurface::ToolFileWrite, payload.to_string()));
+}
+
+fn extract_redirect_target(header: &str) -> Option<String> {
+    let toks = tokenize_shell_preserving_redirs(header);
+    for (idx, tok) in toks.iter().enumerate() {
+        if matches!(tok.as_str(), ">" | ">>" | "1>" | ">|")
+            && let Some(t) = toks.get(idx + 1)
+        {
+            return Some(t.clone());
+        }
+        if let Some(rest) = tok.strip_prefix(">>").or_else(|| tok.strip_prefix('>'))
+            && !rest.is_empty()
+        {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn tokenize_shell_preserving_redirs(cmd: &str) -> Vec<String> {
+    let (mut out, mut cur) = (Vec::new(), String::new());
+    let (mut in_single, mut in_double, mut escape) = (false, false, false);
+    for ch in cmd.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+        } else if ch == '\\' && in_double {
+            escape = true;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double && (ch.is_whitespace() || ch == ';') {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else if !in_single
+            && !in_double
+            && matches!(ch, '>' | '|')
+            && !cur.is_empty()
+            && !cur.ends_with(['>', '1', '2'])
+        {
+            out.push(std::mem::take(&mut cur));
+            cur.push(ch);
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn read_bounded_payload_file(raw_path: &str, cwd: Option<&Path>) -> Option<String> {

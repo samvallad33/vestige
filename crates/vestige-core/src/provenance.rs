@@ -210,6 +210,8 @@ pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: 
             | "owner-rule"
             | "owner-waiver"
             | "pinned"
+            | "hard-constraint"
+            | "standing-rule"
             | "verified"
             | "vestige-witness"
             | "reflex-witness"

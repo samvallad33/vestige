@@ -72,10 +72,12 @@ fn packet_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedPacketSnaps
 
 fn is_standing_node(node: &KnowledgeNode) -> bool {
     matches!(node.node_type.as_str(), "decision" | "correction" | "rule")
-        || node
-            .tags
-            .iter()
-            .any(|t| t == "pinned" || t == "owner-directive" || t.starts_with("forbid:"))
+        || node.tags.iter().any(|t| {
+            vestige_hook::rules::is_authority_tag(t)
+                || t.trim()
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("forbid:"))
+        })
 }
 
 fn truncate_turn_text(text: &str, max_chars: usize) -> String {
@@ -141,7 +143,7 @@ fn is_auto_hook_prose(node: &KnowledgeNode) -> bool {
         && !node
             .tags
             .iter()
-            .any(|t| t == "pinned" || t == "owner-directive")
+            .any(|t| vestige_hook::rules::is_authority_tag(t))
 }
 
 fn push_prefilter_token(cur: &mut String, out: &mut Vec<String>) {
@@ -189,9 +191,12 @@ enum WorkspaceRelation {
 }
 
 fn is_owner_or_pinned(node: &KnowledgeNode) -> bool {
-    node.tags
-        .iter()
-        .any(|t| t == "owner-directive" || t == "pinned" || t.starts_with("forbid:"))
+    node.tags.iter().any(|t| {
+        vestige_hook::rules::is_authority_tag(t)
+            || t.trim()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("forbid:"))
+    })
 }
 
 fn normalize_ws_path(raw: &str) -> String {

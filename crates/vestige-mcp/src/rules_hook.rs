@@ -51,6 +51,14 @@ pub fn parse_input(raw: &str) -> Option<SessionStartInput> {
     })
 }
 
+pub const EXTRA_AUTHORITY_TAGS: &[&str] = &[
+    "owner-directive",
+    "owner",
+    "owner-rule",
+    "hard-constraint",
+    "standing-rule",
+];
+
 pub fn rule_tags(cwd: &Path, repo_tag: bool) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     let mut push = |tag: String| {
@@ -279,12 +287,12 @@ fn is_uncompiled_auto_reflex_noise(node: &Value) -> bool {
                     .map(str::to_string)
                     .collect()
             });
-    if !tags.iter().any(|t| t == "auto-reflex-directive")
+    if !tags
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("auto-reflex-directive"))
         || tags.iter().any(|t| {
-            matches!(
-                t.as_str(),
-                "writing-style" | "standing-rule" | "hard-constraint"
-            )
+            vestige_hook::rules::is_authority_tag(t)
+                || t.trim().eq_ignore_ascii_case("writing-style")
         })
     {
         return false;
@@ -356,23 +364,26 @@ pub fn render_context(
     let requested_non_pin: Vec<String> = resolved
         .iter()
         .map(|(tag, _)| tag.to_ascii_lowercase())
-        .filter(|tag| tag != PINNED_TAG)
+        .filter(|tag| !vestige_hook::rules::is_authority_tag(tag))
         .collect();
     let mut keyed_rules: Vec<_> = by_id
         .into_values()
         .map(|(node, matched)| {
-            let is_owner = matched
-                .iter()
-                .chain(node.tags.iter())
-                .any(|t| t == "owner-directive" || t.starts_with("forbid:"));
+            let is_owner = matched.iter().chain(node.tags.iter()).any(|t| {
+                let low = t.trim().to_ascii_lowercase();
+                (vestige_hook::rules::is_authority_tag(&low)
+                    && low != PINNED_TAG
+                    && low != "hard-constraint")
+                    || low.starts_with("forbid:")
+            });
             let is_hard_constraint = matched
                 .iter()
                 .chain(node.tags.iter())
-                .any(|t| t.eq_ignore_ascii_case("hard-constraint"));
+                .any(|t| t.trim().eq_ignore_ascii_case("hard-constraint"));
             let is_pinned = matched
                 .iter()
                 .chain(node.tags.iter())
-                .any(|t| t == PINNED_TAG);
+                .any(|t| t.trim().eq_ignore_ascii_case(PINNED_TAG));
             let matches_active_repo = !requested_non_pin.is_empty()
                 && matched.iter().chain(node.tags.iter()).any(|t| {
                     let tl = t.to_ascii_lowercase();

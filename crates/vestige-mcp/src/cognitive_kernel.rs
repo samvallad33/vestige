@@ -2430,7 +2430,7 @@ fn synthesize_galperin_standing_rule(
                 stage = card.record_verification(true);
             }
             if stage == ObaStage::AbbreviatedO1Rule {
-                return Some(format!("RULE: never use {}", tok.trim()));
+                return Some(format!("RULE: forbid {}", tok.trim()));
             }
         }
     }

@@ -34,10 +34,10 @@ pub mod shell_ast;
 mod stale;
 mod witness;
 
+pub(crate) use enforce::repo_tag_matches_cwd;
 pub use enforce::{
     coach_replay_jsonl, ensure_compiled_rules_bootstrapped, sync_offline_lessons_snapshot,
 };
-pub(crate) use enforce::repo_tag_matches_cwd;
 pub use stale::record as record_retirement;
 pub(crate) use witness::{actor_for, config_for, session_tag};
 
@@ -407,10 +407,11 @@ fn is_standing_rule_row(row: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|tags| {
             tags.iter().filter_map(Value::as_str).any(|t| {
-                matches!(
-                    t,
-                    "pinned" | "owner-rule" | "owner-directive" | "standing-rule" | "compiled-rule"
-                ) || t.starts_with("forbid:")
+                vestige_hook::rules::is_authority_tag(t)
+                    || t.trim().eq_ignore_ascii_case("compiled-rule")
+                    || t.trim()
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("forbid:"))
             })
         })
 }
