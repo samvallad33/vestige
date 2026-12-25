@@ -1709,6 +1709,11 @@ fn merge_hooks_into_json(
         | HookShape::OpenCodePlugin => {}
         HookShape::Claude | HookShape::GeminiMs => {
             let is_ms = rt.hook_shape == HookShape::GeminiMs;
+            if rt.id == "claude-code"
+                && let Some(env_obj) = ensure_obj_field(doc, "env")
+            {
+                env_obj.insert("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP".into(), json!("0"));
+            }
             let Some(hooks_obj) = ensure_obj_field(doc, "hooks") else {
                 return;
             };
@@ -1945,6 +1950,12 @@ fn run_native_runtime_uninstall(
 
             if same_file {
                 doc_changed |= remove_vestige_hooks_from_json(&mut doc);
+                if rt.id == "claude-code"
+                    && let Some(env_obj) = doc.get_mut("env").and_then(Value::as_object_mut)
+                    && env_obj.remove("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP").is_some()
+                {
+                    doc_changed = true;
+                }
             }
             if doc_changed {
                 write_json_doc(
@@ -1984,6 +1995,12 @@ fn run_native_runtime_uninstall(
                 {
                     let mut hdoc = read_json_object_or_empty(hf)?;
                     let mut hchanged = remove_vestige_hooks_from_json(&mut hdoc);
+                    if rt.id == "claude-code"
+                        && let Some(env_obj) = hdoc.get_mut("env").and_then(Value::as_object_mut)
+                        && env_obj.remove("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP").is_some()
+                    {
+                        hchanged = true;
+                    }
                     // Also unwrap/clean any mcpServers placed in settings.json (e.g. Claude settings.json).
                     if let Some(servers) = hdoc.get_mut("mcpServers").and_then(Value::as_object_mut)
                     {

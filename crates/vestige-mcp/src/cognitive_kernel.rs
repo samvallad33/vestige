@@ -1741,12 +1741,12 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
     }
     let (passport, trail_edges, branch_merged, merged_count, merge_error, quarantined_handles, vc) =
         with_kernel(storage, false, false, |dir, k| {
-            let passport = k.passports.remove(child_agent)?;
-            if !passport.parent_session_id.is_empty() {
-                k.passports
-                    .remove(&format!("{}::{child_agent}", passport.parent_session_id));
-            }
-            let produced = k.subagent_produced.remove(child_agent).unwrap_or_default();
+            let passport = k.passports.get(child_agent)?.clone();
+            let produced = k
+                .subagent_produced
+                .get(child_agent)
+                .cloned()
+                .unwrap_or_default();
             let quarantined: Vec<String> = produced
                 .iter()
                 .filter_map(|x| x.strip_prefix("UNVERIFIED:").map(str::to_string))
@@ -1758,7 +1758,15 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
                     .branch_dag
                     .guarded_merge(&branch_name, "main", "UNVERIFIED:")
                 {
-                    Ok(n) => (true, n, None),
+                    Ok(n) => {
+                        k.passports.remove(child_agent);
+                        if !passport.parent_session_id.is_empty() {
+                            k.passports
+                                .remove(&format!("{}::{child_agent}", passport.parent_session_id));
+                        }
+                        k.subagent_produced.remove(child_agent);
+                        (true, n, None)
+                    }
                     Err(e) => (false, 0, Some(e.to_string())),
                 };
             k.vector_clock.tick("main");

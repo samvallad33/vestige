@@ -805,6 +805,7 @@ struct Input {
     format: String,
     since: String,
     error: String,
+    exit_code: Option<i64>,
     interrupt: bool,
     file: String,
     cwd: String,
@@ -972,13 +973,39 @@ impl Input {
         let action = field(a, &["action"]);
         let host = field(a, &["host", "client"]);
         let file = field(a, &["file", "file_path"]);
+        let raw_tool_response = json_field(a, "tool_response");
+        let exit_code = a
+            .get("exit_code")
+            .or_else(|| a.get("exitCode"))
+            .or_else(|| raw_tool_response.get("exit_code"))
+            .or_else(|| raw_tool_response.get("exitCode"))
+            .and_then(Value::as_i64);
+        let top_is_error = is_true(a, &["is_error", "isError"], &["is_error", "isError"]);
+        let resp_is_error = raw_tool_response.get("isError") == Some(&Value::Bool(true))
+            || raw_tool_response.get("is_error") == Some(&Value::Bool(true));
+        let mut event = field(a, &["event", "hook_event_name", "hookEventName"]);
+        let mut error = field(a, &["error"]);
+        if event == "PostToolUse"
+            && (!error.trim().is_empty()
+                || top_is_error
+                || resp_is_error
+                || exit_code.is_some_and(|c| c != 0))
+        {
+            event = "PostToolUseFailure".into();
+            if error.trim().is_empty() {
+                error = exit_code.map_or_else(
+                    || "tool returned error".to_string(),
+                    |c| format!("Exit code {c}"),
+                );
+            }
+        }
         Input {
             action: if action.is_empty() {
                 "hook".into()
             } else {
                 action
             },
-            event: field(a, &["event", "hook_event_name", "hookEventName"]),
+            event,
             session: field(
                 a,
                 &["session", "session_id", "sessionId", "conversation_id"],
@@ -995,7 +1022,8 @@ impl Input {
             source: field(a, &["source"]),
             format: field(a, &["format"]),
             since: field(a, &["since"]),
-            error: field(a, &["error"]),
+            error,
+            exit_code,
             interrupt: is_true(
                 a,
                 &["interrupt", "is_interrupt", "interrupted"],
@@ -1041,7 +1069,7 @@ impl Input {
                 &["stop_hook_active", "stopHookActive"],
             ),
             tool_input: nested,
-            tool_response: json_field(a, "tool_response"),
+            tool_response: raw_tool_response,
             tool_calls: json_field(a, "tool_calls"),
             from_model: field(a, &["from_model", "fromModel"]),
             to_model: field(a, &["to_model", "toModel"]),
@@ -3036,13 +3064,11 @@ pub async fn execute_with(
                 inp.event.as_str(),
                 "UserPromptSubmit"
                     | "SessionStart"
-                    | "Stop"
                     | "SubagentStart"
-                    | "SubagentStop"
                     | "PreCompact"
                     | "PostCompact"
             );
-            if inp.event != "PreToolUse"
+            if !matches!(inp.event.as_str(), "PreToolUse" | "Stop" | "SubagentStop")
                 && (!inp.call.is_empty() || once_per_turn)
                 && s.seen_before(key, !inp.call.is_empty(), now)
             {

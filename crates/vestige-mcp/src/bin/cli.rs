@@ -912,6 +912,13 @@ enum Commands {
     },
     /// Consolidation (no-op on a Strata log)
     Consolidate,
+    /// Waive an active Reflex Stop debt interactively (owner terminal only)
+    Waive {
+        /// Debt ID, normalized file path, memory ID, or `"all"`
+        id: String,
+        #[arg(long, default_value = "owner terminal waiver")]
+        reason: String,
+    },
     /// Replicate per-writer chains between this store and a paired device
     Mesh {
         #[command(subcommand)]
@@ -1026,6 +1033,53 @@ enum LeaseCommands {
     Clear,
     /// Show the current Execution Lease, held command mutex, and pending owner steers
     Status,
+}
+
+fn run_waive(id: String, reason: String) -> anyhow::Result<()> {
+    use std::io::{BufRead, IsTerminal};
+
+    let clean_id = id.trim();
+    anyhow::ensure!(!clean_id.is_empty(), "waiver id cannot be empty");
+    anyhow::ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "vestige waive requires an interactive owner terminal (refused non-TTY invocation)."
+    );
+    for agent_env in [
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "VESTIGE_PASSPORT",
+        "VESTIGE_AGENT_ID",
+        "ANTIGRAVITY_AGENT",
+        "CODEX_CI",
+        "CURSOR_AGENT",
+    ] {
+        anyhow::ensure!(
+            env::var_os(agent_env).is_none_or(|v| v.is_empty()),
+            "vestige waive is owner-only and cannot run inside an agent environment ({agent_env})."
+        );
+    }
+    let expected = format!("WAIVE {clean_id}");
+    println!("Type exact confirmation `{expected}` to waive Vestige debt `{clean_id}`:");
+    let _ = std::io::stdout().flush();
+    let mut reply = String::new();
+    std::io::stdin().lock().read_line(&mut reply)?;
+    anyhow::ensure!(
+        reply.trim() == expected,
+        "Confirmation mismatch: expected `{expected}`."
+    );
+    let data_dir = cli_data_dir()?;
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key)
+        .map_err(|e| anyhow::anyhow!("failed generating offline waiver key: {e}"))?;
+    let entry =
+        vestige_hook::rules::waivers::add_owner_waiver_with_key(&data_dir, &key, clean_id, &reason)
+            .map_err(|e| anyhow::anyhow!(e))?;
+    println!(
+        "Owner waiver recorded for `{}` at {}.",
+        entry.id,
+        vestige_hook::rules::waivers::waivers_path(&data_dir).display()
+    );
+    Ok(())
 }
 
 fn route_cli_command(dir: &Path, tool: &str, args: Value) -> anyhow::Result<Option<Value>> {
@@ -1757,6 +1811,7 @@ fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!(e))?;
             print_json(&report)
         }
+        Commands::Waive { id, reason } => run_waive(id, reason),
         Commands::BenchProof {
             markdown,
             json,

@@ -30,7 +30,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TAIL_READ_BYTES: u64 = 8_192;
 const GENESIS_PREV: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const RECEIPT_LOCK_ATTEMPTS: u32 = 400;
-const MAX_STOP_RULE_BLOCKS: u32 = 2;
 
 /// `Q16.16` Shannon entropy floor for `hf_` tokens (`3.8 * 65536 = 249_037`).
 const HF_MIN_ENTROPY_Q16: u64 = 249_037;
@@ -4009,6 +4008,8 @@ fn is_protected_kernel_path_with_context(
             "compiled_rules.json",
             "compiled_rules.last_good.json",
             "offline_lessons.json",
+            "offline.key",
+            "waivers.json",
             "strata.key",
             "passport.key",
             ".serve.control",
@@ -4144,6 +4145,12 @@ fn check_vestige_cli_tamper(segs: &[ParsedSeg]) -> Option<String> {
         if sub == "lease" && rest.iter().any(|a| a.eq_ignore_ascii_case("clear")) {
             return Some(
                 "Agent invocation of `vestige lease clear` is blocked (OP-005): clearing owner execution leases requires the owner."
+                    .into(),
+            );
+        }
+        if sub == "waive" {
+            return Some(
+                "Agent invocation of `vestige waive` is blocked (OP-005): waiving active Vestige debts requires the human owner in an interactive terminal."
                     .into(),
             );
         }
@@ -8167,12 +8174,47 @@ fn resolve_extra_rule_dirs(primary: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+enum TranscriptReadOutcome {
+    NoPath,
+    NoText,
+    Found(String),
+    ReadError { path: String, reason: String },
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
-    let path = Path::new(path_str);
-    if path_str.trim().is_empty() || !path.is_file() {
-        return None;
+    match read_transcript_last_assistant_message_detailed(path_str) {
+        TranscriptReadOutcome::Found(s) => Some(s),
+        _ => None,
     }
-    let (buf, _) = read_tail_window(path, 65_536, true)?;
+}
+
+fn read_transcript_last_assistant_message_detailed(path_str: &str) -> TranscriptReadOutcome {
+    if path_str.trim().is_empty() {
+        return TranscriptReadOutcome::NoPath;
+    }
+    let path = Path::new(path_str);
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            return TranscriptReadOutcome::ReadError {
+                path: path_str.to_string(),
+                reason: err.to_string(),
+            };
+        }
+    };
+    if !meta.is_file() {
+        return TranscriptReadOutcome::ReadError {
+            path: path_str.to_string(),
+            reason: "transcript path is not a regular file".to_string(),
+        };
+    }
+    let Some((buf, _)) = read_tail_window(path, 65_536, true) else {
+        return TranscriptReadOutcome::ReadError {
+            path: path_str.to_string(),
+            reason: "failed reading transcript tail".to_string(),
+        };
+    };
     for line in buf.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -8195,14 +8237,14 @@ fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
         }) {
-            return Some(s.to_string());
+            return TranscriptReadOutcome::Found(s.to_string());
         }
         let is_assistant = json_str(&v, &["role", "/message/role"]) == Some("assistant")
             || (json_str(&v, &["type"]) == Some("PLANNER_RESPONSE")
                 && json_str(&v, &["source"]) == Some("MODEL"));
         if is_assistant && let Some(content) = json_val(&v, &["content", "/message/content"]) {
             if let Some(s) = content.as_str().filter(|s| !s.trim().is_empty()) {
-                return Some(s.to_string());
+                return TranscriptReadOutcome::Found(s.to_string());
             }
             if let Some(blocks) = content.as_array() {
                 let joined: Vec<&str> = blocks
@@ -8212,12 +8254,12 @@ fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
                     .filter(|s| !s.trim().is_empty())
                     .collect();
                 if !joined.is_empty() {
-                    return Some(joined.join("\n"));
+                    return TranscriptReadOutcome::Found(joined.join("\n"));
                 }
             }
         }
     }
-    None
+    TranscriptReadOutcome::NoText
 }
 
 fn stop_block_counter_path(data_dir: &Path, session_id: &str) -> PathBuf {
@@ -8292,7 +8334,29 @@ fn check_stop_compiled_rules(
     if !engine.is_satisfiable() {
         return None;
     }
-    let violations = engine.evaluate_stop_message(assistant_msg);
+    let waivers = match vestige_hook::rules::waivers::load_active_waivers(data_dir) {
+        Ok(w) => w,
+        Err(werr) => {
+            let reason = format!("Vestige Active Rule Gate [OP-WAIVER-CORRUPT]: {werr}");
+            return Some((
+                reason.clone(),
+                EvalVerdict {
+                    deny: true,
+                    rule_id: Some("OP-WAIVER-CORRUPT".into()),
+                    owasp_asi: Some("ASI01".into()),
+                    reason,
+                    latency_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                },
+            ));
+        }
+    };
+    let violations: Vec<_> = engine
+        .evaluate_stop_message(assistant_msg)
+        .into_iter()
+        .filter(|v| {
+            !vestige_hook::rules::waivers::is_waived(&waivers, &[&v.rule_id, &v.source_memory_id])
+        })
+        .collect();
     if violations.is_empty() {
         reset_stop_rule_blocks(data_dir, session_id);
         return None;
@@ -8302,9 +8366,6 @@ fn check_stop_compiled_rules(
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
-    if prev_blocks >= MAX_STOP_RULE_BLOCKS {
-        return None;
-    }
     let next_blocks = prev_blocks.saturating_add(1);
     if let Some(parent) = counter_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -8321,7 +8382,7 @@ fn check_stop_compiled_rules(
         })
         .collect();
     let reason = format!(
-        "Vestige Active Rule Gate [MEM-RULE] ({next_blocks}/{MAX_STOP_RULE_BLOCKS}): {}",
+        "Vestige Active Rule Gate [MEM-RULE] (block #{next_blocks}): {}",
         details.join("; ")
     );
     Some((
@@ -8334,6 +8395,137 @@ fn check_stop_compiled_rules(
             latency_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         },
     ))
+}
+
+fn has_active_stop_output_rules(data_dir: &Path) -> Result<bool, String> {
+    let snap =
+        vestige_hook::rules::try_load_merged_snapshot(data_dir, &resolve_extra_rule_dirs(data_dir))
+            .map_err(|e| e.to_string())?;
+    Ok(snap.rules.iter().any(|r| {
+        matches!(
+            r.surface,
+            vestige_hook::rules::RuleSurface::AllOutput
+                | vestige_hook::rules::RuleSurface::PublicCopy
+        )
+    }))
+}
+
+fn emit_dispatch_stop_block_with_sys(rt_lower: &str, reason: &str, system_message: Option<&str>) {
+    let (code, mut stdout_json, stderr_msg) = format_dispatch_stop_block(rt_lower, reason);
+    if let (Some(sm), Some(Value::Object(map))) = (system_message, &mut stdout_json)
+        && !sm.trim().is_empty()
+    {
+        map.insert("systemMessage".into(), json!(sm));
+    }
+    emit_dispatch_output((code, stdout_json, stderr_msg));
+}
+
+fn trim_ipc_field_str(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = raw.get(..end).unwrap_or("");
+    format!("{head} ... [trimmed {} bytes for IPC]", raw.len() - end)
+}
+
+fn sanitize_tool_input_for_ipc(v: &Value) -> Value {
+    let Value::Object(map) = v else {
+        return v.clone();
+    };
+    let mut out = map.clone();
+    for key in [
+        "originalFile",
+        "original_file",
+        "oldFileContent",
+        "old_file_content",
+        "old_content",
+    ] {
+        if let Some(s) = out.get(key).and_then(Value::as_str)
+            && s.len() > 64 * 1024
+        {
+            out.insert(key.to_string(), json!(trim_ipc_field_str(s, 64 * 1024)));
+        }
+    }
+    Value::Object(out)
+}
+
+fn pending_post_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("reflex").join("pending_post")
+}
+
+fn spool_pending_post(data_dir: &Path, session_id: &str, params: &Value) {
+    let dir = pending_post_dir(data_dir);
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let key = if session_id.trim().is_empty() {
+        "default"
+    } else {
+        session_id.trim()
+    };
+    let hash = sha256_hex(key.as_bytes());
+    let name = format!("{}.jsonl", hash.get(..16).unwrap_or(&hash));
+    let path = dir.join(name);
+    let Ok(line) = serde_json::to_string(params) else {
+        return;
+    };
+    if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(fh, "{line}");
+        let _ = fh.flush();
+    }
+}
+
+fn replay_pending_post_spool(data_dir: &Path) -> Result<(), String> {
+    let dir = pending_post_dir(data_dir);
+    let entries = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("read pending_post dir failed: {err}")),
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect();
+    files.sort();
+    for path in files {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("read `{}` failed: {e}", path.display()))?;
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.is_empty() {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        for (idx, line) in lines.iter().enumerate() {
+            let val: Value = serde_json::from_str(line).map_err(|e| {
+                format!(
+                    "invalid spooled PostToolUse entry in `{}`: {e}",
+                    path.display()
+                )
+            })?;
+            match try_daemon_reflex_detailed(data_dir, &val, 2_500, 0) {
+                DaemonRpcResult::Ok(_) => {}
+                DaemonRpcResult::Timeout(msg)
+                | DaemonRpcResult::Unreachable(msg)
+                | DaemonRpcResult::ErrorReply(msg)
+                | DaemonRpcResult::BadReply(msg) => {
+                    let rem = lines.get(idx..).unwrap_or(&[]).join("\n");
+                    if !rem.is_empty() {
+                        let _ = fs::write(&path, format!("{rem}\n"));
+                    }
+                    return Err(format!(
+                        "failed replaying offline PostToolUse spool ({msg}); refusing stale state"
+                    ));
+                }
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
+    Ok(())
 }
 
 fn format_stop_stderr(
@@ -8977,15 +9169,29 @@ fn run_dispatch_cmd(args: &[String]) {
     }
 
     if is_stop {
-        let stop_msg = req
-            .last_assistant_message
-            .clone()
-            .or_else(|| {
-                req.transcript_path
-                    .as_deref()
-                    .and_then(read_transcript_last_assistant_message)
-            })
-            .unwrap_or_default();
+        let stop_msg = if let Some(msg) = req.last_assistant_message.clone() {
+            msg
+        } else if let Some(tp) = req.transcript_path.as_deref() {
+            match read_transcript_last_assistant_message_detailed(tp) {
+                TranscriptReadOutcome::Found(msg) => msg,
+                TranscriptReadOutcome::ReadError { path, reason } => {
+                    if !no_enforce && has_active_stop_output_rules(&data_dir).unwrap_or(true) {
+                        let block_msg = format!(
+                            "Vestige gate (OP-STOP-UNREADABLE): could not read transcript `{path}` ({reason}). Cannot verify Stop output rules safely."
+                        );
+                        let sys_msg = format!(
+                            "Vestige gate (OP-STOP-UNREADABLE): transcript unreadable at `{path}` ({reason})."
+                        );
+                        emit_dispatch_stop_block_with_sys(&rt_lower, &block_msg, Some(&sys_msg));
+                        return;
+                    }
+                    String::new()
+                }
+                TranscriptReadOutcome::NoPath | TranscriptReadOutcome::NoText => String::new(),
+            }
+        } else {
+            String::new()
+        };
         if let Some((reason, verdict)) =
             check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
         {
@@ -9021,6 +9227,15 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
                 return;
             }
+            if let Err(replay_err) = replay_pending_post_spool(&data_dir) {
+                if !no_enforce {
+                    emit_dispatch_output(format_dispatch_stop_block(
+                        &rt_lower,
+                        &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
+                    ));
+                }
+                return;
+            }
             let rfx_params = json!({
                 "event": "Stop",
                 "session": session_id,
@@ -9033,13 +9248,14 @@ fn run_dispatch_cmd(args: &[String]) {
             let startup_retry_ms = if no_enforce { 0 } else { 1_500 };
             match try_daemon_reflex_detailed(&data_dir, &rfx_params, 2_500, startup_retry_ms) {
                 DaemonRpcResult::Ok(rfx) => {
+                    let sys_msg = rfx.get("systemMessage").and_then(Value::as_str);
                     if !no_enforce && rfx.get("decision").and_then(Value::as_str) == Some("block") {
                         let reason = rfx
                             .get("reason")
                             .and_then(Value::as_str)
                             .unwrap_or("Vestige Reflex blocked Stop.");
-                        emit_dispatch_output(format_dispatch_stop_block(&rt_lower, reason));
-                    } else if let Some(msg) = rfx.get("systemMessage").and_then(Value::as_str) {
+                        emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
+                    } else if let Some(msg) = sys_msg {
                         emit_dispatch_output((0, Some(json!({ "systemMessage": msg })), None));
                     }
                 }
@@ -9103,38 +9319,93 @@ fn run_dispatch_cmd(args: &[String]) {
             "postinvocation" | "post_invocation" => "PostInvocation",
             _ => "PostToolUse",
         };
+        let err_non_empty = parsed.get("error").is_some_and(|e| match e {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Null | Value::Bool(false) => false,
+            _ => true,
+        });
+        let tool_is_error = parsed.pointer("/tool_response/isError") == Some(&json!(true))
+            || parsed.pointer("/tool_response/is_error") == Some(&json!(true))
+            || parsed.get("is_error") == Some(&json!(true))
+            || parsed.get("isError") == Some(&json!(true));
+        let exit_code_val = parsed
+            .get("exit_code")
+            .or_else(|| parsed.get("exitCode"))
+            .or_else(|| parsed.pointer("/tool_response/exit_code"))
+            .or_else(|| parsed.pointer("/tool_response/exitCode"))
+            .and_then(Value::as_i64);
+        let nonzero_exit = exit_code_val.is_some_and(|c| c != 0);
+        let forward_ev = if matches!(canonical_ev, "PostToolUse" | "PostInvocation")
+            && (err_non_empty || tool_is_error || nonzero_exit)
+        {
+            "PostToolUseFailure"
+        } else {
+            canonical_ev
+        };
         if !session_id.is_empty() {
             if matches!(canonical_ev, "SessionStart" | "SessionEnd") {
                 clear_session_completed_tools(&data_dir, &session_id);
-            } else if matches!(canonical_ev, "PostToolUse" | "PostInvocation") {
-                let err_non_empty = parsed.get("error").is_some_and(|e| match e {
-                    Value::String(s) => !s.trim().is_empty(),
-                    Value::Null | Value::Bool(false) => false,
-                    _ => true,
-                });
-                let tool_is_error = parsed.pointer("/tool_response/isError") == Some(&json!(true));
-                let nonzero_exit = parsed
-                    .get("exit_code")
-                    .or_else(|| parsed.get("exitCode"))
-                    .or_else(|| parsed.pointer("/tool_response/exit_code"))
-                    .or_else(|| parsed.pointer("/tool_response/exitCode"))
-                    .and_then(Value::as_i64)
-                    .is_some_and(|c| c != 0);
-                if !err_non_empty && !tool_is_error && !nonzero_exit {
-                    record_session_completed_tool(&data_dir, &session_id, &req.tool_name);
-                }
+            } else if matches!(canonical_ev, "PostToolUse" | "PostInvocation")
+                && !err_non_empty
+                && !tool_is_error
+                && !nonzero_exit
+            {
+                record_session_completed_tool(&data_dir, &session_id, &req.tool_name);
             }
         }
+        let fwd_error_str = parsed
+            .get("error")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.get("message").and_then(Value::as_str).map(str::to_string))
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if nonzero_exit {
+                    format!("Exit code {}", exit_code_val.unwrap_or(1))
+                } else if tool_is_error {
+                    "tool returned error".to_string()
+                } else {
+                    String::new()
+                }
+            });
+        let fwd_stderr = trim_ipc_field_str(
+            parsed.get("stderr").and_then(Value::as_str).unwrap_or(""),
+            64 * 1024,
+        );
+        let fwd_stdout = trim_ipc_field_str(
+            parsed.get("stdout").and_then(Value::as_str).unwrap_or(""),
+            64 * 1024,
+        );
         if canonical_ev == "SubagentStop" {
-            let stop_msg = req
-                .last_assistant_message
-                .clone()
-                .or_else(|| {
-                    req.transcript_path
-                        .as_deref()
-                        .and_then(read_transcript_last_assistant_message)
-                })
-                .unwrap_or_default();
+            let stop_msg = if let Some(msg) = req.last_assistant_message.clone() {
+                msg
+            } else if let Some(tp) = req.transcript_path.as_deref() {
+                match read_transcript_last_assistant_message_detailed(tp) {
+                    TranscriptReadOutcome::Found(msg) => msg,
+                    TranscriptReadOutcome::ReadError { path, reason } => {
+                        if !no_enforce && has_active_stop_output_rules(&data_dir).unwrap_or(true) {
+                            let block_msg = format!(
+                                "Vestige gate (OP-STOP-UNREADABLE): could not read transcript `{path}` ({reason}). Cannot verify SubagentStop output rules safely."
+                            );
+                            let sys_msg = format!(
+                                "Vestige gate (OP-STOP-UNREADABLE): transcript unreadable at `{path}` ({reason})."
+                            );
+                            emit_dispatch_stop_block_with_sys(
+                                &rt_lower,
+                                &block_msg,
+                                Some(&sys_msg),
+                            );
+                            return;
+                        }
+                        String::new()
+                    }
+                    TranscriptReadOutcome::NoPath | TranscriptReadOutcome::NoText => String::new(),
+                }
+            } else {
+                String::new()
+            };
             if let Some((reason, verdict)) =
                 check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
             {
@@ -9170,10 +9441,22 @@ fn run_dispatch_cmd(args: &[String]) {
                     }
                     return;
                 }
-                let fwd_tool_input =
-                    forward_subagent_tool_input(canonical_ev, &parsed, req.tool_input);
+                if let Err(replay_err) = replay_pending_post_spool(&data_dir) {
+                    if !no_enforce {
+                        emit_dispatch_output(format_dispatch_stop_block(
+                            &rt_lower,
+                            &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
+                        ));
+                    }
+                    return;
+                }
+                let fwd_tool_input = sanitize_tool_input_for_ipc(&forward_subagent_tool_input(
+                    canonical_ev,
+                    &parsed,
+                    req.tool_input,
+                ));
                 let rfx_params = json!({
-                    "event": canonical_ev,
+                    "event": forward_ev,
                     "session": session_id,
                     "call": call_id,
                     "tool": req.tool_name,
@@ -9185,13 +9468,15 @@ fn run_dispatch_cmd(args: &[String]) {
                     "last_assistant_message": stop_msg,
                     "tool_input": fwd_tool_input,
                     "tool_response": json_val(&parsed, &["tool_response", "toolResponse"]).cloned().unwrap_or_else(|| json!({})),
-                    "stderr": parsed.get("stderr").and_then(Value::as_str).unwrap_or(""),
-                    "stdout": parsed.get("stdout").and_then(Value::as_str).unwrap_or(""),
-                    "error": parsed.get("error").and_then(Value::as_str).unwrap_or(""),
+                    "stderr": fwd_stderr,
+                    "stdout": fwd_stdout,
+                    "error": fwd_error_str,
+                    "exit_code": exit_code_val,
                 });
                 let startup_retry_ms = if no_enforce { 0 } else { 1_500 };
                 match try_daemon_reflex_detailed(&data_dir, &rfx_params, 2_500, startup_retry_ms) {
                     DaemonRpcResult::Ok(rfx) => {
+                        let sys_msg = rfx.get("systemMessage").and_then(Value::as_str);
                         if !no_enforce
                             && rfx.get("decision").and_then(Value::as_str) == Some("block")
                         {
@@ -9199,15 +9484,26 @@ fn run_dispatch_cmd(args: &[String]) {
                                 .get("reason")
                                 .and_then(Value::as_str)
                                 .unwrap_or("Vestige SubagentPassport quarantine blocked merge.");
-                            emit_dispatch_output(format_dispatch_stop_block(&rt_lower, reason));
+                            emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
                             return;
                         }
-                        if let Some(ctx_text) = rfx
+                        let ctx_text = rfx
                             .pointer("/hookSpecificOutput/additionalContext")
                             .and_then(Value::as_str)
-                            && let Some(out) =
-                                format_dispatch_context(&rt_lower, canonical_ev, ctx_text)
-                        {
+                            .unwrap_or("");
+                        let mut out_val =
+                            format_dispatch_context(&rt_lower, canonical_ev, ctx_text);
+                        if let Some(sm) = sys_msg {
+                            match &mut out_val {
+                                Some(Value::Object(map)) => {
+                                    map.insert("systemMessage".into(), json!(sm));
+                                }
+                                _ => {
+                                    out_val = Some(json!({ "systemMessage": sm }));
+                                }
+                            }
+                        }
+                        if let Some(out) = out_val {
                             println!("{out}");
                         }
                     }
@@ -9233,10 +9529,14 @@ fn run_dispatch_cmd(args: &[String]) {
                 return;
             }
         }
-        if !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
-            let fwd_tool_input = forward_subagent_tool_input(canonical_ev, &parsed, req.tool_input);
+        if !session_id.is_empty() && (with_reflex || data_dir.join(".serve.endpoint").is_file()) {
+            let fwd_tool_input = sanitize_tool_input_for_ipc(&forward_subagent_tool_input(
+                canonical_ev,
+                &parsed,
+                req.tool_input,
+            ));
             let rfx_params = json!({
-                "event": canonical_ev,
+                "event": forward_ev,
                 "session": session_id,
                 "call": call_id,
                 "tool": req.tool_name,
@@ -9247,28 +9547,54 @@ fn run_dispatch_cmd(args: &[String]) {
                 "agent": req.agent_id.unwrap_or_default(),
                 "tool_input": fwd_tool_input,
                 "tool_response": json_val(&parsed, &["tool_response", "toolResponse"]).cloned().unwrap_or_else(|| json!({})),
-                "stderr": parsed.get("stderr").and_then(Value::as_str).unwrap_or(""),
-                "stdout": parsed.get("stdout").and_then(Value::as_str).unwrap_or(""),
-                "error": parsed.get("error").and_then(Value::as_str).unwrap_or(""),
+                "stderr": fwd_stderr,
+                "stdout": fwd_stdout,
+                "error": fwd_error_str,
+                "exit_code": exit_code_val,
             });
-            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 3_500) {
-                if !no_enforce
-                    && canonical_ev == "SubagentStop"
-                    && rfx.get("decision").and_then(Value::as_str) == Some("block")
-                {
-                    let reason = rfx
-                        .get("reason")
+            match try_daemon_reflex_detailed(&data_dir, &rfx_params, 3_500, 0) {
+                DaemonRpcResult::Ok(rfx) => {
+                    if !no_enforce
+                        && canonical_ev == "SubagentStop"
+                        && rfx.get("decision").and_then(Value::as_str) == Some("block")
+                    {
+                        let reason = rfx
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Vestige SubagentPassport quarantine blocked merge.");
+                        let sys_msg = rfx.get("systemMessage").and_then(Value::as_str);
+                        emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
+                        return;
+                    }
+                    let sys_msg = rfx.get("systemMessage").and_then(Value::as_str);
+                    let ctx_text = rfx
+                        .pointer("/hookSpecificOutput/additionalContext")
                         .and_then(Value::as_str)
-                        .unwrap_or("Vestige SubagentPassport quarantine blocked merge.");
-                    emit_dispatch_output(format_dispatch_stop_block(&rt_lower, reason));
-                    return;
+                        .unwrap_or("");
+                    let mut out_val = format_dispatch_context(&rt_lower, canonical_ev, ctx_text);
+                    if canonical_ev == "SubagentStop"
+                        && let Some(sm) = sys_msg
+                    {
+                        match &mut out_val {
+                            Some(Value::Object(map)) => {
+                                map.insert("systemMessage".into(), json!(sm));
+                            }
+                            _ => {
+                                out_val = Some(json!({ "systemMessage": sm }));
+                            }
+                        }
+                    }
+                    if let Some(out) = out_val {
+                        println!("{out}");
+                    }
                 }
-                if let Some(ctx_text) = rfx
-                    .pointer("/hookSpecificOutput/additionalContext")
-                    .and_then(Value::as_str)
-                    && let Some(out) = format_dispatch_context(&rt_lower, canonical_ev, ctx_text)
-                {
-                    println!("{out}");
+                DaemonRpcResult::Timeout(_)
+                | DaemonRpcResult::Unreachable(_)
+                | DaemonRpcResult::ErrorReply(_)
+                | DaemonRpcResult::BadReply(_) => {
+                    if matches!(forward_ev, "PostToolUse" | "PostToolUseFailure") {
+                        spool_pending_post(&data_dir, &session_id, &rfx_params);
+                    }
                 }
             }
         }
@@ -9305,6 +9631,13 @@ fn run_dispatch_cmd(args: &[String]) {
                 reason: "Empty session_id in PreToolUse hook payload; blocked fail-closed.".into(),
                 is_timeout: false,
             }
+        } else if !is_fail_closed_exempt_read(&req)
+            && let Err(replay_err) = replay_pending_post_spool(&data_dir)
+        {
+            ReflexPreToolVerdict::CouldNotCheck {
+                reason: replay_err,
+                is_timeout: false,
+            }
         } else {
             let effective_call_id = if call_id.trim().is_empty() {
                 format!("vh-{}-{}", std::process::id(), now_telemetry_us())
@@ -9322,7 +9655,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 "host": runtime,
                 "agent": req.agent_id.as_deref().unwrap_or(""),
                 "completed_tools": req.completed_tools,
-                "tool_input": req.tool_input,
+                "tool_input": sanitize_tool_input_for_ipc(&req.tool_input),
             });
             let startup_retry_ms = if is_fail_closed_exempt_read(&req) {
                 0

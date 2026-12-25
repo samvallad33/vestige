@@ -6,6 +6,7 @@ pub mod compiler;
 pub mod mission;
 pub mod robdd;
 pub mod store;
+pub mod waivers;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};

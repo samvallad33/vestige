@@ -11,7 +11,6 @@
 use super::*;
 
 pub(super) const CONTEXT_CAP: usize = 10_000;
-const STOP_BLOCK_CAP: u32 = 2;
 const PERMIT_TTL_SECS: i64 = 15 * 60;
 const MAX_CITATIONS: usize = 32;
 
@@ -61,6 +60,12 @@ pub(super) struct Unpaired {
     pub command: String,
     pub exit_code: i64,
     pub turn: u32,
+    #[serde(default)]
+    pub cause_ids: Vec<String>,
+    #[serde(default)]
+    pub shown_cause_ids: Vec<String>,
+    #[serde(default)]
+    pub last_error: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -160,6 +165,8 @@ pub(super) struct TurnLedger {
     pub effect_snapshots: HashMap<String, FileEffectSnapshot>,
     #[serde(default)]
     pub rejected_disk_debts: Vec<(String, String)>,
+    #[serde(default)]
+    pub subagent_stopped_with_debt: Vec<String>,
 }
 
 impl TurnLedger {
@@ -238,6 +245,8 @@ impl TurnLedger {
             || self.spiral_investigated
             || self.spiral_escalated
             || self.stop_failure.is_some()
+            || !self.rejected_disk_debts.is_empty()
+            || !self.subagent_stopped_with_debt.is_empty()
     }
 }
 
@@ -599,39 +608,6 @@ pub(super) fn observe(
                 ));
             }
         }
-        "SubagentStop" => {
-            if !inp.agent.is_empty()
-                && let Some(fold) =
-                    crate::cognitive_kernel::fold_subagent_stop(storage.as_ref(), &inp.agent)
-            {
-                if fold.branch_merged {
-                    lines.push(format!(
-                        "SubagentPassport `{}` folded ({} trail edges, {} branch writes merged to main).",
-                        fold.passport_id,
-                        fold.trail_edges.len(),
-                        fold.merged_count
-                    ));
-                } else if let Some(err) = fold.merge_error {
-                    let handles_note = if fold.quarantined_handles.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" [{}]", fold.quarantined_handles.join(", "))
-                    };
-                    let msg = format!(
-                        "Output Operator blocked [COGNITIVE-KERNEL]: SubagentPassport `{}` branch merge quarantined{handles_note}: {err}. Verify with an execution receipt or supersede/close via remember(..., supersedes=[...]) before stopping.",
-                        fold.passport_id
-                    );
-                    let s = g.session(&inp.session);
-                    for qid in fold.quarantined_handles {
-                        if !qid.is_empty() && !s.ledger.quarantined_subagent_ids.contains(&qid) {
-                            s.ledger.quarantined_subagent_ids.push(qid);
-                        }
-                    }
-                    s.ledger.quarantined_subagent_error = Some(msg.clone());
-                    lines.push(msg);
-                }
-            }
-        }
         _ => {}
     }
     lines
@@ -797,15 +773,19 @@ fn observe_post_tool_failure(
 ) {
     let spiral_eligible = spiral_counts_failure(inp);
     if spiral_eligible {
-        note_failure(g, inp);
+        note_failure(g, inp, storage);
         let _ = crate::cognitive_kernel::note_post_edit_failure_for_anchors(storage.as_ref());
     }
     let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
     let spiral_msg = {
         let s = g.session(&inp.session);
         s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
-        s.ledger.last_shell_exit_code =
-            i32::try_from(parse_exit(&inp.error).unwrap_or(1)).unwrap_or(1);
+        s.ledger.last_shell_exit_code = i32::try_from(
+            inp.exit_code
+                .or_else(|| parse_exit(&inp.error))
+                .unwrap_or(1),
+        )
+        .unwrap_or(1);
         if spiral_eligible {
             s.ledger.bump_failure_counters(&fail_key, true);
             if s.ledger.consecutive_same_fail >= 3 && !s.ledger.spiral_investigated {
@@ -1352,54 +1332,84 @@ fn explicit_exit_zero_or_unknown(resp: &Value) -> Option<bool> {
 fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
     let agent = inp.agent.clone();
     let s = g.session(&inp.session);
-    let live: HashSet<String> = s
-        .open_failures
-        .iter()
-        .filter(|o| o.agent == agent)
-        .map(|o| o.sig.clone())
-        .collect();
-    s.ledger
-        .unpaired
-        .retain(|u| u.agent != agent || live.contains(&u.sig));
+    let stopped_debt_agents = s.ledger.subagent_stopped_with_debt.clone();
+    let matches_target_agent = |u_agent: &str| {
+        u_agent == agent || (agent.is_empty() && stopped_debt_agents.iter().any(|sa| sa == u_agent))
+    };
     let mcp_has_error = response_has_mcp_error(&inp.tool_response);
-    let exit_ok = !mcp_has_error
+    let resp_exit = explicit_exit_zero_or_unknown(&inp.tool_response);
+    let no_error_exit = inp.exit_code.is_none_or(|c| c == 0) && resp_exit != Some(false);
+    let shell_exit_zero = !mcp_has_error
         && !inp.background
-        && explicit_exit_zero_or_unknown(&inp.tool_response) != Some(false);
-    let is_passing_test_or_build =
-        pairing::is_shell(&inp.tool) && exit_ok && is_build_or_test_verification_cmd(&inp.command);
-    if is_prove(inp) || is_passing_test_or_build {
-        s.ledger.unpaired.retain(|u| u.agent != agent);
-        s.open_failures.retain(|o| o.agent != agent);
+        && no_error_exit
+        && (inp.exit_code == Some(0) || resp_exit == Some(true));
+    let is_passing_shell_verify = pairing::is_shell(&inp.tool) && shell_exit_zero;
+    if is_prove(inp) {
+        s.ledger
+            .unpaired
+            .retain(|u| !matches_target_agent(&u.agent));
+        s.open_failures.retain(|o| !matches_target_agent(&o.agent));
         s.ledger.reset_spiral_state();
-    }
-    if pairing::is_shell(&inp.tool) && !mcp_has_error {
-        s.ledger.last_shell_exit_code = 0;
+    } else if is_passing_shell_verify {
+        s.ledger.unpaired.retain(|u| {
+            !(matches_target_agent(&u.agent) && command_clears_unpaired(&u.command, &inp.command))
+        });
+        let still_open_sigs: HashSet<String> = s
+            .ledger
+            .unpaired
+            .iter()
+            .filter(|u| matches_target_agent(&u.agent))
+            .map(|u| u.sig.clone())
+            .collect();
+        s.open_failures
+            .retain(|o| !matches_target_agent(&o.agent) || still_open_sigs.contains(&o.sig));
         if is_test_execution_command(&inp.command) {
-            let parsed_count = count_executed_tests_from_output(&inp.stdout, &inp.stderr);
-            s.ledger.last_executed_tests = parsed_count.max(1);
-            s.ledger.last_test_stdout = trim_chars(
-                &format!(
-                    "{}
+            s.ledger.reset_spiral_state();
+        }
+    }
+    if pairing::is_shell(&inp.tool) && !mcp_has_error && !inp.background && no_error_exit {
+        if shell_exit_zero {
+            s.ledger.last_shell_exit_code = 0;
+            if is_test_execution_command(&inp.command) {
+                let parsed_count = count_executed_tests_from_output(&inp.stdout, &inp.stderr);
+                s.ledger.last_executed_tests = parsed_count.max(1);
+                s.ledger.last_test_stdout = trim_chars(
+                    &format!(
+                        "{}
 {}",
-                    inp.stdout, inp.stderr
-                ),
-                256,
-            );
-            push_unique(&mut s.ledger.gates, inp.command.trim());
+                        inp.stdout, inp.stderr
+                    ),
+                    256,
+                );
+                push_unique(&mut s.ledger.gates, inp.command.trim());
+            }
+        }
+        let (shell_write_targets, _) = super::shell_ast::extract_write_targets(&inp.command);
+        for raw_t in shell_write_targets {
+            if is_ignored_or_ephemeral_shell_target(&raw_t, &inp.cwd) {
+                continue;
+            }
+            let norm = normalize_repo_path(&raw_t, &inp.cwd);
+            if !norm.is_empty() {
+                push_unique(&mut s.ledger.edited, &norm);
+                s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
+            }
         }
     }
     let cur_fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
     let matches_locked_key = !mcp_has_error
+        && no_error_exit
         && !s.ledger.spiral_fail_key.is_empty()
         && cur_fail_key == s.ledger.spiral_fail_key;
     if matches_locked_key {
         s.ledger.reset_spiral_state();
     }
-    if is_edit_tool(&inp.tool) && !mcp_has_error {
+    if is_edit_tool(&inp.tool) && !mcp_has_error && no_error_exit {
         let declared = extract_all_candidate_paths(&inp.file, &inp.tool_input);
         for d in &declared {
             let norm = normalize_repo_path(d, &inp.cwd);
             push_unique(&mut s.ledger.edited, &norm);
+            s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
         }
         let mut observed: Vec<String> = Vec::new();
         for key in [
@@ -1422,6 +1432,9 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         }
         for collateral in isolate_unexpected_efference_diff(&declared, &observed, &inp.cwd) {
             push_unique(&mut s.ledger.edited, &collateral);
+            s.ledger
+                .saved
+                .retain(|sv| !path_matches_covered(&collateral, sv));
         }
     }
     if pairing::is_shell(&inp.tool)
@@ -1579,17 +1592,334 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
     }
 }
 
-fn note_failure(g: &mut Global, inp: &Input) {
+fn parse_command_program_and_args(cmd: &str) -> Vec<String> {
+    cmd.trim()
+        .split_whitespace()
+        .skip_while(|t| {
+            t.contains('=') && !t.starts_with('-') && !t.contains('/') && !t.contains('\\')
+        })
+        .map(|t| t.trim_matches(['"', '\'']).to_string())
+        .collect()
+}
+
+fn is_unfiltered_same_test_runner(failed_cmd: &str, passing_cmd: &str) -> bool {
+    let f_toks = parse_command_program_and_args(failed_cmd);
+    let p_toks = parse_command_program_and_args(passing_cmd);
+    let (Some(f_head), Some(p_head)) = (f_toks.first(), p_toks.first()) else {
+        return false;
+    };
+    let prog = |raw: &str| -> String {
+        let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+        leaf.strip_suffix(".exe")
+            .unwrap_or(leaf)
+            .to_ascii_lowercase()
+    };
+    let head = prog(p_head);
+    if prog(f_head) != head {
+        return false;
+    }
+    let p_rest: Vec<String> = p_toks
+        .iter()
+        .skip(1)
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    match head.as_str() {
+        "cargo" => {
+            let f_sub = f_toks
+                .iter()
+                .skip(1)
+                .find(|t| !t.starts_with('+'))
+                .map(|s| s.to_ascii_lowercase());
+            let Some(ps) = p_rest.iter().find(|t| !t.starts_with('+')).cloned() else {
+                return false;
+            };
+            if !matches!(ps.as_str(), "test" | "nextest") || f_sub.as_deref() != Some(ps.as_str()) {
+                return false;
+            }
+            p_rest
+                .iter()
+                .skip_while(|t| *t != &ps)
+                .skip(1)
+                .all(|t| t.starts_with('-'))
+        }
+        "pytest" | "vitest" | "jest" | "mocha" => p_rest.iter().all(|t| t.starts_with('-')),
+        "go" => {
+            p_rest.first().map(String::as_str) == Some("test")
+                && p_rest
+                    .iter()
+                    .skip(1)
+                    .all(|t| t == "./..." || t.starts_with('-'))
+        }
+        _ => false,
+    }
+}
+
+fn command_clears_unpaired(failed_cmd: &str, passing_cmd: &str) -> bool {
+    if !is_test_execution_command(passing_cmd) && !is_build_or_test_verification_cmd(passing_cmd) {
+        return false;
+    }
+    if is_test_execution_command(failed_cmd) && !is_test_execution_command(passing_cmd) {
+        return false;
+    }
+    let fn_cmd = normalize_command(failed_cmd);
+    let pn_cmd = normalize_command(passing_cmd);
+    if fn_cmd == pn_cmd {
+        return true;
+    }
+    if is_test_execution_command(failed_cmd) && is_test_execution_command(passing_cmd) {
+        return is_unfiltered_same_test_runner(failed_cmd, passing_cmd);
+    }
+    false
+}
+
+fn is_ignored_or_ephemeral_shell_target(raw: &str, cwd: &str) -> bool {
+    let norm_raw = raw.trim().replace('\\', "/");
+    if norm_raw.is_empty()
+        || matches!(
+            norm_raw.to_ascii_lowercase().as_str(),
+            "/dev/null" | "/dev/stdout" | "/dev/stderr" | "nul" | "-"
+        )
+    {
+        return true;
+    }
+    let low_raw = norm_raw.to_ascii_lowercase();
+    if low_raw.starts_with("/tmp/")
+        || low_raw.starts_with("/var/tmp/")
+        || low_raw.contains("/appdata/local/temp/")
+        || low_raw.starts_with("c:/windows/temp/")
+    {
+        return true;
+    }
+    let rel = normalize_repo_path(raw, cwd);
+    let low_rel = rel.to_ascii_lowercase();
+    if low_rel.starts_with(".git/")
+        || low_rel == ".git"
+        || low_rel.starts_with(".vestige/")
+        || low_rel.starts_with("target/")
+        || low_rel.starts_with("dist/")
+        || low_rel.starts_with("build/")
+        || low_rel.starts_with("node_modules/")
+        || low_rel.starts_with("__pycache__/")
+        || low_rel.starts_with(".next/")
+    {
+        return true;
+    }
+    if !cwd.trim().is_empty()
+        && let Some(root) = find_git_root_for(cwd)
+    {
+        let rel_for_git = strip_dir_prefix_rel(&lexical_collapse_slashes(raw), &root)
+            .unwrap_or_else(|| rel.clone());
+        if let Ok(status) = std::process::Command::new("git")
+            .args(["-C", &root, "check-ignore", "-q", "--", &rel_for_git])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            && status.success()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_rsb_cause_ids(
+    storage: &Arc<Storage>,
+    inp_file: &str,
+    command: &str,
+    error_blob: &str,
+    cwd: &str,
+    edited: &[String],
+    scan_limit: usize,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let mut push_live = |id: &str| {
+        if !retired.contains(id)
+            && !out.iter().any(|x| x == id)
+            && let Ok(Some(node)) = storage.get_node(id)
+            && node.suppression_count == 0
+            && node.is_currently_valid()
+            && !node.tags.iter().any(|t| {
+                t == crate::commit_receipt::AUTO_TAG
+                    || t == crate::commit_receipt::RECEIPT_TAG
+                    || t == "operator-stop"
+            })
+        {
+            out.push(id.to_string());
+        }
+    };
+    for mid in memory_handles(error_blob) {
+        push_live(&mid);
+    }
+    let mut anchors: Vec<String> = Vec::new();
+    let mut push_anchor = |raw: &str| {
+        let norm = raw.trim().replace('\\', "/");
+        if !norm.is_empty() && !anchors.contains(&norm) && anchors.len() < 12 {
+            anchors.push(norm);
+        }
+    };
+    if !inp_file.is_empty() {
+        push_anchor(inp_file);
+    }
+    for p in extract_failure_paths(error_blob)
+        .into_iter()
+        .chain(extract_failure_paths(command))
+    {
+        push_anchor(&p);
+    }
+    for p in edited.iter().rev().take(4) {
+        push_anchor(p);
+    }
+    let cwd_norm = cwd
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let mut start_points: Vec<Value> = Vec::new();
+    let mut seen_sp: HashSet<String> = HashSet::new();
+    let mut push_sp = |sp: &mut Vec<Value>, handle: &str, limit: usize| {
+        for id in storage.resolve_handle(handle).ids.into_iter().take(limit) {
+            if seen_sp.insert(id.clone()) && sp.len() < 16 {
+                sp.push(json!({"kind": "logged_write", "node_id": id}));
+            }
+            push_live(&id);
+        }
+    };
+    for mid in memory_handles(error_blob) {
+        push_sp(&mut start_points, &mid, 2);
+    }
+    for path in &anchors {
+        push_sp(&mut start_points, &format!("file:{path}"), 6);
+        let rel = normalize_repo_path(path, cwd);
+        if !rel.is_empty() && rel != *path {
+            push_sp(&mut start_points, &format!("file:{rel}"), 6);
+        }
+        if !cwd_norm.is_empty()
+            && let Some(stripped) = path
+                .strip_prefix(&cwd_norm)
+                .map(|s| s.trim_start_matches('/'))
+                .filter(|s| !s.is_empty())
+        {
+            push_sp(&mut start_points, &format!("file:{stripped}"), 6);
+        }
+        if start_points.len() < 16 {
+            start_points.push(json!({"kind": "failing_test", "name": path}));
+        }
+    }
+    if !start_points.is_empty()
+        && let Ok(walk) = crate::tools::causal_walk::recorded_backward_walk(
+            storage,
+            Some(json!({"start_points": start_points, "scan_limit": scan_limit})),
+        )
+        && let Some(causes) = walk.get("causes").and_then(Value::as_array)
+    {
+        for cause in causes {
+            if let Some(id) = v_str(cause, &["id"]) {
+                push_live(id);
+            }
+        }
+    }
+    out
+}
+
+fn format_rsb_cause_detail(storage: &Storage, id: &str) -> Option<String> {
+    let node = storage.get_node(id).ok().flatten()?;
+    if node.suppression_count > 0 || !node.is_currently_valid() {
+        return None;
+    }
+    let files: Vec<&str> = node
+        .tags
+        .iter()
+        .filter_map(|t| t.strip_prefix("file:"))
+        .collect();
+    let files_str = if files.is_empty() {
+        String::new()
+    } else {
+        format!(" files=[{}]", files.join(", "))
+    };
+    if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content) {
+        let alts: Vec<String> = dw
+            .rejected_alternatives
+            .iter()
+            .take(4)
+            .map(|a| format!("{} ({})", a.alternative, a.why_rejected))
+            .collect();
+        Some(format!(
+            "  RSB cause `{id}` [{}{}]: Invariant: {} | Root cause: {} | Rejected: {}",
+            node.node_type,
+            files_str,
+            dw.invariant,
+            dw.root_cause,
+            if alts.is_empty() {
+                "none".to_string()
+            } else {
+                alts.join("; ")
+            }
+        ))
+    } else {
+        let clean: String = node
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(format!(
+            "  RSB cause `{id}` [{}{}]: {}",
+            node.node_type,
+            files_str,
+            trim_chars(&clean, 360)
+        ))
+    }
+}
+
+fn note_failure(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
     let agent = inp.agent.clone();
-    let turn = g.session(&inp.session).turn;
-    let exit = parse_exit(&inp.error).unwrap_or(1);
+    let error_blob = if inp.stderr.trim().is_empty() {
+        inp.error.clone()
+    } else if inp.error.trim().is_empty() {
+        inp.stderr.clone()
+    } else {
+        format!("{}\n{}", inp.error, inp.stderr)
+    };
+    let exit = inp
+        .exit_code
+        .or_else(|| parse_exit(&error_blob))
+        .unwrap_or(1);
     let command = if inp.command.is_empty() {
         String::new()
     } else {
         pairing::redact(&inp.command)
     };
+    let last_error = trim_chars(error_blob.trim(), 320);
+    let edited_snap = g.session(&inp.session).ledger.edited.clone();
+    let cause_ids = collect_rsb_cause_ids(
+        storage,
+        &inp.file,
+        &inp.command,
+        &error_blob,
+        &inp.cwd,
+        &edited_snap,
+        25,
+    );
     let current_words = pairing::words_of(&inp.tool, &inp.command);
+    let turn = g.session(&inp.session).turn;
     let s = g.session(&inp.session);
+    for existing in s.ledger.unpaired.iter_mut() {
+        if existing.agent == agent
+            && ((!command.is_empty() && existing.command == command)
+                || (!current_words.is_empty() && existing.command == current_words))
+        {
+            existing.exit_code = exit;
+            if !last_error.is_empty() {
+                existing.last_error.clone_from(&last_error);
+            }
+            for cid in &cause_ids {
+                if !existing.cause_ids.contains(cid) {
+                    existing.cause_ids.push(cid.clone());
+                }
+            }
+        }
+    }
     let fresh: Vec<Unpaired> = s
         .open_failures
         .iter()
@@ -1611,9 +1941,33 @@ fn note_failure(g: &mut Global, inp: &Input) {
             },
             exit_code: exit,
             turn,
+            cause_ids: cause_ids.clone(),
+            shown_cause_ids: Vec::new(),
+            last_error: last_error.clone(),
         })
         .collect();
-    s.ledger.unpaired.extend(fresh);
+    if fresh.is_empty() && !command.is_empty() && pairing::is_shell(&inp.tool) {
+        let sig = super::sha256_prefix(&format!("{}\n{}", inp.tool, command), 16);
+        if !s
+            .ledger
+            .unpaired
+            .iter()
+            .any(|u| u.agent == agent && (u.sig == sig || u.command == command))
+        {
+            s.ledger.unpaired.push(Unpaired {
+                sig,
+                agent,
+                command,
+                exit_code: exit,
+                turn,
+                cause_ids,
+                shown_cause_ids: Vec::new(),
+                last_error,
+            });
+        }
+    } else {
+        s.ledger.unpaired.extend(fresh);
+    }
 }
 
 fn extract_failure_paths(text: &str) -> Vec<String> {
@@ -1782,7 +2136,7 @@ fn stop_decision(
     probes: &ExternalProbes,
     d: &mut HostDecision,
 ) {
-    let reasons = debts(g, inp, storage, probes);
+    let mut reasons = debts(g, inp, storage, probes);
     let agent_key = if inp.agent.is_empty() {
         "__main__".to_string()
     } else {
@@ -1795,20 +2149,49 @@ fn stop_decision(
         .get(&agent_key)
         .copied()
         .unwrap_or(0);
-    let (reason, next, overdue) = apply_valve(blocks, &reasons);
+    if inp.event == "SubagentStop" && !inp.agent.is_empty() {
+        if reasons.is_empty() {
+            if let Some(fold) =
+                crate::cognitive_kernel::fold_subagent_stop(storage.as_ref(), &inp.agent)
+            {
+                if fold.branch_merged {
+                    g.session(&inp.session)
+                        .ledger
+                        .subagent_stopped_with_debt
+                        .retain(|a| a != &inp.agent);
+                } else if let Some(err) = fold.merge_error {
+                    let handles_note = if fold.quarantined_handles.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", fold.quarantined_handles.join(", "))
+                    };
+                    let msg = format!(
+                        "Output Operator blocked [COGNITIVE-KERNEL]: SubagentPassport `{}` branch merge quarantined{handles_note}: {err}. Verify with an execution receipt or supersede/close via remember(..., supersedes=[...]) before stopping.",
+                        fold.passport_id
+                    );
+                    let s = g.session(&inp.session);
+                    for qid in fold.quarantined_handles {
+                        if !qid.is_empty() && !s.ledger.quarantined_subagent_ids.contains(&qid) {
+                            s.ledger.quarantined_subagent_ids.push(qid);
+                        }
+                    }
+                    s.ledger.quarantined_subagent_error = Some(msg.clone());
+                    push_unique(&mut s.ledger.subagent_stopped_with_debt, &inp.agent);
+                    reasons.push(msg);
+                }
+            }
+        } else {
+            let s = g.session(&inp.session);
+            push_unique(&mut s.ledger.subagent_stopped_with_debt, &inp.agent);
+        }
+    }
+    let (reason, next, _overdue) = apply_valve(blocks, &reasons);
     {
         let s = g.session(&inp.session);
         s.ledger.agent_stop_blocks.insert(agent_key, next);
         if inp.agent.is_empty() {
             s.ledger.stop_blocks = next;
         }
-    }
-    if overdue {
-        d.overdue_item = Some(overdue_item(inp, &reasons, next));
-        let summary = trim_chars(&reasons.join(" "), 500);
-        d.system_message = Some(format!(
-            "Vestige bounded Stop escape triggered after {next} blocks with unpaid debts (recorded as OVERDUE in Strata): {summary}"
-        ));
     }
     d.block_reason = reason;
 }
@@ -3993,6 +4376,13 @@ fn debts(
     probes: &ExternalProbes,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
+    let waivers = match vestige_hook::rules::waivers::load_active_waivers(storage.data_dir()) {
+        Ok(w) => w,
+        Err(err) => {
+            reasons.push(format!("Turn blocked [OP-WAIVER-CORRUPT]: {err}"));
+            Vec::new()
+        }
+    };
     if !inp.no_enforce && !inp.last_assistant_message.trim().is_empty() {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
         match try_load_effective_rules_snapshot(storage.data_dir()) {
@@ -4000,6 +4390,12 @@ fn debts(
                 if !snap.rules.is_empty() {
                     let engine = vestige_hook::rules::RuleEngine::new(&snap);
                     for v in engine.evaluate_stop_message(&inp.last_assistant_message) {
+                        if vestige_hook::rules::waivers::is_waived(
+                            &waivers,
+                            &[&v.rule_id, &v.source_memory_id],
+                        ) {
+                            continue;
+                        }
                         reasons.push(format!(
                             "Turn blocked [MEM-RULE {}]: {} (matched: `{}`). Rewrite before stopping.",
                             v.source_memory_id, v.summary, v.matched_snippet
@@ -4015,28 +4411,116 @@ fn debts(
         }
     }
     let agent = inp.agent.clone();
-    let turn = g.session(&inp.session).turn;
-    let unpaired: Vec<Unpaired> = g
+    let agent_key = if agent.is_empty() {
+        "__main__".to_string()
+    } else {
+        agent.clone()
+    };
+    let (prev_blocks, stopped_debt_agents, edited_snap) = {
+        let s = g.session(&inp.session);
+        (
+            s.ledger
+                .agent_stop_blocks
+                .get(&agent_key)
+                .copied()
+                .unwrap_or(0),
+            s.ledger.subagent_stopped_with_debt.clone(),
+            s.ledger.edited.clone(),
+        )
+    };
+    let matches_agent = |u_agent: &str| {
+        u_agent == agent || (agent.is_empty() && stopped_debt_agents.iter().any(|a| a == u_agent))
+    };
+    let mut unpaired_items: Vec<Unpaired> = g
         .session(&inp.session)
         .ledger
         .unpaired
         .iter()
-        .filter(|u| u.agent == agent && u.turn == turn)
+        .filter(|u| matches_agent(&u.agent))
         .cloned()
         .collect();
+    if prev_blocks >= 2 {
+        for u in &mut unpaired_items {
+            if !u.last_error.is_empty() {
+                let wider = collect_rsb_cause_ids(
+                    storage,
+                    "",
+                    &u.command,
+                    &u.last_error,
+                    &inp.cwd,
+                    &edited_snap,
+                    100,
+                );
+                for cid in wider {
+                    if !u.cause_ids.contains(&cid) {
+                        u.cause_ids.push(cid);
+                    }
+                }
+            }
+        }
+    }
     let mut seen_unpaired = HashSet::new();
-    for u in unpaired {
-        let line = format!(
-            "Turn blocked: {} exited {} and has no passing rerun.",
-            if u.command.is_empty() {
-                u.sig
-            } else {
-                u.command
-            },
+    for u in &mut unpaired_items {
+        let cmd_display = if u.command.is_empty() {
+            u.sig.clone()
+        } else {
+            u.command.clone()
+        };
+        let waive_id = vestige_hook::rules::waivers::short_waiver_id("fail", &u.sig);
+        if vestige_hook::rules::waivers::is_waived(&waivers, &[&waive_id, &u.sig, &cmd_display]) {
+            continue;
+        }
+        let mut block_msg = format!(
+            "Turn blocked: {cmd_display} exited {} and has no passing rerun [waive:{waive_id}].",
             u.exit_code
         );
-        if seen_unpaired.insert(line.clone()) {
-            reasons.push(line);
+        if !seen_unpaired.insert(block_msg.clone()) {
+            continue;
+        }
+        let mut cause_lines: Vec<String> = Vec::new();
+        let display_ids: Vec<String> = if prev_blocks >= 2 {
+            let unseen: Vec<String> = u
+                .cause_ids
+                .iter()
+                .filter(|cid| !u.shown_cause_ids.contains(cid))
+                .cloned()
+                .collect();
+            if !unseen.is_empty() {
+                unseen
+            } else {
+                u.cause_ids.clone()
+            }
+        } else {
+            u.cause_ids.clone()
+        };
+        for cid in &display_ids {
+            if let Some(detail) = format_rsb_cause_detail(storage.as_ref(), cid) {
+                if !u.shown_cause_ids.contains(cid) {
+                    u.shown_cause_ids.push(cid.clone());
+                }
+                cause_lines.push(detail);
+            }
+        }
+        if cause_lines.is_empty() {
+            block_msg.push_str(" RSB trace found no prior causal memory for this failure; ask the owner for guidance.");
+        } else {
+            block_msg.push('\n');
+            block_msg.push_str(&cause_lines.join("\n"));
+        }
+        reasons.push(block_msg);
+    }
+    if !unpaired_items.is_empty() {
+        let s = g.session(&inp.session);
+        for upd in unpaired_items {
+            if let Some(slot) = s
+                .ledger
+                .unpaired
+                .iter_mut()
+                .find(|cur| cur.sig == upd.sig && cur.agent == upd.agent)
+            {
+                slot.cause_ids = upd.cause_ids;
+                slot.shown_cause_ids = upd.shown_cause_ids;
+            }
         }
     }
     settle_from_store(g, &inp.session, storage);
@@ -4045,6 +4529,9 @@ fn debts(
         (s.ledger.unreceipted.clone(), s.ledger.receipt_gaps.clone())
     };
     for sha in shas {
+        if vestige_hook::rules::waivers::is_waived(&waivers, &[&sha]) {
+            continue;
+        }
         match gaps.iter().find(|(s, _)| s.eq_ignore_ascii_case(&sha)) {
             Some((_, missing)) => reasons.push(format!(
                 "Turn blocked: the receipt for git commit {sha} leaves out {}. Call remember(...) with them.",
@@ -4075,6 +4562,10 @@ fn debts(
         let mut remaining_disk_debts = Vec::new();
         let disk_base = find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone());
         for (abs_key, rel) in disk_debts {
+            let disk_waive_id = vestige_hook::rules::waivers::short_waiver_id("disk", &rel);
+            if vestige_hook::rules::waivers::is_waived(&waivers, &[&disk_waive_id, &rel]) {
+                continue;
+            }
             let full = Path::new(&disk_base).join(&rel);
             let full_key = canonical_abs_key(&full);
             if full_key != abs_key {
@@ -4092,7 +4583,7 @@ fn debts(
                     &inp.cwd,
                 ) {
                     reasons.push(format!(
-                        "Turn blocked [OP-REJECTED-ALT-DEBT]: `{rel}` on disk contains a rejected value forbidden by an active lesson. Remove the rejected value or supersede the lesson before stopping. {deny}"
+                        "Turn blocked [OP-REJECTED-ALT-DEBT]: `{rel}` on disk contains a rejected value forbidden by an active lesson [waive:{disk_waive_id}]. Remove the rejected value or supersede the lesson before stopping. {deny}"
                     ));
                     remaining_disk_debts.push((abs_key, rel));
                 }
@@ -4114,10 +4605,15 @@ fn debts(
             .iter()
             .map(String::as_str)
             .filter(|path| !saved.iter().any(|sv| path_matches_covered(path, sv)))
+            .filter(|path| {
+                let wid = vestige_hook::rules::waivers::short_waiver_id("edit", path);
+                !vestige_hook::rules::waivers::is_waived(&waivers, &[&wid, path])
+            })
             .collect();
         if !unsaved.is_empty() {
+            let wid = vestige_hook::rules::waivers::short_waiver_id("edit", &unsaved.join(","));
             reasons.push(format!(
-                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt. Call remember(action=\"save\", files=[...], content=..., decision_why={{...}}) covering these files before stopping.",
+                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt [waive:{wid}]. Call remember(action=\"save\", files=[...], content=..., decision_why={{...}}) covering these files before stopping.",
                 unsaved.join(", ")
             ));
         }
@@ -4177,22 +4673,7 @@ pub(super) fn apply_valve(blocks: u32, reasons: &[String]) -> (Option<String>, u
     if reasons.is_empty() {
         return (None, blocks, false);
     }
-    if blocks >= STOP_BLOCK_CAP {
-        return (None, blocks, true);
-    }
-    (Some(reasons.join(" ")), blocks + 1, false)
-}
-
-fn overdue_item(inp: &Input, reasons: &[String], blocks: u32) -> Value {
-    let summary = trim_chars(&reasons.join(" "), 500);
-    json!({
-        "node_type": "intention",
-        "tags": ["OVERDUE", "intention"],
-        "content": format!(
-            "OVERDUE intention. Session {} turn ended after {blocks} Stop blocks with unpaid ledger debts: {summary}. This record is not an execution receipt.",
-            trim_chars(&inp.session, 16)
-        ),
-    })
+    (Some(reasons.join(" ")), blocks.saturating_add(1), false)
 }
 
 fn citation_reasons(
@@ -5271,6 +5752,7 @@ fn commit_exists(cwd: &str, sha: &str) -> bool {
         && std::process::Command::new("git")
             .args(["-C", cwd, "rev-parse", "--verify", "--quiet"])
             .arg(format!("{sha}^{{commit}}"))
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()

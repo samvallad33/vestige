@@ -945,6 +945,37 @@ fn extract_mutating_command_targets(
                 analysis.has_dynamic_write = true;
             }
         }
+        "set-content" | "out-file" | "add-content" => {
+            let mut take_path = false;
+            let mut skip_next = false;
+            let mut first_pos: Option<&String> = None;
+            for (raw, clean) in raw_args.iter().zip(args.iter()) {
+                if take_path {
+                    record_target_word(raw, analysis);
+                    first_pos = None;
+                    break;
+                }
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                let low = clean.to_ascii_lowercase();
+                if matches!(low.as_str(), "-path" | "-literalpath" | "-filepath") {
+                    take_path = true;
+                    continue;
+                }
+                if matches!(low.as_str(), "-value" | "-inputobject" | "-encoding") {
+                    skip_next = true;
+                    continue;
+                }
+                if !low.starts_with('-') && first_pos.is_none() {
+                    first_pos = Some(raw);
+                }
+            }
+            if let Some(raw) = first_pos {
+                record_target_word(raw, analysis);
+            }
+        }
         _ => {}
     }
 }
