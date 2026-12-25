@@ -6099,6 +6099,8 @@ fn is_known_benign_ui_tool(tool: &str) -> bool {
             | "enterplanmode"
             | "exitplanmode"
             | "skill"
+            | "toolsearch"
+            | "tool_search"
             | "update_focus"
             | "update_steps"
             | "ask_question"
