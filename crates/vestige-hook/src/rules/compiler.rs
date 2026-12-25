@@ -464,6 +464,56 @@ fn parse_owner_backtick_prose_rule(
     ))
 }
 
+/// Validates explicit `RULE:` numeric lines (`min`/`max`/`forbid_below_usd`/`forbid_above_usd`),
+/// rejecting `NaN`, `Inf`, `-Inf`, missing, or unparseable amount tokens.
+pub fn validate_rule_lines(content: &str) -> Result<(), String> {
+    let norm_content = normalize_for_scan(content, false);
+    for raw_line in norm_content.lines() {
+        let Some(body) = extract_explicit_rule_body(raw_line) else {
+            continue;
+        };
+        let (core, _) = strip_trailing_surface(body, RuleSurface::AllOutput);
+        let low = core.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "min"
+                | "max"
+                | "forbid_below_usd"
+                | "forbid-below-usd"
+                | "forbid_above_usd"
+                | "forbid-above-usd"
+        ) {
+            return Err(format!(
+                "Invalid numeric RULE line `{raw_line}`: missing amount token"
+            ));
+        }
+        for num_kw in [
+            "min ",
+            "forbid_below_usd ",
+            "forbid-below-usd ",
+            "max ",
+            "forbid_above_usd ",
+            "forbid-above-usd ",
+        ] {
+            if low.starts_with(num_kw) {
+                let rest = core.get(num_kw.len()..).unwrap_or("").trim();
+                let Some(first_tok) = rest.split_whitespace().next() else {
+                    return Err(format!(
+                        "Invalid numeric RULE line `{raw_line}`: missing amount token"
+                    ));
+                };
+                if parse_amount_token(first_tok).is_none() {
+                    return Err(format!(
+                        "Invalid numeric RULE line `{raw_line}`: non-finite or unparseable amount `{first_tok}`"
+                    ));
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_amount_token(tok: &str) -> Option<f64> {
     let trimmed = tok.trim().trim_start_matches('$');
     let without_period = trimmed
@@ -485,6 +535,7 @@ fn parse_amount_token(tok: &str) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .map(|v| v * mult)
+        .filter(|v| v.is_finite())
 }
 
 fn push_unique_lower(vec: &mut Vec<String>, item: &str) {

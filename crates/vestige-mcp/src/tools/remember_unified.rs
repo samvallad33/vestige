@@ -282,6 +282,26 @@ pub async fn execute_with_authority(
         }
     }
 
+    let is_preflight = raw_args
+        .get("previewTagSuggestions")
+        .or_else(|| raw_args.get("preview_tag_suggestions"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || raw_args
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("previewTagSuggestions")
+                        .or_else(|| item.get("preview_tag_suggestions"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                })
+            });
+    if is_preflight && raw_args.get("items").is_some() {
+        return Err("previewTagSuggestions is not supported with batch items".to_string());
+    }
+
     scan_value_for_concealed_unicode(&raw_args, "")?;
     normalize_and_validate_node_types(&mut raw_args)?;
 
@@ -291,6 +311,7 @@ pub async fn execute_with_authority(
 
     let mut supersedes_requires_decision_why = false;
     let mut supersedes_has_code_anchors = false;
+    let mut supersede_target_nodes = Vec::with_capacity(supersedes_ids.len());
     for old_id in &supersedes_ids {
         let old_node = storage
             .get_node(old_id)
@@ -312,6 +333,7 @@ pub async fn execute_with_authority(
             supersedes_has_code_anchors = true;
             supersedes_requires_decision_why = true;
         }
+        supersede_target_nodes.push(old_node);
     }
 
     if !is_control_plane
@@ -329,18 +351,20 @@ pub async fn execute_with_authority(
         parsed.repo_path.is_some() || parsed.files.as_ref().is_some_and(|f| !f.is_empty());
     let machine_receipt = is_machine_receipt(&raw_args, &parsed, is_control_plane);
 
-    // Reject reserved system/authority tags on public MCP remember writes so an
-    // untrusted agent cannot self-mint waivers, human-git authority, or operator receipts.
-    // `commit-receipt` / `commit-receipt-auto` are permitted ONLY on top-level `event`
-    // writes that passed `is_machine_receipt` (`git rev-parse --verify <sha>^{commit}`)
-    // so `vestige hook post-commit` works over daemon-attach IPC while `vestige-mcp` runs.
+    if !machine_receipt {
+        validate_remember_rule_syntax(&raw_args)?;
+    }
+
     // Reject reserved system/authority tags, attributes, and entities on public MCP
     // remember writes so an untrusted agent cannot self-mint waivers, human-git authority,
-    // or operator receipts (`smart_ingest::personal_metadata` folds attributes/entities -> tags).
-    crate::provenance::reject_reserved_provenance_claims_for_surface(
+    // pinned/owner rules, or operator receipts (`smart_ingest::personal_metadata` folds
+    // attributes/entities -> tags). `commit-receipt` / `commit-receipt-auto` are permitted
+    // ONLY on top-level `event` writes that passed `is_machine_receipt`.
+    crate::provenance::reject_reserved_provenance_claims_ext(
         &raw_args,
         machine_receipt,
         is_control_plane,
+        is_preflight,
     )?;
     let mut extra_tags = Vec::new();
     let mut extracted_file_anchors = Vec::new();
@@ -430,6 +454,10 @@ pub async fn execute_with_authority(
 
     let mut ingest_payload = raw_args.clone();
     if let Some(obj) = ingest_payload.as_object_mut() {
+        if is_preflight {
+            obj.remove("preview_tag_suggestions");
+            obj.insert("previewTagSuggestions".into(), json!(true));
+        }
         if parsed.allow_secrets {
             obj.insert("allowSecrets".into(), json!(true));
         }
@@ -523,11 +551,6 @@ pub async fn execute_with_authority(
     // OR bare un-explained research saves BEFORE writing to Strata.
     // Dry-run tag-suggestion preflight (`previewTagSuggestions: true`) writes zero bytes
     // and short-circuits before pre-commit clock advancement and post-ingest side effects.
-    let is_preflight = raw_args
-        .get("previewTagSuggestions")
-        .or_else(|| raw_args.get("preview_tag_suggestions"))
-        .and_then(Value::as_bool)
-        == Some(true);
     let needs_code_gate = if is_control_plane {
         parsed.repo_path.is_some()
             || raw_args.get("repoPath").is_some()
@@ -622,8 +645,38 @@ pub async fn execute_with_authority(
         || parsed
             .tags
             .as_ref()
-            .is_some_and(|ts| ts.iter().any(|t| t.eq_ignore_ascii_case("unverified")));
+            .is_some_and(|ts| ts.iter().any(|t| t.eq_ignore_ascii_case("unverified")))
+        || raw_args
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.to_ascii_uppercase().contains("UNVERIFIED:"))
+                        || item
+                            .get("tags")
+                            .and_then(Value::as_array)
+                            .is_some_and(|ts| {
+                                ts.iter()
+                                    .filter_map(Value::as_str)
+                                    .any(|t| t.eq_ignore_ascii_case("unverified"))
+                            })
+                })
+            });
     let is_subagent_quarantined = !effective_subagent.is_empty() || content_marks_unverified;
+    if !is_preflight {
+        enforce_supersession_and_closure_authority(
+            storage.as_ref(),
+            &raw_args,
+            &parsed,
+            &supersede_target_nodes,
+            &closes_ids,
+            validated_decision_why.is_some(),
+            is_subagent_quarantined,
+            is_control_plane,
+        )?;
+    }
     if !effective_subagent.is_empty()
         && let Some(obj) = ingest_payload.as_object_mut()
     {
@@ -824,10 +877,8 @@ pub async fn execute_with_authority(
                 };
                 let _ = storage.save_intention(&intent_rec);
             }
-            if !machine_receipt
-                && !is_subagent_quarantined
-                && prov_admitted
-                && let Ok(compiled) = vestige_hook::rules::upsert_memory_rules(
+            if !machine_receipt && !is_subagent_quarantined && prov_admitted {
+                let compiled = vestige_hook::rules::upsert_memory_rules(
                     storage.data_dir(),
                     &node.id,
                     &node.content,
@@ -835,8 +886,7 @@ pub async fn execute_with_authority(
                     &node.tags,
                     scope,
                     now_ms,
-                )
-            {
+                )?;
                 for rule in compiled {
                     push_unique(&mut compiled_rule_ids, rule.rule_id);
                 }
@@ -865,6 +915,12 @@ pub async fn execute_with_authority(
             }
             intake_reports.push(json!({ "nodeId": nid, "report": report }));
         }
+    }
+    if !new_node_ids.is_empty()
+        || !explicitly_superseded_ids.is_empty()
+        || !explicitly_closed_ids.is_empty()
+    {
+        crate::tools::reflex::sync_offline_lessons_snapshot(storage.as_ref());
     }
 
     let mut backfill_skipped = 0;
@@ -1120,16 +1176,26 @@ fn normalize_and_validate_node_types(raw: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize_raw_links_and_collect(
-    raw: &mut Value,
+fn collect_links_from_obj(
+    obj: &mut Map<String, Value>,
     supersedes_ids: &mut Vec<String>,
     closes_ids: &mut Vec<String>,
 ) {
-    let Some(links_arr) = raw
-        .as_object_mut()
-        .and_then(|obj| obj.get_mut("links"))
-        .and_then(Value::as_array_mut)
-    else {
+    if let Some(arr) = obj.get("supersedes").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                push_unique(supersedes_ids, s.to_string());
+            }
+        }
+    }
+    if let Some(arr) = obj.get("closes").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                push_unique(closes_ids, s.to_string());
+            }
+        }
+    }
+    let Some(links_arr) = obj.get_mut("links").and_then(Value::as_array_mut) else {
         return;
     };
     for elem in links_arr {
@@ -1146,6 +1212,225 @@ fn normalize_raw_links_and_collect(
             }
         }
     }
+}
+
+fn normalize_raw_links_and_collect(
+    raw: &mut Value,
+    supersedes_ids: &mut Vec<String>,
+    closes_ids: &mut Vec<String>,
+) {
+    let Some(obj) = raw.as_object_mut() else {
+        return;
+    };
+    collect_links_from_obj(obj, supersedes_ids, closes_ids);
+    if let Some(items) = obj.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(item_obj) = item.as_object_mut() {
+                collect_links_from_obj(item_obj, supersedes_ids, closes_ids);
+            }
+        }
+    }
+}
+
+fn validate_remember_rule_syntax(raw: &Value) -> Result<(), String> {
+    if let Some(content) = raw.get("content").and_then(Value::as_str) {
+        vestige_hook::rules::compiler::validate_rule_lines(content)
+            .map_err(|e| format!("INVALID_RULE_SYNTAX: {e}"))?;
+    }
+    if let Some(items) = raw.get("items").and_then(Value::as_array) {
+        for (idx, item) in items.iter().enumerate() {
+            if let Some(content) = item.get("content").and_then(Value::as_str) {
+                vestige_hook::rules::compiler::validate_rule_lines(content)
+                    .map_err(|e| format!("INVALID_RULE_SYNTAX: [item #{idx}] {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn content_contains_rule_directive(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim().trim_start_matches(['-', '*', ' ', '\t']).trim();
+        trimmed
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("RULE:"))
+    })
+}
+
+fn is_hard_blocking_rule_node(node: &vestige_core::KnowledgeNode, has_compiled_rule: bool) -> bool {
+    has_compiled_rule
+        || node.node_type.trim().eq_ignore_ascii_case("rule")
+        || content_contains_rule_directive(&node.content)
+        || node.tags.iter().any(|t| {
+            matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "owner-directive" | "owner" | "owner-rule" | "standing-rule" | "hard-constraint"
+            )
+        })
+}
+
+fn shares_typed_slot_key(old_tags: &[String], new_tags: &[String]) -> bool {
+    fn slot_key(tag: &str) -> Option<&str> {
+        let rest = tag.trim().strip_prefix("slot:")?;
+        let key = rest.split('=').next().unwrap_or(rest).trim();
+        (!key.is_empty()).then_some(key)
+    }
+    old_tags.iter().filter_map(|t| slot_key(t)).any(|ok| {
+        new_tags
+            .iter()
+            .filter_map(|t| slot_key(t))
+            .any(|nk| nk == ok)
+    })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "supersession/closure authority gate inspects target nodes, provenance, and surface"
+)]
+fn enforce_supersession_and_closure_authority(
+    storage: &Storage,
+    raw_args: &Value,
+    parsed: &RememberArgs,
+    supersede_targets: &[vestige_core::KnowledgeNode],
+    closes_ids: &[String],
+    successor_has_decision_why: bool,
+    is_subagent_quarantined: bool,
+    is_control_plane: bool,
+) -> Result<(), String> {
+    if supersede_targets.is_empty() && closes_ids.is_empty() {
+        return Ok(());
+    }
+    if is_subagent_quarantined {
+        return Err(
+            "OWNER_APPROVAL_REQUIRED: quarantined or unverified agent memory cannot supersede or close existing memories."
+                .to_string(),
+        );
+    }
+    if is_control_plane {
+        return Ok(());
+    }
+
+    let compiled_snap = vestige_hook::rules::try_load_snapshot(storage.data_dir());
+    let has_compiled_rule = |id: &str| match &compiled_snap {
+        Ok(Some(snap)) => snap.rules.iter().any(|r| r.source_memory_id == id),
+        Ok(None) => false,
+        Err(_) => true,
+    };
+
+    let successor_is_anchored_decision = effective_node_type(raw_args)
+        .eq_ignore_ascii_case("decision")
+        && successor_has_decision_why
+        && parsed.repo_path.is_some()
+        && parsed.files.as_ref().is_some_and(|f| !f.is_empty());
+    let successor_tags = parsed.tags.as_deref().unwrap_or(&[]);
+
+    for old_node in supersede_targets {
+        let old_id = &old_node.id;
+        let hard_rule = is_hard_blocking_rule_node(old_node, has_compiled_rule(old_id));
+        let is_pinned = old_node
+            .tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case("pinned"));
+        let is_decision_why = old_node.tags.iter().any(|t| t == HAS_DECISION_WHY_TAG)
+            || DecisionWhy::parse_from_content(&old_node.content).is_some();
+
+        if hard_rule {
+            return Err(format!(
+                "OWNER_APPROVAL_REQUIRED: agent cannot supersede or close blocking rule/decision '{old_id}'; owner terminal confirmation required."
+            ));
+        }
+        if is_pinned {
+            let allowed_slot_reconciliation = successor_is_anchored_decision
+                && shares_typed_slot_key(&old_node.tags, successor_tags);
+            if !allowed_slot_reconciliation {
+                return Err(format!(
+                    "OWNER_APPROVAL_REQUIRED: agent cannot supersede or close blocking rule/decision '{old_id}'; owner terminal confirmation required."
+                ));
+            }
+        } else if is_decision_why {
+            let old_rejected: Vec<String> = DecisionWhy::parse_from_content(&old_node.content)
+                .map(|dw| {
+                    dw.rejected_tokens()
+                        .into_iter()
+                        .map(|(tok, _)| tok.to_ascii_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let old_has_blocking_checks = !old_rejected.is_empty();
+            if old_has_blocking_checks {
+                let successor_content = raw_args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let successor_rejected: Vec<String> = raw_args
+                    .get("decision_why")
+                    .or_else(|| raw_args.get("decisionWhy"))
+                    .and_then(|v| serde_json::from_value::<DecisionWhy>(v.clone()).ok())
+                    .or_else(|| DecisionWhy::parse_from_content(successor_content))
+                    .map(|dw| {
+                        dw.rejected_tokens()
+                            .into_iter()
+                            .map(|(tok, _)| tok.to_ascii_lowercase())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let carries_all_rejected = old_rejected
+                    .iter()
+                    .all(|tok| successor_rejected.contains(tok));
+                let old_files: Vec<String> = old_node
+                    .tags
+                    .iter()
+                    .filter_map(|t| t.strip_prefix("file:"))
+                    .map(|f| normalize_file_anchor(f).to_ascii_lowercase())
+                    .filter(|f| !f.is_empty())
+                    .collect();
+                let new_files: Vec<String> = parsed
+                    .files
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|f| normalize_file_anchor(f).to_ascii_lowercase())
+                    .filter(|f| !f.is_empty())
+                    .collect();
+                let carries_all_files = old_files.iter().all(|f| new_files.contains(f));
+                let allowed_slot_reconciliation = successor_is_anchored_decision
+                    && carries_all_files
+                    && shares_typed_slot_key(&old_node.tags, successor_tags);
+                if !allowed_slot_reconciliation
+                    && (!successor_is_anchored_decision
+                        || !carries_all_rejected
+                        || !carries_all_files)
+                {
+                    return Err(format!(
+                        "OWNER_APPROVAL_REQUIRED: agent cannot supersede or close blocking rule/decision '{old_id}' without carrying over its file anchors and rejected checks; owner terminal confirmation required."
+                    ));
+                }
+            } else if !successor_is_anchored_decision {
+                return Err(format!(
+                    "OWNER_APPROVAL_REQUIRED: agent cannot supersede or close blocking rule/decision '{old_id}'; owner terminal confirmation required."
+                ));
+            }
+        }
+    }
+
+    for close_id in closes_ids {
+        if let Ok(Some(old_node)) = storage.get_node(close_id) {
+            let hard_rule = is_hard_blocking_rule_node(&old_node, has_compiled_rule(close_id));
+            let is_pinned = old_node
+                .tags
+                .iter()
+                .any(|t| t.trim().eq_ignore_ascii_case("pinned"));
+            let is_decision_why = old_node.tags.iter().any(|t| t == HAS_DECISION_WHY_TAG)
+                || DecisionWhy::parse_from_content(&old_node.content).is_some();
+            if hard_rule || is_pinned || is_decision_why {
+                return Err(format!(
+                    "OWNER_APPROVAL_REQUIRED: agent cannot supersede or close blocking rule/decision '{close_id}'; owner terminal confirmation required."
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn has_item_force_flag(v: &Value) -> bool {

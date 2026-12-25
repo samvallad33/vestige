@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use crate::rules::compiler::compile_memory_to_rules;
-use crate::rules::{CompiledRule, CompiledRuleSet, RuleSurface};
+use crate::rules::compiler::{compile_memory_to_rules, validate_rule_lines};
+use crate::rules::{CompiledPredicate, CompiledRule, CompiledRuleSet, RuleSurface};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleStoreError {
@@ -50,6 +50,84 @@ pub const RULES_SCHEMA_VERSION: u32 = 3;
 
 pub fn rules_snapshot_path(data_dir: &Path) -> PathBuf {
     data_dir.join("rules").join("compiled_rules.json")
+}
+
+fn rules_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("rules").join("compiled_rules.lock")
+}
+
+fn rules_backup_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("rules").join("compiled_rules.last_good.json")
+}
+
+struct RulesLockGuard {
+    _file: fs::File,
+}
+
+fn acquire_rules_lock(data_dir: &Path) -> Result<RulesLockGuard, String> {
+    let lock_path = rules_lock_path(data_dir);
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create rules dir failed: {e}"))?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("open rules lock {} failed: {e}", lock_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("lock rules {} failed: {e}", lock_path.display()))?;
+    Ok(RulesLockGuard { _file: file })
+}
+
+fn validate_snapshot_rules(rules: &[CompiledRule]) -> Result<(), String> {
+    for rule in rules {
+        match &rule.predicate {
+            CompiledPredicate::NumericFloor { min_value, .. } if !min_value.is_finite() => {
+                return Err(format!(
+                    "refusing to save rule `{}` with non-finite NumericFloor min_value ({min_value})",
+                    rule.rule_id
+                ));
+            }
+            CompiledPredicate::NumericCeiling { max_value, .. } if !max_value.is_finite() => {
+                return Err(format!(
+                    "refusing to save rule `{}` with non-finite NumericCeiling max_value ({max_value})",
+                    rule.rule_id
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let base_name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("compiled_rules.json");
+    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{nanos}", std::process::id()));
+    fs::write(&tmp_path, bytes).map_err(|e| format!("write temp {label} failed: {e}"))?;
+
+    let mut last_err = None;
+    for _ in 0..6u8 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!(
+        "atomic swap {label} failed: {}",
+        last_err.map_or_else(|| "unknown".into(), |e| e.to_string())
+    ))
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -253,7 +331,8 @@ pub fn load_merged_snapshot(primary_dir: &Path, extra_dirs: &[PathBuf]) -> Compi
     base
 }
 
-pub fn save_snapshot_atomic(data_dir: &Path, set: &mut CompiledRuleSet) -> Result<(), String> {
+fn save_snapshot_atomic_locked(data_dir: &Path, set: &mut CompiledRuleSet) -> Result<(), String> {
+    validate_snapshot_rules(&set.rules)?;
     let path = rules_snapshot_path(data_dir);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create rules dir failed: {e}"))?;
@@ -265,30 +344,27 @@ pub fn save_snapshot_atomic(data_dir: &Path, set: &mut CompiledRuleSet) -> Resul
 
     let json =
         serde_json::to_vec_pretty(set).map_err(|e| format!("serialize rules failed: {e}"))?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let tmp_path = path.with_file_name(format!(
-        "compiled_rules.json.tmp.{}.{nanos}",
-        std::process::id()
-    ));
-    fs::write(&tmp_path, &json).map_err(|e| format!("write temp rules file failed: {e}"))?;
-
-    let mut last_err = None;
-    for _ in 0..6u8 {
-        match fs::rename(&tmp_path, &path) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                last_err = Some(err);
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
+    // Verify serialized snapshot round-trips cleanly with matching SHA-256 before swapping.
+    let verified: CompiledRuleSet = serde_json::from_slice(&json)
+        .map_err(|e| format!("verify serialized rules failed: {e}"))?;
+    let verified_sha = canonical_rules_sha256(&verified.rules);
+    if verified.sha256 != verified_sha {
+        return Err(format!(
+            "verify serialized rules sha256 mismatch: expected {}, got {verified_sha}",
+            verified.sha256
+        ));
     }
-    let _ = fs::remove_file(&tmp_path);
-    Err(format!(
-        "atomic swap rules snapshot failed: {}",
-        last_err.map_or_else(|| "unknown".into(), |e| e.to_string())
-    ))
+
+    write_file_atomic(&path, &json, "rules snapshot")?;
+    // Write verified last-good backup ONLY after primary snapshot succeeds so failed saves never wipe it.
+    write_file_atomic(&rules_backup_path(data_dir), &json, "rules backup")?;
+    Ok(())
+}
+
+pub fn save_snapshot_atomic(data_dir: &Path, set: &mut CompiledRuleSet) -> Result<(), String> {
+    validate_snapshot_rules(&set.rules)?;
+    let _lock = acquire_rules_lock(data_dir)?;
+    save_snapshot_atomic_locked(data_dir, set)
 }
 
 pub fn upsert_memory_rules(
@@ -300,17 +376,24 @@ pub fn upsert_memory_rules(
     scope: &str,
     created_at_ms: i64,
 ) -> Result<Vec<CompiledRule>, String> {
+    validate_rule_lines(content)?;
     let compiled =
         compile_memory_to_rules(memory_id, content, node_type, tags, scope, created_at_ms);
-    let mut snap = load_snapshot(data_dir);
+    // Never mutate or create compiled_rules.json when casual prose compiles to 0 rules and no snapshot exists yet.
+    if compiled.is_empty() && !rules_snapshot_path(data_dir).exists() {
+        return Ok(compiled);
+    }
+    let _lock = acquire_rules_lock(data_dir)?;
+    let mut snap = try_load_snapshot(data_dir)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(CompiledRuleSet::default);
     let had_prev = snap.rules.iter().any(|r| r.source_memory_id == memory_id);
-    // Never mutate or create compiled_rules.json when casual prose compiles to 0 rules!
     if !had_prev && compiled.is_empty() {
         return Ok(compiled);
     }
     snap.rules.retain(|r| r.source_memory_id != memory_id);
     snap.rules.extend(compiled.iter().cloned());
-    save_snapshot_atomic(data_dir, &mut snap)?;
+    save_snapshot_atomic_locked(data_dir, &mut snap)?;
     Ok(compiled)
 }
 
@@ -318,6 +401,7 @@ pub fn remove_memory_rules(data_dir: &Path, memory_id: &str) -> Result<usize, St
     if !rules_snapshot_path(data_dir).exists() {
         return Ok(0);
     }
+    let _lock = acquire_rules_lock(data_dir)?;
     let mut snap = try_load_snapshot(data_dir)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(CompiledRuleSet::default);
@@ -325,7 +409,7 @@ pub fn remove_memory_rules(data_dir: &Path, memory_id: &str) -> Result<usize, St
     snap.rules.retain(|r| r.source_memory_id != memory_id);
     let removed = before.saturating_sub(snap.rules.len());
     if removed > 0 {
-        save_snapshot_atomic(data_dir, &mut snap)?;
+        save_snapshot_atomic_locked(data_dir, &mut snap)?;
     }
     Ok(removed)
 }
@@ -334,8 +418,10 @@ pub fn bootstrap_snapshot<'a, I>(data_dir: &Path, memories: I) -> Result<Compile
 where
     I: IntoIterator<Item = (&'a str, &'a str, &'a str, &'a [String], &'a str, i64)>,
 {
+    let _lock = acquire_rules_lock(data_dir)?;
     let mut snap = try_load_snapshot(data_dir)
-        .map_err(|e| e.to_string())?
+        .ok()
+        .flatten()
         .unwrap_or_else(CompiledRuleSet::default);
     let mut seen_ids = HashSet::new();
     snap.rules = memories
@@ -343,7 +429,7 @@ where
         .flat_map(|(id, c, nt, tags, sc, ts)| compile_memory_to_rules(id, c, nt, tags, sc, ts))
         .filter(|r| seen_ids.insert(r.rule_id.clone()))
         .collect();
-    save_snapshot_atomic(data_dir, &mut snap)?;
+    save_snapshot_atomic_locked(data_dir, &mut snap)?;
     Ok(snap)
 }
 
