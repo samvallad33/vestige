@@ -696,7 +696,11 @@ fn observe_post_tool_use(
             cap_vec_tail(&mut s.ledger.completed_tools, 128);
         }
         if is_causal_walk_fence(inp) && !mcp_has_error {
-            let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+            let fence_cwd = v_str(&inp.tool_input, &["repoPath", "repo_path"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&inp.cwd);
+            let cwd_path = (!fence_cwd.is_empty()).then(|| Path::new(fence_cwd));
             record_fenced_files(storage.as_ref(), &mut s.ledger.fenced_files, inp, cwd_path);
         }
         if is_causal_walk_tool(inp) && !mcp_has_error {
@@ -6378,17 +6382,26 @@ fn record_fenced_files(
     cwd: Option<&Path>,
 ) {
     let active_scope = "user";
+    let base_cwd = cwd.and_then(|p| p.to_str()).unwrap_or(&inp.cwd);
+    let base_has_git = !base_cwd.trim().is_empty() && find_git_root_for(base_cwd).is_some();
     let mut push_path = |raw: &str| {
         let trimmed = raw.trim();
         let stripped = trimmed
             .strip_prefix("file:")
             .or_else(|| trimmed.strip_prefix("FILE:"))
             .unwrap_or(trimmed);
-        let norm = normalize_repo_path(stripped, &inp.cwd);
+        let norm_slash = stripped.replace('\\', "/");
+        let is_abs = norm_slash.starts_with('/') || has_win_drive_prefix(&norm_slash);
+        let detected_root = (!base_has_git && is_abs)
+            .then(|| find_git_root_for(&canonicalize_deepest_path(stripped)))
+            .flatten();
+        let effective_cwd = detected_root.as_deref().unwrap_or(base_cwd);
+        let norm = normalize_repo_path(stripped, effective_cwd);
         if norm.is_empty() {
             return;
         }
-        let sigs = compute_file_fence_sigs(storage, &norm, cwd, active_scope);
+        let eff_cwd_path = (!effective_cwd.trim().is_empty()).then(|| Path::new(effective_cwd));
+        let sigs = compute_file_fence_sigs(storage, &norm, eff_cwd_path, active_scope);
         if sigs.is_empty() {
             if !fenced.iter().any(|f| f == &norm) {
                 fenced.push(norm);
@@ -7477,6 +7490,68 @@ mod tests {
                 .contains("UNSAVED-EDITS"),
             "unsaved edits must remain enforced even with grounded idk: {:?}",
             grounded_with_edit.block_reason
+        );
+    }
+
+    #[test]
+    fn causal_walk_fence_uses_repopath_when_host_cwd_is_outside_repo() {
+        let (td, mut g, storage) = mk_global_and_storage();
+        let outside_dir = td.path().join("outside");
+        let repo_dir = td.path().join("repo");
+        let _ = std::fs::create_dir_all(&outside_dir);
+        let _ = std::fs::create_dir_all(repo_dir.join("src"));
+        let _ = std::fs::create_dir_all(repo_dir.join(".git"));
+        let target_abs = repo_dir.join("src/guarded.rs");
+        let _ = std::fs::write(&target_abs, "pub fn x() {}\n");
+
+        let outside_cwd = outside_dir.to_string_lossy().to_string();
+        let repo_cwd = repo_dir.to_string_lossy().to_string();
+        let sess = "sess-fence-repopath";
+
+        let _ = storage.ingest(vestige_core::IngestInput {
+            content: "Guarded file src/guarded.rs invariant.".to_string(),
+            node_type: "decision".to_string(),
+            tags: vec![
+                "owner-directive".to_string(),
+                "file:src/guarded.rs".to_string(),
+            ],
+            ..Default::default()
+        });
+
+        let mut fence_post =
+            mk_input("PostToolUse", sess, "mcp__vestige__causal_walk", &outside_cwd);
+        fence_post.tool_input = json!({
+            "action": "fence",
+            "repoPath": repo_cwd,
+            "targets": ["src/guarded.rs"]
+        });
+        fence_post.tool_response = json!({"fences": []});
+        let _ = observe(&mut g, &fence_post, &storage, &ExternalProbes::default());
+
+        let sigs = g
+            .sessions
+            .get(sess)
+            .map(|s| s.ledger.fenced_files.clone())
+            .unwrap_or_default();
+        assert!(
+            sigs.iter().any(|s| s.starts_with("src/guarded.rs#mem-")),
+            "expected hashed fence sig from repoPath even when host cwd is outside repo: {sigs:?}"
+        );
+
+        let abs_str = target_abs.to_string_lossy().to_string();
+        let mut edit_pre = mk_input("PreToolUse", sess, "Edit", &outside_cwd);
+        edit_pre.file = abs_str.clone();
+        edit_pre.tool_input = json!({
+            "file_path": abs_str,
+            "old_string": "pub fn x() {}",
+            "new_string": "pub fn x() -> u32 { 1 }"
+        });
+        let mut d = HostDecision::default();
+        pre_tool_decision(&mut g, &edit_pre, &storage, &mut d);
+        assert!(
+            d.permission_decision.is_none(),
+            "Edit after causal_walk(fence, repoPath=...) must recognize fenced file: {:?}",
+            d.permission_reason
         );
     }
 }

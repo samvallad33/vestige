@@ -189,6 +189,8 @@ pub struct GateReceipt {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_receipt: Option<String>,
     pub action_digest: String,
     pub provider_id: String,
     pub latency_us: u64,
@@ -491,14 +493,38 @@ pub fn grant_single_use_permit(
     };
     let mut verdict = GuardEvalVerdict::allow("owner-tty", 0);
     verdict.reason = format!("Owner granted single-use permit for {action_digest}.");
+    let receipts_path = today_receipts_path(operator_home);
+    let stop_receipt = find_latest_stop_digest_for_action(&receipts_path, action_digest);
     let _ = append_receipt_with_decision_and_action(
-        &today_receipts_path(operator_home),
+        &receipts_path,
         &req,
         &verdict,
         Some("PERMIT_GRANTED"),
         Some(action_digest.to_string()),
+        stop_receipt,
     )?;
     Ok(permit_path)
+}
+
+fn find_latest_stop_digest_for_action(receipts_path: &Path, action_digest: &str) -> Option<String> {
+    let raw = fs::read_to_string(receipts_path).ok()?;
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if val.get("decision").and_then(Value::as_str) == Some("STOP")
+            && val.get("action_digest").and_then(Value::as_str) == Some(action_digest)
+            && let Some(digest) = val.get("digest").and_then(Value::as_str)
+            && !digest.trim().is_empty()
+        {
+            return Some(digest.to_string());
+        }
+    }
+    None
 }
 
 pub fn append_receipt_with_decision(
@@ -507,7 +533,7 @@ pub fn append_receipt_with_decision(
     verdict: &GuardEvalVerdict,
     decision_override: Option<&str>,
 ) -> std::io::Result<GateReceipt> {
-    append_receipt_with_decision_and_action(path, req, verdict, decision_override, None)
+    append_receipt_with_decision_and_action(path, req, verdict, decision_override, None, None)
 }
 
 fn append_receipt_with_decision_and_action(
@@ -516,6 +542,7 @@ fn append_receipt_with_decision_and_action(
     verdict: &GuardEvalVerdict,
     decision_override: Option<&str>,
     action_override: Option<String>,
+    stop_receipt: Option<String>,
 ) -> std::io::Result<GateReceipt> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -568,6 +595,7 @@ fn append_receipt_with_decision_and_action(
         why: verdict.reason.clone(),
         detail: Some(verdict.reason.clone()),
         gate_version: Some(format!("vestige-gate-{}", env!("CARGO_PKG_VERSION"))),
+        stop_receipt,
         action_digest: action_override.unwrap_or_else(|| compute_action_digest(req)),
         provider_id: verdict.provider_id.clone(),
         latency_us: verdict.latency_us,
@@ -3939,5 +3967,62 @@ pub fn request_from_hook_stdin(source: &str, raw_stdin: &str) -> GuardEvalReques
         parse_error,
         passport_token,
         agent_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(
+        clippy::expect_used,
+        reason = "unit test fixture creates disposable temp directory and receipts"
+    )]
+    #[test]
+    fn permit_granted_records_stop_receipt_digest_and_preserves_chain() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let op_home = td.path().join("operator");
+        let rpath = today_receipts_path(&op_home);
+        let req = GuardEvalRequest {
+            event: "PreToolUse".to_string(),
+            runtime: "claude".to_string(),
+            tool_name: "Bash".to_string(),
+            command: Some("rm -rf /tmp/demo".to_string()),
+            session_id: "sess-permit-test".to_string(),
+            ..Default::default()
+        };
+        let ad = compute_action_digest(&req);
+        let verdict = GuardEvalVerdict::deny(
+            "native-rust",
+            "OP-REJECTED-ALT",
+            Some("ASI02".to_string()),
+            "Denied by rule",
+            42,
+        );
+        let stop_receipt =
+            append_receipt_with_decision(&rpath, &req, &verdict, None).expect("write STOP");
+        assert_eq!(stop_receipt.decision, "STOP");
+
+        let _permit_file =
+            grant_single_use_permit(&op_home, &ad, "owner-tty").expect("grant permit");
+        let raw = fs::read_to_string(&rpath).expect("read receipts");
+        let rows: Vec<Value> = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        let grant_row = rows.last().expect("grant row");
+        assert_eq!(
+            grant_row.get("decision").and_then(Value::as_str),
+            Some("PERMIT_GRANTED")
+        );
+        assert_eq!(
+            grant_row.get("stop_receipt").and_then(Value::as_str),
+            Some(stop_receipt.digest.as_str())
+        );
+
+        let (checked, breaks) = verify_receipts_chain(&op_home);
+        assert_eq!(checked, 2);
+        assert!(breaks.is_empty(), "receipt chain breaks: {breaks:?}");
     }
 }

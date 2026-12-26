@@ -1171,7 +1171,7 @@ impl GateRow {
         match kind.as_str() {
             "STOP" => is_rule(&row.rule).then_some(row),
             "ALLOW" => (row.via == "law_lift" || !row.action.is_empty()).then_some(row),
-            "PERMIT_GRANTED" => is_digest(&row.stop_receipt).then_some(row),
+            "PERMIT_GRANTED" => (is_digest(&row.stop_receipt) || !row.action.is_empty()).then_some(row),
             _ => None,
         }
     }
@@ -1975,7 +1975,14 @@ fn take_jobs(g: &mut Global, session: &str) -> Vec<Job> {
         }
         let target = if row.kind == "PERMIT_GRANTED" {
             let want = trim_chars(&row.stop_receipt, 16);
-            g.p.open.iter().find(|s| s.d16 == want).cloned()
+            (!want.is_empty())
+                .then(|| g.p.open.iter().find(|s| s.d16 == want).cloned())
+                .flatten()
+                .or_else(|| {
+                    (!row.action.is_empty())
+                        .then(|| g.p.open.iter().rev().find(|s| s.action == row.action).cloned())
+                        .flatten()
+                })
         } else {
             g.p.open
                 .iter()
