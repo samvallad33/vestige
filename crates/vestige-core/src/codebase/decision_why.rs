@@ -516,6 +516,68 @@ fn canonicalize_code_spacing(s: &str) -> String {
     out
 }
 
+/// Strip single type annotations between an identifier and `=` (`NAME: u32 = 2` -> `NAME = 2`,
+/// `MAX_RETRIES: number = 5` -> `MAX_RETRIES = 5`, `x: Option<u32> = None` -> `x = None`) while
+/// leaving `::` paths, struct/object literals, function parameters, and `==`/`=>` untouched.
+fn strip_type_annotations_before_eq(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b':'
+            && (i == 0 || bytes.get(i - 1) != Some(&b':'))
+            && bytes.get(i + 1) != Some(&b':')
+            && out
+                .iter()
+                .rev()
+                .find(|&&p| !p.is_ascii_whitespace())
+                .is_some_and(|&p| is_ascii_ident_byte(p))
+        {
+            let mut j = i + 1;
+            let mut depth = 0usize;
+            let mut found_eq = None;
+            while let Some(&c) = bytes.get(j) {
+                match c {
+                    b'<' | b'(' | b'[' => depth = depth.saturating_add(1),
+                    b'>' | b')' | b']' => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    b'=' if depth == 0 => {
+                        let prev = bytes.get(j.saturating_sub(1)).copied();
+                        let next = bytes.get(j + 1).copied();
+                        if !matches!(prev, Some(b'!' | b'<' | b'>' | b'='))
+                            && !matches!(next, Some(b'=' | b'>'))
+                        {
+                            found_eq = Some(j);
+                        }
+                        break;
+                    }
+                    b';' | b',' | b'{' | b'}' | b'\n' | b'\r' | b'?' if depth == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(eq_idx) = found_eq {
+                while out.last().is_some_and(u8::is_ascii_whitespace) {
+                    out.pop();
+                }
+                i = eq_idx;
+                continue;
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn canonicalize_code_untyped(s: &str) -> String {
+    canonicalize_code_spacing(&strip_type_annotations_before_eq(s))
+}
+
 fn extract_backticked_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
@@ -878,24 +940,32 @@ impl DecisionWhy {
             return None;
         }
         let canon_new = canonicalize_code_spacing(&lexed_new);
+        let untyped_new = canonicalize_code_untyped(&lexed_new);
         let lexed_old = old_text.map(strip_executable_code_only);
         let canon_old = lexed_old.as_deref().map(canonicalize_code_spacing);
+        let untyped_old = lexed_old.as_deref().map(canonicalize_code_untyped);
 
-        let matches_token = |raw_code: &str, canon_code: &str, tok: &str| {
+        let matches_token = |raw_code: &str, canon_code: &str, untyped_code: &str, tok: &str| {
             if is_ident_only(tok) {
                 contains_ident_bounded(raw_code, tok)
             } else {
                 let canon_tok = canonicalize_code_spacing(tok);
-                raw_code.contains(tok) || (!canon_tok.is_empty() && canon_code.contains(&canon_tok))
+                let untyped_tok = canonicalize_code_untyped(tok);
+                raw_code.contains(tok)
+                    || (!canon_tok.is_empty() && canon_code.contains(&canon_tok))
+                    || (!untyped_tok.is_empty()
+                        && untyped_tok.contains('=')
+                        && untyped_code.contains(&untyped_tok))
             }
         };
 
         for (tok, why) in self.rejected_tokens() {
-            let in_new = matches_token(&lexed_new, &canon_new, &tok);
+            let in_new = matches_token(&lexed_new, &canon_new, &untyped_new, &tok);
             let in_old = lexed_old
                 .as_deref()
                 .zip(canon_old.as_deref())
-                .is_some_and(|(ro, co)| matches_token(ro, co, &tok));
+                .zip(untyped_old.as_deref())
+                .is_some_and(|((ro, co), uo)| matches_token(ro, co, uo, &tok));
             if in_new && !in_old {
                 return Some((tok, why));
             }
@@ -915,24 +985,32 @@ impl DecisionWhy {
             return None;
         }
         let canon_new = canonicalize_code_spacing(shell_cmd);
+        let untyped_new = canonicalize_code_untyped(shell_cmd);
         let lexed_old = old_file_text.map(strip_executable_code_only);
         let canon_old = lexed_old.as_deref().map(canonicalize_code_spacing);
+        let untyped_old = lexed_old.as_deref().map(canonicalize_code_untyped);
 
-        let matches_token = |raw_text: &str, canon_text: &str, tok: &str| {
+        let matches_token = |raw_text: &str, canon_text: &str, untyped_text: &str, tok: &str| {
             if is_ident_only(tok) {
                 contains_ident_bounded(raw_text, tok)
             } else {
                 let canon_tok = canonicalize_code_spacing(tok);
-                raw_text.contains(tok) || (!canon_tok.is_empty() && canon_text.contains(&canon_tok))
+                let untyped_tok = canonicalize_code_untyped(tok);
+                raw_text.contains(tok)
+                    || (!canon_tok.is_empty() && canon_text.contains(&canon_tok))
+                    || (!untyped_tok.is_empty()
+                        && untyped_tok.contains('=')
+                        && untyped_text.contains(&untyped_tok))
             }
         };
 
         for (tok, why) in self.rejected_tokens() {
-            let in_new = matches_token(shell_cmd, &canon_new, &tok);
+            let in_new = matches_token(shell_cmd, &canon_new, &untyped_new, &tok);
             let in_old = lexed_old
                 .as_deref()
                 .zip(canon_old.as_deref())
-                .is_some_and(|(ro, co)| matches_token(ro, co, &tok));
+                .zip(untyped_old.as_deref())
+                .is_some_and(|((ro, co), uo)| matches_token(ro, co, uo, &tok));
             if in_new && !in_old {
                 return Some((tok, why));
             }

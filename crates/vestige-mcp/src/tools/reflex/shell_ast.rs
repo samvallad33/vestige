@@ -47,7 +47,15 @@ pub fn analyze_shell(command: &str) -> ShellAnalysis {
 /// Extract static write targets plus whether the command contains any dynamic,
 /// process-substitution, `eval`, or unparseable write target (`fail closed`).
 pub fn extract_write_targets(command: &str) -> (Vec<String>, bool) {
-    let mut analysis = analyze_shell(command);
+    let analysis = analyze_shell(command);
+    let has_dynamic_write = analysis.has_dynamic_write;
+    let targets = write_targets_from_analysis(&analysis);
+    (targets, has_dynamic_write)
+}
+
+/// Apply `cd`/`pushd` relative-path prefixing to a previously computed [`ShellAnalysis`].
+pub fn write_targets_from_analysis(analysis: &ShellAnalysis) -> Vec<String> {
+    let mut targets = analysis.write_targets.clone();
     // `cd dir && write x` writes dir/x.
     let mut cds = analysis
         .simple_commands
@@ -58,13 +66,13 @@ pub fn extract_write_targets(command: &str) -> (Vec<String>, bool) {
         && let Some(dir) = cd.words.get(1).filter(|d| !d.starts_with(['-', '~', '$']))
     {
         let dir = dir.trim_end_matches(['/', '\\']).to_string();
-        for t in &mut analysis.write_targets {
+        for t in &mut targets {
             if !t.starts_with(['/', '~', '$']) && t.as_bytes().get(1) != Some(&b':') {
                 *t = format!("{dir}/{t}");
             }
         }
     }
-    (analysis.write_targets, analysis.has_dynamic_write)
+    targets
 }
 
 /// True when any parsed command in `command` (including wrappers and `-c` scripts)
@@ -1028,7 +1036,7 @@ fn push_static_target(clean: &str, analysis: &mut ShellAnalysis) {
     }
 }
 
-fn exe_basename(raw: &str) -> String {
+pub(super) fn exe_basename(raw: &str) -> String {
     let unquoted = unquote_word(raw);
     let base = unquoted.rsplit(['/', '\\']).next().unwrap_or(&unquoted);
     base.strip_suffix(".exe")

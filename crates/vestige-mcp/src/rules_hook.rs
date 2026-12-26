@@ -327,7 +327,19 @@ pub fn collect_authoritative_rules(
             repo_roots,
         });
     }
-    items.sort_by(|a, b| a.enforced.cmp(&b.enforced).then_with(|| a.id.cmp(&b.id)));
+    // Enforced owner/authority rules always lead so historical decision notes never starve them.
+    items.sort_by(|a, b| {
+        let auth = |item: &vestige_hook::rules::OfflineRuleContextItem| {
+            item.tags
+                .iter()
+                .any(|t| vestige_hook::rules::is_authority_tag(t))
+                || item.node_type.eq_ignore_ascii_case("rule")
+        };
+        b.enforced
+            .cmp(&a.enforced)
+            .then_with(|| auth(b).cmp(&auth(a)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     items
 }
 

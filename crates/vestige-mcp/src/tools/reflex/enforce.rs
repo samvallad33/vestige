@@ -88,6 +88,8 @@ pub(super) struct FileEffectSnapshot {
     pub abs_path: String,
     pub blake3_hex: String,
     pub bytes: Vec<u8>,
+    pub file_len: u64,
+    pub file_mtime: Option<std::time::SystemTime>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -632,7 +634,7 @@ fn observe_post_tool_use(
     note_store_receipts(g, inp, storage);
     if !inp.no_enforce && !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
         let s = g.session(&inp.session);
-        let reverted = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
+        let reverted = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd, false);
         lines.extend(reverted);
     }
     {
@@ -2668,19 +2670,33 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     // Verify no out-of-band / background rejected write landed on disk before running the next tool or commit.
     if !inp.no_enforce && !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
         let s = g.session(&inp.session);
-        let reverted = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
+        let reverted = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd, false);
         if let Some(first_rev) = reverted.first() {
             d.deny_pre_tool(first_rev.clone());
             return;
         }
     }
-    let dw_protected_files = if effective_is_shell {
-        active_decision_why_files(storage.as_ref(), &inp.cwd)
+    let dw_entry = if effective_is_shell {
+        let dw_repo = RepoScope::new(&inp.cwd);
+        Some((
+            dw_repo,
+            active_decision_why_cached(storage.as_ref(), &inp.cwd),
+        ))
     } else {
-        Vec::new()
+        None
     };
+    let (dw_protected_files, dw_matcher) = dw_entry
+        .as_ref()
+        .map_or((Vec::new(), None), |(_, entry)| entry.clone());
     let (shell_static_targets, shell_hidden_var_target) = if effective_is_shell {
-        extract_shell_write_candidates(&inp.command, &inp.cwd, &dw_protected_files)
+        let repo_ref = dw_entry.as_ref().map(|(r, _)| r);
+        extract_shell_write_candidates_fast(
+            &inp.command,
+            &inp.cwd,
+            &dw_protected_files,
+            dw_matcher.as_deref(),
+            repo_ref,
+        )
     } else {
         (Vec::new(), false)
     };
@@ -3597,6 +3613,7 @@ fn classify_repo_rel_fence(
             );
         }
     };
+    let repo = RepoScope::new(cwd_str);
     let mut owner_entries = Vec::new();
     let mut advisory_entries = Vec::new();
     for id in storage.resolve_handle(&exact_tag).ids {
@@ -3624,7 +3641,7 @@ fn classify_repo_rel_fence(
         if node.suppression_count > 0 || !node.is_currently_valid() {
             continue;
         }
-        if !cwd_str.is_empty() && !repo_tag_matches_cwd(&node.tags, cwd_str) {
+        if !repo.matches(&node.tags) {
             continue;
         }
         let has_exact_tag = node.tags.iter().any(|t| t.replace('\\', "/") == exact_tag);
@@ -3691,6 +3708,7 @@ fn compute_file_fence_sigs(
     let Ok(retired) = storage.superseded_node_ids() else {
         return vec![clean];
     };
+    let repo = RepoScope::new(cwd_str);
     let mut sigs = Vec::new();
     for id in storage.resolve_handle(&exact_tag).ids {
         if retired.contains(&id) {
@@ -3704,7 +3722,7 @@ fn compute_file_fence_sigs(
         };
         if node.suppression_count > 0
             || !node.is_currently_valid()
-            || (!cwd_str.is_empty() && !repo_tag_matches_cwd(&node.tags, cwd_str))
+            || !repo.matches(&node.tags)
             || !node.tags.iter().any(|t| t.replace('\\', "/") == exact_tag)
         {
             continue;
@@ -3954,51 +3972,132 @@ fn worktree_parent_root(repo_root: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn repo_tag_matches_cwd(tags: &[String], cwd: &str) -> bool {
-    if cwd.trim().is_empty() {
-        return true;
-    }
-    let cur_base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
-    let cur_norm = normalize_repo_tag_path(&cur_base);
-    let wt_parent = worktree_parent_root(&cur_base);
-    let cur_leaf = Path::new(&cur_norm)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+/// The repo a call stands in, read from disk once. Build it before a loop over records: finding the repo
+/// takes several disk reads and the answer is the same for every record in one check.
+pub(crate) struct RepoScope {
+    /// `None` when the call names no directory, which matches every record.
+    here: Option<RepoHere>,
+}
 
-    let mut git_roots = Vec::new();
-    let mut named_repos = Vec::new();
-    for tag in tags {
-        if let Some(v) = tag.strip_prefix("git-root:") {
-            let norm = normalize_repo_tag_path(v);
-            if !norm.is_empty() {
-                git_roots.push(norm);
-            }
-        } else if let Some(v) = tag
-            .strip_prefix("repo:")
-            .or_else(|| tag.strip_prefix("project:"))
-            .or_else(|| tag.strip_prefix("codebase:"))
-        {
-            let norm = normalize_repo_tag_path(v);
-            if !norm.is_empty() {
-                named_repos.push(norm);
-            }
+struct RepoHere {
+    raw_root: String,
+    cwd_canon: String,
+    root: String,
+    worktree_parent: Option<String>,
+    leaf: String,
+}
+
+impl RepoScope {
+    pub(crate) fn new(cwd: &str) -> Self {
+        if cwd.trim().is_empty() {
+            return Self { here: None };
+        }
+        let raw_root = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+        let cwd_canon = canonicalize_deepest_path(&lexical_collapse_slashes(cwd.trim()));
+        let root = normalize_repo_tag_path(&raw_root);
+        let leaf = Path::new(&root)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        Self {
+            here: Some(RepoHere {
+                worktree_parent: worktree_parent_root(&raw_root),
+                raw_root,
+                cwd_canon,
+                root,
+                leaf,
+            }),
         }
     }
-    if !git_roots.is_empty() {
-        return git_roots
-            .iter()
-            .any(|r| *r == cur_norm || wt_parent.as_deref() == Some(r.as_str()));
+
+    pub(crate) fn raw_root(&self) -> Option<&str> {
+        self.here.as_ref().map(|h| h.raw_root.as_str())
     }
-    if !named_repos.is_empty() {
-        return named_repos.iter().any(|r| {
-            *r == cur_norm
-                || wt_parent.as_deref() == Some(r.as_str())
-                || (!r.contains('/') && !cur_leaf.is_empty() && *r == cur_leaf)
-        });
+
+    pub(crate) fn root_key(&self) -> &str {
+        self.here.as_ref().map_or("", |h| h.root.as_str())
     }
-    true
+
+    pub(crate) fn normalize_path(&self, raw: &str, cwd: &str) -> String {
+        let Some(here) = &self.here else {
+            return normalize_repo_path(raw, cwd);
+        };
+        let base = raw.trim().split('#').next().unwrap_or("");
+        let no_range = match base.rsplit_once(':') {
+            Some((prefix, suffix))
+                if !suffix.is_empty()
+                    && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                    && suffix.bytes().any(|b| b.is_ascii_digit()) =>
+            {
+                prefix
+            }
+            _ => base,
+        };
+        let trimmed = no_range.trim().replace('\\', "/");
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let is_abs = trimmed.starts_with('/') || has_win_drive_prefix(&trimmed);
+        let combined = if is_abs || cwd.trim().is_empty() {
+            lexical_collapse_slashes(&trimmed)
+        } else {
+            lexical_collapse_slashes(&format!("{}/{}", here.cwd_canon, trimmed))
+        };
+        // Fast path: lexically clean path inside the precomputed repo root needs zero disk syscalls.
+        if let Some(rel) = strip_dir_prefix_rel(&combined, &here.raw_root) {
+            return rel;
+        }
+        let resolved = canonicalize_deepest_path(&combined);
+        if let Some(rel) = strip_dir_prefix_rel(&resolved, &here.raw_root) {
+            return rel;
+        }
+        if let Some(git_root) = find_git_root_for(&resolved)
+            && let Some(rel) = strip_dir_prefix_rel(&resolved, &git_root)
+        {
+            return rel;
+        }
+        if let Some(rel) = strip_dir_prefix_rel(&resolved, &here.cwd_canon) {
+            return rel;
+        }
+        resolved.trim_start_matches("./").to_string()
+    }
+
+    pub(crate) fn matches(&self, tags: &[String]) -> bool {
+        let Some(here) = &self.here else {
+            return true;
+        };
+        let mut git_roots = Vec::new();
+        let mut named_repos = Vec::new();
+        for tag in tags {
+            if let Some(v) = tag.strip_prefix("git-root:") {
+                let norm = normalize_repo_tag_path(v);
+                if !norm.is_empty() {
+                    git_roots.push(norm);
+                }
+            } else if let Some(v) = tag
+                .strip_prefix("repo:")
+                .or_else(|| tag.strip_prefix("project:"))
+                .or_else(|| tag.strip_prefix("codebase:"))
+            {
+                let norm = normalize_repo_tag_path(v);
+                if !norm.is_empty() {
+                    named_repos.push(norm);
+                }
+            }
+        }
+        let is_here =
+            |r: &String| *r == here.root || here.worktree_parent.as_deref() == Some(r.as_str());
+        if !git_roots.is_empty() {
+            return git_roots.iter().any(is_here);
+        }
+        if !named_repos.is_empty() {
+            return named_repos.iter().any(|r| {
+                is_here(r) || (!r.contains('/') && !here.leaf.is_empty() && *r == here.leaf)
+            });
+        }
+        true
+    }
 }
 
 fn check_counterfactual_rejected_alternatives(
@@ -4013,13 +4112,37 @@ fn check_counterfactual_rejected_alternatives(
     if new_body.is_empty() {
         return None;
     }
-    let retired = match storage.superseded_node_ids() {
-        Ok(ids) => ids,
-        Err(err) => {
-            return Some(format!(
-                "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to load superseded_node_ids for `{norm_file}` ({err}); failing closed."
-            ));
-        }
+    let repo = RepoScope::new(cwd);
+    check_counterfactual_rejected_alternatives_with_scope(
+        storage, norm_file, candidate, old_text, new_body, &repo, None,
+    )
+}
+
+fn check_counterfactual_rejected_alternatives_with_scope(
+    storage: &Storage,
+    norm_file: &str,
+    candidate: &str,
+    old_text: Option<&str>,
+    new_body: &str,
+    repo: &RepoScope,
+    retired_opt: Option<&HashSet<String>>,
+) -> Option<String> {
+    if new_body.trim().is_empty() {
+        return None;
+    }
+    let owned_retired;
+    let retired = if let Some(r) = retired_opt {
+        r
+    } else {
+        owned_retired = match storage.superseded_node_ids() {
+            Ok(ids) => ids,
+            Err(err) => {
+                return Some(format!(
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to load superseded_node_ids for `{norm_file}` ({err}); failing closed."
+                ));
+            }
+        };
+        &owned_retired
     };
     let mut handles = vec![format!("file:{norm_file}")];
     let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
@@ -4044,7 +4167,7 @@ fn check_counterfactual_rejected_alternatives(
             if node.suppression_count > 0 || !node.is_currently_valid() {
                 continue;
             }
-            if !repo_tag_matches_cwd(&node.tags, cwd) {
+            if !repo.matches(&node.tags) {
                 continue;
             }
             if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
@@ -4076,6 +4199,7 @@ fn check_counterfactual_rejected_alternatives_shell(
     if shell_cmd.trim().is_empty() {
         return None;
     }
+    let repo = RepoScope::new(cwd);
     let retired = match storage.superseded_node_ids() {
         Ok(ids) => ids,
         Err(err) => {
@@ -4107,7 +4231,7 @@ fn check_counterfactual_rejected_alternatives_shell(
             if node.suppression_count > 0 || !node.is_currently_valid() {
                 continue;
             }
-            if !repo_tag_matches_cwd(&node.tags, cwd) {
+            if !repo.matches(&node.tags) {
                 continue;
             }
             if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
@@ -4129,10 +4253,41 @@ fn check_counterfactual_rejected_alternatives_shell(
     None
 }
 
-fn active_decision_why_files(storage: &Storage, cwd: &str) -> Vec<String> {
-    let Ok(retired) = storage.superseded_node_ids() else {
-        return Vec::new();
-    };
+type ProtectedFilesEntry = (
+    Vec<String>,
+    Option<Arc<daachorse::DoubleArrayAhoCorasick<u32>>>,
+);
+
+struct CachedDwFiles {
+    log_head: u64,
+    at: Instant,
+    files: Vec<String>,
+    matcher: Option<Arc<daachorse::DoubleArrayAhoCorasick<u32>>>,
+}
+
+fn build_protected_files_matcher(
+    files: &[String],
+) -> Option<Arc<daachorse::DoubleArrayAhoCorasick<u32>>> {
+    let mut pat_set: Vec<(&str, u32)> = Vec::with_capacity(files.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(files.len());
+    for (idx, pf) in files.iter().enumerate() {
+        let Ok(pat_id) = u32::try_from(idx) else {
+            break;
+        };
+        if !pf.is_empty() && seen.insert(pf.as_str()) {
+            pat_set.push((pf.as_str(), pat_id));
+        }
+    }
+    if pat_set.is_empty() {
+        return None;
+    }
+    daachorse::DoubleArrayAhoCorasick::with_values(pat_set)
+        .ok()
+        .map(Arc::new)
+}
+
+fn compute_active_decision_why_files(storage: &Storage, repo: &RepoScope) -> Option<Vec<String>> {
+    let retired = storage.superseded_node_ids().ok()?; // SILENT-OK: caller never caches None so transient read errors fail open only for zero retries
     let mut out = Vec::new();
     for id in storage.resolve_handle("has:decision-why").ids {
         if retired.contains(&id) {
@@ -4144,7 +4299,7 @@ fn active_decision_why_files(storage: &Storage, cwd: &str) -> Vec<String> {
         if node.suppression_count > 0 || !node.is_currently_valid() {
             continue;
         }
-        if !repo_tag_matches_cwd(&node.tags, cwd) {
+        if !repo.matches(&node.tags) {
             continue;
         }
         for tag in &node.tags {
@@ -4156,7 +4311,58 @@ fn active_decision_why_files(storage: &Storage, cwd: &str) -> Vec<String> {
             }
         }
     }
-    out
+    Some(out)
+}
+
+fn active_decision_why_cached_with_scope(
+    storage: &Storage,
+    repo: &RepoScope,
+) -> ProtectedFilesEntry {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(PathBuf, String), CachedDwFiles>>,
+    > = std::sync::OnceLock::new();
+
+    let log_head = crate::strata_memory::head_seq(storage);
+    let cache_key = (storage.data_dir().to_path_buf(), repo.root_key().to_string());
+    if let Some(head) = log_head {
+        let guard = CACHE
+            .get_or_init(std::sync::Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get(&cache_key)
+            && entry.log_head == head
+            && entry.at.elapsed() < OFFLINE_COPY_MAX_AGE
+        {
+            return (entry.files.clone(), entry.matcher.clone());
+        }
+    }
+    let Some(files) = compute_active_decision_why_files(storage, repo) else {
+        // Never cache a failed read: keep previous good cache entry if present, or return empty uncached.
+        tracing::error!("active_decision_why_files failed to read superseded_node_ids; skipping cache insert");
+        return (Vec::new(), None);
+    };
+    let matcher = build_protected_files_matcher(&files);
+    if let Some(head) = log_head {
+        let mut guard = CACHE
+            .get_or_init(std::sync::Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            cache_key,
+            CachedDwFiles {
+                log_head: head,
+                at: Instant::now(),
+                files: files.clone(),
+                matcher: matcher.clone(),
+            },
+        );
+    }
+    (files, matcher)
+}
+
+fn active_decision_why_cached(storage: &Storage, cwd: &str) -> ProtectedFilesEntry {
+    let repo = RepoScope::new(cwd);
+    active_decision_why_cached_with_scope(storage, &repo)
 }
 
 fn read_repo_file_text(rel_path: &str, cwd: &str) -> Option<String> {
@@ -4174,16 +4380,29 @@ fn read_repo_file_text(rel_path: &str, cwd: &str) -> Option<String> {
 
 fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str) {
     const MAX_SNAP_BYTES: u64 = 2 * 1024 * 1024;
-    let base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    let repo = RepoScope::new(cwd);
+    let base = repo.raw_root().unwrap_or(cwd);
     if base.trim().is_empty() {
         return;
     }
-    for rel in active_decision_why_files(storage, cwd) {
-        let abs = Path::new(&base).join(&rel);
+    let (protected_files, _) = active_decision_why_cached_with_scope(storage, &repo);
+    for rel in protected_files {
+        let abs = Path::new(base).join(&rel);
         let Ok(meta) = std::fs::metadata(&abs) else {
             continue;
         };
         if !meta.is_file() || meta.len() > MAX_SNAP_BYTES {
+            continue;
+        }
+        let file_len = meta.len();
+        let file_mtime = meta.modified().ok();
+        let fast_key = normalize_repo_tag_path(&abs.to_string_lossy());
+        if file_mtime.is_some()
+            && let Some(prev) = ledger.effect_snapshots.get(&fast_key)
+            && prev.rel_path == rel
+            && prev.file_len == file_len
+            && prev.file_mtime == file_mtime
+        {
             continue;
         }
         let Ok(bytes) = std::fs::read(&abs) else {
@@ -4198,39 +4417,82 @@ fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &st
                 abs_path: abs_key,
                 blake3_hex,
                 bytes,
+                file_len,
+                file_mtime,
             },
         );
     }
 }
 
+/// Fast pure-Rust check via `gix` whether the worktree file bytes match the `HEAD` tree blob OID.
+/// Returns `Some(true)` on exact match; `None` on error or mismatch so callers can fall back to `git diff`.
+fn gix_file_matches_head(base: &str, rel: &str, abs: &Path) -> Option<bool> {
+    let repo = gix::open(base).ok()?; // SILENT-OK: falls back to git diff below
+    let head_tree = repo.head_tree().ok()?; // SILENT-OK: falls back to git diff below
+    let entry = head_tree
+        .lookup_entry_by_path(Path::new(rel))
+        .ok()??; // SILENT-OK: falls back to git diff below
+    let bytes = std::fs::read(abs).ok()?; // SILENT-OK: falls back to git diff below
+    let oid = gix::objs::compute_hash(repo.object_hash(), gix::object::Kind::Blob, &bytes).ok()?; // SILENT-OK: falls back to git diff below
+    (oid == entry.id().detach()).then_some(true)
+}
+
 /// True when the file is exactly what git has checked out and this session has not committed:
 /// the value came from a branch switch, pull or the repo itself, not from the agent.
 fn came_from_git(ledger: &TurnLedger, base: &str, rel: &str) -> bool {
-    ledger.commits.is_empty()
-        && ledger.unreceipted.is_empty()
-        && std::process::Command::new("git")
-            .args(["-C", base, "diff", "--quiet", "HEAD", "--", rel])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|st| st.success())
+    if !ledger.commits.is_empty() || !ledger.unreceipted.is_empty() {
+        return false;
+    }
+    let abs = Path::new(base).join(rel);
+    if gix_file_matches_head(base, rel, &abs) == Some(true) {
+        return true;
+    }
+    std::process::Command::new("git")
+        .args(["-C", base, "diff", "--quiet", "HEAD", "--", rel])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success())
 }
 
-fn verify_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str) -> Vec<String> {
+fn verify_effect_snapshots(
+    ledger: &mut TurnLedger,
+    storage: &Storage,
+    cwd: &str,
+    force_full_hash: bool,
+) -> Vec<String> {
     const MAX_SNAP_BYTES: u64 = 2 * 1024 * 1024;
-    let base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    let repo = RepoScope::new(cwd);
+    let base = repo.raw_root().unwrap_or(cwd);
     if base.trim().is_empty() {
         return Vec::new();
     }
-    let protected_files = active_decision_why_files(storage, cwd);
+    let (protected_files, _) = active_decision_why_cached_with_scope(storage, &repo);
+    let mut retired_cache: Option<HashSet<String>> = None;
     let mut alerts = Vec::new();
     for rel in protected_files {
-        let abs = Path::new(&base).join(&rel);
+        let abs = Path::new(base).join(&rel);
         let Ok(meta) = std::fs::metadata(&abs) else {
             continue;
         };
         if !meta.is_file() || meta.len() > MAX_SNAP_BYTES {
+            continue;
+        }
+        let file_len = meta.len();
+        let file_mtime = meta.modified().ok();
+        let fast_key = normalize_repo_tag_path(&abs.to_string_lossy());
+        if !force_full_hash
+            && file_mtime.is_some()
+            && let Some(prev) = ledger.effect_snapshots.get(&fast_key)
+            && prev.rel_path == rel
+            && prev.file_len == file_len
+            && prev.file_mtime == file_mtime
+            && !ledger
+                .rejected_disk_debts
+                .iter()
+                .any(|(k, _)| k == &prev.abs_path)
+        {
             continue;
         }
         let Ok(cur_bytes) = std::fs::read(&abs) else {
@@ -4238,24 +4500,31 @@ fn verify_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str
         };
         let abs_key = canonical_abs_key(&abs);
         let cur_hex = blake3::hash(&cur_bytes).to_hex().to_string();
+        let has_disk_debt = ledger
+            .rejected_disk_debts
+            .iter()
+            .any(|(k, _)| k == &abs_key);
+        let retired_ref = if retired_cache.is_none() {
+            retired_cache = storage.superseded_node_ids().ok();
+            retired_cache.as_ref()
+        } else {
+            retired_cache.as_ref()
+        };
         let Some(prev_snap) = ledger.effect_snapshots.get(&abs_key).cloned() else {
             let cur_s = String::from_utf8_lossy(&cur_bytes);
-            if check_counterfactual_rejected_alternatives(
+            if check_counterfactual_rejected_alternatives_with_scope(
                 storage,
                 &rel,
                 &rel,
                 None,
-                Some(&cur_s),
-                cwd,
+                cur_s.trim(),
+                &repo,
+                retired_ref,
             )
             .is_some()
-                && !came_from_git(ledger, &base, &rel)
+                && !came_from_git(ledger, base, &rel)
             {
-                if !ledger
-                    .rejected_disk_debts
-                    .iter()
-                    .any(|(k, _)| k == &abs_key)
-                {
+                if !has_disk_debt {
                     ledger
                         .rejected_disk_debts
                         .push((abs_key.clone(), rel.clone()));
@@ -4270,6 +4539,8 @@ fn verify_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str
                     abs_path: abs_key,
                     blake3_hex: cur_hex,
                     bytes: cur_bytes,
+                    file_len,
+                    file_mtime,
                 },
             );
             continue;
@@ -4278,42 +4549,46 @@ fn verify_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str
             continue;
         }
         if prev_snap.blake3_hex == cur_hex {
-            let cur_s = String::from_utf8_lossy(&cur_bytes);
-            if check_counterfactual_rejected_alternatives(
-                storage,
-                &rel,
-                &rel,
-                None,
-                Some(&cur_s),
-                cwd,
-            )
-            .is_none()
-            {
-                ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
+            if let Some(slot) = ledger.effect_snapshots.get_mut(&abs_key) {
+                slot.file_len = file_len;
+                slot.file_mtime = file_mtime;
+            }
+            if has_disk_debt {
+                let cur_s = String::from_utf8_lossy(&cur_bytes);
+                if check_counterfactual_rejected_alternatives_with_scope(
+                    storage,
+                    &rel,
+                    &rel,
+                    None,
+                    cur_s.trim(),
+                    &repo,
+                    retired_ref,
+                )
+                .is_none()
+                {
+                    ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
+                }
             }
             continue;
         }
         push_unique(&mut ledger.edited, &rel);
         let old_s = String::from_utf8_lossy(&prev_snap.bytes);
         let new_s = String::from_utf8_lossy(&cur_bytes);
-        if let Some(deny) = check_counterfactual_rejected_alternatives(
+        if let Some(deny) = check_counterfactual_rejected_alternatives_with_scope(
             storage,
             &rel,
             &rel,
             Some(&old_s),
-            Some(&new_s),
-            cwd,
+            new_s.trim(),
+            &repo,
+            retired_ref,
         ) {
             // Never write the user's file: the change may be their own work or a branch switch.
             // The debt holds Stop until the value is gone.
-            if came_from_git(ledger, &base, &rel) {
+            if came_from_git(ledger, base, &rel) {
                 ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
             } else {
-                if !ledger
-                    .rejected_disk_debts
-                    .iter()
-                    .any(|(k, _)| k == &abs_key)
-                {
+                if !has_disk_debt {
                     ledger
                         .rejected_disk_debts
                         .push((abs_key.clone(), rel.clone()));
@@ -4322,60 +4597,77 @@ fn verify_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str
                     "Vestige Effect Gate [OP-REJECTED-ALT]: `{rel}` now contains a rejected value. Your file was not changed. Remove the value before finishing. {deny}"
                 ));
             }
-            ledger.effect_snapshots.insert(
-                abs_key.clone(),
-                FileEffectSnapshot {
-                    rel_path: rel,
-                    abs_path: abs_key,
-                    blake3_hex: cur_hex,
-                    bytes: cur_bytes,
-                },
-            );
-        } else {
-            let cur_s = String::from_utf8_lossy(&cur_bytes);
-            if check_counterfactual_rejected_alternatives(
+        } else if has_disk_debt
+            && check_counterfactual_rejected_alternatives_with_scope(
                 storage,
                 &rel,
                 &rel,
                 None,
-                Some(&cur_s),
-                cwd,
+                new_s.trim(),
+                &repo,
+                retired_ref,
             )
             .is_none()
-            {
-                ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
-            }
-            ledger.effect_snapshots.insert(
-                abs_key.clone(),
-                FileEffectSnapshot {
-                    rel_path: rel,
-                    abs_path: abs_key,
-                    blake3_hex: cur_hex,
-                    bytes: cur_bytes,
-                },
-            );
+        {
+            ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
         }
+        ledger.effect_snapshots.insert(
+            abs_key.clone(),
+            FileEffectSnapshot {
+                rel_path: rel,
+                abs_path: abs_key,
+                blake3_hex: cur_hex,
+                bytes: cur_bytes,
+                file_len,
+                file_mtime,
+            },
+        );
     }
     alerts
 }
 
-fn extract_shell_write_candidates(
+fn is_shell_path_boundary(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'\'' | b'"' | b';' | b'|' | b'&' | b'(' | b')' | b'>' | b'<' | b',' | b'='
+        )
+}
+
+fn is_known_script_or_file_writer_cmd(cmd: &super::shell_ast::ParsedCommand) -> bool {
+    let Some(first) = cmd.words.first() else {
+        return false;
+    };
+    let exe = super::shell_ast::exe_basename(first);
+    match exe.as_str() {
+        // `sed -n` and `sed 's/a/b/'` without `-i` only read/print to stdout; only `-i`/`--in-place` mutates files.
+        "sed" => cmd.words.iter().skip(1).any(|a| {
+            a == "-i" || a == "--in-place" || a.starts_with("-i") || a.starts_with("--in-place=")
+        }),
+        "perl" => cmd.words.iter().skip(1).any(|a| {
+            a == "-i" || a == "-pi" || a.starts_with("-i") || a.starts_with("-pi") || a == "-e"
+        }),
+        "tee" | "patch" | "python" | "python3" | "py" | "node" | "ruby" | "set-content"
+        | "out-file" | "add-content" | "pwsh" | "powershell" => true,
+        _ => false,
+    }
+}
+
+fn extract_shell_write_candidates_fast(
     cmd: &str,
     cwd: &str,
     protected_files: &[String],
+    matcher: Option<&daachorse::DoubleArrayAhoCorasick<u32>>,
+    repo_opt: Option<&RepoScope>,
 ) -> (Vec<String>, bool) {
-    let (mut targets, _dyn_flag) = super::shell_ast::extract_write_targets(cmd);
-    let low = cmd.to_ascii_lowercase();
-    let has_shell_writer = low.contains("sed ")
-        || low.contains("perl ")
-        || low.contains("tee ")
-        || low.contains("patch ")
-        || low.contains("python")
-        || low.contains("set-content")
-        || low.contains("out-file")
-        || low.contains("add-content")
-        || low.contains("<<")
-        || low.contains('>');
+    let analysis = super::shell_ast::analyze_shell(cmd);
+    let mut targets = super::shell_ast::write_targets_from_analysis(&analysis);
+    let has_ast_writer = analysis
+        .simple_commands
+        .iter()
+        .any(is_known_script_or_file_writer_cmd);
+    let has_shell_writer =
+        !targets.is_empty() || analysis.parse_failed || analysis.has_dynamic_write || has_ast_writer;
     let mut hidden_var = false;
     if has_shell_writer {
         // Detect redirection or sed/tee target hidden in a variable (`> "$f"`, `> $target`, `tee $f`).
@@ -4393,32 +4685,57 @@ fn extract_shell_write_candidates(
                 }
             }
         }
-        // Match any literal whole-path token referencing an active Decision-Why file (never substring).
-        for pf in protected_files {
-            let pf_norm_raw = pf.trim_start_matches("./").replace('\\', "/");
-            let norm_pf = normalize_repo_path(pf, cwd);
-            let suffix = format!("/{pf_norm_raw}");
-            let mentions_pf = cmd
-                .split(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '>' | '<' | ',' | '='
-                        )
-                })
-                .any(|tok| {
-                    let t = tok.trim_start_matches("./").replace('\\', "/");
-                    if t.is_empty() {
-                        return false;
+        if !protected_files.is_empty() {
+            let cmd_slash = cmd.replace('\\', "/");
+            let bytes = cmd_slash.as_bytes();
+            let owned_matcher;
+            let ac = if let Some(m) = matcher {
+                Some(m)
+            } else {
+                owned_matcher = build_protected_files_matcher(protected_files);
+                owned_matcher.as_deref()
+            };
+            if let Some(ac) = ac {
+                for m in ac.find_overlapping_iter(&cmd_slash) {
+                    let start = m.start();
+                    let end = m.end();
+                    let left_ok = start == 0
+                        || bytes
+                            .get(start.saturating_sub(1))
+                            .is_some_and(|&b| is_shell_path_boundary(b) || b == b'/');
+                    let right_ok =
+                        end == bytes.len() || bytes.get(end).is_some_and(|&b| is_shell_path_boundary(b));
+                    if left_ok
+                        && right_ok
+                        && let Some(pf) = protected_files.get(m.value() as usize)
+                        && !targets.iter().any(|x| x == pf)
+                    {
+                        targets.push(pf.clone());
                     }
-                    let t_norm = normalize_repo_path(&t, cwd);
-                    t == pf_norm_raw
-                        || (!norm_pf.is_empty()
-                            && (t == norm_pf || (!t_norm.is_empty() && t_norm == norm_pf)))
-                        || (!pf_norm_raw.is_empty() && t.ends_with(&suffix))
-                });
-            if mentions_pf && !targets.iter().any(|x| x == pf) {
-                targets.push(pf.clone());
+                }
+            }
+            // Only resolve tokens containing `..` (e.g., `src/sub/../file.rs`) through the filesystem.
+            if cmd_slash.contains("..") {
+                let owned_repo;
+                let repo = if let Some(r) = repo_opt {
+                    r
+                } else {
+                    owned_repo = RepoScope::new(cwd);
+                    &owned_repo
+                };
+                let resolved_dotdot: HashSet<String> = cmd_slash
+                    .split(|c: char| c.is_ascii_whitespace() || is_shell_path_boundary(c as u8))
+                    .filter(|t| t.contains(".."))
+                    .map(|t| repo.normalize_path(t.trim_start_matches("./"), cwd))
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if !resolved_dotdot.is_empty() {
+                    for pf in protected_files {
+                        if !targets.iter().any(|x| x == pf) && resolved_dotdot.contains(pf) {
+                            targets.push(pf.clone());
+                        }
+                    }
+                }
             }
         }
     }
@@ -4993,7 +5310,7 @@ fn debts(
     {
         let (reverted, disk_debts) = {
             let s = g.session(&inp.session);
-            let rev = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
+            let rev = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd, true);
             (rev, s.ledger.rejected_disk_debts.clone())
         };
         reasons.extend(reverted);
@@ -5787,7 +6104,7 @@ fn canonicalize_deepest_path(p: &str) -> String {
         probe = parent;
     }
     if probe.exists()
-        && let Ok(mut canon) = std::fs::canonicalize(probe)
+        && let Ok(mut canon) = dunce::canonicalize(probe)
     {
         for comp in suffix.into_iter().rev() {
             canon.push(comp);
