@@ -167,6 +167,14 @@ pub(super) struct TurnLedger {
     pub require_causal_walk_this_turn: bool,
     #[serde(default)]
     pub causal_walk_satisfied_this_turn: bool,
+    #[serde(default)]
+    pub causal_walk_empty_this_turn: bool,
+    #[serde(default)]
+    pub research_required_before_edit: bool,
+    #[serde(default)]
+    pub subagents_spawned_this_turn: u32,
+    #[serde(default)]
+    pub spawned_subagent_ids: Vec<String>,
 }
 
 impl TurnLedger {
@@ -191,6 +199,10 @@ impl TurnLedger {
         self.pending_steer_halt = None;
         self.require_causal_walk_this_turn = false;
         self.causal_walk_satisfied_this_turn = false;
+        self.causal_walk_empty_this_turn = false;
+        self.research_required_before_edit = false;
+        self.subagents_spawned_this_turn = 0;
+        self.spawned_subagent_ids.clear();
         if self.quarantined_subagent_ids.is_empty() {
             self.quarantined_subagent_error = None;
         }
@@ -244,6 +256,9 @@ impl TurnLedger {
             || !self.rejected_disk_debts.is_empty()
             || !self.subagent_stopped_with_debt.is_empty()
             || self.require_causal_walk_this_turn
+            || self.causal_walk_empty_this_turn
+            || self.research_required_before_edit
+            || !self.researched.is_empty()
     }
 }
 
@@ -527,6 +542,10 @@ pub(super) fn observe(
                 s.ledger.last_prompt.clone_from(&inp.prompt);
                 s.ledger.require_causal_walk_this_turn = need_walk;
                 s.ledger.causal_walk_satisfied_this_turn = false;
+                s.ledger.causal_walk_empty_this_turn = false;
+                s.ledger.research_required_before_edit = false;
+                s.ledger.subagents_spawned_this_turn = 0;
+                s.ledger.spawned_subagent_ids.clear();
             }
             lines.extend(handle_lines(g, inp, storage));
             lines.extend(resume_lines(g, inp));
@@ -605,6 +624,10 @@ pub(super) fn observe(
             }
             lines.extend(sub_lines);
             if !inp.agent.is_empty() {
+                push_unique(
+                    &mut g.session(&inp.session).ledger.spawned_subagent_ids,
+                    &inp.agent,
+                );
                 let parent_held: Vec<String> =
                     held_ids(g, &inp.session, "").into_iter().take(16).collect();
                 let (passport, branch) = crate::cognitive_kernel::issue_subagent_passport(
@@ -654,7 +677,15 @@ fn observe_post_tool_use(
         }
         if hides_failed_tests(inp) {
             let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
-            lines.extend(s.ledger.count_repeated_failure(&fail_key, inp));
+            s.ledger.bump_failure_counters(&fail_key);
+            let repeated = s.ledger.count_repeated_failure(&fail_key, inp);
+            if s.ledger.causal_walk_empty_this_turn
+                && s.ledger.researched.is_empty()
+                && (s.ledger.consecutive_same_fail >= 2 || repeated.is_some())
+            {
+                s.ledger.research_required_before_edit = true;
+            }
+            lines.extend(repeated);
         }
         let mcp_has_error = response_has_mcp_error(&inp.tool_response);
         if !mcp_has_error
@@ -670,6 +701,20 @@ fn observe_post_tool_use(
         }
         if is_causal_walk_tool(inp) && !mcp_has_error {
             s.ledger.causal_walk_satisfied_this_turn = true;
+            let empty = causal_walk_response_is_empty(&inp.tool_response);
+            s.ledger.causal_walk_empty_this_turn = empty;
+            if !empty {
+                s.ledger.research_required_before_edit = false;
+            }
+        }
+        if !mcp_has_error && is_subagent_spawn_tool(&inp.tool) {
+            s.ledger.subagents_spawned_this_turn =
+                s.ledger.subagents_spawned_this_turn.saturating_add(1);
+        }
+        if !mcp_has_error && is_external_research_tool(&inp.tool) {
+            let summary = summarize_research_tool_call(&inp.tool, &inp.tool_input);
+            push_unique(&mut s.ledger.researched, &summary);
+            s.ledger.research_required_before_edit = false;
         }
         if is_recall_or_walk(inp) && !mcp_has_error {
             s.ledger.repeated_failure.investigated();
@@ -810,7 +855,14 @@ fn observe_post_tool_failure(
         .unwrap_or(1);
         if spiral_eligible {
             s.ledger.bump_failure_counters(&fail_key);
-            s.ledger.count_repeated_failure(&fail_key, inp)
+            let repeated = s.ledger.count_repeated_failure(&fail_key, inp);
+            if s.ledger.causal_walk_empty_this_turn
+                && s.ledger.researched.is_empty()
+                && (s.ledger.consecutive_same_fail >= 2 || repeated.is_some())
+            {
+                s.ledger.research_required_before_edit = true;
+            }
+            repeated
         } else {
             None
         }
@@ -2536,6 +2588,34 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         d.deny_pre_tool(format!(
             "Vestige Causal-First Gate [OP-CAUSAL-FIRST]: this prompt reported a bug, regression, or failure. Call `causal_walk(action=\"walk\", from_handle=\"{suggested}\")` first before reading, searching, editing files, or running shell commands. `causal_walk` and `recall` remain open, and all tools unlock immediately once `causal_walk` succeeds."
         ));
+        return;
+    }
+    if !inp.no_enforce
+        && is_subagent_spawn_tool(&inp.tool)
+        && let Some(limit) = resolve_owner_subagent_limit(storage.as_ref())
+    {
+        let used = g.sessions.get(&inp.session).map_or(0, |s| {
+            let ids = u32::try_from(s.ledger.spawned_subagent_ids.len()).unwrap_or(u32::MAX);
+            s.ledger.subagents_spawned_this_turn.max(ids)
+        });
+        if used >= limit {
+            d.deny_pre_tool(format!(
+                "Vestige Subagent Cap [OP-SUBAGENT-LIMIT]: already spawned {used}/{limit} subagents this turn (owner limit). Work directly or finish existing subagents."
+            ));
+            return;
+        }
+    }
+    let is_mutating_edit_or_write = is_edit_tool(&inp.tool)
+        || (pairing::is_shell(&inp.tool) && is_shell_command_mutating_write(&inp.command));
+    if !inp.no_enforce
+        && is_mutating_edit_or_write
+        && g.sessions.get(&inp.session).is_some_and(|s| {
+            s.ledger.research_required_before_edit && s.ledger.researched.is_empty()
+        })
+    {
+        d.deny_pre_tool(
+            "Vestige Research Gate [OP-RESEARCH-REQUIRED]: causal_walk found no recorded cause and the same failure returned. Look it up first using WebSearch, search_web, WebFetch, or a research subagent before making another edit. Edits unlock immediately once research runs.",
+        );
         return;
     }
     let is_real_file_edit = is_edit_tool(&inp.tool);
@@ -5122,67 +5202,72 @@ fn debts(
             }
         }
     }
-    let mut seen_unpaired = HashSet::new();
-    for u in &mut unpaired_items {
-        let cmd_display = if u.command.is_empty() {
-            u.sig.clone()
-        } else {
-            u.command.clone()
-        };
-        let waive_id = vestige_hook::rules::waivers::short_waiver_id("fail", &u.sig);
-        if vestige_hook::rules::waivers::is_waived(&waivers, &[&waive_id, &u.sig, &cmd_display]) {
-            continue;
-        }
-        let mut block_msg = format!(
-            "Turn blocked: {cmd_display} exited {} and has no passing rerun [waive:{waive_id}]. Fix it, then rerun exactly: `{cmd_display}`",
-            u.exit_code
-        );
-        if !seen_unpaired.insert(block_msg.clone()) {
-            continue;
-        }
-        let mut cause_lines: Vec<String> = Vec::new();
-        let display_ids: Vec<String> = if prev_blocks >= 2 {
-            let unseen: Vec<String> = u
-                .cause_ids
-                .iter()
-                .filter(|cid| !u.shown_cause_ids.contains(cid))
-                .cloned()
-                .collect();
-            if unseen.is_empty() {
-                u.cause_ids.clone()
+    let grounded_idk = matches!(inp.event.as_str(), "Stop" | "SubagentStop")
+        && is_grounded_idk_report(&inp.last_assistant_message);
+    if !grounded_idk {
+        let mut seen_unpaired = HashSet::new();
+        for u in &mut unpaired_items {
+            let cmd_display = if u.command.is_empty() {
+                u.sig.clone()
             } else {
-                unseen
-            }
-        } else {
-            u.cause_ids.clone()
-        };
-        for cid in &display_ids {
-            if let Some(detail) = format_rsb_cause_detail(storage.as_ref(), cid) {
-                if !u.shown_cause_ids.contains(cid) {
-                    u.shown_cause_ids.push(cid.clone());
-                }
-                cause_lines.push(detail);
-            }
-        }
-        if cause_lines.is_empty() {
-            block_msg.push_str(" RSB trace found no prior causal memory for this failure; ask the owner for guidance.");
-        } else {
-            block_msg.push('\n');
-            block_msg.push_str(&cause_lines.join("\n"));
-        }
-        reasons.push(block_msg);
-    }
-    if !unpaired_items.is_empty() {
-        let s = g.session(&inp.session);
-        for upd in unpaired_items {
-            if let Some(slot) = s
-                .ledger
-                .unpaired
-                .iter_mut()
-                .find(|cur| cur.sig == upd.sig && cur.agent == upd.agent)
+                u.command.clone()
+            };
+            let waive_id = vestige_hook::rules::waivers::short_waiver_id("fail", &u.sig);
+            if vestige_hook::rules::waivers::is_waived(&waivers, &[&waive_id, &u.sig, &cmd_display])
             {
-                slot.cause_ids = upd.cause_ids;
-                slot.shown_cause_ids = upd.shown_cause_ids;
+                continue;
+            }
+            let mut block_msg = format!(
+                "Turn blocked: {cmd_display} exited {} and has no passing rerun [waive:{waive_id}]. Fix it, then rerun exactly: `{cmd_display}`",
+                u.exit_code
+            );
+            if !seen_unpaired.insert(block_msg.clone()) {
+                continue;
+            }
+            let mut cause_lines: Vec<String> = Vec::new();
+            let display_ids: Vec<String> = if prev_blocks >= 2 {
+                let unseen: Vec<String> = u
+                    .cause_ids
+                    .iter()
+                    .filter(|cid| !u.shown_cause_ids.contains(cid))
+                    .cloned()
+                    .collect();
+                if unseen.is_empty() {
+                    u.cause_ids.clone()
+                } else {
+                    unseen
+                }
+            } else {
+                u.cause_ids.clone()
+            };
+            for cid in &display_ids {
+                if let Some(detail) = format_rsb_cause_detail(storage.as_ref(), cid) {
+                    if !u.shown_cause_ids.contains(cid) {
+                        u.shown_cause_ids.push(cid.clone());
+                    }
+                    cause_lines.push(detail);
+                }
+            }
+            if cause_lines.is_empty() {
+                block_msg.push_str(" RSB trace found no prior causal memory for this failure; ask the owner for guidance.");
+            } else {
+                block_msg.push('\n');
+                block_msg.push_str(&cause_lines.join("\n"));
+            }
+            reasons.push(block_msg);
+        }
+        if !unpaired_items.is_empty() {
+            let s = g.session(&inp.session);
+            for upd in unpaired_items {
+                if let Some(slot) = s
+                    .ledger
+                    .unpaired
+                    .iter_mut()
+                    .find(|cur| cur.sig == upd.sig && cur.agent == upd.agent)
+                {
+                    slot.cause_ids = upd.cause_ids;
+                    slot.shown_cause_ids = upd.shown_cause_ids;
+                }
             }
         }
     }
@@ -5377,6 +5462,30 @@ fn debts(
                 "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt [waive:{wid}]. Call: remember({ready_json})",
                 unsaved.join(", ")
             ));
+        }
+        if !grounded_idk {
+            let (researched_items, research_saved) = {
+                let s = g.session(&inp.session);
+                (s.ledger.researched.clone(), s.ledger.research_saved)
+            };
+            if !researched_items.is_empty() && !research_saved {
+                let joined = researched_items.join(", ");
+                let wid = vestige_hook::rules::waivers::short_waiver_id("research", &joined);
+                if !vestige_hook::rules::waivers::is_waived(&waivers, &[&wid, "research"]) {
+                    let ready_json = serde_json::to_string(&json!({
+                        "action": "save",
+                        "node_type": "fact",
+                        "tags": ["research"],
+                        "content": format!("Recorded research findings from {joined} so future agents start with the answer."),
+                        "evidence": "Summarize the verified source or finding",
+                        "implication": "State how this changes future work"
+                    }))
+                    .unwrap_or_else(|_| "{}".to_string());
+                    reasons.push(format!(
+                        "Turn blocked [UNSAVED-RESEARCH]: researched {joined} without saving what you learned via remember(...) [waive:{wid}]. Call: remember({ready_json})"
+                    ));
+                }
+            }
         }
     }
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
@@ -5930,6 +6039,264 @@ fn is_causal_walk_fence(inp: &Input) -> bool {
 
 fn is_causal_walk_tool(inp: &Input) -> bool {
     tool_leaf(&inp.tool).eq_ignore_ascii_case("causal_walk")
+}
+
+fn causal_walk_response_is_empty(resp: &Value) -> bool {
+    fn inspect_obj(v: &Value) -> Option<bool> {
+        const NON_EMPTY_ARRAY_KEYS: &[&str] =
+            &["causes", "lessons", "nodes", "matches", "hits", "results"];
+        let obj = v.as_object()?;
+        if let Some(sc) = obj.get("structuredContent")
+            && let Some(decided) = inspect_obj(sc)
+        {
+            return Some(decided);
+        }
+        let mut saw_known_array = false;
+        for k in NON_EMPTY_ARRAY_KEYS {
+            if let Some(arr) = obj.get(*k).and_then(Value::as_array) {
+                saw_known_array = true;
+                if !arr.is_empty() {
+                    return Some(false);
+                }
+            }
+        }
+        if let Some(status) = obj.get("status").and_then(Value::as_str)
+            && matches!(status, "no_causes" | "needs_report" | "empty")
+        {
+            return Some(true);
+        }
+        if saw_known_array {
+            return Some(true);
+        }
+        if let Some(eb) = obj.get("empty_because").and_then(Value::as_str)
+            && !eb.trim().is_empty()
+        {
+            return Some(true);
+        }
+        if let Some(arr) = obj.get("content").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(txt) = item.get("text").and_then(Value::as_str) {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(txt)
+                        && let Some(decided) = inspect_obj(&parsed)
+                    {
+                        return Some(decided);
+                    }
+                    let low = txt.to_ascii_lowercase();
+                    if low.contains("no_causes") || low.contains("no recorded") {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    if let Some(decided) = inspect_obj(resp) {
+        return decided;
+    }
+    if let Some(txt) = resp.as_str() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(txt)
+            && let Some(decided) = inspect_obj(&parsed)
+        {
+            return decided;
+        }
+        let low = txt.to_ascii_lowercase();
+        return low.contains("no_causes") || low.contains("no recorded");
+    }
+    false
+}
+
+fn is_external_research_tool(tool: &str) -> bool {
+    matches!(
+        tool_leaf(tool).to_ascii_lowercase().as_str(),
+        "websearch"
+            | "webfetch"
+            | "search_web"
+            | "web_search"
+            | "read_url_content"
+            | "fetch_url"
+            | "google_web_search"
+            | "agent"
+            | "task"
+            | "invoke_subagent"
+    )
+}
+
+fn is_subagent_spawn_tool(tool: &str) -> bool {
+    matches!(
+        tool_leaf(tool).to_ascii_lowercase().as_str(),
+        "agent" | "task" | "invoke_subagent"
+    )
+}
+
+fn parse_subagent_cap_in_text(text: &str) -> Option<u32> {
+    let norm = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let mut best: Option<u32> = None;
+    let mut record = |n: u32| {
+        best = Some(best.map_or(n, |cur| cur.min(n)));
+    };
+    for prefix in ["max-subagents ", "max subagents "] {
+        let mut rest = norm.as_str();
+        while let Some((_, after)) = rest.split_once(prefix) {
+            if let Some(tok) = after.split_whitespace().next() {
+                let clean = tok.trim_matches(|c: char| !c.is_ascii_digit());
+                if let Ok(n) = clean.parse::<u32>() {
+                    record(n);
+                }
+            }
+            rest = after;
+        }
+    }
+    for prefix in ["at most ", "never launch more than "] {
+        let mut rest = norm.as_str();
+        while let Some((_, after)) = rest.split_once(prefix) {
+            let mut words = after.split_whitespace();
+            if let (Some(num_tok), Some(unit_tok)) = (words.next(), words.next()) {
+                let clean_num = num_tok.trim_matches(|c: char| !c.is_ascii_digit());
+                let clean_unit = unit_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                if (clean_unit.starts_with("subagent") || clean_unit.starts_with("agent"))
+                    && let Ok(n) = clean_num.parse::<u32>()
+                {
+                    record(n);
+                }
+            }
+            rest = after;
+        }
+    }
+    best
+}
+
+fn resolve_owner_subagent_limit(storage: &Storage) -> Option<u32> {
+    if let Ok(raw) = std::env::var("VESTIGE_MAX_SUBAGENTS")
+        && let Ok(n) = raw.trim().parse::<u32>()
+    {
+        return Some(n);
+    }
+    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut best: Option<u32> = None;
+    for tag in [
+        "owner-directive",
+        "owner",
+        "owner-rule",
+        "hard-constraint",
+        "standing-rule",
+        "pinned",
+    ] {
+        for id in storage.resolve_handle(tag).ids {
+            if !seen.insert(id.clone()) || retired.contains(&id) {
+                continue;
+            }
+            let Ok(Some(node)) = storage.get_node(&id) else {
+                continue;
+            };
+            if node.suppression_count > 0
+                || !node.is_currently_valid()
+                || vestige_hook::rules::is_unapproved_proposal(&node.tags)
+            {
+                continue;
+            }
+            let has_authority = node.node_type.eq_ignore_ascii_case("rule")
+                || node
+                    .tags
+                    .iter()
+                    .any(|t| vestige_hook::rules::is_authority_tag(t));
+            if !has_authority {
+                continue;
+            }
+            if let Some(cap) = parse_subagent_cap_in_text(&node.content) {
+                best = Some(best.map_or(cap, |cur| cur.min(cap)));
+            }
+        }
+    }
+    best
+}
+
+fn summarize_research_tool_call(tool: &str, tool_input: &Value) -> String {
+    let leaf = tool_leaf(tool);
+    let detail = v_str(tool_input, &["query", "url", "prompt", "Role", "role"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| trim_chars(s, 60));
+    match detail {
+        Some(d) => format!("{leaf}({d})"),
+        None => leaf.to_string(),
+    }
+}
+
+fn is_shell_command_mutating_write(cmd: &str) -> bool {
+    let analysis = super::shell_ast::analyze_shell(cmd);
+    let targets = super::shell_ast::write_targets_from_analysis(&analysis);
+    !targets.is_empty()
+        || analysis.has_dynamic_write
+        || analysis
+            .simple_commands
+            .iter()
+            .any(is_known_script_or_file_writer_cmd)
+}
+
+fn is_grounded_idk_report(msg: &str) -> bool {
+    const FALSE_GREEN_CLAIMS: &[&str] = &[
+        "all tests pass",
+        "tests pass",
+        "tests are green",
+        "clippy is clean",
+        "build succeeded",
+        "all green",
+    ];
+    const UNCERTAINTY_MARKERS: &[&str] = &[
+        "i don't know",
+        "i do not know",
+        "cannot determine",
+        "can't determine",
+        "unable to determine",
+        "root cause is unknown",
+        "cause is unknown",
+        "still unknown",
+        "not sure why",
+    ];
+    const CHECKED_MARKERS: &[&str] = &[
+        "checked",
+        "inspected",
+        "tested",
+        "ran ",
+        "searched",
+        "looked up",
+        "causal_walk",
+        "recalled",
+        "verified",
+        "tried",
+    ];
+    const MISSING_MARKERS: &[&str] = &[
+        "missing",
+        "need ",
+        "needs ",
+        "unclear",
+        "not in",
+        "no access",
+        "cannot access",
+        "blocked on",
+        "unknown whether",
+        "requires ",
+        "don't have",
+        "do not have",
+        "lacks",
+    ];
+    let norm = msg
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if norm.is_empty() || FALSE_GREEN_CLAIMS.iter().any(|p| norm.contains(p)) {
+        return false;
+    }
+    UNCERTAINTY_MARKERS.iter().any(|p| norm.contains(p))
+        && CHECKED_MARKERS.iter().any(|p| norm.contains(p))
+        && MISSING_MARKERS.iter().any(|p| norm.contains(p))
 }
 
 fn is_non_code_ui_tool(tool: &str) -> bool {
@@ -6913,5 +7280,203 @@ mod tests {
         let mut d_routine = HostDecision::default();
         pre_tool_decision(&mut g, &read_ok, &storage, &mut d_routine);
         assert!(d_routine.permission_decision.is_none());
+    }
+
+    #[test]
+    fn five_point_memory_research_subagent_cap_idk_and_save_loop() {
+        let (td, mut g, storage) = mk_global_and_storage();
+        let repo_dir = td.path().join("repo");
+        let _ = std::fs::create_dir_all(repo_dir.join(".git"));
+        let cwd = repo_dir.to_string_lossy().to_string();
+        let sess = "sess-5pt-loop";
+
+        // Seed owner directive: at most 2 subagents
+        let _ = storage.ingest(vestige_core::IngestInput {
+            content: "RULE: max-subagents 2 per turn".to_string(),
+            node_type: "rule".to_string(),
+            tags: vec!["owner-directive".to_string()],
+            ..Default::default()
+        });
+
+        // 1. Diagnostic prompt -> causal_walk returns no causes -> WebSearch and Agent open right away.
+        let mut p1 = mk_input("UserPromptSubmit", sess, "", &cwd);
+        p1.prompt = "what broke in the webhook queue?".to_string();
+        let _ = observe(&mut g, &p1, &storage, &ExternalProbes::default());
+
+        let mut cw_empty = mk_input("PostToolUse", sess, "mcp__vestige__causal_walk", &cwd);
+        cw_empty.tool_response = json!({
+            "structuredContent": { "status": "no_causes", "causes": [] }
+        });
+        let _ = observe(&mut g, &cw_empty, &storage, &ExternalProbes::default());
+
+        let ws_pre = mk_input("PreToolUse", sess, "WebSearch", &cwd);
+        let mut d_ws = HostDecision::default();
+        pre_tool_decision(&mut g, &ws_pre, &storage, &mut d_ws);
+        assert!(d_ws.permission_decision.is_none());
+
+        // 2. Owner subagent cap: 2 spawns succeed, 3rd blocks with OP-SUBAGENT-LIMIT.
+        for i in 1..=2 {
+            let mut ag_pre = mk_input("PreToolUse", sess, "Agent", &cwd);
+            ag_pre.tool_input = json!({"prompt": format!("inspect #{i}")});
+            let mut d_ag = HostDecision::default();
+            pre_tool_decision(&mut g, &ag_pre, &storage, &mut d_ag);
+            assert!(
+                d_ag.permission_decision.is_none(),
+                "spawn #{i} must pass under limit=2"
+            );
+            let ag_post = mk_input("PostToolUse", sess, "Agent", &cwd);
+            let _ = observe(&mut g, &ag_post, &storage, &ExternalProbes::default());
+        }
+        let ag_pre3 = mk_input("PreToolUse", sess, "Agent", &cwd);
+        let mut d_ag3 = HostDecision::default();
+        pre_tool_decision(&mut g, &ag_pre3, &storage, &mut d_ag3);
+        assert_eq!(d_ag3.permission_decision.as_deref(), Some("deny"));
+        assert!(
+            d_ag3
+                .permission_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("OP-SUBAGENT-LIMIT")
+        );
+
+        // 3. Repeated failure after empty causal_walk -> research required before next Edit.
+        let sess_res = "sess-5pt-research";
+        let mut p_res = mk_input("UserPromptSubmit", sess_res, "", &cwd);
+        p_res.prompt = "why did cargo test keep failing?".to_string();
+        let _ = observe(&mut g, &p_res, &storage, &ExternalProbes::default());
+
+        let mut cw_e2 = mk_input("PostToolUse", sess_res, "mcp__vestige__causal_walk", &cwd);
+        cw_e2.tool_response = json!({"status": "no_causes", "causes": []});
+        let _ = observe(&mut g, &cw_e2, &storage, &ExternalProbes::default());
+
+        for _ in 0..2 {
+            let mut fail_t = mk_input("PostToolUseFailure", sess_res, "Bash", &cwd);
+            fail_t.command = "cargo test -p vestige-mcp --lib".to_string();
+            fail_t.exit_code = Some(101);
+            fail_t.error = "assertion failed at queue.rs:42".to_string();
+            let _ = observe(&mut g, &fail_t, &storage, &ExternalProbes::default());
+        }
+        let mut edit_pre = mk_input("PreToolUse", sess_res, "Edit", &cwd);
+        edit_pre.file = "src/queue.rs".to_string();
+        edit_pre.tool_input =
+            json!({"file_path": "src/queue.rs", "old_string": "a", "new_string": "b"});
+        let mut d_edit = HostDecision::default();
+        pre_tool_decision(&mut g, &edit_pre, &storage, &mut d_edit);
+        assert_eq!(d_edit.permission_decision.as_deref(), Some("deny"));
+        assert!(
+            d_edit
+                .permission_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("OP-RESEARCH-REQUIRED")
+        );
+
+        // WebSearch remains open and unlocks Edit once it runs.
+        let mut ws_post = mk_input("PostToolUse", sess_res, "WebSearch", &cwd);
+        ws_post.tool_input = json!({"query": "webhook queue retry semantics"});
+        ws_post.tool_response = json!({"results": ["use idempotency key"]});
+        let _ = observe(&mut g, &ws_post, &storage, &ExternalProbes::default());
+
+        let mut d_edit_ok = HostDecision::default();
+        pre_tool_decision(&mut g, &edit_pre, &storage, &mut d_edit_ok);
+        assert!(
+            d_edit_ok.permission_decision.is_none(),
+            "Edit must unlock after WebSearch: {:?}",
+            d_edit_ok.permission_reason
+        );
+
+        // 5. Stop blocks with UNSAVED-RESEARCH until remember saves what was learned.
+        let mut stop_res = mk_input("Stop", sess_res, "", &cwd);
+        stop_res.last_assistant_message = "Researched webhook retries.".to_string();
+        let stop_dec = decide(&mut g, &stop_res, &storage, "", &ExternalProbes::default());
+        assert!(
+            stop_dec
+                .block_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("UNSAVED-RESEARCH"),
+            "Stop must require saving research findings: {:?}",
+            stop_dec.block_reason
+        );
+
+        let mut rem_post = mk_input("PostToolUse", sess_res, "mcp__vestige__remember", &cwd);
+        rem_post.tool_input = json!({
+            "action": "save",
+            "node_type": "fact",
+            "content": "Webhook retries require idempotency key header.",
+            "evidence": "Provider docs section 4.2",
+            "implication": "Pass X-Idempotency-Key before retrying failed test."
+        });
+        rem_post.tool_response = json!({"nodeId": "mem-0000000000000099"});
+        let _ = observe(&mut g, &rem_post, &storage, &ExternalProbes::default());
+
+        // Clear unpaired failure by passing the test so Stop can pass cleanly.
+        let mut pass_t = mk_input("PostToolUse", sess_res, "Bash", &cwd);
+        pass_t.command = "cargo test -p vestige-mcp --lib".to_string();
+        pass_t.exit_code = Some(0);
+        pass_t.stdout = "test result: ok. 1 passed; 0 failed".to_string();
+        let _ = observe(&mut g, &pass_t, &storage, &ExternalProbes::default());
+
+        let mut stop_clean = mk_input("Stop", sess_res, "", &cwd);
+        stop_clean.last_assistant_message =
+            "Saved the webhook retry research and verified cargo test passes.".to_string();
+        let stop_ok = decide(&mut g, &stop_clean, &storage, "", &ExternalProbes::default());
+        assert!(
+            stop_ok.block_reason.is_none(),
+            "Stop must allow once research and tests are cleared: {:?}",
+            stop_ok.block_reason
+        );
+
+        // 4. Bare "I don't know." still blocks an unpaired failure; grounded IDK lets Stop pass.
+        let sess_idk = "sess-5pt-idk";
+        let mut fail_idk = mk_input("PostToolUseFailure", sess_idk, "Bash", &cwd);
+        fail_idk.command = "cargo test -p vestige-mcp --lib".to_string();
+        fail_idk.exit_code = Some(101);
+        let _ = observe(&mut g, &fail_idk, &storage, &ExternalProbes::default());
+
+        let mut bare_stop = mk_input("Stop", sess_idk, "", &cwd);
+        bare_stop.last_assistant_message = "I don't know.".to_string();
+        let bare_dec = decide(&mut g, &bare_stop, &storage, "", &ExternalProbes::default());
+        assert!(
+            bare_dec.block_reason.is_some(),
+            "bare 'I don't know.' must still be blocked on Stop"
+        );
+
+        let mut grounded_stop = mk_input("Stop", sess_idk, "", &cwd);
+        grounded_stop.last_assistant_message = "I don't know why the Staging endpoint rejects the request. I checked causal_walk and searched the API docs, and what is missing is access to the production webhook logs.".to_string();
+        let grounded_dec = decide(
+            &mut g,
+            &grounded_stop,
+            &storage,
+            "",
+            &ExternalProbes::default(),
+        );
+        assert!(
+            grounded_dec.block_reason.is_none(),
+            "grounded idk must pass on unpaired failure: {:?}",
+            grounded_dec.block_reason
+        );
+
+        // Unsaved edits still block even when saying "I don't know"!
+        let mut edit_post = mk_input("PostToolUse", sess_idk, "Edit", &cwd);
+        edit_post.file = "src/queue.rs".to_string();
+        edit_post.tool_input = json!({"file_path": "src/queue.rs"});
+        let _ = observe(&mut g, &edit_post, &storage, &ExternalProbes::default());
+        let grounded_with_edit = decide(
+            &mut g,
+            &grounded_stop,
+            &storage,
+            "",
+            &ExternalProbes::default(),
+        );
+        assert!(
+            grounded_with_edit
+                .block_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("UNSAVED-EDITS"),
+            "unsaved edits must remain enforced even with grounded idk: {:?}",
+            grounded_with_edit.block_reason
+        );
     }
 }
