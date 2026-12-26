@@ -177,6 +177,8 @@ pub(super) struct TurnLedger {
     pub spawned_subagent_ids: Vec<String>,
     #[serde(skip)]
     pub pending_subagent_reservations: u32,
+    #[serde(default)]
+    pub touched_repo_roots: Vec<String>,
 }
 
 impl TurnLedger {
@@ -280,6 +282,7 @@ impl TurnLedger {
             || self.research_required_before_edit
             || !self.researched.is_empty()
             || self.research_saved
+            || !self.touched_repo_roots.is_empty()
     }
 }
 
@@ -575,13 +578,23 @@ pub(super) fn observe(
             if !inp.prompt.is_empty() {
                 let need_walk = prompt_requires_causal_walk(&inp.prompt);
                 let s = g.session(&inp.session);
-                s.ledger.last_prompt.clone_from(&inp.prompt);
-                s.ledger.require_causal_walk_this_turn = need_walk;
-                s.ledger.causal_walk_satisfied_this_turn = false;
-                s.ledger.causal_walk_empty_this_turn = false;
-                s.ledger.research_required_before_edit = false;
-                s.ledger.subagents_spawned_this_turn = 0;
-                s.ledger.spawned_subagent_ids.clear();
+                let same_active_prompt = !s.turn_ended
+                    && !s.ledger.last_prompt.is_empty()
+                    && s.ledger.last_prompt == inp.prompt;
+                if !same_active_prompt {
+                    s.ledger.last_prompt.clone_from(&inp.prompt);
+                    s.ledger.require_causal_walk_this_turn = need_walk;
+                    s.ledger.causal_walk_satisfied_this_turn = false;
+                    s.ledger.causal_walk_empty_this_turn = false;
+                    if !s.ledger.researched.is_empty() {
+                        s.ledger.research_required_before_edit = false;
+                    }
+                    s.ledger.subagents_spawned_this_turn = 0;
+                    s.ledger.spawned_subagent_ids.clear();
+                    s.ledger.pending_subagent_reservations = 0;
+                } else if need_walk {
+                    s.ledger.require_causal_walk_this_turn = true;
+                }
             }
             lines.extend(handle_lines(g, inp, storage));
             lines.extend(resume_lines(g, inp));
@@ -766,7 +779,16 @@ fn observe_post_tool_use(
                     s.ledger.subagents_spawned_this_turn.saturating_add(1);
             }
         }
-        if !mcp_has_error && is_external_research_tool(&inp.tool) {
+        for candidate in extract_all_candidate_paths(&inp.file, &inp.tool_input) {
+            let norm = lexical_collapse_slashes(&candidate.replace('\\', "/"));
+            if (norm.starts_with('/') || has_win_drive_prefix(&norm))
+                && let Some(root) = find_git_root_for(&canonicalize_deepest_path(&norm))
+            {
+                push_unique(&mut s.ledger.touched_repo_roots, &root);
+                cap_vec_tail(&mut s.ledger.touched_repo_roots, 8);
+            }
+        }
+        if !mcp_has_error && is_external_research_tool(&inp.tool) && !is_async_subagent_launch(inp) {
             let summary = summarize_research_tool_call(&inp.tool, &inp.tool_input);
             push_unique(&mut s.ledger.researched, &summary);
             s.ledger.research_required_before_edit = false;
@@ -2920,13 +2942,14 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     let is_ro_exempt = is_known_safe_readonly_tool(&inp.tool)
         || is_vestige_tool_name(&inp.tool)
         || (!is_real_file_edit && effective_is_shell && is_readonly_corrupt_fallback(&inp.command));
+    let mut cached_rule_engine: Option<Arc<vestige_hook::rules::RuleEngine>> = None;
     if !inp.no_enforce && !is_vestige_tool_name(&inp.tool) {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
-        let snap = match try_load_effective_rules_snapshot(storage.data_dir()) {
-            Ok(s) => s,
+        let engine_opt = match try_load_effective_rule_engine(storage.data_dir()) {
+            Ok(e) => e,
             Err(err) => {
                 if is_ro_exempt {
-                    vestige_hook::rules::CompiledRuleSet::default()
+                    None
                 } else {
                     d.deny_pre_tool(format!(
                         "Vestige Active Rule Gate [OP-RULES-CORRUPT]: failed to load compiled rules ({err}); failing closed."
@@ -2935,8 +2958,8 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 }
             }
         };
-        if !snap.rules.is_empty() {
-            let engine = vestige_hook::rules::RuleEngine::new(&snap);
+        cached_rule_engine.clone_from(&engine_opt);
+        if let Some(engine) = engine_opt {
             let write_text = is_real_file_edit
                 .then(|| extract_added_write_payload_text(&inp.tool_input))
                 .flatten();
@@ -3056,23 +3079,23 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         return;
     }
     // Check `ForbidPathPrefix` compiled rules against shell write/delete targets too.
-    if !inp.no_enforce && effective_is_shell && !shell_static_targets.is_empty() {
-        let snap = load_effective_rules_snapshot(storage.data_dir());
-        if !snap.rules.is_empty() {
-            let engine = vestige_hook::rules::RuleEngine::new(&snap);
-            let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
-            for st in &shell_static_targets {
-                let vs =
-                    engine.evaluate_tool_payload("Write", Some(st.as_str()), None, None, cwd_path);
-                if let Some(v) = vs.first() {
-                    let rule_full =
-                        full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
-                    d.deny_pre_tool(format!(
-                        "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). Do not run this. Only the owner can lift it.",
-                        v.source_memory_id, rule_full, v.matched_snippet
-                    ));
-                    return;
-                }
+    if !inp.no_enforce
+        && effective_is_shell
+        && !shell_static_targets.is_empty()
+        && let Some(ref engine) = cached_rule_engine
+    {
+        let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+        for st in &shell_static_targets {
+            let vs =
+                engine.evaluate_tool_payload("Write", Some(st.as_str()), None, None, cwd_path);
+            if let Some(v) = vs.first() {
+                let rule_full =
+                    full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
+                d.deny_pre_tool(format!(
+                    "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). Do not run this. Only the owner can lift it.",
+                    v.source_memory_id, rule_full, v.matched_snippet
+                ));
+                return;
             }
         }
     }
@@ -5389,20 +5412,61 @@ fn refresh_offline_copies(storage: &Storage) {
 }
 
 pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
+    static VERIFIED_SNAP: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<PathBuf, (u64, std::time::SystemTime)>>,
+    > = std::sync::OnceLock::new();
+
     refresh_offline_copies(storage);
     let data_dir = storage.data_dir();
-    let snap_exists = vestige_hook::rules::rules_snapshot_path(data_dir).exists();
+    let snap_path = vestige_hook::rules::rules_snapshot_path(data_dir);
+    let snap_stamp = std::fs::metadata(&snap_path)
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let snap_exists = snap_stamp.is_some() || snap_path.exists();
+    if let Some(stamp) = snap_stamp {
+        let verified = VERIFIED_SNAP
+            .get_or_init(std::sync::Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if verified.get(data_dir) == Some(&stamp) {
+            return;
+        }
+    }
     if snap_exists {
         match vestige_hook::rules::try_load_snapshot(data_dir) {
             Ok(Some(snap)) if snap.schema_version >= vestige_hook::rules::RULES_SCHEMA_VERSION => {
+                if let Some(stamp) = snap_stamp {
+                    VERIFIED_SNAP
+                        .get_or_init(std::sync::Mutex::default)
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(data_dir.to_path_buf(), stamp);
+                }
                 return;
             }
-            Ok(_) | Err(vestige_hook::rules::RuleStoreError::SchemaMismatch { .. }) => {}
+            Ok(_) | Err(vestige_hook::rules::RuleStoreError::SchemaMismatch { .. }) => {
+                VERIFIED_SNAP
+                    .get_or_init(std::sync::Mutex::default)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(data_dir);
+            }
             Err(err) => {
+                VERIFIED_SNAP
+                    .get_or_init(std::sync::Mutex::default)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(data_dir);
                 let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir); // SILENT-OK: extra copy only; the rules are rebuilt from the signed log
                 tracing::error!(error = %err, dir = %data_dir.display(), "compiled_rules.json corrupt during bootstrap; preserving bytes and rebuilding from Strata");
             }
         }
+    } else {
+        VERIFIED_SNAP
+            .get_or_init(std::sync::Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(data_dir);
     }
     let retired = match storage.superseded_node_ids() {
         Ok(ids) => ids,
@@ -5464,9 +5528,12 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     }
 }
 
-fn try_load_effective_rules_snapshot(
-    primary_dir: &Path,
-) -> Result<vestige_hook::rules::CompiledRuleSet, vestige_hook::rules::RuleStoreError> {
+struct CachedEffectiveRules {
+    stamps: Vec<Option<(u64, std::time::SystemTime)>>,
+    engine: Option<Arc<vestige_hook::rules::RuleEngine>>,
+}
+
+fn extra_rule_data_dirs(primary_dir: &Path) -> Vec<PathBuf> {
     let mut extra_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(raw) = std::env::var("VESTIGE_EXTRA_DATA_DIRS") {
         let sep = if cfg!(windows) { ';' } else { ':' };
@@ -5477,6 +5544,67 @@ fn try_load_effective_rules_snapshot(
             }
         }
     }
+    extra_dirs
+}
+
+fn rule_dir_stamps(dirs: &[PathBuf]) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    dirs.iter()
+        .map(|d| {
+            let meta = std::fs::metadata(vestige_hook::rules::rules_snapshot_path(d)).ok()?; // SILENT-OK: missing snapshot forces reload
+            Some((meta.len(), meta.modified().ok()?)) // SILENT-OK: unreadable mtime forces reload
+        })
+        .collect()
+}
+
+fn try_load_effective_rule_engine(
+    primary_dir: &Path,
+) -> Result<Option<Arc<vestige_hook::rules::RuleEngine>>, vestige_hook::rules::RuleStoreError> {
+    static ENGINE_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<Vec<PathBuf>, CachedEffectiveRules>>,
+    > = std::sync::OnceLock::new();
+
+    let mut dirs = Vec::with_capacity(2);
+    dirs.push(primary_dir.to_path_buf());
+    dirs.extend(extra_rule_data_dirs(primary_dir));
+    let stamps = rule_dir_stamps(&dirs);
+    let any_exists_without_stamp = dirs
+        .iter()
+        .zip(stamps.iter())
+        .any(|(d, st)| st.is_none() && vestige_hook::rules::rules_snapshot_path(d).exists());
+    if !any_exists_without_stamp {
+        let cache = ENGINE_CACHE
+            .get_or_init(std::sync::Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = cache.get(&dirs)
+            && hit.stamps == stamps
+        {
+            return Ok(hit.engine.clone());
+        }
+    }
+    let snap = try_load_effective_rules_snapshot(primary_dir)?;
+    let engine = (!snap.rules.is_empty())
+        .then(|| Arc::new(vestige_hook::rules::RuleEngine::new(&snap)));
+    if !any_exists_without_stamp {
+        ENGINE_CACHE
+            .get_or_init(std::sync::Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                dirs,
+                CachedEffectiveRules {
+                    stamps,
+                    engine: engine.clone(),
+                },
+            );
+    }
+    Ok(engine)
+}
+
+fn try_load_effective_rules_snapshot(
+    primary_dir: &Path,
+) -> Result<vestige_hook::rules::CompiledRuleSet, vestige_hook::rules::RuleStoreError> {
+    let extra_dirs = extra_rule_data_dirs(primary_dir);
     match vestige_hook::rules::try_load_merged_snapshot(primary_dir, &extra_dirs) {
         Ok(set) => Ok(set),
         Err(err) => {
@@ -5494,6 +5622,7 @@ fn try_load_effective_rules_snapshot(
     }
 }
 
+#[allow(dead_code, reason = "kept for direct snapshot callers and parity with try_load_effective_rule_engine")]
 fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::CompiledRuleSet {
     match try_load_effective_rules_snapshot(primary_dir) {
         Ok(rules) => rules,
@@ -5763,20 +5892,24 @@ fn debts(
         }
     }
     let held = held_ids(g, &inp.session, &inp.agent);
-    let known_repo_files: Vec<String> = {
+    let (known_repo_files, touched_repo_roots): (Vec<String>, Vec<String>) = {
         let s = g.session(&inp.session);
-        s.ledger
-            .edited
-            .iter()
-            .chain(s.ledger.fenced_files.iter())
-            .cloned()
-            .collect()
+        (
+            s.ledger
+                .edited
+                .iter()
+                .chain(s.ledger.fenced_files.iter())
+                .cloned()
+                .collect(),
+            s.ledger.touched_repo_roots.clone(),
+        )
     };
     reasons.extend(citation_reasons(
         storage,
         &g.p.retired,
         &held,
         &known_repo_files,
+        &touched_repo_roots,
         inp,
         probes,
     ));
@@ -5972,6 +6105,7 @@ fn citation_reasons(
     retired: &[super::stale::Retirement],
     held: &HashSet<String>,
     known_repo_files: &[String],
+    touched_repo_roots: &[String],
     inp: &Input,
     probes: &ExternalProbes,
 ) -> Vec<String> {
@@ -6005,7 +6139,7 @@ fn citation_reasons(
             "Turn blocked: commit {sha} is not in this repository."
         ));
     }
-    let known_repo_roots: Vec<String> = known_repo_files
+    let mut known_repo_roots: Vec<String> = known_repo_files
         .iter()
         .filter_map(|p| {
             let norm = p.replace('\\', "/");
@@ -6014,6 +6148,9 @@ fn citation_reasons(
                 .flatten()
         })
         .collect();
+    for root in touched_repo_roots {
+        push_unique(&mut known_repo_roots, root);
+    }
     for path in &probes.missing_files {
         let clean = strip_file_line_col_suffix(path.trim()).replace('\\', "/");
         if known_repo_files
@@ -6590,6 +6727,22 @@ fn is_subagent_spawn_tool(tool: &str) -> bool {
         tool_leaf(tool).to_ascii_lowercase().as_str(),
         "agent" | "task" | "invoke_subagent"
     )
+}
+
+fn is_async_subagent_launch(inp: &Input) -> bool {
+    let leaf = tool_leaf(&inp.tool).to_ascii_lowercase();
+    if leaf == "invoke_subagent" {
+        return true;
+    }
+    if !matches!(leaf.as_str(), "agent" | "task") {
+        return false;
+    }
+    if inp.tool_input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let resp = inp.tool_response.to_string();
+    resp.contains("Created the following subagent")
+        || resp.contains("will send you a message when it has completed")
 }
 
 fn parse_subagent_cap_in_text(text: &str) -> Option<u32> {

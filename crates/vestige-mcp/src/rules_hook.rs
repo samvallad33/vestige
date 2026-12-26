@@ -267,15 +267,20 @@ pub fn collect_authoritative_rules(
     storage: &vestige_core::Storage,
     cwd: Option<&str>,
 ) -> Vec<vestige_hook::rules::OfflineRuleContextItem> {
-    let Ok(all_nodes) = storage.get_all_nodes(i32::MAX, 0) else {
-        return Vec::new();
-    };
-    let retired = storage.superseded_node_ids().unwrap_or_default();
     let compiled_ids = collect_compiled_source_ids(storage.data_dir());
+    if compiled_ids.is_empty() {
+        return Vec::new();
+    }
+    let retired = storage.superseded_node_ids().unwrap_or_default();
     let mut items = Vec::new();
-    for node in all_nodes {
-        if retired.contains(&node.id)
-            || node.suppression_count > 0
+    for id in &compiled_ids {
+        if retired.contains(id) {
+            continue;
+        }
+        let Ok(Some(node)) = storage.get_node(id) else {
+            continue;
+        };
+        if node.suppression_count > 0
             || !node.is_currently_valid()
             || vestige_hook::rules::is_unapproved_proposal(&node.tags)
             || node.tags.iter().any(|t| {
@@ -317,15 +322,11 @@ pub fn collect_authoritative_rules(
         if cwd.is_some() && is_foreign_repo_tags(&node.tags, &repo_roots, cwd) {
             continue;
         }
-        let enforced = compiled_ids.contains(&node.id);
-        if !enforced {
-            continue;
-        }
         items.push(vestige_hook::rules::OfflineRuleContextItem {
             id: node.id,
             node_type: node.node_type,
             content: node.content,
-            enforced,
+            enforced: true,
             tags: node.tags,
             repo_roots,
         });
