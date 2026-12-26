@@ -1,0 +1,345 @@
+use super::*;
+
+pub(super) fn format_compact_memory_pointers(
+    packet: &Value,
+    max_chars: usize,
+) -> (Option<String>, Option<String>) {
+    let cap = max_chars.min(9_000);
+    let mut rule_items: Vec<vestige_hook::rules::OfflineRuleContextItem> = Vec::new();
+    let mut shown_rule_ids: HashSet<String> = HashSet::new();
+    if let Some(rules_arr) = packet.get("rules").and_then(Value::as_array) {
+        for r in rules_arr {
+            if let Ok(item) =
+                serde_json::from_value::<vestige_hook::rules::OfflineRuleContextItem>(r.clone())
+            {
+                shown_rule_ids.insert(item.id.clone());
+                rule_items.push(item);
+            }
+        }
+    }
+    let (rules_block, omitted_ids) = vestige_hook::rules::render_authoritative_rules_block(
+        &rule_items,
+        "Vestige rules (in force):",
+        cap,
+    );
+    let sys_msg = (!omitted_ids.is_empty()).then(|| {
+        format!(
+            "Vestige rule budget capped (9,000 chars): omitted rules [{}].",
+            omitted_ids.join(", ")
+        )
+    });
+
+    let ptr_budget = if rules_block.is_empty() {
+        cap.min(1_200)
+    } else {
+        cap.saturating_sub(rules_block.chars().count() + 2)
+            .min(1_200)
+    };
+    let mut ptr_block: Option<String> = None;
+    if ptr_budget >= 120
+        && let Some(rows) = packet.get("memories").and_then(Value::as_array)
+        && !rows.is_empty()
+    {
+        let mut out =
+            String::from("Vestige memory pointers (call recall(handle='<id>') for full text):");
+        let mut added = 0usize;
+        for row in rows {
+            if added >= 3 {
+                break;
+            }
+            let Some(id) = row.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if shown_rule_ids.contains(id) {
+                continue;
+            }
+            let raw_text = row
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let clean: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if clean.is_empty() {
+                continue;
+            }
+            let clipped: String = if clean.chars().count() > 220 {
+                let head: String = clean.chars().take(217).collect();
+                format!("{head}...")
+            } else {
+                clean
+            };
+            let line = format!("\n- {id}: {clipped}");
+            if out.len() + line.len() > ptr_budget {
+                break;
+            }
+            out.push_str(&line);
+            added += 1;
+        }
+        if added > 0 {
+            ptr_block = Some(out);
+        }
+    }
+
+    let combined = match (rules_block.is_empty(), ptr_block) {
+        (false, Some(ptrs)) => Some(format!("{rules_block}\n\n{ptrs}")),
+        (false, None) => Some(rules_block),
+        (true, Some(ptrs)) => Some(ptrs),
+        (true, None) => None,
+    };
+    (combined, sys_msg)
+}
+
+pub(super) fn render_offline_rules_fallback(
+    data_dir: &Path,
+    cwd: &str,
+) -> (Option<String>, Option<String>) {
+    match vestige_hook::rules::load_offline_rules_context(data_dir) {
+        Ok(mut items) => {
+            if items.is_empty()
+                && !vestige_hook::rules::rules_context_path(data_dir).exists()
+                && let Ok(Some(snap)) = vestige_hook::rules::try_load_snapshot(data_dir)
+            {
+                items = snap
+                    .rules
+                    .into_iter()
+                    .map(|r| vestige_hook::rules::OfflineRuleContextItem {
+                        id: r.source_memory_id,
+                        node_type: "rule".to_string(),
+                        content: r.summary,
+                        enforced: true,
+                        tags: if r.explicit_owner {
+                            vec!["owner-directive".to_string()]
+                        } else {
+                            Vec::new()
+                        },
+                        repo_roots: Vec::new(),
+                    })
+                    .collect();
+            }
+            let cwd_opt = (!cwd.trim().is_empty()).then_some(cwd);
+            let filtered: Vec<_> = items
+                .into_iter()
+                .filter(|it| vestige_hook::rules::offline_rule_matches_cwd(it, cwd_opt))
+                .collect();
+            let (block, omitted) = vestige_hook::rules::render_authoritative_rules_block(
+                &filtered,
+                "Vestige rules (in force, offline signed copy):",
+                9_000,
+            );
+            let ctx = (!block.is_empty()).then_some(block);
+            let mut sys = String::from(
+                "Vestige server is unreachable; loaded signed local rules copy (offline mode).",
+            );
+            if !omitted.is_empty() {
+                let _ = write!(sys, " Omitted rules (budget cap): {}.", omitted.join(", "));
+            }
+            (ctx, Some(sys))
+        }
+        Err(err) => (
+            None,
+            Some(format!(
+                "Vestige server is unreachable and offline signed rules copy failed verification ({err})."
+            )),
+        ),
+    }
+}
+
+pub(super) fn attach_system_message(
+    out_val: Option<Value>,
+    sys_msg: Option<&str>,
+) -> Option<Value> {
+    let Some(sm) = sys_msg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return out_val;
+    };
+    match out_val {
+        Some(Value::Object(mut map)) => {
+            map.insert("systemMessage".into(), json!(sm));
+            Some(Value::Object(map))
+        }
+        _ => Some(json!({ "systemMessage": sm })),
+    }
+}
+
+pub(super) fn extract_prompt_text(parsed: &Value) -> &str {
+    json_str(
+        parsed,
+        &[
+            "prompt",
+            "lastUserInput",
+            "user_prompt",
+            "userPrompt",
+            "user_message",
+            "userMessage",
+            "message",
+            "text",
+            "input",
+            "/message/content",
+        ],
+    )
+    .unwrap_or("")
+}
+
+pub(super) fn try_daemon_prompt_memory(
+    data_dir: &Path,
+    session_id: &str,
+    cwd: &str,
+    runtime: &str,
+    prompt: &str,
+    timeout_ms: u64,
+) -> Result<(Option<String>, Option<String>), &'static str> {
+    if prompt.trim().is_empty() {
+        return Err("empty_prompt");
+    }
+    let Some(pkt) = try_daemon_tool_call(
+        data_dir,
+        2,
+        "session",
+        &json!({
+            "action": "start",
+            "memory_hook": {
+                "prompt": prompt,
+                "cwd": cwd,
+                "limit": 3,
+                "session": session_id,
+                "host": runtime,
+                "event": "prompt"
+            }
+        }),
+        timeout_ms,
+    ) else {
+        return Err("daemon_timeout_or_unreachable");
+    };
+    Ok(format_compact_memory_pointers(&pkt, 9_000))
+}
+
+pub(super) fn default_store_data_dir() -> PathBuf {
+    vestige_hook::rules::platform_default_data_dir()
+}
+
+pub(super) fn resolve_extra_rule_dirs(primary: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(raw) = std::env::var("VESTIGE_EXTRA_DATA_DIRS") {
+        for part in raw.split(if cfg!(windows) { ';' } else { ':' }) {
+            let trimmed = part.trim();
+            let p = PathBuf::from(trimmed);
+            if !trimmed.is_empty() && p != primary && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    for p in vestige_hook::rules::discover_registered_store_dirs(&home_dir()) {
+        if p != primary && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+pub(super) enum TranscriptReadOutcome {
+    NoPath,
+    NoText,
+    Found(String),
+    ReadError { path: String, reason: String },
+}
+
+#[cfg_attr(not(test), allow(dead_code, reason = "short form used only by tests"))]
+pub(super) fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
+    match read_transcript_last_assistant_message_detailed(path_str) {
+        TranscriptReadOutcome::Found(s) => Some(s),
+        _ => None,
+    }
+}
+
+pub(super) fn read_transcript_last_assistant_message_detailed(
+    path_str: &str,
+) -> TranscriptReadOutcome {
+    if path_str.trim().is_empty() {
+        return TranscriptReadOutcome::NoPath;
+    }
+    let path = Path::new(path_str);
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            return TranscriptReadOutcome::ReadError {
+                path: path_str.to_string(),
+                reason: err.to_string(),
+            };
+        }
+    };
+    if !meta.is_file() {
+        return TranscriptReadOutcome::ReadError {
+            path: path_str.to_string(),
+            reason: "transcript path is not a regular file".to_string(),
+        };
+    }
+    let Some((buf, _)) = read_tail_window(path, 65_536, true) else {
+        return TranscriptReadOutcome::ReadError {
+            path: path_str.to_string(),
+            reason: "failed reading transcript tail".to_string(),
+        };
+    };
+    for line in buf.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(s) = [
+            "/last_assistant_message",
+            "/lastAssistantMessage",
+            "/plannerResponse/response",
+            "/plannerResponse/text",
+            "/response",
+            "/text",
+        ]
+        .into_iter()
+        .find_map(|ptr| {
+            v.pointer(ptr)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        }) {
+            return TranscriptReadOutcome::Found(s.to_string());
+        }
+        let is_assistant = json_str(&v, &["role", "/message/role"]) == Some("assistant")
+            || (json_str(&v, &["type"]) == Some("PLANNER_RESPONSE")
+                && json_str(&v, &["source"]) == Some("MODEL"));
+        if is_assistant && let Some(content) = json_val(&v, &["content", "/message/content"]) {
+            if let Some(s) = content.as_str().filter(|s| !s.trim().is_empty()) {
+                return TranscriptReadOutcome::Found(s.to_string());
+            }
+            if let Some(blocks) = content.as_array() {
+                let joined: Vec<&str> = blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                if !joined.is_empty() {
+                    return TranscriptReadOutcome::Found(joined.join("\n"));
+                }
+            }
+        }
+    }
+    TranscriptReadOutcome::NoText
+}
+
+pub(super) fn stop_block_counter_path(data_dir: &Path, session_id: &str) -> PathBuf {
+    let key = if session_id.trim().is_empty() {
+        "default"
+    } else {
+        session_id.trim()
+    };
+    let hash = sha256_hex(key.as_bytes());
+    data_dir.join("rules").join(format!(
+        "stop_blocks_{}.txt",
+        hash.get(..16).unwrap_or(&hash)
+    ))
+}
+
+pub(super) fn reset_stop_rule_blocks(data_dir: &Path, session_id: &str) {
+    let p = stop_block_counter_path(data_dir, session_id);
+    if p.exists() {
+        let _ = fs::remove_file(p);
+    }
+}
