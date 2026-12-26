@@ -2889,6 +2889,23 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 d.deny_pre_tool(rejected_deny);
                 return;
             }
+            // The edit alone can hold too little of a rejected fix to be recognized: one changed line of
+            // it completes the rest that is already in the file. So the file is checked as it would be.
+            if is_real_file_edit
+                && let Some(before) = read_repo_file_text(&norm_file, &inp.cwd)
+                && let Some(after) = file_after_edit(&before, &inp.tool_input)
+                && let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
+                    storage.as_ref(),
+                    &norm_file,
+                    &candidate,
+                    Some(&before),
+                    Some(&after),
+                    &inp.cwd,
+                )
+            {
+                d.deny_pre_tool(rejected_deny);
+                return;
+            }
             if effective_is_shell {
                 let disk_old = read_repo_file_text(&norm_file, &inp.cwd);
                 if let Some(rejected_deny) = check_counterfactual_rejected_alternatives_shell(
@@ -3821,6 +3838,67 @@ fn extract_payload_text(
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
+const OLD_TEXT_KEYS: [&str; 5] = [
+    "old_string",
+    "old_text",
+    "old_str",
+    "Target",
+    "TargetContent",
+];
+const NEW_TEXT_KEYS: [&str; 6] = [
+    "new_string",
+    "new_text",
+    "new_str",
+    "Replacement",
+    "ReplacementContent",
+    "replacement",
+];
+
+/// The file as it would be after a replace-text edit, or `None` when the call is another kind of write
+/// or names text the file does not hold. Several edits in one call apply in order.
+fn file_after_edit(before: &str, tool_input: &Value) -> Option<String> {
+    let text = |v: &Value, keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| v.get(*k).and_then(Value::as_str))
+            .map(str::to_string)
+    };
+    let mut steps: Vec<&Value> = ["edits", "Edits", "ReplacementChunks"]
+        .iter()
+        .filter_map(|k| tool_input.get(*k).and_then(Value::as_array))
+        .flatten()
+        .collect();
+    if steps.is_empty() {
+        steps.push(tool_input);
+    }
+    let mut after = before.to_string();
+    let mut changed = false;
+    for step in steps {
+        let Some(old) = text(step, &OLD_TEXT_KEYS).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let new = text(step, &NEW_TEXT_KEYS).unwrap_or_default();
+        // A file with Windows line ends is edited with plain ones by some tools
+        let old = if after.contains(&old) {
+            old
+        } else {
+            old.replace('\n', "\r\n")
+        };
+        if !after.contains(&old) {
+            continue;
+        }
+        let every = ["replace_all", "replaceAll", "AllowMultiple"]
+            .iter()
+            .any(|k| step.get(*k).and_then(Value::as_bool) == Some(true));
+        after = if every {
+            after.replace(&old, &new)
+        } else {
+            after.replacen(&old, &new, 1)
+        };
+        changed = true;
+    }
+    changed.then_some(after)
+}
+
 fn extract_old_payload_text(tool_input: &Value) -> Option<String> {
     extract_payload_text(
         tool_input,
@@ -4478,8 +4556,71 @@ pub fn sync_offline_lessons_snapshot(storage: &Storage) {
     }
 }
 
-pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
+/// How old the offline copies may get with no write to the log: a lesson can start or stop being valid
+/// by its dates alone.
+const OFFLINE_COPY_MAX_AGE: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// What the offline copies of one store were last written from.
+struct OfflineCopies {
+    log_head: u64,
+    files: Vec<Option<(u64, std::time::SystemTime)>>,
+    at: Instant,
+}
+
+/// The size and time of each offline copy, so one that was edited, replaced or deleted is written again.
+fn offline_copy_stamps(data_dir: &Path) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    ["offline_lessons.json", "rules_context.json", "offline.key"]
+        .iter()
+        .map(|name| {
+            let meta = std::fs::metadata(data_dir.join("rules").join(name)).ok()?;
+            Some((meta.len(), meta.modified().ok()?))
+        })
+        .collect()
+}
+
+/// Writes the offline copies only when they can differ from the ones on disk. This runs on every hook
+/// call and every connection, and writing them reads every lesson and rule in the store: on a large
+/// store that made each tool call wait for seconds.
+fn refresh_offline_copies(storage: &Storage) {
+    static WRITTEN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, OfflineCopies>>> =
+        std::sync::OnceLock::new();
+
+    let data_dir = storage.data_dir();
+    // Read before the copies are written: a save that lands meanwhile makes the next call write again
+    let log_head = crate::strata_memory::head_seq(storage);
+    let mut written = WRITTEN
+        .get_or_init(std::sync::Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stamps = offline_copy_stamps(data_dir);
+    if let (Some(head), Some(last)) = (log_head, written.get(data_dir))
+        && last.log_head == head
+        && last.at.elapsed() < OFFLINE_COPY_MAX_AGE
+        && last.files == stamps
+        && stamps.iter().all(Option::is_some)
+    {
+        return;
+    }
     sync_offline_lessons_snapshot(storage);
+    match log_head {
+        Some(log_head) => {
+            written.insert(
+                data_dir.to_path_buf(),
+                OfflineCopies {
+                    log_head,
+                    files: offline_copy_stamps(data_dir),
+                    at: Instant::now(),
+                },
+            );
+        }
+        None => {
+            written.remove(data_dir);
+        }
+    }
+}
+
+pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
+    refresh_offline_copies(storage);
     let data_dir = storage.data_dir();
     let snap_exists = vestige_hook::rules::rules_snapshot_path(data_dir).exists();
     if snap_exists {

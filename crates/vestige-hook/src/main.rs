@@ -6,6 +6,8 @@
     reason = "native hook binary emits protocol JSON on stdout and block diagnostics on stderr"
 )]
 
+mod detached;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
@@ -7976,6 +7978,14 @@ fn try_daemon_tool_call(
     }
 }
 
+/// How long a check that can block waits for the server's answer. A server reading a large store for the
+/// first time takes seconds, and giving up on it refuses a call no rule is about. It stays inside the
+/// 12 seconds the hook itself has (`arm_hook_watchdog`).
+const BLOCKING_ANSWER_MS: u64 = 8_000;
+
+/// How long a hook that starts the server has for all of it: the start and the first answer.
+const COLD_START_MS: u64 = 10_500;
+
 fn try_daemon_reflex_detailed(
     data_dir: &Path,
     params: &Value,
@@ -8222,7 +8232,7 @@ fn try_autostart_daemon(data_dir: &Path) -> Result<bool, String> {
     {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Ok(wait_for_endpoint(data_dir, 1_800));
+            return Ok(wait_for_endpoint(data_dir, 7_000));
         }
         Err(err) => return Err(format!("autostart lock failed: {err}")),
     };
@@ -8231,22 +8241,10 @@ fn try_autostart_daemon(data_dir: &Path) -> Result<bool, String> {
     let _ = lock_file.flush();
     drop(lock_file);
 
-    let mut cmd = std::process::Command::new(&bin);
-    cmd.arg("--data-dir")
-        .arg(data_dir)
-        .arg("--daemon")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0000_0200 | 0x0000_0008);
-    }
-    if let Err(err) = cmd.spawn() {
+    if let Err(err) = detached::spawn_server(&bin, data_dir) {
         return Err(format!("spawn `{}` failed: {err}", bin.display()));
     }
-    Ok(wait_for_endpoint(data_dir, 2_500))
+    Ok(wait_for_endpoint(data_dir, 7_000))
 }
 
 fn emit_dispatch_pretool_deny_with_sys(
@@ -9704,7 +9702,12 @@ fn run_dispatch_cmd(args: &[String]) {
                 "last_assistant_message": stop_msg,
             });
             let startup_retry_ms = if no_enforce { 0 } else { 1_500 };
-            match try_daemon_reflex_detailed(&data_dir, &rfx_params, 2_500, startup_retry_ms) {
+            match try_daemon_reflex_detailed(
+                &data_dir,
+                &rfx_params,
+                BLOCKING_ANSWER_MS,
+                startup_retry_ms,
+            ) {
                 DaemonRpcResult::Ok(rfx) => {
                     let base_sys = rfx.get("systemMessage").and_then(Value::as_str);
                     let eff_sys =
@@ -9968,7 +9971,12 @@ fn run_dispatch_cmd(args: &[String]) {
                     "exit_code": exit_code_val,
                 });
                 let startup_retry_ms = if no_enforce { 0 } else { 1_500 };
-                match try_daemon_reflex_detailed(&data_dir, &rfx_params, 2_500, startup_retry_ms) {
+                match try_daemon_reflex_detailed(
+                    &data_dir,
+                    &rfx_params,
+                    BLOCKING_ANSWER_MS,
+                    startup_retry_ms,
+                ) {
                     DaemonRpcResult::Ok(rfx) => {
                         let sys_msg = rfx.get("systemMessage").and_then(Value::as_str);
                         if !no_enforce
@@ -10178,11 +10186,14 @@ fn run_dispatch_cmd(args: &[String]) {
                 "tool_input": sanitize_tool_input_for_ipc(&req.tool_input),
             });
             let exempt_read = is_fail_closed_exempt_read(&req);
-            let mut rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, 2_500, 0);
+            let cold_deadline = Instant::now() + Duration::from_millis(COLD_START_MS);
+            let mut rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, BLOCKING_ANSWER_MS, 0);
             if matches!(rpc, DaemonRpcResult::Unreachable(_)) && !exempt_read && !no_enforce {
                 let start_res = try_autostart_daemon(&data_dir);
                 if matches!(start_res, Ok(true)) {
-                    rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, 2_500, 2_000);
+                    let left = cold_deadline.saturating_duration_since(Instant::now());
+                    let left_ms = u64::try_from(left.as_millis()).unwrap_or(BLOCKING_ANSWER_MS);
+                    rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, left_ms, 2_000);
                 }
                 if let DaemonRpcResult::Unreachable(ref umsg) = rpc {
                     let recovery_cmd =
