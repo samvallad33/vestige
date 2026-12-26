@@ -10,8 +10,8 @@ Vestige is a deterministic agent-harness safety kernel, causal memory engine, an
 ## 2. Opaque Scripts, Makefiles, and Binaries
 
 - Arbitrary scripts, Makefiles, build hooks, and compiled executables cannot be statically proved safe before execution.
-- Vestige mitigates opaque writes by capturing pre-call snapshots of protected files, diffing disk state on `PostToolUse`, next `PreToolUse`, and `Stop`/`SubagentStop`, restoring only the violated file while keeping unrelated user edits, and archiving removed bytes under `<data_dir>/reflex/reverted/`.
-- Side effects outside the repository worktree or external network effects initiated by an already-admitted script are outside snapshot revert coverage.
+- Vestige mitigates opaque writes by comparing protected files on `PostToolUse`, the next `PreToolUse`, and `Stop`/`SubagentStop`. When a rejected value appears it reports the file and holds `Stop`. It never writes, restores or deletes a user's file.
+- A script can still write to a forbidden path or outside the repository. Those writes, and external network effects, are not prevented or undone.
 
 ## 3. Loopback Dashboard Default Read Access
 

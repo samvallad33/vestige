@@ -486,13 +486,13 @@ async function verifyMcpRoundtripAndBackfill(vestigeBin, mcpBin, storeDir, tempR
       `Default 3-tool vestige-mcp must not expose session without --control-plane; got [${toolNames.join(', ')}]`,
     );
 
-    const saved = await client.callTool('remember', {
+    const lesson = {
       action: 'save',
       node_type: 'decision',
       scope: 'user',
       repo_path: tempRepo,
       files: ['crates/vestige-core/src/codebase/decision_why.rs:6-8'],
-      tags: ['pinned', 'clean-room-e2e'],
+      tags: ['clean-room-e2e'],
       content: 'Pure-Rust vestige init wires vestige-hook dispatch and vestige-mcp across detected IDE runtimes; validate_required in crates/vestige-core/src/codebase/decision_why.rs:6 checks DecisionWhy fields.',
       decision_why: {
         root_cause: 'Legacy Node/CJS installer packages introduced runtime false positives and required Node tarballs.',
@@ -505,7 +505,19 @@ async function verifyMcpRoundtripAndBackfill(vestigeBin, mcpBin, storeDir, tempR
         ],
         verification: 'node scripts/clean-room-install-e2e.mjs',
       },
-    });
+    };
+    // `pinned` is owner authority. An agent must not be able to give it to itself over MCP.
+    let forged = '';
+    try {
+      await client.callTool('remember', { ...lesson, tags: ['pinned', ...lesson.tags] });
+    } catch (error) {
+      forged = String(error?.message || error);
+    }
+    assert(
+      forged.includes('PROVENANCE_CLAIM_REJECTED'),
+      `Expected remember to refuse the owner tag 'pinned', got ${forged || 'a successful save'}`,
+    );
+    const saved = await client.callTool('remember', lesson);
     savedId = String(saved?.nodeId || '');
     assert(savedId.length > 0, `Expected non-empty nodeId from remember(save), got ${JSON.stringify(saved)}`);
 
