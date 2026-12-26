@@ -253,13 +253,7 @@ fn render(
         }
         let anchors = store.anchors_for(&record.id);
         let eligible_repo = record_repo_ok(&record.tags, request, !anchors.is_empty());
-        if eligible_repo && (is_auth || is_rule_type) {
-            let enforced = compiled_ids.contains(&record.id);
-            let label = if enforced {
-                "[enforced]"
-            } else {
-                "[inline context, not enforced]"
-            };
+        if eligible_repo && (is_auth || is_rule_type) && compiled_ids.contains(&record.id) {
             let clean = record
                 .content
                 .split_whitespace()
@@ -268,9 +262,9 @@ fn render(
             if !clean.is_empty() {
                 let receipt = origin_receipt(store, &record.id);
                 owner_rules.push((
-                    enforced,
+                    true,
                     record.id.clone(),
-                    format!("- `vst:{}`{receipt} {label} {clean}", record.id),
+                    format!("- `vst:{}`{receipt} [enforced] {clean}", record.id),
                 ));
             }
         }
@@ -293,7 +287,7 @@ fn render(
     changed.sort();
     retired.sort();
     owner.sort();
-    owner_rules.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    owner_rules.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let owner_rule_lines: Vec<String> = owner_rules.into_iter().map(|(_, _, line)| line).collect();
 
     let mut due = Vec::new();

@@ -252,8 +252,16 @@ pub fn render_authoritative_rules_block(
         return (String::new(), Vec::new());
     }
     let cap = max_chars.min(9_000);
-    let mut sorted: Vec<&OfflineRuleContextItem> = items.iter().collect();
-    sorted.sort_by(|a, b| a.enforced.cmp(&b.enforced).then_with(|| a.id.cmp(&b.id)));
+    let mut sorted: Vec<&OfflineRuleContextItem> =
+        items.iter().filter(|item| item.enforced).collect();
+    if sorted.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let is_auth = |item: &&OfflineRuleContextItem| {
+        item.tags.iter().any(|t| crate::rules::is_authority_tag(t))
+            || item.node_type.eq_ignore_ascii_case("rule")
+    };
+    sorted.sort_by(|a, b| is_auth(b).cmp(&is_auth(a)).then_with(|| a.id.cmp(&b.id)));
 
     let formatted: Vec<(&str, String)> = sorted
         .into_iter()
@@ -266,14 +274,9 @@ pub fn render_authoritative_rules_block(
             if clean.is_empty() {
                 return None;
             }
-            let label = if item.enforced {
-                "[enforced]"
-            } else {
-                "[inline context, not enforced]"
-            };
             Some((
                 item.id.as_str(),
-                format!("- {} {} {}", item.id, label, clean),
+                format!("- {} [enforced] {}", item.id, clean),
             ))
         })
         .collect();

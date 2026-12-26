@@ -1214,10 +1214,10 @@ pub async fn execute_with_authority(
                 obj.insert("context_only".to_string(), json!(context_only_lines));
             }
         } else {
-            obj.insert("enforcement".to_string(), json!("context"));
+            obj.insert("enforcement".to_string(), json!("record_only"));
             obj.insert(
                 "enforcement_label".to_string(),
-                json!("[inline context, not enforced]"),
+                json!("stored in Strata for recall only; not enforced as a rule"),
             );
             if !context_only_lines.is_empty() {
                 obj.insert("context_only".to_string(), json!(context_only_lines));

@@ -318,6 +318,9 @@ pub fn collect_authoritative_rules(
             continue;
         }
         let enforced = compiled_ids.contains(&node.id);
+        if !enforced {
+            continue;
+        }
         items.push(vestige_hook::rules::OfflineRuleContextItem {
             id: node.id,
             node_type: node.node_type,
@@ -461,13 +464,17 @@ pub fn render_context_with_data_dir(
             .then_with(|| tb.cmp(ta))
             .then_with(|| b.id.cmp(&a.id))
     });
-    let mut rules: Vec<(RuleNode, Vec<String>, bool)> = keyed_rules
+    let rules: Vec<(RuleNode, Vec<String>, bool)> = keyed_rules
         .into_iter()
         .map(|(_, _, node, matched)| {
             let enforced = compiled_ids.contains(&node.id);
             (node, matched, enforced)
         })
+        .filter(|(_, _, enforced)| data_dir.is_none() || *enforced)
         .collect();
+    if rules.is_empty() {
+        return None;
+    }
 
     let tags: Vec<&str> = resolved.iter().map(|(tag, _)| tag.as_str()).collect();
     let total = rules.len();
@@ -486,15 +493,6 @@ pub fn render_context_with_data_dir(
         tags.join(", "),
     );
     let max_bytes = limits.max_bytes.min(9_000);
-    let full_lines: Vec<String> = rules
-        .iter()
-        .map(|(node, matched, enforced)| rule_line(node, matched, *enforced))
-        .collect();
-    let full_len: usize = full_lines.iter().map(|l| 1 + l.len()).sum();
-    if full_len + text.len() > max_bytes || rules.len() > limits.max_items {
-        // Inline-context rules come first when over budget so unenforced guidance is preserved.
-        rules.sort_by_key(|(_, _, enforced)| *enforced);
-    }
 
     let reserve = 240;
     let mut shown = 0usize;
@@ -538,18 +536,14 @@ fn rule_line(node: &RuleNode, matched: &[String], enforced: bool) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let label = if enforced {
-        "[enforced]"
-    } else {
-        "[inline context, not enforced]"
-    };
+    let label = if enforced { " [enforced]" } else { "" };
     let date = node
         .created_at
         .as_deref()
         .and_then(|at| at.get(..10))
         .map_or_else(String::new, |day| format!(", {day}"));
     format!(
-        "- {} {label} [{}, tag {}{date}] {content}",
+        "- {}{label} [{}, tag {}{date}] {content}",
         node.id,
         node.node_type,
         matched.join(" + "),

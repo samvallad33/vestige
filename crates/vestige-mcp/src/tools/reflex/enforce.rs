@@ -564,7 +564,6 @@ pub(super) fn observe(
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
             ));
-            lines.extend(advisory_pre_edit_fence_lines(g, inp, storage));
         }
         "PostToolUse" => observe_post_tool_use(g, inp, storage, probes, &mut lines),
         "PostToolUseFailure" => observe_post_tool_failure(g, inp, storage, &mut lines),
@@ -2814,7 +2813,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     &norm_file,
                     cwd_path,
                 );
-                let (owner_fence_line, _) =
+                let owner_fence_line =
                     classify_repo_rel_fence(storage.as_ref(), &norm_file, cwd_path, active_scope);
                 let gov_report = crate::cognitive_kernel::evaluate_cognitive_governors(
                     &vestige_core::cognitive::CognitiveSuiteInput {
@@ -3594,28 +3593,24 @@ fn classify_repo_rel_fence(
     norm_file: &str,
     cwd: Option<&Path>,
     active_scope: &str,
-) -> (Option<String>, Option<String>) {
+) -> Option<String> {
     let cwd_str = cwd.and_then(|p| p.to_str()).unwrap_or("");
     let clean = norm_file.trim().trim_start_matches("./").replace('\\', "/");
     if clean.is_empty() {
-        return (None, None);
+        return None;
     }
     let exact_tag = format!("file:{clean}");
     let retired = match storage.superseded_node_ids() {
         Ok(ids) => ids,
         Err(err) => {
             tracing::error!(error = %err, file = clean, "classify_repo_rel_fence failed closed on superseded_node_ids");
-            return (
-                Some(format!(
-                    "Owner Chesterton's Fence [STORAGE-DEGRADED] on `{clean}`: could not load superseded_node_ids ({err})."
-                )),
-                None,
-            );
+            return Some(format!(
+                "Owner Chesterton's Fence [STORAGE-DEGRADED] on `{clean}`: could not load superseded_node_ids ({err})."
+            ));
         }
     };
     let repo = RepoScope::new(cwd_str);
     let mut owner_entries = Vec::new();
-    let mut advisory_entries = Vec::new();
     for id in storage.resolve_handle(&exact_tag).ids {
         if retired.contains(&id) {
             continue;
@@ -3660,6 +3655,9 @@ fn classify_repo_rel_fence(
                 .tags
                 .iter()
                 .any(|t| vestige_hook::rules::is_authority_tag(t));
+        if !is_owner_fence {
+            continue;
+        }
         let clean_text = node
             .content
             .lines()
@@ -3672,25 +3670,14 @@ fn classify_repo_rel_fence(
         } else {
             format!("{}: {}", node.id, clean_text)
         };
-        if is_owner_fence {
-            owner_entries.push(entry);
-        } else {
-            advisory_entries.push(entry);
-        }
+        owner_entries.push(entry);
     }
-    let owner_line = (!owner_entries.is_empty()).then(|| {
+    (!owner_entries.is_empty()).then(|| {
         format!(
             "Owner Chesterton's Fence on `{clean}`: [{}]",
             owner_entries.join(" || ")
         )
-    });
-    let advisory_line = (!advisory_entries.is_empty()).then(|| {
-        format!(
-            "Context only, not enforced: Vestige Pre-Edit Advisory (`{clean}`): [{}].",
-            advisory_entries.join(" || ")
-        )
-    });
-    (owner_line, advisory_line)
+    })
 }
 
 fn compute_file_fence_sigs(
@@ -3766,46 +3753,6 @@ fn is_readonly_corrupt_fallback(cmd: &str) -> bool {
                 "status" | "log" | "diff" | "show" | "branch" | "rev-parse"
             )
         }))
-}
-
-fn advisory_pre_edit_fence_lines(g: &Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
-    if !is_edit_tool(&inp.tool) {
-        return Vec::new();
-    }
-    let active_scope = inp
-        .tool_input
-        .get("scope")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("user");
-    let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
-    let mut out = Vec::new();
-    for candidate in extract_all_candidate_paths(&inp.file, &inp.tool_input) {
-        let norm_file = normalize_repo_path(&candidate, &inp.cwd);
-        let required_sigs =
-            compute_file_fence_sigs(storage.as_ref(), &norm_file, cwd_path, active_scope);
-        let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
-            if required_sigs.is_empty() {
-                s.ledger.fenced_files.iter().any(|f| {
-                    f == &norm_file || f == &candidate || f.starts_with(&format!("{norm_file}#"))
-                })
-            } else {
-                required_sigs
-                    .iter()
-                    .all(|sig| s.ledger.fenced_files.iter().any(|f| f == sig))
-            }
-        });
-        if already_fenced {
-            continue;
-        }
-        let (_, advisory) =
-            classify_repo_rel_fence(storage.as_ref(), &norm_file, cwd_path, active_scope);
-        if let Some(line) = advisory {
-            out.push(line);
-        }
-    }
-    out
 }
 
 fn extract_payload_text(

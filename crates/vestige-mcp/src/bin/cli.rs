@@ -5094,7 +5094,7 @@ fn run_ingest(
             if let Some(line) = c.as_str() {
                 kv(
                     "Context Only",
-                    format!("[inline context, not enforced] {line}"),
+                    format!("Stored for recall only (not enforced): {line}"),
                 );
             }
         }
