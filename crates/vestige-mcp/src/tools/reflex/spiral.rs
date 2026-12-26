@@ -126,10 +126,7 @@ fn normalize_for_rerun(cmd: &str) -> String {
         {
             continue;
         }
-        if low.starts_with("--color=")
-            || low == "--no-fail-fast"
-            || tok == "1>&2"
-            || tok == "2>&1"
+        if low.starts_with("--color=") || low == "--no-fail-fast" || tok == "1>&2" || tok == "2>&1"
         {
             continue;
         }

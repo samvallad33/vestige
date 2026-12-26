@@ -1,0 +1,344 @@
+use super::*;
+
+pub(super) fn check_counterfactual_rejected_alternatives_with_scope(
+    storage: &Storage,
+    norm_file: &str,
+    candidate: &str,
+    old_text: Option<&str>,
+    new_body: &str,
+    repo: &RepoScope,
+    retired_opt: Option<&HashSet<String>>,
+) -> Option<String> {
+    if new_body.trim().is_empty() {
+        return None;
+    }
+    let owned_retired;
+    let retired = if let Some(r) = retired_opt {
+        r
+    } else {
+        owned_retired = match storage.superseded_node_ids() {
+            Ok(ids) => ids,
+            Err(err) => {
+                return Some(format!(
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to load superseded_node_ids for `{norm_file}` ({err}); failing closed."
+                ));
+            }
+        };
+        &owned_retired
+    };
+    let mut handles = vec![format!("file:{norm_file}")];
+    let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
+    if !cand_clean.is_empty() {
+        push_unique(&mut handles, &format!("file:{cand_clean}"));
+    }
+    let mut seen_ids = HashSet::new();
+    for h in handles {
+        for id in storage.resolve_handle(&h).ids {
+            if !seen_ids.insert(id.clone()) || retired.contains(&id) {
+                continue;
+            }
+            let node = match storage.get_node(&id) {
+                Ok(Some(n)) => n,
+                Ok(None) => continue,
+                Err(err) => {
+                    return Some(format!(
+                        "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to read Decision-Why node `{id}` for `{norm_file}` ({err}); failing closed."
+                    ));
+                }
+            };
+            if node.suppression_count > 0 || !node.is_currently_valid() {
+                continue;
+            }
+            if !repo.matches(&node.tags) {
+                continue;
+            }
+            if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
+                && let Some((tok, why)) = dw.check_counterfactual_violation(old_text, new_body)
+            {
+                let reason_txt = if why.trim().is_empty() {
+                    dw.invariant.as_str()
+                } else {
+                    why.as_str()
+                };
+                return Some(format!(
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Edit to `{norm_file}` re-introduces rejected value `{tok}` forbidden by active Decision-Why `{}`. Avoid `{tok}` because: {reason_txt} (Invariant: {}). Obey the invariant or supersede `{}` via `remember(..., supersedes=['...'])` with new verification proof.",
+                    node.id, dw.invariant, node.id
+                ));
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn check_counterfactual_rejected_alternatives_shell(
+    storage: &Storage,
+    norm_file: &str,
+    candidate: &str,
+    old_disk_text: Option<&str>,
+    shell_cmd: &str,
+    cwd: &str,
+) -> Option<String> {
+    if shell_cmd.trim().is_empty() {
+        return None;
+    }
+    let repo = RepoScope::new(cwd);
+    let retired = match storage.superseded_node_ids() {
+        Ok(ids) => ids,
+        Err(err) => {
+            return Some(format!(
+                "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to load superseded_node_ids for `{norm_file}` ({err}); failing closed."
+            ));
+        }
+    };
+    let mut handles = vec![format!("file:{norm_file}")];
+    let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
+    if !cand_clean.is_empty() {
+        push_unique(&mut handles, &format!("file:{cand_clean}"));
+    }
+    let mut seen_ids = HashSet::new();
+    for h in handles {
+        for id in storage.resolve_handle(&h).ids {
+            if !seen_ids.insert(id.clone()) || retired.contains(&id) {
+                continue;
+            }
+            let node = match storage.get_node(&id) {
+                Ok(Some(n)) => n,
+                Ok(None) => continue,
+                Err(err) => {
+                    return Some(format!(
+                        "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to read Decision-Why node `{id}` for `{norm_file}` ({err}); failing closed."
+                    ));
+                }
+            };
+            if node.suppression_count > 0 || !node.is_currently_valid() {
+                continue;
+            }
+            if !repo.matches(&node.tags) {
+                continue;
+            }
+            if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
+                && let Some((tok, why)) =
+                    dw.check_counterfactual_violation_including_quotes(old_disk_text, shell_cmd)
+            {
+                let reason_txt = if why.trim().is_empty() {
+                    dw.invariant.as_str()
+                } else {
+                    why.as_str()
+                };
+                return Some(format!(
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Shell write to `{norm_file}` re-introduces rejected value `{tok}` forbidden by active Decision-Why `{}`. Avoid `{tok}` because: {reason_txt} (Invariant: {}).",
+                    node.id, dw.invariant
+                ));
+            }
+        }
+    }
+    None
+}
+
+pub(super) type ProtectedFilesEntry = (
+    Vec<String>,
+    Option<Arc<daachorse::DoubleArrayAhoCorasick<u32>>>,
+);
+
+pub(super) struct CachedDwFiles {
+    pub(super) log_head: u64,
+    pub(super) at: Instant,
+    pub(super) files: Vec<String>,
+    pub(super) matcher: Option<Arc<daachorse::DoubleArrayAhoCorasick<u32>>>,
+}
+
+pub(super) fn build_protected_files_matcher(
+    files: &[String],
+) -> Option<Arc<daachorse::DoubleArrayAhoCorasick<u32>>> {
+    let mut pat_set: Vec<(&str, u32)> = Vec::with_capacity(files.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(files.len());
+    for (idx, pf) in files.iter().enumerate() {
+        let Ok(pat_id) = u32::try_from(idx) else {
+            break;
+        };
+        if !pf.is_empty() && seen.insert(pf.as_str()) {
+            pat_set.push((pf.as_str(), pat_id));
+        }
+    }
+    if pat_set.is_empty() {
+        return None;
+    }
+    daachorse::DoubleArrayAhoCorasick::with_values(pat_set)
+        .ok()
+        .map(Arc::new)
+}
+
+pub(super) fn compute_active_decision_why_files(
+    storage: &Storage,
+    repo: &RepoScope,
+) -> Option<Vec<String>> {
+    let retired = storage.superseded_node_ids().ok()?; // SILENT-OK: caller never caches None so transient read errors fail open only for zero retries
+    let mut out = Vec::new();
+    for id in storage.resolve_handle("has:decision-why").ids {
+        if retired.contains(&id) {
+            continue;
+        }
+        let Ok(Some(node)) = storage.get_node(&id) else {
+            continue;
+        };
+        if node.suppression_count > 0 || !node.is_currently_valid() {
+            continue;
+        }
+        if !repo.matches(&node.tags) {
+            continue;
+        }
+        for tag in &node.tags {
+            if let Some(rel) = tag.strip_prefix("file:") {
+                let clean = rel.trim().trim_start_matches("./").replace('\\', "/");
+                if !clean.is_empty() && !out.iter().any(|x| x == &clean) {
+                    out.push(clean);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn active_decision_why_cached_with_scope(
+    storage: &Storage,
+    repo: &RepoScope,
+) -> ProtectedFilesEntry {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(PathBuf, String), CachedDwFiles>>> =
+        std::sync::OnceLock::new();
+
+    let log_head = crate::strata_memory::head_seq(storage);
+    let cache_key = (
+        storage.data_dir().to_path_buf(),
+        repo.root_key().to_string(),
+    );
+    if let Some(head) = log_head {
+        let guard = CACHE
+            .get_or_init(std::sync::Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get(&cache_key)
+            && entry.log_head == head
+            && entry.at.elapsed() < OFFLINE_COPY_MAX_AGE
+        {
+            return (entry.files.clone(), entry.matcher.clone());
+        }
+    }
+    let Some(files) = compute_active_decision_why_files(storage, repo) else {
+        // Never cache a failed read: keep previous good cache entry if present, or return empty uncached.
+        tracing::error!(
+            "active_decision_why_files failed to read superseded_node_ids; skipping cache insert"
+        );
+        return (Vec::new(), None);
+    };
+    let matcher = build_protected_files_matcher(&files);
+    if let Some(head) = log_head {
+        let mut guard = CACHE
+            .get_or_init(std::sync::Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            cache_key,
+            CachedDwFiles {
+                log_head: head,
+                at: Instant::now(),
+                files: files.clone(),
+                matcher: matcher.clone(),
+            },
+        );
+    }
+    (files, matcher)
+}
+
+pub(super) fn active_decision_why_cached(storage: &Storage, cwd: &str) -> ProtectedFilesEntry {
+    let repo = RepoScope::new(cwd);
+    active_decision_why_cached_with_scope(storage, &repo)
+}
+
+pub(super) fn read_repo_file_text(rel_path: &str, cwd: &str) -> Option<String> {
+    let base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    if base.trim().is_empty() {
+        return None;
+    }
+    let full = Path::new(&base).join(rel_path);
+    let meta = std::fs::metadata(&full).ok()?; // SILENT-OK: a missing file has no previous text
+    if meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    std::fs::read_to_string(&full).ok() // SILENT-OK: a missing file has no previous text
+}
+
+pub(super) fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str) {
+    const MAX_SNAP_BYTES: u64 = 2 * 1024 * 1024;
+    let repo = RepoScope::new(cwd);
+    let base = repo.raw_root().unwrap_or(cwd);
+    if base.trim().is_empty() {
+        return;
+    }
+    let (protected_files, _) = active_decision_why_cached_with_scope(storage, &repo);
+    for rel in protected_files {
+        let abs = Path::new(base).join(&rel);
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_SNAP_BYTES {
+            continue;
+        }
+        let file_len = meta.len();
+        let file_mtime = meta.modified().ok();
+        let fast_key = normalize_repo_tag_path(&abs.to_string_lossy());
+        if file_mtime.is_some()
+            && let Some(prev) = ledger.effect_snapshots.get(&fast_key)
+            && prev.rel_path == rel
+            && prev.file_len == file_len
+            && prev.file_mtime == file_mtime
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&abs) else {
+            continue;
+        };
+        let abs_key = canonical_abs_key(&abs);
+        let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
+        ledger.effect_snapshots.insert(
+            abs_key.clone(),
+            FileEffectSnapshot {
+                rel_path: rel,
+                abs_path: abs_key,
+                blake3_hex,
+                bytes,
+                file_len,
+                file_mtime,
+            },
+        );
+    }
+}
+
+/// Fast pure-Rust check via `gix` whether the worktree file bytes match the `HEAD` tree blob OID.
+/// Returns `Some(true)` on exact match; `None` on error or mismatch so callers can fall back to `git diff`.
+pub(super) fn gix_file_matches_head(base: &str, rel: &str, abs: &Path) -> Option<bool> {
+    let repo = gix::open(base).ok()?; // SILENT-OK: falls back to git diff below
+    let head_tree = repo.head_tree().ok()?; // SILENT-OK: falls back to git diff below
+    let entry = head_tree.lookup_entry_by_path(Path::new(rel)).ok()??; // SILENT-OK: falls back to git diff below
+    let bytes = std::fs::read(abs).ok()?; // SILENT-OK: falls back to git diff below
+    let oid = gix::objs::compute_hash(repo.object_hash(), gix::object::Kind::Blob, &bytes).ok()?; // SILENT-OK: falls back to git diff below
+    (oid == entry.id().detach()).then_some(true)
+}
+
+/// True when the file is exactly what git has checked out and this session has not committed:
+/// the value came from a branch switch, pull or the repo itself, not from the agent.
+pub(super) fn came_from_git(ledger: &TurnLedger, base: &str, rel: &str) -> bool {
+    if !ledger.commits.is_empty() || !ledger.unreceipted.is_empty() {
+        return false;
+    }
+    let abs = Path::new(base).join(rel);
+    if gix_file_matches_head(base, rel, &abs) == Some(true) {
+        return true;
+    }
+    std::process::Command::new("git")
+        .args(["-C", base, "diff", "--quiet", "HEAD", "--", rel])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success())
+}
