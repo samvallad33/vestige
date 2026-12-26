@@ -388,9 +388,14 @@ impl CommitFacts {
 /// Added lines of the staged change, per file, for the pre-commit secret scan,
 /// respecting hunk line counts so added `++ foo` lines never overwrite the current file header.
 pub fn staged_added_lines(repo: &Path) -> Vec<(String, String)> {
+    staged_added_lines_checked(repo).unwrap_or_default()
+}
+
+fn staged_added_lines_checked(repo: &Path) -> Result<Vec<(String, String)>, String> {
     let mut args = DIFF_CACHED_FLAGS.to_vec();
     args.push("-U0");
-    let diff = git(repo, &args).unwrap_or_default();
+    let diff = git(repo, &args)
+        .ok_or_else(|| "git diff --cached -U0 failed (unreadable staged diff)".to_string())?;
     let mut out: Vec<(String, String)> = Vec::new();
     let mut current = String::new();
     let mut old_rem: u32 = 0;
@@ -442,7 +447,7 @@ pub fn staged_added_lines(repo: &Path) -> Vec<(String, String)> {
             new_rem = new_c;
         }
     }
-    out
+    Ok(out)
 }
 
 pub enum ReceiptStore {
@@ -474,7 +479,7 @@ impl ReceiptStore {
     pub fn remember(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
         match self {
             ReceiptStore::Owner(dir) => {
-                crate::attach::call_tool_blocking(dir, "remember", args).map_err(|e| e.to_string())
+                crate::attach::call_commit_receipt_blocking(dir, args).map_err(|e| e.to_string())
             }
             ReceiptStore::Local(storage) => {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -743,40 +748,56 @@ pub fn pre_commit(
     window: &str,
 ) -> Vec<String> {
     let mut problems = Vec::new();
-    for (path, text) in staged_added_lines(repo) {
-        let mut kinds: Vec<&'static str> = Vec::new();
-        for f in vestige_core::scan_secrets(&text) {
-            if f.blocks_ingestion() && !kinds.contains(&f.kind.as_str()) {
-                kinds.push(f.kind.as_str());
+    let mut diff_failed = false;
+    match staged_added_lines_checked(repo) {
+        Ok(added) => {
+            for (path, text) in added {
+                let mut kinds: Vec<&'static str> = Vec::new();
+                for f in vestige_core::scan_secrets(&text) {
+                    if f.blocks_ingestion() && !kinds.contains(&f.kind.as_str()) {
+                        kinds.push(f.kind.as_str());
+                    }
+                }
+                for kind in kinds {
+                    problems.push(format!("secret scan: a {kind} is staged in {path}"));
+                }
             }
         }
-        for kind in kinds {
-            problems.push(format!("secret scan: a {kind} is staged in {path}"));
+        Err(err) => {
+            diff_failed = true;
+            problems.push(format!("staged diff check failed (fail-closed): {err}"));
         }
     }
     for stop in open_stops(repo, window) {
         problems.push(format!("open Operator stop: {stop}"));
     }
-    if let Some(staged_diff) = git(repo, DIFF_CACHED_FLAGS)
-        && !staged_diff.trim().is_empty()
-    {
-        let (_, zombies) =
-            crate::tools::causal_frontier::git_native_zombie_matches(repo, &staged_diff);
-        for z in zombies {
-            let rev = z
-                .get("reverted_commit")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("?");
-            let by = z
-                .get("reverted_by_commit")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("?");
-            problems.push(format!(
-                "zombie regression: staged diff matches canonical git patch-id of reverted commit {} (reverted by {})",
-                prefix_str(rev, 8),
-                prefix_str(by, 8)
-            ));
+    match git(repo, DIFF_CACHED_FLAGS) {
+        Some(staged_diff) if !staged_diff.trim().is_empty() => {
+            let (_, zombies) =
+                crate::tools::causal_frontier::git_native_zombie_matches(repo, &staged_diff);
+            for z in zombies {
+                let rev = z
+                    .get("reverted_commit")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?");
+                let by = z
+                    .get("reverted_by_commit")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?");
+                problems.push(format!(
+                    "zombie regression: staged diff matches canonical git patch-id of reverted commit {} (reverted by {})",
+                    prefix_str(rev, 8),
+                    prefix_str(by, 8)
+                ));
+            }
         }
+        None if !diff_failed => {
+            problems.push(
+                "staged diff check failed (fail-closed): git diff --cached returned an error"
+                    .to_string(),
+            );
+        }
+        Some(_) | None => {}
     }
     let cfg = crate::tools::reflex::config_for(data_dir, Some(repo));
     if !cfg.commands.is_empty() && !staged_is_docs_only(repo) {
@@ -854,8 +875,17 @@ pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
     Vec::new()
 }
 
-fn hook_script(kind: &str, exe: &Path) -> String {
+fn hook_script(kind: &str, exe: &Path, data_dir: Option<&Path>) -> String {
     let exe = exe.display().to_string().replace('\'', "'\\''");
+    let data_dir_line = data_dir.map_or_default(|d| {
+        let escaped = d.display().to_string().replace('\'', "'\\''");
+        format!("VESTIGE_HOOK_DATA_DIR='{escaped}'\n")
+    });
+    let data_dir_flag = if data_dir.is_some() {
+        " --data-dir \"$VESTIGE_HOOK_DATA_DIR\""
+    } else {
+        ""
+    };
     let chain_pre_vestige = format!(
         "PRE_VESTIGE=\"$(dirname \"$0\")/{kind}.pre-vestige\"\n\
          if [ -x \"$PRE_VESTIGE\" ]; then\n\
@@ -865,22 +895,39 @@ fn hook_script(kind: &str, exe: &Path) -> String {
          fi\n"
     );
     let tail = match kind {
-        "pre-commit" => {
-            "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige pre-commit: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\" hook pre-commit --repo \"$(git rev-parse --show-toplevel)\"\n"
-        }
-        "commit-msg" | "applypatch-msg" => {
-            "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige commit-msg: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\" hook commit-msg --file \"$1\" --repo \"$(git rev-parse --show-toplevel)\"\n"
-        }
-        _ => {
-            "[ -x \"$VESTIGE_BIN\" ] || exit 0\n\"$VESTIGE_BIN\" hook post-commit --repo \"$(git rev-parse --show-toplevel)\" || true\n"
-        }
+        "pre-commit" => format!(
+            "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige pre-commit: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\"{data_dir_flag} hook pre-commit --repo \"$(git rev-parse --show-toplevel)\"\n"
+        ),
+        "commit-msg" | "applypatch-msg" => format!(
+            "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige commit-msg: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\"{data_dir_flag} hook commit-msg --file \"$1\" --repo \"$(git rev-parse --show-toplevel)\"\n"
+        ),
+        _ => format!(
+            "[ -x \"$VESTIGE_BIN\" ] || exit 0\n\"$VESTIGE_BIN\"{data_dir_flag} hook post-commit --repo \"$(git rev-parse --show-toplevel)\" || true\n"
+        ),
     };
     format!(
-        "#!/bin/sh\n{HOOK_MARK} ({kind}), installed by `vestige init --git-hooks`.\n{chain_pre_vestige}VESTIGE_BIN='{exe}'\n{tail}"
+        "#!/bin/sh\n{HOOK_MARK} ({kind}), installed by `vestige init --git-hooks`.\n{chain_pre_vestige}VESTIGE_BIN='{exe}'\n{data_dir_line}{tail}"
     )
 }
 
-pub fn install_git_hooks(repo: &Path, exe: &Path, _force: bool) -> Result<Vec<String>, String> {
+fn current_install_data_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("VESTIGE_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(vestige_core::data_dir::default_data_dir)
+}
+
+pub fn install_git_hooks(repo: &Path, exe: &Path, force: bool) -> Result<Vec<String>, String> {
+    let data_dir = current_install_data_dir();
+    install_git_hooks_for_data_dir(repo, exe, data_dir.as_deref(), force)
+}
+
+pub fn install_git_hooks_for_data_dir(
+    repo: &Path,
+    exe: &Path,
+    data_dir: Option<&Path>,
+    _force: bool,
+) -> Result<Vec<String>, String> {
     let hooks = git(repo, &["rev-parse", "--git-path", "hooks"])
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
@@ -901,7 +948,7 @@ pub fn install_git_hooks(repo: &Path, exe: &Path, _force: bool) -> Result<Vec<St
     ] {
         let path = hooks.join(kind);
         let backup = hooks.join(format!("{kind}.pre-vestige"));
-        let body = hook_script(kind, exe);
+        let body = hook_script(kind, exe, data_dir);
         if let Ok(existing) = std::fs::read_to_string(&path) {
             if existing == body {
                 done.push(format!("{} unchanged", path.display()));

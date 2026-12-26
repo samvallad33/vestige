@@ -864,8 +864,8 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
         let final_b = kernel_telemetry(session_b.as_ref());
         assert_eq!(
             final_a.get("activePassports").and_then(Value::as_u64),
-            Some(0),
-            "session A must have 0 active passports after all folds on iter {iter}; replay with SHUTTLE_SEED={base_seed}"
+            Some(2),
+            "session A must keep only the quarantined subagent (its id and its session-scoped id) after all folds on iter {iter}; replay with SHUTTLE_SEED={base_seed}"
         );
         assert_eq!(
             final_b.get("activePassports").and_then(Value::as_u64),

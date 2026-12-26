@@ -31,10 +31,14 @@ mod enforce;
 pub mod lease;
 pub mod pairing;
 pub mod shell_ast;
+mod spiral;
 mod stale;
 mod witness;
 
-pub use enforce::{coach_replay_jsonl, ensure_compiled_rules_bootstrapped};
+pub(crate) use enforce::repo_tag_matches_cwd;
+pub use enforce::{
+    coach_replay_jsonl, ensure_compiled_rules_bootstrapped, sync_offline_lessons_snapshot,
+};
 pub use stale::record as record_retirement;
 pub(crate) use witness::{actor_for, config_for, session_tag};
 
@@ -51,7 +55,7 @@ const MAX_COMMANDS: usize = 2000;
 const RECENT_KEEP: usize = 20;
 const RECENT_SHOWN: usize = 5;
 const RECENT_DAYS: i64 = 7;
-const TURN_BUDGET: usize = 13_500;
+const TURN_BUDGET: usize = 24_000;
 const NOTICE_RESERVE: usize = 1500;
 const MANIFEST_KEEP: usize = 400;
 const MANIFEST_IN_STOP: usize = 40;
@@ -72,8 +76,7 @@ const STALE_MARK: &str = "stale\u{0}";
 
 fn event_budget(event: &str) -> usize {
     match event {
-        "UserPromptSubmit" | "SessionStart" => 3000,
-        "SubagentStart" => 1500,
+        "UserPromptSubmit" | "SessionStart" | "SubagentStart" => 9_000,
         "PostToolUseFailure" => 1400,
         "Stop" | "SubagentStop" | "PreToolUse" | "PostToolUse" | "PostToolBatch"
         | "PostInvocation" => 600,
@@ -392,7 +395,6 @@ pub fn replay(paths: &[PathBuf]) -> Value {
     })
 }
 
-const STANDING_RULE_HOLD_DECAY_TURNS: u32 = 10;
 const MEMORY_HOLD_DECAY_TURNS: u32 = 25;
 
 fn is_standing_rule_row(row: &Value) -> bool {
@@ -404,10 +406,11 @@ fn is_standing_rule_row(row: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|tags| {
             tags.iter().filter_map(Value::as_str).any(|t| {
-                matches!(
-                    t,
-                    "pinned" | "owner-rule" | "owner-directive" | "standing-rule" | "compiled-rule"
-                ) || t.starts_with("forbid:")
+                vestige_hook::rules::is_authority_tag(t)
+                    || t.trim().eq_ignore_ascii_case("compiled-rule")
+                    || t.trim()
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("forbid:"))
             })
         })
 }
@@ -472,12 +475,12 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
                 let Some(id) = v_str(row, &["id"]).map(str::to_string) else {
                     return true;
                 };
+                if is_standing_rule_row(row) {
+                    injected.push(id);
+                    return true;
+                }
                 let body = v_str(row, &["content"]).unwrap_or("").to_string();
-                let decay_turns = if is_standing_rule_row(row) {
-                    STANDING_RULE_HOLD_DECAY_TURNS
-                } else {
-                    MEMORY_HOLD_DECAY_TURNS
-                };
+                let decay_turns = MEMORY_HOLD_DECAY_TURNS;
                 let existing = ctx.get(&id).cloned();
                 let decayed = existing
                     .as_ref()
@@ -801,6 +804,7 @@ struct Input {
     format: String,
     since: String,
     error: String,
+    exit_code: Option<i64>,
     interrupt: bool,
     file: String,
     cwd: String,
@@ -827,6 +831,16 @@ struct Input {
     open_intentions: Value,
     no_enforce: bool,
     completed_tools: Vec<String>,
+    command_unreadable: bool,
+}
+
+fn is_unfilled_placeholder(t: &str) -> bool {
+    t.starts_with("${")
+        && t.ends_with('}')
+        && t.len() > 3
+        && t[2..t.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 fn json_field(args: &Value, key: &str) -> Value {
@@ -840,7 +854,7 @@ fn decode_json(v: &Value, depth: u8) -> Value {
     match v {
         Value::String(s) => {
             let t = s.trim();
-            if t.starts_with("${") && t.ends_with('}') {
+            if is_unfilled_placeholder(t) {
                 return Value::Null;
             }
             if (t.starts_with('{') || t.starts_with('['))
@@ -890,7 +904,7 @@ fn raw(args: &Value, keys: &[&str]) -> String {
     for k in keys {
         if let Some(s) = args.pointer(k).and_then(Value::as_str) {
             let t = s.trim();
-            if t.starts_with("${") && t.ends_with('}') && !t.contains('\n') {
+            if is_unfilled_placeholder(t) {
                 continue;
             }
             return s.to_string();
@@ -903,8 +917,8 @@ fn field(args: &Value, keys: &[&str]) -> String {
     for k in keys {
         if let Some(s) = args.get(*k).and_then(Value::as_str) {
             let t = s.trim();
-            if !t.is_empty() && !t.starts_with("${") {
-                return trim_chars(t, 4000);
+            if !t.is_empty() && !is_unfilled_placeholder(t) {
+                return t.to_string();
             }
         }
     }
@@ -915,7 +929,7 @@ fn clipped_text(args: &Value, keys: &[&str], max_chars: usize) -> String {
     for k in keys {
         if let Some(s) = args.get(*k).and_then(Value::as_str) {
             let t = s.trim();
-            if !t.is_empty() && (!t.starts_with("${") || t.contains('\n')) {
+            if !t.is_empty() && !is_unfilled_placeholder(t) {
                 return trim_chars(s, max_chars);
             }
         }
@@ -938,23 +952,59 @@ impl Input {
         let a = args.unwrap_or(&empty);
         let nested = json_field(a, "tool_input");
         let command = {
-            let c = field(a, &["command"]);
+            let c = field(a, &["command", "command_line", "CommandLine"]);
             if c.is_empty() {
-                field(&nested, &["command", "cmd"])
+                field(&nested, &["command", "cmd", "command_line", "CommandLine"])
             } else {
                 c
             }
         };
+        let command_unreadable = command.is_empty()
+            && (["command", "cmd", "command_line", "CommandLine"]
+                .iter()
+                .any(|k| {
+                    nested
+                        .get(*k)
+                        .or_else(|| a.get(*k))
+                        .is_some_and(|v| !v.is_null() && !v.is_string())
+                })
+                || (!nested.is_null() && !nested.is_object()));
         let action = field(a, &["action"]);
         let host = field(a, &["host", "client"]);
         let file = field(a, &["file", "file_path"]);
+        let raw_tool_response = json_field(a, "tool_response");
+        let exit_code = a
+            .get("exit_code")
+            .or_else(|| a.get("exitCode"))
+            .or_else(|| raw_tool_response.get("exit_code"))
+            .or_else(|| raw_tool_response.get("exitCode"))
+            .and_then(Value::as_i64);
+        let top_is_error = is_true(a, &["is_error", "isError"], &["is_error", "isError"]);
+        let resp_is_error = raw_tool_response.get("isError") == Some(&Value::Bool(true))
+            || raw_tool_response.get("is_error") == Some(&Value::Bool(true));
+        let mut event = field(a, &["event", "hook_event_name", "hookEventName"]);
+        let mut error = field(a, &["error"]);
+        if event == "PostToolUse"
+            && (!error.trim().is_empty()
+                || top_is_error
+                || resp_is_error
+                || exit_code.is_some_and(|c| c != 0))
+        {
+            event = "PostToolUseFailure".into();
+            if error.trim().is_empty() {
+                error = exit_code.map_or_else(
+                    || "tool returned error".to_string(),
+                    |c| format!("Exit code {c}"),
+                );
+            }
+        }
         Input {
             action: if action.is_empty() {
                 "hook".into()
             } else {
                 action
             },
-            event: field(a, &["event", "hook_event_name", "hookEventName"]),
+            event,
             session: field(
                 a,
                 &["session", "session_id", "sessionId", "conversation_id"],
@@ -971,14 +1021,33 @@ impl Input {
             source: field(a, &["source"]),
             format: field(a, &["format"]),
             since: field(a, &["since"]),
-            error: field(a, &["error"]),
+            error,
+            exit_code,
             interrupt: is_true(
                 a,
                 &["interrupt", "is_interrupt", "interrupted"],
                 &["interrupt", "is_interrupt", "interrupted"],
+            ) || is_true(
+                &raw_tool_response,
+                &["interrupt", "is_interrupt", "interrupted"],
+                &["interrupt", "is_interrupt", "interrupted"],
             ),
             file: if file.is_empty() {
-                field(&nested, &["file_path", "path", "notebook_path"])
+                field(
+                    &nested,
+                    &[
+                        "file_path",
+                        "path",
+                        "Path",
+                        "TargetFile",
+                        "filePath",
+                        "target_file",
+                        "AbsolutePath",
+                        "FilePath",
+                        "File",
+                        "notebook_path",
+                    ],
+                )
             } else {
                 file
             },
@@ -1004,7 +1073,7 @@ impl Input {
                 &["stop_hook_active", "stopHookActive"],
             ),
             tool_input: nested,
-            tool_response: json_field(a, "tool_response"),
+            tool_response: raw_tool_response,
             tool_calls: json_field(a, "tool_calls"),
             from_model: field(a, &["from_model", "fromModel"]),
             to_model: field(a, &["to_model", "toModel"]),
@@ -1024,6 +1093,7 @@ impl Input {
                         .map(str::to_string)
                         .collect()
                 }),
+            command_unreadable,
         }
     }
 }
@@ -1490,8 +1560,8 @@ fn load_or_default_reject_tamper<T: serde::de::DeserializeOwned + Default>(
 ) -> Result<T, String> {
     match load_enveloped_state::<T>(path) {
         Ok(Some(v)) => Ok(v),
-        Err(e) if e.contains("STATE_ENVELOPE_TAMPERED") => Err(e),
-        Ok(None) | Err(_) => Ok(T::default()),
+        Ok(None) => Ok(T::default()),
+        Err(e) => Err(format!("STATE_CORRUPT: {e}")),
     }
 }
 
@@ -2494,11 +2564,26 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
     let retired = g.p.retired.clone();
     let seq_now = g.p.retire_seq;
     let s = g.session(&inp.session);
-    let cap = budget.min(TURN_BUDGET.saturating_sub(s.turn_chars));
+    let cap = if matches!(inp.event.as_str(), "SessionStart" | "SubagentStart") {
+        budget
+    } else {
+        budget.min(TURN_BUDGET.saturating_sub(s.turn_chars))
+    };
     if cap == 0 {
         return (String::new(), Vec::new());
     }
-    let mut lines: Vec<(String, Option<String>)> = lead.iter().map(|l| (l.clone(), None)).collect();
+    let mut passport_tail: Option<(String, Option<String>)> = None;
+    let mut lines: Vec<(String, Option<String>)> = lead
+        .iter()
+        .filter_map(|l| {
+            if inp.event == "SubagentStart" && l.starts_with("SubagentPassport issued:") {
+                passport_tail = Some((l.clone(), None));
+                None
+            } else {
+                Some((l.clone(), None))
+            }
+        })
+        .collect();
     match inp.event.as_str() {
         "SessionStart" if inp.source == "compact" => {
             for n in s.stops.iter().filter(|n| s.told.contains(&n.d16)) {
@@ -2569,6 +2654,8 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
     for note in &s.notes {
         lines.push((note.clone(), Some(format!("{NOTE_MARK}{note}"))));
     }
+    let passport_reserve = passport_tail.as_ref().map_or(0, |(p, _)| p.len() + 1);
+    let body_cap = cap.saturating_sub(passport_reserve);
     let mut text = String::new();
     let mut told = Vec::new();
     for (line, d16) in lines {
@@ -2577,7 +2664,7 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
         } else {
             line.len() + 1
         };
-        if text.len() + add > cap {
+        if text.len() + add > body_cap {
             break;
         }
         if !text.is_empty() {
@@ -2586,6 +2673,22 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
         text.push_str(&line);
         if let Some(d) = d16 {
             told.push(d);
+        }
+    }
+    if let Some((passport_line, d16)) = passport_tail {
+        let add = if text.is_empty() {
+            passport_line.len()
+        } else {
+            passport_line.len() + 1
+        };
+        if text.len() + add <= cap {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&passport_line);
+            if let Some(d) = d16 {
+                told.push(d);
+            }
         }
     }
     s.turn_chars += text.len();
@@ -2910,7 +3013,27 @@ fn status_view(g: &Global, home: &Path) -> Value {
 // ---------------------------------------------------------------------------
 
 fn shape(inp: &Input, text: &str, decision: &enforce::HostDecision) -> Value {
-    enforce::host_json(&inp.event, &inp.format, text, decision)
+    let mut out = enforce::host_json(&inp.event, &inp.format, text, decision);
+    if inp.event == "PreToolUse"
+        && let Some(obj) = out.as_object_mut()
+    {
+        let verdict = match decision.permission_decision.as_deref() {
+            Some("deny") => "deny",
+            _ if decision.halt_loop => "deny",
+            _ if inp.session.is_empty() => "could_not_check",
+            _ => "allow",
+        };
+        obj.insert(
+            "vestigeVerdict".into(),
+            json!({
+                "verdict": verdict,
+                "call": inp.call,
+                "session": inp.session,
+                "event": inp.event,
+            }),
+        );
+    }
+    out
 }
 
 pub async fn execute(
@@ -2978,13 +3101,12 @@ pub async fn execute_with(
                 inp.event.as_str(),
                 "UserPromptSubmit"
                     | "SessionStart"
-                    | "Stop"
                     | "SubagentStart"
-                    | "SubagentStop"
                     | "PreCompact"
                     | "PostCompact"
             );
-            if (!inp.call.is_empty() || once_per_turn)
+            if !matches!(inp.event.as_str(), "PreToolUse" | "Stop" | "SubagentStop")
+                && (!inp.call.is_empty() || once_per_turn)
                 && s.seen_before(key, !inp.call.is_empty(), now)
             {
                 let dup = prepare_ledger_write(
@@ -3014,6 +3136,7 @@ pub async fn execute_with(
                     }
                     "PreToolUse" if !inp.call.is_empty() => {
                         let manifest = s.context(&inp.agent).ids();
+                        s.snapshots.retain(|snap| snap.call != inp.call);
                         s.snapshots.push_back(Snapshot {
                             call: inp.call.clone(),
                             agent: inp.agent.clone(),

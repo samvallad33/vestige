@@ -724,9 +724,12 @@ impl GateAdmissionTracker {
                     return None;
                 }
                 let allowed = self.gates_for.get(&effect.propose_seq).is_some_and(|gs| {
-                    gs.iter().any(|(gsq, g)| {
-                        *gsq == effect.gate_seq && g.verdict == Verdict::Allow && *gsq < gseq
-                    })
+                    gs.iter()
+                        .filter(|(gsq, _)| *gsq < gseq)
+                        .max_by_key(|(gsq, _)| *gsq)
+                        .is_some_and(|(gsq, g)| {
+                            *gsq == effect.gate_seq && g.verdict == Verdict::Allow
+                        })
                 });
                 allowed.then(|| AdmittedGateEffect {
                     effect_gate_seq: gseq,
@@ -3331,10 +3334,31 @@ impl StrataStore {
         self.write_meta_atomic(cp, &self.meta_path(), "live")
     }
 
+    fn read_meta_checked(path: &Path) -> Result<Option<StoreMeta>, StoreError> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(StoreError::Verify(format!(
+                    "store.meta unreadable ({}): {e}",
+                    path.display()
+                )));
+            }
+        };
+        let meta = StoreMeta::try_from_slice(&bytes).map_err(|e| {
+            StoreError::Verify(format!("store.meta corrupt ({}): {e}", path.display()))
+        })?;
+        if meta.magic != *b"STRSTME1" {
+            return Err(StoreError::Verify(format!(
+                "store.meta magic is not STRSTME1 ({})",
+                path.display()
+            )));
+        }
+        Ok(Some(meta))
+    }
+
     fn read_meta_from(path: &Path) -> Option<StoreMeta> {
-        let bytes = std::fs::read(path).ok()?; // SILENT-OK: pure no-tracing crate; absent/unreadable meta triggers replay fallback
-        let meta = StoreMeta::try_from_slice(&bytes).ok()?; // SILENT-OK: pure no-tracing crate; corrupt meta triggers replay fallback
-        (meta.magic == *b"STRSTME1").then_some(meta)
+        Self::read_meta_checked(path).ok().flatten() // SILENT-OK: callers that must see the error use read_meta_checked
     }
 
     fn read_meta(&self) -> Option<StoreMeta> {
@@ -3404,7 +3428,8 @@ impl StrataStore {
 
     /// Verify the checkpoint chain and folded roots anchored by `store.meta`.
     pub fn verify_checkpoint_chain(&self) -> Result<(), StoreError> {
-        let anchor = match (self.checkpoints.last(), self.read_meta()) {
+        let meta_opt = Self::read_meta_checked(&self.meta_path())?;
+        let anchor = match (self.checkpoints.last(), meta_opt) {
             (None, None) => return Ok(()),
             (None, Some(_)) => {
                 return Err(StoreError::Verify(

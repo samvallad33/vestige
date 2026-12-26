@@ -572,10 +572,10 @@ fn reflex_auto_records_post_tool_use_edit_receipts_enforces_finite_stop_cap_and_
         "exit_code": 0,
         "cwd": repo_dir.to_str().unwrap()
     }));
-    // Force a genuine Stop block (unwitnessed test-pass claim after editing code without running tests)
-    // and prove it blocks at most STOP_BLOCK_CAP = 2 times before releasing cleanly on attempt #3 and #4.
+    // Force a genuine Stop block (unwitnessed test-pass claim + unsaved edit)
+    // and prove Stop blocks indefinitely across >= 10 consecutive attempts until cleared.
     let mut observed_blocks = 0usize;
-    for attempt in 1..=4 {
+    for attempt in 1..=10 {
         let stop = reflex_hook(json!({
             "action": "hook",
             "format": "plain",
@@ -584,23 +584,56 @@ fn reflex_auto_records_post_tool_use_edit_receipts_enforces_finite_stop_cap_and_
             "last_assistant_message": "Done! All tests pass and clippy is clean across the workspace.",
             "cwd": repo_dir.to_str().unwrap()
         }));
-        if stop["decision"] == json!("block") {
-            observed_blocks += 1;
-            assert!(
-                attempt <= 2,
-                "STOP_BLOCK_CAP = 2 violated: Stop still blocked on attempt #{attempt}: {stop}"
-            );
-        } else if attempt >= 3 {
-            assert_ne!(
-                stop["decision"],
-                json!("block"),
-                "attempt #{attempt} must release after STOP_BLOCK_CAP = 2: {stop}"
-            );
-        }
+        assert_eq!(
+            stop["decision"],
+            json!("block"),
+            "infinite Stop contract violated: Stop must block attempt #{attempt}: {stop}"
+        );
+        observed_blocks += 1;
     }
-    assert!(
-        (1..=2).contains(&observed_blocks),
-        "genuine Stop violation must fire at least once and at most STOP_BLOCK_CAP = 2 times, got {observed_blocks}"
+    assert_eq!(
+        observed_blocks, 10,
+        "Stop must block all 10 attempts while debts remain open, got {observed_blocks}"
+    );
+    let _ = reflex_hook(json!({
+        "action": "hook",
+        "format": "plain",
+        "event": "PostToolUse",
+        "session": "sess-p4-finite-cap",
+        "tool": "Bash",
+        "command": "cargo test --workspace",
+        "stdout": "test result: ok. 1 passed; 0 failed",
+        "tool_response": { "exitCode": 0 },
+        "exit_code": 0,
+        "cwd": repo_dir.to_str().unwrap()
+    }));
+    let _ = reflex_hook(json!({
+        "action": "hook",
+        "format": "plain",
+        "event": "PostToolUse",
+        "session": "sess-p4-finite-cap",
+        "tool": "mcp__vestige__remember",
+        "tool_input": {
+            "files": ["src/quota.rs"],
+            "content": "src/quota.rs:1 updated quota threshold.",
+            "repo_path": repo_dir.to_str().unwrap()
+        },
+        "tool_response": { "nodeId": "mem-0000000000000001" },
+        "exit_code": 0,
+        "cwd": repo_dir.to_str().unwrap()
+    }));
+    let clean_stop = reflex_hook(json!({
+        "action": "hook",
+        "format": "plain",
+        "event": "Stop",
+        "session": "sess-p4-finite-cap",
+        "last_assistant_message": "Updated src/quota.rs, verified cargo test --workspace, and saved receipt.",
+        "cwd": repo_dir.to_str().unwrap()
+    }));
+    assert_ne!(
+        clean_stop["decision"],
+        json!("block"),
+        "Stop must allow once all debts and test claims are cleared: {clean_stop}"
     );
 }
 

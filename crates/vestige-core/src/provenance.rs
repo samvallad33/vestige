@@ -206,7 +206,14 @@ pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: 
     }
     if matches!(
         low.as_str(),
-        "owner-waiver"
+        "owner"
+            | "owner-rule"
+            | "owner-waiver"
+            | "pinned"
+            | "hard-constraint"
+            | "standing-rule"
+            | "verified"
+            | "vestige-witness"
             | "reflex-witness"
             | "operator-stop"
             | "operator-rule"
@@ -231,6 +238,8 @@ pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: 
     ) || low.starts_with("receipt:eff-")
         || low.starts_with("receipt:rcpt-")
         || low.starts_with("receipt:op-")
+        || low.starts_with("execution-receipt:")
+        || low.starts_with("fix-")
         || low.starts_with("tree-")
     {
         return true;

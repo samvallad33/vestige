@@ -71,6 +71,7 @@ struct Config {
     http_enabled: bool,
     dashboard_enabled: bool,
     control_plane: bool,
+    daemon: bool,
 }
 
 fn data_dir_from_env() -> Option<PathBuf> {
@@ -109,6 +110,7 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
     let mut http_enabled = env_flag("VESTIGE_HTTP_ENABLED");
     let dashboard_enabled = env_flag("VESTIGE_DASHBOARD_ENABLED");
     let mut control_plane = false;
+    let mut daemon = false;
     let mut i = 1;
 
     while let Some(raw_arg) = args.get(i) {
@@ -154,6 +156,7 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
             "--http" => http_enabled = true,
             "--no-http" => http_enabled = false,
             "--control-plane" => control_plane = true,
+            "--daemon" => daemon = true,
             "--http-port" => {
                 http_enabled = true;
                 i += 1;
@@ -185,6 +188,7 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
         http_enabled,
         dashboard_enabled,
         control_plane,
+        daemon,
     }
 }
 
@@ -506,6 +510,14 @@ async fn serve() {
         match attach::elect_with_mode(&strata_dir, wait, config.control_plane).await {
             Ok(attach::Role::Owner(lock)) => (lock, None),
             Ok(attach::Role::Attached(attachment)) => {
+                if config.daemon {
+                    info!(
+                        owner_pid = attachment.owner_pid,
+                        "{} is already served by another vestige-mcp; daemon exiting",
+                        strata_dir.display()
+                    );
+                    return;
+                }
                 info!(
                     owner_pid = attachment.owner_pid,
                     "{} is served by another vestige-mcp; relaying this client to it",
@@ -698,10 +710,16 @@ async fn serve() {
         server = server.with_control_plane_authority();
     }
 
-    info!("Starting MCP server on stdio...");
-    let result = match promoted {
-        None => transport.run(server).await,
-        Some(client) => client.serve(server).await,
+    let result = if config.daemon {
+        info!("Running Vestige MCP server in daemon mode...");
+        let _ = tokio::signal::ctrl_c().await;
+        Ok(())
+    } else {
+        info!("Starting MCP server on stdio...");
+        match promoted {
+            None => transport.run(server).await,
+            Some(client) => client.serve(server).await,
+        }
     };
 
     if let Some(point) = attach_point {

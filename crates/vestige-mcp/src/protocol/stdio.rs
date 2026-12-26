@@ -11,11 +11,10 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
-use super::http::MAX_BODY_SIZE;
 use super::types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse};
 use crate::server::McpServer;
 
-pub(crate) const MAX_REQUEST_LINE: usize = MAX_BODY_SIZE;
+pub(crate) const MAX_REQUEST_LINE: usize = 16 * 1024 * 1024;
 const MAX_CONSECUTIVE_ERRORS: u32 = 5;
 const MAX_INFLIGHT: usize = 16;
 const MAX_PENDING: usize = MAX_INFLIGHT * 4;

@@ -107,6 +107,39 @@ pub fn default_rulebook() -> &'static str {
     TEXT
 }
 
+pub fn agent_rulebook(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut section_header: Option<String> = None;
+    let mut section_lines: Vec<String> = Vec::new();
+    let flush_section =
+        |hdr: &mut Option<String>, lines: &mut Vec<String>, dest: &mut Vec<String>| {
+            if let Some(h) = hdr.take() {
+                let has_bullet = lines.iter().any(|l| !l.trim().is_empty());
+                if has_bullet {
+                    dest.push(h);
+                    dest.append(lines);
+                } else {
+                    lines.clear();
+                }
+            }
+        };
+    for line in text.lines() {
+        if line.contains("PARTIAL:") || line.contains("DEFERRED:") {
+            continue;
+        }
+        if line.starts_with("## R") {
+            flush_section(&mut section_header, &mut section_lines, &mut out);
+            section_header = Some(line.to_string());
+        } else if section_header.is_some() {
+            section_lines.push(line.to_string());
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    flush_section(&mut section_header, &mut section_lines, &mut out);
+    out.join("\n")
+}
+
 pub fn section_ids() -> Vec<String> {
     TEXT.lines()
         .filter_map(|line| line.strip_prefix("## ")?.split_whitespace().next())
@@ -162,7 +195,7 @@ pub fn apply_owner<'a>(text: &str, owner: impl IntoIterator<Item = &'a str>) -> 
 }
 
 pub fn inject(owner: &[&str], rules: Option<&str>, flags: &[String], max_bytes: usize) -> String {
-    let mut book = apply_owner(TEXT, owner.iter().copied());
+    let mut book = agent_rulebook(&apply_owner(TEXT, owner.iter().copied()));
     let mut tail: Vec<String> = Vec::new();
     if let Some(rules) = rules.filter(|text| !text.is_empty()) {
         tail.push(rules.to_string());

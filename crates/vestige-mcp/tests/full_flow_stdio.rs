@@ -619,11 +619,7 @@ fn the_gate_stops_records_and_precedent_reads_back_the_same_receipt() {
         "{}",
         lines[1]
     );
-    assert!(
-        lines[1].contains("precedent(rule=\"OP-004\")"),
-        "{}",
-        lines[1]
-    );
+    assert!(lines[1].contains("recall(handle="), "{}", lines[1]);
     assert!(lines[2].contains("ALLOW ONCE"), "{}", lines[2]);
     let receipt = stop.receipt();
     let action = stop.action();

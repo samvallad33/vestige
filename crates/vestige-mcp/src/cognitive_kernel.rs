@@ -1693,7 +1693,7 @@ pub fn verify_subagent_tool_ext(
         child_agent
     };
     passport
-        .verify_in_cwd(&secret, &ctx, cwd, extra_paths)
+        .verify_with_revocation(storage.data_dir(), &secret, &ctx, cwd, extra_paths)
         .map_err(|code| {
             let mut itc = [0u8; 32];
             let _ = vestige_telemetry::copy_truncated_utf8(agent_label.as_bytes(), &mut itc);
@@ -1741,12 +1741,12 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
     }
     let (passport, trail_edges, branch_merged, merged_count, merge_error, quarantined_handles, vc) =
         with_kernel(storage, false, false, |dir, k| {
-            let passport = k.passports.remove(child_agent)?;
-            if !passport.parent_session_id.is_empty() {
-                k.passports
-                    .remove(&format!("{}::{child_agent}", passport.parent_session_id));
-            }
-            let produced = k.subagent_produced.remove(child_agent).unwrap_or_default();
+            let passport = k.passports.get(child_agent)?.clone();
+            let produced = k
+                .subagent_produced
+                .get(child_agent)
+                .cloned()
+                .unwrap_or_default(); // SILENT-OK: an agent with no writes has an empty list
             let quarantined: Vec<String> = produced
                 .iter()
                 .filter_map(|x| x.strip_prefix("UNVERIFIED:").map(str::to_string))
@@ -1758,7 +1758,15 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
                     .branch_dag
                     .guarded_merge(&branch_name, "main", "UNVERIFIED:")
                 {
-                    Ok(n) => (true, n, None),
+                    Ok(n) => {
+                        k.passports.remove(child_agent);
+                        if !passport.parent_session_id.is_empty() {
+                            k.passports
+                                .remove(&format!("{}::{child_agent}", passport.parent_session_id));
+                        }
+                        k.subagent_produced.remove(child_agent);
+                        (true, n, None)
+                    }
                     Err(e) => (false, 0, Some(e.to_string())),
                 };
             k.vector_clock.tick("main");
@@ -1875,9 +1883,13 @@ pub fn simulate_edit_blast_radius(
     let mut historical_failures = Vec::new();
     let (mut ef, mut ep, mut nf) = (0u64, 0u64, 0u64);
 
+    let cwd_str = cwd.and_then(|p| p.to_str()).unwrap_or("");
     let has_dir_sep = norm.contains('/');
     let mut eval_node = |id: &String, tags: &[String], _node_type: &str, _content: &str| {
         if retired.contains(id) {
+            return;
+        }
+        if !cwd_str.is_empty() && !crate::tools::reflex::repo_tag_matches_cwd(tags, cwd_str) {
             return;
         }
         let touches_file = tags.iter().any(|t| {
@@ -2426,7 +2438,7 @@ fn synthesize_galperin_standing_rule(
                 stage = card.record_verification(true);
             }
             if stage == ObaStage::AbbreviatedO1Rule {
-                return Some(format!("RULE: never use {}", tok.trim()));
+                return Some(format!("RULE: forbid {}", tok.trim()));
             }
         }
     }

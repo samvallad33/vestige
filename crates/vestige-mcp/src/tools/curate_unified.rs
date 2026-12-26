@@ -193,6 +193,7 @@ pub async fn execute(
                 {
                     obj.insert("compiled_rules_count".to_string(), json!(compiled.len()));
                 }
+                crate::tools::reflex::sync_offline_lessons_snapshot(storage.as_ref());
                 let intake = crate::cognitive_kernel::compile_ingest_write(
                     storage.as_ref(),
                     &crate::cognitive_kernel::IntakeWriteRequest {

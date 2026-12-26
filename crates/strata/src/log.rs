@@ -874,6 +874,19 @@ pub(crate) enum TailStop {
     },
 }
 
+/// Segments sealed before [`TRAILER_MAGIC`] existed end in `frame_count ||
+/// merkle_root || signature`. Accepted only when the count and root match the
+/// scanned frames; `validate_trailer` still checks the signature.
+fn legacy_trailer(tail: &[u8], st: &ScanState) -> Option<SegmentTrailer> {
+    if tail.len() != TRAILER_WIRE_SIZE - TRAILER_MAGIC.len() {
+        return None;
+    }
+    let trailer: SegmentTrailer = borsh::from_slice(&[&TRAILER_MAGIC[..], tail].concat()).ok()?; // SILENT-OK: not a legacy trailer, the frame scan decides
+    (trailer.frame_count == st.frame_count
+        && trailer.merkle_root == format::merkle_root(&st.leaves))
+    .then_some(trailer)
+}
+
 pub(crate) fn scan_frames(bytes: &[u8], header_hash: [u8; 32]) -> (TailStop, ScanState) {
     scan_frames_with(bytes, header_hash, |_, _| {})
 }
@@ -914,6 +927,16 @@ pub(crate) fn scan_frames_with(
                 },
             };
             return (stop, st);
+        }
+        if let Some(trailer) = legacy_trailer(tail, &st) {
+            st.end_offset = off;
+            return (
+                TailStop::Trailer {
+                    trailer,
+                    offset: off,
+                },
+                st,
+            );
         }
         if rem < format::FRAME_FIXED_WIRE_SIZE {
             st.end_offset = off;
@@ -1209,6 +1232,16 @@ fn sync_writer_with_disk(
     }
 
     let recorded_wm = read_head_state(dir)?.unwrap_or(0);
+    if let Some(sig) = read_active_head_sig(dir)?
+        && !sig.verify_strict(&signing.verifying_key())
+    {
+        return Err(halt_err(
+            recorded_wm,
+            sig.segment_no,
+            0,
+            "head.sig: Ed25519 signature does not match strata.key during writer catch-up",
+        ));
+    }
     let start_idx = usize::try_from(w.segment_no).unwrap_or(0);
     let (mut frames_before, mut prev_hash_expected) = if start_idx < segs.len() {
         (
@@ -2013,7 +2046,34 @@ impl StrataLog {
             ));
         };
 
+        // Stores written before `head.sig` existed. Adoption is opt-in, meant for
+        // a copy being migrated: every frame has just been scanned and chained,
+        // and the count has already met the acked watermark.
+        let adopt = std::env::var_os("VESTIGE_ADOPT_LEGACY_HEAD").is_some_and(|v| v == "1")
+            && recorded_watermark.is_some();
+        if adopt
+            && existing_head_sig.is_none()
+            && let ActiveSetup::Existing {
+                no, header, state, ..
+            } = &active_setup
+        {
+            if !holding_lock {
+                return Ok(OpenScanOutcome::NeedsLockedRecovery);
+            }
+            let sig = ActiveHeadSig::sign(
+                &signing,
+                *no,
+                header.segment_id,
+                frames_total,
+                state.frame_count,
+                state.last_frame_hash,
+                format::merkle_root(&state.leaves),
+            );
+            write_active_head_sig(dir, &sig)?;
+        }
+
         if existing_head_sig.is_none()
+            && !adopt
             && frames_total > 0
             && matches!(active_setup, ActiveSetup::Existing { .. })
         {
@@ -2434,10 +2494,11 @@ impl StrataLog {
             files.last_frame_hash,
             format::merkle_root(&[]),
         );
-        write_active_head_sig(&self.inner.dir, &rolled_sig)?;
+        let sig_res = write_active_head_sig(&self.inner.dir, &rolled_sig);
         drop(files);
 
         release_flushing();
+        sig_res?;
         Ok(SealInfo {
             sealed_segment_no: sealed_no,
             segment_id: sealed_id,
@@ -2499,14 +2560,25 @@ impl StrataLog {
         let holding_lock = self.inner.has_outer_tx_lock();
         let result = {
             let files = self.inner.lock_files();
-            walk_segments(
-                &self.inner.dir,
-                &self.inner.signing,
-                files.frames_total,
-                wm,
-                holding_lock,
-                |_| {},
-            )
+            if let Some(sig) = read_active_head_sig(&self.inner.dir)?
+                && !sig.verify_strict(&self.inner.signing.verifying_key())
+            {
+                Err(halt_err(
+                    wm,
+                    sig.segment_no,
+                    0,
+                    "head.sig: Ed25519 signature does not match strata.key",
+                ))
+            } else {
+                walk_segments(
+                    &self.inner.dir,
+                    &self.inner.signing,
+                    files.frames_total,
+                    wm,
+                    holding_lock,
+                    |_| {},
+                )
+            }
         };
         if let Err(err) = &result {
             self.latch_halt(err);

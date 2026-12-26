@@ -4,11 +4,15 @@
 pub mod automaton;
 pub mod compiler;
 pub mod mission;
+pub mod offline;
+pub mod payloads;
+pub mod prose;
 pub mod robdd;
 pub mod store;
+pub mod waivers;
 
-use std::collections::VecDeque;
-use std::path::Path;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,12 +22,35 @@ use automaton::{
 };
 
 pub use compiler::{compile_memory_to_rules, is_imperative_directive_prompt};
-pub use store::{
-    RULES_SCHEMA_VERSION, RuleStoreError, bootstrap_snapshot, discover_registered_store_dirs,
-    extract_shell_copy_payloads, load_merged_snapshot, load_snapshot, platform_default_data_dir,
-    remove_memory_rules, rules_snapshot_path, save_snapshot_atomic, try_load_merged_snapshot,
-    try_load_snapshot, upsert_memory_rules,
+pub use offline::{
+    OfflineRuleContextItem, load_offline_rules_context, offline_rule_matches_cwd,
+    render_authoritative_rules_block, rules_context_path, write_offline_rules_context_with_key,
 };
+pub use payloads::extract_shell_copy_payloads;
+pub use prose::{validate_rule_lines, validate_rule_lines_with_authority};
+pub use store::{
+    RULES_SCHEMA_VERSION, RuleStoreError, bootstrap_snapshot, bootstrap_snapshot_preserving_live,
+    discover_registered_store_dirs, load_merged_snapshot, load_snapshot, platform_default_data_dir,
+    preserve_corrupt_snapshot_copy, remove_memory_rules, rules_snapshot_path, save_snapshot_atomic,
+    try_load_last_good_snapshot, try_load_merged_snapshot, try_load_snapshot, upsert_memory_rules,
+};
+
+/// Marks a rule an agent wrote. It is saved, but it is not a rule until the owner approves it.
+pub const PROPOSAL_TAG: &str = "law-proposal";
+
+/// True for a proposed rule the owner has not approved.
+pub fn is_unapproved_proposal(tags: &[String]) -> bool {
+    tags.iter()
+        .any(|t| t.trim().eq_ignore_ascii_case(PROPOSAL_TAG))
+        && !tags.iter().any(|t| is_authority_tag(t))
+}
+
+pub fn is_authority_tag(tag: &str) -> bool {
+    matches!(
+        tag.trim().to_ascii_lowercase().as_str(),
+        "owner-directive" | "owner" | "owner-rule" | "pinned" | "hard-constraint" | "standing-rule"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +66,21 @@ impl RuleSurface {
     pub fn matches_surface(self, target: RuleSurface) -> bool {
         self == target
             || (self == RuleSurface::AllOutput && matches!(target, RuleSurface::PublicCopy))
+    }
+
+    pub fn matches_surface_for_predicate(
+        self,
+        target: RuleSurface,
+        predicate: &CompiledPredicate,
+    ) -> bool {
+        match predicate {
+            CompiledPredicate::ForbidLiteral { .. } => {
+                self == target
+                    || (self == RuleSurface::AllOutput
+                        && matches!(target, RuleSurface::PublicCopy | RuleSurface::ToolFileWrite))
+            }
+            _ => self.matches_surface(target),
+        }
     }
 
     const fn bdd_var_index(self) -> u16 {
@@ -500,7 +542,9 @@ impl RuleEngine {
                             return true;
                         };
                         if entry.code_exempt != want_ce
-                            || !rule.surface.matches_surface(surface)
+                            || !rule
+                                .surface
+                                .matches_surface_for_predicate(surface, &rule.predicate)
                             || hit_rules.contains(&entry.rule_idx)
                             || (entry.word_boundary && !is_word_boundary(hay_low, m.start, m.end))
                         {
@@ -545,7 +589,9 @@ impl RuleEngine {
                             return true;
                         };
                         if entry.code_exempt == want_ce
-                            && rule.surface.matches_surface(surface)
+                            && rule
+                                .surface
+                                .matches_surface_for_predicate(surface, &rule.predicate)
                             && !hit_rules.contains(&entry.rule_idx)
                             && (!entry.word_boundary || is_word_boundary(hay, m.start, m.end))
                         {
@@ -569,7 +615,9 @@ impl RuleEngine {
             let Some(rule) = self.rules.get(idx) else {
                 continue;
             };
-            if rule.surface.matches_surface(surface)
+            if rule
+                .surface
+                .matches_surface_for_predicate(surface, &rule.predicate)
                 && !hit_rules.contains(&idx)
                 && let CompiledPredicate::ForbidPunctuation {
                     codepoint,
@@ -601,7 +649,9 @@ impl RuleEngine {
         {
             for &idx in &self.parenthetical_indices {
                 if let Some(rule) = self.rules.get(idx)
-                    && rule.surface.matches_surface(surface)
+                    && rule
+                        .surface
+                        .matches_surface_for_predicate(surface, &rule.predicate)
                     && !hit_rules.contains(&idx)
                 {
                     hit_rules.push(idx);
@@ -622,7 +672,11 @@ impl RuleEngine {
             let Some(rule) = self.rules.get(idx) else {
                 continue;
             };
-            if !rule.surface.matches_surface(surface) || hit_rules.contains(&idx) {
+            if !rule
+                .surface
+                .matches_surface_for_predicate(surface, &rule.predicate)
+                || hit_rules.contains(&idx)
+            {
                 continue;
             }
             let (terms, bound, unit, is_floor, desc) = match &rule.predicate {
@@ -683,6 +737,18 @@ impl RuleEngine {
         command: Option<&str>,
         cwd: Option<&Path>,
     ) -> Vec<RuleViolation> {
+        self.evaluate_tool_payload_with_old(tool_name, file_path, None, content, command, cwd)
+    }
+
+    pub fn evaluate_tool_payload_with_old(
+        &self,
+        tool_name: &str,
+        file_path: Option<&str>,
+        old_content: Option<&str>,
+        content: Option<&str>,
+        command: Option<&str>,
+        cwd: Option<&Path>,
+    ) -> Vec<RuleViolation> {
         if !self.guard_satisfiable || self.rules.is_empty() || is_vestige_control_tool(tool_name) {
             return Vec::new();
         }
@@ -711,42 +777,63 @@ impl RuleEngine {
             if let Some(body) = content
                 && !body.trim().is_empty()
             {
-                if file_path.is_some_and(is_public_copy_path) {
+                let added = added_lines_only(old_content, body, file_path, cwd);
+                if !added.trim().is_empty() {
+                    if file_path.is_some_and(|fp| is_public_copy_path_in_cwd(fp, cwd)) {
+                        extend_unique_violations(
+                            &mut violations,
+                            self.evaluate_text(&added, RuleSurface::PublicCopy),
+                        );
+                    }
                     extend_unique_violations(
                         &mut violations,
-                        self.evaluate_text(body, RuleSurface::PublicCopy),
+                        self.evaluate_text(&added, RuleSurface::ToolFileWrite),
                     );
                 }
-                extend_unique_violations(
-                    &mut violations,
-                    self.evaluate_text(body, RuleSurface::ToolFileWrite),
-                );
             }
         }
 
         if family == "shell"
             && let Some(cmd) = command
         {
-            for &idx in &self.command_indices {
-                if let Some(rule) = self.rules.get(idx)
-                    && let CompiledPredicate::ForbidCommandPattern { tokens, exact_only } =
-                        &rule.predicate
-                {
-                    let matched = if *exact_only {
-                        matches_exact_command_segment(cmd, tokens)
-                    } else {
-                        matches_ast_command_pattern(cmd, tokens)
-                    };
-                    if matched {
-                        violations.push(make_violation(
-                            rule,
-                            rule.surface,
-                            cmd.chars().take(80).collect::<String>(),
-                            format!(
-                                "Command matches forbidden pattern per rule {}.",
-                                rule.source_memory_id
-                            ),
-                        ));
+            extend_unique_violations(
+                &mut violations,
+                self.evaluate_text(cmd, RuleSurface::ToolShell),
+            );
+            let expanded = expand_all_command_segments(cmd);
+            if expanded.truncated
+                && let Some(&first_idx) = self.command_indices.first()
+                && let Some(rule) = self.rules.get(first_idx)
+            {
+                violations.push(make_violation(
+                    rule,
+                    rule.surface,
+                    cmd.chars().take(80).collect::<String>(),
+                    "Shell command exceeded maximum analyzable segment limit; blocked fail-closed."
+                        .to_string(),
+                ));
+            } else {
+                for &idx in &self.command_indices {
+                    if let Some(rule) = self.rules.get(idx)
+                        && let CompiledPredicate::ForbidCommandPattern { tokens, exact_only } =
+                            &rule.predicate
+                    {
+                        let matched = if *exact_only {
+                            matches_exact_command_segment_expanded(&expanded.segments, tokens)
+                        } else {
+                            matches_ast_command_pattern_expanded(&expanded.segments, tokens)
+                        };
+                        if matched {
+                            violations.push(make_violation(
+                                rule,
+                                rule.surface,
+                                cmd.chars().take(80).collect::<String>(),
+                                format!(
+                                    "Command matches forbidden pattern per rule {}.",
+                                    rule.source_memory_id
+                                ),
+                            ));
+                        }
                     }
                 }
             }
@@ -852,25 +939,93 @@ fn path_matches_anchored_prefix(fp: &str, path_fragment: &str, cwd: Option<&Path
             && (norm_fp == norm_frag || norm_fp.starts_with(&format!("{norm_frag}/")));
     }
 
-    let repo_rel = if let Some(base) = cwd {
-        let norm_base = lexical_normalize_path(&base.to_string_lossy(), None)
+    let mut bases: Vec<String> = Vec::new();
+    let mut push_base = |dir: &Path| {
+        let b = lexical_normalize_path(&dir.to_string_lossy(), None)
             .trim_end_matches('/')
             .to_ascii_lowercase();
-        if let Some(stripped) = norm_fp.strip_prefix(&format!("{norm_base}/")) {
-            stripped.to_string()
-        } else if norm_fp == norm_base {
-            String::new()
-        } else {
-            return false;
+        if !b.is_empty() && !bases.contains(&b) {
+            bases.push(b);
         }
-    } else {
-        lexical_normalize_path(fp, None)
+    };
+    if let Some(base) = cwd {
+        push_base(base);
+        if let Some(root) = find_git_root_for_path(base) {
+            push_base(&root);
+        }
+    }
+    if let Some(fp_parent) = Path::new(&norm_fp).parent()
+        && let Some(root) = find_git_root_for_path(fp_parent)
+    {
+        push_base(&root);
+    }
+
+    if bases.is_empty() {
+        let repo_rel = lexical_normalize_path(fp, None)
             .trim_start_matches("./")
             .trim_start_matches('/')
-            .to_ascii_lowercase()
-    };
+            .to_ascii_lowercase();
+        return repo_rel == frag_clean || repo_rel.starts_with(&format!("{frag_clean}/"));
+    }
 
-    repo_rel == frag_clean || repo_rel.starts_with(&format!("{frag_clean}/"))
+    for norm_base in bases {
+        let repo_rel = if let Some(stripped) = norm_fp.strip_prefix(&format!("{norm_base}/")) {
+            stripped
+        } else if norm_fp == norm_base {
+            ""
+        } else {
+            continue;
+        };
+        if repo_rel == frag_clean || repo_rel.starts_with(&format!("{frag_clean}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn added_lines_only(
+    old_content: Option<&str>,
+    new_body: &str,
+    file_path: Option<&str>,
+    cwd: Option<&Path>,
+) -> String {
+    let baseline_owned: Option<String> = if let Some(old) = old_content {
+        Some(old.to_string())
+    } else if let Some(fp) = file_path {
+        let norm = lexical_normalize_path(fp, cwd);
+        let p = Path::new(&norm);
+        match std::fs::metadata(p) {
+            Ok(meta) if meta.is_file() && meta.len() <= 256 * 1024 => {
+                std::fs::read_to_string(p).ok() // SILENT-OK: an unreadable file has no text to check
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let Some(baseline) = baseline_owned else {
+        return new_body.to_string();
+    };
+    if baseline.is_empty() {
+        return new_body.to_string();
+    }
+    let mut old_counts: HashMap<&str, usize> = HashMap::new();
+    for line in baseline.lines() {
+        let key = line.trim_end_matches('\r');
+        *old_counts.entry(key).or_insert(0) += 1;
+    }
+    let mut added: Vec<&str> = Vec::new();
+    for line in new_body.lines() {
+        let key = line.trim_end_matches('\r');
+        if let Some(cnt) = old_counts.get_mut(key)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            continue;
+        }
+        added.push(key);
+    }
+    added.join("\n")
 }
 
 #[derive(Clone, Debug)]
@@ -1013,11 +1168,25 @@ fn unwrap_leading_command_wrappers(words: &[QuotedWord]) -> &[QuotedWord] {
     words.get(idx..).unwrap_or(&[])
 }
 
-fn expand_all_command_segments(cmd: &str) -> Vec<Vec<QuotedWord>> {
+struct ExpandedSegments {
+    segments: Vec<Vec<QuotedWord>>,
+    truncated: bool,
+}
+
+fn expand_all_command_segments(cmd: &str) -> ExpandedSegments {
+    const MAX_SEGMENTS: usize = 256;
+    const MAX_CMD_BYTES: usize = 262_144;
+    if cmd.len() > MAX_CMD_BYTES {
+        return ExpandedSegments {
+            segments: Vec::new(),
+            truncated: true,
+        };
+    }
     let norm = normalize_for_scan(cmd, false);
     let mut queue: VecDeque<String> = split_shell_segments(&norm).into();
     let mut out = Vec::new();
-    for _ in 0..256 {
+    let mut truncated = false;
+    for _ in 0..MAX_SEGMENTS {
         let Some(seg) = queue.pop_front() else {
             break;
         };
@@ -1033,10 +1202,27 @@ fn expand_all_command_segments(cmd: &str) -> Vec<Vec<QuotedWord>> {
         }
         out.push(unwrapped.to_vec());
     }
-    out
+    if !queue.is_empty() {
+        truncated = true;
+    }
+    ExpandedSegments {
+        segments: out,
+        truncated,
+    }
 }
 
-fn matches_exact_command_segment(cmd: &str, forbidden_tokens: &[String]) -> bool {
+fn is_message_value_flag(head_base: &str, flag: &str) -> bool {
+    matches!(head_base, "git" | "gh")
+        && matches!(
+            flag,
+            "-m" | "--message" | "-t" | "--title" | "-b" | "--body" | "-F" | "--file"
+        )
+}
+
+fn matches_exact_command_segment_expanded(
+    segments: &[Vec<QuotedWord>],
+    forbidden_tokens: &[String],
+) -> bool {
     let expected: Vec<String> = forbidden_tokens
         .iter()
         .map(|t| t.trim_matches(['"', '\'']).to_ascii_lowercase())
@@ -1045,7 +1231,7 @@ fn matches_exact_command_segment(cmd: &str, forbidden_tokens: &[String]) -> bool
     if expected.is_empty() {
         return false;
     }
-    expand_all_command_segments(cmd).iter().any(|words| {
+    segments.iter().any(|words| {
         if words.len() != expected.len() {
             return false;
         }
@@ -1056,15 +1242,19 @@ fn matches_exact_command_segment(cmd: &str, forbidden_tokens: &[String]) -> bool
             if i == 0 {
                 exe_base_lower(&w.text) == exe_base_lower(exp)
             } else {
-                !w.quoted && w.text.to_ascii_lowercase() == *exp
+                w.text.to_ascii_lowercase() == *exp
             }
         })
     })
 }
 
-/// Evaluates `ForbidCommandPattern` strictly against parsed AST command heads and unquoted
-/// command/flag tokens — never matching quoted commit messages or `echo "..."` string literals!
-fn matches_ast_command_pattern(cmd: &str, forbidden_tokens: &[String]) -> bool {
+/// Evaluates `ForbidCommandPattern` strictly against parsed AST command heads and
+/// command/flag tokens, matching quoted subcommands like `gh "pr" merge` while
+/// skipping commit/PR message values after `-m`/`--message`.
+fn matches_ast_command_pattern_expanded(
+    segments: &[Vec<QuotedWord>],
+    forbidden_tokens: &[String],
+) -> bool {
     let expected: Vec<String> = forbidden_tokens
         .iter()
         .map(|t| t.trim_matches(['"', '\'']).to_ascii_lowercase())
@@ -1075,7 +1265,7 @@ fn matches_ast_command_pattern(cmd: &str, forbidden_tokens: &[String]) -> bool {
     };
     let exp_head_base = exe_base_lower(exp_head);
 
-    expand_all_command_segments(cmd).iter().any(|words| {
+    segments.iter().any(|words| {
         let Some(actual_head) = words.first() else {
             return false;
         };
@@ -1086,8 +1276,15 @@ fn matches_ast_command_pattern(cmd: &str, forbidden_tokens: &[String]) -> bool {
         for req_tok in expected.iter().skip(1) {
             let mut found = false;
             while let Some(w) = words.get(cursor) {
+                let prev_is_msg_flag = cursor > 1
+                    && words
+                        .get(cursor - 1)
+                        .is_some_and(|p| is_message_value_flag(&exp_head_base, &p.text));
                 cursor += 1;
-                if !w.quoted && w.text.to_ascii_lowercase() == *req_tok {
+                if prev_is_msg_flag {
+                    continue;
+                }
+                if w.text.to_ascii_lowercase() == *req_tok {
                     found = true;
                     break;
                 }
@@ -1113,6 +1310,50 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
             cur.push(ch);
             cur.push(nx);
             i += 2;
+            continue;
+        }
+        // ANSI-C `$'...'` quoting: handle `\'` and `\\` without inverting single-quote state.
+        if !in_single && !in_double && ch == '$' && chars.get(i + 1) == Some(&'\'') {
+            cur.push('$');
+            cur.push('\'');
+            i += 2;
+            while let Some(&ac) = chars.get(i) {
+                if ac == '\\'
+                    && let Some(&anx) = chars.get(i + 1)
+                {
+                    cur.push(ac);
+                    cur.push(anx);
+                    i += 2;
+                    continue;
+                }
+                cur.push(ac);
+                i += 1;
+                if ac == '\'' {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Unquoted `#` starts a shell comment until end of line; apostrophes inside comments must not hide later lines.
+        if !in_single
+            && !in_double
+            && ch == '#'
+            && (i == 0
+                || chars
+                    .get(i - 1)
+                    .is_some_and(|p| p.is_whitespace() || matches!(*p, ';' | '&' | '|' | '(')))
+        {
+            if cur.trim().is_empty() {
+                cur.clear();
+            } else {
+                segments.push(std::mem::take(&mut cur));
+            }
+            while let Some(&cc) = chars.get(i) {
+                i += 1;
+                if cc == '\n' {
+                    break;
+                }
+            }
             continue;
         }
         if ch == '\'' && !in_double {
@@ -1165,6 +1406,114 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
     segments
 }
 
+pub(crate) fn find_git_root_for_path(start: &Path) -> Option<PathBuf> {
+    let abs = if start.exists() {
+        std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf())
+    } else {
+        let mut probe = start;
+        let mut ancestor = None;
+        for _ in 0..32 {
+            if probe.exists() {
+                ancestor = Some(probe);
+                break;
+            }
+            let Some(p) = probe.parent() else {
+                break;
+            };
+            probe = p;
+        }
+        ancestor.map_or_else(
+            || start.to_path_buf(),
+            |p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+        )
+    };
+    let mut cur = abs.as_path();
+    for _ in 0..32 {
+        if cur.join(".git").exists() {
+            let s = cur.to_string_lossy().replace('\\', "/");
+            let clean = s.strip_prefix("//?/").unwrap_or(&s);
+            return Some(PathBuf::from(clean));
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    None
+}
+
+pub(crate) fn is_public_copy_path_in_cwd(fp: &str, cwd: Option<&Path>) -> bool {
+    let norm_full = lexical_normalize_path(fp, cwd).to_ascii_lowercase();
+    let base = norm_full.rsplit('/').next().unwrap_or(&norm_full);
+    if [
+        "/.gemini/antigravity/brain/",
+        "/.vestige/",
+        "/.claude/",
+        "/.cursor/",
+        "/.opencode/",
+    ]
+    .iter()
+    .any(|frag| norm_full.contains(frag))
+        || matches!(
+            base,
+            "agents.md"
+                | "claude.md"
+                | "gemini.md"
+                | "handoff.md"
+                | "plan.md"
+                | "notes.md"
+                | "experiment_log.md"
+                | "skeptic_audit.md"
+        )
+        || base.ends_with("_plan.md")
+        || base.ends_with("-plan.md")
+    {
+        return false;
+    }
+
+    let git_root = Path::new(&norm_full)
+        .parent()
+        .and_then(find_git_root_for_path)
+        .or_else(|| cwd.and_then(find_git_root_for_path));
+    let rel_for_folder_check = if let Some(root) = git_root {
+        let nr = lexical_normalize_path(&root.to_string_lossy(), None)
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if let Some(stripped) = norm_full.strip_prefix(&format!("{nr}/")) {
+            format!("/{stripped}")
+        } else {
+            norm_full.clone()
+        }
+    } else if let Some(c) = cwd {
+        let nc = lexical_normalize_path(&c.to_string_lossy(), None)
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if let Some(stripped) = norm_full.strip_prefix(&format!("{nc}/")) {
+            format!("/{stripped}")
+        } else {
+            norm_full.clone()
+        }
+    } else {
+        norm_full.clone()
+    };
+
+    if ["/scratch/", "/appdata/local/temp/", "/tmp/"]
+        .iter()
+        .any(|frag| rel_for_folder_check.contains(frag))
+    {
+        return false;
+    }
+    Path::new(base).extension().is_some_and(|ext| {
+        ["md", "mdx", "txt", "rst", "adoc"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    }) || base.starts_with("readme")
+        || base.starts_with("changelog")
+        || rel_for_folder_check.contains("/docs/")
+        || rel_for_folder_check.contains("/drafts/")
+}
+
+#[cfg_attr(not(test), allow(dead_code, reason = "short form used only by tests"))]
 fn is_public_copy_path(fp: &str) -> bool {
     let low = fp.replace('\\', "/").to_ascii_lowercase();
     let base = low.rsplit('/').next().unwrap_or(&low);
@@ -1249,7 +1598,174 @@ fn normalize_tool_token(raw: &str) -> String {
         .unwrap_or(s)
 }
 
+/// Single shared shell tool list used across `vestige-hook` and `vestige-mcp`.
+/// True when an unknown tool's own name says it only reads (`read_text_file`, `getDiagnostics`).
+pub fn is_reader_tool(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    let leaf = low.rsplit("__").next().unwrap_or(&low);
+    [
+        "read", "get", "list", "search", "find", "fetch", "view", "query", "describe", "browser",
+    ]
+    .iter()
+    .any(|p| leaf.starts_with(p))
+        && !["write", "edit", "delete", "update", "create", "replace"]
+            .iter()
+            .any(|p| leaf.contains(p))
+}
+
+/// Every string argument of an unknown tool that could name a file, whatever its key is called.
+/// Prose (titles, bodies, labels) is skipped: it mentions files without touching them.
+pub fn unknown_tool_paths(input: &serde_json::Value) -> Vec<String> {
+    fn walk(key: &str, v: &serde_json::Value, depth: u8, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(raw) => {
+                let t = raw.trim();
+                let t = t.strip_prefix("file://").unwrap_or(t);
+                let path_key = ["path", "file", "uri", "dest", "source", "target", "dir"]
+                    .iter()
+                    .any(|k| key.contains(k));
+                let prose_key = matches!(
+                    key,
+                    "title"
+                        | "body"
+                        | "label"
+                        | "labels"
+                        | "description"
+                        | "message"
+                        | "text"
+                        | "content"
+                        | "contents"
+                        | "comment"
+                        | "summary"
+                        | "query"
+                        | "prompt"
+                );
+                if !t.is_empty()
+                    && t.len() <= 1024
+                    && !t.contains(['\n', '\r'])
+                    && !t.contains("://")
+                    && t.contains(['/', '\\', '.'])
+                    && (path_key || (!prose_key && !t.contains(char::is_whitespace)))
+                    && out.len() < 256
+                    && !out.iter().any(|p| p == t)
+                {
+                    out.push(t.to_string());
+                }
+            }
+            serde_json::Value::Array(items) if depth < 8 => {
+                for i in items {
+                    walk(key, i, depth + 1, out);
+                }
+            }
+            serde_json::Value::Object(map) if depth < 8 => {
+                for (k, i) in map {
+                    walk(&k.to_ascii_lowercase(), i, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk("", input, 0, &mut out);
+    out
+}
+
+/// Script text an unknown tool would run (`script`, or `chars` typed into a shell).
+pub fn unknown_tool_script(input: &serde_json::Value) -> Option<&str> {
+    ["script", "chars"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(serde_json::Value::as_str))
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Built-in tools of the supported hosts that never write a project file or run a command.
+pub fn is_known_host_tool(raw: &str) -> bool {
+    let name = raw.trim().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "toolsearch"
+            | "tool_search"
+            | "ls"
+            | "lsp"
+            | "bashoutput"
+            | "killshell"
+            | "killbash"
+            | "taskcreate"
+            | "taskupdate"
+            | "tasklist"
+            | "taskget"
+            | "taskstop"
+            | "taskoutput"
+            | "sendmessage"
+            | "listmcpresourcestool"
+            | "readmcpresourcetool"
+            | "readmcpresourcedirtool"
+            | "structuredoutput"
+            | "pushnotification"
+            | "reportfindings"
+            | "croncreate"
+            | "cronlist"
+            | "crondelete"
+            | "schedulewakeup"
+            | "enterworktree"
+            | "exitworktree"
+            | "command_status"
+            | "task_boundary"
+            | "notify_user"
+            | "manage_task"
+            | "schedule"
+            | "list_resources"
+            | "read_resource"
+            | "invoke_subagent"
+            | "define_subagent"
+            | "manage_subagents"
+            | "send_message"
+            | "browser_subagent"
+            | "generate_image"
+            | "update_plan"
+            | "view_image"
+            | "spawn_agent"
+            | "wait_agent"
+            | "close_agent"
+            | "resume_agent"
+            | "send_input"
+            | "request_user_input"
+            | "semanticsearch"
+            | "codebase_search"
+            | "readlints"
+            | "read_lints"
+    )
+}
+
+pub fn is_shell_tool_name(raw: &str) -> bool {
+    matches!(
+        normalize_tool_token(raw).as_str(),
+        "bash"
+            | "shell"
+            | "shell_command"
+            | "local_shell"
+            | "exec"
+            | "exec_command"
+            | "execute"
+            | "execute_command"
+            | "execute_bash"
+            | "container.exec"
+            | "run_shell_command"
+            | "run_command"
+            | "run_commands"
+            | "send_command_input"
+            | "terminal"
+            | "run_terminal_cmd"
+            | "powershell"
+            | "pwsh"
+            | "monitor"
+    )
+}
+
 fn canonical_tool_family(raw: &str) -> &'static str {
+    if is_shell_tool_name(raw) {
+        return "shell";
+    }
     match normalize_tool_token(raw).as_str() {
         "grep" | "grep_search" | "ripgrep" | "search" | "search_files" | "find_in_files" => "grep",
         "glob" | "find_by_name" | "list_dir" | "list_files" | "list_resources" => "glob",
@@ -1271,9 +1787,6 @@ fn canonical_tool_family(raw: &str) -> &'static str {
         | "apply_diff" => "edit",
         "write" | "write_file" | "writefile" | "write_to_file" | "create" | "create_file"
         | "notebookedit" | "notebook_edit" => "write",
-        "bash" | "shell" | "local_shell" | "run_command" | "run_shell_command"
-        | "run_terminal_cmd" | "execute" | "execute_command" | "exec" | "exec_command"
-        | "terminal" | "powershell" | "send_command_input" | "container.exec" => "shell",
         "causal_walk" | "prove" => "causal_walk",
         "session" | "session_start" => "session",
         "recall" | "smart_recall" => "recall",
@@ -1324,11 +1837,14 @@ fn has_drive_prefix(s: &str) -> bool {
 }
 
 fn lexical_normalize_path(raw: &str, cwd: Option<&Path>) -> String {
-    let trimmed = raw.trim().replace('\\', "/");
+    let raw_fwd = raw.trim().replace('\\', "/");
+    let trimmed = raw_fwd.strip_prefix("//?/").unwrap_or(&raw_fwd).to_string();
     let combined = if trimmed.starts_with(['/', '~']) || has_drive_prefix(&trimmed) {
         trimmed
     } else if let Some(base) = cwd {
-        format!("{}/{}", base.to_string_lossy().replace('\\', "/"), trimmed)
+        let base_fwd = base.to_string_lossy().replace('\\', "/");
+        let base_clean = base_fwd.strip_prefix("//?/").unwrap_or(&base_fwd);
+        format!("{}/{}", base_clean.trim_end_matches('/'), trimmed)
     } else {
         trimmed
     };
@@ -1353,7 +1869,7 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&Path>) -> String {
     } else {
         parts.join("/")
     };
-    if cwd.is_some() || leading_slash {
+    if cwd.is_some() || leading_slash || has_drive {
         let mut probe = Path::new(&lex);
         let mut suffix = Vec::new();
         while !probe.exists() {
@@ -1369,10 +1885,11 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&Path>) -> String {
             for comp in suffix.into_iter().rev() {
                 canon.push(comp);
             }
-            return canon.to_string_lossy().replace('\\', "/");
+            let s = canon.to_string_lossy().replace('\\', "/");
+            return s.strip_prefix("//?/").unwrap_or(&s).to_string();
         }
     }
-    lex
+    lex.strip_prefix("//?/").unwrap_or(&lex).to_string()
 }
 
 /// Matches forbidden/gated shell verbs strictly at the unwrapped command head (`FP-43`),
@@ -1381,7 +1898,11 @@ fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
     if verbs.is_empty() {
         return None;
     }
-    for words in expand_all_command_segments(cmd) {
+    let expanded = expand_all_command_segments(cmd);
+    if expanded.truncated {
+        return verbs.first().cloned();
+    }
+    for words in expanded.segments {
         let Some(head_word) = words.first() else {
             continue;
         };
@@ -1402,7 +1923,7 @@ fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
             let tail_matches = v_words.iter().skip(1).enumerate().all(|(offset, &target)| {
                 words
                     .get(offset + 1)
-                    .is_some_and(|w| !w.quoted && exe_base_lower(&w.text) == target)
+                    .is_some_and(|w| exe_base_lower(&w.text) == target)
             });
             if tail_matches {
                 return Some(verb.clone());
@@ -1416,6 +1937,11 @@ fn extract_shell_wrapper_bodies(unwrapped: &[QuotedWord], raw_seg: &str) -> Vec<
     let mut bodies = Vec::new();
     if let Some(head) = unwrapped.first() {
         let base = exe_base_lower(&head.text);
+        let is_shell_var = head.text.starts_with('$')
+            && matches!(
+                head.text.trim().to_ascii_lowercase().as_str(),
+                "$shell" | "${shell}" | "$comspec" | "${comspec}" | "$0"
+            );
         if base == "eval" && unwrapped.len() >= 2 {
             let joined = unwrapped
                 .iter()
@@ -1426,15 +1952,17 @@ fn extract_shell_wrapper_bodies(unwrapped: &[QuotedWord], raw_seg: &str) -> Vec<
             if !joined.trim().is_empty() {
                 bodies.push(joined);
             }
-        } else if matches!(
-            base.as_str(),
-            "sh" | "bash" | "zsh" | "dash" | "pwsh" | "powershell" | "cmd"
-        ) {
+        } else if is_shell_var
+            || matches!(
+                base.as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "pwsh" | "powershell" | "cmd"
+            )
+        {
             for (idx, w) in unwrapped.iter().enumerate().skip(1) {
                 let low = w.text.to_ascii_lowercase();
                 if matches!(
                     low.as_str(),
-                    "-c" | "-lc" | "-ic" | "-xc" | "-command" | "/c" | "/k" | "/r"
+                    "-c" | "-lc" | "-ic" | "-xc" | "-ec" | "-command" | "/c" | "/k" | "/r"
                 ) {
                     if let Some(script) = unwrapped.get(idx + 1)
                         && !script.text.trim().is_empty()

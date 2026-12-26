@@ -11,7 +11,6 @@
 use super::*;
 
 pub(super) const CONTEXT_CAP: usize = 10_000;
-const STOP_BLOCK_CAP: u32 = 2;
 const PERMIT_TTL_SECS: i64 = 15 * 60;
 const MAX_CITATIONS: usize = 32;
 
@@ -61,6 +60,12 @@ pub(super) struct Unpaired {
     pub command: String,
     pub exit_code: i64,
     pub turn: u32,
+    #[serde(default)]
+    pub cause_ids: Vec<String>,
+    #[serde(default)]
+    pub shown_cause_ids: Vec<String>,
+    #[serde(default)]
+    pub last_error: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,6 +80,14 @@ pub(super) struct StopSnap {
     pub files: Vec<String>,
     pub turn: u32,
     pub told: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct FileEffectSnapshot {
+    pub rel_path: String,
+    pub abs_path: String,
+    pub blake3_hex: String,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,19 +120,11 @@ pub(super) struct TurnLedger {
     #[serde(default)]
     pub consecutive_same_fail: u32,
     #[serde(default)]
-    pub spiral_fail_key: String,
-    #[serde(default)]
-    pub spiral_fail_count: u32,
+    pub repeated_failure: super::spiral::RepeatedFailure,
     #[serde(default)]
     pub spiral_stage: u8,
     #[serde(default)]
     pub spiral_sig: String,
-    #[serde(default)]
-    pub spiral_investigated: bool,
-    #[serde(default)]
-    pub spiral_escalated: bool,
-    #[serde(default)]
-    pub spiral_requires_web: bool,
     #[serde(default)]
     pub fenced_files: Vec<String>,
     #[serde(default)]
@@ -128,6 +133,8 @@ pub(super) struct TurnLedger {
     pub completed_tools: Vec<String>,
     #[serde(skip)]
     pub pending_steer_halt: Option<String>,
+    #[serde(skip)]
+    pub pending_context_omit_warning: Option<String>,
     #[serde(default)]
     pub quarantined_subagent_error: Option<String>,
     #[serde(default)]
@@ -146,23 +153,28 @@ pub(super) struct TurnLedger {
     pub last_shell_exit_code: i32,
     #[serde(default)]
     pub last_test_stdout: String,
+    #[serde(default)]
+    pub agent_stop_blocks: HashMap<String, u32>,
+    #[serde(skip)]
+    pub effect_snapshots: HashMap<String, FileEffectSnapshot>,
+    #[serde(default)]
+    pub rejected_disk_debts: Vec<(String, String)>,
+    #[serde(default)]
+    pub subagent_stopped_with_debt: Vec<String>,
 }
 
 impl TurnLedger {
     pub(super) fn begin_turn(&mut self) {
+        // Carry unpaid debts (`edited`, `saved`, `unpaired`, `unreceipted`, `commits`,
+        // `receipt_gaps`) across new prompts so a second prompt cannot silently erase them.
         self.pending.clear();
         self.stop_blocks = 0;
-        self.unreceipted.clear();
-        self.unpaired.clear();
-        self.edited.clear();
-        self.saved.clear();
+        self.agent_stop_blocks.clear();
         self.researched.clear();
         self.research_saved = false;
         self.head_before_turn.clear();
         self.turn_started_ms = chrono::Utc::now().timestamp_millis();
         self.gates.clear();
-        self.commits.clear();
-        self.receipt_gaps.clear();
         self.last_prompt.clear();
         self.tool_calls_this_turn = 0;
         self.reset_spiral_state();
@@ -179,36 +191,32 @@ impl TurnLedger {
     fn reset_spiral_state(&mut self) {
         self.last_fail_key.clear();
         self.consecutive_same_fail = 0;
-        self.spiral_fail_key.clear();
-        self.spiral_fail_count = 0;
+        self.repeated_failure = super::spiral::RepeatedFailure::default();
         self.spiral_stage = 0;
         self.spiral_sig.clear();
-        self.spiral_investigated = false;
-        self.spiral_escalated = false;
-        self.spiral_requires_web = false;
     }
 
-    fn bump_failure_counters(&mut self, fail_key: &str, reset_on_new_key: bool) {
+    /// Counts a failure for Anti-Spiral. Returns what to tell the agent once it is going in circles.
+    fn count_repeated_failure(&mut self, fail_key: &str, inp: &Input) -> Option<String> {
+        let output = format!("{}\n{}\n{}", inp.error, inp.stderr, inp.stdout);
+        let count = self.repeated_failure.record(fail_key, &output);
+        if !self.repeated_failure.is_locked() {
+            return None;
+        }
+        self.spiral_stage = 1;
+        self.spiral_sig = fail_key.to_string();
+        Some(format!(
+            "Vestige Anti-Spiral [Stage 1]: `{fail_key}` has now ended in the same failure {count} times. The edits in between did not change it. Call `causal_walk` or `recall` before running it again."
+        ))
+    }
+
+    fn bump_failure_counters(&mut self, fail_key: &str) {
         if self.last_fail_key == fail_key {
             self.consecutive_same_fail = self.consecutive_same_fail.saturating_add(1);
         } else {
             self.last_fail_key.clear();
             self.last_fail_key.push_str(fail_key);
             self.consecutive_same_fail = 1;
-        }
-        if self.spiral_fail_key == fail_key {
-            self.spiral_fail_count = self.spiral_fail_count.saturating_add(1);
-        } else {
-            self.spiral_fail_key.clear();
-            self.spiral_fail_key.push_str(fail_key);
-            self.spiral_fail_count = 1;
-            if reset_on_new_key {
-                self.spiral_escalated = false;
-                self.spiral_investigated = false;
-                self.spiral_stage = 0;
-                self.spiral_sig.clear();
-                self.spiral_requires_web = false;
-            }
         }
     }
 
@@ -219,14 +227,14 @@ impl TurnLedger {
             || !self.edited.is_empty()
             || !self.saved.is_empty()
             || self.spiral_stage > 0
-            || self.spiral_fail_count > 0
+            || !self.repeated_failure.is_empty()
             || self.consecutive_same_fail > 0
             || !self.last_fail_key.is_empty()
             || !self.fenced_files.is_empty()
             || !self.completed_tools.is_empty()
-            || self.spiral_investigated
-            || self.spiral_escalated
             || self.stop_failure.is_some()
+            || !self.rejected_disk_debts.is_empty()
+            || !self.subagent_stopped_with_debt.is_empty()
     }
 }
 
@@ -243,6 +251,7 @@ pub(super) struct HostDecision {
     pub stop_reason: Option<String>,
     pub exit_code: Option<i32>,
     pub overdue_item: Option<Value>,
+    pub system_message: Option<String>,
     pub ledger: Value,
 }
 
@@ -331,6 +340,9 @@ fn write_top_level(v: &mut serde_json::Map<String, Value>, event: &str, d: &Host
         {
             v.insert("stopReason".into(), json!(reason));
         }
+    }
+    if let Some(msg) = &d.system_message {
+        v.insert("systemMessage".into(), json!(msg));
     }
     if event == "WorktreeRemove"
         && let Some(code) = d.exit_code
@@ -514,6 +526,21 @@ pub(super) fn observe(
         }
         "SessionStart" => {
             ensure_compiled_rules_bootstrapped(storage.as_ref());
+            let cwd_opt = (!inp.cwd.is_empty()).then_some(inp.cwd.as_str());
+            if let Some(rendered) = crate::rules_hook::render_authoritative_context(
+                storage.as_ref(),
+                cwd_opt,
+                "Vestige rules (in force):",
+                7_600,
+            ) {
+                lines.push(rendered.text);
+                if !rendered.omitted_ids.is_empty() {
+                    g.session(&inp.session).ledger.pending_context_omit_warning = Some(format!(
+                        "Vestige rule budget capped (9,000 chars): omitted rules [{}].",
+                        rendered.omitted_ids.join(", ")
+                    ));
+                }
+            }
             lines.extend(resume_lines(g, inp));
             lines.extend(instruction_file_lines(g, inp, storage));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
@@ -563,7 +590,11 @@ pub(super) fn observe(
         }
         "StopFailure" => note_stop_failure(g, inp),
         "SubagentStart" => {
-            lines.extend(subagent_lines(g));
+            let (sub_lines, omit_warn) = subagent_lines(g, inp, storage.as_ref());
+            if let Some(warn) = omit_warn {
+                g.session(&inp.session).ledger.pending_context_omit_warning = Some(warn);
+            }
+            lines.extend(sub_lines);
             if !inp.agent.is_empty() {
                 let parent_held: Vec<String> =
                     held_ids(g, &inp.session, "").into_iter().take(16).collect();
@@ -584,39 +615,6 @@ pub(super) fn observe(
                 ));
             }
         }
-        "SubagentStop" => {
-            if !inp.agent.is_empty()
-                && let Some(fold) =
-                    crate::cognitive_kernel::fold_subagent_stop(storage.as_ref(), &inp.agent)
-            {
-                if fold.branch_merged {
-                    lines.push(format!(
-                        "SubagentPassport `{}` folded ({} trail edges, {} branch writes merged to main).",
-                        fold.passport_id,
-                        fold.trail_edges.len(),
-                        fold.merged_count
-                    ));
-                } else if let Some(err) = fold.merge_error {
-                    let handles_note = if fold.quarantined_handles.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" [{}]", fold.quarantined_handles.join(", "))
-                    };
-                    let msg = format!(
-                        "Output Operator blocked [COGNITIVE-KERNEL]: SubagentPassport `{}` branch merge quarantined{handles_note}: {err}. Verify with an execution receipt or supersede/close via remember(..., supersedes=[...]) before stopping.",
-                        fold.passport_id
-                    );
-                    let s = g.session(&inp.session);
-                    for qid in fold.quarantined_handles {
-                        if !qid.is_empty() && !s.ledger.quarantined_subagent_ids.contains(&qid) {
-                            s.ledger.quarantined_subagent_ids.push(qid);
-                        }
-                    }
-                    s.ledger.quarantined_subagent_error = Some(msg.clone());
-                    lines.push(msg);
-                }
-            }
-        }
         _ => {}
     }
     lines
@@ -627,16 +625,27 @@ fn observe_post_tool_use(
     inp: &Input,
     storage: &Arc<Storage>,
     probes: &ExternalProbes,
-    _lines: &mut Vec<String>,
+    lines: &mut Vec<String>,
 ) {
     note_gate(g, inp, storage);
     note_success(g, inp, probes);
     note_store_receipts(g, inp, storage);
+    if !inp.no_enforce && !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
+        let s = g.session(&inp.session);
+        let reverted = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
+        lines.extend(reverted);
+    }
     {
         let s = g.session(&inp.session);
         s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
         if is_edit_tool(&inp.tool) {
-            s.ledger.reset_spiral_state();
+            // The lease counts retries without an edit. Anti-Spiral keeps counting across edits.
+            s.ledger.last_fail_key.clear();
+            s.ledger.consecutive_same_fail = 0;
+        }
+        if hides_failed_tests(inp) {
+            let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
+            lines.extend(s.ledger.count_repeated_failure(&fail_key, inp));
         }
         let mcp_has_error = response_has_mcp_error(&inp.tool_response);
         if !mcp_has_error
@@ -647,10 +656,13 @@ fn observe_post_tool_use(
             cap_vec_tail(&mut s.ledger.completed_tools, 128);
         }
         if is_causal_walk_fence(inp) && !mcp_has_error {
-            record_fenced_files(&mut s.ledger.fenced_files, inp);
+            let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+            record_fenced_files(storage.as_ref(), &mut s.ledger.fenced_files, inp, cwd_path);
         }
         if is_recall_or_walk(inp) && !mcp_has_error {
-            s.ledger.spiral_investigated = true;
+            s.ledger.repeated_failure.investigated();
+            s.ledger.spiral_stage = 0;
+            s.ledger.spiral_sig.clear();
         }
     }
     if pairing::is_shell(&inp.tool) {
@@ -771,27 +783,22 @@ fn observe_post_tool_failure(
 ) {
     let spiral_eligible = spiral_counts_failure(inp);
     if spiral_eligible {
-        note_failure(g, inp);
+        note_failure(g, inp, storage);
         let _ = crate::cognitive_kernel::note_post_edit_failure_for_anchors(storage.as_ref());
     }
     let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
     let spiral_msg = {
         let s = g.session(&inp.session);
         s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
-        s.ledger.last_shell_exit_code =
-            i32::try_from(parse_exit(&inp.error).unwrap_or(1)).unwrap_or(1);
+        s.ledger.last_shell_exit_code = i32::try_from(
+            inp.exit_code
+                .or_else(|| parse_exit(&inp.error))
+                .unwrap_or(1),
+        )
+        .unwrap_or(1);
         if spiral_eligible {
-            s.ledger.bump_failure_counters(&fail_key, true);
-            if s.ledger.consecutive_same_fail >= 3 && !s.ledger.spiral_investigated {
-                s.ledger.spiral_stage = 1;
-                s.ledger.spiral_sig.clone_from(&fail_key);
-                Some(format!(
-                    "Vestige Anti-Spiral [Stage 1]: `{fail_key}` failed {} consecutive times without intervening edits. Call `causal_walk` or `recall` before retrying.",
-                    s.ledger.consecutive_same_fail
-                ))
-            } else {
-                None
-            }
+            s.ledger.bump_failure_counters(&fail_key);
+            s.ledger.count_repeated_failure(&fail_key, inp)
         } else {
             None
         }
@@ -845,6 +852,21 @@ pub(super) fn decide(
         "WorktreeRemove" => worktree_decision(probes, &mut d),
         "PostToolBatch" => batch_decision(g, inp, storage, &mut d),
         _ => {}
+    }
+    if matches!(inp.event.as_str(), "SessionStart" | "SubagentStart")
+        && let Some(warn) = g
+            .session(&inp.session)
+            .ledger
+            .pending_context_omit_warning
+            .take()
+    {
+        match &mut d.system_message {
+            Some(existing) if !existing.is_empty() => {
+                existing.push(' ');
+                existing.push_str(&warn);
+            }
+            _ => d.system_message = Some(warn),
+        }
     }
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
         let blocks = g.session(&inp.session).ledger.stop_blocks;
@@ -1213,7 +1235,24 @@ fn resume_lines(g: &mut Global, inp: &Input) -> Vec<String> {
     )]
 }
 
-fn subagent_lines(g: &mut Global) -> Vec<String> {
+fn subagent_lines(g: &mut Global, inp: &Input, storage: &Storage) -> (Vec<String>, Option<String>) {
+    let mut out = Vec::new();
+    let mut omit_warn = None;
+    let cwd_opt = (!inp.cwd.is_empty()).then_some(inp.cwd.as_str());
+    if let Some(rendered) = crate::rules_hook::render_authoritative_context(
+        storage,
+        cwd_opt,
+        "Vestige rules (in force):",
+        7_600,
+    ) {
+        out.push(rendered.text);
+        if !rendered.omitted_ids.is_empty() {
+            omit_warn = Some(format!(
+                "Vestige rule budget capped (9,000 chars): omitted rules [{}].",
+                rendered.omitted_ids.join(", ")
+            ));
+        }
+    }
     let rules: Vec<String> =
         g.p.rules
             .iter()
@@ -1227,18 +1266,18 @@ fn subagent_lines(g: &mut Global) -> Vec<String> {
         debts.extend(s.ledger.pending.iter().cloned());
         intents.extend(s.ledger.intentions.iter().map(|i| i.id.clone()));
     }
-    if rules.is_empty() && debts.is_empty() && intents.is_empty() {
-        return Vec::new();
+    if !(rules.is_empty() && debts.is_empty() && intents.is_empty()) {
+        out.push(trim_chars(
+            &format!(
+                "Vestige ledger: parent rulebook {}; open debts {}; intentions {}.",
+                list_or_none(&rules),
+                list_or_none(&debts),
+                list_or_none(&intents)
+            ),
+            1_200,
+        ));
     }
-    vec![trim_chars(
-        &format!(
-            "Vestige ledger: parent rulebook {}; open debts {}; intentions {}.",
-            list_or_none(&rules),
-            list_or_none(&debts),
-            list_or_none(&intents)
-        ),
-        1500,
-    )]
+    (out, omit_warn)
 }
 
 fn response_has_mcp_error(resp: &Value) -> bool {
@@ -1274,71 +1313,164 @@ fn count_executed_tests_from_output(stdout: &str, stderr: &str) -> usize {
 }
 
 fn is_build_or_test_verification_cmd(cmd: &str) -> bool {
-    let low = cmd.to_ascii_lowercase();
-    is_test_execution_command(cmd)
-        || [
-            "cargo check",
-            "cargo clippy",
-            "cargo build",
-            "npm run build",
-            "pnpm build",
-            "go test",
-            "go build",
-            "tsc",
-        ]
-        .iter()
-        .any(|p| low.contains(p))
+    let trimmed = cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.contains([';', '|', '&', '\n', '\r', '`'])
+        || trimmed.contains("$(")
+    {
+        return false;
+    }
+    let toks: Vec<String> = trimmed
+        .split_whitespace()
+        .skip_while(|t| {
+            t.contains('=') && !t.starts_with('-') && !t.contains('/') && !t.contains('\\')
+        })
+        .map(|t| {
+            let clean = t.trim_matches(['"', '\'']);
+            let leaf = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+            leaf.strip_suffix(".exe")
+                .unwrap_or(leaf)
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let Some(head) = toks.first().map(String::as_str) else {
+        return false;
+    };
+    let sub = toks.get(1).map_or("", String::as_str);
+    let sub2 = toks.get(2).map_or("", String::as_str);
+    match head {
+        "cargo" => {
+            let eff = if sub.starts_with('+') { sub2 } else { sub };
+            matches!(eff, "test" | "nextest" | "check" | "clippy" | "build")
+        }
+        "pytest" | "vitest" | "jest" | "mocha" | "tsc" => true,
+        "go" => matches!(sub, "test" | "build" | "vet"),
+        "python" | "python3" | "py" => sub == "-m" && matches!(sub2, "pytest" | "unittest"),
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            matches!(sub, "test" | "build")
+                || (sub == "run" && matches!(sub2, "test" | "build" | "check" | "lint"))
+        }
+        _ => false,
+    }
+}
+
+fn explicit_exit_zero_or_unknown(resp: &Value) -> Option<bool> {
+    let raw = resp
+        .get("exit_code")
+        .or_else(|| resp.get("exitCode"))
+        .and_then(Value::as_i64);
+    raw.map(|c| c == 0)
 }
 
 fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
     let agent = inp.agent.clone();
     let s = g.session(&inp.session);
-    let live: HashSet<String> = s
-        .open_failures
-        .iter()
-        .filter(|o| o.agent == agent)
-        .map(|o| o.sig.clone())
-        .collect();
-    s.ledger
-        .unpaired
-        .retain(|u| u.agent != agent || live.contains(&u.sig));
+    let stopped_debt_agents = s.ledger.subagent_stopped_with_debt.clone();
+    let matches_target_agent = |u_agent: &str| {
+        u_agent == agent || (agent.is_empty() && stopped_debt_agents.iter().any(|sa| sa == u_agent))
+    };
     let mcp_has_error = response_has_mcp_error(&inp.tool_response);
-    let is_passing_test_or_build = pairing::is_shell(&inp.tool)
+    let resp_exit = explicit_exit_zero_or_unknown(&inp.tool_response);
+    let no_error_exit = inp.exit_code.is_none_or(|c| c == 0) && resp_exit != Some(false);
+    let resp_bg = inp
+        .tool_response
+        .get("backgroundTaskId")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        || inp.tool_response.get("background") == Some(&Value::Bool(true))
+        || inp.tool_response.get("run_in_background") == Some(&Value::Bool(true));
+    let is_bg = inp.background || resp_bg;
+    let host_low = inp.host.trim().to_ascii_lowercase();
+    // These hosts report a failed command through `error` or a failure event, never an exit code.
+    let is_claude_code = matches!(
+        host_low.as_str(),
+        "claude" | "claude-code" | "claude_code" | "antigravity" | "gemini" | "gemini-cli"
+    );
+    let claude_bash_implicit_ok = is_claude_code
+        && inp.event == "PostToolUse"
+        && inp.error.trim().is_empty()
+        && inp.error_raw.trim().is_empty()
+        && !inp.interrupt
+        && !is_bg
         && !mcp_has_error
-        && is_build_or_test_verification_cmd(&inp.command);
-    if is_prove(inp) || is_passing_test_or_build {
-        s.ledger.unpaired.retain(|u| u.agent != agent);
-        s.open_failures.retain(|o| o.agent != agent);
+        && no_error_exit
+        && inp.exit_code.is_none()
+        && resp_exit.is_none();
+    let shell_exit_zero = !hides_failed_tests(inp)
+        && !mcp_has_error
+        && !is_bg
+        && !inp.interrupt
+        && no_error_exit
+        && (inp.exit_code == Some(0) || resp_exit == Some(true) || claude_bash_implicit_ok);
+    let is_passing_shell_verify = pairing::is_shell(&inp.tool) && shell_exit_zero;
+    if is_prove(inp) {
+        s.ledger
+            .unpaired
+            .retain(|u| !matches_target_agent(&u.agent));
+        s.open_failures.retain(|o| !matches_target_agent(&o.agent));
         s.ledger.reset_spiral_state();
+    } else if is_passing_shell_verify {
+        s.ledger.unpaired.retain(|u| {
+            !(matches_target_agent(&u.agent) && command_clears_unpaired(&u.command, &inp.command))
+        });
+        let still_open_sigs: HashSet<String> = s
+            .ledger
+            .unpaired
+            .iter()
+            .filter(|u| matches_target_agent(&u.agent))
+            .map(|u| u.sig.clone())
+            .collect();
+        s.open_failures
+            .retain(|o| !matches_target_agent(&o.agent) || still_open_sigs.contains(&o.sig));
+        if is_test_execution_command(&inp.command) && still_open_sigs.is_empty() {
+            s.ledger.reset_spiral_state();
+        }
     }
-    if pairing::is_shell(&inp.tool) && !mcp_has_error {
-        s.ledger.last_shell_exit_code = 0;
-        if is_test_execution_command(&inp.command) {
-            let parsed_count = count_executed_tests_from_output(&inp.stdout, &inp.stderr);
-            s.ledger.last_executed_tests = parsed_count.max(1);
-            s.ledger.last_test_stdout = trim_chars(
-                &format!(
-                    "{}
+    if pairing::is_shell(&inp.tool) && !mcp_has_error && !is_bg && !inp.interrupt && no_error_exit {
+        if shell_exit_zero {
+            s.ledger.last_shell_exit_code = 0;
+            if is_test_execution_command(&inp.command) {
+                let parsed_count = count_executed_tests_from_output(&inp.stdout, &inp.stderr);
+                s.ledger.last_executed_tests = parsed_count.max(1);
+                s.ledger.last_test_stdout = trim_chars(
+                    &format!(
+                        "{}
 {}",
-                    inp.stdout, inp.stderr
-                ),
-                256,
-            );
-            push_unique(&mut s.ledger.gates, inp.command.trim());
+                        inp.stdout, inp.stderr
+                    ),
+                    256,
+                );
+                push_unique(&mut s.ledger.gates, inp.command.trim());
+            }
+        }
+        let (shell_write_targets, _) = super::shell_ast::extract_write_targets(&inp.command);
+        for raw_t in shell_write_targets {
+            if is_ignored_or_ephemeral_shell_target(&raw_t, &inp.cwd) {
+                continue;
+            }
+            let norm = normalize_repo_path(&raw_t, &inp.cwd);
+            if !norm.is_empty() && is_savable_repo_path(&raw_t, &inp.cwd) {
+                push_unique(&mut s.ledger.edited, &norm);
+                s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
+            }
         }
     }
     let cur_fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
     let matches_locked_key = !mcp_has_error
-        && !s.ledger.spiral_fail_key.is_empty()
-        && cur_fail_key == s.ledger.spiral_fail_key;
+        && no_error_exit
+        && !hides_failed_tests(inp)
+        && s.ledger.repeated_failure.has_command(&cur_fail_key);
     if matches_locked_key {
         s.ledger.reset_spiral_state();
     }
-    if is_edit_tool(&inp.tool) && !mcp_has_error {
+    if is_edit_tool(&inp.tool) && !mcp_has_error && no_error_exit {
         let declared = extract_all_candidate_paths(&inp.file, &inp.tool_input);
         for d in &declared {
+            if !is_savable_repo_path(d, &inp.cwd) {
+                continue;
+            }
             let norm = normalize_repo_path(d, &inp.cwd);
             push_unique(&mut s.ledger.edited, &norm);
+            s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
         }
         let mut observed: Vec<String> = Vec::new();
         for key in [
@@ -1360,7 +1492,13 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
             }
         }
         for collateral in isolate_unexpected_efference_diff(&declared, &observed, &inp.cwd) {
+            if !is_savable_repo_path(&collateral, &inp.cwd) {
+                continue;
+            }
             push_unique(&mut s.ledger.edited, &collateral);
+            s.ledger
+                .saved
+                .retain(|sv| !path_matches_covered(&collateral, sv));
         }
     }
     if pairing::is_shell(&inp.tool)
@@ -1373,6 +1511,12 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
             sha.clone_from(&facts.sha);
             s.ledger.commits.retain(|c| c.sha != facts.sha);
             s.ledger.commits.push(facts.clone());
+        }
+        if is_git_commit(&inp.command)
+            && !sha.trim().is_empty()
+            && !sha.eq_ignore_ascii_case(&s.ledger.head_before_turn)
+        {
+            push_unique(&mut s.ledger.unreceipted, &sha);
         }
         s.ledger.head_before_turn = sha;
     }
@@ -1451,11 +1595,7 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
             .take(16)
         {
             if let Some(node) = storage.get_node(id).ok().flatten()
-                && !node.tags.iter().any(|t| {
-                    t == crate::commit_receipt::AUTO_TAG
-                        || t == crate::commit_receipt::RECEIPT_TAG
-                        || t == "operator-stop"
-                })
+                && !node.tags.iter().any(|t| t == "operator-stop")
             {
                 texts.push(node.content);
             }
@@ -1512,17 +1652,333 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
     }
 }
 
-fn note_failure(g: &mut Global, inp: &Input) {
+fn parse_command_program_and_args(cmd: &str) -> Vec<String> {
+    cmd.split_whitespace()
+        .skip_while(|t| {
+            t.contains('=') && !t.starts_with('-') && !t.contains('/') && !t.contains('\\')
+        })
+        .map(|t| t.trim_matches(['"', '\'']).to_string())
+        .collect()
+}
+
+fn is_unfiltered_same_test_runner(failed_cmd: &str, passing_cmd: &str) -> bool {
+    let f_toks = parse_command_program_and_args(failed_cmd);
+    let p_toks = parse_command_program_and_args(passing_cmd);
+    let (Some(f_head), Some(p_head)) = (f_toks.first(), p_toks.first()) else {
+        return false;
+    };
+    let prog = |raw: &str| -> String {
+        let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+        leaf.strip_suffix(".exe")
+            .unwrap_or(leaf)
+            .to_ascii_lowercase()
+    };
+    let head = prog(p_head);
+    if prog(f_head) != head {
+        return false;
+    }
+    let p_rest: Vec<String> = p_toks
+        .iter()
+        .skip(1)
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    match head.as_str() {
+        "cargo" => {
+            let f_sub = f_toks
+                .iter()
+                .skip(1)
+                .find(|t| !t.starts_with('+'))
+                .map(|s| s.to_ascii_lowercase());
+            let Some(ps) = p_rest.iter().find(|t| !t.starts_with('+')).cloned() else {
+                return false;
+            };
+            if !matches!(ps.as_str(), "test" | "nextest") || f_sub.as_deref() != Some(ps.as_str()) {
+                return false;
+            }
+            p_rest
+                .iter()
+                .skip_while(|t| *t != &ps)
+                .skip(1)
+                .all(|t| t.starts_with('-'))
+        }
+        "pytest" | "vitest" | "jest" | "mocha" => p_rest.iter().all(|t| t.starts_with('-')),
+        "go" => {
+            p_rest.first().map(String::as_str) == Some("test")
+                && p_rest
+                    .iter()
+                    .skip(1)
+                    .all(|t| t == "./..." || t.starts_with('-'))
+        }
+        _ => false,
+    }
+}
+
+fn command_clears_unpaired(failed_cmd: &str, passing_cmd: &str) -> bool {
+    if !is_test_execution_command(passing_cmd) && !is_build_or_test_verification_cmd(passing_cmd) {
+        return false;
+    }
+    if is_test_execution_command(failed_cmd) && !is_test_execution_command(passing_cmd) {
+        return false;
+    }
+    let fn_cmd = normalize_command(failed_cmd);
+    let pn_cmd = normalize_command(passing_cmd);
+    if fn_cmd == pn_cmd {
+        return true;
+    }
+    if is_test_execution_command(failed_cmd) && is_test_execution_command(passing_cmd) {
+        return is_unfiltered_same_test_runner(failed_cmd, passing_cmd);
+    }
+    false
+}
+
+fn is_ignored_or_ephemeral_shell_target(raw: &str, cwd: &str) -> bool {
+    let norm_raw = raw.trim().replace('\\', "/");
+    if norm_raw.is_empty()
+        || matches!(
+            norm_raw.to_ascii_lowercase().as_str(),
+            "/dev/null" | "/dev/stdout" | "/dev/stderr" | "nul" | "-"
+        )
+    {
+        return true;
+    }
+    let low_raw = norm_raw.to_ascii_lowercase();
+    if low_raw.starts_with("/tmp/")
+        || low_raw.starts_with("/var/tmp/")
+        || low_raw.contains("/appdata/local/temp/")
+        || low_raw.starts_with("c:/windows/temp/")
+    {
+        return true;
+    }
+    let rel = normalize_repo_path(raw, cwd);
+    let low_rel = rel.to_ascii_lowercase();
+    if low_rel.starts_with(".git/")
+        || low_rel == ".git"
+        || low_rel.starts_with(".vestige/")
+        || low_rel.starts_with("target/")
+        || low_rel.starts_with("dist/")
+        || low_rel.starts_with("build/")
+        || low_rel.starts_with("node_modules/")
+        || low_rel.starts_with("__pycache__/")
+        || low_rel.starts_with(".next/")
+    {
+        return true;
+    }
+    if !cwd.trim().is_empty()
+        && let Some(root) = find_git_root_for(cwd)
+    {
+        let rel_for_git = strip_dir_prefix_rel(&lexical_collapse_slashes(raw), &root)
+            .unwrap_or_else(|| rel.clone());
+        if let Ok(status) = std::process::Command::new("git")
+            .args(["-C", &root, "check-ignore", "-q", "--", &rel_for_git])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            && status.success()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_rsb_cause_ids(
+    storage: &Arc<Storage>,
+    inp_file: &str,
+    command: &str,
+    error_blob: &str,
+    cwd: &str,
+    edited: &[String],
+    scan_limit: usize,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: on error old lessons stay in force, which is stricter
+    let mut push_live = |id: &str| {
+        if !retired.contains(id)
+            && !out.iter().any(|x| x == id)
+            && let Ok(Some(node)) = storage.get_node(id)
+            && node.suppression_count == 0
+            && node.is_currently_valid()
+            && !node.tags.iter().any(|t| {
+                t == crate::commit_receipt::AUTO_TAG
+                    || t == crate::commit_receipt::RECEIPT_TAG
+                    || t == "operator-stop"
+            })
+        {
+            out.push(id.to_string());
+        }
+    };
+    for mid in memory_handles(error_blob) {
+        push_live(&mid);
+    }
+    let mut anchors: Vec<String> = Vec::new();
+    let mut push_anchor = |raw: &str| {
+        let norm = raw.trim().replace('\\', "/");
+        if !norm.is_empty() && !anchors.contains(&norm) && anchors.len() < 12 {
+            anchors.push(norm);
+        }
+    };
+    if !inp_file.is_empty() {
+        push_anchor(inp_file);
+    }
+    for p in extract_failure_paths(error_blob)
+        .into_iter()
+        .chain(extract_failure_paths(command))
+    {
+        push_anchor(&p);
+    }
+    for p in edited.iter().rev().take(4) {
+        push_anchor(p);
+    }
+    let cwd_norm = cwd
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let mut start_points: Vec<Value> = Vec::new();
+    let mut seen_sp: HashSet<String> = HashSet::new();
+    let mut push_sp = |sp: &mut Vec<Value>, handle: &str, limit: usize| {
+        for id in storage.resolve_handle(handle).ids.into_iter().take(limit) {
+            if seen_sp.insert(id.clone()) && sp.len() < 16 {
+                sp.push(json!({"kind": "logged_write", "node_id": id}));
+            }
+            push_live(&id);
+        }
+    };
+    for mid in memory_handles(error_blob) {
+        push_sp(&mut start_points, &mid, 2);
+    }
+    for path in &anchors {
+        push_sp(&mut start_points, &format!("file:{path}"), 6);
+        let rel = normalize_repo_path(path, cwd);
+        if !rel.is_empty() && rel != *path {
+            push_sp(&mut start_points, &format!("file:{rel}"), 6);
+        }
+        if !cwd_norm.is_empty()
+            && let Some(stripped) = path
+                .strip_prefix(&cwd_norm)
+                .map(|s| s.trim_start_matches('/'))
+                .filter(|s| !s.is_empty())
+        {
+            push_sp(&mut start_points, &format!("file:{stripped}"), 6);
+        }
+        if start_points.len() < 16 {
+            start_points.push(json!({"kind": "failing_test", "name": path}));
+        }
+    }
+    if !start_points.is_empty()
+        && let Ok(walk) = crate::tools::causal_walk::recorded_backward_walk(
+            storage,
+            Some(json!({"start_points": start_points, "scan_limit": scan_limit})),
+        )
+        && let Some(causes) = walk.get("causes").and_then(Value::as_array)
+    {
+        for cause in causes {
+            if let Some(id) = v_str(cause, &["id"]) {
+                push_live(id);
+            }
+        }
+    }
+    out
+}
+
+fn format_rsb_cause_detail(storage: &Storage, id: &str) -> Option<String> {
+    let node = storage.get_node(id).ok().flatten()?; // SILENT-OK: an unreadable memory is left out of the message text
+    if node.suppression_count > 0 || !node.is_currently_valid() {
+        return None;
+    }
+    let files: Vec<&str> = node
+        .tags
+        .iter()
+        .filter_map(|t| t.strip_prefix("file:"))
+        .collect();
+    let files_str = if files.is_empty() {
+        String::new()
+    } else {
+        format!(" files=[{}]", files.join(", "))
+    };
+    if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content) {
+        let alts: Vec<String> = dw
+            .rejected_alternatives
+            .iter()
+            .take(4)
+            .map(|a| format!("{} ({})", a.alternative, a.why_rejected))
+            .collect();
+        Some(format!(
+            "  RSB cause `{id}` [{}{}]: Invariant: {} | Root cause: {} | Rejected: {}",
+            node.node_type,
+            files_str,
+            dw.invariant,
+            dw.root_cause,
+            if alts.is_empty() {
+                "none".to_string()
+            } else {
+                alts.join("; ")
+            }
+        ))
+    } else {
+        let clean: String = node
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(format!(
+            "  RSB cause `{id}` [{}{}]: {}",
+            node.node_type,
+            files_str,
+            trim_chars(&clean, 360)
+        ))
+    }
+}
+
+fn note_failure(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
     let agent = inp.agent.clone();
-    let turn = g.session(&inp.session).turn;
-    let exit = parse_exit(&inp.error).unwrap_or(1);
+    let error_blob = if inp.stderr.trim().is_empty() {
+        inp.error.clone()
+    } else if inp.error.trim().is_empty() {
+        inp.stderr.clone()
+    } else {
+        format!("{}\n{}", inp.error, inp.stderr)
+    };
+    let exit = inp
+        .exit_code
+        .or_else(|| parse_exit(&error_blob))
+        .unwrap_or(1);
     let command = if inp.command.is_empty() {
         String::new()
     } else {
         pairing::redact(&inp.command)
     };
+    let last_error = trim_chars(error_blob.trim(), 320);
+    let edited_snap = g.session(&inp.session).ledger.edited.clone();
+    let cause_ids = collect_rsb_cause_ids(
+        storage,
+        &inp.file,
+        &inp.command,
+        &error_blob,
+        &inp.cwd,
+        &edited_snap,
+        25,
+    );
     let current_words = pairing::words_of(&inp.tool, &inp.command);
+    let turn = g.session(&inp.session).turn;
     let s = g.session(&inp.session);
+    for existing in &mut s.ledger.unpaired {
+        if existing.agent == agent
+            && ((!command.is_empty() && existing.command == command)
+                || (!current_words.is_empty() && existing.command == current_words))
+        {
+            existing.exit_code = exit;
+            if !last_error.is_empty() {
+                existing.last_error.clone_from(&last_error);
+            }
+            for cid in &cause_ids {
+                if !existing.cause_ids.contains(cid) {
+                    existing.cause_ids.push(cid.clone());
+                }
+            }
+        }
+    }
     let fresh: Vec<Unpaired> = s
         .open_failures
         .iter()
@@ -1544,9 +2000,33 @@ fn note_failure(g: &mut Global, inp: &Input) {
             },
             exit_code: exit,
             turn,
+            cause_ids: cause_ids.clone(),
+            shown_cause_ids: Vec::new(),
+            last_error: last_error.clone(),
         })
         .collect();
-    s.ledger.unpaired.extend(fresh);
+    if fresh.is_empty() && !command.is_empty() && pairing::is_shell(&inp.tool) {
+        let sig = super::sha256_prefix(&format!("{}\n{}", inp.tool, command), 16);
+        if !s
+            .ledger
+            .unpaired
+            .iter()
+            .any(|u| u.agent == agent && (u.sig == sig || u.command == command))
+        {
+            s.ledger.unpaired.push(Unpaired {
+                sig,
+                agent,
+                command,
+                exit_code: exit,
+                turn,
+                cause_ids,
+                shown_cause_ids: Vec::new(),
+                last_error,
+            });
+        }
+    } else {
+        s.ledger.unpaired.extend(fresh);
+    }
 }
 
 fn extract_failure_paths(text: &str) -> Vec<String> {
@@ -1715,12 +2195,62 @@ fn stop_decision(
     probes: &ExternalProbes,
     d: &mut HostDecision,
 ) {
-    let reasons = debts(g, inp, storage, probes);
-    let blocks = g.session(&inp.session).ledger.stop_blocks;
-    let (reason, next, overdue) = apply_valve(blocks, &reasons);
-    g.session(&inp.session).ledger.stop_blocks = next;
-    if overdue {
-        d.overdue_item = Some(overdue_item(inp, &reasons, next));
+    let mut reasons = debts(g, inp, storage, probes);
+    let agent_key = if inp.agent.is_empty() {
+        "__main__".to_string()
+    } else {
+        inp.agent.clone()
+    };
+    let blocks = g
+        .session(&inp.session)
+        .ledger
+        .agent_stop_blocks
+        .get(&agent_key)
+        .copied()
+        .unwrap_or(0);
+    if inp.event == "SubagentStop" && !inp.agent.is_empty() {
+        if reasons.is_empty() {
+            if let Some(fold) =
+                crate::cognitive_kernel::fold_subagent_stop(storage.as_ref(), &inp.agent)
+            {
+                if fold.branch_merged {
+                    g.session(&inp.session)
+                        .ledger
+                        .subagent_stopped_with_debt
+                        .retain(|a| a != &inp.agent);
+                } else if let Some(err) = fold.merge_error {
+                    let handles_note = if fold.quarantined_handles.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", fold.quarantined_handles.join(", "))
+                    };
+                    let msg = format!(
+                        "Output Operator blocked [COGNITIVE-KERNEL]: SubagentPassport `{}` branch merge quarantined{handles_note}: {err}. Verify with an execution receipt or supersede/close via remember(..., supersedes=[...]) before stopping.",
+                        fold.passport_id
+                    );
+                    let s = g.session(&inp.session);
+                    for qid in fold.quarantined_handles {
+                        if !qid.is_empty() && !s.ledger.quarantined_subagent_ids.contains(&qid) {
+                            s.ledger.quarantined_subagent_ids.push(qid);
+                        }
+                    }
+                    s.ledger.quarantined_subagent_error = Some(msg.clone());
+                    push_unique(&mut s.ledger.subagent_stopped_with_debt, &inp.agent);
+                    reasons.push(msg);
+                }
+            }
+        } else {
+            let s = g.session(&inp.session);
+            push_unique(&mut s.ledger.subagent_stopped_with_debt, &inp.agent);
+        }
+    }
+    let (reason, next, _overdue) = apply_valve(blocks, &reasons);
+    {
+        let s = g.session(&inp.session);
+        s.ledger.agent_stop_blocks.insert(agent_key, next);
+        if inp.agent.is_empty() {
+            s.ledger.stop_blocks = next;
+        }
     }
     d.block_reason = reason;
 }
@@ -1852,6 +2382,93 @@ fn pre_tool_security_gates(
     false
 }
 
+fn full_rule_text(storage: &Storage, mem_id: &str, fallback: &str) -> String {
+    storage
+        .get_node(mem_id)
+        .ok() // SILENT-OK: an unreadable memory is left out of the message text
+        .flatten()
+        .map(|node| {
+            node.content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn find_real_link_id(storage: &Storage, files: &[&str], sha: Option<&str>) -> Option<String> {
+    let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: on error old lessons stay in force, which is stricter
+    let is_usable = |id: &str, skip_stop: bool| -> bool {
+        !id.is_empty()
+            && !retired.contains(id)
+            && matches!(storage.get_node(id), Ok(Some(ref n)) if n.suppression_count == 0
+                && n.is_currently_valid()
+                && (!skip_stop || !n.tags.iter().any(|t| t == "operator-stop")))
+    };
+    if let Some(s) = sha.filter(|s| !s.trim().is_empty()) {
+        for id in storage.resolve_handle(&format!("commit:{s}")).ids {
+            if is_usable(&id, true) {
+                return Some(id);
+            }
+        }
+    }
+    for f in files {
+        let clean = f.trim().trim_start_matches("./").replace('\\', "/");
+        if clean.is_empty() {
+            continue;
+        }
+        for id in storage.resolve_handle(&format!("file:{clean}")).ids {
+            if is_usable(&id, true) {
+                return Some(id);
+            }
+        }
+    }
+    if let Ok(nodes) = storage.get_all_nodes(20, 0) {
+        if let Some(n) = nodes.iter().find(|n| is_usable(&n.id, true)) {
+            return Some(n.id.clone());
+        }
+        if let Some(n) = nodes.iter().find(|n| is_usable(&n.id, false)) {
+            return Some(n.id.clone());
+        }
+    }
+    None
+}
+
+fn build_ready_remember_call_json(
+    repo_path: &str,
+    files: &[String],
+    content: &str,
+    tags: &[String],
+    link_id: Option<&str>,
+) -> String {
+    let links = match link_id {
+        Some(id) => serde_json::json!([{ "kind": "derived_from", "to": id }]),
+        None => serde_json::json!([]),
+    };
+    serde_json::json!({
+        "action": "save",
+        "node_type": "decision",
+        "repo_path": repo_path,
+        "files": files,
+        "tags": tags,
+        "content": content,
+        "decision_why": {
+            "root_cause": "Describe the bug or requirement that prompted this change",
+            "invariant": "Describe the condition future edits must preserve",
+            "rejected_alternatives": [{
+                "alternative": "Leaving previous unguarded implementation unchanged",
+                "why_rejected": "Failed to satisfy the required invariant for this change"
+            }],
+            "verification": "Describe the test command and observed pass output"
+        },
+        "links": links,
+    })
+    .to_string()
+}
+
 fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut HostDecision) {
     // Owner Execution Lease, instant mid-session HALT, SubagentPassport, and control-plane gates.
     if pre_tool_security_gates(g, inp, storage, d) {
@@ -1884,23 +2501,118 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 format!(" under {rule} at {}", super::hhmm(&ts))
             };
             d.deny_pre_tool(format!(
-                "Operator already stopped this exact command{when} (receipt {d16}, memory {node}). Call precedent(handle=\"op-receipt-{d16}\") and take the safe path it named, or ask the owner for a one-time permit."
+                "Operator already stopped this exact command{when} (receipt {d16}, memory {node}). Call recall(handle=\"op-receipt-{d16}\") and take the safe path it named, or ask the owner for a one-time permit."
             ));
             return;
         }
     }
     // Lease & SubagentPassport gates already ran in `pre_tool_security_gates`.
+    let is_real_file_edit = is_edit_tool(&inp.tool);
+    // A lesson belongs to the edited file's repo, wherever the agent is standing.
+    if is_real_file_edit
+        && let Some(target) = extract_all_candidate_paths(&inp.file, &inp.tool_input)
+            .iter()
+            .map(|p| p.replace('\\', "/"))
+            .find(|p| p.starts_with('/') || has_win_drive_prefix(p))
+        && let Some(root) = find_git_root_for(&canonicalize_deepest_path(&target))
+        && find_git_root_for(&inp.cwd).as_deref() != Some(root.as_str())
+    {
+        let mut in_repo = inp.clone();
+        in_repo.cwd = root;
+        pre_tool_decision(g, &in_repo, storage, d);
+        return;
+    }
+    let carries_command = !inp.command.trim().is_empty() || inp.command_unreadable;
+    let effective_is_shell = pairing::is_shell(&inp.tool)
+        || (!is_real_file_edit
+            && !is_vestige_tool_name(&inp.tool)
+            && !is_known_safe_readonly_tool(&inp.tool)
+            && carries_command);
+    if !inp.no_enforce {
+        if inp.tool.trim().is_empty() {
+            d.deny_pre_tool(
+                "Vestige Input Gate [OP-PARSE-FAIL]: tool call has no readable tool_name; blocked fail-closed.",
+            );
+            return;
+        }
+        if effective_is_shell && (inp.command_unreadable || inp.command.trim().is_empty()) {
+            d.deny_pre_tool(format!(
+                "Vestige Input Gate [OP-PARSE-FAIL]: shell tool `{}` has missing or unreadable command; blocked fail-closed.",
+                inp.tool
+            ));
+            return;
+        }
+        if is_real_file_edit && extract_all_candidate_paths(&inp.file, &inp.tool_input).is_empty() {
+            d.deny_pre_tool(format!(
+                "Vestige Input Gate [OP-PARSE-FAIL]: edit/write tool `{}` has no readable target path; blocked fail-closed.",
+                inp.tool
+            ));
+            return;
+        }
+        if !is_real_file_edit
+            && !effective_is_shell
+            && !is_vestige_tool_name(&inp.tool)
+            && !is_known_safe_readonly_tool(&inp.tool)
+            && !vestige_hook::rules::is_known_host_tool(&inp.tool)
+        {
+            // Unknown tool: hold a script to every shell rule and a named file to every write rule.
+            if let Some(script) = vestige_hook::rules::unknown_tool_script(&inp.tool_input) {
+                let mut as_shell = inp.clone();
+                as_shell.command = script.to_string();
+                as_shell.tool = "Bash".to_string();
+                pre_tool_decision(g, &as_shell, storage, d);
+                return;
+            }
+            let mut named = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+            named.extend(vestige_hook::rules::unknown_tool_paths(&inp.tool_input));
+            if !named.is_empty() {
+                let mut as_write = inp.clone();
+                as_write.tool = if vestige_hook::rules::is_reader_tool(&inp.tool) {
+                    "Read".to_string()
+                } else {
+                    "Write".to_string()
+                };
+                if let Some(map) = as_write.tool_input.as_object_mut() {
+                    map.insert("paths".to_string(), json!(named));
+                }
+                pre_tool_decision(g, &as_write, storage, d);
+                return;
+            }
+        }
+    }
+    let is_ro_exempt = is_known_safe_readonly_tool(&inp.tool)
+        || is_vestige_tool_name(&inp.tool)
+        || (!is_real_file_edit && effective_is_shell && is_readonly_corrupt_fallback(&inp.command));
     if !inp.no_enforce && !is_vestige_tool_name(&inp.tool) {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
-        let snap = load_effective_rules_snapshot(storage.data_dir());
+        let snap = match try_load_effective_rules_snapshot(storage.data_dir()) {
+            Ok(s) => s,
+            Err(err) => {
+                if is_ro_exempt {
+                    vestige_hook::rules::CompiledRuleSet::default()
+                } else {
+                    d.deny_pre_tool(format!(
+                        "Vestige Active Rule Gate [OP-RULES-CORRUPT]: failed to load compiled rules ({err}); failing closed."
+                    ));
+                    return;
+                }
+            }
+        };
         if !snap.rules.is_empty() {
             let engine = vestige_hook::rules::RuleEngine::new(&snap);
-            let is_real_file_edit = is_edit_tool(&inp.tool);
             let write_text = is_real_file_edit
                 .then(|| extract_added_write_payload_text(&inp.tool_input))
                 .flatten();
+            let old_text_for_rule = is_real_file_edit
+                .then(|| extract_old_payload_text(&inp.tool_input))
+                .flatten();
             let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
             let cmd_opt = (!inp.command.is_empty()).then_some(inp.command.as_str());
+            let eval_tool = if effective_is_shell && !pairing::is_shell(&inp.tool) {
+                "Bash"
+            } else {
+                inp.tool.as_str()
+            };
             let candidate_paths = if is_real_file_edit {
                 extract_all_candidate_paths(&inp.file, &inp.tool_input)
             } else {
@@ -1909,9 +2621,10 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             let mut violations = if !is_real_file_edit && cmd_opt.is_none() {
                 Vec::new()
             } else if candidate_paths.is_empty() {
-                engine.evaluate_tool_payload(
-                    &inp.tool,
+                engine.evaluate_tool_payload_with_old(
+                    eval_tool,
                     None,
+                    old_text_for_rule.as_deref(),
                     write_text.as_deref(),
                     cmd_opt,
                     cwd_path,
@@ -1920,9 +2633,10 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 candidate_paths
                     .iter()
                     .find_map(|p| {
-                        let v = engine.evaluate_tool_payload(
-                            &inp.tool,
+                        let v = engine.evaluate_tool_payload_with_old(
+                            eval_tool,
                             Some(p.as_str()),
+                            old_text_for_rule.as_deref(),
                             write_text.as_deref(),
                             cmd_opt,
                             cwd_path,
@@ -1931,7 +2645,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     })
                     .unwrap_or_default()
             };
-            if violations.is_empty() && (is_real_file_edit || cmd_opt.is_some()) {
+            if violations.is_empty() {
                 let mut completed = g
                     .sessions
                     .get(&inp.session)
@@ -1939,47 +2653,88 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 for t in &inp.completed_tools {
                     push_unique(&mut completed, t);
                 }
-                violations = engine.evaluate_tool_order(&inp.tool, cmd_opt, &completed);
+                violations = engine.evaluate_tool_order(eval_tool, cmd_opt, &completed);
             }
             if let Some(v) = violations.first() {
+                let rule_full = full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
                 d.deny_pre_tool(format!(
-                    "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). {}",
-                    v.source_memory_id, v.summary, v.matched_snippet, v.remediation
+                    "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). Do not run this. Only the owner can lift it.",
+                    v.source_memory_id, rule_full, v.matched_snippet
                 ));
                 return;
             }
         }
     }
-    let shell_static_targets = if pairing::is_shell(&inp.tool) {
-        super::shell_ast::extract_write_targets(&inp.command).0
+    // Verify no out-of-band / background rejected write landed on disk before running the next tool or commit.
+    if !inp.no_enforce && !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
+        let s = g.session(&inp.session);
+        let reverted = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
+        if let Some(first_rev) = reverted.first() {
+            d.deny_pre_tool(first_rev.clone());
+            return;
+        }
+    }
+    let dw_protected_files = if effective_is_shell {
+        active_decision_why_files(storage.as_ref(), &inp.cwd)
     } else {
         Vec::new()
     };
+    let (shell_static_targets, shell_hidden_var_target) = if effective_is_shell {
+        extract_shell_write_candidates(&inp.command, &inp.cwd, &dw_protected_files)
+    } else {
+        (Vec::new(), false)
+    };
     if !inp.no_enforce
-        && pairing::is_shell(&inp.tool)
+        && effective_is_shell
+        && shell_hidden_var_target
+        && !dw_protected_files.is_empty()
+    {
+        d.deny_pre_tool(
+            "Vestige Counterfactual Gate [OP-REJECTED-ALT]: shell write target is hidden inside a variable while protected Decision-Why invariants exist. Pass the literal file path so Vestige can verify it.",
+        );
+        return;
+    }
+    if !inp.no_enforce
+        && effective_is_shell
         && let Some(bypass_reason) = detect_shell_control_or_git_bypass(&inp.command)
     {
         d.deny_pre_tool(bypass_reason);
         return;
     }
+    // Check `ForbidPathPrefix` compiled rules against shell write/delete targets too.
+    if !inp.no_enforce && effective_is_shell && !shell_static_targets.is_empty() {
+        let snap = load_effective_rules_snapshot(storage.data_dir());
+        if !snap.rules.is_empty() {
+            let engine = vestige_hook::rules::RuleEngine::new(&snap);
+            let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+            for st in &shell_static_targets {
+                let vs =
+                    engine.evaluate_tool_payload("Write", Some(st.as_str()), None, None, cwd_path);
+                if let Some(v) = vs.first() {
+                    let rule_full =
+                        full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
+                    d.deny_pre_tool(format!(
+                        "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). Do not run this. Only the owner can lift it.",
+                        v.source_memory_id, rule_full, v.matched_snippet
+                    ));
+                    return;
+                }
+            }
+        }
+    }
     // Pre-Edit Gate + Organ 2 (Matzinger Danger Co-Stimulation): match strictly on repo-relative
     // `file:<repo_rel_path>` within active scope, surface non-owner fences as advisory context,
     // and pass real session telemetry counts into `CognitiveSuiteInput`.
-    if !inp.no_enforce && (is_edit_tool(&inp.tool) || !shell_static_targets.is_empty()) {
+    if !inp.no_enforce && (is_real_file_edit || !shell_static_targets.is_empty()) {
         let mut candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
-        for st in shell_static_targets {
-            if !candidate_paths.iter().any(|p| p == &st) {
-                candidate_paths.push(st);
+        for st in &shell_static_targets {
+            if !candidate_paths.iter().any(|p| p == st) {
+                candidate_paths.push(st.clone());
             }
         }
         let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
-        let active_scope = inp
-            .tool_input
-            .get("scope")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("user");
+        // Ignore caller-supplied `tool_input.scope`; use server-controlled active scope only.
+        let active_scope = "user";
         let (
             has_open_danger,
             open_failure_count,
@@ -2013,11 +2768,20 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         let old_write_text = extract_old_payload_text(&inp.tool_input);
         for candidate in candidate_paths {
             let norm_file = normalize_repo_path(&candidate, &inp.cwd);
+            let required_sigs =
+                compute_file_fence_sigs(storage.as_ref(), &norm_file, cwd_path, active_scope);
             let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
-                s.ledger
-                    .fenced_files
-                    .iter()
-                    .any(|f| f == &norm_file || f == &candidate)
+                if required_sigs.is_empty() {
+                    s.ledger.fenced_files.iter().any(|f| {
+                        f == &norm_file
+                            || f == &candidate
+                            || f.starts_with(&format!("{norm_file}#"))
+                    })
+                } else {
+                    required_sigs
+                        .iter()
+                        .all(|sig| s.ledger.fenced_files.iter().any(|f| f == sig))
+                }
             });
             if !already_fenced {
                 if let Some(danger_deny) = crate::cognitive_kernel::evaluate_danger_costimulation(
@@ -2078,24 +2842,69 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                             .collect();
                         detail.push(format!("governors=[{}]", codes.join(",")));
                     }
+                    let repo_root = if inp.cwd.trim().is_empty() {
+                        ".".to_string()
+                    } else {
+                        find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
+                    };
+                    let line_count = read_repo_file_text(&norm_file, &inp.cwd)
+                        .map_or(1, |s| s.lines().count().max(1));
+                    let fence_json = serde_json::json!({
+                        "action": "fence",
+                        "repoPath": repo_root,
+                        "targets": [format!("{norm_file}:1-{line_count}")],
+                    })
+                    .to_string();
                     d.deny_pre_tool(format!(
-                        "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call `causal_walk(action=\"fence\", ...)` on `{norm_file}` before editing.",
+                        "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call: causal_walk({fence_json}) before editing.",
                         detail.join("; ")
                     ));
                     return;
                 }
             }
-            if is_edit_tool(&inp.tool)
+            if is_real_file_edit
                 && let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
                     storage.as_ref(),
                     &norm_file,
                     &candidate,
                     old_write_text.as_deref(),
                     new_write_text.as_deref(),
+                    &inp.cwd,
                 )
             {
                 d.deny_pre_tool(rejected_deny);
                 return;
+            }
+            // The edit alone can hold too little of a rejected fix to be recognized: one changed line of
+            // it completes the rest that is already in the file. So the file is checked as it would be.
+            if is_real_file_edit
+                && let Some(before) = read_repo_file_text(&norm_file, &inp.cwd)
+                && let Some(after) = file_after_edit(&before, &inp.tool_input)
+                && let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
+                    storage.as_ref(),
+                    &norm_file,
+                    &candidate,
+                    Some(&before),
+                    Some(&after),
+                    &inp.cwd,
+                )
+            {
+                d.deny_pre_tool(rejected_deny);
+                return;
+            }
+            if effective_is_shell {
+                let disk_old = read_repo_file_text(&norm_file, &inp.cwd);
+                if let Some(rejected_deny) = check_counterfactual_rejected_alternatives_shell(
+                    storage.as_ref(),
+                    &norm_file,
+                    &candidate,
+                    disk_old.as_deref(),
+                    &inp.command,
+                    &inp.cwd,
+                ) {
+                    d.deny_pre_tool(rejected_deny);
+                    return;
+                }
             }
         }
     }
@@ -2107,6 +2916,13 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     {
         d.deny_pre_tool(deny_reason);
         return;
+    }
+    // Snapshot all Decision-Why protected files right before an allowed call runs
+    // so PostToolUse / next PreToolUse / Stop can detect & revert opaque or background writes
+    // while preserving the user's own unsaved work that existed before this call.
+    if !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
+        let s = g.session(&inp.session);
+        capture_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
     }
     if let Err(deny_reason) = coach_check_limits(inp) {
         d.deny_pre_tool(deny_reason);
@@ -2134,6 +2950,16 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     }
 }
 
+/// A test run that failed although its shell reported success.
+fn hides_failed_tests(inp: &Input) -> bool {
+    pairing::is_shell(&inp.tool)
+        && is_test_execution_command(&inp.command)
+        && super::spiral::hides_failed_tests(
+            &inp.command,
+            &format!("{}\n{}", inp.stdout, inp.stderr),
+        )
+}
+
 fn spiral_counts_failure(inp: &Input) -> bool {
     if is_vestige_tool_name(&inp.tool) {
         return false;
@@ -2152,19 +2978,21 @@ pub(super) fn is_vestige_tool_name(tool: &str) -> bool {
         let Some((srv, leaf)) = rest.split_once("__") else {
             return false;
         };
-        return srv.to_ascii_lowercase().contains("vestige")
-            && matches!(
-                leaf,
-                "session"
-                    | "remember"
-                    | "recall"
-                    | "causal_walk"
-                    | "curate"
-                    | "precedent"
-                    | "memory"
-                    | "smart_ingest"
-                    | "ghostlink"
-            );
+        return matches!(
+            srv.to_ascii_lowercase().as_str(),
+            "vestige" | "vestige-mcp" | "vestige_mcp" | "vestige_vestige"
+        ) && matches!(
+            leaf,
+            "session"
+                | "remember"
+                | "recall"
+                | "causal_walk"
+                | "curate"
+                | "precedent"
+                | "memory"
+                | "smart_ingest"
+                | "ghostlink"
+        );
     }
     if trimmed.starts_with("mcp_") {
         return trimmed.to_ascii_lowercase().starts_with("mcp_vestige");
@@ -2608,7 +3436,11 @@ fn extract_all_candidate_paths(primary: &str, tool_input: &Value) -> Vec<String>
         "path",
         "Path",
         "TargetFile",
+        "filePath",
         "target_file",
+        "AbsolutePath",
+        "FilePath",
+        "File",
         "file",
         "notebook_path",
     ];
@@ -2635,7 +3467,7 @@ fn extract_all_candidate_paths(primary: &str, tool_input: &Value) -> Vec<String>
                 }
             }
         }
-        for patch_key in ["patch", "diff"] {
+        for patch_key in ["patch", "diff", "input", "command"] {
             if let Some(text) = obj.get(patch_key).and_then(Value::as_str)
                 && (text.contains("*** ") || text.contains("diff --git ") || text.contains("+++ "))
             {
@@ -2675,6 +3507,9 @@ fn extract_added_write_payload_text(tool_input: &Value) -> Option<String> {
     for key in [
         "new_text",
         "new_string",
+        "new_source",
+        "new_str",
+        "file_text",
         "content",
         "Content",
         "Replacement",
@@ -2689,7 +3524,7 @@ fn extract_added_write_payload_text(tool_input: &Value) -> Option<String> {
             parts.push(s.to_string());
         }
     }
-    for diff_key in ["patch", "diff"] {
+    for diff_key in ["patch", "diff", "input", "command"] {
         if let Some(s) = obj
             .get(diff_key)
             .and_then(Value::as_str)
@@ -2721,6 +3556,9 @@ fn extract_added_write_payload_text(tool_input: &Value) -> Option<String> {
             for k in [
                 "new_string",
                 "new_text",
+                "new_source",
+                "new_str",
+                "file_text",
                 "content",
                 "Content",
                 "Replacement",
@@ -2738,9 +3576,10 @@ fn extract_added_write_payload_text(tool_input: &Value) -> Option<String> {
 fn classify_repo_rel_fence(
     storage: &Storage,
     norm_file: &str,
-    _cwd: Option<&Path>,
+    cwd: Option<&Path>,
     active_scope: &str,
 ) -> (Option<String>, Option<String>) {
+    let cwd_str = cwd.and_then(|p| p.to_str()).unwrap_or("");
     let clean = norm_file.trim().trim_start_matches("./").replace('\\', "/");
     if clean.is_empty() {
         return (None, None);
@@ -2758,8 +3597,8 @@ fn classify_repo_rel_fence(
             );
         }
     };
-    let mut owner_ids = Vec::new();
-    let mut advisory_ids = Vec::new();
+    let mut owner_entries = Vec::new();
+    let mut advisory_entries = Vec::new();
     for id in storage.resolve_handle(&exact_tag).ids {
         if retired.contains(&id) {
             continue;
@@ -2769,7 +3608,7 @@ fn classify_repo_rel_fence(
             Ok(false) => continue,
             Err(err) => {
                 tracing::error!(error = %err, id, scope = active_scope, "fence scope check failed closed");
-                owner_ids.push(id);
+                owner_entries.push(id);
                 continue;
             }
         }
@@ -2778,51 +3617,137 @@ fn classify_repo_rel_fence(
             Ok(None) => continue,
             Err(err) => {
                 tracing::error!(error = %err, id, "fence node read failed closed");
-                owner_ids.push(id);
+                owner_entries.push(id);
                 continue;
             }
         };
         if node.suppression_count > 0 || !node.is_currently_valid() {
             continue;
         }
+        if !cwd_str.is_empty() && !repo_tag_matches_cwd(&node.tags, cwd_str) {
+            continue;
+        }
         let has_exact_tag = node.tags.iter().any(|t| t.replace('\\', "/") == exact_tag);
         if !has_exact_tag {
             continue;
         }
-        let has_decision_why = node.node_type == "decision"
+        let has_decision_why = node.node_type.eq_ignore_ascii_case("decision")
             && (node.tags.iter().any(|t| t == "has:decision-why")
                 || vestige_core::codebase::decision_why::DecisionWhy::parse_from_content(
                     &node.content,
                 )
                 .is_some());
         let is_owner_fence = has_decision_why
-            || node.tags.iter().any(|t| {
-                matches!(
-                    t.as_str(),
-                    "owner-directive" | "owner" | "hard-constraint" | "standing-rule"
-                )
-            });
-        if is_owner_fence {
-            owner_ids.push(node.id);
+            || node.node_type.eq_ignore_ascii_case("rule")
+            || node
+                .tags
+                .iter()
+                .any(|t| vestige_hook::rules::is_authority_tag(t));
+        let clean_text = node
+            .content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let entry = if clean_text.is_empty() {
+            node.id
         } else {
-            advisory_ids.push(node.id);
+            format!("{}: {}", node.id, clean_text)
+        };
+        if is_owner_fence {
+            owner_entries.push(entry);
+        } else {
+            advisory_entries.push(entry);
         }
     }
-    let owner_line = (!owner_ids.is_empty()).then(|| {
-        let preview: Vec<&str> = owner_ids.iter().take(3).map(String::as_str).collect();
+    let owner_line = (!owner_entries.is_empty()).then(|| {
         format!(
             "Owner Chesterton's Fence on `{clean}`: [{}]",
-            preview.join(", ")
+            owner_entries.join(" || ")
         )
     });
-    let advisory_line = (!advisory_ids.is_empty()).then(|| {
-        let preview: Vec<&str> = advisory_ids.iter().take(3).map(String::as_str).collect();
+    let advisory_line = (!advisory_entries.is_empty()).then(|| {
         format!(
-            "Vestige Pre-Edit Advisory (`{clean}`): active scoped context [{}].",
-            preview.join(", ")
+            "Context only, not enforced: Vestige Pre-Edit Advisory (`{clean}`): [{}].",
+            advisory_entries.join(" || ")
         )
     });
     (owner_line, advisory_line)
+}
+
+fn compute_file_fence_sigs(
+    storage: &Storage,
+    norm_file: &str,
+    cwd: Option<&Path>,
+    active_scope: &str,
+) -> Vec<String> {
+    let cwd_str = cwd.and_then(|p| p.to_str()).unwrap_or("");
+    let clean = norm_file.trim().trim_start_matches("./").replace('\\', "/");
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let exact_tag = format!("file:{clean}");
+    let Ok(retired) = storage.superseded_node_ids() else {
+        return vec![clean];
+    };
+    let mut sigs = Vec::new();
+    for id in storage.resolve_handle(&exact_tag).ids {
+        if retired.contains(&id) {
+            continue;
+        }
+        if !matches!(storage.node_is_in_scope(&id, active_scope), Ok(true)) {
+            continue;
+        }
+        let Ok(Some(node)) = storage.get_node(&id) else {
+            continue;
+        };
+        if node.suppression_count > 0
+            || !node.is_currently_valid()
+            || (!cwd_str.is_empty() && !repo_tag_matches_cwd(&node.tags, cwd_str))
+            || !node.tags.iter().any(|t| t.replace('\\', "/") == exact_tag)
+        {
+            continue;
+        }
+        let has_dw = node.node_type.eq_ignore_ascii_case("decision")
+            && (node.tags.iter().any(|t| t == "has:decision-why")
+                || vestige_core::codebase::decision_why::DecisionWhy::parse_from_content(
+                    &node.content,
+                )
+                .is_some());
+        let is_owner = has_dw
+            || node.node_type.eq_ignore_ascii_case("rule")
+            || node
+                .tags
+                .iter()
+                .any(|t| vestige_hook::rules::is_authority_tag(t));
+        if is_owner {
+            let h = blake3::hash(node.content.as_bytes()).to_hex();
+            let short = h.as_str().get(..12).unwrap_or(h.as_str());
+            sigs.push(format!("{clean}#{}#{short}", node.id));
+        }
+    }
+    sigs
+}
+
+fn is_readonly_corrupt_fallback(cmd: &str) -> bool {
+    let toks: Vec<&str> = cmd.split_whitespace().collect();
+    let Some(first) = toks.first().map(|t| t.to_ascii_lowercase()) else {
+        return false;
+    };
+    if cmd.contains([';', '|', '&', '>', '<', '`', '\n']) || cmd.contains("$(") {
+        return false;
+    }
+    matches!(
+        first.as_str(),
+        "ls" | "dir" | "pwd" | "cat" | "head" | "tail"
+    ) || (first == "git"
+        && toks.get(1).is_some_and(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "status" | "log" | "diff" | "show" | "branch" | "rev-parse"
+            )
+        }))
 }
 
 fn advisory_pre_edit_fence_lines(g: &Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
@@ -2840,11 +3765,18 @@ fn advisory_pre_edit_fence_lines(g: &Global, inp: &Input, storage: &Arc<Storage>
     let mut out = Vec::new();
     for candidate in extract_all_candidate_paths(&inp.file, &inp.tool_input) {
         let norm_file = normalize_repo_path(&candidate, &inp.cwd);
+        let required_sigs =
+            compute_file_fence_sigs(storage.as_ref(), &norm_file, cwd_path, active_scope);
         let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
-            s.ledger
-                .fenced_files
-                .iter()
-                .any(|f| f == &norm_file || f == &candidate)
+            if required_sigs.is_empty() {
+                s.ledger.fenced_files.iter().any(|f| {
+                    f == &norm_file || f == &candidate || f.starts_with(&format!("{norm_file}#"))
+                })
+            } else {
+                required_sigs
+                    .iter()
+                    .all(|sig| s.ledger.fenced_files.iter().any(|f| f == sig))
+            }
         });
         if already_fenced {
             continue;
@@ -2902,13 +3834,171 @@ fn extract_payload_text(
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
+const OLD_TEXT_KEYS: [&str; 5] = [
+    "old_string",
+    "old_text",
+    "old_str",
+    "Target",
+    "TargetContent",
+];
+const NEW_TEXT_KEYS: [&str; 6] = [
+    "new_string",
+    "new_text",
+    "new_str",
+    "Replacement",
+    "ReplacementContent",
+    "replacement",
+];
+
+/// The file as it would be after a replace-text edit, or `None` when the call is another kind of write,
+/// names text the file does not hold, or does not say what replaces it. Several edits in one call apply in order.
+fn file_after_edit(before: &str, tool_input: &Value) -> Option<String> {
+    let text = |v: &Value, keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| v.get(*k).and_then(Value::as_str))
+            .map(str::to_string)
+    };
+    let mut steps: Vec<&Value> = ["edits", "Edits", "ReplacementChunks"]
+        .iter()
+        .filter_map(|k| tool_input.get(*k).and_then(Value::as_array))
+        .flatten()
+        .collect();
+    if steps.is_empty() {
+        steps.push(tool_input);
+    }
+    let mut after = before.to_string();
+    let mut changed = false;
+    for step in steps {
+        let Some(old) = text(step, &OLD_TEXT_KEYS).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        // No new text named: the file after this edit is unknown, so the edit is checked by its own text
+        let new = text(step, &NEW_TEXT_KEYS)?;
+        // A file with Windows line ends is edited with plain ones by some tools
+        let old = if after.contains(&old) {
+            old
+        } else {
+            old.replace('\n', "\r\n")
+        };
+        if !after.contains(&old) {
+            continue;
+        }
+        let every = ["replace_all", "replaceAll", "AllowMultiple"]
+            .iter()
+            .any(|k| step.get(*k).and_then(Value::as_bool) == Some(true));
+        after = if every {
+            after.replace(&old, &new)
+        } else {
+            after.replacen(&old, &new, 1)
+        };
+        changed = true;
+    }
+    changed.then_some(after)
+}
+
 fn extract_old_payload_text(tool_input: &Value) -> Option<String> {
     extract_payload_text(
         tool_input,
-        &["old_text", "old_string", "Target", "TargetContent"],
+        &[
+            "old_text",
+            "old_string",
+            "old_str",
+            "Target",
+            "TargetContent",
+        ],
         "TargetContent",
-        &["old_string", "old_text", "Target", "TargetContent"],
+        &[
+            "old_string",
+            "old_text",
+            "old_str",
+            "Target",
+            "TargetContent",
+        ],
     )
+}
+
+fn normalize_repo_tag_path(raw: &str) -> String {
+    let cleaned = strip_verbatim_win_prefix(raw.trim().replace('\\', "/"));
+    let trimmed = cleaned.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn canonical_abs_key(p: &Path) -> String {
+    let canon = canonicalize_deepest_path(&lexical_collapse_slashes(&p.to_string_lossy()));
+    normalize_repo_tag_path(&canon)
+}
+
+fn worktree_parent_root(repo_root: &str) -> Option<String> {
+    let dot_git = Path::new(repo_root).join(".git");
+    let meta = std::fs::metadata(&dot_git).ok()?; // SILENT-OK: no readable .git file means not a linked worktree
+    if !meta.is_file() || meta.len() > 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?; // SILENT-OK: no readable .git file means not a linked worktree
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("gitdir:") else {
+            continue;
+        };
+        let norm = normalize_repo_tag_path(rest);
+        if let Some((parent_root, _)) = norm.split_once("/.git/worktrees/") {
+            let trimmed = parent_root.trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn repo_tag_matches_cwd(tags: &[String], cwd: &str) -> bool {
+    if cwd.trim().is_empty() {
+        return true;
+    }
+    let cur_base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    let cur_norm = normalize_repo_tag_path(&cur_base);
+    let wt_parent = worktree_parent_root(&cur_base);
+    let cur_leaf = Path::new(&cur_norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut git_roots = Vec::new();
+    let mut named_repos = Vec::new();
+    for tag in tags {
+        if let Some(v) = tag.strip_prefix("git-root:") {
+            let norm = normalize_repo_tag_path(v);
+            if !norm.is_empty() {
+                git_roots.push(norm);
+            }
+        } else if let Some(v) = tag
+            .strip_prefix("repo:")
+            .or_else(|| tag.strip_prefix("project:"))
+            .or_else(|| tag.strip_prefix("codebase:"))
+        {
+            let norm = normalize_repo_tag_path(v);
+            if !norm.is_empty() {
+                named_repos.push(norm);
+            }
+        }
+    }
+    if !git_roots.is_empty() {
+        return git_roots
+            .iter()
+            .any(|r| *r == cur_norm || wt_parent.as_deref() == Some(r.as_str()));
+    }
+    if !named_repos.is_empty() {
+        return named_repos.iter().any(|r| {
+            *r == cur_norm
+                || wt_parent.as_deref() == Some(r.as_str())
+                || (!r.contains('/') && !cur_leaf.is_empty() && *r == cur_leaf)
+        });
+    }
+    true
 }
 
 fn check_counterfactual_rejected_alternatives(
@@ -2917,6 +4007,7 @@ fn check_counterfactual_rejected_alternatives(
     candidate: &str,
     old_text: Option<&str>,
     new_text: Option<&str>,
+    cwd: &str,
 ) -> Option<String> {
     let new_body = new_text?.trim();
     if new_body.is_empty() {
@@ -2953,12 +4044,20 @@ fn check_counterfactual_rejected_alternatives(
             if node.suppression_count > 0 || !node.is_currently_valid() {
                 continue;
             }
+            if !repo_tag_matches_cwd(&node.tags, cwd) {
+                continue;
+            }
             if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
                 && let Some((tok, why)) = dw.check_counterfactual_violation(old_text, new_body)
             {
+                let reason_txt = if why.trim().is_empty() {
+                    dw.invariant.as_str()
+                } else {
+                    why.as_str()
+                };
                 return Some(format!(
-                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Edit to `{norm_file}` re-introduces rejected mechanism `{tok}` forbidden by active Decision-Why `{}` (Invariant: {} | Why rejected: {}). Obey the invariant or supersede `{}` via `remember(..., supersedes=['...'])` with new verification proof.",
-                    node.id, dw.invariant, why, node.id
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Edit to `{norm_file}` re-introduces rejected value `{tok}` forbidden by active Decision-Why `{}`. Avoid `{tok}` because: {reason_txt} (Invariant: {}). Obey the invariant or supersede `{}` via `remember(..., supersedes=['...'])` with new verification proof.",
+                    node.id, dw.invariant, node.id
                 ));
             }
         }
@@ -2966,31 +4065,572 @@ fn check_counterfactual_rejected_alternatives(
     None
 }
 
-pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
-    const BOOTSTRAP_TAGS: &[&str] = &["owner-directive", "standing-rule", "hard-constraint"];
+fn check_counterfactual_rejected_alternatives_shell(
+    storage: &Storage,
+    norm_file: &str,
+    candidate: &str,
+    old_disk_text: Option<&str>,
+    shell_cmd: &str,
+    cwd: &str,
+) -> Option<String> {
+    if shell_cmd.trim().is_empty() {
+        return None;
+    }
+    let retired = match storage.superseded_node_ids() {
+        Ok(ids) => ids,
+        Err(err) => {
+            return Some(format!(
+                "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to load superseded_node_ids for `{norm_file}` ({err}); failing closed."
+            ));
+        }
+    };
+    let mut handles = vec![format!("file:{norm_file}")];
+    let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
+    if !cand_clean.is_empty() {
+        push_unique(&mut handles, &format!("file:{cand_clean}"));
+    }
+    let mut seen_ids = HashSet::new();
+    for h in handles {
+        for id in storage.resolve_handle(&h).ids {
+            if !seen_ids.insert(id.clone()) || retired.contains(&id) {
+                continue;
+            }
+            let node = match storage.get_node(&id) {
+                Ok(Some(n)) => n,
+                Ok(None) => continue,
+                Err(err) => {
+                    return Some(format!(
+                        "Vestige Counterfactual Gate [OP-REJECTED-ALT]: failed to read Decision-Why node `{id}` for `{norm_file}` ({err}); failing closed."
+                    ));
+                }
+            };
+            if node.suppression_count > 0 || !node.is_currently_valid() {
+                continue;
+            }
+            if !repo_tag_matches_cwd(&node.tags, cwd) {
+                continue;
+            }
+            if let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
+                && let Some((tok, why)) =
+                    dw.check_counterfactual_violation_including_quotes(old_disk_text, shell_cmd)
+            {
+                let reason_txt = if why.trim().is_empty() {
+                    dw.invariant.as_str()
+                } else {
+                    why.as_str()
+                };
+                return Some(format!(
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Shell write to `{norm_file}` re-introduces rejected value `{tok}` forbidden by active Decision-Why `{}`. Avoid `{tok}` because: {reason_txt} (Invariant: {}).",
+                    node.id, dw.invariant
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn active_decision_why_files(storage: &Storage, cwd: &str) -> Vec<String> {
+    let Ok(retired) = storage.superseded_node_ids() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for id in storage.resolve_handle("has:decision-why").ids {
+        if retired.contains(&id) {
+            continue;
+        }
+        let Ok(Some(node)) = storage.get_node(&id) else {
+            continue;
+        };
+        if node.suppression_count > 0 || !node.is_currently_valid() {
+            continue;
+        }
+        if !repo_tag_matches_cwd(&node.tags, cwd) {
+            continue;
+        }
+        for tag in &node.tags {
+            if let Some(rel) = tag.strip_prefix("file:") {
+                let clean = rel.trim().trim_start_matches("./").replace('\\', "/");
+                if !clean.is_empty() && !out.iter().any(|x| x == &clean) {
+                    out.push(clean);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_repo_file_text(rel_path: &str, cwd: &str) -> Option<String> {
+    let base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    if base.trim().is_empty() {
+        return None;
+    }
+    let full = Path::new(&base).join(rel_path);
+    let meta = std::fs::metadata(&full).ok()?; // SILENT-OK: a missing file has no previous text
+    if meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    std::fs::read_to_string(&full).ok() // SILENT-OK: a missing file has no previous text
+}
+
+fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str) {
+    const MAX_SNAP_BYTES: u64 = 2 * 1024 * 1024;
+    let base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    if base.trim().is_empty() {
+        return;
+    }
+    for rel in active_decision_why_files(storage, cwd) {
+        let abs = Path::new(&base).join(&rel);
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_SNAP_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&abs) else {
+            continue;
+        };
+        let abs_key = canonical_abs_key(&abs);
+        let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
+        ledger.effect_snapshots.insert(
+            abs_key.clone(),
+            FileEffectSnapshot {
+                rel_path: rel,
+                abs_path: abs_key,
+                blake3_hex,
+                bytes,
+            },
+        );
+    }
+}
+
+/// True when the file is exactly what git has checked out and this session has not committed:
+/// the value came from a branch switch, pull or the repo itself, not from the agent.
+fn came_from_git(ledger: &TurnLedger, base: &str, rel: &str) -> bool {
+    ledger.commits.is_empty()
+        && ledger.unreceipted.is_empty()
+        && std::process::Command::new("git")
+            .args(["-C", base, "diff", "--quiet", "HEAD", "--", rel])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+}
+
+fn verify_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str) -> Vec<String> {
+    const MAX_SNAP_BYTES: u64 = 2 * 1024 * 1024;
+    let base = find_git_root_for(cwd).unwrap_or_else(|| cwd.to_string());
+    if base.trim().is_empty() {
+        return Vec::new();
+    }
+    let protected_files = active_decision_why_files(storage, cwd);
+    let mut alerts = Vec::new();
+    for rel in protected_files {
+        let abs = Path::new(&base).join(&rel);
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_SNAP_BYTES {
+            continue;
+        }
+        let Ok(cur_bytes) = std::fs::read(&abs) else {
+            continue;
+        };
+        let abs_key = canonical_abs_key(&abs);
+        let cur_hex = blake3::hash(&cur_bytes).to_hex().to_string();
+        let Some(prev_snap) = ledger.effect_snapshots.get(&abs_key).cloned() else {
+            let cur_s = String::from_utf8_lossy(&cur_bytes);
+            if check_counterfactual_rejected_alternatives(
+                storage,
+                &rel,
+                &rel,
+                None,
+                Some(&cur_s),
+                cwd,
+            )
+            .is_some()
+                && !came_from_git(ledger, &base, &rel)
+            {
+                if !ledger
+                    .rejected_disk_debts
+                    .iter()
+                    .any(|(k, _)| k == &abs_key)
+                {
+                    ledger
+                        .rejected_disk_debts
+                        .push((abs_key.clone(), rel.clone()));
+                }
+            } else {
+                ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
+            }
+            ledger.effect_snapshots.insert(
+                abs_key.clone(),
+                FileEffectSnapshot {
+                    rel_path: rel,
+                    abs_path: abs_key,
+                    blake3_hex: cur_hex,
+                    bytes: cur_bytes,
+                },
+            );
+            continue;
+        };
+        if prev_snap.abs_path != abs_key {
+            continue;
+        }
+        if prev_snap.blake3_hex == cur_hex {
+            let cur_s = String::from_utf8_lossy(&cur_bytes);
+            if check_counterfactual_rejected_alternatives(
+                storage,
+                &rel,
+                &rel,
+                None,
+                Some(&cur_s),
+                cwd,
+            )
+            .is_none()
+            {
+                ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
+            }
+            continue;
+        }
+        push_unique(&mut ledger.edited, &rel);
+        let old_s = String::from_utf8_lossy(&prev_snap.bytes);
+        let new_s = String::from_utf8_lossy(&cur_bytes);
+        if let Some(deny) = check_counterfactual_rejected_alternatives(
+            storage,
+            &rel,
+            &rel,
+            Some(&old_s),
+            Some(&new_s),
+            cwd,
+        ) {
+            // Never write the user's file: the change may be their own work or a branch switch.
+            // The debt holds Stop until the value is gone.
+            if came_from_git(ledger, &base, &rel) {
+                ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
+            } else {
+                if !ledger
+                    .rejected_disk_debts
+                    .iter()
+                    .any(|(k, _)| k == &abs_key)
+                {
+                    ledger
+                        .rejected_disk_debts
+                        .push((abs_key.clone(), rel.clone()));
+                }
+                alerts.push(format!(
+                    "Vestige Effect Gate [OP-REJECTED-ALT]: `{rel}` now contains a rejected value. Your file was not changed. Remove the value before finishing. {deny}"
+                ));
+            }
+            ledger.effect_snapshots.insert(
+                abs_key.clone(),
+                FileEffectSnapshot {
+                    rel_path: rel,
+                    abs_path: abs_key,
+                    blake3_hex: cur_hex,
+                    bytes: cur_bytes,
+                },
+            );
+        } else {
+            let cur_s = String::from_utf8_lossy(&cur_bytes);
+            if check_counterfactual_rejected_alternatives(
+                storage,
+                &rel,
+                &rel,
+                None,
+                Some(&cur_s),
+                cwd,
+            )
+            .is_none()
+            {
+                ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
+            }
+            ledger.effect_snapshots.insert(
+                abs_key.clone(),
+                FileEffectSnapshot {
+                    rel_path: rel,
+                    abs_path: abs_key,
+                    blake3_hex: cur_hex,
+                    bytes: cur_bytes,
+                },
+            );
+        }
+    }
+    alerts
+}
+
+fn extract_shell_write_candidates(
+    cmd: &str,
+    cwd: &str,
+    protected_files: &[String],
+) -> (Vec<String>, bool) {
+    let (mut targets, _dyn_flag) = super::shell_ast::extract_write_targets(cmd);
+    let low = cmd.to_ascii_lowercase();
+    let has_shell_writer = low.contains("sed ")
+        || low.contains("perl ")
+        || low.contains("tee ")
+        || low.contains("patch ")
+        || low.contains("python")
+        || low.contains("set-content")
+        || low.contains("out-file")
+        || low.contains("add-content")
+        || low.contains("<<")
+        || low.contains('>');
+    let mut hidden_var = false;
+    if has_shell_writer {
+        // Detect redirection or sed/tee target hidden in a variable (`> "$f"`, `> $target`, `tee $f`).
+        let toks: Vec<&str> = cmd.split_whitespace().collect();
+        for w in toks.windows(2) {
+            if let [op, arg] = w {
+                let clean_arg = arg.trim_matches(['"', '\'', ';', ')']);
+                if (matches!(*op, ">" | ">>" | ">|" | "1>" | "tee")
+                    || op.ends_with('>')
+                    || *op == "-i"
+                    || *op == "-pi")
+                    && (clean_arg.starts_with('$') || clean_arg.starts_with("${"))
+                {
+                    hidden_var = true;
+                }
+            }
+        }
+        // Match any literal whole-path token referencing an active Decision-Why file (never substring).
+        for pf in protected_files {
+            let pf_norm_raw = pf.trim_start_matches("./").replace('\\', "/");
+            let norm_pf = normalize_repo_path(pf, cwd);
+            let suffix = format!("/{pf_norm_raw}");
+            let mentions_pf = cmd
+                .split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '\'' | '"' | ';' | '|' | '&' | '(' | ')' | '>' | '<' | ',' | '='
+                        )
+                })
+                .any(|tok| {
+                    let t = tok.trim_start_matches("./").replace('\\', "/");
+                    if t.is_empty() {
+                        return false;
+                    }
+                    let t_norm = normalize_repo_path(&t, cwd);
+                    t == pf_norm_raw
+                        || (!norm_pf.is_empty()
+                            && (t == norm_pf || (!t_norm.is_empty() && t_norm == norm_pf)))
+                        || (!pf_norm_raw.is_empty() && t.ends_with(&suffix))
+                });
+            if mentions_pf && !targets.iter().any(|x| x == pf) {
+                targets.push(pf.clone());
+            }
+        }
+    }
+    (targets, hidden_var)
+}
+
+fn load_or_create_offline_key(rules_dir: &Path) -> Option<[u8; 32]> {
+    if std::fs::create_dir_all(rules_dir).is_err() {
+        return None;
+    }
+    let key_path = rules_dir.join("offline.key");
+    match std::fs::read(&key_path) {
+        Ok(b) if b.len() == 32 => {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&b);
+            Some(arr)
+        }
+        _ => {
+            let mut arr = [0u8; 32];
+            if getrandom::fill(&mut arr).is_err() {
+                return None;
+            }
+            if std::fs::write(&key_path, arr).is_err() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(err) =
+                    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+                {
+                    tracing::warn!(error = %err, "could not restrict the offline rules key to its owner");
+                }
+            }
+            Some(arr)
+        }
+    }
+}
+
+pub fn sync_offline_rules_context_snapshot(storage: &Storage) {
+    let rules_dir = storage.data_dir().join("rules");
+    let Some(key_bytes) = load_or_create_offline_key(&rules_dir) else {
+        return;
+    };
+    let items = crate::rules_hook::collect_authoritative_rules(storage, None);
+    if let Err(err) = vestige_hook::rules::write_offline_rules_context_with_key(
+        storage.data_dir(),
+        &key_bytes,
+        &items,
+    ) {
+        tracing::warn!(error = %err, "could not write the offline rules copy");
+    }
+}
+
+pub fn sync_offline_lessons_snapshot(storage: &Storage) {
+    sync_offline_rules_context_snapshot(storage);
     let data_dir = storage.data_dir();
-    if vestige_hook::rules::rules_snapshot_path(data_dir).exists() {
+    let rules_dir = data_dir.join("rules");
+    let Some(key_bytes) = load_or_create_offline_key(&rules_dir) else {
+        return;
+    };
+    let Ok(retired) = storage.superseded_node_ids() else {
+        return;
+    };
+    let mut lessons = Vec::new();
+    for id in storage.resolve_handle("has:decision-why").ids {
+        if retired.contains(&id) {
+            continue;
+        }
+        let Ok(Some(node)) = storage.get_node(&id) else {
+            continue;
+        };
+        if node.suppression_count > 0 || !node.is_currently_valid() {
+            continue;
+        }
+        let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
+        else {
+            continue;
+        };
+        let rejected: Vec<Value> = dw
+            .rejected_tokens()
+            .into_iter()
+            .map(|(tok, why)| json!({ "token": tok, "why": why }))
+            .collect();
+        if rejected.is_empty() {
+            continue;
+        }
+        let repo_roots: Vec<String> = node
+            .tags
+            .iter()
+            .filter_map(|t| t.strip_prefix("git-root:"))
+            .map(normalize_repo_tag_path)
+            .filter(|s| !s.is_empty())
+            .collect();
+        for tag in &node.tags {
+            if let Some(rel) = tag.strip_prefix("file:") {
+                let clean = rel.trim().trim_start_matches("./").replace('\\', "/");
+                if !clean.is_empty() {
+                    lessons.push(json!({
+                        "id": node.id,
+                        "file": clean,
+                        "invariant": dw.invariant,
+                        "rejected": rejected,
+                        "repo_roots": repo_roots,
+                    }));
+                }
+            }
+        }
+    }
+    let lessons_val = Value::Array(lessons);
+    let Ok(canonical_lessons) = serde_json::to_vec(&lessons_val) else {
+        return;
+    };
+    let mac_hex = blake3::keyed_hash(&key_bytes, &canonical_lessons)
+        .to_hex()
+        .to_string();
+    let envelope = json!({
+        "version": 1u32,
+        "mac_hex": mac_hex,
+        "lessons": lessons_val,
+    });
+    if let Ok(encoded) = serde_json::to_vec_pretty(&envelope) {
+        let tmp = rules_dir.join(format!("offline_lessons.json.tmp.{}", std::process::id()));
+        let dest = rules_dir.join("offline_lessons.json");
+        if std::fs::write(&tmp, &encoded).is_ok()
+            && std::fs::rename(&tmp, &dest).is_err()
+            && let Err(err) =
+                std::fs::remove_file(&dest).and_then(|()| std::fs::rename(&tmp, &dest))
+        {
+            tracing::warn!(error = %err, "could not replace the offline lessons copy");
+        }
+    }
+}
+
+/// How old the offline copies may get with no write to the log: a lesson can start or stop being valid
+/// by its dates alone.
+const OFFLINE_COPY_MAX_AGE: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// What the offline copies of one store were last written from.
+struct OfflineCopies {
+    log_head: u64,
+    files: Vec<Option<(u64, std::time::SystemTime)>>,
+    at: Instant,
+}
+
+/// The size and time of each offline copy, so one that was edited, replaced or deleted is written again.
+fn offline_copy_stamps(data_dir: &Path) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    ["offline_lessons.json", "rules_context.json", "offline.key"]
+        .iter()
+        .map(|name| {
+            let meta = std::fs::metadata(data_dir.join("rules").join(name)).ok()?; // SILENT-OK: a missing copy is written again
+            Some((meta.len(), meta.modified().ok()?)) // SILENT-OK: a copy with no readable time is written again
+        })
+        .collect()
+}
+
+/// Writes the offline copies only when they can differ from the ones on disk. This runs on every hook
+/// call and every connection, and writing them reads every lesson and rule in the store: on a large
+/// store that made each tool call wait for seconds.
+fn refresh_offline_copies(storage: &Storage) {
+    static WRITTEN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, OfflineCopies>>> =
+        std::sync::OnceLock::new();
+
+    let data_dir = storage.data_dir();
+    // Read before the copies are written: a save that lands meanwhile makes the next call write again
+    let log_head = crate::strata_memory::head_seq(storage);
+    let mut written = WRITTEN
+        .get_or_init(std::sync::Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stamps = offline_copy_stamps(data_dir);
+    if let (Some(head), Some(last)) = (log_head, written.get(data_dir))
+        && last.log_head == head
+        && last.at.elapsed() < OFFLINE_COPY_MAX_AGE
+        && last.files == stamps
+        && stamps.iter().all(Option::is_some)
+    {
+        return;
+    }
+    sync_offline_lessons_snapshot(storage);
+    match log_head {
+        Some(log_head) => {
+            written.insert(
+                data_dir.to_path_buf(),
+                OfflineCopies {
+                    log_head,
+                    files: offline_copy_stamps(data_dir),
+                    at: Instant::now(),
+                },
+            );
+        }
+        None => {
+            written.remove(data_dir);
+        }
+    }
+}
+
+pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
+    refresh_offline_copies(storage);
+    let data_dir = storage.data_dir();
+    let snap_exists = vestige_hook::rules::rules_snapshot_path(data_dir).exists();
+    if snap_exists {
         match vestige_hook::rules::try_load_snapshot(data_dir) {
             Ok(Some(snap)) if snap.schema_version >= vestige_hook::rules::RULES_SCHEMA_VERSION => {
                 return;
             }
-            Ok(_) => {}
+            Ok(_) | Err(vestige_hook::rules::RuleStoreError::SchemaMismatch { .. }) => {}
             Err(err) => {
-                tracing::error!(error = %err, dir = %data_dir.display(), "compiled_rules.json failed validation during bootstrap; refusing silent overwrite");
-                return;
+                let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir); // SILENT-OK: extra copy only; the rules are rebuilt from the signed log
+                tracing::error!(error = %err, dir = %data_dir.display(), "compiled_rules.json corrupt during bootstrap; preserving bytes and rebuilding from Strata");
             }
         }
-    }
-    let mut candidate_ids = Vec::new();
-    for tag in BOOTSTRAP_TAGS {
-        for id in storage.resolve_handle(tag).ids {
-            if !candidate_ids.contains(&id) {
-                candidate_ids.push(id);
-            }
-        }
-    }
-    if candidate_ids.is_empty() {
-        return;
     }
     let retired = match storage.superseded_node_ids() {
         Ok(ids) => ids,
@@ -2999,49 +4639,62 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
             return;
         }
     };
+    let all_nodes = match storage.get_all_nodes(i32::MAX, 0) {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            tracing::error!(error = %err, "ensure_compiled_rules_bootstrapped aborted: get_all_nodes failed");
+            return;
+        }
+    };
+    let mut live_ids: HashSet<String> = HashSet::new();
     let mut records: Vec<(String, String, String, Vec<String>, String, i64)> = Vec::new();
-    for id in candidate_ids {
-        if !retired.contains(&id) {
-            match storage.get_node(&id) {
-                Ok(Some(node))
-                    if node.suppression_count == 0
-                        && node.tags.iter().any(|t| t == "owner-directive") =>
-                {
-                    records.push((
-                        node.id,
-                        node.content,
-                        node.node_type,
-                        node.tags,
-                        "user".to_string(),
-                        node.created_at.timestamp_millis(),
-                    ));
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::error!(error = %err, id, "ensure_compiled_rules_bootstrapped failed reading node");
-                    return;
-                }
+    for node in all_nodes {
+        if !retired.contains(&node.id) && node.suppression_count == 0 && node.is_currently_valid() {
+            live_ids.insert(node.id.clone());
+            if !vestige_hook::rules::compile_memory_to_rules(
+                &node.id,
+                &node.content,
+                &node.node_type,
+                &node.tags,
+                "user",
+                node.created_at.timestamp_millis(),
+            )
+            .is_empty()
+            {
+                records.push((
+                    node.id,
+                    node.content,
+                    node.node_type,
+                    node.tags,
+                    "user".to_string(),
+                    node.created_at.timestamp_millis(),
+                ));
             }
         }
     }
-    if let Err(err) = vestige_hook::rules::bootstrap_snapshot(
-        data_dir,
-        records.iter().map(|(id, content, nt, tags, scope, ts)| {
-            (
-                id.as_str(),
-                content.as_str(),
-                nt.as_str(),
-                tags.as_slice(),
-                scope.as_str(),
-                *ts,
-            )
-        }),
-    ) {
+    if (!records.is_empty() || snap_exists)
+        && let Err(err) = vestige_hook::rules::bootstrap_snapshot_preserving_live(
+            data_dir,
+            records.iter().map(|(id, content, nt, tags, scope, ts)| {
+                (
+                    id.as_str(),
+                    content.as_str(),
+                    nt.as_str(),
+                    tags.as_slice(),
+                    scope.as_str(),
+                    *ts,
+                )
+            }),
+            Some(&live_ids),
+        )
+    {
         tracing::error!(error = %err, dir = %data_dir.display(), "rulesBootstrapError: failed to bootstrap compiled rules snapshot");
     }
 }
 
-fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::CompiledRuleSet {
+fn try_load_effective_rules_snapshot(
+    primary_dir: &Path,
+) -> Result<vestige_hook::rules::CompiledRuleSet, vestige_hook::rules::RuleStoreError> {
     let mut extra_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(raw) = std::env::var("VESTIGE_EXTRA_DATA_DIRS") {
         let sep = if cfg!(windows) { ';' } else { ':' };
@@ -3052,7 +4705,31 @@ fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::Com
             }
         }
     }
-    vestige_hook::rules::load_merged_snapshot(primary_dir, &extra_dirs)
+    match vestige_hook::rules::try_load_merged_snapshot(primary_dir, &extra_dirs) {
+        Ok(set) => Ok(set),
+        Err(err) => {
+            if let Ok(Some(backup)) = vestige_hook::rules::try_load_last_good_snapshot(primary_dir)
+            {
+                tracing::error!(
+                    error = %err,
+                    dir = %primary_dir.display(),
+                    "primary compiled_rules.json failed verification; serving signed last_good backup"
+                );
+                return Ok(backup);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_hook::rules::CompiledRuleSet {
+    match try_load_effective_rules_snapshot(primary_dir) {
+        Ok(rules) => rules,
+        Err(err) => {
+            tracing::error!(error = %err, "active rules could not be loaded");
+            vestige_hook::rules::CompiledRuleSet::default()
+        }
+    }
 }
 
 fn debts(
@@ -3062,62 +4739,296 @@ fn debts(
     probes: &ExternalProbes,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
+    let waivers = match vestige_hook::rules::waivers::load_active_waivers(storage.data_dir()) {
+        Ok(w) => w,
+        Err(err) => {
+            reasons.push(format!("Turn blocked [OP-WAIVER-CORRUPT]: {err}"));
+            Vec::new()
+        }
+    };
     if !inp.no_enforce && !inp.last_assistant_message.trim().is_empty() {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
-        let snap = load_effective_rules_snapshot(storage.data_dir());
-        if !snap.rules.is_empty() {
-            let engine = vestige_hook::rules::RuleEngine::new(&snap);
-            for v in engine.evaluate_stop_message(&inp.last_assistant_message) {
+        match try_load_effective_rules_snapshot(storage.data_dir()) {
+            Ok(snap) => {
+                if !snap.rules.is_empty() {
+                    let engine = vestige_hook::rules::RuleEngine::new(&snap);
+                    for v in engine.evaluate_stop_message(&inp.last_assistant_message) {
+                        if vestige_hook::rules::waivers::is_waived(
+                            &waivers,
+                            &[&v.rule_id, &v.source_memory_id],
+                        ) {
+                            continue;
+                        }
+                        let rule_full =
+                            full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
+                        reasons.push(format!(
+                            "Turn blocked [MEM-RULE {}]: {} (matched: `{}`). Rewrite before stopping. Only the owner can lift it.",
+                            v.source_memory_id, rule_full, v.matched_snippet
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
                 reasons.push(format!(
-                    "Turn blocked [MEM-RULE {}]: {} (matched: `{}`). Rewrite before stopping.",
-                    v.source_memory_id, v.summary, v.matched_snippet
+                    "Turn blocked [OP-RULES-CORRUPT]: failed to load compiled rules ({err})."
                 ));
             }
         }
     }
     let agent = inp.agent.clone();
-    let turn = g.session(&inp.session).turn;
-    let unpaired: Vec<Unpaired> = g
+    let agent_key = if agent.is_empty() {
+        "__main__".to_string()
+    } else {
+        agent.clone()
+    };
+    let (prev_blocks, stopped_debt_agents, edited_snap) = {
+        let s = g.session(&inp.session);
+        (
+            s.ledger
+                .agent_stop_blocks
+                .get(&agent_key)
+                .copied()
+                .unwrap_or(0),
+            s.ledger.subagent_stopped_with_debt.clone(),
+            s.ledger.edited.clone(),
+        )
+    };
+    let matches_agent = |u_agent: &str| {
+        u_agent == agent || (agent.is_empty() && stopped_debt_agents.iter().any(|a| a == u_agent))
+    };
+    let mut unpaired_items: Vec<Unpaired> = g
         .session(&inp.session)
         .ledger
         .unpaired
         .iter()
-        .filter(|u| u.agent == agent && u.turn == turn)
+        .filter(|u| matches_agent(&u.agent))
+        // Only a failed test or build has a passing rerun that can clear it.
+        .filter(|u| {
+            is_test_execution_command(&u.command) || is_build_or_test_verification_cmd(&u.command)
+        })
         .cloned()
         .collect();
+    if prev_blocks >= 2 {
+        for u in &mut unpaired_items {
+            if !u.last_error.is_empty() {
+                let wider = collect_rsb_cause_ids(
+                    storage,
+                    "",
+                    &u.command,
+                    &u.last_error,
+                    &inp.cwd,
+                    &edited_snap,
+                    100,
+                );
+                for cid in wider {
+                    if !u.cause_ids.contains(&cid) {
+                        u.cause_ids.push(cid);
+                    }
+                }
+            }
+        }
+    }
     let mut seen_unpaired = HashSet::new();
-    for u in unpaired {
-        let line = format!(
-            "Turn blocked: {} exited {} and has no passing rerun.",
-            if u.command.is_empty() {
-                u.sig
-            } else {
-                u.command
-            },
+    for u in &mut unpaired_items {
+        let cmd_display = if u.command.is_empty() {
+            u.sig.clone()
+        } else {
+            u.command.clone()
+        };
+        let waive_id = vestige_hook::rules::waivers::short_waiver_id("fail", &u.sig);
+        if vestige_hook::rules::waivers::is_waived(&waivers, &[&waive_id, &u.sig, &cmd_display]) {
+            continue;
+        }
+        let mut block_msg = format!(
+            "Turn blocked: {cmd_display} exited {} and has no passing rerun [waive:{waive_id}]. Fix it, then rerun exactly: `{cmd_display}`",
             u.exit_code
         );
-        if seen_unpaired.insert(line.clone()) {
-            reasons.push(line);
+        if !seen_unpaired.insert(block_msg.clone()) {
+            continue;
+        }
+        let mut cause_lines: Vec<String> = Vec::new();
+        let display_ids: Vec<String> = if prev_blocks >= 2 {
+            let unseen: Vec<String> = u
+                .cause_ids
+                .iter()
+                .filter(|cid| !u.shown_cause_ids.contains(cid))
+                .cloned()
+                .collect();
+            if unseen.is_empty() {
+                u.cause_ids.clone()
+            } else {
+                unseen
+            }
+        } else {
+            u.cause_ids.clone()
+        };
+        for cid in &display_ids {
+            if let Some(detail) = format_rsb_cause_detail(storage.as_ref(), cid) {
+                if !u.shown_cause_ids.contains(cid) {
+                    u.shown_cause_ids.push(cid.clone());
+                }
+                cause_lines.push(detail);
+            }
+        }
+        if cause_lines.is_empty() {
+            block_msg.push_str(" RSB trace found no prior causal memory for this failure; ask the owner for guidance.");
+        } else {
+            block_msg.push('\n');
+            block_msg.push_str(&cause_lines.join("\n"));
+        }
+        reasons.push(block_msg);
+    }
+    if !unpaired_items.is_empty() {
+        let s = g.session(&inp.session);
+        for upd in unpaired_items {
+            if let Some(slot) = s
+                .ledger
+                .unpaired
+                .iter_mut()
+                .find(|cur| cur.sig == upd.sig && cur.agent == upd.agent)
+            {
+                slot.cause_ids = upd.cause_ids;
+                slot.shown_cause_ids = upd.shown_cause_ids;
+            }
         }
     }
     settle_from_store(g, &inp.session, storage);
-    let (shas, gaps) = {
+    let (shas, gaps, commits_snap, gates_snap) = {
         let s = g.session(&inp.session);
-        (s.ledger.unreceipted.clone(), s.ledger.receipt_gaps.clone())
+        (
+            s.ledger.unreceipted.clone(),
+            s.ledger.receipt_gaps.clone(),
+            s.ledger.commits.clone(),
+            s.ledger.gates.clone(),
+        )
     };
     for sha in shas {
+        if vestige_hook::rules::waivers::is_waived(&waivers, &[&sha]) {
+            continue;
+        }
+        let repo_root = if inp.cwd.trim().is_empty() {
+            ".".to_string()
+        } else {
+            find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
+        };
+        let facts_opt = commits_snap
+            .iter()
+            .find(|c| c.sha.eq_ignore_ascii_case(&sha))
+            .cloned()
+            .or_else(|| {
+                (!inp.cwd.trim().is_empty())
+                    .then(|| crate::commit_receipt::read(Path::new(&repo_root), &sha))
+                    .flatten()
+            });
+        let commit_call_suffix = {
+            let (files_vec, file_ranges, parents_str, branch_str, author_str) =
+                if let Some(ref facts) = facts_opt {
+                    let fvec: Vec<String> = facts.files.iter().map(|f| f.path.clone()).collect();
+                    let franges: Vec<String> = facts
+                        .file_lines()
+                        .into_iter()
+                        .map(|l| if l.contains(':') { l } else { format!("{l}:1") })
+                        .collect();
+                    let pstr = if facts.parents.is_empty() {
+                        "none".to_string()
+                    } else {
+                        facts.parents.join(", ")
+                    };
+                    let bstr = facts.branch.clone().unwrap_or_else(|| "HEAD".to_string());
+                    let astr = if facts.author.trim().is_empty() {
+                        "author".to_string()
+                    } else {
+                        facts.author.clone()
+                    };
+                    (fvec, franges, pstr, bstr, astr)
+                } else {
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        "none".to_string(),
+                        "HEAD".to_string(),
+                        "author".to_string(),
+                    )
+                };
+            let file_refs: Vec<&str> = files_vec.iter().map(String::as_str).collect();
+            let gates_str = if gates_snap.is_empty() {
+                "none".to_string()
+            } else {
+                gates_snap.join(", ")
+            };
+            let ranges_str = if file_ranges.is_empty() {
+                "no file diffs".to_string()
+            } else {
+                file_ranges.join(", ")
+            };
+            let content = format!(
+                "Recorded commit {sha} (parent: {parents_str}; branch: {branch_str}; author: {author_str}) updating {ranges_str}; gates: {gates_str}."
+            );
+            let tags = vec![format!("commit:{sha}"), "code-change".to_string()];
+            let link_id = find_real_link_id(storage.as_ref(), &file_refs, Some(&sha));
+            let ready_json = build_ready_remember_call_json(
+                &repo_root,
+                &files_vec,
+                &content,
+                &tags,
+                link_id.as_deref(),
+            );
+            format!(" Call: remember({ready_json})")
+        };
         match gaps.iter().find(|(s, _)| s.eq_ignore_ascii_case(&sha)) {
             Some((_, missing)) => reasons.push(format!(
-                "Turn blocked: the receipt for git commit {sha} leaves out {}. Call remember(...) with them.",
+                "Turn blocked: the receipt for git commit {sha} leaves out {}.{commit_call_suffix}",
                 missing.join(", ")
             )),
             None => reasons.push(format!(
-                "Turn blocked: git commit {sha} has no receipt naming that SHA (RULE 6: SHA, parent, branch, author, files with git diff -U0 ranges, gate output)."
+                "Turn blocked: git commit {sha} has no receipt naming that SHA (RULE 6: SHA, parent, branch, author, files with git diff -U0 ranges, gate output).{commit_call_suffix}"
             )),
         }
     }
     let held = held_ids(g, &inp.session, &inp.agent);
     reasons.extend(citation_reasons(storage, &g.p.retired, &held, inp, probes));
+    if !inp.no_enforce
+        && !inp.cwd.is_empty()
+        && matches!(inp.event.as_str(), "Stop" | "SubagentStop")
+    {
+        let (reverted, disk_debts) = {
+            let s = g.session(&inp.session);
+            let rev = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
+            (rev, s.ledger.rejected_disk_debts.clone())
+        };
+        reasons.extend(reverted);
+        let mut remaining_disk_debts = Vec::new();
+        let disk_base = find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone());
+        for (abs_key, rel) in disk_debts {
+            let disk_waive_id = vestige_hook::rules::waivers::short_waiver_id("disk", &rel);
+            if vestige_hook::rules::waivers::is_waived(&waivers, &[&disk_waive_id, &rel]) {
+                continue;
+            }
+            let full = Path::new(&disk_base).join(&rel);
+            let full_key = canonical_abs_key(&full);
+            if full_key != abs_key {
+                remaining_disk_debts.push((abs_key, rel));
+                continue;
+            }
+            if let Ok(disk_bytes) = std::fs::read(&full) {
+                let disk_s = String::from_utf8_lossy(&disk_bytes);
+                if let Some(deny) = check_counterfactual_rejected_alternatives(
+                    storage.as_ref(),
+                    &rel,
+                    &rel,
+                    None,
+                    Some(&disk_s),
+                    &inp.cwd,
+                ) {
+                    reasons.push(format!(
+                        "Turn blocked [OP-REJECTED-ALT-DEBT]: `{rel}` on disk contains a rejected value forbidden by an active lesson [waive:{disk_waive_id}]. Remove the rejected value or supersede the lesson before stopping. {deny}"
+                    ));
+                    remaining_disk_debts.push((abs_key, rel));
+                }
+            }
+        }
+        g.session(&inp.session).ledger.rejected_disk_debts = remaining_disk_debts;
+    }
     let (edited, saved, gates, last_prompt) = {
         let s = g.session(&inp.session);
         (
@@ -3132,10 +5043,44 @@ fn debts(
             .iter()
             .map(String::as_str)
             .filter(|path| !saved.iter().any(|sv| path_matches_covered(path, sv)))
+            .filter(|path| {
+                let wid = vestige_hook::rules::waivers::short_waiver_id("edit", path);
+                !vestige_hook::rules::waivers::is_waived(&waivers, &[&wid, path])
+            })
             .collect();
         if !unsaved.is_empty() {
+            let wid = vestige_hook::rules::waivers::short_waiver_id("edit", &unsaved.join(","));
+            let repo_root = if inp.cwd.trim().is_empty() {
+                ".".to_string()
+            } else {
+                find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
+            };
+            let files_vec: Vec<String> = unsaved.iter().map(|s| (*s).to_string()).collect();
+            let anchors: Vec<String> = files_vec
+                .iter()
+                .map(|f| {
+                    if f.contains(':') {
+                        f.clone()
+                    } else {
+                        format!("{f}:1")
+                    }
+                })
+                .collect();
+            let content = format!(
+                "Updated {} to record what changed and why.",
+                anchors.join(", ")
+            );
+            let tags = vec!["code-change".to_string()];
+            let link_id = find_real_link_id(storage.as_ref(), &unsaved, None);
+            let ready_json = build_ready_remember_call_json(
+                &repo_root,
+                &files_vec,
+                &content,
+                &tags,
+                link_id.as_deref(),
+            );
             reasons.push(format!(
-                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt. Call remember(action=\"save\", files=[...], content=..., decision_why={{...}}) covering these files before stopping.",
+                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt [waive:{wid}]. Call: remember({ready_json})",
                 unsaved.join(", ")
             ));
         }
@@ -3195,22 +5140,14 @@ pub(super) fn apply_valve(blocks: u32, reasons: &[String]) -> (Option<String>, u
     if reasons.is_empty() {
         return (None, blocks, false);
     }
-    if blocks >= STOP_BLOCK_CAP {
-        return (None, blocks, true);
+    let next = blocks.saturating_add(1);
+    let mut out = format!("Stop block #{next} | Open debts ({}):", reasons.len());
+    for (idx, reason) in reasons.iter().enumerate() {
+        let _ = // SILENT-OK: writing to a String cannot fail
+            std::fmt::Write::write_fmt(&mut out, format_args!("\n{}. {}", idx + 1, reason.trim()));
     }
-    (Some(reasons.join(" ")), blocks + 1, false)
-}
-
-fn overdue_item(inp: &Input, reasons: &[String], blocks: u32) -> Value {
-    let summary = trim_chars(&reasons.join(" "), 500);
-    json!({
-        "node_type": "intention",
-        "tags": ["OVERDUE", "intention"],
-        "content": format!(
-            "OVERDUE intention. Session {} turn ended after {blocks} Stop blocks with unpaid ledger debts: {summary}. This record is not an execution receipt.",
-            trim_chars(&inp.session, 16)
-        ),
-    })
+    out.push_str("\nTake the next step now.");
+    (Some(out), next, false)
 }
 
 fn citation_reasons(
@@ -3701,7 +5638,13 @@ fn is_recall_or_walk(inp: &Input) -> bool {
     matches!(tool_leaf(&inp.tool), "recall" | "causal_walk" | "prove")
 }
 
-fn record_fenced_files(fenced: &mut Vec<String>, inp: &Input) {
+fn record_fenced_files(
+    storage: &Storage,
+    fenced: &mut Vec<String>,
+    inp: &Input,
+    cwd: Option<&Path>,
+) {
+    let active_scope = "user";
     let mut push_path = |raw: &str| {
         let trimmed = raw.trim();
         let stripped = trimmed
@@ -3709,9 +5652,22 @@ fn record_fenced_files(fenced: &mut Vec<String>, inp: &Input) {
             .or_else(|| trimmed.strip_prefix("FILE:"))
             .unwrap_or(trimmed);
         let norm = normalize_repo_path(stripped, &inp.cwd);
-        if !norm.is_empty() && !fenced.iter().any(|f| f == &norm) {
-            fenced.push(norm);
-            cap_vec_tail(fenced, 64);
+        if norm.is_empty() {
+            return;
+        }
+        let sigs = compute_file_fence_sigs(storage, &norm, cwd, active_scope);
+        if sigs.is_empty() {
+            if !fenced.iter().any(|f| f == &norm) {
+                fenced.push(norm);
+                cap_vec_tail(fenced, 256);
+            }
+        } else {
+            for sig in sigs {
+                if !fenced.iter().any(|f| f == &sig) {
+                    fenced.push(sig);
+                    cap_vec_tail(fenced, 256);
+                }
+            }
         }
     };
     if !inp.file.is_empty() {
@@ -3780,6 +5736,133 @@ pub(super) fn isolate_unexpected_efference_diff(
         .collect()
 }
 
+fn strip_verbatim_win_prefix(s: String) -> String {
+    if let Some(rest) = s.strip_prefix("//?/") {
+        rest.to_string()
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        rest.replace('\\', "/")
+    } else {
+        s
+    }
+}
+
+fn has_win_drive_prefix(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.as_bytes().get(1) == Some(&b':')
+}
+
+fn lexical_collapse_slashes(raw: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    let leading_slash = norm.starts_with('/');
+    let has_drive = has_win_drive_prefix(&norm);
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.len() > usize::from(has_drive) && parts.last().copied() != Some("..") {
+                    parts.pop();
+                } else if !leading_slash && !has_drive {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+fn canonicalize_deepest_path(p: &str) -> String {
+    let path = Path::new(p);
+    let mut probe = path;
+    let mut suffix = Vec::new();
+    while !probe.exists() {
+        let (Some(name), Some(parent)) = (probe.file_name(), probe.parent()) else {
+            return p.to_string();
+        };
+        suffix.push(name);
+        probe = parent;
+    }
+    if probe.exists()
+        && let Ok(mut canon) = std::fs::canonicalize(probe)
+    {
+        for comp in suffix.into_iter().rev() {
+            canon.push(comp);
+        }
+        return strip_verbatim_win_prefix(canon.to_string_lossy().replace('\\', "/"));
+    }
+    p.to_string()
+}
+
+fn find_git_root_for(start: &str) -> Option<String> {
+    if start.trim().is_empty() {
+        return None;
+    }
+    let canon = canonicalize_deepest_path(&lexical_collapse_slashes(start));
+    let mut cur = Path::new(&canon);
+    if cur.is_file() {
+        cur = cur.parent()?;
+    }
+    for _ in 0..32 {
+        if cur.join(".git").exists() {
+            return Some(strip_verbatim_win_prefix(
+                cur.to_string_lossy().replace('\\', "/"),
+            ));
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    None
+}
+
+fn strip_dir_prefix_rel(full: &str, base: &str) -> Option<String> {
+    let base_clean = base.trim_end_matches('/');
+    if base_clean.is_empty() {
+        return None;
+    }
+    if full.len() > base_clean.len()
+        && full.as_bytes().get(base_clean.len()) == Some(&b'/')
+        && full
+            .get(..base_clean.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(base_clean))
+    {
+        return Some(
+            full.get(base_clean.len() + 1..)
+                .unwrap_or("")
+                .trim_start_matches("./")
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// True when `remember` can save a lesson for this file: it is inside the git repo being worked in.
+fn is_savable_repo_path(raw: &str, cwd: &str) -> bool {
+    let norm = normalize_repo_path(raw, cwd);
+    let is_abs = |p: &str| p.starts_with('/') || has_win_drive_prefix(p);
+    if norm.is_empty() || is_abs(&norm) {
+        return false;
+    }
+    if cwd.trim().is_empty() {
+        return true;
+    }
+    let Some(root) = find_git_root_for(cwd) else {
+        return false;
+    };
+    let raw_n = raw.trim().replace('\\', "/");
+    !is_abs(&raw_n)
+        || strip_dir_prefix_rel(
+            &canonicalize_deepest_path(&lexical_collapse_slashes(&raw_n)),
+            &root,
+        )
+        .is_some()
+}
+
 fn normalize_repo_path(raw: &str, cwd: &str) -> String {
     let base = raw.trim().split('#').next().unwrap_or("");
     let no_range = match base.rsplit_once(':') {
@@ -3792,26 +5875,84 @@ fn normalize_repo_path(raw: &str, cwd: &str) -> String {
         }
         _ => base,
     };
-    let trimmed = no_range.replace('\\', "/");
-    let stripped = trimmed.strip_prefix("./").unwrap_or(&trimmed);
-    if cwd.is_empty() {
-        return stripped.to_string();
+    let trimmed = no_range.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return String::new();
     }
-    let cwd_norm = cwd.trim().replace('\\', "/");
-    let cwd_prefix = cwd_norm.trim_end_matches('/');
-    if stripped.len() > cwd_prefix.len()
-        && stripped.as_bytes().get(cwd_prefix.len()) == Some(&b'/')
-        && stripped
-            .get(..cwd_prefix.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(cwd_prefix))
+    let is_abs = trimmed.starts_with('/') || has_win_drive_prefix(&trimmed);
+    let combined = if is_abs || cwd.trim().is_empty() {
+        lexical_collapse_slashes(&trimmed)
+    } else {
+        lexical_collapse_slashes(&format!("{}/{}", cwd.trim().replace('\\', "/"), trimmed))
+    };
+    let resolved = if is_abs || !cwd.trim().is_empty() {
+        canonicalize_deepest_path(&combined)
+    } else {
+        combined
+    };
+    if let Some(git_root) = find_git_root_for(&resolved).or_else(|| find_git_root_for(cwd))
+        && let Some(rel) = strip_dir_prefix_rel(&resolved, &git_root)
     {
-        return stripped
-            .get(cwd_prefix.len() + 1..)
-            .unwrap_or("")
-            .trim_start_matches("./")
-            .to_string();
+        return rel;
     }
-    stripped.to_string()
+    if !cwd.trim().is_empty() {
+        let cwd_canon = canonicalize_deepest_path(&lexical_collapse_slashes(cwd.trim()));
+        if let Some(rel) = strip_dir_prefix_rel(&resolved, &cwd_canon) {
+            return rel;
+        }
+    }
+    resolved.trim_start_matches("./").to_string()
+}
+
+fn is_known_safe_readonly_tool(tool: &str) -> bool {
+    let trimmed = tool.trim().to_ascii_lowercase();
+    if trimmed.starts_with("mcp__") {
+        return false;
+    }
+    matches!(
+        trimmed.as_str(),
+        "read"
+            | "read_file"
+            | "read_files"
+            | "read_many_files"
+            | "view"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "cat"
+            | "grep"
+            | "grep_search"
+            | "ripgrep"
+            | "search"
+            | "search_files"
+            | "find_in_files"
+            | "glob"
+            | "find_by_name"
+            | "list_dir"
+            | "list_files"
+            | "list_code_definition_names"
+            | "ls"
+            | "websearch"
+            | "webfetch"
+            | "search_web"
+            | "web_search"
+            | "read_url_content"
+            | "fetch_url"
+            | "google_web_search"
+            | "todowrite"
+            | "todo_write"
+            | "todoread"
+            | "task"
+            | "agent"
+            | "askuserquestion"
+            | "ask_user_question"
+            | "enterplanmode"
+            | "exitplanmode"
+            | "skill"
+            | "update_focus"
+            | "update_steps"
+            | "ask_question"
+    )
 }
 
 fn anti_spiral_pre_tool_check(g: &Global, inp: &Input, current_fail_key: &str) -> Option<String> {
@@ -3820,22 +5961,9 @@ fn anti_spiral_pre_tool_check(g: &Global, inp: &Input, current_fail_key: &str) -
         // Read, Grep, Glob, and file Edit tools are NEVER blocked by Anti-Spiral (`FP-47`).
         return None;
     }
-    if s.ledger.consecutive_same_fail < 3 || s.ledger.spiral_investigated {
-        return None;
-    }
-    if !current_fail_key.is_empty() && s.ledger.last_fail_key != current_fail_key {
-        return None;
-    }
-    let sig = if !s.ledger.spiral_sig.is_empty() {
-        s.ledger.spiral_sig.as_str()
-    } else if !s.ledger.last_fail_key.is_empty() {
-        s.ledger.last_fail_key.as_str()
-    } else {
-        "repeated command failure"
-    };
+    let count = s.ledger.repeated_failure.blocks(current_fail_key)?;
     Some(format!(
-        "Vestige Anti-Spiral [Stage 1]: `{sig}` failed {} consecutive times without intervening file edits. Call `causal_walk` or `recall` before retrying the same command.",
-        s.ledger.consecutive_same_fail
+        "Vestige Anti-Spiral [Stage 1]: `{current_fail_key}` ended in the same failure {count} times, and the edits in between did not change it. Call `causal_walk` or `recall` to look at the recorded cause before running it again."
     ))
 }
 
@@ -3864,6 +5992,8 @@ pub(super) fn is_edit_tool(tool: &str) -> bool {
             | "str_replace_editor"
             | "apply_patch"
             | "apply_diff"
+            | "fs_write"
+            | "fswrite"
     )
 }
 
@@ -4107,6 +6237,7 @@ fn commit_exists(cwd: &str, sha: &str) -> bool {
         && std::process::Command::new("git")
             .args(["-C", cwd, "rev-parse", "--verify", "--quiet"])
             .arg(format!("{sha}^{{commit}}"))
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()

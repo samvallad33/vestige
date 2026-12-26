@@ -531,6 +531,10 @@ pub struct ContextRotReport {
     pub total_dead_references: usize,
     pub total_concealed_unicode: usize,
     pub findings: Vec<ContextRotFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_stop_hook_block_cap: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stop_cap_warnings: Vec<String>,
 }
 
 fn extract_backticked_repo_paths(text: &str) -> Vec<String> {
@@ -601,12 +605,50 @@ pub fn run_context_rot_doctor(repo: &Path) -> ContextRotReport {
             line_count,
         });
     }
+    let claude_stop_hook_block_cap = detect_claude_stop_hook_block_cap();
+    let mut stop_cap_warnings = Vec::new();
+    if claude_stop_hook_block_cap.as_deref() != Some("0") {
+        stop_cap_warnings.push(
+            "WARNING: CLAUDE_CODE_STOP_HOOK_BLOCK_CAP is not set to \"0\" in ~/.claude/settings.json env or process environment; Claude Code ends turns after 8 Stop blocks. Run `vestige init --runtime claude-code` or set CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=0."
+                .to_string(),
+        );
+    }
     ContextRotReport {
         files_scanned: targets.len(),
         total_dead_references: total_dead,
         total_concealed_unicode: total_unicode,
         findings,
+        claude_stop_hook_block_cap,
+        stop_cap_warnings,
     }
+}
+
+fn resolve_doctor_home_dir() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    if let Some(u) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(u));
+    }
+    directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+}
+
+fn detect_claude_stop_hook_block_cap() -> Option<String> {
+    if let Ok(val) = std::env::var("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let home = resolve_doctor_home_dir()?;
+    let settings_path = home.join(".claude").join("settings.json");
+    let raw = fs::read_to_string(settings_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.pointer("/env/CLAUDE_CODE_STOP_HOOK_BLOCK_CAP")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 #[derive(Debug, Clone, Serialize)]

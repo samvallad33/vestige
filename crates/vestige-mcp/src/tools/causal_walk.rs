@@ -29,7 +29,7 @@ const DEFAULT_SCAN_LIMIT: i32 = 25;
 const NOT_FOLLOWED_LISTED: usize = 10;
 const NOT_FOLLOWED_REASON: &str = "a touched edge records that two memories name the same exact thing, which does not carry over a second step, so a path follows at most one touched edge; these edges lead on from memories already reached over one";
 const RANK_ORDER: &str = "depth, then distinct exact identities shared with the start (more first), then rarer identities first (fewer carriers in the scope), then id; hub tags are not counted";
-const STRUCTURAL_RANK_ORDER: &str = "structural: reverted after the failure, then blame of the reported line, then the failing hunk, then depth, then edge kind (corrects, then touched, then derived_from), then the time gap to the failure, then id";
+const STRUCTURAL_RANK_ORDER: &str = "structural: reverted after the failure, then blame of the reported line, then the failing hunk, then the lessons saved on the file (newest first), then depth, then edge kind (corrects, then touched, then derived_from), then the time gap to the failure, then id";
 const HOOK_INJECTED_WALK_KEYS: &[&str] = &[
     "scan_limit",
     "scanLimit",
@@ -451,8 +451,13 @@ pub(crate) fn recorded_backward_walk(
         if norm.is_empty() || (!norm.contains('/') && !norm.contains('.')) {
             continue;
         }
-        let ids = storage.resolve_handle(&format!("file:{norm}")).ids;
-        if let Some(id) = newest_original_node_id(storage.as_ref(), &ids, Some(scope)) {
+        let handle = format!("file:{norm}");
+        let ids = storage.resolve_handle(&handle).ids;
+        let newest = super::lessons::newest_on_file(storage.as_ref(), scope, &handle)?
+            .into_iter()
+            .next()
+            .or_else(|| newest_original_node_id(storage.as_ref(), &ids, Some(scope)));
+        if let Some(id) = newest {
             if !starts.contains(&id) {
                 starts.push(id.clone());
             }
@@ -503,7 +508,12 @@ pub(crate) fn recorded_backward_walk(
     let mut truncated = false;
     let mut held: BTreeSet<HeldEdge> = BTreeSet::new();
     for start in starts.iter().chain(git.anchors.iter()) {
-        let walked = walk_from(storage.as_ref(), scope, start, node_cap)?;
+        let lessons = if start.starts_with("file:") {
+            super::lessons::newest_on_file(storage.as_ref(), scope, start)?
+        } else {
+            Vec::new()
+        };
+        let walked = walk_from(storage.as_ref(), scope, start, &lessons, node_cap)?;
         truncated |= walked.truncated;
         held.extend(walked.held);
         walks.push((start.clone(), walked.reached));
@@ -591,6 +601,7 @@ fn walk_from(
     storage: &Storage,
     scope: &str,
     start_id: &str,
+    lessons: &[String],
     node_cap: usize,
 ) -> Result<Walked, String> {
     let mut reached = vec![Reached {
@@ -605,6 +616,30 @@ fn walk_from(
     let mut queue = VecDeque::from([(start_id.to_string(), 0u32, Vec::new(), false)]);
     let mut held: BTreeSet<HeldEdge> = BTreeSet::new();
     let mut truncated = false;
+    // A lesson names its file in a tag, not in an edge. It counts as the path's one touched step.
+    for lesson in lessons {
+        if reached.len() >= node_cap {
+            truncated = true;
+            break;
+        }
+        if !listed.insert(lesson.clone()) {
+            continue;
+        }
+        let path = vec![Hop {
+            source_id: lesson.clone(),
+            target_id: start_id.to_string(),
+            link_type: CO_TOUCH.to_string(),
+        }];
+        expanded.insert((lesson.clone(), true));
+        queue.push_back((lesson.clone(), 1, path.clone(), true));
+        reached.push(Reached {
+            id: lesson.clone(),
+            depth: 1,
+            path,
+            start: start_id.to_string(),
+            from: Vec::new(),
+        });
+    }
 
     while let Some((current, depth, path, used_touch)) = queue.pop_front() {
         if depth >= MAX_DEPTH {
@@ -691,7 +726,7 @@ pub(crate) fn salience_candidate_ids(
     trigger_id: &str,
     node_cap: usize,
 ) -> Result<Vec<String>, String> {
-    Ok(walk_from(storage, scope, trigger_id, node_cap)?
+    Ok(walk_from(storage, scope, trigger_id, &[], node_cap)?
         .reached
         .into_iter()
         .filter(|node| node.depth > 0)
@@ -1401,7 +1436,7 @@ fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) -> Value {
         "upstreamSkipped": walk.upstream_note,
         "ancestrySkipped": walk.ancestry_note,
         "range": walk.range,
-        "note": "Backward BFS over recorded causal edges only, from every start node and from file or package anchors a stack_frame or failing_test resolved. From a memory to what it is derived_from, along corrects (a git revert to the commit it names, or a lesson to the failure), and to the records that are evidence_of it, that it closed, or that touched it. A path follows lineage freely and at most one touched edge; not_followed counts the rest. When a frame, package anchor, or failure revision resolved, rank is structural (reverted after the failure, blame of the line, hunk, hop, edge kind). Otherwise rank is depth, then exact identities shared with the start. A node_id on any start point names the recorded symptom.",
+        "note": "Backward BFS over recorded causal edges only, plus the newest lessons saved on a start file, from every start node and from file or package anchors a stack_frame or failing_test resolved. From a memory to what it is derived_from, along corrects (a git revert to the commit it names, or a lesson to the failure), and to the records that are evidence_of it, that it closed, or that touched it. A path follows lineage freely and at most one touched edge; not_followed counts the rest. When a frame, package anchor, or failure revision resolved, rank is structural (reverted after the failure, blame of the line, hunk, hop, edge kind). Otherwise rank is depth, then exact identities shared with the start. A node_id on any start point names the recorded symptom.",
     })
 }
 
@@ -2007,12 +2042,26 @@ fn git_rank(
     storage: &Arc<Storage>,
     cause: &Reached,
     git: &GitQuery,
-) -> (u8, u8, u8, u32, u8, i64, String) {
+) -> (u8, u8, u8, i64, u32, u8, i64, String) {
     let node = storage.get_node(&cause.id).ok().flatten();
     let sha = node.as_ref().and_then(commit_sha);
     let reverted = u8::from(!reverted_after(storage, &cause.id, git.failure_time));
     let blame = u8::from(!sha.as_ref().is_some_and(|s| git.blame_shas.contains(s)));
     let hunk = u8::from(!touched_line(storage, &cause.id, &git.files, git.line));
+    // Newest first. Every other cause sorts after the lessons.
+    let lesson = match node.as_ref() {
+        Some(n)
+            if cause.depth == 1
+                && cause
+                    .path
+                    .last()
+                    .is_some_and(|hop| hop.target_id.starts_with("file:"))
+                && super::lessons::is_lesson(n) =>
+        {
+            n.created_at.timestamp_millis().saturating_neg()
+        }
+        _ => i64::MAX,
+    };
     let gap = match (git.failure_time, node.as_ref().and_then(|n| n.valid_from)) {
         (Some(failure), Some(commit)) if commit <= failure => {
             (failure - commit).num_milliseconds().max(0)
@@ -2023,6 +2072,7 @@ fn git_rank(
         reverted,
         blame,
         hunk,
+        lesson,
         cause.depth,
         edge_rank(&cause.path),
         gap,

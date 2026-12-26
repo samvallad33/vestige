@@ -235,8 +235,52 @@ pub(super) async fn on_event(
     };
     let failed = event == "PostToolUseFailure";
     let (exit, error) = if failed {
-        (exit_code_in(&inp.error_raw), Some(inp.error_raw.as_str()))
+        let code = inp
+            .tool_response
+            .get("exit_code")
+            .or_else(|| inp.tool_response.get("exitCode"))
+            .and_then(Value::as_i64)
+            .or_else(|| exit_code_in(&inp.error_raw));
+        (code, Some(inp.error_raw.as_str()))
     } else {
+        let has_error_flag = inp.tool_response.get("isError") == Some(&Value::Bool(true))
+            || inp.tool_response.get("is_error") == Some(&Value::Bool(true))
+            || !inp.error.trim().is_empty()
+            || !inp.error_raw.trim().is_empty();
+        if has_error_flag {
+            return out;
+        }
+        if inp.tool_response.is_null() {
+            // Direct internal PostToolUse without a tool_response object (e.g. legacy stdio hook
+            // fixtures): require a matching PreToolUse, no failure markers, and verifiable pass output.
+            if pending.is_none()
+                || exit_code_in(&inp.stdout).is_some_and(|c| c != 0)
+                || exit_code_in(&inp.stderr).is_some_and(|c| c != 0)
+            {
+                return out;
+            }
+            let stdout_trimmed = inp.stdout.trim();
+            let has_failure_marker = stdout_trimmed.contains("FAILED")
+                || stdout_trimmed.contains("failures:")
+                || inp.stderr.contains("FAILED")
+                || inp.stderr.contains("error:");
+            let verified_pass_output =
+                count_tests(&cfg, &command, &root, pending.as_ref(), &inp.stdout)
+                    .is_some_and(|t| !t.ran_none())
+                    || stdout_trimmed.contains("test result: ok.");
+            if stdout_trimmed.is_empty() || has_failure_marker || !verified_pass_output {
+                return out;
+            }
+        } else {
+            let explicit_exit = inp
+                .tool_response
+                .get("exit_code")
+                .or_else(|| inp.tool_response.get("exitCode"))
+                .and_then(Value::as_i64);
+            if explicit_exit != Some(0) {
+                return out;
+            }
+        }
         (Some(0), None)
     };
     let (output_sha256, output_bytes) = output_digest(&inp.stdout, &inp.stderr, error);

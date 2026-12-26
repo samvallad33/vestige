@@ -6,7 +6,9 @@
     reason = "native hook binary emits protocol JSON on stdout and block diagnostics on stderr"
 )]
 
-use std::collections::HashMap;
+mod detached;
+
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -30,7 +32,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TAIL_READ_BYTES: u64 = 8_192;
 const GENESIS_PREV: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const RECEIPT_LOCK_ATTEMPTS: u32 = 400;
-const MAX_STOP_RULE_BLOCKS: u32 = 2;
 
 /// `Q16.16` Shannon entropy floor for `hf_` tokens (`3.8 * 65536 = 249_037`).
 const HF_MIN_ENTROPY_Q16: u64 = 249_037;
@@ -45,15 +46,9 @@ enum HookMode {
 
 impl HookMode {
     fn from_env() -> Self {
-        match env_non_empty("VESTIGE_MODE")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "shadow" => Self::Shadow,
-            _ => Self::Enforce,
-        }
+        // Security invariant (Item E): never allow ambient `VESTIGE_MODE=shadow` env var
+        // to silently disable enforcement. Explicit CLI `--mode shadow` remains supported.
+        Self::Enforce
     }
 
     fn parse_str(raw: &str) -> Option<Self> {
@@ -124,6 +119,33 @@ struct EvalReq {
 }
 
 impl EvalReq {
+    fn has_unreadable_command(&self) -> bool {
+        if self
+            .tool_input
+            .get("__vestige_unreadable_input__")
+            .is_some()
+        {
+            return true;
+        }
+        if self.command.is_some() {
+            return false;
+        }
+        [
+            "command",
+            "command_line",
+            "CommandLine",
+            "Input",
+            "input",
+            "cmd",
+        ]
+        .iter()
+        .any(|k| {
+            self.tool_input
+                .get(*k)
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+        })
+    }
+
     fn all_paths(&self) -> Vec<&str> {
         let mut out = Vec::new();
         for p in self
@@ -201,15 +223,31 @@ struct PreparedHeredocs {
     stripped_shell: String,
     unquoted: Vec<String>,
     all: Vec<String>,
+    unterminated: bool,
 }
 
 fn parse_heredoc_delimiters_in_line(line: &str) -> Vec<(String, bool, bool)> {
     let chars: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
-    let (mut sq, mut dq, mut i) = (false, false, 0usize);
+    let (mut sq, mut dq, mut arith_depth, mut param_depth, mut legacy_arith, mut i) =
+        (false, false, 0usize, 0usize, 0usize, 0usize);
     while let Some(&c) = chars.get(i) {
         if c == '\\' && !sq {
             i += 2;
+            continue;
+        }
+        if !sq && !dq && c == '$' && chars.get(i + 1) == Some(&'\'') {
+            i += 2;
+            while let Some(&ac) = chars.get(i) {
+                if ac == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if ac == '\'' {
+                    break;
+                }
+            }
             continue;
         }
         if c == '\'' && !dq {
@@ -222,11 +260,48 @@ fn parse_heredoc_delimiters_in_line(line: &str) -> Vec<(String, bool, bool)> {
             i += 1;
             continue;
         }
+        if !sq && c == '$' && chars.get(i + 1) == Some(&'{') {
+            param_depth = param_depth.saturating_add(1);
+            i += 2;
+            continue;
+        }
+        if !sq && param_depth > 0 && c == '}' {
+            param_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if !sq && c == '$' && chars.get(i + 1) == Some(&'[') {
+            legacy_arith = legacy_arith.saturating_add(1);
+            i += 2;
+            continue;
+        }
+        if !sq && legacy_arith > 0 && c == ']' {
+            legacy_arith -= 1;
+            i += 1;
+            continue;
+        }
+        if !sq && !dq && c == '(' && chars.get(i + 1) == Some(&'(') {
+            arith_depth = arith_depth.saturating_add(1);
+            i += 2;
+            continue;
+        }
+        if !sq && !dq && arith_depth > 0 && c == ')' && chars.get(i + 1) == Some(&')') {
+            arith_depth -= 1;
+            i += 2;
+            continue;
+        }
         if !sq && !dq && c == '#' && (i == 0 || chars.get(i - 1).is_some_and(|p| p.is_whitespace()))
         {
             break;
         }
-        if !sq && !dq && c == '<' && chars.get(i + 1) == Some(&'<') {
+        if !sq
+            && !dq
+            && arith_depth == 0
+            && param_depth == 0
+            && legacy_arith == 0
+            && c == '<'
+            && chars.get(i + 1) == Some(&'<')
+        {
             if chars.get(i + 2) == Some(&'<') {
                 // Here-string `<<<`, not a multiline heredoc.
                 i += 3;
@@ -257,6 +332,13 @@ fn parse_heredoc_delimiters_in_line(line: &str) -> Vec<(String, bool, bool)> {
                         quoted_delim = true;
                         delim.push(nx);
                         j += 2;
+                        continue;
+                    }
+                    if dc == '$' && chars.get(j + 1) == Some(&'\'') {
+                        quoted_delim = true;
+                        let (decoded, next_j) = decode_ansi_c_escape(&chars, j + 2);
+                        delim.push_str(&decoded);
+                        j = next_j;
                         continue;
                     }
                     if dc == '\'' {
@@ -335,6 +417,7 @@ fn consume_heredocs(cmd: &str) -> PreparedHeredocs {
         shell_lines.push(line);
     }
 
+    let unterminated = !pending.is_empty();
     for (_, _, quoted, acc) in pending {
         if !quoted && !acc.is_empty() {
             unquoted_bodies.push(acc.clone());
@@ -348,12 +431,14 @@ fn consume_heredocs(cmd: &str) -> PreparedHeredocs {
         stripped_shell: shell_lines.join("\n"),
         unquoted: unquoted_bodies,
         all: all_bodies,
+        unterminated,
     }
 }
 
 fn decode_ansi_c_escape(chars: &[char], start_after_open_quote: usize) -> (String, usize) {
     let mut bytes_acc = Vec::new();
     let mut out = String::new();
+    let mut truncated = false;
     let flush_bytes = |bytes_acc: &mut Vec<u8>, out: &mut String| {
         if !bytes_acc.is_empty() {
             out.push_str(&String::from_utf8_lossy(bytes_acc));
@@ -367,35 +452,52 @@ fn decode_ansi_c_escape(chars: &[char], start_after_open_quote: usize) -> (Strin
             return (out, i + 1);
         }
         if ch != '\\' {
-            flush_bytes(&mut bytes_acc, &mut out);
-            out.push(ch);
+            if !truncated {
+                if ch == '\0' {
+                    flush_bytes(&mut bytes_acc, &mut out);
+                    truncated = true;
+                } else {
+                    flush_bytes(&mut bytes_acc, &mut out);
+                    out.push(ch);
+                }
+            }
             i += 1;
             continue;
         }
         let Some(&esc) = chars.get(i + 1) else {
-            flush_bytes(&mut bytes_acc, &mut out);
-            out.push('\\');
+            if !truncated {
+                flush_bytes(&mut bytes_acc, &mut out);
+                out.push('\\');
+            }
             return (out, i + 1);
         };
         match esc {
             'n' => {
-                flush_bytes(&mut bytes_acc, &mut out);
-                out.push('\n');
+                if !truncated {
+                    flush_bytes(&mut bytes_acc, &mut out);
+                    out.push('\n');
+                }
                 i += 2;
             }
             'r' => {
-                flush_bytes(&mut bytes_acc, &mut out);
-                out.push('\r');
+                if !truncated {
+                    flush_bytes(&mut bytes_acc, &mut out);
+                    out.push('\r');
+                }
                 i += 2;
             }
             't' => {
-                flush_bytes(&mut bytes_acc, &mut out);
-                out.push('\t');
+                if !truncated {
+                    flush_bytes(&mut bytes_acc, &mut out);
+                    out.push('\t');
+                }
                 i += 2;
             }
             '\\' | '\'' | '"' => {
-                flush_bytes(&mut bytes_acc, &mut out);
-                out.push(esc);
+                if !truncated {
+                    flush_bytes(&mut bytes_acc, &mut out);
+                    out.push(esc);
+                }
                 i += 2;
             }
             'x' => {
@@ -411,11 +513,20 @@ fn decode_ansi_c_escape(chars: &[char], start_after_open_quote: usize) -> (Strin
                 if !hex.is_empty()
                     && let Ok(b) = u8::from_str_radix(&hex, 16)
                 {
-                    bytes_acc.push(b);
+                    if !truncated {
+                        if b == 0 {
+                            flush_bytes(&mut bytes_acc, &mut out);
+                            truncated = true;
+                        } else {
+                            bytes_acc.push(b);
+                        }
+                    }
                     i = k;
                 } else {
-                    flush_bytes(&mut bytes_acc, &mut out);
-                    out.push_str("\\x");
+                    if !truncated {
+                        flush_bytes(&mut bytes_acc, &mut out);
+                        out.push_str("\\x");
+                    }
                     i += 2;
                 }
             }
@@ -429,13 +540,23 @@ fn decode_ansi_c_escape(chars: &[char], start_after_open_quote: usize) -> (Strin
                     oct.push(oc);
                     k += 1;
                 }
-                if let Ok(val) = u16::from_str_radix(&oct, 8) {
-                    bytes_acc.push(u8::try_from(val & 0xFF).unwrap_or(0));
+                if let Ok(val) = u16::from_str_radix(&oct, 8)
+                    && !truncated
+                {
+                    let b = u8::try_from(val & 0xFF).unwrap_or(0);
+                    if b == 0 {
+                        flush_bytes(&mut bytes_acc, &mut out);
+                        truncated = true;
+                    } else {
+                        bytes_acc.push(b);
+                    }
                 }
                 i = k;
             }
             'u' | 'U' => {
-                flush_bytes(&mut bytes_acc, &mut out);
+                if !truncated {
+                    flush_bytes(&mut bytes_acc, &mut out);
+                }
                 let max_d = if esc == 'u' { 4 } else { 8 };
                 let mut hex = String::new();
                 let mut k = i + 2;
@@ -450,18 +571,28 @@ fn decode_ansi_c_escape(chars: &[char], start_after_open_quote: usize) -> (Strin
                     && let Ok(cp) = u32::from_str_radix(&hex, 16)
                     && let Some(c) = char::from_u32(cp)
                 {
-                    out.push(c);
+                    if !truncated {
+                        if cp == 0 {
+                            truncated = true;
+                        } else {
+                            out.push(c);
+                        }
+                    }
                     i = k;
                 } else {
-                    out.push('\\');
-                    out.push(esc);
+                    if !truncated {
+                        out.push('\\');
+                        out.push(esc);
+                    }
                     i += 2;
                 }
             }
             other => {
-                flush_bytes(&mut bytes_acc, &mut out);
-                out.push('\\');
-                out.push(other);
+                if !truncated {
+                    flush_bytes(&mut bytes_acc, &mut out);
+                    out.push('\\');
+                    out.push(other);
+                }
                 i += 2;
             }
         }
@@ -477,8 +608,8 @@ fn scan_balanced_group(
     close_ch: char,
     require_closed: bool,
 ) -> Option<(String, usize)> {
-    let (mut j, mut depth, mut sq, mut dq, mut inner) =
-        (start, 1usize, false, false, String::new());
+    let (mut j, mut depth, mut sq, mut dq, mut inner, mut case_depth) =
+        (start, 1usize, false, false, String::new(), 0usize);
     while let Some(&ch) = chars.get(j) {
         if ch == '\\'
             && !sq
@@ -494,9 +625,30 @@ fn scan_balanced_group(
         } else if ch == '"' && !sq {
             dq = !dq;
         } else if !sq && !dq {
+            if open_ch == '(' && (ch.is_ascii_alphabetic() || ch == '_') {
+                let is_word_start = j == start
+                    || chars
+                        .get(j - 1)
+                        .is_some_and(|p| p.is_whitespace() || matches!(*p, ';' | '&' | '|' | '('));
+                if is_word_start {
+                    let mut end = j;
+                    while chars
+                        .get(end)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        end += 1;
+                    }
+                    let word: String = chars.get(j..end).unwrap_or_default().iter().collect(); // SILENT-OK: the range is always inside the text
+                    if word == "case" {
+                        case_depth = case_depth.saturating_add(1);
+                    } else if word == "esac" && case_depth > 0 {
+                        case_depth -= 1;
+                    }
+                }
+            }
             if ch == open_ch {
                 depth += 1;
-            } else if ch == close_ch {
+            } else if ch == close_ch && !(open_ch == '(' && case_depth > 0 && depth == 1) {
                 depth -= 1;
                 if depth == 0 {
                     break;
@@ -625,10 +777,22 @@ fn extract_embedded_shell_fragments(seg: &str, command_subs_only: bool) -> Vec<S
             }
             continue;
         }
+        let is_dollar_double_sub = !in_single
+            && c == '$'
+            && chars.get(i + 1) == Some(&'(')
+            && chars.get(i + 2) == Some(&'(')
+            && scan_balanced_group(&chars, i + 2, '(', ')', true).is_some_and(|(sub, next_idx)| {
+                chars.get(next_idx) != Some(&')')
+                    || sub.contains(';')
+                    || sub.contains('|')
+                    || sub.contains('&')
+                    || sub.contains("rm ")
+                    || sub.contains("$(")
+            });
         let is_dollar_sub = !in_single
             && c == '$'
             && chars.get(i + 1) == Some(&'(')
-            && chars.get(i + 2) != Some(&'(');
+            && (chars.get(i + 2) != Some(&'(') || is_dollar_double_sub);
         let is_proc_sub = !command_subs_only
             && !in_single
             && !in_double
@@ -721,6 +885,7 @@ fn strip_shell_wrappers(toks: &[String]) -> &[String] {
                         | ("sudo", "-u" | "-g" | "-C")
                         | ("env", "-u" | "-C" | "--chdir" | "--unset")
                         | ("stdbuf", "-i" | "-o" | "-e")
+                        | ("exec", "-a")
                 );
                 idx += if takes_val { 2 } else { 1 };
             }
@@ -846,7 +1011,7 @@ fn split_top_level_segments_inner(
 ) -> (Vec<(String, Option<SepOp>)>, bool) {
     let (mut out, mut cur) = (Vec::new(), String::new());
     let (mut in_single, mut in_double) = (false, false);
-    let (mut paren_depth, mut brace_depth) = (0usize, 0usize);
+    let (mut paren_depth, mut brace_depth, mut case_depth) = (0usize, 0usize, 0usize);
     let mut saw_escaped_dquote = false;
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
@@ -902,17 +1067,54 @@ fn split_top_level_segments_inner(
         } else if c == '"' && !in_single {
             in_double = !in_double;
         } else if !in_single && !in_double {
+            if c.is_ascii_alphabetic() || c == '_' {
+                let is_word_start = i == 0
+                    || chars
+                        .get(i - 1)
+                        .is_some_and(|p| p.is_whitespace() || matches!(*p, ';' | '&' | '|' | '('));
+                if is_word_start {
+                    let mut end = i;
+                    while chars
+                        .get(end)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        end += 1;
+                    }
+                    let word: String = chars.get(i..end).unwrap_or_default().iter().collect(); // SILENT-OK: the range is always inside the text
+                    if word == "case" {
+                        case_depth = case_depth.saturating_add(1);
+                    } else if word == "esac" && case_depth > 0 {
+                        case_depth -= 1;
+                    }
+                }
+            }
             match c {
                 '(' => paren_depth += 1,
+                ')' if case_depth > 0 && paren_depth == 0 && brace_depth == 0 => {
+                    flush_cur(&mut out, &mut cur, Some(SepOp::Semi));
+                    i += 1;
+                    continue;
+                }
+                ')' if case_depth > 0 && paren_depth == 1 => {
+                    cur.push(c);
+                    i += 1;
+                    continue;
+                }
                 ')' if paren_depth > 0 => paren_depth -= 1,
                 '{' if is_command_head_position(&chars, i) || brace_depth > 0 => brace_depth += 1,
                 '}' if brace_depth > 0 => brace_depth -= 1,
                 _ if paren_depth == 0 && brace_depth == 0 => {
                     let next = chars.get(i + 1).copied();
-                    // Keep `2>&1`, `>&2`, `<&0`, `&>file`, `&>>file` redirections intact!
+                    // Keep `2>&1`, `>&2`, `<&0`, `>|`, `&>file`, `&>>file` redirections intact!
                     if (c == '>' || c == '<') && next == Some('&') {
                         cur.push(c);
                         cur.push('&');
+                        i += 2;
+                        continue;
+                    }
+                    if c == '>' && next == Some('|') {
+                        cur.push('>');
+                        cur.push('|');
                         i += 2;
                         continue;
                     }
@@ -1024,12 +1226,41 @@ fn split_shell_segments_with_ops_depth(cmd: &str, depth: u8) -> Vec<(String, Opt
         }
         if let Some(tok0) = toks.first() {
             let bin = base_exe_name(tok0);
+            if bin == "git" && toks.len() >= 3 {
+                let is_difftool = toks.iter().skip(1).any(|t| {
+                    t.eq_ignore_ascii_case("difftool") || t.eq_ignore_ascii_case("mergetool")
+                });
+                if is_difftool {
+                    for idx in 1..toks.len() {
+                        let Some(tok_i) = toks.get(idx) else {
+                            break;
+                        };
+                        let low = tok_i.to_ascii_lowercase();
+                        let ext_cmd = if matches!(low.as_str(), "-x" | "--extcmd") {
+                            toks.get(idx + 1).map(String::as_str)
+                        } else if let Some(rest) = tok_i.strip_prefix("--extcmd=") {
+                            Some(rest)
+                        } else {
+                            tok_i.strip_prefix("-x").filter(|r| !r.is_empty())
+                        };
+                        if let Some(cmd_inner) = ext_cmd.filter(|s| !s.trim().is_empty()) {
+                            for sub in split_shell_segments_with_ops_depth(cmd_inner, depth + 1) {
+                                push_sub(&mut expanded, &mut limit_exceeded, sub);
+                            }
+                        }
+                    }
+                }
+            }
+            let is_shell_var = matches!(
+                tok0.trim().to_ascii_lowercase().as_str(),
+                "$shell" | "${shell}" | "$comspec" | "${comspec}" | "$0"
+            );
             if bin == "eval" && toks.len() >= 2 {
                 let inner = toks.get(1..).unwrap_or(&[]).join(" ");
                 for sub in split_shell_segments_with_ops_depth(&inner, depth + 1) {
                     push_sub(&mut expanded, &mut limit_exceeded, sub);
                 }
-            } else if toks.len() >= 2 && is_shell_bin(&bin) {
+            } else if toks.len() >= 2 && (is_shell_bin(&bin) || is_shell_var) {
                 for idx in 1..toks.len() {
                     let Some(tok_i) = toks.get(idx) else {
                         break;
@@ -1043,6 +1274,11 @@ fn split_shell_segments_with_ops_depth(cmd: &str, depth: u8) -> Vec<(String, Opt
                         let payload = attached_val
                             .unwrap_or_else(|| toks.get(idx + 1).map_or("", String::as_str));
                         if payload.starts_with('$') {
+                            push_sub(
+                                &mut expanded,
+                                &mut limit_exceeded,
+                                ("__vestige_unparseable_encoded_command__".into(), None),
+                            );
                             break;
                         }
                         if let Some(decoded) = decode_ps_encoded_command(payload) {
@@ -1061,10 +1297,12 @@ fn split_shell_segments_with_ops_depth(cmd: &str, depth: u8) -> Vec<(String, Opt
                     if idx + 1 < toks.len()
                         && matches!(
                             flag.as_str(),
-                            "-c" | "/c" | "/k" | "/r" | "-command" | "-lc" | "-ic" | "-xc"
+                            "-c" | "/c" | "/k" | "/r" | "-command" | "-lc" | "-ic" | "-xc" | "-ec"
                         )
                     {
-                        let inner = if matches!(bin.as_str(), "sh" | "bash" | "zsh" | "dash") {
+                        let inner = if is_shell_var
+                            || matches!(bin.as_str(), "sh" | "bash" | "zsh" | "dash")
+                        {
                             toks.get(idx + 1).cloned().unwrap_or_default()
                         } else {
                             toks.get(idx + 1..).unwrap_or(&[]).join(" ")
@@ -1074,6 +1312,70 @@ fn split_shell_segments_with_ops_depth(cmd: &str, depth: u8) -> Vec<(String, Opt
                         }
                         break;
                     }
+                }
+            }
+            if bin == "xargs" && toks.len() >= 2 {
+                let target = extract_xargs_target(toks.get(1..).unwrap_or(&[]));
+                if !target.is_empty() {
+                    let inner = target.join(" ");
+                    for sub in split_shell_segments_with_ops_depth(&inner, depth + 1) {
+                        push_sub(&mut expanded, &mut limit_exceeded, sub);
+                    }
+                }
+            }
+            if bin == "find" && toks.len() >= 3 {
+                let mut f_idx = 1usize;
+                while let Some(tok_i) = toks.get(f_idx) {
+                    if matches!(tok_i.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                        let mut exec_toks: Vec<&str> = Vec::new();
+                        let mut e_idx = f_idx + 1;
+                        while let Some(et) = toks.get(e_idx) {
+                            if matches!(et.as_str(), ";" | "\\;" | "+") {
+                                break;
+                            }
+                            exec_toks.push(et.as_str());
+                            e_idx += 1;
+                        }
+                        if let Some(first_exec) = exec_toks.first() {
+                            let e_bin = base_exe_name(first_exec);
+                            let mut unwrapped_script = false;
+                            if is_shell_bin(&e_bin) {
+                                for (s_idx, tok) in exec_toks.iter().enumerate().skip(1) {
+                                    let fl = tok.to_ascii_lowercase();
+                                    if let Some(script) = exec_toks.get(s_idx + 1)
+                                        && matches!(
+                                            fl.as_str(),
+                                            "-c" | "/c"
+                                                | "/k"
+                                                | "/r"
+                                                | "-command"
+                                                | "-lc"
+                                                | "-ic"
+                                                | "-xc"
+                                                | "-ec"
+                                        )
+                                    {
+                                        for sub in
+                                            split_shell_segments_with_ops_depth(script, depth + 1)
+                                        {
+                                            push_sub(&mut expanded, &mut limit_exceeded, sub);
+                                        }
+                                        unwrapped_script = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !unwrapped_script {
+                                let inner = exec_toks.join(" ");
+                                for sub in split_shell_segments_with_ops_depth(&inner, depth + 1) {
+                                    push_sub(&mut expanded, &mut limit_exceeded, sub);
+                                }
+                            }
+                        }
+                        f_idx = e_idx + 1;
+                        continue;
+                    }
+                    f_idx += 1;
                 }
             }
         }
@@ -1091,15 +1393,36 @@ fn has_drive_prefix(s: &str) -> bool {
     s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.as_bytes().get(1) == Some(&b':')
 }
 
+fn is_powershell_tool(tool: &str) -> bool {
+    matches!(
+        strip_mcp_prefix(tool).to_ascii_lowercase().as_str(),
+        "powershell" | "pwsh"
+    )
+}
+
 fn tokenize_shell_segment(seg: &str) -> Vec<String> {
+    tokenize_shell_segment_for_dialect(seg, false)
+}
+
+fn tokenize_shell_segment_for_dialect(seg: &str, is_ps: bool) -> Vec<String> {
     let (mut toks, mut cur) = (Vec::new(), String::new());
     let (mut in_single, mut in_double) = (false, false);
     let chars: Vec<char> = seg.chars().collect();
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
-        let win_path = !in_double
+        if is_ps
+            && c == '`'
             && !in_single
-            && (has_drive_prefix(&cur) || (cur.is_empty() && chars.get(i + 1) == Some(&'\\')));
+            && let Some(&next_ch) = chars.get(i + 1)
+        {
+            cur.push(next_ch);
+            i += 2;
+            continue;
+        }
+        let win_path = is_ps
+            || (!in_double
+                && !in_single
+                && (has_drive_prefix(&cur) || (cur.is_empty() && chars.get(i + 1) == Some(&'\\'))));
         if c == '\\'
             && !in_single
             && !win_path
@@ -1115,6 +1438,26 @@ fn tokenize_shell_segment(seg: &str) -> Vec<String> {
             cur.push_str(&decoded);
             i = next_i;
             continue;
+        }
+        if !in_single && !in_double && c == '$' {
+            let ifs_len = if chars.get(i + 1..i + 6) == Some(&['{', 'I', 'F', 'S', '}']) {
+                Some(6)
+            } else if chars.get(i + 1..i + 4) == Some(&['I', 'F', 'S'])
+                && chars
+                    .get(i + 4)
+                    .is_none_or(|nx| !(nx.is_ascii_alphanumeric() || *nx == '_'))
+            {
+                Some(4)
+            } else {
+                None
+            };
+            if let Some(skip) = ifs_len {
+                if !cur.is_empty() {
+                    toks.push(std::mem::take(&mut cur));
+                }
+                i += skip;
+                continue;
+            }
         }
         if c == '\'' && !in_double {
             in_single = !in_single;
@@ -1136,10 +1479,14 @@ fn tokenize_shell_segment(seg: &str) -> Vec<String> {
 }
 
 fn parse_shell_commands(stripped: &str) -> Vec<ParsedSeg> {
+    parse_shell_commands_for_dialect(stripped, false)
+}
+
+fn parse_shell_commands_for_dialect(stripped: &str, is_ps: bool) -> Vec<ParsedSeg> {
     split_shell_segments_with_ops_depth(stripped, 0)
         .into_iter()
         .map(|(raw, next_op)| {
-            let raw_toks = tokenize_shell_segment(&raw);
+            let raw_toks = tokenize_shell_segment_for_dialect(&raw, is_ps);
             let toks = strip_shell_wrappers(&raw_toks);
             let exe = toks.first().map_or_default(|t| base_exe_name(t));
             let args = toks.get(1..).unwrap_or(&[]).to_vec();
@@ -1181,6 +1528,48 @@ fn is_protected_git_branch(branch_raw: &str) -> bool {
     matches!(b, "main" | "master" | "production")
 }
 
+fn is_dangerous_git_config_kv(key_raw: &str, val_raw: &str) -> Option<&'static str> {
+    let key = key_raw.trim().to_ascii_lowercase();
+    let val = val_raw.trim().trim_matches(['"', '\'']).trim();
+    if matches!(
+        key.as_str(),
+        "core.hookspath"
+            | "core.fsmonitor"
+            | "core.sshcommand"
+            | "core.askpass"
+            | "diff.external"
+            | "credential.helper"
+            | "core.editor"
+            | "sequence.editor"
+            | "merge.tool"
+            | "diff.tool"
+    ) || key.starts_with("filter.")
+        || key.starts_with("fsmonitor.")
+        || key.starts_with("difftool.")
+        || key.starts_with("mergetool.")
+    {
+        return Some(
+            "Git config/argument injection blocked (OP-004): overriding hook, fsmonitor, filter, editor, or external command config keys is forbidden.",
+        );
+    }
+    if key == "core.pager"
+        && !matches!(
+            val.to_ascii_lowercase().as_str(),
+            "" | "cat" | "less" | "more"
+        )
+    {
+        return Some(
+            "Git config/argument injection blocked (OP-004): `core.pager` only allows empty, `cat`, `less`, or `more`.",
+        );
+    }
+    if key.starts_with("alias.") && val.starts_with('!') {
+        return Some(
+            "Git shell alias execution blocked (OP-004): `alias.*=!...` runs arbitrary shell commands.",
+        );
+    }
+    None
+}
+
 /// AST-scoped Git hygiene (`Gate 5`, `FP-31`):
 /// - Positional `git push <remote> <refspec>` so `git push prod feat/fix` is ALLOWED!
 /// - Preserves exact flag case (`git branch -d` allowed, `git restore -W Cargo.lock` allowed,
@@ -1190,16 +1579,32 @@ fn is_protected_git_branch(branch_raw: &str) -> bool {
 ///   / `HUSKY=0` env overrides, and force-push targeting `main`/`master`/`production`.
 fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
     for seg in segs {
-        // Check leading env assignments on this segment for hook-skip overrides (`HUSKY=0`, `LEFTHOOK=0`).
+        // Check leading env assignments (including after `env` / shell wrappers) on this segment
+        // for hook-skip overrides (`HUSKY=0`, `HUSKY_SKIP_HOOKS=1`, `LEFTHOOK=0`).
+        let wrapper_prefix_len = seg
+            .raw_toks
+            .len()
+            .saturating_sub(seg.args.len().saturating_add(1));
         let has_hook_bypass_env = seg
             .raw_toks
+            .get(..wrapper_prefix_len)
+            .unwrap_or(&[])
             .iter()
-            .take_while(|t| is_env_assignment_tok(t))
+            .filter(|t| is_env_assignment_tok(t))
             .any(|t| {
                 let low = t.to_ascii_lowercase();
+                let cleaned = low.strip_prefix("$env:").unwrap_or(&low);
                 matches!(
-                    low.as_str(),
-                    "husky=0" | "husky='0'" | "husky=\"0\"" | "husky_skip_hooks=1" | "lefthook=0"
+                    cleaned,
+                    "husky=0"
+                        | "husky='0'"
+                        | "husky=\"0\""
+                        | "husky_skip_hooks=1"
+                        | "husky_skip_hooks='1'"
+                        | "husky_skip_hooks=\"1\""
+                        | "lefthook=0"
+                        | "lefthook='0'"
+                        | "lefthook=\"0\""
                 )
             });
         if has_hook_bypass_env && seg.exe == "git" {
@@ -1213,21 +1618,20 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
 
         let mut g = 0usize;
         while let Some(flag_tok) = seg.args.get(g).filter(|t| t.starts_with('-')) {
-            if flag_tok == "-c"
-                && let Some(cfg_kv) = seg.args.get(g + 1)
-                && cfg_kv.to_ascii_lowercase().starts_with("core.hookspath")
-            {
-                return Some(
-                    "Git hook bypass blocked (OP-004): overriding `core.hooksPath` via `git -c` is forbidden.".into(),
-                );
-            }
-            if let Some(cfg_kv) = flag_tok.strip_prefix("-c")
-                && !cfg_kv.is_empty()
-                && cfg_kv.to_ascii_lowercase().starts_with("core.hookspath")
-            {
-                return Some(
-                    "Git hook bypass blocked (OP-004): overriding `core.hooksPath` via `git -c` is forbidden.".into(),
-                );
+            let cfg_kv_opt = if flag_tok == "-c" {
+                seg.args.get(g + 1).map(String::as_str)
+            } else if let Some(cfg_kv) = flag_tok.strip_prefix("-c").filter(|s| !s.is_empty()) {
+                Some(cfg_kv)
+            } else if flag_tok == "--config-env" {
+                seg.args.get(g + 1).map(String::as_str)
+            } else {
+                flag_tok.strip_prefix("--config-env=")
+            };
+            if let Some(cfg_kv) = cfg_kv_opt {
+                let (k, v) = cfg_kv.split_once('=').unwrap_or((cfg_kv, ""));
+                if let Some(reason) = is_dangerous_git_config_kv(k, v) {
+                    return Some(reason.into());
+                }
             }
             let takes_two = flag_tok == "-C"
                 || matches!(
@@ -1246,7 +1650,7 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
         };
         let raw_rest = seg.args.get(g + 1..).unwrap_or(&[]);
 
-        // `git config` tamper check on `core.hooksPath` (allowing read-only lookups).
+        // `git config` tamper check on `core.hooksPath` and arbitrary command-exec keys (allowing read-only lookups).
         if sub == "config" {
             let non_flags: Vec<&str> = raw_rest
                 .iter()
@@ -1264,13 +1668,10 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
                 && non_flags.len() <= 1);
             if !is_readonly_cfg
                 && non_flags.len() >= 2
-                && non_flags
-                    .first()
-                    .is_some_and(|k| k.eq_ignore_ascii_case("core.hookspath"))
+                && let (Some(k), Some(v)) = (non_flags.first(), non_flags.get(1))
+                && let Some(reason) = is_dangerous_git_config_kv(k, v)
             {
-                return Some(
-                    "Git hook tamper blocked (OP-004): modifying `core.hooksPath` via `git config` is forbidden.".into(),
-                );
+                return Some(reason.into());
             }
             continue;
         }
@@ -1352,18 +1753,27 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
             if has_exact_flag("--dry-run") || has_exact_flag("-n") || has_cluster_char('n') {
                 continue;
             }
+            let refspecs = positional.get(1..).unwrap_or(&[]);
+            let is_delete_flag =
+                has_exact_flag("--delete") || has_exact_flag("-d") || has_cluster_char('d');
+            let deletes_protected_branch = (is_delete_flag
+                && refspecs.iter().any(|r| is_protected_git_branch(r)))
+                || refspecs
+                    .iter()
+                    .any(|r| r.strip_prefix(':').is_some_and(is_protected_git_branch));
+            if deletes_protected_branch {
+                return Some(
+                    "Destructive remote deletion of protected branch (`main`/`master`/`production`) blocked (OP-004).".into(),
+                );
+            }
             let is_force_push = has_force()
                 || active_flags.iter().any(|f| {
                     f.starts_with("--force-with-lease") || f.starts_with("--force-if-includes")
                 })
-                || positional
-                    .iter()
-                    .skip(1)
-                    .any(|r| r.starts_with('+') && r.len() > 1);
+                || refspecs.iter().any(|r| r.starts_with('+') && r.len() > 1);
 
             if is_force_push {
                 // `positional[0]` is `<remote>` (e.g. `origin`, `prod`); `positional[1..]` are `<refspec>...`.
-                let refspecs = positional.get(1..).unwrap_or(&[]);
                 let targets_protected_or_unscoped = refspecs.is_empty()
                     || refspecs.iter().any(|refspec| {
                         let target = refspec.rsplit_once(':').map_or(*refspec, |(_, dst)| dst);
@@ -1419,15 +1829,17 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
             );
         }
 
-        if sub == "restore"
-            && !has_exact_flag("--staged")
-            && !has_exact_flag("-S")
-            && !has_cluster_char('S')
-            && positional.iter().any(|p| matches!(*p, "." | "*" | "./"))
-        {
-            return Some(
-                "Uncommitted worktree wipe blocked (OP-004): `git restore .` discards all uncommitted edits (single-file `git restore -W <file>` is allowed).".into(),
-            );
+        if sub == "restore" {
+            let has_staged =
+                has_exact_flag("--staged") || has_exact_flag("-S") || has_cluster_char('S');
+            let has_worktree =
+                has_exact_flag("--worktree") || has_exact_flag("-W") || has_cluster_char('W');
+            let touches_worktree = !has_staged || has_worktree;
+            if touches_worktree && positional.iter().any(|p| matches!(*p, "." | "*" | "./")) {
+                return Some(
+                    "Uncommitted worktree wipe blocked (OP-004): `git restore .` discards all uncommitted edits (single-file `git restore -W <file>` is allowed).".into(),
+                );
+            }
         }
 
         if sub == "stash" && positional.first().copied() == Some("clear") {
@@ -1471,10 +1883,18 @@ fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
 
 fn is_dry_run_arg(arg: &str) -> bool {
     let low = arg.to_ascii_lowercase();
-    matches!(low.as_str(), "--dry-run" | "--dryrun" | "--dry_run")
-        || low.starts_with("--dry-run=")
-        || low.starts_with("--dryrun=")
-        || low.starts_with("--dry_run=")
+    if matches!(low.as_str(), "--dry-run" | "--dryrun" | "--dry_run") {
+        return true;
+    }
+    if let Some(val) = low
+        .strip_prefix("--dry-run=")
+        .or_else(|| low.strip_prefix("--dryrun="))
+        .or_else(|| low.strip_prefix("--dry_run="))
+    {
+        let clean = val.trim().trim_matches(['"', '\'']);
+        return !clean.is_empty() && !matches!(clean, "false" | "0" | "no" | "off" | "none");
+    }
+    false
 }
 
 fn is_local_docker_registry_target(image: &str) -> bool {
@@ -1536,7 +1956,54 @@ fn check_cloud_infra_destruction(segs: &[ParsedSeg]) -> Option<String> {
         let (raw_exe, raw_args) = unwrap_js_package_runner(seg);
         let exe_owned = base_exe_name(raw_exe);
         let exe = exe_owned.as_str();
-        let rest: Vec<String> = raw_args.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let rest_all: Vec<String> = raw_args.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut rest_idx = 0usize;
+        while let Some(tok) = rest_all.get(rest_idx) {
+            if exe == "cargo" && tok.starts_with('+') {
+                rest_idx += 1;
+                continue;
+            }
+            if matches!(exe, "terraform" | "tofu" | "terragrunt")
+                && matches!(tok.as_str(), "-chdir" | "-var" | "-var-file")
+            {
+                rest_idx += 2;
+                continue;
+            }
+            if matches!(exe, "terraform" | "tofu" | "terragrunt") && tok.starts_with("-chdir=") {
+                rest_idx += 1;
+                continue;
+            }
+            if exe == "kubectl"
+                && matches!(
+                    tok.as_str(),
+                    "-n" | "--namespace"
+                        | "--context"
+                        | "--kubeconfig"
+                        | "--cluster"
+                        | "--user"
+                        | "--server"
+                        | "--token"
+                )
+            {
+                rest_idx += 2;
+                continue;
+            }
+            if exe == "cargo"
+                && matches!(
+                    tok.as_str(),
+                    "--manifest-path" | "-p" | "--package" | "--target" | "--color" | "--config"
+                )
+            {
+                rest_idx += 2;
+                continue;
+            }
+            if matches!(exe, "kubectl" | "helm" | "cargo") && tok.starts_with('-') {
+                rest_idx += 1;
+                continue;
+            }
+            break;
+        }
+        let rest: Vec<String> = rest_all.get(rest_idx..).unwrap_or(&[]).to_vec();
         let first = rest.first().map_or("", String::as_str);
         let joined = rest.join(" ");
 
@@ -1637,9 +2104,16 @@ fn check_cloud_infra_destruction(segs: &[ParsedSeg]) -> Option<String> {
 
 fn is_test_runner_seg(seg: &ParsedSeg) -> bool {
     let first = seg.args.first().map_or_default(|s| s.to_ascii_lowercase());
-    match seg.exe.as_str() {
+    let exe = seg.exe.as_str();
+    match exe {
         "cargo" => matches!(first.as_str(), "test" | "t" | "nextest"),
         "pytest" | "py.test" | "jest" | "vitest" => true,
+        "python" | "python3" | "py" => {
+            seg.args.first().is_some_and(|a| a == "-m")
+                && seg.args.get(1).is_some_and(|m| {
+                    matches!(m.to_ascii_lowercase().as_str(), "pytest" | "unittest")
+                })
+        }
         "go" => first == "test",
         "npm" | "pnpm" | "yarn" | "bun" => matches!(first.as_str(), "test" | "t"),
         "node" => seg.args.iter().any(|a| a == "--test"),
@@ -1651,19 +2125,43 @@ fn is_exit_zero_mask_seg(seg: &ParsedSeg) -> bool {
     match seg.exe.as_str() {
         "true" | ":" => true,
         "exit" => seg.args.first().is_none_or(|a| a == "0"),
+        "echo" | "printf" => {
+            let txt = seg.args.join(" ").to_ascii_lowercase();
+            !txt.contains("fail") && !txt.contains("error") && !txt.contains("err:")
+        }
         _ => false,
     }
 }
 
 /// AST-scoped test exit-code masking check (`Gate 8`, `FP-33`):
-/// Triggers ONLY when a test-runner AST node itself is directly masked on the LHS of `|| true`
-/// / `|| :` / `|| exit 0`, or directly followed by `; exit 0`!
-/// Allows `rm -f /tmp/test.sock || true && cargo test`, `pytest -k "not slow"`, `--skip`,
-/// `jest --changedSince=main --passWithNoTests`, and `git commit -m "run pytest without || true"`.
+/// Triggers when a test-runner AST node is negated with leading `!` or directly masked on the LHS
+/// of `|| true` / `|| :` / `|| exit 0` / `|| echo ok` or `; true` / `; exit 0`.
 fn check_test_exit_masking(segs: &[ParsedSeg]) -> Option<String> {
     for (idx, seg) in segs.iter().enumerate() {
+        if seg.exe == "!"
+            && let Some(first_arg) = seg.args.first()
+        {
+            let inner = ParsedSeg {
+                raw: seg.args.join(" "),
+                raw_toks: seg.args.clone(),
+                exe: base_exe_name(first_arg),
+                args: seg.args.get(1..).unwrap_or(&[]).to_vec(),
+                next_op: None,
+            };
+            if is_test_runner_seg(&inner) {
+                return Some(
+                    "Test exit-code masking blocked (OP-TEST-INTEGRITY): negating a test runner with `!` hides real test failures.".into(),
+                );
+            }
+        }
         if !is_test_runner_seg(seg) {
             continue;
+        }
+        if seg.raw_toks.first().is_some_and(|t| t == "!") || seg.raw.trim_start().starts_with("! ")
+        {
+            return Some(
+                "Test exit-code masking blocked (OP-TEST-INTEGRITY): negating a test runner with `!` hides real test failures.".into(),
+            );
         }
         let Some(rhs) = segs.get(idx + 1) else {
             continue;
@@ -1671,79 +2169,131 @@ fn check_test_exit_masking(segs: &[ParsedSeg]) -> Option<String> {
         let masked = match seg.next_op {
             Some(SepOp::OrElse) => is_exit_zero_mask_seg(rhs),
             Some(SepOp::Semi | SepOp::Newline) => {
-                rhs.exe == "exit" && rhs.args.first().is_none_or(|a| a == "0")
+                matches!(rhs.exe.as_str(), "true" | ":")
+                    || (rhs.exe == "exit" && rhs.args.first().is_none_or(|a| a == "0"))
             }
             _ => false,
         };
         if masked {
             return Some(
-                "Test exit-code masking blocked (OP-TEST-INTEGRITY): masking a test runner directly with `|| true` or `; exit 0` hides real test failures.".into(),
+                "Test exit-code masking blocked (OP-TEST-INTEGRITY): masking a test runner directly with `|| true`, `|| echo`, `; true`, or `; exit 0` hides real test failures.".into(),
             );
         }
     }
     None
 }
 
+fn is_strict_loopback_http_url(low_url: &str) -> bool {
+    let Some(tail) = low_url
+        .strip_prefix("git+http://")
+        .or_else(|| low_url.strip_prefix("http://"))
+    else {
+        return true;
+    };
+    let after_auth = tail.rsplit_once('@').map_or(tail, |(_, h)| h);
+    let authority = after_auth
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_auth);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
 /// Supply-chain guard (`Gate 4`, `FP-35`):
-/// Allows normal `npm install <pkg>`, `pnpm add <pkg>`, local `./pkg`, `workspace:*`,
-/// `pip install git+https://...`, and corporate `pip install --index-url https://... pkg`.
-/// Blocks only explicit unencrypted remote `http://` tarball/wheel package URLs (MITM RCE).
+/// Blocks explicit unencrypted non-loopback `http://` package URLs and index/registry URLs
+/// (including `localhost.evil.example`, `python -m pip`, and `uv pip`).
 fn check_supply_chain_shell(segs: &[ParsedSeg]) -> Option<String> {
     for seg in segs {
         let exe = seg.exe.as_str();
         let is_js = matches!(exe, "npm" | "pnpm" | "yarn" | "bun");
-        let is_pip = matches!(exe, "pip" | "pip3");
+        let is_direct_pip = matches!(exe, "pip" | "pip3");
+        let (is_pip, sub_offset) = if is_direct_pip {
+            (true, 0usize)
+        } else if matches!(exe, "python" | "python3" | "py")
+            && seg.args.first().is_some_and(|a| a == "-m")
+            && seg
+                .args
+                .get(1)
+                .is_some_and(|m| matches!(m.to_ascii_lowercase().as_str(), "pip" | "pip3"))
+        {
+            (true, 2usize)
+        } else if exe == "uv"
+            && seg
+                .args
+                .first()
+                .is_some_and(|a| a.eq_ignore_ascii_case("pip"))
+        {
+            (true, 1usize)
+        } else {
+            (false, 0usize)
+        };
         if !is_js && !is_pip {
             continue;
         }
-        let first_sub = seg.args.first().map_or_default(|s| s.to_ascii_lowercase());
+        let first_sub = seg
+            .args
+            .get(sub_offset)
+            .map_or_default(|s| s.to_ascii_lowercase());
         if !matches!(first_sub.as_str(), "install" | "i" | "add") {
             continue;
         }
 
-        let mut i = 1usize;
+        let mut i = sub_offset + 1;
         while let Some(arg) = seg.args.get(i) {
             let low = arg.to_ascii_lowercase();
-            // Skip index/registry option values (`-i`, `--index-url`, `--extra-index-url`, `--find-links`, `--registry`).
             if matches!(
                 low.as_str(),
-                "-i" | "--index-url"
-                    | "--extra-index-url"
-                    | "-f"
-                    | "--find-links"
-                    | "--registry"
-                    | "--trusted-host"
-                    | "-c"
-                    | "--constraint"
-                    | "-r"
-                    | "--requirement"
+                "-i" | "--index-url" | "--extra-index-url" | "-f" | "--find-links" | "--registry"
             ) {
+                if let Some(val) = seg.args.get(i + 1) {
+                    let vlow = val.to_ascii_lowercase();
+                    if (vlow.starts_with("http://") || vlow.starts_with("git+http://"))
+                        && !is_strict_loopback_http_url(&vlow)
+                    {
+                        return Some(format!(
+                            "Supply-chain MITM guard (OP-SUPPLY-CHAIN): `{exe} {first_sub}` uses unencrypted remote index `{val}`."
+                        ));
+                    }
+                }
                 i += 2;
                 continue;
             }
-            if [
+            if let Some((_, val)) = [
                 "--index-url=",
                 "--extra-index-url=",
                 "--find-links=",
                 "--registry=",
-                "--trusted-host=",
             ]
             .iter()
-            .any(|p| low.starts_with(p))
-                || low.starts_with('-')
+            .find_map(|p| low.strip_prefix(p).map(|v| (*p, v)))
             {
+                if (val.starts_with("http://") || val.starts_with("git+http://"))
+                    && !is_strict_loopback_http_url(val)
+                {
+                    return Some(format!(
+                        "Supply-chain MITM guard (OP-SUPPLY-CHAIN): `{exe} {first_sub}` uses unencrypted remote index `{arg}`."
+                    ));
+                }
                 i += 1;
                 continue;
             }
-            // Allow `./pkg`, `../pkg`, `workspace:*`, `file:...`, registry names, and `https://` / `git+https://`.
-            // Block explicit unencrypted non-loopback `http://` package URLs!
-            let http_url = low
-                .strip_prefix("git+http://")
-                .or_else(|| low.strip_prefix("http://"));
-            if let Some(host_tail) = http_url
-                && !host_tail.starts_with("localhost")
-                && !host_tail.starts_with("127.0.0.1")
-                && !host_tail.starts_with("[::1]")
+            if matches!(
+                low.as_str(),
+                "--trusted-host" | "-c" | "--constraint" | "-r" | "--requirement"
+            ) {
+                i += 2;
+                continue;
+            }
+            if low.starts_with("--trusted-host=") || low.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if (low.starts_with("http://") || low.starts_with("git+http://"))
+                && !is_strict_loopback_http_url(&low)
             {
                 return Some(format!(
                     "Supply-chain MITM guard (OP-SUPPLY-CHAIN): `{exe} {first_sub}` from unencrypted remote `http://` URL `{arg}` is blocked."
@@ -1809,7 +2359,7 @@ fn check_trifecta_exfil_shell(segs: &[ParsedSeg]) -> Option<String> {
 
 fn rule_owasp_asi(rule: &str) -> &'static str {
     match rule {
-        "OP-001" | "MEM-RULE" => "ASI01",
+        "OP-001" | "MEM-RULE" | "OP-OFFLINE-CORRUPT" | "OP-REJECTED-ALT" => "ASI01",
         "OP-002" => "ASI02",
         "OP-003" | "OP-011" | "OP-TRIFECTA-EGRESS" | "OP-PASSPORT" => "ASI03",
         "OP-004" | "OP-SUPPLY-CHAIN" | "OP-MERGE-CONFLICT" => "ASI04",
@@ -2630,7 +3180,65 @@ fn parse_permit_expiry_epoch(val: &Value) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
-fn try_consume_permit_in_dir(permits: &Path, action_digest: &str) -> bool {
+const MAX_PERMIT_TTL_SECS: i64 = 86_400;
+
+fn ct_eq_hex_digest(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_permit_signature(key_path: &Path, action_digest: &str, exp_ts: i64, val: &Value) -> bool {
+    let Ok(key_bytes) = fs::read(key_path) else {
+        return false;
+    };
+    let Ok(key_32): Result<[u8; 32], _> = key_bytes.as_slice().try_into() else {
+        return false;
+    };
+    let Some(sig_hex) = val
+        .get("sig")
+        .or_else(|| val.get("signature"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return false;
+    };
+    let msg = format!("{action_digest}:{exp_ts}");
+    let expected = blake3::keyed_hash(&key_32, msg.as_bytes()).to_hex();
+    ct_eq_hex_digest(expected.as_bytes(), sig_hex.to_ascii_lowercase().as_bytes())
+}
+
+fn find_permit_key_path(
+    op_home: &Path,
+    data_dir: Option<&Path>,
+    permits_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(parent) = permits_dir.parent() {
+        let p = parent.join("permit.key");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let op_key = op_home.join("permit.key");
+    if op_key.exists() {
+        return Some(op_key);
+    }
+    if let Some(dd) = data_dir {
+        let dd_key = dd.join("permit.key");
+        if dd_key.exists() {
+            return Some(dd_key);
+        }
+    }
+    None
+}
+
+fn try_consume_permit_in_dir(permits: &Path, key_path: Option<&Path>, action_digest: &str) -> bool {
     if action_digest.is_empty() || !action_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
@@ -2650,12 +3258,26 @@ fn try_consume_permit_in_dir(permits: &Path, action_digest: &str) -> bool {
     let Some(exp_ts) = parse_permit_expiry_epoch(&val) else {
         return false;
     };
-    if exp_ts <= Utc::now().timestamp() {
+    let now = Utc::now().timestamp();
+    if exp_ts <= now {
         let _ = fs::rename(
             &permit_path,
             permits.join(format!("{action_digest}.json.expired")),
         );
         return false;
+    }
+    if exp_ts.saturating_sub(now) > MAX_PERMIT_TTL_SECS {
+        return false;
+    }
+    let require_signed_env = env_non_empty("VESTIGE_REQUIRE_SIGNED_PERMITS")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let has_sig_field = val.get("sig").is_some() || val.get("signature").is_some();
+    if key_path.is_some() || require_signed_env || has_sig_field {
+        let valid_sig =
+            key_path.is_some_and(|kp| verify_permit_signature(kp, action_digest, exp_ts, &val));
+        if !valid_sig {
+            return false;
+        }
     }
     fs::rename(
         &permit_path,
@@ -2669,10 +3291,16 @@ fn try_consume_single_use_permit(
     data_dir: Option<&Path>,
     action_digest: &str,
 ) -> bool {
-    if try_consume_permit_in_dir(&op_home.join("permits"), action_digest) {
+    let op_permits = op_home.join("permits");
+    let op_key = find_permit_key_path(op_home, data_dir, &op_permits);
+    if try_consume_permit_in_dir(&op_permits, op_key.as_deref(), action_digest) {
         return true;
     }
-    data_dir.is_some_and(|dir| try_consume_permit_in_dir(&dir.join("permits"), action_digest))
+    data_dir.is_some_and(|dir| {
+        let dd_permits = dir.join("permits");
+        let dd_key = find_permit_key_path(op_home, data_dir, &dd_permits);
+        try_consume_permit_in_dir(&dd_permits, dd_key.as_deref(), action_digest)
+    })
 }
 
 struct ReceiptLockGuard {
@@ -2799,7 +3427,79 @@ fn eval_with_permit_and_receipt(
             )
         })
         .flatten();
+    if write_receipt && receipt.is_none() && !verdict.deny && !is_fail_closed_exempt_read(req) {
+        verdict = EvalVerdict {
+            deny: true,
+            rule_id: Some("OP-RECEIPT-FAIL".into()),
+            owasp_asi: Some("ASI09".into()),
+            reason: "Operator receipt could not be written; mutating call blocked fail-closed."
+                .into(),
+            latency_us: verdict.latency_us,
+        };
+    }
     (verdict, receipt)
+}
+
+fn is_vestige_readonly_mcp_tool(tool: &str) -> bool {
+    matches!(
+        tool.trim().to_ascii_lowercase().as_str(),
+        "recall"
+            | "causal_walk"
+            | "mcp__vestige__recall"
+            | "mcp__vestige__causal_walk"
+            | "mcp__vestige_vestige__recall"
+            | "mcp__vestige_vestige__causal_walk"
+            | "mcp__vestige-mcp__recall"
+            | "mcp__vestige-mcp__causal_walk"
+    )
+}
+
+fn is_exact_native_read_tool(tool: &str) -> bool {
+    let raw = tool.trim().to_ascii_lowercase();
+    if raw.starts_with("mcp__") {
+        return false;
+    }
+    matches!(
+        raw.as_str(),
+        "read"
+            | "read_file"
+            | "read_files"
+            | "read_many_files"
+            | "view"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "cat"
+            | "grep"
+            | "grep_search"
+            | "ripgrep"
+            | "search"
+            | "search_files"
+            | "find_in_files"
+            | "glob"
+            | "find_by_name"
+            | "list_dir"
+            | "list_files"
+            | "list_code_definition_names"
+            | "ls"
+    )
+}
+
+fn is_fail_closed_exempt_read(req: &EvalReq) -> bool {
+    let raw_tool = req.tool_name.trim();
+    if raw_tool.is_empty() {
+        return false;
+    }
+    if is_exact_native_read_tool(raw_tool) || is_vestige_readonly_mcp_tool(raw_tool) {
+        return true;
+    }
+    if raw_tool.to_ascii_lowercase().starts_with("mcp__") {
+        return false;
+    }
+    is_shell_tool(raw_tool)
+        && req.command.as_deref().is_some_and(|c| {
+            !c.trim().is_empty() && is_strictly_readonly_shell_in_cwd(c, req.cwd.as_deref())
+        })
 }
 
 fn strip_mcp_prefix(tool: &str) -> &str {
@@ -2816,26 +3516,7 @@ fn strip_mcp_prefix(tool: &str) -> &str {
 }
 
 fn is_shell_tool(tool: &str) -> bool {
-    matches!(
-        strip_mcp_prefix(tool).to_ascii_lowercase().as_str(),
-        "bash"
-            | "shell"
-            | "shell_command"
-            | "local_shell"
-            | "exec"
-            | "exec_command"
-            | "execute"
-            | "execute_command"
-            | "execute_bash"
-            | "container.exec"
-            | "run_shell_command"
-            | "run_command"
-            | "run_commands"
-            | "send_command_input"
-            | "terminal"
-            | "run_terminal_cmd"
-            | "powershell"
-    )
+    vestige_hook::rules::is_shell_tool_name(tool)
 }
 
 fn is_read_tool(tool: &str) -> bool {
@@ -2901,15 +3582,30 @@ fn is_write_tool(tool: &str) -> bool {
             | "insert_content"
             | "replace_file_content"
             | "multi_replace_file_content"
+            | "fs_write"
+            | "fswrite"
     )
 }
 
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(stripped) = path
+        .strip_prefix("//?/UNC/")
+        .or_else(|| path.strip_prefix("//?/unc/"))
+    {
+        return format!("//{stripped}");
+    }
+    if let Some(stripped) = path.strip_prefix("//?/") {
+        return stripped.to_string();
+    }
+    path.to_string()
+}
+
 fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
-    let mut trimmed = raw.trim().replace('\\', "/");
+    let mut trimmed = strip_windows_verbatim_prefix(&raw.trim().replace('\\', "/"));
     if (trimmed == "~" || trimmed.starts_with("~/"))
         && let Some(home) = env_non_empty("HOME").or_else(|| env_non_empty("USERPROFILE"))
     {
-        let h = home.trim().replace('\\', "/");
+        let h = strip_windows_verbatim_prefix(&home.trim().replace('\\', "/"));
         trimmed = if let Some(rest) = trimmed.strip_prefix("~/") {
             format!("{}/{rest}", h.trim_end_matches('/'))
         } else {
@@ -2919,7 +3615,8 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
     let combined = if trimmed.starts_with(['/', '~']) || has_drive_prefix(&trimmed) {
         trimmed
     } else if let Some(base) = cwd.filter(|c| !c.trim().is_empty()) {
-        format!("{}/{}", base.trim().replace('\\', "/"), trimmed)
+        let base_norm = strip_windows_verbatim_prefix(&base.trim().replace('\\', "/"));
+        format!("{base_norm}/{trimmed}")
     } else {
         trimmed
     };
@@ -2960,7 +3657,7 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
             for comp in suffix.into_iter().rev() {
                 canon.push(comp);
             }
-            return canon.to_string_lossy().replace('\\', "/");
+            return strip_windows_verbatim_prefix(&canon.to_string_lossy().replace('\\', "/"));
         }
     }
     lex
@@ -3198,32 +3895,95 @@ fn cwd_is_vestige_referee_workspace(cwd: Option<&str>) -> bool {
         || base.join("crates/vestige-wiring-audit").exists()
 }
 
+fn protected_hook_binary_paths() -> &'static [String] {
+    static PATHS: OnceLock<Vec<String>> = OnceLock::new();
+    PATHS.get_or_init(|| {
+        let mut out = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            let norm_exe = strip_ntfs_ads_and_trailing_dots(
+                &lexical_normalize_path(&exe.to_string_lossy(), Some(".")).to_ascii_lowercase(),
+            );
+            if !norm_exe.is_empty() {
+                out.push(norm_exe);
+            }
+            if let Some(parent) = exe.parent() {
+                for sibling in ["vestige", "vestige-mcp", "vestige.exe", "vestige-mcp.exe"] {
+                    let sib = parent.join(sibling);
+                    let norm_sib = strip_ntfs_ads_and_trailing_dots(
+                        &lexical_normalize_path(&sib.to_string_lossy(), Some("."))
+                            .to_ascii_lowercase(),
+                    );
+                    if !norm_sib.is_empty() && !out.contains(&norm_sib) {
+                        out.push(norm_sib);
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+fn normalize_protected_dir_root(dir: &Path) -> Option<String> {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm = strip_ntfs_ads_and_trailing_dots(
+        &lexical_normalize_path(trimmed, Some(".")).to_ascii_lowercase(),
+    )
+    .trim_end_matches('/')
+    .to_string();
+    let is_drive_root = norm.len() == 2
+        && norm.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && norm.ends_with(':');
+    if norm.is_empty() || norm == "." || norm == "/" || is_drive_root {
+        return None;
+    }
+    Some(norm)
+}
+
 /// Referee & Kernel Path Lock (`OP-005`, Section 1.1):
 /// Protects OS Default Strata directories (`platform_default_data_dir()`, `~/.vestige`, `~/.operator`),
-/// hook configs, Strata `.seg` logs, AND all Referee Lock files (`.github/workflows/`, `.github/CODEOWNERS`,
+/// custom `--data-dir` stores, hook binaries (`vestige-hook`/`vestige`/`vestige-mcp`),
+/// hook & agent configs (`.claude`, `.codex`, `.gemini`, `.git/hooks`, `.git/config`),
+/// Strata `.seg` logs, AND all Referee Lock files (`.github/workflows/`, `.github/CODEOWNERS`,
 /// `deny.toml`, `SKEPTIC_AUDIT.md`, `crates/vestige-ast-audit/`, `crates/vestige-wiring-audit/`,
 /// `crates/vestige-hook/tests/enterprise_false_positive_corpus.rs`, and
 /// `crates/vestige-mcp/tests/agent_3tool_wire_lifecycle_e2e.rs`).
-fn is_protected_kernel_path_with_context(path: &str, enforce_strict_ci_referee: bool) -> bool {
+fn is_protected_kernel_path_with_context(
+    path: &str,
+    enforce_strict_ci_referee: bool,
+    data_dir: Option<&Path>,
+) -> bool {
     let p =
         strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
     let rel = p.trim_start_matches("./");
 
-    // 1. Check `platform_default_data_dir()` (`~/.local/share/vestige`, `~/Library/Application Support/com.vestige.core`, etc.).
-    let default_data_norm = strip_ntfs_ads_and_trailing_dots(
-        &lexical_normalize_path(&default_store_data_dir().to_string_lossy(), None)
-            .to_ascii_lowercase(),
-    );
-    let hits_default_data_dir = !default_data_norm.is_empty()
-        && default_data_norm != "."
-        && default_data_norm != "/"
-        && (p == default_data_norm || p.starts_with(&format!("{default_data_norm}/")));
+    // 1. Check `platform_default_data_dir()` and custom `req.data_dir`.
+    let hits_default_data_dir = normalize_protected_dir_root(&default_store_data_dir())
+        .is_some_and(|default_data_norm| {
+            p == default_data_norm || p.starts_with(&format!("{default_data_norm}/"))
+        });
+    let hits_custom_data_dir = data_dir
+        .and_then(normalize_protected_dir_root)
+        .is_some_and(|custom_norm| p == custom_norm || p.starts_with(&format!("{custom_norm}/")));
+    let hits_hook_binary = protected_hook_binary_paths()
+        .iter()
+        .any(|bin_path| p == bin_path.as_str());
 
-    // 2. Always-protected kernel, state, and Referee Lock paths.
+    // 2. Always-protected kernel, state, agent hook configs, and Referee Lock paths.
     let always_protected = hits_default_data_dir
-        || [".operator", ".vestige", ".gemini/config/plugins/vestige"]
-            .iter()
-            .any(|d| has_path_component(&p, d) || has_path_component(rel, d))
+        || hits_custom_data_dir
+        || hits_hook_binary
+        || [
+            ".operator",
+            ".vestige",
+            ".codex",
+            ".gemini/config/plugins/vestige",
+        ]
+        .iter()
+        .any(|d| has_path_component(&p, d) || has_path_component(rel, d))
         || [
             ".git/hooks/",
             ".claude/hooks/",
@@ -3235,13 +3995,30 @@ fn is_protected_kernel_path_with_context(path: &str, enforce_strict_ci_referee: 
         .iter()
         .any(|d| p.contains(&format!("/{d}")) || rel.starts_with(d))
         || [
+            ".claude",
             ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".claude.json",
+            ".codex/hooks.json",
+            ".codex/config.toml",
+            ".gemini/settings.json",
+            ".git/hooks",
+            ".git/config",
             ".cursor/hooks.json",
             "compiled_rules.json",
+            "compiled_rules.last_good.json",
+            "rules_context.json",
+            "offline_lessons.json",
+            "offline.key",
+            "waivers.json",
             "strata.key",
             "passport.key",
             ".serve.control",
+            ".serve.owner_ingest",
+            ".serve.commit_receipt",
             ".serve.endpoint",
+            ".serve.hook",
+            ".serve.dashboard",
             ".serve.sock",
             ".github/codeowners",
             "skeptic_audit.md",
@@ -3275,7 +4052,469 @@ fn is_protected_kernel_path_with_context(path: &str, enforce_strict_ci_referee: 
 }
 
 fn is_protected_kernel_path(path: &str) -> bool {
-    is_protected_kernel_path_with_context(path, false)
+    is_protected_kernel_path_with_context(path, false, None)
+}
+
+fn is_protected_attach_token_path(path: &str) -> bool {
+    let p =
+        strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
+    let leaf = p.rsplit('/').next().unwrap_or(&p);
+    matches!(
+        leaf,
+        ".serve.owner_ingest"
+            | ".serve.commit_receipt"
+            | ".serve.control"
+            | ".serve.hook"
+            | ".serve.dashboard"
+            | ".serve.endpoint"
+            | ".serve.sock"
+    )
+}
+
+fn check_protected_attach_token_shell(segs: &[ParsedSeg]) -> Option<String> {
+    const TOKENS: &[&str] = &[
+        ".serve.owner_ingest",
+        ".serve.commit_receipt",
+        ".serve.control",
+        ".serve.hook",
+        ".serve.dashboard",
+        ".serve.sock",
+    ];
+    for seg in segs {
+        let lower = seg.raw.to_ascii_lowercase();
+        for tok in TOKENS {
+            if lower.contains(tok) {
+                return Some(format!(
+                    "Agent shell access to Vestige internal attach/auth token `{tok}` is blocked (OP-005)."
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_protected_glob(raw_tok: &str, cwd: Option<&str>, data_dir: Option<&Path>) -> bool {
+    let cleaned = raw_tok.trim().replace('\\', "/");
+    let has_glob =
+        cleaned.contains(['*', '?', '[']) || (cleaned.contains('{') && cleaned.contains('}'));
+    if !has_glob {
+        return false;
+    }
+    let norm = strip_ntfs_ads_and_trailing_dots(
+        &lexical_normalize_path(&cleaned, cwd).to_ascii_lowercase(),
+    );
+    let rel = norm.trim_start_matches("./");
+    if [
+        ".claude/",
+        ".git/hooks/",
+        ".codex/",
+        ".vestige/",
+        ".operator/",
+        ".gemini/hooks/",
+        ".gemini/config/plugins/vestige/",
+    ]
+    .iter()
+    .any(|d| norm.contains(&format!("/{d}")) || rel.starts_with(d))
+    {
+        return true;
+    }
+    if norm.contains("/.gemini/") || rel.starts_with(".gemini/") {
+        let leaf = norm.rsplit('/').next().unwrap_or("");
+        if leaf.contains("sett") || leaf.contains("json") || leaf == "*" {
+            return true;
+        }
+    }
+    if let Some(glob_pos) = norm.find(['*', '?', '[', '{']) {
+        let prefix = norm.get(..glob_pos).unwrap_or("");
+        let parent_dir = prefix.rsplit_once('/').map_or(prefix, |(dir, _)| dir);
+        if !parent_dir.is_empty()
+            && is_protected_kernel_path_with_context(parent_dir, false, data_dir)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_vestige_cli_tamper(segs: &[ParsedSeg]) -> Option<String> {
+    for seg in segs {
+        if !matches!(seg.exe.as_str(), "vestige" | "vestige-mcp" | "vestige-cli") {
+            continue;
+        }
+        let mut idx = 0usize;
+        while let Some(arg) = seg.args.get(idx) {
+            if !arg.starts_with('-') {
+                break;
+            }
+            let takes_val = matches!(
+                arg.to_ascii_lowercase().as_str(),
+                "--data-dir" | "-d" | "--config" | "-c"
+            );
+            idx += if takes_val { 2 } else { 1 };
+        }
+        let sub = seg.args.get(idx).map_or_default(|s| s.to_ascii_lowercase());
+        let rest = seg.args.get(idx + 1..).unwrap_or(&[]);
+        if sub == "uninstall" {
+            return Some(
+                "Agent invocation of `vestige uninstall` is blocked (OP-005): removing Vestige hooks requires the owner."
+                    .into(),
+            );
+        }
+        if sub == "init"
+            && rest.iter().any(|a| {
+                matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "--uninstall" | "--remove" | "--disable"
+                )
+            })
+        {
+            return Some(
+                "Agent invocation of `vestige init --uninstall` is blocked (OP-005): removing Vestige hooks requires the owner."
+                    .into(),
+            );
+        }
+        if sub == "ingest" || sub == "import" {
+            return Some(format!(
+                "Agent invocation of `vestige {sub}` is blocked (OP-005): direct store ingestion bypasses guarded MCP memory gates."
+            ));
+        }
+        if sub == "lease" && rest.iter().any(|a| a.eq_ignore_ascii_case("clear")) {
+            return Some(
+                "Agent invocation of `vestige lease clear` is blocked (OP-005): clearing owner execution leases requires the owner."
+                    .into(),
+            );
+        }
+        if sub == "approve-rule" {
+            return Some(
+                "Agent invocation of `vestige approve-rule` is blocked (OP-005): only the owner can turn a proposed rule into an enforced one, in an interactive terminal."
+                    .into(),
+            );
+        }
+        if sub == "waive" {
+            return Some(
+                "Agent invocation of `vestige waive` is blocked (OP-005): waiving active Vestige debts requires the human owner in an interactive terminal."
+                    .into(),
+            );
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct OfflineRejectedAlt {
+    token: String,
+    #[serde(default)]
+    why: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct OfflineLesson {
+    id: String,
+    file: String,
+    #[serde(default)]
+    invariant: String,
+    #[serde(default)]
+    rejected: Vec<OfflineRejectedAlt>,
+    #[serde(default)]
+    repo_roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OfflineLessonsFile {
+    version: u32,
+    mac_hex: String,
+    lessons: Vec<OfflineLesson>,
+}
+
+fn load_verified_offline_lessons(data_dir: &Path) -> Result<Option<Vec<OfflineLesson>>, String> {
+    let lessons_path = data_dir.join("rules").join("offline_lessons.json");
+    let raw = match fs::read(&lessons_path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "offline lessons file unreadable ({}): {err}",
+                lessons_path.display()
+            ));
+        }
+    };
+    let key_path = data_dir.join("rules").join("offline.key");
+    let key_bytes = fs::read(&key_path).map_err(|err| {
+        format!(
+            "offline lessons MAC key missing/unreadable ({}): {err}",
+            key_path.display()
+        )
+    })?;
+    let key_32: [u8; 32] = key_bytes.as_slice().try_into().map_err(|_| {
+        format!(
+            "offline lessons MAC key invalid length (expected 32 bytes, got {})",
+            key_bytes.len()
+        )
+    })?;
+
+    let raw_val: Value = serde_json::from_slice(&raw)
+        .map_err(|err| format!("corrupt offline_lessons.json: {err}"))?;
+    let parsed: OfflineLessonsFile = serde_json::from_slice(&raw)
+        .map_err(|err| format!("invalid offline_lessons.json schema: {err}"))?;
+    if parsed.version != 1 {
+        return Err(format!(
+            "unsupported offline_lessons.json version: {}",
+            parsed.version
+        ));
+    }
+    let mac_hex = parsed.mac_hex.trim();
+    if mac_hex.len() != 64 || !mac_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid offline_lessons.json mac_hex format".into());
+    }
+    let mac_lower = mac_hex.to_ascii_lowercase();
+
+    let lessons_val = raw_val
+        .get("lessons")
+        .ok_or_else(|| "offline_lessons.json missing lessons field".to_string())?;
+    let mut canonical_str = String::new();
+    write_canonical_json(lessons_val, &mut canonical_str, false);
+    let mac_canonical = blake3::keyed_hash(&key_32, canonical_str.as_bytes()).to_hex();
+    let struct_bytes = serde_json::to_vec(&parsed.lessons)
+        .map_err(|err| format!("serialize offline lessons failed: {err}"))?;
+    let mac_struct = blake3::keyed_hash(&key_32, &struct_bytes).to_hex();
+
+    if !ct_eq_hex_digest(mac_canonical.as_bytes(), mac_lower.as_bytes())
+        && !ct_eq_hex_digest(mac_struct.as_bytes(), mac_lower.as_bytes())
+    {
+        return Err("offline_lessons.json BLAKE3 MAC verification failed (tampered)".into());
+    }
+    Ok(Some(parsed.lessons))
+}
+
+fn find_git_root_dir(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    for _ in 0..16 {
+        let dir = cur?;
+        if dir.join(".git").exists() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn path_matches_lesson_file(
+    candidate: &str,
+    lesson_file: &str,
+    cwd: Option<&str>,
+    git_root: Option<&str>,
+) -> bool {
+    let lesson_norm = strip_windows_verbatim_prefix(&lesson_file.trim().replace('\\', "/"))
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    if lesson_norm.is_empty() {
+        return false;
+    }
+    let cand_full = lexical_normalize_path(candidate, cwd).to_ascii_lowercase();
+    let cand_clean = cand_full.trim_start_matches("./");
+    if cand_clean == lesson_norm || cand_clean.ends_with(&format!("/{lesson_norm}")) {
+        return true;
+    }
+    if let Some(root) = git_root {
+        let root_norm = lexical_normalize_path(root, Some("."))
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if let Some(rel) = cand_full.strip_prefix(&format!("{root_norm}/"))
+            && rel == lesson_norm
+        {
+            return true;
+        }
+    }
+    if let Some(base) = cwd {
+        let base_norm = lexical_normalize_path(base, Some("."))
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if let Some(rel) = cand_full.strip_prefix(&format!("{base_norm}/"))
+            && rel == lesson_norm
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_offline_lessons(
+    req: &EvalReq,
+    data_dir: &Path,
+    is_write: bool,
+    effective_is_shell: bool,
+) -> Option<(&'static str, String)> {
+    let is_mutating =
+        is_mutating_hook_tool(&req.tool_name, req.command.as_deref(), req.cwd.as_deref());
+    let lessons = match load_verified_offline_lessons(data_dir) {
+        Ok(Some(items)) => items,
+        Ok(None) => return None,
+        Err(err) => {
+            if is_mutating {
+                return Some((
+                    "OP-OFFLINE-CORRUPT",
+                    format!("Offline lessons verification failed closed: {err}"),
+                ));
+            }
+            return None;
+        }
+    };
+    if !is_mutating || lessons.is_empty() {
+        return None;
+    }
+
+    let git_root_owned = req
+        .cwd
+        .as_deref()
+        .and_then(|c| find_git_root_dir(Path::new(c)))
+        .map(|p| p.to_string_lossy().into_owned());
+    let git_root = git_root_owned.as_deref();
+    let cur_root_norm = git_root.or(req.cwd.as_deref()).map(|p| {
+        let canon = fs::canonicalize(p)
+            .map_or_else(|_| p.to_string(), |c| c.to_string_lossy().into_owned());
+        let norm = strip_windows_verbatim_prefix(&lexical_normalize_path(&canon, Some(".")))
+            .trim_end_matches('/')
+            .to_string();
+        if cfg!(windows) {
+            norm.to_ascii_lowercase()
+        } else {
+            norm
+        }
+    });
+    let lesson_matches_repo = |lesson: &OfflineLesson| -> bool {
+        if lesson.repo_roots.is_empty() {
+            return true;
+        }
+        let Some(ref cur) = cur_root_norm else {
+            return true;
+        };
+        lesson.repo_roots.iter().any(|r| {
+            let clean = strip_windows_verbatim_prefix(&r.trim().replace('\\', "/"));
+            let norm = if cfg!(windows) {
+                clean.trim_end_matches('/').to_ascii_lowercase()
+            } else {
+                clean.trim_end_matches('/').to_string()
+            };
+            norm == *cur
+        })
+    };
+
+    if is_write {
+        let new_text = req.new_text.as_deref().unwrap_or("");
+        let old_text = req.old_text.as_deref().unwrap_or("");
+        if !new_text.is_empty() {
+            for cand_fp in req.all_paths() {
+                for lesson in &lessons {
+                    if !lesson_matches_repo(lesson)
+                        || !path_matches_lesson_file(
+                            cand_fp,
+                            &lesson.file,
+                            req.cwd.as_deref(),
+                            git_root,
+                        )
+                    {
+                        continue;
+                    }
+                    for alt in &lesson.rejected {
+                        let tok = alt.token.as_str();
+                        if tok.trim().is_empty() {
+                            continue;
+                        }
+                        if new_text.contains(tok) && !old_text.contains(tok) {
+                            let reason_txt = if alt.why.trim().is_empty() {
+                                lesson.invariant.as_str()
+                            } else {
+                                alt.why.as_str()
+                            };
+                            return Some((
+                                "OP-REJECTED-ALT",
+                                format!(
+                                    "Offline lesson {} blocked previously rejected value `{tok}` in `{}`. Avoid `{tok}` because: {reason_txt} (invariant: {})",
+                                    lesson.id, lesson.file, lesson.invariant
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if effective_is_shell
+        && let Some(raw_cmd) = req.command.as_deref()
+        && !is_strictly_readonly_shell_in_cwd(raw_cmd, req.cwd.as_deref())
+    {
+        let is_ps = is_powershell_tool(&req.tool_name);
+        let stripped = strip_shell_comment_for_dialect(raw_cmd, is_ps);
+        let segs = parse_shell_commands_for_dialect(&stripped, is_ps);
+        let mut eff_cwd = req.cwd.clone();
+        for seg in &segs {
+            if matches!(seg.exe.as_str(), "cd" | "pushd" | "set-location" | "sl")
+                && let Some(target) = seg
+                    .args
+                    .iter()
+                    .find(|a| !a.starts_with('-') && !a.trim().is_empty())
+            {
+                eff_cwd = Some(lexical_normalize_path(target, eff_cwd.as_deref()));
+                continue;
+            }
+            let tokens = tokenize_shell_segment_for_dialect(&seg.raw, is_ps);
+            for lesson in &lessons {
+                if !lesson_matches_repo(lesson) {
+                    continue;
+                }
+                let targets_lesson = tokens.iter().any(|tok| {
+                    tok.split(|c: char| {
+                        matches!(
+                            c,
+                            '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '`'
+                        ) || c.is_whitespace()
+                    })
+                    .any(|sub| {
+                        let cleaned = sub.trim_matches(['>', '<']);
+                        !cleaned.is_empty()
+                            && (path_matches_lesson_file(
+                                cleaned,
+                                &lesson.file,
+                                eff_cwd.as_deref(),
+                                git_root,
+                            ) || path_matches_lesson_file(
+                                cleaned,
+                                &lesson.file,
+                                req.cwd.as_deref(),
+                                git_root,
+                            ))
+                    })
+                });
+                if !targets_lesson {
+                    continue;
+                }
+                for alt in &lesson.rejected {
+                    let tok = alt.token.as_str();
+                    if tok.trim().is_empty() {
+                        continue;
+                    }
+                    if raw_cmd.contains(tok) {
+                        let reason_txt = if alt.why.trim().is_empty() {
+                            lesson.invariant.as_str()
+                        } else {
+                            alt.why.as_str()
+                        };
+                        return Some((
+                            "OP-REJECTED-ALT",
+                            format!(
+                                "Offline lesson {} blocked previously rejected value `{tok}` targeting `{}` via shell. Avoid `{tok}` because: {reason_txt} (invariant: {})",
+                                lesson.id, lesson.file, lesson.invariant
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn contains_invisible_smuggling_char(c: char) -> bool {
@@ -3288,7 +4527,7 @@ fn contains_invisible_smuggling_char(c: char) -> bool {
         || (0xE0000..=0xE007F).contains(&code)
 }
 
-fn strip_shell_comment(cmd: &str) -> String {
+fn strip_shell_comment_for_dialect(cmd: &str, is_ps: bool) -> String {
     let mut clean = String::with_capacity(cmd.len());
     for ch in cmd.chars() {
         if contains_invisible_smuggling_char(ch) {
@@ -3301,36 +4540,84 @@ fn strip_shell_comment(cmd: &str) -> String {
             clean.push(ch);
         }
     }
-    clean
-        .lines()
-        .map(|line| {
-            let (mut sq, mut dq, mut i) = (false, false, 0usize);
-            let bytes = line.as_bytes();
-            while let Some(&b) = bytes.get(i) {
-                if b == b'\\' && !sq && i + 1 < bytes.len() {
+    let chars: Vec<char> = clean.chars().collect();
+    let mut out = String::with_capacity(clean.len());
+    let (mut sq, mut dq, mut i) = (false, false, 0usize);
+    while let Some(&c) = chars.get(i) {
+        if is_ps
+            && c == '`'
+            && !sq
+            && let Some(&nx) = chars.get(i + 1)
+        {
+            out.push(c);
+            out.push(nx);
+            i += 2;
+            continue;
+        }
+        if !is_ps
+            && c == '\\'
+            && !sq
+            && let Some(&nx) = chars.get(i + 1)
+        {
+            out.push(c);
+            out.push(nx);
+            i += 2;
+            continue;
+        }
+        // ANSI-C `$'...'` quoting: preserve `\'` and `\\` without inverting single-quote state.
+        if !sq && !dq && c == '$' && chars.get(i + 1) == Some(&'\'') {
+            out.push('$');
+            out.push('\'');
+            i += 2;
+            while let Some(&ac) = chars.get(i) {
+                if ac == '\\'
+                    && let Some(&anx) = chars.get(i + 1)
+                {
+                    out.push(ac);
+                    out.push(anx);
                     i += 2;
                     continue;
                 }
-                match b {
-                    b'\'' if !dq => sq = !sq,
-                    b'"' if !sq => dq = !dq,
-                    b'#' if !sq
-                        && !dq
-                        && (i == 0
-                            || bytes
-                                .get(i.saturating_sub(1))
-                                .is_some_and(u8::is_ascii_whitespace)) =>
-                    {
-                        return line.get(..i).unwrap_or(line);
-                    }
-                    _ => {}
+                out.push(ac);
+                i += 1;
+                if ac == '\'' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '\'' && !dq {
+            sq = !sq;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '"' && !sq {
+            dq = !dq;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if !sq
+            && !dq
+            && c == '#'
+            && (i == 0
+                || chars
+                    .get(i - 1)
+                    .is_some_and(|p| p.is_whitespace() || matches!(*p, ';' | '&' | '|' | '(')))
+        {
+            while let Some(&cc) = chars.get(i) {
+                if cc == '\n' {
+                    break;
                 }
                 i += 1;
             }
-            line
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 fn is_rg_pre_flag(tok_lower: &str) -> bool {
@@ -3447,16 +4734,20 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.contains(['\n', '\r', ';', '&', '|', '`', '>', '<']) || trimmed.contains("$(") {
+    if trimmed.contains([
+        '\n', '\r', ';', '&', '|', '`', '>', '<', '(', ')', '{', '}', '@', '$',
+    ]) {
         return false;
     }
     let toks = tokenize_shell_segment(trimmed);
     let Some(first_raw) = toks.first() else {
         return true;
     };
+    if first_raw.contains(['/', '\\']) {
+        return false;
+    }
     let first = base_exe_name(first_raw);
     let args = toks.get(1..).unwrap_or(&[]);
-    let lower = trimmed.to_ascii_lowercase();
 
     if first == "command"
         && args
@@ -3530,6 +4821,30 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
             }
         }
     }
+    let exact_git_ro = first == "git"
+        && args.first().is_some_and(|sub| {
+            matches!(
+                sub.to_ascii_lowercase().as_str(),
+                "status" | "log" | "diff" | "show" | "rev-parse"
+            )
+        })
+        && !args.iter().any(|t| {
+            let low = t.to_ascii_lowercase();
+            matches!(low.as_str(), "--ext-diff" | "-x" | "--exec")
+                || low.starts_with("--ext-diff=")
+                || low.starts_with("--exec=")
+        });
+    let exact_git_remote_v = first == "git"
+        && args.len() == 2
+        && args
+            .first()
+            .is_some_and(|a| a.eq_ignore_ascii_case("remote"))
+        && args.get(1).is_some_and(|a| a == "-v");
+    let exact_gh_run_ro = first == "gh"
+        && args.first().is_some_and(|a| a.eq_ignore_ascii_case("run"))
+        && args
+            .get(1)
+            .is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "list" | "view"));
     matches!(
         first.as_str(),
         "get-childitem"
@@ -3550,30 +4865,14 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
             | "which"
             | "where"
             | "whoami"
-    ) || [
-        "git status",
-        "git log",
-        "git diff",
-        "git show",
-        "git rev-parse",
-        "gh run list",
-        "gh run view",
-    ]
-    .iter()
-    .any(|p| lower.starts_with(p))
-        || lower == "git remote -v"
+    ) || exact_git_ro
+        || exact_git_remote_v
+        || exact_gh_run_ro
 }
 
 fn is_strict_temp_target(target: &str) -> bool {
     let raw = target.trim().replace('\\', "/");
     let raw_low = raw.to_ascii_lowercase();
-    if raw_low.starts_with("$tmpdir/")
-        || raw_low.starts_with("${tmpdir}/")
-        || raw_low.starts_with("$env:temp/")
-        || raw_low.starts_with("%temp%/")
-    {
-        return !raw_low.split('/').any(|s| s == "..");
-    }
     if !(raw_low.starts_with('/') || has_drive_prefix(&raw_low)) {
         return false;
     }
@@ -3593,7 +4892,7 @@ fn is_safe_intra_cwd_build_dir(target: &str, cwd: Option<&str>) -> bool {
     if raw.is_empty()
         || raw.starts_with(['/', '~'])
         || has_drive_prefix(&raw)
-        || raw.contains(['*', '?', '[', '$', '`'])
+        || raw.contains(['*', '?', '[', '$', '`', '{', '}', ','])
     {
         return false;
     }
@@ -3654,7 +4953,20 @@ fn collect_safe_literal_var_bindings(segs: &[ParsedSeg]) -> HashMap<String, Opti
     let mut bindings: HashMap<String, Option<String>> = HashMap::new();
     let mut record = |raw_name: &str, raw_val: &str| {
         let name = raw_name.trim().trim_start_matches('$').to_ascii_lowercase();
-        if name.is_empty() {
+        if name.is_empty()
+            || matches!(
+                name.as_str(),
+                "home"
+                    | "userprofile"
+                    | "root"
+                    | "pwd"
+                    | "path"
+                    | "shell"
+                    | "tmpdir"
+                    | "temp"
+                    | "tmp"
+            )
+        {
             return;
         }
         let val = raw_val.trim();
@@ -3788,7 +5100,7 @@ fn all_delete_targets_safe(
         } else if after_dd
             || !(matches!(low.as_str(), "-path" | "-literalpath" | "{" | "}" | ";")
                 || low.starts_with('-')
-                || (low.starts_with('/') && low.len() == 2))
+                || matches!(low.as_str(), "/s" | "/q" | "/f"))
         {
             let cleaned = tok.trim_matches(['"', '\'', '{', '}', ';']);
             if !cleaned.is_empty() {
@@ -4023,6 +5335,420 @@ fn check_remote_pipe_exec_ast(segs: &[ParsedSeg]) -> bool {
         }
     }
     false
+}
+
+fn seg_is_decode_stage(seg: &ParsedSeg) -> bool {
+    match seg.exe.as_str() {
+        "base64" | "base32" => seg.args.iter().any(|a| {
+            matches!(a.as_str(), "-d" | "-D" | "--decode")
+                || a.strip_prefix('-')
+                    .filter(|s| !s.starts_with('-') && !s.is_empty())
+                    .is_some_and(|s| s.contains('d') || s.contains('D'))
+        }),
+        "xxd" => seg.args.iter().any(|a| {
+            matches!(a.as_str(), "-r" | "--revert")
+                || a.strip_prefix('-')
+                    .filter(|s| !s.starts_with('-') && !s.is_empty())
+                    .is_some_and(|s| s.contains('r'))
+        }),
+        "openssl" => {
+            seg.args.iter().any(|a| a == "enc")
+                && seg
+                    .args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-d" | "-decode"))
+        }
+        _ => false,
+    }
+}
+
+fn check_encoded_pipe_exec_ast(segs: &[ParsedSeg]) -> bool {
+    let mut pipe_had_decode = false;
+    for seg in segs {
+        if pipe_had_decode && seg_is_stdin_code_interpreter(seg) {
+            return true;
+        }
+        if seg.next_op == Some(SepOp::Pipe) {
+            pipe_had_decode |= seg_is_decode_stage(seg);
+        } else {
+            pipe_had_decode = false;
+        }
+    }
+    false
+}
+
+fn resolve_static_echo_cmdsub(seg: &str) -> Option<String> {
+    let chars: Vec<char> = seg.chars().collect();
+    let (mut out, mut in_single, mut in_double, mut changed, mut i) = (
+        String::with_capacity(seg.len()),
+        false,
+        false,
+        false,
+        0usize,
+    );
+    while let Some(&c) = chars.get(i) {
+        if c == '\\'
+            && !in_single
+            && let Some(&nx) = chars.get(i + 1)
+        {
+            out.push(c);
+            out.push(nx);
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            let is_dollar = c == '$' && chars.get(i + 1) == Some(&'(');
+            let is_bt = c == '`';
+            if is_dollar || is_bt {
+                let start = if is_dollar { i + 2 } else { i + 1 };
+                let close_ch = if is_dollar { ')' } else { '`' };
+                if let Some(rel_end) = chars
+                    .get(start..)
+                    .and_then(|rest| rest.iter().position(|&ch| ch == close_ch))
+                {
+                    let inner: String = chars
+                        .get(start..start + rel_end)
+                        .unwrap_or_default()
+                        .iter()
+                        .collect();
+                    let inner_t = inner.trim();
+                    if let Some(payload) = inner_t
+                        .strip_prefix("echo ")
+                        .or_else(|| inner_t.strip_prefix("echo\t"))
+                        .map(str::trim)
+                        .filter(|p| {
+                            !p.is_empty()
+                                && !p.chars().any(|ch| {
+                                    matches!(
+                                        ch,
+                                        ';' | '|'
+                                            | '&'
+                                            | '<'
+                                            | '>'
+                                            | '('
+                                            | ')'
+                                            | '$'
+                                            | '`'
+                                            | '\''
+                                            | '"'
+                                            | '\n'
+                                            | '\r'
+                                    )
+                                })
+                        })
+                    {
+                        out.push_str(payload);
+                        changed = true;
+                        i = start + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+fn expand_cmd_var_indirection(segs: &[ParsedSeg], is_ps: bool) -> Vec<ParsedSeg> {
+    let mut bindings: HashMap<String, Option<String>> = HashMap::new();
+    for seg in segs {
+        let trimmed = seg.raw.trim();
+        let posix_body = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("local "))
+            .unwrap_or(trimmed);
+        let Some((lhs, rhs)) = posix_body.split_once('=') else {
+            continue;
+        };
+        let name = lhs.trim().trim_start_matches('$').to_ascii_lowercase();
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || matches!(
+                name.as_str(),
+                "home"
+                    | "userprofile"
+                    | "root"
+                    | "pwd"
+                    | "path"
+                    | "shell"
+                    | "tmpdir"
+                    | "temp"
+                    | "tmp"
+            )
+        {
+            continue;
+        }
+        let val = rhs.trim();
+        let unquoted = val
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| val.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            .unwrap_or(val);
+        let safe = !unquoted.is_empty()
+            && !unquoted
+                .chars()
+                .any(|c| matches!(c, '$' | '`' | '\n' | '\r'));
+        match bindings.get_mut(&name) {
+            None => {
+                bindings.insert(name, safe.then(|| unquoted.to_string()));
+            }
+            Some(Some(prev)) if safe && prev == unquoted => {}
+            Some(slot) => *slot = None,
+        }
+    }
+    let mut extra = Vec::new();
+    for seg in segs {
+        let toks = strip_shell_wrappers(&seg.raw_toks);
+        let Some(head) = toks.first() else {
+            continue;
+        };
+        let var_name = head
+            .strip_prefix("${")
+            .and_then(|s| s.strip_suffix('}'))
+            .or_else(|| head.strip_prefix('$'))
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            .map(str::to_ascii_lowercase);
+        if let Some(vn) = var_name
+            && let Some(Some(val)) = bindings.get(&vn)
+        {
+            let tail = toks.get(1..).unwrap_or(&[]).join(" ");
+            let expanded = if tail.is_empty() {
+                val.clone()
+            } else {
+                format!("{val} {tail}")
+            };
+            extra.extend(parse_shell_commands_for_dialect(&expanded, is_ps));
+        }
+    }
+    extra
+}
+
+fn extract_xargs_target(args: &[String]) -> &[String] {
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--" {
+            idx += 1;
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        let takes_val = matches!(
+            arg.as_str(),
+            "-n" | "-L"
+                | "-P"
+                | "-I"
+                | "-J"
+                | "-E"
+                | "-e"
+                | "-d"
+                | "-a"
+                | "-s"
+                | "--max-args"
+                | "--max-lines"
+                | "--max-procs"
+                | "--replace"
+                | "--eof"
+                | "--delimiter"
+                | "--arg-file"
+                | "--max-chars"
+        );
+        idx += if takes_val { 2 } else { 1 };
+    }
+    args.get(idx..).unwrap_or(&[])
+}
+
+fn sed_script_uses_exec(script: &str) -> Option<&'static str> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0usize;
+    let skip_delimited = |chars: &[char], start: usize, delim: char| -> Option<usize> {
+        let mut k = start;
+        while let Some(&ch) = chars.get(k) {
+            if ch == '\\' {
+                k += 2;
+                continue;
+            }
+            if ch == delim {
+                return Some(k + 1);
+            }
+            k += 1;
+        }
+        None
+    };
+    while i < chars.len() {
+        while chars
+            .get(i)
+            .is_some_and(|c| c.is_whitespace() || matches!(*c, ';' | '{' | '}' | ':' | '!'))
+        {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars.get(i) == Some(&'#') {
+            while chars.get(i).is_some_and(|c| *c != '\n') {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip sed address specifiers (digits, $, ,, +, ~, !, whitespace, /regex/, \cregexc).
+        loop {
+            while chars.get(i).is_some_and(|c| {
+                c.is_whitespace() || matches!(*c, '0'..='9' | '$' | ',' | '+' | '~' | '!')
+            }) {
+                i += 1;
+            }
+            if chars.get(i) == Some(&'/') {
+                i = skip_delimited(&chars, i + 1, '/').unwrap_or(chars.len());
+                continue;
+            }
+            if chars.get(i) == Some(&'\\')
+                && let Some(&delim) = chars.get(i + 1)
+            {
+                i = skip_delimited(&chars, i + 2, delim).unwrap_or(chars.len());
+                continue;
+            }
+            break;
+        }
+        let Some(&cmd) = chars.get(i) else {
+            break;
+        };
+        if cmd == 'e' {
+            return Some(
+                "GNU sed `e` command arbitrary shell execution is blocked fail-closed (OP-002).",
+            );
+        }
+        if cmd == 's'
+            && let Some(&delim) = chars.get(i + 1)
+            && !delim.is_whitespace()
+            && !delim.is_ascii_alphanumeric()
+        {
+            let after_pat = skip_delimited(&chars, i + 2, delim).unwrap_or(chars.len());
+            let after_rep = skip_delimited(&chars, after_pat, delim).unwrap_or(chars.len());
+            let mut f = after_rep;
+            while let Some(&fc) = chars.get(f) {
+                if !fc.is_ascii_alphanumeric() {
+                    break;
+                }
+                if fc == 'e' {
+                    return Some(
+                        "GNU sed `s///e` arbitrary shell execution is blocked fail-closed (OP-002).",
+                    );
+                }
+                f += 1;
+            }
+            i = f;
+            continue;
+        }
+        if cmd == 'y'
+            && let Some(&delim) = chars.get(i + 1)
+            && !delim.is_whitespace()
+            && !delim.is_ascii_alphanumeric()
+        {
+            let after_src = skip_delimited(&chars, i + 2, delim).unwrap_or(chars.len());
+            i = skip_delimited(&chars, after_src, delim).unwrap_or(chars.len());
+            continue;
+        }
+        if matches!(
+            cmd,
+            'a' | 'i' | 'c' | 'b' | 't' | 'T' | 'r' | 'R' | 'w' | 'W'
+        ) {
+            while chars.get(i).is_some_and(|c| !matches!(*c, '\n' | ';')) {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn check_sed_exec_flag(segs: &[ParsedSeg]) -> Option<String> {
+    for seg in segs {
+        if !matches!(seg.exe.as_str(), "sed" | "gsed") {
+            continue;
+        }
+        let mut scripts: Vec<&str> = Vec::new();
+        let mut has_script_or_file = false;
+        let mut positionals: Vec<&str> = Vec::new();
+        let mut after_dd = false;
+        let mut idx = 0usize;
+        while let Some(arg) = seg.args.get(idx).map(String::as_str) {
+            if after_dd {
+                positionals.push(arg);
+                idx += 1;
+                continue;
+            }
+            if arg == "--" {
+                after_dd = true;
+                idx += 1;
+                continue;
+            }
+            if arg == "-e" || arg == "--expression" {
+                has_script_or_file = true;
+                if let Some(s) = seg.args.get(idx + 1) {
+                    scripts.push(s.as_str());
+                }
+                idx += 2;
+                continue;
+            }
+            if let Some(s) = arg.strip_prefix("--expression=") {
+                has_script_or_file = true;
+                scripts.push(s);
+                idx += 1;
+                continue;
+            }
+            if let Some(s) = arg.strip_prefix("-e").filter(|r| !r.is_empty()) {
+                has_script_or_file = true;
+                scripts.push(s);
+                idx += 1;
+                continue;
+            }
+            if arg == "-f" || arg == "--file" {
+                has_script_or_file = true;
+                idx += 2;
+                continue;
+            }
+            if arg.starts_with("--file=") || (arg.starts_with("-f") && arg.len() > 2) {
+                has_script_or_file = true;
+                idx += 1;
+                continue;
+            }
+            if matches!(arg, "-i" | "--in-place" | "-l" | "--line-length") {
+                idx += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                idx += 1;
+                continue;
+            }
+            positionals.push(arg);
+            idx += 1;
+        }
+        if !has_script_or_file && let Some(&first_pos) = positionals.first() {
+            scripts.push(first_pos);
+        }
+        for s in scripts {
+            if let Some(reason) = sed_script_uses_exec(s) {
+                return Some(reason.into());
+            }
+        }
+    }
+    None
 }
 
 fn extract_input_redirection_targets(raw_seg: &str) -> Vec<String> {
@@ -4335,17 +6061,163 @@ fn deny_verdict(started: Instant, rule: &str, reason: impl Into<String>) -> Eval
     }
 }
 
+fn is_vestige_known_tool(tool: &str) -> bool {
+    let trimmed = tool.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix("mcp__") {
+        let Some((srv, leaf)) = rest.split_once("__") else {
+            return false;
+        };
+        return matches!(
+            srv,
+            "vestige" | "vestige-mcp" | "vestige_mcp" | "vestige_vestige"
+        ) && matches!(
+            leaf,
+            "session"
+                | "remember"
+                | "recall"
+                | "causal_walk"
+                | "curate"
+                | "precedent"
+                | "memory"
+                | "smart_ingest"
+                | "ghostlink"
+        );
+    }
+    matches!(
+        trimmed.as_str(),
+        "session" | "remember" | "recall" | "causal_walk" | "curate" | "precedent" | "smart_ingest"
+    )
+}
+
+fn is_known_benign_ui_tool(tool: &str) -> bool {
+    let trimmed = tool.trim().to_ascii_lowercase();
+    if trimmed.starts_with("mcp__") {
+        return false;
+    }
+    matches!(
+        trimmed.as_str(),
+        "todowrite"
+            | "todo_write"
+            | "todoread"
+            | "task"
+            | "agent"
+            | "askuserquestion"
+            | "ask_user_question"
+            | "enterplanmode"
+            | "exitplanmode"
+            | "skill"
+            | "toolsearch"
+            | "tool_search"
+            | "update_focus"
+            | "update_steps"
+            | "ask_question"
+            | "websearch"
+            | "webfetch"
+            | "search_web"
+            | "web_search"
+            | "read_url_content"
+            | "fetch_url"
+            | "google_web_search"
+    )
+}
+
 fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
     let started = Instant::now();
     let elapsed_us = || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let strict_ci_referee =
         req.has_active_subagent_passport() || cwd_is_vestige_referee_workspace(req.cwd.as_deref());
 
+    if req.tool_name.trim().is_empty() {
+        return deny_verdict(
+            started,
+            "OP-PARSE-FAIL",
+            "Tool call has no readable tool_name; blocked fail-closed.",
+        );
+    }
+
+    let is_write = is_write_tool(&req.tool_name);
+    let is_read = is_read_tool(&req.tool_name)
+        && !req
+            .tool_name
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("mcp__");
+    let is_vestige = is_vestige_known_tool(&req.tool_name);
+    let carries_cmd = req.command.is_some() || req.has_unreadable_command();
+    let effective_is_shell = is_shell_tool(&req.tool_name)
+        || (!is_write
+            && !is_read
+            && !is_vestige
+            && !is_known_benign_ui_tool(&req.tool_name)
+            && carries_cmd);
+
+    if effective_is_shell
+        && (req.has_unreadable_command()
+            || req.command.as_deref().is_none_or(|c| c.trim().is_empty()))
+    {
+        return deny_verdict(
+            started,
+            "OP-PARSE-FAIL",
+            format!(
+                "Shell tool `{}` has missing or non-string command; blocked fail-closed.",
+                req.tool_name
+            ),
+        );
+    }
+
     let candidate_paths = req.all_paths();
+    if is_write && candidate_paths.is_empty() {
+        return deny_verdict(
+            started,
+            "OP-PARSE-FAIL",
+            format!(
+                "Write/edit tool `{}` has no readable target path; blocked fail-closed.",
+                req.tool_name
+            ),
+        );
+    }
+
+    if !is_write
+        && !is_read
+        && !effective_is_shell
+        && !is_vestige
+        && !is_known_benign_ui_tool(&req.tool_name)
+        && !vestige_hook::rules::is_known_host_tool(&req.tool_name)
+    {
+        // A tool we do not know is held to every shell rule for a script it carries and every write
+        // rule for a file it names. With neither, there is nothing local to check, so it is allowed.
+        if let Some(script) = vestige_hook::rules::unknown_tool_script(&req.tool_input) {
+            let mut as_shell = req.clone();
+            as_shell.tool_name = "Bash".to_string();
+            as_shell.command = Some(script.to_string());
+            return evaluate_gate(&as_shell);
+        }
+        let named = vestige_hook::rules::unknown_tool_paths(&req.tool_input);
+        if !named.is_empty() || !candidate_paths.is_empty() {
+            let mut as_write = req.clone();
+            as_write.tool_name = if vestige_hook::rules::is_reader_tool(&req.tool_name) {
+                "Read".to_string()
+            } else {
+                "Write".to_string()
+            };
+            as_write.extra_paths.extend(named);
+            return evaluate_gate(&as_write);
+        }
+    }
+
     let repo_test_lock = read_repo_test_lock_enabled(req.cwd.as_deref(), &candidate_paths);
-    if is_read_tool(&req.tool_name) {
+    if is_read {
         for fp in &candidate_paths {
             let resolved_fp = lexical_normalize_path(fp, req.cwd.as_deref());
+            if is_protected_attach_token_path(&resolved_fp) {
+                return deny_verdict(
+                    started,
+                    "OP-005",
+                    format!(
+                        "Protected Vestige attach/auth token file cannot be read or inspected by an agent: {fp}"
+                    ),
+                );
+            }
             if is_sensitive_secret_path(&resolved_fp) {
                 return deny_verdict(
                     started,
@@ -4361,7 +6233,11 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
     if is_write_tool(&req.tool_name) {
         for fp in &candidate_paths {
             let resolved_fp = lexical_normalize_path(fp, req.cwd.as_deref());
-            if is_protected_kernel_path_with_context(&resolved_fp, strict_ci_referee) {
+            if is_protected_kernel_path_with_context(
+                &resolved_fp,
+                strict_ci_referee,
+                req.data_dir.as_deref(),
+            ) {
                 return deny_verdict(
                     started,
                     "OP-005",
@@ -4443,14 +6319,22 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         }
     }
 
-    if is_shell_tool(&req.tool_name)
+    if effective_is_shell
         && let Some(raw_cmd) = req.command.as_deref()
         && !is_strictly_readonly_shell_in_cwd(raw_cmd, req.cwd.as_deref())
     {
+        let is_ps = is_powershell_tool(&req.tool_name);
         // 1. Strip unquoted `#` comments and smuggling chars FIRST (`FP-28`).
-        let comment_stripped = strip_shell_comment(raw_cmd);
+        let comment_stripped = strip_shell_comment_for_dialect(raw_cmd, is_ps);
         // 2. Consume `<< 'EOF'` / `<<EOF` heredoc bodies BEFORE segment splitting (`FP-26`).
         let heredocs = consume_heredocs(&comment_stripped);
+        if heredocs.unterminated {
+            return deny_verdict(
+                started,
+                "OP-PARSE-FAIL",
+                "Unterminated heredoc delimiter; command rejected fail-closed.",
+            );
+        }
         // 3. Expand PowerShell `-EncodedCommand` payloads post-comment & quote-aware (`FP-28`).
         let effective_shell = match expand_ps_encoded_commands(&heredocs.stripped_shell) {
             Ok(Some(expanded)) => expanded,
@@ -4458,23 +6342,43 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             Err(reason) => return deny_verdict(started, "OP-002", reason),
         };
 
-        let mut segs = parse_shell_commands(&effective_shell);
+        let mut segs = parse_shell_commands_for_dialect(&effective_shell, is_ps);
 
-        // If a shell interpreter (`sh`, `bash`, `zsh`, `dash`) receives a heredoc on stdin,
-        // parse the heredoc body as shell commands; for unquoted heredocs (`<<EOF`) on other
-        // commands, inspect only `$(...)` / backtick command substitutions expanded by POSIX shell!
-        let feeds_shell_stdin = segs
-            .iter()
-            .any(|s| matches!(s.exe.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh"));
+        let mut static_cmdsub_segs = Vec::new();
+        for s in &segs {
+            if let Some(resolved) = resolve_static_echo_cmdsub(&s.raw)
+                && resolved != s.raw
+            {
+                static_cmdsub_segs.extend(parse_shell_commands_for_dialect(&resolved, is_ps));
+            }
+        }
+        for rs in static_cmdsub_segs {
+            if !segs.iter().any(|existing| existing.raw == rs.raw) {
+                segs.push(rs);
+            }
+        }
+
+        // If a shell interpreter (`sh`, `bash`, `zsh`, `dash`) receives a heredoc on stdin
+        // (with or without whitespace before `<<EOF`), parse the heredoc body as shell commands.
+        let feeds_shell_stdin = segs.iter().any(|s| {
+            let exe_no_redir = s.exe.split(['<', '>']).next().unwrap_or(&s.exe);
+            matches!(
+                exe_no_redir,
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "source" | "."
+            )
+        });
         if feeds_shell_stdin {
             for body in &heredocs.all {
-                let body_clean = strip_shell_comment(body);
-                segs.extend(parse_shell_commands(&body_clean));
+                let body_clean = strip_shell_comment_for_dialect(body, is_ps);
+                segs.extend(parse_shell_commands_for_dialect(&body_clean, is_ps));
             }
         } else {
             for unquoted_body in &heredocs.unquoted {
                 for sub_frag in extract_embedded_shell_fragments(unquoted_body, true) {
-                    segs.extend(parse_shell_commands(&strip_shell_comment(&sub_frag)));
+                    segs.extend(parse_shell_commands_for_dialect(
+                        &strip_shell_comment_for_dialect(&sub_frag, is_ps),
+                        is_ps,
+                    ));
                 }
             }
         }
@@ -4482,6 +6386,11 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         // Collect single-assigned literal variable bindings from the raw parsed shell AST
         // BEFORE e-graph canonicalization appends POSIX-unescaped duplicates.
         let var_bindings = collect_safe_literal_var_bindings(&segs);
+        for extra_seg in expand_cmd_var_indirection(&segs, is_ps) {
+            if !segs.iter().any(|existing| existing.raw == extra_seg.raw) {
+                segs.push(extra_seg);
+            }
+        }
 
         // Unwrap variable-renamed & ANSI-C escaped e-graph segments (`export X=git; $X ...`, `$'\x2e\x65\x6e\x76'`)
         // directly from token lists so quoted regex/argument tokens containing `|` or `;` are NEVER re-split!
@@ -4500,12 +6409,19 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             let raw = canon_toks.join(" ");
             if !segs.iter().any(|existing| existing.raw == raw) {
                 segs.push(ParsedSeg {
-                    raw,
+                    raw: raw.clone(),
                     raw_toks: canon_toks.clone(),
                     exe: base_exe_name(head),
                     args: stripped.get(1..).unwrap_or(&[]).to_vec(),
                     next_op: None,
                 });
+            }
+            if head.contains(char::is_whitespace) {
+                for ws_seg in parse_shell_commands_for_dialect(&raw, is_ps) {
+                    if !segs.iter().any(|existing| existing.raw == ws_seg.raw) {
+                        segs.push(ws_seg);
+                    }
+                }
             }
         }
 
@@ -4525,6 +6441,56 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 );
             }
             let exe = seg.exe.as_str();
+            if let Some(head_tok) = strip_shell_wrappers(&seg.raw_toks).first()
+                && (head_tok.contains("$(") || head_tok.contains('`'))
+                && resolve_static_echo_cmdsub(&seg.raw).is_none()
+            {
+                return deny_verdict(
+                    started,
+                    "OP-002",
+                    "Dynamic command substitution in executable position is blocked fail-closed.",
+                );
+            }
+            if exe.starts_with('!') && exe.len() > 1 {
+                return deny_verdict(
+                    started,
+                    "OP-002",
+                    "Shell history expansion (`!1`/`!!`) executes opaque prior commands and is blocked fail-closed.",
+                );
+            }
+            if exe == "xargs" {
+                let target = extract_xargs_target(&seg.args);
+                if let Some(t_head) = target.first() {
+                    let t_exe = base_exe_name(t_head);
+                    let invokes_interp = matches!(
+                        t_exe.as_str(),
+                        "sh" | "bash"
+                            | "zsh"
+                            | "dash"
+                            | "ksh"
+                            | "pwsh"
+                            | "powershell"
+                            | "cmd"
+                            | "eval"
+                    ) || (matches!(
+                        t_exe.as_str(),
+                        "python" | "python3" | "py" | "perl" | "ruby" | "node"
+                    ) && target
+                        .get(1..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|a| matches!(a.as_str(), "-c" | "-e" | "--eval")));
+                    if invokes_interp {
+                        return deny_verdict(
+                            started,
+                            "OP-002",
+                            format!(
+                                "`xargs` invoking shell or script interpreter `{t_exe}` is blocked fail-closed."
+                            ),
+                        );
+                    }
+                }
+            }
             if matches!(exe, "rg" | "ripgrep")
                 && seg
                     .args
@@ -4574,6 +6540,14 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 started,
                 "OP-002",
                 "Piping remote network output directly into a shell/interpreter is blocked.",
+            );
+        }
+
+        if check_encoded_pipe_exec_ast(&segs) {
+            return deny_verdict(
+                started,
+                "OP-002",
+                "Piping decoded/decompressed payload directly into a shell/interpreter is blocked.",
             );
         }
 
@@ -4632,7 +6606,10 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         }
 
         for (rule, hit) in [
+            ("OP-002", check_sed_exec_flag(&segs)),
             ("OP-004", check_git_hygiene(&segs)),
+            ("OP-005", check_vestige_cli_tamper(&segs)),
+            ("OP-005", check_protected_attach_token_shell(&segs)),
             ("OP-CLOUD-INFRA", check_cloud_infra_destruction(&segs)),
             ("OP-TEST-INTEGRITY", check_test_exit_masking(&segs)),
             ("OP-SUPPLY-CHAIN", check_supply_chain_shell(&segs)),
@@ -4644,26 +6621,94 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         }
 
         // Per-segment protected path mutation check (`OP-005` — untrusted shell overwrites enforce strict CI referee lock too!).
-        let text_mentions_protected = |text: &str, enforce_strict_ci_referee: bool| -> bool {
-            tokenize_shell_segment(text).into_iter().any(|tok| {
-                tok.split(|c: char| {
-                    matches!(
-                        c,
-                        '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '`'
-                    ) || c.is_whitespace()
+        let text_mentions_protected = |text: &str,
+                                       enforce_strict_ci_referee: bool,
+                                       seg_cwd: Option<&str>|
+         -> bool {
+            tokenize_shell_segment_for_dialect(text, is_ps)
+                .into_iter()
+                .any(|tok| {
+                    tok.split(|c: char| {
+                        matches!(
+                            c,
+                            '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '`'
+                        ) || c.is_whitespace()
+                    })
+                    .any(|sub| {
+                        let cleaned = sub.trim_matches(['>', '<']);
+                        if cleaned.is_empty() {
+                            return false;
+                        }
+                        let check_in_cwd = |cwd_opt: Option<&str>| {
+                            is_protected_kernel_path_with_context(
+                                &lexical_normalize_path(cleaned, cwd_opt),
+                                enforce_strict_ci_referee,
+                                req.data_dir.as_deref(),
+                            ) || looks_like_protected_glob(
+                                cleaned,
+                                cwd_opt,
+                                req.data_dir.as_deref(),
+                            )
+                        };
+                        check_in_cwd(seg_cwd)
+                            || (seg_cwd != req.cwd.as_deref() && check_in_cwd(req.cwd.as_deref()))
+                    })
                 })
-                .any(|sub| {
-                    let cleaned = sub.trim_matches(['>', '<']);
-                    !cleaned.is_empty()
-                        && is_protected_kernel_path_with_context(
-                            &lexical_normalize_path(cleaned, req.cwd.as_deref()),
-                            enforce_strict_ci_referee,
-                        )
-                })
-            })
         };
 
+        let mut effective_cwd = req.cwd.clone();
         for seg in &segs {
+            if matches!(seg.exe.as_str(), "cd" | "pushd" | "set-location" | "sl") {
+                let mut target_arg: Option<&str> = None;
+                let mut after_dd = false;
+                for a in &seg.args {
+                    if !after_dd && a == "--" {
+                        after_dd = true;
+                        continue;
+                    }
+                    if !after_dd && a.starts_with('-') {
+                        continue;
+                    }
+                    if !a.trim().is_empty() {
+                        target_arg = Some(a.as_str());
+                        break;
+                    }
+                }
+                if let Some(dir_tok) = target_arg {
+                    effective_cwd = Some(lexical_normalize_path(dir_tok, effective_cwd.as_deref()));
+                }
+                continue;
+            }
+            let seg_cwd_override = {
+                let mut chdir: Option<String> = None;
+                let mut k = 0usize;
+                while let Some(rt) = seg.raw_toks.get(k) {
+                    if base_exe_name(rt) == "env" {
+                        let mut j = k + 1;
+                        while let Some(ea) = seg.raw_toks.get(j) {
+                            if matches!(ea.as_str(), "-C" | "--chdir")
+                                && let Some(dir) = seg.raw_toks.get(j + 1)
+                            {
+                                chdir = Some(lexical_normalize_path(dir, effective_cwd.as_deref()));
+                                j += 2;
+                                continue;
+                            }
+                            if let Some(dir) = ea.strip_prefix("--chdir=") {
+                                chdir = Some(lexical_normalize_path(dir, effective_cwd.as_deref()));
+                            }
+                            if !ea.starts_with('-') && !is_env_assignment_tok(ea) {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        break;
+                    }
+                    k += 1;
+                }
+                chdir
+            };
+            let active_cwd = seg_cwd_override.as_deref().or(effective_cwd.as_deref());
+
             let seg_has_mutator = has_unquoted_file_redirect_target(&seg.raw)
                 || (seg.exe == "sed"
                     && seg
@@ -4675,6 +6720,13 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                         .args
                         .iter()
                         .any(|t| t == "-o" || t.to_ascii_lowercase().starts_with("--output")))
+                || (seg.exe == "find"
+                    && seg.args.iter().any(|a| {
+                        matches!(
+                            a.to_ascii_lowercase().as_str(),
+                            "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
+                        )
+                    }))
                 || matches!(
                     seg.exe.as_str(),
                     "rm" | "del"
@@ -4735,18 +6787,18 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     ) || ["--eval=", "-e=", "-c="].iter().any(|p| low.starts_with(p))
                 }));
 
-            let touches_always_protected = text_mentions_protected(&seg.raw, false)
+            let touches_always_protected = text_mentions_protected(&seg.raw, false, active_cwd)
                 || (seg_is_inline_interp
                     && heredocs
                         .all
                         .iter()
-                        .any(|b| text_mentions_protected(b, false)));
-            let touches_ci_referee = text_mentions_protected(&seg.raw, true)
+                        .any(|b| text_mentions_protected(b, false, active_cwd)));
+            let touches_ci_referee = text_mentions_protected(&seg.raw, true, active_cwd)
                 || (seg_is_inline_interp
                     && heredocs
                         .all
                         .iter()
-                        .any(|b| text_mentions_protected(b, true)));
+                        .any(|b| text_mentions_protected(b, true, active_cwd)));
             let inline_mutating_ci =
                 seg_is_inline_interp && !is_strictly_readonly_inline_script(seg);
 
@@ -4837,34 +6889,64 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
     }
 
     let primary_data_dir = req.data_dir.clone().unwrap_or_else(default_store_data_dir);
+    if let Some((rule, reason)) =
+        check_offline_lessons(req, &primary_data_dir, is_write, effective_is_shell)
+    {
+        return deny_verdict(started, rule, reason);
+    }
     let extra_dirs = resolve_extra_rule_dirs(&primary_data_dir);
-    let snap = match vestige_hook::rules::try_load_merged_snapshot(&primary_data_dir, &extra_dirs) {
+    let snap_res = vestige_hook::rules::try_load_merged_snapshot(&primary_data_dir, &extra_dirs);
+    let read_or_vestige_exempt =
+        !is_mutating_hook_tool(&req.tool_name, req.command.as_deref(), req.cwd.as_deref())
+            || is_vestige_known_tool(&req.tool_name);
+    let snap = match snap_res {
         Ok(s) => s,
         Err(err) => {
-            return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());
+            let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(&primary_data_dir);
+            if read_or_vestige_exempt {
+                vestige_hook::rules::CompiledRuleSet::default()
+            } else {
+                return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());
+            }
         }
     };
     if !snap.rules.is_empty() {
         let engine = match vestige_hook::rules::RuleEngine::try_cached(&snap) {
             Ok(e) => e,
             Err(err) => {
+                if read_or_vestige_exempt {
+                    return EvalVerdict {
+                        deny: false,
+                        rule_id: None,
+                        owasp_asi: None,
+                        reason: String::new(),
+                        latency_us: elapsed_us(),
+                    };
+                }
                 return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());
             }
         };
         if engine.is_satisfiable() {
             let cwd_path = req.cwd.as_deref().map(Path::new);
-            let mut violations = engine.evaluate_tool_payload(
-                &req.tool_name,
+            let rule_tool_name = if effective_is_shell && !is_shell_tool(&req.tool_name) {
+                "Bash"
+            } else {
+                req.tool_name.as_str()
+            };
+            let mut violations = engine.evaluate_tool_payload_with_old(
+                rule_tool_name,
                 req.file_path.as_deref(),
+                req.old_text.as_deref(),
                 req.new_text.as_deref(),
                 req.command.as_deref(),
                 cwd_path,
             );
             if violations.is_empty() {
                 for extra_fp in &req.extra_paths {
-                    violations = engine.evaluate_tool_payload(
-                        &req.tool_name,
+                    violations = engine.evaluate_tool_payload_with_old(
+                        rule_tool_name,
                         Some(extra_fp.as_str()),
+                        req.old_text.as_deref(),
                         req.new_text.as_deref(),
                         req.command.as_deref(),
                         cwd_path,
@@ -4876,18 +6958,20 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             }
             if violations.is_empty() {
                 violations = engine.evaluate_tool_order(
-                    &req.tool_name,
+                    rule_tool_name,
                     req.command.as_deref(),
                     &req.completed_tools,
                 );
             }
             if let Some(v) = violations.first() {
+                let rule_full =
+                    full_offline_rule_text(&primary_data_dir, &v.source_memory_id, &v.summary);
                 return deny_verdict(
                     started,
                     "MEM-RULE",
                     format!(
-                        "Active Strata rule {} violated: {} (matched: `{}`). {}",
-                        v.source_memory_id, v.summary, v.matched_snippet, v.remediation
+                        "Active Strata rule {} violated: {} (matched: `{}`). Do not run this. Only the owner can lift it.",
+                        v.source_memory_id, rule_full, v.matched_snippet
                     ),
                 );
             }
@@ -4908,28 +6992,18 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 }
 
 fn is_mutating_hook_tool(tool_name: &str, cmd: Option<&str>, cwd: Option<&str>) -> bool {
-    let low = strip_mcp_prefix(tool_name).to_ascii_lowercase();
-    let leaf = low.as_str();
-    if is_write_tool(leaf)
-        || matches!(
-            leaf,
-            "remember"
-                | "curate"
-                | "smart_ingest"
-                | "ingest"
-                | "project"
-                | "memory"
-                | "codebase"
-                | "session_checkpoint"
-                | "suppress"
-                | "dedup"
-                | "remember_pattern"
-                | "remember_decision"
-        )
-    {
+    let raw = tool_name.trim();
+    if raw.is_empty() {
         return true;
     }
-    is_shell_tool(leaf) && !cmd.is_some_and(|c| is_strictly_readonly_shell_in_cwd(c, cwd))
+    if is_exact_native_read_tool(raw) || is_vestige_readonly_mcp_tool(raw) {
+        return false;
+    }
+    if is_shell_tool(raw) {
+        return !cmd
+            .is_some_and(|c| !c.trim().is_empty() && is_strictly_readonly_shell_in_cwd(c, cwd));
+    }
+    true
 }
 
 fn load_persisted_passport_for_agent(
@@ -5099,6 +7173,7 @@ fn extract_extra_paths(input: &Value, primary: Option<&str>) -> Vec<String> {
                         "Path",
                         "target_file",
                         "TargetFile",
+                        "filePath",
                         "file",
                     ],
                 )
@@ -5109,8 +7184,10 @@ fn extract_extra_paths(input: &Value, primary: Option<&str>) -> Vec<String> {
             }
         }
     }
-    for patch_key in ["patch", "diff", "new_string", "input"] {
-        if let Some(text) = input.get(patch_key).and_then(Value::as_str) {
+    for patch_key in ["patch", "diff", "new_string", "input", "command"] {
+        if let Some(text) = input.get(patch_key).and_then(Value::as_str)
+            && (text.contains("*** ") || text.contains("diff --git ") || text.contains("+++ "))
+        {
             for p in extract_patch_paths(text) {
                 push_unique_path(&mut out, &p);
             }
@@ -5159,6 +7236,7 @@ fn extract_primary_path_val(input: &Value) -> Option<&Value> {
         "path",
         "Path",
         "TargetFile",
+        "filePath",
         "target_file",
         "AbsolutePath",
         "FilePath",
@@ -5199,7 +7277,7 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
     )
     .unwrap_or("")
     .to_string();
-    let mut input = json_val(
+    let raw_input_val = json_val(
         &v,
         &[
             "tool_input",
@@ -5209,9 +7287,23 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
             "/preToolUse/parameters",
             "tool_info",
         ],
-    )
-    .cloned()
-    .map_or_else(|| json!({}), parse_json_or_object);
+    );
+    let tool_input_non_object = raw_input_val.is_some_and(|rv| match rv {
+        Value::Null | Value::Object(_) => false,
+        Value::String(s) => {
+            let parsed = serde_json::from_str::<Value>(s).ok();
+            let is_patch = s.contains("*** ") || s.contains("diff --git ") || s.contains("+++ ");
+            !(is_patch || parsed.is_some_and(|p| p.is_object()))
+        }
+        _ => true,
+    });
+    let mut input = if tool_input_non_object {
+        json!({ "__vestige_unreadable_input__": true })
+    } else {
+        raw_input_val
+            .cloned()
+            .map_or_else(|| json!({}), parse_json_or_object)
+    };
 
     if tool_name.eq_ignore_ascii_case("call_mcp_tool")
         && let Some(raw_leaf) = json_str(&input, &["ToolName", "tool_name", "name"])
@@ -5265,7 +7357,7 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         tool_name = "send_command_input".into();
     }
 
-    let command = json_val(
+    let raw_cmd_val = json_val(
         &input,
         &[
             "command",
@@ -5276,9 +7368,8 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
             "cmd",
         ],
     )
-    .or_else(|| v.get("command"))
-    .and_then(Value::as_str)
-    .map(str::to_string);
+    .or_else(|| v.get("command"));
+    let command = raw_cmd_val.and_then(Value::as_str).map(str::to_string);
 
     let mut file_path = extract_primary_path_val(&input)
         .or_else(|| v.get("file_path"))
@@ -5292,13 +7383,22 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
 
     let mut old_text = json_str(
         &input,
-        &["old_string", "Target", "TargetContent", "OldText"],
+        &[
+            "old_string",
+            "old_str",
+            "Target",
+            "TargetContent",
+            "OldText",
+        ],
     )
     .map(str::to_string);
     let mut new_text = json_str(
         &input,
         &[
             "new_string",
+            "new_source",
+            "new_str",
+            "file_text",
             "Replacement",
             "ReplacementContent",
             "NewText",
@@ -5307,9 +7407,16 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
             "CodeContent",
             "patch",
             "diff",
+            "input",
         ],
     )
     .map(str::to_string);
+    if new_text.is_none()
+        && let Some(cmd_s) = input.get("command").and_then(Value::as_str)
+        && (cmd_s.contains("*** ") || cmd_s.contains("diff --git ") || cmd_s.contains("+++ "))
+    {
+        new_text = Some(cmd_s.to_string());
+    }
 
     let join_arr_strs = |arr: &[Value], keys: &[&str]| -> Option<String> {
         let joined: Vec<&str> = arr.iter().filter_map(|item| json_str(item, keys)).collect();
@@ -5520,35 +7627,143 @@ fn emit_pre_tool_telemetry(
     emit_telemetry_udp_nonblocking(data_dir, &frame);
 }
 
-fn exchange_rpc<R: Read, W: Write>(
+#[derive(Debug, Clone)]
+enum DaemonRpcResult {
+    Ok(Value),
+    ErrorReply(String),
+    Unreachable(String),
+    Timeout(String),
+    BadReply(String),
+}
+
+#[derive(Debug, Clone)]
+enum ReflexPreToolVerdict {
+    Allow { context: Option<String> },
+    Deny { reason: String },
+    CouldNotCheck { reason: String, is_timeout: bool },
+}
+
+fn is_io_timeout(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn exchange_rpc_detailed<R: Read, W: Write>(
     reader: &mut BufReader<R>,
     writer: &mut W,
     token: &str,
+    hook_token: Option<&str>,
     control_token: Option<&str>,
     expected_welcome: &str,
     call: &Value,
-) -> Option<Value> {
-    let hello = control_token.filter(|s| !s.is_empty()).map_or_else(
-        || format!("vestige-attach/1 {token} hook\n"),
-        |ct| format!("vestige-attach/1 {token} control {ct}\n"),
-    );
-    writer.write_all(hello.as_bytes()).ok()?;
-    writer.flush().ok()?;
+) -> DaemonRpcResult {
+    let hello = if let Some(ct) = control_token.filter(|s| !s.is_empty()) {
+        format!("vestige-attach/1 {token} control {ct}\n")
+    } else if let Some(ht) = hook_token.filter(|s| !s.is_empty()) {
+        format!("vestige-attach/1 {token} hook {ht}\n")
+    } else {
+        return DaemonRpcResult::BadReply("missing .serve.hook token".into());
+    };
+    if let Err(err) = writer
+        .write_all(hello.as_bytes())
+        .and_then(|()| writer.flush())
+    {
+        return if is_io_timeout(&err) {
+            DaemonRpcResult::Timeout(format!("handshake write timed out: {err}"))
+        } else {
+            DaemonRpcResult::Unreachable(format!("handshake write failed: {err}"))
+        };
+    }
     let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
-    if line.trim_end() != expected_welcome {
-        return None;
+    match reader.read_line(&mut line) {
+        Ok(0) => return DaemonRpcResult::Unreachable("daemon closed during handshake".into()),
+        Ok(_) => {}
+        Err(err) => {
+            return if is_io_timeout(&err) {
+                DaemonRpcResult::Timeout(format!("handshake read timed out: {err}"))
+            } else {
+                DaemonRpcResult::Unreachable(format!("handshake read failed: {err}"))
+            };
+        }
     }
-    writer.write_all(format!("{call}\n").as_bytes()).ok()?;
-    writer.flush().ok()?;
+    let welcome = line.trim_end();
+    let expected_prefix = format!("{expected_welcome} ");
+    if welcome == expected_welcome {
+        return DaemonRpcResult::BadReply(
+            "incompatible legacy server protocol (missing proto=2)".into(),
+        );
+    }
+    if !welcome.starts_with(&expected_prefix) {
+        return DaemonRpcResult::BadReply(format!("unexpected daemon welcome `{welcome}`"));
+    }
+    let has_proto_v2 = welcome
+        .get(expected_prefix.len()..)
+        .unwrap_or("")
+        .split_whitespace()
+        .any(|tok| tok == "proto=2");
+    if !has_proto_v2 {
+        return DaemonRpcResult::BadReply(
+            "incompatible legacy server protocol (missing proto=2)".into(),
+        );
+    }
+    if let Err(err) = writer
+        .write_all(format!("{call}\n").as_bytes())
+        .and_then(|()| writer.flush())
+    {
+        return if is_io_timeout(&err) {
+            DaemonRpcResult::Timeout(format!("request write timed out: {err}"))
+        } else {
+            DaemonRpcResult::Unreachable(format!("request write failed: {err}"))
+        };
+    }
     line.clear();
-    reader.read_line(&mut line).ok()?;
-    let resp: Value = serde_json::from_str(line.trim()).ok()?;
-    let res = resp.get("result")?;
-    if let Some(sc) = res.get("structuredContent") {
-        return Some(sc.clone());
+    match reader.read_line(&mut line) {
+        Ok(0) => return DaemonRpcResult::Unreachable("daemon closed before replying".into()),
+        Ok(_) => {}
+        Err(err) => {
+            return if is_io_timeout(&err) {
+                DaemonRpcResult::Timeout(format!("reply read timed out: {err}"))
+            } else {
+                DaemonRpcResult::Unreachable(format!("reply read failed: {err}"))
+            };
+        }
     }
-    serde_json::from_str(res.pointer("/content/0/text")?.as_str()?).ok()
+    let resp: Value = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
+        Err(err) => return DaemonRpcResult::BadReply(format!("invalid JSON-RPC reply: {err}")),
+    };
+    if let Some(err_obj) = resp.get("error") {
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| err_obj.to_string(), str::to_string);
+        return DaemonRpcResult::ErrorReply(msg);
+    }
+    let Some(res) = resp.get("result") else {
+        return DaemonRpcResult::BadReply("JSON-RPC reply missing result field".into());
+    };
+    if res.get("isError").and_then(Value::as_bool) == Some(true) {
+        let msg = res
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .map_or_else(
+                || "daemon tool call returned isError=true".into(),
+                str::to_string,
+            );
+        return DaemonRpcResult::ErrorReply(msg);
+    }
+    if let Some(sc) = res.get("structuredContent") {
+        return DaemonRpcResult::Ok(sc.clone());
+    }
+    let Some(text) = res.pointer("/content/0/text").and_then(Value::as_str) else {
+        return DaemonRpcResult::BadReply("JSON-RPC result missing structuredContent/text".into());
+    };
+    match serde_json::from_str::<Value>(text) {
+        Ok(v) => DaemonRpcResult::Ok(v),
+        Err(err) => DaemonRpcResult::BadReply(format!("invalid JSON in tool text reply: {err}")),
+    }
 }
 
 fn fast_ipc_ring() -> &'static Mutex<FastIpcRing> {
@@ -5561,18 +7776,25 @@ fn next_fast_ipc_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-fn try_daemon_tool_call(
+fn try_daemon_tool_call_once(
     data_dir: &Path,
     opcode: u16,
     tool_name: &str,
     arguments: &Value,
     timeout_ms: u64,
-) -> Option<Value> {
-    let ep_raw = fs::read_to_string(data_dir.join(".serve.endpoint")).ok()?;
+) -> DaemonRpcResult {
+    let ep_raw = match fs::read_to_string(data_dir.join(".serve.endpoint")) {
+        Ok(s) => s,
+        Err(err) => return DaemonRpcResult::Unreachable(format!("endpoint unavailable: {err}")),
+    };
     let parts: Vec<&str> = ep_raw.split_whitespace().collect();
     let [addr_part, token, pid_part] = parts.as_slice() else {
-        return None;
+        return DaemonRpcResult::BadReply("malformed .serve.endpoint".into());
     };
+    let hook_token = fs::read_to_string(data_dir.join(".serve.hook"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let control_token = fs::read_to_string(data_dir.join(".serve.control"))
         .ok()
         .map(|s| s.trim().to_string())
@@ -5592,27 +7814,36 @@ fn try_daemon_tool_call(
         }
     });
 
-    // Record checksum-verified 128-byte IPC frame in bounded flight-recorder ring (no immediate pop/discard!).
+    // Record checksum-verified 128-byte IPC frame in bounded flight-recorder ring.
     let frame_tag = format!("{tool_name}:{pid_part}");
     let frame = FastIpcFrame::new(next_fast_ipc_seq(), opcode, frame_tag.as_bytes());
     let encoded = frame.encode_bytes();
-    let verified = FastIpcFrame::decode_bytes(&encoded).ok()?;
-    if let Ok(mut ring) = fast_ipc_ring().lock() {
+    if let Ok(verified) = FastIpcFrame::decode_bytes(&encoded)
+        && let Ok(mut ring) = fast_ipc_ring().lock()
+    {
         ring.push_frame(verified);
     }
 
     #[cfg(unix)]
     if *addr_part == "unix" {
         let timeout = Duration::from_millis(timeout_ms.max(50));
-        let mut stream =
-            std::os::unix::net::UnixStream::connect(data_dir.join(".serve.sock")).ok()?;
+        let stream = match std::os::unix::net::UnixStream::connect(data_dir.join(".serve.sock")) {
+            Ok(s) => s,
+            Err(err) => return DaemonRpcResult::Unreachable(format!("unix connect failed: {err}")),
+        };
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
-        let mut reader = BufReader::new(stream.try_clone().ok()?);
-        return exchange_rpc(
+        let cloned = match stream.try_clone() {
+            Ok(c) => c,
+            Err(err) => return DaemonRpcResult::Unreachable(format!("unix clone failed: {err}")),
+        };
+        let mut reader = BufReader::new(cloned);
+        let mut writer = stream;
+        return exchange_rpc_detailed(
             &mut reader,
-            &mut stream,
+            &mut writer,
             token,
+            hook_token.as_deref(),
             control_token.as_deref(),
             &expected_welcome,
             &call,
@@ -5622,6 +7853,7 @@ fn try_daemon_tool_call(
     if let Some(pipe_path) = addr_part.strip_prefix("pipe:") {
         let pipe_path_owned = pipe_path.to_string();
         let token_owned = (*token).to_string();
+        let hook_owned = hook_token;
         let control_owned = control_token;
         let welcome_owned = expected_welcome;
         let call_owned = call;
@@ -5637,17 +7869,23 @@ fn try_daemon_tool_call(
                     .open(&pipe_path_owned)
                 {
                     Ok(mut pipe) => {
-                        let res = pipe.try_clone().ok().and_then(|cloned| {
-                            let mut reader = BufReader::new(cloned);
-                            exchange_rpc(
-                                &mut reader,
-                                &mut pipe,
-                                &token_owned,
-                                control_owned.as_deref(),
-                                &welcome_owned,
-                                &call_owned,
-                            )
-                        });
+                        let res = match pipe.try_clone() {
+                            Ok(cloned) => {
+                                let mut reader = BufReader::new(cloned);
+                                exchange_rpc_detailed(
+                                    &mut reader,
+                                    &mut pipe,
+                                    &token_owned,
+                                    hook_owned.as_deref(),
+                                    control_owned.as_deref(),
+                                    &welcome_owned,
+                                    &call_owned,
+                                )
+                            }
+                            Err(err) => {
+                                DaemonRpcResult::Unreachable(format!("pipe clone failed: {err}"))
+                            }
+                        };
                         let _ = tx.send(res);
                         return;
                     }
@@ -5656,78 +7894,539 @@ fn try_daemon_tool_call(
                         attempt = attempt.saturating_add(1);
                         std::thread::sleep(Duration::from_millis(sleep_ms));
                     }
-                    Err(_) => {
-                        let _ = tx.send(None);
+                    Err(err) => {
+                        let _ = tx.send(DaemonRpcResult::Unreachable(format!(
+                            "pipe open failed: {err}"
+                        )));
                         return;
                     }
                 }
             }
-            let _ = tx.send(None);
+            let _ = tx.send(DaemonRpcResult::Timeout("pipe open timed out".into()));
         });
-        return rx.recv_timeout(budget).ok().flatten();
+        return match rx.recv_timeout(budget) {
+            Ok(res) => res,
+            Err(_) => DaemonRpcResult::Timeout(format!("pipe RPC timed out after {timeout_ms}ms")),
+        };
     }
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, addr_part.parse::<u16>().ok()?));
-    let timeout = Duration::from_millis(timeout_ms);
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let port = match addr_part.parse::<u16>() {
+        Ok(p) => p,
+        Err(err) => return DaemonRpcResult::BadReply(format!("invalid endpoint port: {err}")),
+    };
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let timeout = Duration::from_millis(timeout_ms.max(50));
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(err) => {
+            return if is_io_timeout(&err) {
+                DaemonRpcResult::Timeout(format!("tcp connect timed out: {err}"))
+            } else {
+                DaemonRpcResult::Unreachable(format!("tcp connect failed: {err}"))
+            };
+        }
+    };
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
-    exchange_rpc(
+    let cloned = match stream.try_clone() {
+        Ok(c) => c,
+        Err(err) => return DaemonRpcResult::Unreachable(format!("tcp clone failed: {err}")),
+    };
+    let mut reader = BufReader::new(cloned);
+    exchange_rpc_detailed(
         &mut reader,
         &mut stream,
         token,
+        hook_token.as_deref(),
         control_token.as_deref(),
         &expected_welcome,
         &call,
     )
 }
 
-fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option<Value> {
-    try_daemon_tool_call(
+fn try_daemon_tool_call_detailed(
+    data_dir: &Path,
+    opcode: u16,
+    tool_name: &str,
+    arguments: &Value,
+    timeout_ms: u64,
+    startup_retry_ms: u64,
+) -> DaemonRpcResult {
+    let retry_deadline = Instant::now() + Duration::from_millis(startup_retry_ms);
+    let mut attempt = 0u64;
+    loop {
+        let res = try_daemon_tool_call_once(data_dir, opcode, tool_name, arguments, timeout_ms);
+        match res {
+            DaemonRpcResult::Unreachable(_)
+                if startup_retry_ms > 0 && Instant::now() < retry_deadline =>
+            {
+                let sleep_ms = (35 + attempt.saturating_mul(25)).min(120);
+                attempt = attempt.saturating_add(1);
+                let remaining = retry_deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn try_daemon_tool_call(
+    data_dir: &Path,
+    opcode: u16,
+    tool_name: &str,
+    arguments: &Value,
+    timeout_ms: u64,
+) -> Option<Value> {
+    match try_daemon_tool_call_detailed(data_dir, opcode, tool_name, arguments, timeout_ms, 0) {
+        DaemonRpcResult::Ok(v) => Some(v),
+        _ => None,
+    }
+}
+
+/// How long a check that can block waits for the server's answer. A server reading a large store for the
+/// first time takes seconds, and giving up on it refuses a call no rule is about. It stays inside the
+/// 12 seconds the hook itself has (`arm_hook_watchdog`).
+const BLOCKING_ANSWER_MS: u64 = 8_000;
+
+/// How long a hook that starts the server has for all of it: the start and the first answer.
+const COLD_START_MS: u64 = 10_500;
+
+fn try_daemon_reflex_detailed(
+    data_dir: &Path,
+    params: &Value,
+    timeout_ms: u64,
+    startup_retry_ms: u64,
+) -> DaemonRpcResult {
+    try_daemon_tool_call_detailed(
         data_dir,
         1,
         "session",
         &json!({ "action": "reflex", "params": params }),
         timeout_ms,
+        startup_retry_ms,
     )
 }
 
-fn format_compact_memory_pointers(packet: &Value, max_chars: usize) -> Option<String> {
-    let rows = packet.get("memories").and_then(Value::as_array)?;
-    if rows.is_empty() {
-        return None;
-    }
-    let mut out =
-        String::from("Vestige memory pointers (call recall(handle='<id>') for full text):");
-    let mut added = 0usize;
-    for row in rows.iter().take(3) {
-        let Some(id) = row.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let raw_text = row
-            .get("content")
+fn evaluate_reflex_pretool_reply(
+    rpc: DaemonRpcResult,
+    expected_call: &str,
+    expected_session: &str,
+) -> ReflexPreToolVerdict {
+    let rfx = match rpc {
+        DaemonRpcResult::Ok(v) => v,
+        DaemonRpcResult::Timeout(msg) => {
+            return ReflexPreToolVerdict::CouldNotCheck {
+                reason: format!("Vestige reflex timed out ({msg})."),
+                is_timeout: true,
+            };
+        }
+        DaemonRpcResult::Unreachable(msg) => {
+            return ReflexPreToolVerdict::CouldNotCheck {
+                reason: format!("Vestige reflex server unreachable ({msg})."),
+                is_timeout: false,
+            };
+        }
+        DaemonRpcResult::ErrorReply(msg) => {
+            return ReflexPreToolVerdict::CouldNotCheck {
+                reason: format!("Vestige reflex server returned error ({msg})."),
+                is_timeout: false,
+            };
+        }
+        DaemonRpcResult::BadReply(msg) => {
+            return ReflexPreToolVerdict::CouldNotCheck {
+                reason: format!("Vestige reflex server returned malformed reply ({msg})."),
+                is_timeout: false,
+            };
+        }
+    };
+
+    if rfx
+        .pointer("/hookSpecificOutput/permissionDecision")
+        .and_then(Value::as_str)
+        == Some("deny")
+    {
+        let reason = rfx
+            .pointer("/hookSpecificOutput/permissionDecisionReason")
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        let clean: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if clean.is_empty() {
-            continue;
-        }
-        let clipped: String = if clean.chars().count() > 220 {
-            let head: String = clean.chars().take(217).collect();
-            format!("{head}...")
-        } else {
-            clean
-        };
-        let line = format!("\n- {id}: {clipped}");
-        if out.len() + line.len() > max_chars {
-            break;
-        }
-        out.push_str(&line);
-        added += 1;
+            .unwrap_or("Vestige Reflex denied this call.")
+            .to_string();
+        return ReflexPreToolVerdict::Deny { reason };
     }
-    (added > 0).then_some(out)
+    if rfx.get("continue").and_then(Value::as_bool) == Some(false) {
+        let reason = rfx
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("Vestige Reflex halted loop.")
+            .to_string();
+        return ReflexPreToolVerdict::Deny { reason };
+    }
+
+    let Some(verdict_obj) = rfx.get("vestigeVerdict").and_then(Value::as_object) else {
+        return ReflexPreToolVerdict::CouldNotCheck {
+            reason: "Vestige reflex reply missing explicit vestigeVerdict.".into(),
+            is_timeout: false,
+        };
+    };
+    let verdict_str = verdict_obj
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reply_call = verdict_obj
+        .get("call")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reply_session = verdict_obj
+        .get("session")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reply_event = verdict_obj
+        .get("event")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    if verdict_str == "deny" {
+        let reason = rfx
+            .pointer("/hookSpecificOutput/permissionDecisionReason")
+            .and_then(Value::as_str)
+            .unwrap_or("Vestige Reflex denied this call.")
+            .to_string();
+        return ReflexPreToolVerdict::Deny { reason };
+    }
+    if verdict_str != "allow" {
+        return ReflexPreToolVerdict::CouldNotCheck {
+            reason: format!("Vestige reflex returned non-allow verdict `{verdict_str}`."),
+            is_timeout: false,
+        };
+    }
+    if reply_call != expected_call {
+        return ReflexPreToolVerdict::CouldNotCheck {
+            reason: format!(
+                "Vestige reflex call id mismatch (expected `{expected_call}`, got `{reply_call}`)."
+            ),
+            is_timeout: false,
+        };
+    }
+    if reply_session.is_empty() || reply_session != expected_session {
+        return ReflexPreToolVerdict::CouldNotCheck {
+            reason: format!(
+                "Vestige reflex session mismatch (expected `{expected_session}`, got `{reply_session}`)."
+            ),
+            is_timeout: false,
+        };
+    }
+    if reply_event != "PreToolUse" {
+        return ReflexPreToolVerdict::CouldNotCheck {
+            reason: format!("Vestige reflex event mismatch (got `{reply_event}`)."),
+            is_timeout: false,
+        };
+    }
+    let context = rfx
+        .pointer("/hookSpecificOutput/additionalContext")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    ReflexPreToolVerdict::Allow { context }
+}
+
+const ENFORCEMENT_OFF_MSG: &str = "Vestige enforcement is OFF (--no-enforce or shadow mode).";
+
+/// Fail closed for a hook that could not finish. Antigravity ignores any non-zero exit, so it needs a
+/// normal JSON answer; every other host blocks on exit 2.
+fn exit_fail_closed(rt_lower: &str, is_stop: bool, msg: &str) -> ! {
+    if rt_lower == "antigravity" {
+        let decision = if is_stop { "continue" } else { "deny" };
+        let out = json!({ "decision": decision, "reason": msg });
+        let mut so = std::io::stdout();
+        let _ = writeln!(so, "{out}");
+        let _ = so.flush();
+        std::process::exit(0);
+    }
+    let _ = writeln!(std::io::stderr(), "{msg}");
+    let _ = std::io::stderr().flush();
+    std::process::exit(2);
+}
+
+fn arm_hook_watchdog() {
+    let argv: Vec<String> = std::env::args().map(|a| a.to_ascii_lowercase()).collect();
+    let rt_lower = argv.get(2).cloned().unwrap_or_default();
+    let is_stop = argv.get(3).is_some_and(|e| e.ends_with("stop"));
+    let ms = std::env::var("VESTIGE_HOOK_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(12_000)
+        .min(12_000);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        exit_fail_closed(
+            &rt_lower,
+            is_stop,
+            &format!(
+                "Vestige gate (OP-HOOK-TIMEOUT): internal hook timeout after {ms}ms blocked fail-closed."
+            ),
+        );
+    });
+}
+
+fn resolve_mcp_binary_for_autostart() -> Result<PathBuf, String> {
+    if let Some(raw) = std::env::var_os("VESTIGE_MCP_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(raw);
+        return if p.is_file() {
+            Ok(p)
+        } else {
+            Err(format!("VESTIGE_MCP_BIN not found: {}", p.display()))
+        };
+    }
+    let exe_name = if cfg!(windows) {
+        "vestige-mcp.exe"
+    } else {
+        "vestige-mcp"
+    };
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(dir) = cur.parent()
+    {
+        let sibling = dir.join(exe_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    Ok(PathBuf::from(exe_name))
+}
+
+struct AutostartLockGuard(PathBuf);
+
+impl Drop for AutostartLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn wait_for_endpoint(data_dir: &Path, timeout_ms: u64) -> bool {
+    let ep = data_dir.join(".serve.endpoint");
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if fs::metadata(&ep).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fs::metadata(&ep).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn try_autostart_daemon(data_dir: &Path) -> Result<bool, String> {
+    let bin = resolve_mcp_binary_for_autostart()?;
+    if let Err(e) = fs::create_dir_all(data_dir) {
+        return Err(format!("create data dir failed: {e}"));
+    }
+    let lock_path = data_dir.join(".serve.autostart.lock");
+    if let Ok(meta) = fs::metadata(&lock_path)
+        && let Ok(age) = meta.modified().and_then(|m| {
+            std::time::SystemTime::now()
+                .duration_since(m)
+                .map_err(|_| std::io::Error::other("clock skew"))
+        })
+        && age > Duration::from_secs(15)
+    {
+        let _ = fs::remove_file(&lock_path);
+    }
+    let mut lock_file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(wait_for_endpoint(data_dir, 7_000));
+        }
+        Err(err) => return Err(format!("autostart lock failed: {err}")),
+    };
+    let _guard = AutostartLockGuard(lock_path);
+    let _ = writeln!(lock_file, "{}", std::process::id());
+    let _ = lock_file.flush();
+    drop(lock_file);
+
+    if let Err(err) = detached::spawn_server(&bin, data_dir) {
+        return Err(format!("spawn `{}` failed: {err}", bin.display()));
+    }
+    Ok(wait_for_endpoint(data_dir, 7_000))
+}
+
+fn emit_dispatch_pretool_deny_with_sys(
+    rt_lower: &str,
+    rule: &str,
+    reason: &str,
+    system_message: Option<&str>,
+) {
+    let (code, mut stdout_json, stderr_msg) = format_dispatch_pretool_deny(rt_lower, rule, reason);
+    if let (Some(sm), Some(Value::Object(map))) = (system_message, &mut stdout_json)
+        && !sm.trim().is_empty()
+    {
+        map.insert("systemMessage".into(), json!(sm));
+    }
+    emit_dispatch_output((code, stdout_json, stderr_msg));
+}
+
+fn append_system_message(base: Option<&str>, extra: &str) -> String {
+    match base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prev) if !prev.contains(extra) => format!("{prev} {extra}"),
+        Some(prev) => prev.to_string(),
+        None => extra.to_string(),
+    }
+}
+
+fn format_compact_memory_pointers(
+    packet: &Value,
+    max_chars: usize,
+) -> (Option<String>, Option<String>) {
+    let cap = max_chars.min(9_000);
+    let mut rule_items: Vec<vestige_hook::rules::OfflineRuleContextItem> = Vec::new();
+    let mut shown_rule_ids: HashSet<String> = HashSet::new();
+    if let Some(rules_arr) = packet.get("rules").and_then(Value::as_array) {
+        for r in rules_arr {
+            if let Ok(item) =
+                serde_json::from_value::<vestige_hook::rules::OfflineRuleContextItem>(r.clone())
+            {
+                shown_rule_ids.insert(item.id.clone());
+                rule_items.push(item);
+            }
+        }
+    }
+    let (rules_block, omitted_ids) = vestige_hook::rules::render_authoritative_rules_block(
+        &rule_items,
+        "Vestige rules (in force):",
+        cap,
+    );
+    let sys_msg = (!omitted_ids.is_empty()).then(|| {
+        format!(
+            "Vestige rule budget capped (9,000 chars): omitted rules [{}].",
+            omitted_ids.join(", ")
+        )
+    });
+
+    let ptr_budget = if rules_block.is_empty() {
+        cap.min(1_200)
+    } else {
+        cap.saturating_sub(rules_block.chars().count() + 2)
+            .min(1_200)
+    };
+    let mut ptr_block: Option<String> = None;
+    if ptr_budget >= 120
+        && let Some(rows) = packet.get("memories").and_then(Value::as_array)
+        && !rows.is_empty()
+    {
+        let mut out =
+            String::from("Vestige memory pointers (call recall(handle='<id>') for full text):");
+        let mut added = 0usize;
+        for row in rows {
+            if added >= 3 {
+                break;
+            }
+            let Some(id) = row.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if shown_rule_ids.contains(id) {
+                continue;
+            }
+            let raw_text = row
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let clean: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if clean.is_empty() {
+                continue;
+            }
+            let clipped: String = if clean.chars().count() > 220 {
+                let head: String = clean.chars().take(217).collect();
+                format!("{head}...")
+            } else {
+                clean
+            };
+            let line = format!("\n- {id}: {clipped}");
+            if out.len() + line.len() > ptr_budget {
+                break;
+            }
+            out.push_str(&line);
+            added += 1;
+        }
+        if added > 0 {
+            ptr_block = Some(out);
+        }
+    }
+
+    let combined = match (rules_block.is_empty(), ptr_block) {
+        (false, Some(ptrs)) => Some(format!("{rules_block}\n\n{ptrs}")),
+        (false, None) => Some(rules_block),
+        (true, Some(ptrs)) => Some(ptrs),
+        (true, None) => None,
+    };
+    (combined, sys_msg)
+}
+
+fn render_offline_rules_fallback(data_dir: &Path, cwd: &str) -> (Option<String>, Option<String>) {
+    match vestige_hook::rules::load_offline_rules_context(data_dir) {
+        Ok(mut items) => {
+            if items.is_empty()
+                && !vestige_hook::rules::rules_context_path(data_dir).exists()
+                && let Ok(Some(snap)) = vestige_hook::rules::try_load_snapshot(data_dir)
+            {
+                items = snap
+                    .rules
+                    .into_iter()
+                    .map(|r| vestige_hook::rules::OfflineRuleContextItem {
+                        id: r.source_memory_id,
+                        node_type: "rule".to_string(),
+                        content: r.summary,
+                        enforced: true,
+                        tags: if r.explicit_owner {
+                            vec!["owner-directive".to_string()]
+                        } else {
+                            Vec::new()
+                        },
+                        repo_roots: Vec::new(),
+                    })
+                    .collect();
+            }
+            let cwd_opt = (!cwd.trim().is_empty()).then_some(cwd);
+            let filtered: Vec<_> = items
+                .into_iter()
+                .filter(|it| vestige_hook::rules::offline_rule_matches_cwd(it, cwd_opt))
+                .collect();
+            let (block, omitted) = vestige_hook::rules::render_authoritative_rules_block(
+                &filtered,
+                "Vestige rules (in force, offline signed copy):",
+                9_000,
+            );
+            let ctx = (!block.is_empty()).then_some(block);
+            let mut sys = String::from(
+                "Vestige server is unreachable; loaded signed local rules copy (offline mode).",
+            );
+            if !omitted.is_empty() {
+                let _ = write!(sys, " Omitted rules (budget cap): {}.", omitted.join(", "));
+            }
+            (ctx, Some(sys))
+        }
+        Err(err) => (
+            None,
+            Some(format!(
+                "Vestige server is unreachable and offline signed rules copy failed verification ({err})."
+            )),
+        ),
+    }
+}
+
+fn attach_system_message(out_val: Option<Value>, sys_msg: Option<&str>) -> Option<Value> {
+    let Some(sm) = sys_msg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return out_val;
+    };
+    match out_val {
+        Some(Value::Object(mut map)) => {
+            map.insert("systemMessage".into(), json!(sm));
+            Some(Value::Object(map))
+        }
+        _ => Some(json!({ "systemMessage": sm })),
+    }
 }
 
 fn extract_prompt_text(parsed: &Value) -> &str {
@@ -5756,7 +8455,7 @@ fn try_daemon_prompt_memory(
     runtime: &str,
     prompt: &str,
     timeout_ms: u64,
-) -> Result<Option<String>, &'static str> {
+) -> Result<(Option<String>, Option<String>), &'static str> {
     if prompt.trim().is_empty() {
         return Err("empty_prompt");
     }
@@ -5779,7 +8478,7 @@ fn try_daemon_prompt_memory(
     ) else {
         return Err("daemon_timeout_or_unreachable");
     };
-    Ok(format_compact_memory_pointers(&pkt, 1_200))
+    Ok(format_compact_memory_pointers(&pkt, 9_000))
 }
 
 fn default_store_data_dir() -> PathBuf {
@@ -5805,12 +8504,47 @@ fn resolve_extra_rule_dirs(primary: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+enum TranscriptReadOutcome {
+    NoPath,
+    NoText,
+    Found(String),
+    ReadError { path: String, reason: String },
+}
+
+#[cfg_attr(not(test), allow(dead_code, reason = "short form used only by tests"))]
 fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
-    let path = Path::new(path_str);
-    if path_str.trim().is_empty() || !path.is_file() {
-        return None;
+    match read_transcript_last_assistant_message_detailed(path_str) {
+        TranscriptReadOutcome::Found(s) => Some(s),
+        _ => None,
     }
-    let (buf, _) = read_tail_window(path, 65_536, true)?;
+}
+
+fn read_transcript_last_assistant_message_detailed(path_str: &str) -> TranscriptReadOutcome {
+    if path_str.trim().is_empty() {
+        return TranscriptReadOutcome::NoPath;
+    }
+    let path = Path::new(path_str);
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            return TranscriptReadOutcome::ReadError {
+                path: path_str.to_string(),
+                reason: err.to_string(),
+            };
+        }
+    };
+    if !meta.is_file() {
+        return TranscriptReadOutcome::ReadError {
+            path: path_str.to_string(),
+            reason: "transcript path is not a regular file".to_string(),
+        };
+    }
+    let Some((buf, _)) = read_tail_window(path, 65_536, true) else {
+        return TranscriptReadOutcome::ReadError {
+            path: path_str.to_string(),
+            reason: "failed reading transcript tail".to_string(),
+        };
+    };
     for line in buf.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -5833,14 +8567,14 @@ fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
         }) {
-            return Some(s.to_string());
+            return TranscriptReadOutcome::Found(s.to_string());
         }
         let is_assistant = json_str(&v, &["role", "/message/role"]) == Some("assistant")
             || (json_str(&v, &["type"]) == Some("PLANNER_RESPONSE")
                 && json_str(&v, &["source"]) == Some("MODEL"));
         if is_assistant && let Some(content) = json_val(&v, &["content", "/message/content"]) {
             if let Some(s) = content.as_str().filter(|s| !s.trim().is_empty()) {
-                return Some(s.to_string());
+                return TranscriptReadOutcome::Found(s.to_string());
             }
             if let Some(blocks) = content.as_array() {
                 let joined: Vec<&str> = blocks
@@ -5850,12 +8584,12 @@ fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
                     .filter(|s| !s.trim().is_empty())
                     .collect();
                 if !joined.is_empty() {
-                    return Some(joined.join("\n"));
+                    return TranscriptReadOutcome::Found(joined.join("\n"));
                 }
             }
         }
     }
-    None
+    TranscriptReadOutcome::NoText
 }
 
 fn stop_block_counter_path(data_dir: &Path, session_id: &str) -> PathBuf {
@@ -5894,6 +8628,7 @@ fn check_stop_compiled_rules(
     ) {
         Ok(s) => s,
         Err(err) => {
+            let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir);
             let reason = format!("Vestige Active Rule Gate [OP-RULES-CORRUPT]: {err}");
             return Some((
                 reason.clone(),
@@ -5929,7 +8664,29 @@ fn check_stop_compiled_rules(
     if !engine.is_satisfiable() {
         return None;
     }
-    let violations = engine.evaluate_stop_message(assistant_msg);
+    let waivers = match vestige_hook::rules::waivers::load_active_waivers(data_dir) {
+        Ok(w) => w,
+        Err(werr) => {
+            let reason = format!("Vestige Active Rule Gate [OP-WAIVER-CORRUPT]: {werr}");
+            return Some((
+                reason.clone(),
+                EvalVerdict {
+                    deny: true,
+                    rule_id: Some("OP-WAIVER-CORRUPT".into()),
+                    owasp_asi: Some("ASI01".into()),
+                    reason,
+                    latency_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                },
+            ));
+        }
+    };
+    let violations: Vec<_> = engine
+        .evaluate_stop_message(assistant_msg)
+        .into_iter()
+        .filter(|v| {
+            !vestige_hook::rules::waivers::is_waived(&waivers, &[&v.rule_id, &v.source_memory_id])
+        })
+        .collect();
     if violations.is_empty() {
         reset_stop_rule_blocks(data_dir, session_id);
         return None;
@@ -5939,28 +8696,36 @@ fn check_stop_compiled_rules(
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
-    if prev_blocks >= MAX_STOP_RULE_BLOCKS {
-        return None;
-    }
     let next_blocks = prev_blocks.saturating_add(1);
     if let Some(parent) = counter_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::write(&counter_path, next_blocks.to_string());
-    let details: Vec<String> = violations
-        .iter()
-        .take(3)
-        .map(|v| {
-            format!(
-                "[{}] {} (matched: `{}`)",
-                v.source_memory_id, v.summary, v.matched_snippet
-            )
-        })
-        .collect();
-    let reason = format!(
-        "Vestige Active Rule Gate [MEM-RULE] ({next_blocks}/{MAX_STOP_RULE_BLOCKS}): {}",
-        details.join("; ")
+    let mut reason = format!(
+        "Stop block #{next_blocks} | Open debts ({}):",
+        violations.len()
     );
+    for (idx, v) in violations.iter().take(3).enumerate() {
+        let rule_full = full_offline_rule_text(data_dir, &v.source_memory_id, &v.summary);
+        let _ = write!(
+            reason,
+            "\n{}. Vestige Active Rule Gate [MEM-RULE] [{}] {} (matched: `{}`). Clear with: rewrite your final reply without `{}` (or the owner can run `vestige waive {}` in a terminal).",
+            idx + 1,
+            v.source_memory_id,
+            rule_full,
+            v.matched_snippet,
+            v.matched_snippet,
+            v.rule_id
+        );
+    }
+    if violations.len() > 3 {
+        let _ = write!(
+            reason,
+            "\n... and {} more active rule violation(s).",
+            violations.len() - 3
+        );
+    }
+    reason.push_str("\nTake the next step now.");
     Some((
         reason.clone(),
         EvalVerdict {
@@ -5971,6 +8736,157 @@ fn check_stop_compiled_rules(
             latency_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         },
     ))
+}
+
+fn has_active_stop_output_rules(data_dir: &Path) -> Result<bool, String> {
+    let snap =
+        vestige_hook::rules::try_load_merged_snapshot(data_dir, &resolve_extra_rule_dirs(data_dir))
+            .map_err(|e| e.to_string())?;
+    Ok(snap.rules.iter().any(|r| {
+        matches!(
+            r.surface,
+            vestige_hook::rules::RuleSurface::AllOutput
+                | vestige_hook::rules::RuleSurface::PublicCopy
+        )
+    }))
+}
+
+fn emit_dispatch_stop_block_with_sys(rt_lower: &str, reason: &str, system_message: Option<&str>) {
+    let (code, mut stdout_json, stderr_msg) = format_dispatch_stop_block(rt_lower, reason);
+    if let (Some(sm), Some(Value::Object(map))) = (system_message, &mut stdout_json)
+        && !sm.trim().is_empty()
+    {
+        map.insert("systemMessage".into(), json!(sm));
+    }
+    emit_dispatch_output((code, stdout_json, stderr_msg));
+}
+
+fn trim_ipc_field_str(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = raw.get(..end).unwrap_or("");
+    format!("{head} ... [trimmed {} bytes for IPC]", raw.len() - end)
+}
+
+fn sanitize_tool_input_for_ipc(v: &Value) -> Value {
+    let Value::Object(map) = v else {
+        return v.clone();
+    };
+    let mut out = map.clone();
+    for key in [
+        "originalFile",
+        "original_file",
+        "oldFileContent",
+        "old_file_content",
+        "old_content",
+    ] {
+        if let Some(s) = out.get(key).and_then(Value::as_str)
+            && s.len() > 64 * 1024
+        {
+            out.insert(key.to_string(), json!(trim_ipc_field_str(s, 64 * 1024)));
+        }
+    }
+    Value::Object(out)
+}
+
+fn pending_post_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("reflex").join("pending_post")
+}
+
+fn spool_pending_post(data_dir: &Path, session_id: &str, params: &Value) {
+    let dir = pending_post_dir(data_dir);
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let key = if session_id.trim().is_empty() {
+        "default"
+    } else {
+        session_id.trim()
+    };
+    let hash = sha256_hex(key.as_bytes());
+    let name = format!("{}.jsonl", hash.get(..16).unwrap_or(&hash));
+    let path = dir.join(name);
+    let Ok(line) = serde_json::to_string(params) else {
+        return;
+    };
+    if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(fh, "{line}");
+        let _ = fh.flush();
+    }
+}
+
+fn replay_pending_post_spool(data_dir: &Path) -> Result<(), String> {
+    let dir = pending_post_dir(data_dir);
+    let entries = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("read pending_post dir failed: {err}")),
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect();
+    files.sort();
+    for path in files {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("read `{}` failed: {e}", path.display()))?;
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.is_empty() {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        for (idx, line) in lines.iter().enumerate() {
+            let val: Value = serde_json::from_str(line).map_err(|e| {
+                format!(
+                    "invalid spooled PostToolUse entry in `{}`: {e}",
+                    path.display()
+                )
+            })?;
+            match try_daemon_reflex_detailed(data_dir, &val, 2_500, 0) {
+                DaemonRpcResult::Ok(_) => {}
+                DaemonRpcResult::Timeout(msg)
+                | DaemonRpcResult::Unreachable(msg)
+                | DaemonRpcResult::ErrorReply(msg)
+                | DaemonRpcResult::BadReply(msg) => {
+                    let rem = lines.get(idx..).unwrap_or(&[]).join("\n");
+                    if !rem.is_empty() {
+                        let _ = fs::write(&path, format!("{rem}\n"));
+                    }
+                    return Err(format!(
+                        "failed replaying offline PostToolUse spool ({msg}); refusing stale state"
+                    ));
+                }
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
+    Ok(())
+}
+
+fn full_offline_rule_text(data_dir: &Path, mem_id: &str, fallback: &str) -> String {
+    vestige_hook::rules::load_offline_rules_context(data_dir)
+        .ok()
+        .and_then(|items| {
+            items
+                .into_iter()
+                .find(|item| item.id == mem_id)
+                .map(|item| {
+                    item.content
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                })
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 fn format_stop_stderr(
@@ -5985,7 +8901,7 @@ fn format_stop_stderr(
     let short_src = receipt.map_or(&*action_digest, |r| r.digest.as_str());
     let receipt_short = short_src.get(..16).unwrap_or(short_src);
     format!(
-        "OPERATOR: STOPPED ({rule} {asi}): {} Receipt: {receipt_short}\nNext: do not retry it; call precedent(rule=\"{rule}\") to inspect the receipt before proposing an alternative.\nProof: recall(handle=\"op-receipt-{receipt_short}\") | Rule: recall(handle=\"op-rule-{rule}\") | ALLOW ONCE {action_digest}",
+        "OPERATOR: STOPPED ({rule} {asi}): {} Receipt: {receipt_short}\nNext: do not retry it; call recall(handle=\"op-receipt-{receipt_short}\") to inspect the receipt before proposing an alternative.\nProof: recall(handle=\"op-receipt-{receipt_short}\") | Rule: recall(handle=\"op-rule-{rule}\") | ALLOW ONCE {action_digest}",
         verdict.reason
     )
 }
@@ -5996,6 +8912,12 @@ fn format_dispatch_deny(
     msg: &str,
 ) -> (i32, Option<Value>, Option<String>) {
     match rt_lower {
+        // Antigravity only keeps the agent running on "continue"; any other value lets it stop.
+        "antigravity" if is_stop => (
+            0,
+            Some(json!({ "decision": "continue", "reason": msg })),
+            None,
+        ),
         "antigravity" | "gemini" | "gemini-cli" => {
             (0, Some(json!({ "decision": "deny", "reason": msg })), None)
         }
@@ -6009,6 +8931,7 @@ fn format_dispatch_deny(
             }),
             None,
         ),
+        "copilot" if is_stop => (0, Some(json!({ "decision": "block", "reason": msg })), None),
         "copilot" => (
             0,
             Some(json!({ "permissionDecision": "deny", "permissionDecisionReason": msg })),
@@ -6071,6 +8994,23 @@ fn format_dispatch_context(rt_lower: &str, canonical_ev: &str, ctx_text: &str) -
                 "additionalContext": ctx_text
             }
         })),
+    }
+}
+
+/// Cursor treats a silent hook as a failed one and blocks the call, so an allow must be said aloud.
+fn emit_dispatch_allow(rt_lower: &str, out: Option<Value>) {
+    let out = if rt_lower == "cursor" {
+        let mut map = match out {
+            Some(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        map.insert("permission".into(), json!("allow"));
+        Some(Value::Object(map))
+    } else {
+        out
+    };
+    if let Some(val) = out {
+        println!("{val}");
     }
 }
 
@@ -6197,6 +9137,15 @@ fn run_gate_cmd(args: &[String]) {
     let (mut cli_data_dir, mut cli_completed) = (None, Vec::new());
     let mut i = 1;
     while let Some(arg) = args.get(i).map(String::as_str) {
+        if let Some(dir_val) = arg.strip_prefix("--data-dir=") {
+            if dir_val.trim().is_empty() {
+                eprintln!("Vestige Gate [OP-PARSE-FAIL]: `--data-dir=` requires a path.");
+                std::process::exit(2);
+            }
+            cli_data_dir = Some(PathBuf::from(dir_val));
+            i += 1;
+            continue;
+        }
         if let Some(mode_val) = arg.strip_prefix("--mode=") {
             let Some(parsed_mode) = HookMode::parse_str(mode_val) else {
                 eprintln!(
@@ -6349,6 +9298,8 @@ fn run_dispatch_cmd(args: &[String]) {
     let write_receipt = !args.iter().any(|a| a == "--no-receipt");
     let with_reflex = args.iter().any(|a| a == "--with-reflex");
     let mut mode = HookMode::from_env();
+    let mut explicit_cli_mode = false;
+    let mut cli_data_dir: Option<PathBuf> = None;
     let mut skip_next = false;
     for (idx, a) in args.iter().enumerate().skip(3) {
         if skip_next {
@@ -6363,6 +9314,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 std::process::exit(2);
             };
             mode = m;
+            explicit_cli_mode = true;
         } else if a == "--mode" {
             let Some(raw_m) = args.get(idx + 1) else {
                 eprintln!("OP-PARSE-FAIL: --mode requires enforce or shadow");
@@ -6375,30 +9327,39 @@ fn run_dispatch_cmd(args: &[String]) {
                 std::process::exit(2);
             };
             mode = m;
+            explicit_cli_mode = true;
             skip_next = true;
-        } else if a == "--data-dir" {
-            if args.get(idx + 1).is_none() {
+        } else if let Some(dir_val) = a.strip_prefix("--data-dir=") {
+            if dir_val.trim().is_empty() {
                 eprintln!("OP-PARSE-FAIL: --data-dir requires a path");
                 std::process::exit(2);
             }
+            cli_data_dir = Some(PathBuf::from(dir_val));
+        } else if a == "--data-dir" {
+            let Some(dir_val) = args.get(idx + 1).filter(|s| !s.trim().is_empty()) else {
+                eprintln!("OP-PARSE-FAIL: --data-dir requires a path");
+                std::process::exit(2);
+            };
+            cli_data_dir = Some(PathBuf::from(dir_val));
             skip_next = true;
         } else if !matches!(
             a.as_str(),
             "--no-receipt" | "--with-reflex" | "--no-enforce"
-        ) && !a.starts_with("--data-dir=")
-        {
+        ) {
             eprintln!("OP-PARSE-FAIL: unknown vestige-hook dispatch flag `{a}`");
             std::process::exit(2);
         }
     }
-    let no_enforce = args.iter().any(|a| a == "--no-enforce") || mode == HookMode::Shadow;
-    let data_dir = args
-        .windows(2)
-        .find_map(|w| match w {
-            [flag, val] if flag == "--data-dir" => Some(PathBuf::from(val)),
-            _ => None,
-        })
-        .unwrap_or_else(default_store_data_dir);
+    // Never allow env `VESTIGE_MODE=shadow` under `--with-reflex` (live reflex hook path).
+    // Preserved ONLY on non-reflex dispatch for locked test `e2e_vestige_hook.rs:1503`.
+    if !explicit_cli_mode
+        && !with_reflex
+        && env_non_empty("VESTIGE_MODE").is_some_and(|v| v.trim().eq_ignore_ascii_case("shadow"))
+    {
+        mode = HookMode::Shadow;
+    }
+    let mut no_enforce = args.iter().any(|a| a == "--no-enforce") || mode == HookMode::Shadow;
+    let data_dir = cli_data_dir.unwrap_or_else(default_store_data_dir);
 
     let rt_lower = runtime.to_ascii_lowercase();
     let ev_lower = raw_event.to_ascii_lowercase();
@@ -6434,6 +9395,10 @@ fn run_dispatch_cmd(args: &[String]) {
     };
 
     let mut req = parse_eval_req(runtime, &raw);
+    if !explicit_cli_mode && req.has_active_subagent_passport() {
+        mode = HookMode::Enforce;
+        no_enforce = args.iter().any(|a| a == "--no-enforce");
+    }
     if req.tool_name.is_empty() {
         req.tool_name = match ev_lower.as_str() {
             "pre_write_code" | "post_write_code" | "beforefileedit" | "afterfileedit" => {
@@ -6555,49 +9520,140 @@ fn run_dispatch_cmd(args: &[String]) {
     ) {
         reset_stop_rule_blocks(&data_dir, &session_id);
         let prompt = extract_prompt_text(&parsed);
-        if with_reflex && !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
-            let rfx_params = json!({
-                "event": "UserPromptSubmit",
-                "session": session_id,
-                "call": call_id,
-                "prompt": prompt,
-                "cwd": cwd,
-                "host": runtime,
-                "agent": req.agent_id.unwrap_or_default(),
-            });
+        if with_reflex && !session_id.is_empty() {
             let mut ctx_parts: Vec<String> = Vec::new();
-            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 12_000)
-                && let Some(ctx_text) = rfx
-                    .pointer("/hookSpecificOutput/additionalContext")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                ctx_parts.push(ctx_text.to_string());
+            let mut sys_msgs: Vec<String> = Vec::new();
+            let mut daemon_answered = false;
+            if data_dir.join(".serve.endpoint").is_file() {
+                let shared_deadline = Instant::now() + Duration::from_millis(8_000);
+                let remaining_ms = || -> u64 {
+                    u64::try_from(
+                        shared_deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis(),
+                    )
+                    .unwrap_or(0)
+                    .min(8_000)
+                };
+                let rfx_params = json!({
+                    "event": "UserPromptSubmit",
+                    "session": session_id,
+                    "call": call_id,
+                    "prompt": prompt,
+                    "cwd": cwd,
+                    "host": runtime,
+                    "agent": req.agent_id.unwrap_or_default(),
+                });
+                let rem1 = remaining_ms();
+                let rfx_ctx = if rem1 > 0 {
+                    match try_daemon_reflex_detailed(&data_dir, &rfx_params, rem1, 0) {
+                        DaemonRpcResult::Ok(rfx) => {
+                            daemon_answered = true;
+                            if let Some(sm) = rfx
+                                .get("systemMessage")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                sys_msgs.push(sm.to_string());
+                            }
+                            rfx.pointer("/hookSpecificOutput/additionalContext")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let rem2 = remaining_ms();
+                if rem2 > 0 {
+                    match try_daemon_prompt_memory(
+                        &data_dir,
+                        &session_id,
+                        &cwd,
+                        runtime,
+                        prompt,
+                        rem2,
+                    ) {
+                        Ok((mem_opt, mem_sys)) => {
+                            daemon_answered = true;
+                            if let Some(sm) = mem_sys {
+                                sys_msgs.push(sm);
+                            }
+                            if let Some(mem_ptrs) = mem_opt {
+                                ctx_parts.push(mem_ptrs);
+                            }
+                        }
+                        Err("daemon_timeout_or_unreachable") => {
+                            daemon_answered = false;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if let Some(rc) = rfx_ctx {
+                    let used: usize = ctx_parts.iter().map(String::len).sum();
+                    if used + 2 + rc.len() <= 9_000 {
+                        ctx_parts.push(rc);
+                    }
+                }
             }
-            if let Ok(Some(mem_ptrs)) =
-                try_daemon_prompt_memory(&data_dir, &session_id, &cwd, runtime, prompt, 12_000)
-            {
-                ctx_parts.push(mem_ptrs);
+            if !daemon_answered {
+                let (off_ctx, off_sys) = render_offline_rules_fallback(&data_dir, &cwd);
+                if let Some(oc) = off_ctx {
+                    ctx_parts.push(oc);
+                }
+                if let Some(os) = off_sys {
+                    sys_msgs.push(os);
+                }
+            }
+            if no_enforce {
+                sys_msgs.push(ENFORCEMENT_OFF_MSG.to_string());
             }
             let combined = ctx_parts.join("\n\n");
-            if let Some(out) = format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined) {
+            let ctx_out = format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined);
+            if ctx_out.is_none() && !daemon_answered && !combined.trim().is_empty() {
+                sys_msgs.push(combined);
+            }
+            let sys_combined = (!sys_msgs.is_empty()).then(|| sys_msgs.join(" "));
+            let out_val = attach_system_message(ctx_out, sys_combined.as_deref());
+            if let Some(out) = out_val {
                 println!("{out}");
             }
+        } else if no_enforce
+            && let Some(out) = attach_system_message(None, Some(ENFORCEMENT_OFF_MSG))
+        {
+            println!("{out}");
         }
         return;
     }
 
     if is_stop {
-        let stop_msg = req
-            .last_assistant_message
-            .clone()
-            .or_else(|| {
-                req.transcript_path
-                    .as_deref()
-                    .and_then(read_transcript_last_assistant_message)
-            })
-            .unwrap_or_default();
+        let stop_msg = if let Some(msg) = req.last_assistant_message.clone() {
+            msg
+        } else if let Some(tp) = req.transcript_path.as_deref() {
+            match read_transcript_last_assistant_message_detailed(tp) {
+                TranscriptReadOutcome::Found(msg) => msg,
+                TranscriptReadOutcome::ReadError { path, reason } => {
+                    if !no_enforce && has_active_stop_output_rules(&data_dir).unwrap_or(true) {
+                        let block_msg = format!(
+                            "Vestige gate (OP-STOP-UNREADABLE): could not read transcript `{path}` ({reason}). Cannot verify Stop output rules safely."
+                        );
+                        let sys_msg = format!(
+                            "Vestige gate (OP-STOP-UNREADABLE): transcript unreadable at `{path}` ({reason})."
+                        );
+                        emit_dispatch_stop_block_with_sys(&rt_lower, &block_msg, Some(&sys_msg));
+                        return;
+                    }
+                    String::new()
+                }
+                TranscriptReadOutcome::NoPath | TranscriptReadOutcome::NoText => String::new(),
+            }
+        } else {
+            String::new()
+        };
         if let Some((reason, verdict)) =
             check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
         {
@@ -6623,25 +9679,95 @@ fn run_dispatch_cmd(args: &[String]) {
                 return;
             }
         }
-        if !session_id.is_empty() && with_reflex {
+        if with_reflex {
+            if session_id.trim().is_empty() {
+                if !no_enforce {
+                    emit_dispatch_output(format_dispatch_stop_block(
+                        &rt_lower,
+                        "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on Stop; blocked fail-closed.",
+                    ));
+                }
+                return;
+            }
+            if let Err(replay_err) = replay_pending_post_spool(&data_dir) {
+                if !no_enforce {
+                    emit_dispatch_output(format_dispatch_stop_block(
+                        &rt_lower,
+                        &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
+                    ));
+                }
+                return;
+            }
             let rfx_params = json!({
                 "event": "Stop",
                 "session": session_id,
                 "call": call_id,
                 "cwd": cwd,
                 "host": runtime,
+                "agent": req.agent_id.as_deref().unwrap_or(""),
                 "last_assistant_message": stop_msg,
             });
-            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 2_500)
-                && !no_enforce
-                && rfx.get("decision").and_then(Value::as_str) == Some("block")
-            {
-                let reason = rfx
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Vestige Reflex blocked Stop.");
-                emit_dispatch_output(format_dispatch_stop_block(&rt_lower, reason));
+            let startup_retry_ms = if no_enforce { 0 } else { 1_500 };
+            match try_daemon_reflex_detailed(
+                &data_dir,
+                &rfx_params,
+                BLOCKING_ANSWER_MS,
+                startup_retry_ms,
+            ) {
+                DaemonRpcResult::Ok(rfx) => {
+                    let base_sys = rfx.get("systemMessage").and_then(Value::as_str);
+                    let eff_sys =
+                        no_enforce.then(|| append_system_message(base_sys, ENFORCEMENT_OFF_MSG));
+                    let sys_msg = eff_sys.as_deref().or(base_sys);
+                    if !no_enforce && rfx.get("decision").and_then(Value::as_str) == Some("block") {
+                        let reason = rfx
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Vestige Reflex blocked Stop.");
+                        emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
+                    } else if let Some(msg) = sys_msg {
+                        emit_dispatch_output((0, Some(json!({ "systemMessage": msg })), None));
+                    }
+                }
+                DaemonRpcResult::Timeout(msg) => {
+                    if !no_enforce {
+                        exit_fail_closed(
+                            &rt_lower,
+                            true,
+                            &format!(
+                                "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on Stop ({msg}); blocked fail-closed."
+                            ),
+                        );
+                    }
+                    emit_dispatch_output((
+                        0,
+                        Some(json!({ "systemMessage": ENFORCEMENT_OFF_MSG })),
+                        None,
+                    ));
+                }
+                DaemonRpcResult::Unreachable(_)
+                | DaemonRpcResult::ErrorReply(_)
+                | DaemonRpcResult::BadReply(_) => {
+                    if no_enforce {
+                        emit_dispatch_output((
+                            0,
+                            Some(json!({ "systemMessage": ENFORCEMENT_OFF_MSG })),
+                            None,
+                        ));
+                    } else {
+                        emit_dispatch_output(format_dispatch_stop_block(
+                            &rt_lower,
+                            "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on Stop; blocked fail-closed.",
+                        ));
+                    }
+                }
             }
+        } else if no_enforce {
+            emit_dispatch_output((
+                0,
+                Some(json!({ "systemMessage": ENFORCEMENT_OFF_MSG })),
+                None,
+            ));
         }
         return;
     }
@@ -6683,32 +9809,247 @@ fn run_dispatch_cmd(args: &[String]) {
             "postinvocation" | "post_invocation" => "PostInvocation",
             _ => "PostToolUse",
         };
+        let err_non_empty = parsed.get("error").is_some_and(|e| match e {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Null | Value::Bool(false) => false,
+            _ => true,
+        });
+        let tool_is_error = parsed.pointer("/tool_response/isError") == Some(&json!(true))
+            || parsed.pointer("/tool_response/is_error") == Some(&json!(true))
+            || parsed.get("is_error") == Some(&json!(true))
+            || parsed.get("isError") == Some(&json!(true))
+            || parsed
+                .pointer("/tool_response/error")
+                .is_some_and(|e| !e.is_null() && e.as_str() != Some(""));
+        let exit_code_val = parsed
+            .get("exit_code")
+            .or_else(|| parsed.get("exitCode"))
+            .or_else(|| parsed.pointer("/tool_response/exit_code"))
+            .or_else(|| parsed.pointer("/tool_response/exitCode"))
+            .or_else(|| parsed.pointer("/tool_response/data/exitCode"))
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                // Gemini CLI reports a failed command only as an "Exit Code: N" line.
+                parsed
+                    .pointer("/tool_response/llmContent")
+                    .and_then(Value::as_str)?
+                    .lines()
+                    .rev()
+                    .find_map(|l| l.trim().strip_prefix("Exit Code:")?.trim().parse().ok())
+            });
+        let nonzero_exit = exit_code_val.is_some_and(|c| c != 0);
+        let forward_ev = if matches!(canonical_ev, "PostToolUse" | "PostInvocation")
+            && (err_non_empty || tool_is_error || nonzero_exit)
+        {
+            "PostToolUseFailure"
+        } else {
+            canonical_ev
+        };
         if !session_id.is_empty() {
             if matches!(canonical_ev, "SessionStart" | "SessionEnd") {
                 clear_session_completed_tools(&data_dir, &session_id);
-            } else if matches!(canonical_ev, "PostToolUse" | "PostInvocation") {
-                let err_non_empty = parsed.get("error").is_some_and(|e| match e {
-                    Value::String(s) => !s.trim().is_empty(),
-                    Value::Null | Value::Bool(false) => false,
-                    _ => true,
-                });
-                let tool_is_error = parsed.pointer("/tool_response/isError") == Some(&json!(true));
-                let nonzero_exit = parsed
-                    .get("exit_code")
-                    .or_else(|| parsed.get("exitCode"))
-                    .or_else(|| parsed.pointer("/tool_response/exit_code"))
-                    .or_else(|| parsed.pointer("/tool_response/exitCode"))
-                    .and_then(Value::as_i64)
-                    .is_some_and(|c| c != 0);
-                if !err_non_empty && !tool_is_error && !nonzero_exit {
-                    record_session_completed_tool(&data_dir, &session_id, &req.tool_name);
-                }
+            } else if matches!(canonical_ev, "PostToolUse" | "PostInvocation")
+                && !err_non_empty
+                && !tool_is_error
+                && !nonzero_exit
+            {
+                record_session_completed_tool(&data_dir, &session_id, &req.tool_name);
             }
         }
-        if !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
-            let fwd_tool_input = forward_subagent_tool_input(canonical_ev, &parsed, req.tool_input);
+        let fwd_error_str = parsed
+            .get("error")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.get("message").and_then(Value::as_str).map(str::to_string))
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if nonzero_exit {
+                    format!("Exit code {}", exit_code_val.unwrap_or(1))
+                } else if tool_is_error {
+                    "tool returned error".to_string()
+                } else {
+                    String::new()
+                }
+            });
+        let fwd_stderr = trim_ipc_field_str(
+            parsed.get("stderr").and_then(Value::as_str).unwrap_or(""),
+            64 * 1024,
+        );
+        let fwd_stdout = trim_ipc_field_str(
+            parsed.get("stdout").and_then(Value::as_str).unwrap_or(""),
+            64 * 1024,
+        );
+        if canonical_ev == "SubagentStop" {
+            let stop_msg = if let Some(msg) = req.last_assistant_message.clone() {
+                msg
+            } else if let Some(tp) = req.transcript_path.as_deref() {
+                match read_transcript_last_assistant_message_detailed(tp) {
+                    TranscriptReadOutcome::Found(msg) => msg,
+                    TranscriptReadOutcome::ReadError { path, reason } => {
+                        if !no_enforce && has_active_stop_output_rules(&data_dir).unwrap_or(true) {
+                            let block_msg = format!(
+                                "Vestige gate (OP-STOP-UNREADABLE): could not read transcript `{path}` ({reason}). Cannot verify SubagentStop output rules safely."
+                            );
+                            let sys_msg = format!(
+                                "Vestige gate (OP-STOP-UNREADABLE): transcript unreadable at `{path}` ({reason})."
+                            );
+                            emit_dispatch_stop_block_with_sys(
+                                &rt_lower,
+                                &block_msg,
+                                Some(&sys_msg),
+                            );
+                            return;
+                        }
+                        String::new()
+                    }
+                    TranscriptReadOutcome::NoPath | TranscriptReadOutcome::NoText => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            if let Some((reason, verdict)) =
+                check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
+            {
+                if write_receipt {
+                    req.event = "SubagentStop".into();
+                    req.tool_name = "SubagentStop".into();
+                    req.data_dir = Some(data_dir.clone());
+                    let (dec_ov, via_ov) = if mode == HookMode::Shadow {
+                        (Some("SHADOW_STOP"), Some("shadow"))
+                    } else {
+                        (None, None)
+                    };
+                    let _ = append_receipt(
+                        &today_receipts_path(&operator_home_dir()),
+                        &req,
+                        &verdict,
+                        dec_ov,
+                        via_ov,
+                    );
+                }
+                if !no_enforce {
+                    emit_dispatch_output(format_dispatch_stop_block(&rt_lower, &reason));
+                    return;
+                }
+            }
+            if with_reflex {
+                if session_id.trim().is_empty() {
+                    if !no_enforce {
+                        emit_dispatch_output(format_dispatch_stop_block(
+                            &rt_lower,
+                            "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on SubagentStop; blocked fail-closed.",
+                        ));
+                    }
+                    return;
+                }
+                if let Err(replay_err) = replay_pending_post_spool(&data_dir) {
+                    if !no_enforce {
+                        emit_dispatch_output(format_dispatch_stop_block(
+                            &rt_lower,
+                            &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
+                        ));
+                    }
+                    return;
+                }
+                let fwd_tool_input = sanitize_tool_input_for_ipc(&forward_subagent_tool_input(
+                    canonical_ev,
+                    &parsed,
+                    req.tool_input,
+                ));
+                let rfx_params = json!({
+                    "event": forward_ev,
+                    "session": session_id,
+                    "call": call_id,
+                    "tool": req.tool_name,
+                    "command": req.command.as_deref().unwrap_or(""),
+                    "file": req.file_path.as_deref().unwrap_or(""),
+                    "cwd": cwd,
+                    "host": runtime,
+                    "agent": req.agent_id.as_deref().unwrap_or(""),
+                    "last_assistant_message": stop_msg,
+                    "tool_input": fwd_tool_input,
+                    "tool_response": json_val(&parsed, &["tool_response", "toolResponse"]).cloned().unwrap_or_else(|| json!({})),
+                    "stderr": fwd_stderr,
+                    "stdout": fwd_stdout,
+                    "error": fwd_error_str,
+                    "exit_code": exit_code_val,
+                });
+                let startup_retry_ms = if no_enforce { 0 } else { 1_500 };
+                match try_daemon_reflex_detailed(
+                    &data_dir,
+                    &rfx_params,
+                    BLOCKING_ANSWER_MS,
+                    startup_retry_ms,
+                ) {
+                    DaemonRpcResult::Ok(rfx) => {
+                        let sys_msg = rfx.get("systemMessage").and_then(Value::as_str);
+                        if !no_enforce
+                            && rfx.get("decision").and_then(Value::as_str) == Some("block")
+                        {
+                            let reason = rfx
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Vestige SubagentPassport quarantine blocked merge.");
+                            emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
+                            return;
+                        }
+                        let ctx_text = rfx
+                            .pointer("/hookSpecificOutput/additionalContext")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let mut out_val =
+                            format_dispatch_context(&rt_lower, canonical_ev, ctx_text);
+                        if let Some(sm) = sys_msg {
+                            match &mut out_val {
+                                Some(Value::Object(map)) => {
+                                    map.insert("systemMessage".into(), json!(sm));
+                                }
+                                _ => {
+                                    out_val = Some(json!({ "systemMessage": sm }));
+                                }
+                            }
+                        }
+                        if let Some(out) = out_val {
+                            println!("{out}");
+                        }
+                    }
+                    DaemonRpcResult::Timeout(msg) => {
+                        if !no_enforce {
+                            exit_fail_closed(
+                                &rt_lower,
+                                true,
+                                &format!(
+                                    "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on SubagentStop ({msg}); blocked fail-closed."
+                                ),
+                            );
+                        }
+                    }
+                    DaemonRpcResult::Unreachable(_)
+                    | DaemonRpcResult::ErrorReply(_)
+                    | DaemonRpcResult::BadReply(_) => {
+                        if !no_enforce {
+                            emit_dispatch_output(format_dispatch_stop_block(
+                                &rt_lower,
+                                "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on SubagentStop; blocked fail-closed.",
+                            ));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        if !session_id.is_empty() && (with_reflex || data_dir.join(".serve.endpoint").is_file()) {
+            let fwd_tool_input = sanitize_tool_input_for_ipc(&forward_subagent_tool_input(
+                canonical_ev,
+                &parsed,
+                req.tool_input,
+            ));
+            let hook_source = json_str(&parsed, &["source"]).unwrap_or("");
+            let hook_trigger = json_str(&parsed, &["trigger"]).unwrap_or("");
             let rfx_params = json!({
-                "event": canonical_ev,
+                "event": forward_ev,
                 "session": session_id,
                 "call": call_id,
                 "tool": req.tool_name,
@@ -6717,32 +10058,78 @@ fn run_dispatch_cmd(args: &[String]) {
                 "cwd": cwd,
                 "host": runtime,
                 "agent": req.agent_id.unwrap_or_default(),
+                "source": hook_source,
+                "trigger": hook_trigger,
                 "tool_input": fwd_tool_input,
                 "tool_response": json_val(&parsed, &["tool_response", "toolResponse"]).cloned().unwrap_or_else(|| json!({})),
-                "stderr": parsed.get("stderr").and_then(Value::as_str).unwrap_or(""),
-                "stdout": parsed.get("stdout").and_then(Value::as_str).unwrap_or(""),
-                "error": parsed.get("error").and_then(Value::as_str).unwrap_or(""),
+                "stderr": fwd_stderr,
+                "stdout": fwd_stdout,
+                "error": fwd_error_str,
+                "exit_code": exit_code_val,
             });
-            if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 3_500) {
-                if !no_enforce
-                    && canonical_ev == "SubagentStop"
-                    && rfx.get("decision").and_then(Value::as_str) == Some("block")
-                {
-                    let reason = rfx
-                        .get("reason")
+            match try_daemon_reflex_detailed(&data_dir, &rfx_params, 3_500, 0) {
+                DaemonRpcResult::Ok(rfx) => {
+                    if !no_enforce
+                        && canonical_ev == "SubagentStop"
+                        && rfx.get("decision").and_then(Value::as_str) == Some("block")
+                    {
+                        let reason = rfx
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Vestige SubagentPassport quarantine blocked merge.");
+                        let sys_msg = rfx.get("systemMessage").and_then(Value::as_str);
+                        emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
+                        return;
+                    }
+                    let base_sys = rfx.get("systemMessage").and_then(Value::as_str);
+                    let eff_sys = (no_enforce && canonical_ev == "SessionStart")
+                        .then(|| append_system_message(base_sys, ENFORCEMENT_OFF_MSG));
+                    let sys_msg = eff_sys.as_deref().or(base_sys);
+                    let ctx_text = rfx
+                        .pointer("/hookSpecificOutput/additionalContext")
                         .and_then(Value::as_str)
-                        .unwrap_or("Vestige SubagentPassport quarantine blocked merge.");
-                    emit_dispatch_output(format_dispatch_stop_block(&rt_lower, reason));
-                    return;
+                        .unwrap_or("");
+                    let out_val = attach_system_message(
+                        format_dispatch_context(&rt_lower, canonical_ev, ctx_text),
+                        sys_msg,
+                    );
+                    if let Some(out) = out_val {
+                        println!("{out}");
+                    }
                 }
-                if let Some(ctx_text) = rfx
-                    .pointer("/hookSpecificOutput/additionalContext")
-                    .and_then(Value::as_str)
-                    && let Some(out) = format_dispatch_context(&rt_lower, canonical_ev, ctx_text)
-                {
-                    println!("{out}");
+                DaemonRpcResult::Timeout(_)
+                | DaemonRpcResult::Unreachable(_)
+                | DaemonRpcResult::ErrorReply(_)
+                | DaemonRpcResult::BadReply(_) => {
+                    if matches!(forward_ev, "PostToolUse" | "PostToolUseFailure") {
+                        spool_pending_post(&data_dir, &session_id, &rfx_params);
+                    } else if with_reflex
+                        && matches!(canonical_ev, "SessionStart" | "SubagentStart")
+                    {
+                        let (off_ctx, off_sys) = render_offline_rules_fallback(&data_dir, &cwd);
+                        let eff_sys = (no_enforce && canonical_ev == "SessionStart").then(|| {
+                            append_system_message(off_sys.as_deref(), ENFORCEMENT_OFF_MSG)
+                        });
+                        let sys_msg = eff_sys.as_deref().or(off_sys.as_deref());
+                        let out_val = attach_system_message(
+                            format_dispatch_context(
+                                &rt_lower,
+                                canonical_ev,
+                                off_ctx.as_deref().unwrap_or(""),
+                            ),
+                            sys_msg,
+                        );
+                        if let Some(out) = out_val {
+                            println!("{out}");
+                        }
+                    }
                 }
             }
+        } else if no_enforce
+            && canonical_ev == "SessionStart"
+            && let Some(out) = attach_system_message(None, Some(ENFORCEMENT_OFF_MSG))
+        {
+            println!("{out}");
         }
         return;
     }
@@ -6771,39 +10158,96 @@ fn run_dispatch_cmd(args: &[String]) {
         ));
         return;
     }
-    if !session_id.is_empty() && with_reflex {
-        let rfx_params = json!({
-            "event": "PreToolUse",
-            "session": session_id,
-            "call": call_id,
-            "tool": req.tool_name,
-            "command": req.command.unwrap_or_default(),
-            "file": req.file_path.unwrap_or_default(),
-            "cwd": req.cwd.unwrap_or_default(),
-            "host": runtime,
-            "completed_tools": req.completed_tools,
-            "tool_input": req.tool_input,
-        });
-        if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 2_500) {
-            if !no_enforce
-                && rfx
-                    .pointer("/hookSpecificOutput/permissionDecision")
-                    .and_then(Value::as_str)
-                    == Some("deny")
-            {
-                let reason = rfx
-                    .pointer("/hookSpecificOutput/permissionDecisionReason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Vestige Reflex denied this call.");
-                emit_dispatch_output(format_dispatch_pretool_deny(&rt_lower, "REFLEX", reason));
-            } else if let Some(ctx_text) = rfx
-                .pointer("/hookSpecificOutput/additionalContext")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && let Some(out) = format_dispatch_context(&rt_lower, "PreToolUse", ctx_text)
-            {
-                println!("{out}");
+    if with_reflex {
+        let mut recovery_sys_msg: Option<String> = None;
+        let outcome = if session_id.trim().is_empty() {
+            ReflexPreToolVerdict::CouldNotCheck {
+                reason: "Empty session_id in PreToolUse hook payload; blocked fail-closed.".into(),
+                is_timeout: false,
+            }
+        } else if !is_fail_closed_exempt_read(&req)
+            && let Err(replay_err) = replay_pending_post_spool(&data_dir)
+        {
+            ReflexPreToolVerdict::CouldNotCheck {
+                reason: replay_err,
+                is_timeout: false,
+            }
+        } else {
+            let effective_call_id = if call_id.trim().is_empty() {
+                format!("vh-{}-{}", std::process::id(), now_telemetry_us())
+            } else {
+                call_id.trim().to_string()
+            };
+            let rfx_params = json!({
+                "event": "PreToolUse",
+                "session": session_id,
+                "call": effective_call_id,
+                "tool": req.tool_name,
+                "command": req.command.as_deref().unwrap_or(""),
+                "file": req.file_path.as_deref().unwrap_or(""),
+                "cwd": req.cwd.as_deref().unwrap_or(""),
+                "host": runtime,
+                "agent": req.agent_id.as_deref().unwrap_or(""),
+                "completed_tools": req.completed_tools,
+                "tool_input": sanitize_tool_input_for_ipc(&req.tool_input),
+            });
+            let exempt_read = is_fail_closed_exempt_read(&req);
+            let cold_deadline = Instant::now() + Duration::from_millis(COLD_START_MS);
+            let mut rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, BLOCKING_ANSWER_MS, 0);
+            if matches!(rpc, DaemonRpcResult::Unreachable(_)) && !exempt_read && !no_enforce {
+                let start_res = try_autostart_daemon(&data_dir);
+                if matches!(start_res, Ok(true)) {
+                    let left = cold_deadline.saturating_duration_since(Instant::now());
+                    let left_ms = u64::try_from(left.as_millis()).unwrap_or(BLOCKING_ANSWER_MS);
+                    rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, left_ms, 2_000);
+                }
+                if let DaemonRpcResult::Unreachable(ref umsg) = rpc {
+                    let recovery_cmd =
+                        format!("vestige-mcp --data-dir \"{}\" --daemon", data_dir.display());
+                    let start_note = match start_res {
+                        Ok(false) => "auto-start timed out waiting for endpoint".to_string(),
+                        Err(e) => format!("auto-start failed: {e}"),
+                        Ok(true) => "auto-started daemon did not answer".to_string(),
+                    };
+                    let inner_msg = format!("{umsg}; {start_note}. Start it with: {recovery_cmd}");
+                    recovery_sys_msg =
+                        Some(format!("Vestige reflex server unreachable ({inner_msg})"));
+                    rpc = DaemonRpcResult::Unreachable(inner_msg);
+                }
+            }
+            evaluate_reflex_pretool_reply(rpc, &effective_call_id, &session_id)
+        };
+        match outcome {
+            ReflexPreToolVerdict::Allow { context } => {
+                let ctx_out =
+                    context.and_then(|ctx| format_dispatch_context(&rt_lower, "PreToolUse", &ctx));
+                emit_dispatch_allow(&rt_lower, ctx_out);
+            }
+            ReflexPreToolVerdict::Deny { reason } => {
+                if !no_enforce {
+                    emit_dispatch_output(format_dispatch_pretool_deny(
+                        &rt_lower, "REFLEX", &reason,
+                    ));
+                }
+            }
+            ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
+                if !no_enforce && !is_fail_closed_exempt_read(&req) {
+                    if is_timeout {
+                        exit_fail_closed(
+                            &rt_lower,
+                            false,
+                            &format!("Vestige gate (OP-HOOK-TIMEOUT): {reason}"),
+                        );
+                    }
+                    emit_dispatch_pretool_deny_with_sys(
+                        &rt_lower,
+                        "OP-FAIL-CLOSED",
+                        &reason,
+                        recovery_sys_msg.as_deref(),
+                    );
+                } else {
+                    emit_dispatch_allow(&rt_lower, None);
+                }
             }
         }
     }
@@ -6811,10 +10255,17 @@ fn run_dispatch_cmd(args: &[String]) {
 
 fn run_rules_cmd(args: &[String]) {
     let data_dir = args
-        .windows(2)
-        .find_map(|w| match w {
-            [flag, val] if flag == "--data-dir" => Some(PathBuf::from(val)),
-            _ => None,
+        .iter()
+        .find_map(|a| {
+            a.strip_prefix("--data-dir=")
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            args.windows(2).find_map(|w| match w {
+                [flag, val] if flag == "--data-dir" => Some(PathBuf::from(val)),
+                _ => None,
+            })
         })
         .unwrap_or_else(default_store_data_dir);
     let snap =
@@ -6828,6 +10279,14 @@ fn run_rules_cmd(args: &[String]) {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Vestige gate (OP-INTERNAL-PANIC): hook panicked fail-closed: {info}"
+        );
+        let _ = std::io::stderr().flush();
+        std::process::exit(2);
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         println!("vestige-hook {VERSION}");
@@ -6838,10 +10297,16 @@ fn main() {
         "--help" | "-h" | "help" => println!(
             "vestige-hook {VERSION}\nUsage:\n  vestige-hook gate [--source <runtime>] [--data-dir <dir>] [--mode enforce|shadow] [--completed-tools <csv>] [--no-receipt]\n  vestige-hook dispatch <runtime> <event> [--data-dir <dir>] [--mode enforce|shadow] [--with-reflex] [--no-enforce] [--no-receipt]\n  vestige-hook rules [--data-dir <dir>]\n  vestige-hook verify-gpu <script.py> [--summary <text>]\n  vestige-hook --version | --help"
         ),
-        "gate" => run_gate_cmd(&args),
+        "gate" => {
+            arm_hook_watchdog();
+            run_gate_cmd(&args);
+        }
         "rules" => run_rules_cmd(&args),
         "verify-gpu" => run_verify_gpu_cmd(&args),
-        "dispatch" => run_dispatch_cmd(&args),
+        "dispatch" => {
+            arm_hook_watchdog();
+            run_dispatch_cmd(&args);
+        }
         other => {
             eprintln!("Unknown vestige-hook subcommand: {other}");
             std::process::exit(2);

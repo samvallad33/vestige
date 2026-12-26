@@ -47,7 +47,23 @@ pub fn analyze_shell(command: &str) -> ShellAnalysis {
 /// Extract static write targets plus whether the command contains any dynamic,
 /// process-substitution, `eval`, or unparseable write target (`fail closed`).
 pub fn extract_write_targets(command: &str) -> (Vec<String>, bool) {
-    let analysis = analyze_shell(command);
+    let mut analysis = analyze_shell(command);
+    // `cd dir && write x` writes dir/x.
+    let mut cds = analysis
+        .simple_commands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.words.first().is_some_and(|w| w == "cd" || w == "pushd"));
+    if let (Some((0, cd)), None) = (cds.next(), cds.next())
+        && let Some(dir) = cd.words.get(1).filter(|d| !d.starts_with(['-', '~', '$']))
+    {
+        let dir = dir.trim_end_matches(['/', '\\']).to_string();
+        for t in &mut analysis.write_targets {
+            if !t.starts_with(['/', '~', '$']) && t.as_bytes().get(1) != Some(&b':') {
+                *t = format!("{dir}/{t}");
+            }
+        }
+    }
     (analysis.write_targets, analysis.has_dynamic_write)
 }
 
@@ -937,12 +953,49 @@ fn extract_mutating_command_targets(
         }
         "git" => {
             if let Some((sub, idx)) = git_subcommand(unquoted)
+                && sub.eq_ignore_ascii_case("mv")
+                && let Some(dest) = raw_words.get(idx..).and_then(<[String]>::last)
+            {
+                record_target_word(dest, analysis);
+            }
+            if let Some((sub, idx)) = git_subcommand(unquoted)
                 && sub.eq_ignore_ascii_case("apply")
                 && raw_words
                     .get(idx..)
                     .is_some_and(|rest| rest.iter().any(|w| word_has_dynamic_expansion(w)))
             {
                 analysis.has_dynamic_write = true;
+            }
+        }
+        "set-content" | "out-file" | "add-content" => {
+            let mut take_path = false;
+            let mut skip_next = false;
+            let mut first_pos: Option<&String> = None;
+            for (raw, clean) in raw_args.iter().zip(args.iter()) {
+                if take_path {
+                    record_target_word(raw, analysis);
+                    first_pos = None;
+                    break;
+                }
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                let low = clean.to_ascii_lowercase();
+                if matches!(low.as_str(), "-path" | "-literalpath" | "-filepath") {
+                    take_path = true;
+                    continue;
+                }
+                if matches!(low.as_str(), "-value" | "-inputobject" | "-encoding") {
+                    skip_next = true;
+                    continue;
+                }
+                if !low.starts_with('-') && first_pos.is_none() {
+                    first_pos = Some(raw);
+                }
+            }
+            if let Some(raw) = first_pos {
+                record_target_word(raw, analysis);
             }
         }
         _ => {}

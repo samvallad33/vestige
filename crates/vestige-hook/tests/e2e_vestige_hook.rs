@@ -1036,7 +1036,7 @@ fn e2e_active_mem_rules_explicit_syntax_and_tamper_defenses() {
     assert_eq!(r_py_tamper.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&r_py_tamper.stderr).contains("OP-005"));
 
-    // 3. Stop dispatch blocks violating `last_assistant_message` up to `MAX_STOP_RULE_BLOCKS = 2`, then exits cleanly on attempt 3!
+    // 3. Stop dispatch blocks a violating `last_assistant_message` every time, with no cap, and allows once the text is clean.
     let run_stop = |msg: &str| {
         let mut child = Command::new(HOOK_BIN)
             .args(["dispatch", "claude-code", "Stop", "--data-dir"])
@@ -1063,7 +1063,7 @@ fn e2e_active_mem_rules_explicit_syntax_and_tamper_defenses() {
         child.wait_with_output().expect("wait stop")
     };
 
-    for attempt in 1..=2 {
+    for attempt in 1..=10 {
         let out = run_stop("Here is the synergy reply.");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
@@ -1071,10 +1071,11 @@ fn e2e_active_mem_rules_explicit_syntax_and_tamper_defenses() {
             "attempt {attempt}: {stdout}"
         );
     }
-    let third = run_stop("Here is the synergy reply.");
+    let clean = run_stop("Here is the plain reply.");
     assert!(
-        String::from_utf8_lossy(&third.stdout).trim().is_empty(),
-        "3rd stop must exit via MAX_STOP_RULE_BLOCKS <= 2 safety valve"
+        !String::from_utf8_lossy(&clean.stdout).contains("\"decision\":\"block\""),
+        "a clean reply must be allowed: {}",
+        String::from_utf8_lossy(&clean.stdout)
     );
 
     // 4. Explicit `RULE: require-tool` blocks Grep and shell Select-String before causal_walk,
@@ -1780,8 +1781,8 @@ fn dispatch_dialects_enforce_flags_and_offline_fail_open_contracts() {
         child.wait_with_output().expect("wait dispatch")
     };
 
-    // 1. Offline daemon fail-open: when `.serve.endpoint` is absent, `PreInvocation --with-reflex`
-    //    never hangs or deadlocks the developer IDE — exits 0 cleanly with empty stdout.
+    // 1. Offline daemon: when `.serve.endpoint` is absent, `PreInvocation --with-reflex` never hangs
+    //    the developer IDE. It exits 0, shows the saved rules and says the server is unreachable.
     for rt in [
         "claude",
         "cursor",
@@ -1801,9 +1802,11 @@ fn dispatch_dialects_enforce_flags_and_offline_fail_open_contracts() {
             Some(0),
             "offline PreInvocation failed for {rt}"
         );
+        let shown = String::from_utf8_lossy(&out.stdout);
         assert!(
-            String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-            "offline PreInvocation must fail-open silently for {rt}"
+            shown.contains("forbidden_phrase_xyz")
+                && shown.contains("Vestige server is unreachable"),
+            "offline PreInvocation must show the saved rule and say the server is unreachable for {rt}: {shown}"
         );
     }
 
@@ -1856,11 +1859,10 @@ fn dispatch_dialects_enforce_flags_and_offline_fail_open_contracts() {
         }),
     );
     assert_eq!(stop_shadow.status.code(), Some(0));
+    let shadow_out = String::from_utf8_lossy(&stop_shadow.stdout);
     assert!(
-        String::from_utf8_lossy(&stop_shadow.stdout)
-            .trim()
-            .is_empty(),
-        "--mode=shadow on Stop must not block"
+        !shadow_out.contains("\"decision\"") && shadow_out.contains("Vestige enforcement is OFF"),
+        "--mode=shadow on Stop must not block and must say enforcement is off: {shadow_out}"
     );
 }
 

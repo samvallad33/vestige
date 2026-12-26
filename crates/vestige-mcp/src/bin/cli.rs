@@ -912,6 +912,19 @@ enum Commands {
     },
     /// Consolidation (no-op on a Strata log)
     Consolidate,
+    /// Waive an active Reflex Stop debt interactively (owner terminal only)
+    Waive {
+        /// Debt ID, normalized file path, memory ID, or `"all"`
+        id: String,
+        #[arg(long, default_value = "owner terminal waiver")]
+        reason: String,
+    },
+    /// Enforce a rule an agent proposed (owner terminal only)
+    #[command(name = "approve-rule")]
+    ApproveRule {
+        /// Memory ID of the proposed rule
+        id: String,
+    },
     /// Replicate per-writer chains between this store and a paired device
     Mesh {
         #[command(subcommand)]
@@ -1026,6 +1039,138 @@ enum LeaseCommands {
     Clear,
     /// Show the current Execution Lease, held command mutex, and pending owner steers
     Status,
+}
+
+fn require_owner_terminal(command: &str) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+
+    anyhow::ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "vestige {command} requires an interactive owner terminal (refused non-TTY invocation)."
+    );
+    for agent_env in [
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "VESTIGE_PASSPORT",
+        "VESTIGE_AGENT_ID",
+        "ANTIGRAVITY_AGENT",
+        "CODEX_CI",
+        "CURSOR_AGENT",
+    ] {
+        anyhow::ensure!(
+            env::var_os(agent_env).is_none_or(|v| v.is_empty()),
+            "vestige {command} is owner-only and cannot run inside an agent environment ({agent_env})."
+        );
+    }
+    Ok(())
+}
+
+/// Saves the text of a proposed rule again with the owner's authority, linked to the proposal.
+fn run_approve_rule(id: &str) -> anyhow::Result<()> {
+    use std::io::BufRead;
+
+    let clean_id = id.trim();
+    anyhow::ensure!(!clean_id.is_empty(), "rule id cannot be empty");
+    require_owner_terminal("approve-rule")?;
+    // The store must be closed again before the approved rule is saved.
+    let proposal = {
+        let storage = open_storage_readonly()?;
+        storage
+            .get_node(clean_id)?
+            .ok_or_else(|| anyhow::anyhow!("no memory has the id `{clean_id}`"))?
+    };
+    anyhow::ensure!(
+        vestige_hook::rules::is_unapproved_proposal(&proposal.tags),
+        "`{clean_id}` is not a rule waiting for approval."
+    );
+    let expected = format!("APPROVE {clean_id}");
+    println!("An agent proposed this rule:\n\n{}\n", proposal.content);
+    println!("Type exact confirmation `{expected}` to enforce it for every agent:");
+    let _ = std::io::stdout().flush();
+    let mut reply = String::new();
+    std::io::stdin().lock().read_line(&mut reply)?;
+    anyhow::ensure!(
+        reply.trim() == expected,
+        "Confirmation mismatch: expected `{expected}`. Nothing was approved."
+    );
+    let mut tags: Vec<String> = proposal
+        .tags
+        .into_iter()
+        .filter(|t| {
+            !t.trim()
+                .eq_ignore_ascii_case(vestige_hook::rules::PROPOSAL_TAG)
+        })
+        .collect();
+    tags.push("owner-directive".to_string());
+    let args = json!({
+        "content": proposal.content,
+        "node_type": "rule",
+        "tags": tags,
+        "links": [{"kind": "derived_from", "to": clean_id}],
+        "forceCreate": true,
+    });
+    let dir = cli_data_dir()?;
+    let saved = if let Some(lock) = take_cli_lock_arc(&dir)? {
+        let storage = vestige_mcp::strata_memory::open_with_serve_lock(&dir, lock)?;
+        let cognitive = Arc::new(tokio::sync::Mutex::new(
+            vestige_mcp::cognitive::CognitiveEngine::new(),
+        ));
+        tokio::runtime::Runtime::new()?
+            .block_on(
+                vestige_mcp::tools::remember_unified::execute_with_authority(
+                    &storage,
+                    &cognitive,
+                    Some(args),
+                    true,
+                ),
+            )
+            .map_err(|err| anyhow::anyhow!(err))?
+    } else {
+        vestige_mcp::attach::call_owner_ingest_blocking(&dir, args)?
+    };
+    let enforced = saved
+        .get("compiled_rules_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    anyhow::ensure!(
+        enforced > 0,
+        "Saved as an owner rule, but no line in it can be enforced: {saved}"
+    );
+    println!(
+        "Approved. {enforced} rule(s) now enforced from `{}`.",
+        jstr(&saved, "nodeId", "")
+    );
+    Ok(())
+}
+
+fn run_waive(id: &str, reason: &str) -> anyhow::Result<()> {
+    use std::io::BufRead;
+
+    let clean_id = id.trim();
+    anyhow::ensure!(!clean_id.is_empty(), "waiver id cannot be empty");
+    require_owner_terminal("waive")?;
+    let expected = format!("WAIVE {clean_id}");
+    println!("Type exact confirmation `{expected}` to waive Vestige debt `{clean_id}`:");
+    let _ = std::io::stdout().flush();
+    let mut reply = String::new();
+    std::io::stdin().lock().read_line(&mut reply)?;
+    anyhow::ensure!(
+        reply.trim() == expected,
+        "Confirmation mismatch: expected `{expected}`."
+    );
+    let data_dir = cli_data_dir()?;
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key)
+        .map_err(|e| anyhow::anyhow!("failed generating offline waiver key: {e}"))?;
+    let entry =
+        vestige_hook::rules::waivers::add_owner_waiver_with_key(&data_dir, &key, clean_id, reason)
+            .map_err(|e| anyhow::anyhow!(e))?;
+    println!(
+        "Owner waiver recorded for `{}` at {}.",
+        entry.id,
+        vestige_hook::rules::waivers::waivers_path(&data_dir).display()
+    );
+    Ok(())
 }
 
 fn route_cli_command(dir: &Path, tool: &str, args: Value) -> anyhow::Result<Option<Value>> {
@@ -1757,6 +1902,8 @@ fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!(e))?;
             print_json(&report)
         }
+        Commands::Waive { id, reason } => run_waive(&id, &reason),
+        Commands::ApproveRule { id } => run_approve_rule(&id),
         Commands::BenchProof {
             markdown,
             json,
@@ -3103,10 +3250,11 @@ fn run_universal_import(
     );
 
     if !dry_run {
-        let storage = open_storage()?;
+        // Validate every RULE: line BEFORE writing any imported frame to Strata.
+        let mut prepared_frames = Vec::with_capacity(out.frames.len());
         for frame in &out.frames {
             if frame.quarantined.is_some() {
-                let _ = vestige_mcp::provenance_log::quarantine(storage.as_ref(), &frame.text);
+                prepared_frames.push((frame, Vec::new(), true));
                 continue;
             }
             let mut tags = vec![
@@ -3116,13 +3264,37 @@ fn run_universal_import(
             if let Some(commit) = &frame.commit_anchor {
                 tags.push(format!("commit:{commit}"));
             }
+            if !frame.metadata_json.is_empty()
+                && let Ok(raw_v) = serde_json::from_str::<Value>(&frame.metadata_json)
+                && let Some(raw_tags) = raw_v.get("tags").and_then(Value::as_array)
+            {
+                for t in raw_tags.iter().filter_map(Value::as_str) {
+                    let clean = t.trim().to_string();
+                    if !clean.is_empty() && !tags.contains(&clean) {
+                        tags.push(clean);
+                    }
+                }
+            }
+            vestige_hook::rules::validate_rule_lines_with_authority(&frame.text, &tags)
+                .map_err(|e| anyhow::anyhow!("INVALID_RULE_SYNTAX: {e}"))?;
+            prepared_frames.push((frame, tags, false));
+        }
+
+        let storage = open_storage()?;
+        vestige_mcp::tools::reflex::ensure_compiled_rules_bootstrapped(storage.as_ref());
+        let now_ms = Utc::now().timestamp_millis();
+        for (frame, tags, is_q) in prepared_frames {
+            if is_q {
+                let _ = vestige_mcp::provenance_log::quarantine(storage.as_ref(), &frame.text);
+                continue;
+            }
             let mut env = SourceEnvelope::default();
             env.source_system = Some(out.receipt.connector_slug.clone());
             env.source_id = Some(frame.source_id.clone());
             env.source_project = Some(collection.clone());
             env.content_hash = Some(frame.frame_hash.clone());
             env.synced_at = Some(Utc::now());
-            storage.ingest(IngestInput {
+            let ingested = storage.ingest(IngestInput {
                 content: frame.text.clone(),
                 node_type: "fact".to_string(),
                 source: Some(frame.writer_id.clone()),
@@ -3130,7 +3302,18 @@ fn run_universal_import(
                 source_envelope: Some(env),
                 ..Default::default()
             })?;
+            let _ = vestige_hook::rules::upsert_memory_rules(
+                storage.data_dir(),
+                &ingested.id,
+                &ingested.content,
+                &ingested.node_type,
+                &ingested.tags,
+                "user",
+                now_ms,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
         }
+        vestige_mcp::tools::reflex::sync_offline_lessons_snapshot(storage.as_ref());
     }
     print_json(&out.receipt)
 }
@@ -4682,9 +4865,14 @@ fn run_init(
                 println!("removed: {item}");
             }
         } else {
-            for line in
-                vestige_mcp::commit_receipt::install_git_hooks(&repo, &env::current_exe()?, force)
-                    .map_err(|e| anyhow::anyhow!(e))?
+            let install_dd = cli_data_dir()?;
+            for line in vestige_mcp::commit_receipt::install_git_hooks_for_data_dir(
+                &repo,
+                &env::current_exe()?,
+                Some(&install_dd),
+                force,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?
             {
                 println!("{line}");
             }
@@ -4795,12 +4983,8 @@ fn run_ingest(
         "--ago-days and --created-at are mutually exclusive"
     );
 
-    let storage = open_storage()?;
-    if is_strata(&storage) && (ago_days.is_some() || created_at_ts.is_some()) {
-        anyhow::bail!(
-            "unavailable_in_4_0: ingest --ago-days/--created-at is not available on Strata in Vestige 4.0: the Strata store does not expose a creation-time rewrite yet, so the memory would keep the time it was written. Nothing was written; drop the flag to ingest with the current time."
-        );
-    }
+    let dir = cli_data_dir()?;
+    vestige_mcp::v3_launch::upgrade_or_refuse(&dir.join("vestige.db"))?;
     let mut args = json!({
         "content": content,
         "node_type": node_type,
@@ -4816,35 +5000,58 @@ fn run_ingest(
         }
     }
 
-    let cognitive = Arc::new(tokio::sync::Mutex::new(
-        vestige_mcp::cognitive::CognitiveEngine::new(),
-    ));
-    let value = tokio::runtime::Runtime::new()?
-        .block_on(
-            vestige_mcp::tools::remember_unified::execute_with_authority(
-                &storage,
-                &cognitive,
-                Some(args),
-                true,
-            ),
-        )
-        .map_err(|err| anyhow::anyhow!(err))?;
+    let value = if let Some(lock) = take_cli_lock_arc(&dir)? {
+        let storage = vestige_mcp::strata_memory::open_with_serve_lock(&dir, lock)?;
+        if is_strata(&storage) && (ago_days.is_some() || created_at_ts.is_some()) {
+            anyhow::bail!(
+                "unavailable_in_4_0: ingest --ago-days/--created-at is not available on Strata in Vestige 4.0: the Strata store does not expose a creation-time rewrite yet, so the memory would keep the time it was written. Nothing was written; drop the flag to ingest with the current time."
+            );
+        }
+        let cognitive = Arc::new(tokio::sync::Mutex::new(
+            vestige_mcp::cognitive::CognitiveEngine::new(),
+        ));
+        let v = tokio::runtime::Runtime::new()?
+            .block_on(
+                vestige_mcp::tools::remember_unified::execute_with_authority(
+                    &storage,
+                    &cognitive,
+                    Some(args),
+                    true,
+                ),
+            )
+            .map_err(|err| anyhow::anyhow!(err))?;
 
-    if !is_strata(&storage)
-        && let Some(id) = value.get("nodeId").and_then(Value::as_str)
-    {
-        if let Some(days) = ago_days {
-            let when = chrono::Duration::try_days(days)
-                .and_then(|delta| Utc::now().checked_sub_signed(delta))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("--ago-days value {days} is out of the supported range")
-                })?;
-            storage.set_created_at(id, when)?;
+        if !is_strata(&storage)
+            && let Some(id) = v.get("nodeId").and_then(Value::as_str)
+        {
+            if let Some(days) = ago_days {
+                let when = chrono::Duration::try_days(days)
+                    .and_then(|delta| Utc::now().checked_sub_signed(delta))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("--ago-days value {days} is out of the supported range")
+                    })?;
+                storage.set_created_at(id, when)?;
+            }
+            if let Some(when) = created_at_ts {
+                storage.set_created_at(id, when)?;
+            }
         }
-        if let Some(when) = created_at_ts {
-            storage.set_created_at(id, when)?;
+        v
+    } else if vestige_mcp::attach::probe_owner_blocking(&dir).is_some() {
+        if ago_days.is_some() || created_at_ts.is_some() {
+            anyhow::bail!(
+                "unavailable_in_4_0: ingest --ago-days/--created-at is not available on Strata in Vestige 4.0: the Strata store does not expose a creation-time rewrite yet, so the memory would keep the time it was written. Nothing was written; drop the flag to ingest with the current time."
+            );
         }
-    }
+        vestige_mcp::attach::call_owner_ingest_blocking(&dir, args).map_err(|err| {
+            anyhow::anyhow!(
+                "live server owner-ingest failed for {}: {err}",
+                dir.display()
+            )
+        })?
+    } else {
+        return Err(served_elsewhere(&dir));
+    };
 
     let decision = jstr(&value, "decision", "create");
     let node_id = value
@@ -4867,6 +5074,31 @@ fn run_ingest(
         format!("Memory created ({})", truncate(&content, 60))
     };
     println!("{}", confirmation.green().bold());
+    if let Some(enf) = value.get("enforcement").and_then(Value::as_str) {
+        if let Some(lbl) = value.get("enforcement_label").and_then(Value::as_str) {
+            kv("Enforcement", format!("{enf} {lbl}"));
+        } else {
+            kv("Enforcement", enf);
+        }
+    }
+    if let Some(rules) = value.get("enforced_rules").and_then(Value::as_array) {
+        for r in rules {
+            let rid = r.get("rule_id").and_then(Value::as_str).unwrap_or("");
+            let sum = r.get("summary").and_then(Value::as_str).unwrap_or("");
+            let wh = r.get("where").and_then(Value::as_str).unwrap_or("");
+            kv("Enforced Rule", format!("{rid} [{wh}]: {sum}"));
+        }
+    }
+    if let Some(ctx_only) = value.get("context_only").and_then(Value::as_array) {
+        for c in ctx_only {
+            if let Some(line) = c.as_str() {
+                kv(
+                    "Context Only",
+                    format!("[inline context, not enforced] {line}"),
+                );
+            }
+        }
+    }
     print_auto_connect(&value);
     Ok(())
 }
@@ -5968,6 +6200,12 @@ fn session_start_output(
     }
     let mut tags = rules_hook::rule_tags(&cwd, repo_tag);
     let rule_tag_count = tags.len();
+    for extra in rules_hook::EXTRA_AUTHORITY_TAGS {
+        if !tags.iter().any(|t| t == extra) {
+            tags.push((*extra).to_string());
+        }
+    }
+    let extra_auth_end = tags.len();
     for extra in [
         vestige_mcp::rulebook::OWNER_TAG,
         vestige_mcp::rulebook::RUN_FAILED_TAG,
@@ -5991,10 +6229,18 @@ fn session_start_output(
                 .map(|n| (n.content.trim().to_string(), n.id.clone()))
         })
         .collect();
-    let rules = rules_hook::render_context(
-        resolved.get(..rule_tag_count).unwrap_or(&resolved),
+    let mut rule_groups: Vec<(String, Vec<rules_hook::RuleNode>)> =
+        resolved.get(..rule_tag_count).unwrap_or(&resolved).to_vec();
+    for (tag, nodes) in resolved.get(rule_tag_count..extra_auth_end).unwrap_or(&[]) {
+        if !nodes.is_empty() {
+            rule_groups.push((tag.clone(), nodes.clone()));
+        }
+    }
+    let rules = rules_hook::render_context_with_data_dir(
+        &rule_groups,
         &input.source,
         limits,
+        Some(&data_dir),
     );
     let flags = rules_hook::rules_file_flags(&cwd, &failed);
     let context = vestige_mcp::rulebook::inject(&owner, rules.as_deref(), &flags, limits.max_bytes);
@@ -6718,7 +6964,10 @@ fn run_gate_hook(source: String, write_receipt: bool) -> anyhow::Result<()> {
     if n as u64 > MAX_STDIN_BYTES {
         anyhow::bail!("stdin payload exceeds {MAX_STDIN_BYTES} byte cap");
     }
-    let req = vestige_mcp::native_gate::request_from_hook_stdin(&source, &raw);
+    let mut req = vestige_mcp::native_gate::request_from_hook_stdin(&source, &raw);
+    if req.runtime == "self-test" {
+        req.runtime = "external".to_string();
+    }
     let mut verdict = vestige_mcp::native_gate::evaluate_gate_request(req.clone());
     let mut decision_override = None;
     if verdict.decision == vestige_core::GuardDecision::Deny {
@@ -6772,7 +7021,11 @@ fn run_gate_check(
 ) -> anyhow::Result<()> {
     let req = vestige_core::GuardEvalRequest {
         event: "PreToolUse".into(),
-        runtime,
+        runtime: if runtime == "self-test" {
+            "external".into()
+        } else {
+            runtime
+        },
         tool_name: tool,
         command,
         file_path: file,
@@ -6795,11 +7048,6 @@ fn run_gate_check(
 fn run_gate_verify(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
     let verify_root = data_dir
         .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| {
-            std::env::var_os("VESTIGE_DATA_DIR")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        })
         .unwrap_or_else(vestige_mcp::native_gate::operator_home_dir);
     let (count, breaks) = vestige_mcp::native_gate::verify_receipts_chain(&verify_root);
     if breaks.is_empty() {
@@ -6888,6 +7136,17 @@ fn resolve_vestige_hook_binary() -> PathBuf {
         let sibling = dir.join(bin_name);
         if sibling.is_file() {
             return sibling;
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() || dir == Path::new(".") {
+                continue;
+            }
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return cand;
+            }
         }
     }
     PathBuf::from(bin_name)

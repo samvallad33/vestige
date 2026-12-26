@@ -286,7 +286,6 @@ fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec> {
         "SessionStart",
         "UserPromptSubmit",
         "PreToolUse",
-        "PermissionRequest",
         "PostToolUse",
         "PostToolUseFailure",
         "SubagentStart",
@@ -298,7 +297,6 @@ fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec> {
         "SessionStart",
         "UserPromptSubmit",
         "PreToolUse",
-        "PermissionRequest",
         "PostToolUse",
         "SubagentStart",
         "SubagentStop",
@@ -546,7 +544,7 @@ fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec> {
             Some(xdg.join("opencode")),
             xdg.join("opencode/opencode.json"),
             McpShape::OpenCodeMcp,
-            Some(xdg.join("opencode/plugins/vestige/index.js")),
+            Some(xdg.join("opencode/plugins/vestige.js")),
             HookShape::OpenCodePlugin,
             CLAUDE_STD,
         ),
@@ -836,6 +834,9 @@ fn write_json_doc(
     dry_run: bool,
     changes: &mut Vec<NativeInitFileChange>,
 ) -> Result<(), String> {
+    if dry_run {
+        preview_hooks(path, &doc)?;
+    }
     let rendered =
         serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())? + "\n";
     let (changed, backup) = backup_and_write_atomic(path, &rendered, dry_run)?;
@@ -848,6 +849,21 @@ fn write_json_doc(
         });
     }
     Ok(())
+}
+
+/// Show on stderr the hooks a dry run would leave in `path`. Only the `hooks`
+/// block is printed, never `env` or server settings, which can hold tokens.
+fn preview_hooks(path: &Path, doc: &Map<String, Value>) -> Result<(), String> {
+    let Some(hooks) = doc.get("hooks") else {
+        return Ok(());
+    };
+    let rendered = serde_json::to_string_pretty(hooks).map_err(|e| e.to_string())?;
+    writeln!(
+        std::io::stderr(),
+        "hooks after install, {}:\n{rendered}",
+        path.display()
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn write_text_file(
@@ -895,13 +911,24 @@ fn ensure_arr_field<'a>(
 }
 
 fn push_unique_hook(arr: &mut Vec<Value>, candidate: Value, hook_cmd_marker: &str) {
-    let already = arr.iter().any(|existing| {
-        existing == &candidate
-            || serde_json::to_string(existing).is_ok_and(|s| s.contains(hook_cmd_marker))
-    });
-    if !already {
-        arr.push(candidate);
+    let mut replaced = false;
+    let mut next = Vec::with_capacity(arr.len() + 1);
+    for existing in std::mem::take(arr) {
+        let matches = existing == candidate
+            || serde_json::to_string(&existing).is_ok_and(|s| s.contains(hook_cmd_marker));
+        if matches {
+            if !replaced {
+                next.push(candidate.clone());
+                replaced = true;
+            }
+        } else {
+            next.push(existing);
+        }
     }
+    if !replaced {
+        next.push(candidate);
+    }
+    *arr = next;
 }
 
 fn push_event_hook(hooks_obj: &mut Map<String, Value>, ev: &str, candidate: Value, marker: &str) {
@@ -917,8 +944,71 @@ fn is_vestige_hook_command_text(cmd: &str) -> bool {
         || lower.contains("agy-bridge")
         || lower.contains("operator-stop-memory")
         || lower.contains("vestige capsule")
+        || (lower.contains("vestige") && lower.contains("capsule --data-dir"))
         || lower.contains("vestige hook ")
         || lower.contains("vestige gate ")
+}
+
+/// Vestige hook shapes written by older installers that a 7.2 server refuses
+/// or that read the wrong store: `mcp_tool` calls, the `.cjs` shims and a
+/// session capsule without `--data-dir`.
+fn is_legacy_vestige_hook(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) == Some("mcp_tool") {
+        return obj.get("server").and_then(Value::as_str) == Some("vestige");
+    }
+    obj.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|command| {
+            let text = command
+                .to_ascii_lowercase()
+                .replace('\\', "/")
+                .replace(['"', '\''], "")
+                .replace(".exe", "");
+            text.contains("/.vestige/memory/hooks/")
+                || (text.contains("vestige")
+                    && (text.contains("guard.cjs")
+                        || text.contains("memory.cjs")
+                        || text.contains("synthesis-")))
+                || (text.contains("vestige capsule") && !text.contains("--data-dir"))
+        })
+}
+
+/// Drop legacy Vestige hooks and deprecated Vestige `PermissionRequest` entries,
+/// keeping every other hook and group as it was.
+fn remove_legacy_hooks(doc: &mut Map<String, Value>) {
+    let Some(events) = doc.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut emptied = Vec::new();
+    for (event, value) in events.iter_mut() {
+        let Some(groups) = value.as_array_mut() else {
+            continue;
+        };
+        let is_perm_req = event == "PermissionRequest";
+        let had = groups.len();
+        groups.retain_mut(|group| {
+            if is_legacy_vestige_hook(group) || (is_perm_req && value_is_vestige_hook_leaf(group)) {
+                return false;
+            }
+            let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let before = inner.len();
+            inner.retain(|leaf| {
+                !(is_legacy_vestige_hook(leaf) || (is_perm_req && value_is_vestige_hook_leaf(leaf)))
+            });
+            !inner.is_empty() || before == 0
+        });
+        if had > 0 && groups.is_empty() {
+            emptied.push(event.clone());
+        }
+    }
+    for event in emptied {
+        events.remove(&event);
+    }
 }
 
 fn value_is_vestige_hook_leaf(val: &Value) -> bool {
@@ -1427,9 +1517,6 @@ fn install_opencode_plugin(
     dry_run: bool,
     changes: &mut Vec<NativeInitFileChange>,
 ) -> Result<(), String> {
-    let Some(plugin_dir) = plugin_index_path.parent() else {
-        return Ok(());
-    };
     let hook_lit = serde_json::to_string(&hook_bin.display().to_string())
         .unwrap_or_else(|_| "\"vestige-hook\"".into());
     let data_lit =
@@ -1484,6 +1571,7 @@ export const VestigePlugin = async ({{ directory, worktree }}) => {{
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
       const ans = callVestigeHook("PreToolUse", {{
         session_id: sid,
+        tool_use_id: input?.callID,
         tool_name: input?.tool || "",
         tool_input: output?.args || {{}},
         cwd,
@@ -1497,9 +1585,10 @@ export const VestigePlugin = async ({{ directory, worktree }}) => {{
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
       callVestigeHook("PostToolUse", {{
         session_id: sid,
+        tool_use_id: input?.callID,
         tool_name: input?.tool || "",
         tool_input: input?.args || {{}},
-        tool_response: {{ exit_code: output?.metadata?.error ? 1 : 0, stdout: String(output?.output || "") }},
+        tool_response: {{ exit_code: output?.metadata?.exit ?? (output?.metadata?.error ? 1 : 0), stdout: String(output?.output || "") }},
         cwd,
       }}, cwd);
     }},
@@ -1524,21 +1613,6 @@ export const VestigePlugin = async ({{ directory, worktree }}) => {{
         dry_run,
         changes,
     )?;
-
-    let mut pkg = Map::new();
-    pkg.insert("name".into(), json!("vestige-opencode-plugin"));
-    pkg.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
-    pkg.insert("private".into(), json!(true));
-    pkg.insert("type".into(), json!("module"));
-    pkg.insert("main".into(), json!("index.js"));
-    write_json_doc(
-        &plugin_dir.join("package.json"),
-        pkg,
-        "opencode",
-        "plugin_manifest",
-        dry_run,
-        changes,
-    )?;
     Ok(())
 }
 
@@ -1556,7 +1630,14 @@ fn uninstall_opencode_plugin(
             changes,
         )?;
         remove_file_if_present(
-            &plugin_dir.join("package.json"),
+            &plugin_dir.join("vestige/index.js"),
+            "opencode",
+            "uninstall_plugin",
+            dry_run,
+            changes,
+        )?;
+        remove_file_if_present(
+            &plugin_dir.join("vestige/package.json"),
             "opencode",
             "uninstall_plugin",
             dry_run,
@@ -1570,6 +1651,7 @@ fn merge_hooks_into_json(
     doc: &mut Map<String, Value>,
     rt: &RuntimeSpec,
     hook_bin: &Path,
+    vestige_bin: &Path,
     data_dir: &Path,
 ) {
     if matches!(
@@ -1582,14 +1664,24 @@ fn merge_hooks_into_json(
     {
         return;
     }
+    remove_legacy_hooks(doc);
     let hook_str = hook_bin.display().to_string();
     let data_str = data_dir.display().to_string();
+    // Claude Code runs hooks through a POSIX shell on Windows, which eats the
+    // backslashes of an unquoted path.
+    let quote = |path: &str| {
+        if cfg!(windows) && rt.id == "claude-code" {
+            format!("\"{}\"", path.replace('\\', "/").replace('"', ""))
+        } else {
+            shell_quote(path)
+        }
+    };
     let mk_cmd = |ev: &str| {
         format!(
             "{} dispatch {} {ev} --data-dir {} --with-reflex",
-            shell_quote(&hook_str),
+            quote(&hook_str),
             rt.id,
-            shell_quote(&data_str)
+            quote(&data_str)
         )
     };
     let mk_ps_cmd = |ev: &str| {
@@ -1609,9 +1701,30 @@ fn merge_hooks_into_json(
         | HookShape::OpenCodePlugin => {}
         HookShape::Claude | HookShape::GeminiMs => {
             let is_ms = rt.hook_shape == HookShape::GeminiMs;
+            if rt.id == "claude-code"
+                && let Some(env_obj) = ensure_obj_field(doc, "env")
+            {
+                env_obj.insert("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP".into(), json!("0"));
+            }
             let Some(hooks_obj) = ensure_obj_field(doc, "hooks") else {
                 return;
             };
+            if matches!(rt.id, "claude-code" | "codex") {
+                // SessionStart fires before MCP servers connect, so boot
+                // context comes from the capsule, which opens the store itself.
+                let command = format!(
+                    "{} capsule --data-dir {} --harness {} --event session-start",
+                    quote(&vestige_bin.display().to_string()),
+                    quote(&data_str),
+                    rt.id
+                );
+                push_event_hook(
+                    hooks_obj,
+                    "SessionStart",
+                    json!({"hooks": [{"type": "command", "command": command, "timeout": 8}]}),
+                    "capsule --data-dir",
+                );
+            }
             for &ev in rt.events {
                 let marker = format!("dispatch {} {ev}", rt.id);
                 let is_pre = matches!(ev, "PreToolUse" | "PermissionRequest" | "BeforeTool");
@@ -1631,7 +1744,10 @@ fn merge_hooks_into_json(
                 }
                 let mut group = Map::new();
                 if is_pre || is_post {
-                    group.insert("matcher".into(), json!(if is_ms { ".*" } else { "*" }));
+                    group.insert(
+                        "matcher".into(),
+                        json!(if is_ms || rt.id == "codex" { ".*" } else { "*" }),
+                    );
                 }
                 group.insert("hooks".into(), json!([Value::Object(handler)]));
                 push_event_hook(hooks_obj, ev, Value::Object(group), &marker);
@@ -1646,11 +1762,7 @@ fn merge_hooks_into_json(
                 let marker = format!("dispatch {} {ev}", rt.id);
                 let fail_closed = matches!(
                     ev,
-                    "preToolUse"
-                        | "beforeShellExecution"
-                        | "beforeMCPExecution"
-                        | "beforeReadFile"
-                        | "stop"
+                    "preToolUse" | "beforeShellExecution" | "beforeMCPExecution" | "beforeReadFile"
                 );
                 let mut entry = Map::from_iter([
                     ("command".into(), json!(mk_cmd(ev))),
@@ -1827,6 +1939,12 @@ fn run_native_runtime_uninstall(
 
             if same_file {
                 doc_changed |= remove_vestige_hooks_from_json(&mut doc);
+                if rt.id == "claude-code"
+                    && let Some(env_obj) = doc.get_mut("env").and_then(Value::as_object_mut)
+                    && env_obj.remove("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP").is_some()
+                {
+                    doc_changed = true;
+                }
             }
             if doc_changed {
                 write_json_doc(
@@ -1866,6 +1984,12 @@ fn run_native_runtime_uninstall(
                 {
                     let mut hdoc = read_json_object_or_empty(hf)?;
                     let mut hchanged = remove_vestige_hooks_from_json(&mut hdoc);
+                    if rt.id == "claude-code"
+                        && let Some(env_obj) = hdoc.get_mut("env").and_then(Value::as_object_mut)
+                        && env_obj.remove("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP").is_some()
+                    {
+                        hchanged = true;
+                    }
                     // Also unwrap/clean any mcpServers placed in settings.json (e.g. Claude settings.json).
                     if let Some(servers) = hdoc.get_mut("mcpServers").and_then(Value::as_object_mut)
                     {
@@ -1906,6 +2030,104 @@ fn run_native_runtime_uninstall(
         changes,
         dry_run: opts.dry_run,
     })
+}
+
+const MIN_CLAUDE_CODE_VERSION: (u32, u32, u32) = (2, 1, 295);
+
+fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    for tok in raw.split_whitespace() {
+        let trimmed = tok
+            .trim_start_matches('v')
+            .trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        let mut parts = trimmed.split('.');
+        let (Some(maj_s), Some(min_s), Some(pat_s)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(maj), Ok(min), Ok(pat)) = (
+            maj_s.parse::<u32>(),
+            min_s.parse::<u32>(),
+            pat_s.parse::<u32>(),
+        ) {
+            return Some((maj, min, pat));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn resolve_claude_binary() -> Option<(PathBuf, bool)> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for (name, via_cmd) in [
+            ("claude.exe", false),
+            ("claude.com", false),
+            ("claude.cmd", true),
+            ("claude.bat", true),
+        ] {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some((cand, via_cmd));
+            }
+        }
+    }
+    None
+}
+
+fn check_claude_code_min_version() -> Result<(), String> {
+    #[cfg(windows)]
+    let out = {
+        let Some((bin, via_cmd)) = resolve_claude_binary() else {
+            return Ok(());
+        };
+        let mut cmd = if via_cmd {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C"]).arg(&bin).arg("--version");
+            c
+        } else {
+            let mut c = std::process::Command::new(&bin);
+            c.arg("--version");
+            c
+        };
+        match cmd.stdin(std::process::Stdio::null()).output() {
+            Ok(o) => o,
+            Err(_) => return Ok(()),
+        }
+    };
+    #[cfg(not(windows))]
+    let Ok(out) = std::process::Command::new("claude")
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return Ok(());
+    };
+    if !out.status.success() {
+        return Ok(());
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let Some(ver) = parse_semver_triple(&text) else {
+        return Ok(());
+    };
+    if ver < MIN_CLAUDE_CODE_VERSION {
+        return Err(format!(
+            "Claude Code {}.{}.{} is too old for Vestige hooks (minimum required: {}.{}.{}). Upgrade Claude Code and re-run `vestige init`.",
+            ver.0,
+            ver.1,
+            ver.2,
+            MIN_CLAUDE_CODE_VERSION.0,
+            MIN_CLAUDE_CODE_VERSION.1,
+            MIN_CLAUDE_CODE_VERSION.2
+        ));
+    }
+    Ok(())
 }
 
 /// Configure (or `--uninstall`) MCP server + native Rust `vestige-hook` lifecycle hooks across detected/requested runtimes.
@@ -1962,6 +2184,10 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
         };
         if !selected {
             continue;
+        }
+
+        if rt.id == "claude-code" {
+            check_claude_code_min_version()?;
         }
 
         detected_runtimes.push(rt.id.to_string());
@@ -2109,7 +2335,7 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
             }
 
             if same_file {
-                merge_hooks_into_json(&mut doc, rt, &hook_bin, &opts.data_dir);
+                merge_hooks_into_json(&mut doc, rt, &hook_bin, &vestige_bin, &opts.data_dir);
             }
             write_json_doc(
                 &rt.mcp_file,
@@ -2164,7 +2390,14 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
                     {
                         wrap_other_mcp_servers(servers, &vestige_bin, &opts.data_dir, rt.id);
                     }
-                    merge_hooks_into_json(&mut hdoc, rt, &hook_bin, &opts.data_dir);
+                    merge_hooks_into_json(&mut hdoc, rt, &hook_bin, &vestige_bin, &opts.data_dir);
+                    // Git hooks and the CLI started from this agent use the same store.
+                    if rt.id == "claude-code"
+                        && let Some(env) = ensure_obj_field(&mut hdoc, "env")
+                    {
+                        env.entry("VESTIGE_DATA_DIR".to_string())
+                            .or_insert_with(|| json!(opts.data_dir.display().to_string()));
+                    }
                     write_json_doc(hf, hdoc, rt.id, "hooks", opts.dry_run, &mut changes)?;
                 }
             }
@@ -2210,7 +2443,6 @@ pub fn evaluate_proxy_jsonrpc_line(
     runtime: &str,
     write_receipt: bool,
 ) -> (bool, String) {
-    let _ = data_dir;
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return (true, String::new());
@@ -2231,6 +2463,23 @@ pub fn evaluate_proxy_jsonrpc_line(
             return (false, format!("{resp}\n"));
         }
     };
+    if !msg.is_object() {
+        let reason = if msg.is_array() {
+            "OP-BATCH-DENIED: JSON-RPC batch arrays are rejected fail-closed by vestige proxy."
+        } else {
+            "OP-PARSE-FAIL: JSON-RPC request must be a JSON object."
+        };
+        tracing::error!("{reason}");
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {
+                "code": -32600,
+                "message": reason,
+            }
+        });
+        return (false, format!("{resp}\n"));
+    }
     if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
         return (true, format!("{trimmed}\n"));
     }
@@ -2276,7 +2525,7 @@ pub fn evaluate_proxy_jsonrpc_line(
     let req = GuardEvalRequest {
         event: "PreToolUse".to_string(),
         runtime: runtime.to_string(),
-        payload_json: json!({ "tool_name": tool_name, "tool_input": tool_args }).to_string(),
+        payload_json: tool_args.to_string(),
         tool_name,
         command,
         file_path,
@@ -2286,11 +2535,12 @@ pub fn evaluate_proxy_jsonrpc_line(
         deterministic_rule_hit: None,
         completed_tools: Vec::new(),
         parse_error: false,
-        passport_token: meta_passport,
+        passport_token: meta_passport.clone(),
         agent_id: None,
     };
 
-    let mut verdict = evaluate_gate_request(req.clone());
+    let mut verdict = evaluate_proxy_data_dir_gates(data_dir, &req, meta_passport.as_deref())
+        .unwrap_or_else(|| evaluate_gate_request(req.clone()));
     if verdict.decision != GuardDecision::Allow
         && try_consume_single_use_permit(&operator_home_dir(), &compute_action_digest(&req))
     {
@@ -2299,7 +2549,15 @@ pub fn evaluate_proxy_jsonrpc_line(
 
     let receipt = if write_receipt {
         match append_receipt_o1(&today_receipts_path(&operator_home_dir()), &req, &verdict) {
-            Ok(r) => Some(r),
+            Ok(r) => {
+                crate::native_gate::emit_pre_tool_telemetry_to_dir(
+                    data_dir,
+                    &req,
+                    &verdict,
+                    Some(&r),
+                );
+                Some(r)
+            }
             Err(err) => {
                 let reason =
                     format!("OP-RECEIPT-WRITE-FAILED: failed to persist proxy receipt: {err}");
@@ -2333,6 +2591,130 @@ pub fn evaluate_proxy_jsonrpc_line(
     }
 
     (true, format!("{trimmed}\n"))
+}
+
+fn evaluate_proxy_data_dir_gates(
+    data_dir: &Path,
+    req: &GuardEvalRequest,
+    passport_token: Option<&str>,
+) -> Option<GuardEvalVerdict> {
+    if let Some(raw_tok) = passport_token {
+        match vestige_hook::passport::SubagentPassport::decode_token(raw_tok) {
+            Ok(passport) => {
+                let secret =
+                    match vestige_hook::passport::try_derive_store_passport_secret(data_dir) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return Some(GuardEvalVerdict::deny(
+                                "vestige-passport-gate",
+                                "OP-PASSPORT",
+                                Some("ASI03".to_string()),
+                                format!("SubagentPassport root key unavailable fail-closed: {err}"),
+                                0,
+                            ));
+                        }
+                    };
+                let tool_low = req.tool_name.to_ascii_lowercase();
+                let is_mut = ["write", "edit", "replace", "patch", "remember", "curate"]
+                    .iter()
+                    .any(|k| tool_low.contains(k))
+                    || req.command.is_some();
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                let cap_ctx = vestige_hook::passport::CapabilityContext {
+                    tool_name: req.tool_name.clone(),
+                    target_path: req.file_path.clone(),
+                    p2p_namespace: None,
+                    now_ms,
+                    is_mutation: is_mut,
+                };
+                if let Err(code) = passport.verify_in_cwd(
+                    &secret,
+                    &cap_ctx,
+                    req.cwd.as_deref().map(Path::new),
+                    &[],
+                ) {
+                    return Some(GuardEvalVerdict::deny(
+                        "vestige-passport-gate",
+                        "OP-PASSPORT",
+                        Some("ASI03".to_string()),
+                        format!(
+                            "SubagentPassport `{}` denied `{}`: {code}",
+                            passport.passport_id, req.tool_name
+                        ),
+                        0,
+                    ));
+                }
+            }
+            Err(code) => {
+                return Some(GuardEvalVerdict::deny(
+                    "vestige-passport-gate",
+                    "OP-PASSPORT",
+                    Some("ASI03".to_string()),
+                    format!("SubagentPassport token rejected fail-closed ({code})."),
+                    0,
+                ));
+            }
+        }
+    }
+
+    let extra_dirs = directories::BaseDirs::new()
+        .map_or_default(|b| vestige_hook::rules::discover_registered_store_dirs(b.home_dir()));
+    let compiled = match vestige_hook::rules::try_load_merged_snapshot(data_dir, &extra_dirs) {
+        Ok(c) => c,
+        Err(err) => {
+            return Some(GuardEvalVerdict::deny(
+                "vestige-rule-gate",
+                "OP-RULES-CORRUPT",
+                Some("ASI01".to_string()),
+                err.to_string(),
+                0,
+            ));
+        }
+    };
+    if !compiled.rules.is_empty() {
+        let engine = match vestige_hook::rules::RuleEngine::try_new(&compiled) {
+            Ok(e) => e,
+            Err(err) => {
+                return Some(GuardEvalVerdict::deny(
+                    "vestige-rule-gate",
+                    "OP-RULES-CORRUPT",
+                    Some("ASI01".to_string()),
+                    err.to_string(),
+                    0,
+                ));
+            }
+        };
+        let payload_opt = (!req.payload_json.is_empty()).then_some(req.payload_json.as_str());
+        let mut violations = engine.evaluate_tool_payload(
+            &req.tool_name,
+            req.file_path.as_deref(),
+            payload_opt,
+            req.command.as_deref(),
+            req.cwd.as_deref().map(Path::new),
+        );
+        if violations.is_empty() {
+            violations = engine.evaluate_tool_order(
+                &req.tool_name,
+                req.command.as_deref(),
+                &req.completed_tools,
+            );
+        }
+        if let Some(hit) = violations.first() {
+            return Some(GuardEvalVerdict::deny(
+                "vestige-compiled-rules",
+                "MEM-RULE",
+                Some("ASI01".to_string()),
+                format!(
+                    "{} [rule={}, source={}]",
+                    hit.summary, hit.rule_id, hit.source_memory_id
+                ),
+                0,
+            ));
+        }
+    }
+    None
 }
 
 /// Run the native Rust MCP stdio firewall wrapping `<child_argv[0]> [child_argv[1..]...]`.

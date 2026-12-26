@@ -13,7 +13,14 @@ pub fn read(storage: &Storage) -> Result<String, String> {
 }
 
 pub fn connect_instructions(storage: &Storage) -> String {
-    let mut text = crate::server::static_instructions();
+    connect_instructions_for_surface(storage, crate::server::ToolSurface::Agent3Tool)
+}
+
+pub fn connect_instructions_for_surface(
+    storage: &Storage,
+    surface: crate::server::ToolSurface,
+) -> String {
+    let mut text = crate::server::static_instructions_for_surface(surface);
     if let Some(header) = line(storage) {
         text.push('\n');
         text.push_str(&header);
