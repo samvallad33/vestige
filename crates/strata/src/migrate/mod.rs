@@ -98,4 +98,3 @@ pub fn migrate_with_options(
         },
     )
 }
-

@@ -12,8 +12,8 @@ mod peer;
 mod types;
 
 pub use peer::check_peer_range;
-pub(crate) use types::{MeshSide, active_log_dir};
 pub use types::{
     ChainManifest, ImportReport, MeshProjection, OpenConflict, PinnedWriter, Reinforcement,
     canonical_handle, fingerprint, mesh_grant_context, writer_did,
 };
+pub(crate) use types::{MeshSide, active_log_dir};

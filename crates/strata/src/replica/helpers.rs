@@ -10,7 +10,9 @@ use crate::error::StrataError;
 use crate::format::{
     self, FrameRecord, GENESIS_PREV_SEGMENT_HASH, SegmentHeader, SegmentTrailer, TRAILER_MAGIC,
 };
-use crate::log::{self, ScanState, TailStop, list_segments, parse_header, scan_frames, scan_frames_with};
+use crate::log::{
+    self, ScanState, TailStop, list_segments, parse_header, scan_frames, scan_frames_with,
+};
 use crate::sync::{self, SyncPurpose};
 
 const WRITER_PUB: &str = "writer.pub";

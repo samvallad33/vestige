@@ -14,9 +14,8 @@ use super::extract::{extract_edges, extract_nodes, extract_tombstones, extract_w
 use super::fsrs_fit::{attach_fsrs_legacy, extract_fsrs_states, fsrs_ratings_for, opt_col_ms};
 use super::stage::skipped_tables_for;
 use super::{
-    GenesisRecord, MigrationError, MigrationReport, PARAMS_ID, ParamsRecord,
-    RECEIPT_SIGNING_KEY_ID, RECORD_VERSION, ReceiptBody, MigrationReceipt, read_snapshot,
-    records, source,
+    GenesisRecord, MigrationError, MigrationReceipt, MigrationReport, PARAMS_ID, ParamsRecord,
+    RECEIPT_SIGNING_KEY_ID, RECORD_VERSION, ReceiptBody, read_snapshot, records, source,
 };
 
 const BATCH_FRAMES: usize = 1024;

@@ -28,10 +28,7 @@ pub(super) fn opt_col_string(
     Ok(opt_col_str(row, name)?.map(str::to_string))
 }
 
-pub(super) fn opt_col_ms(
-    row: &source::Row<'_>,
-    name: &str,
-) -> Result<Option<i64>, MigrationError> {
+pub(super) fn opt_col_ms(row: &source::Row<'_>, name: &str) -> Result<Option<i64>, MigrationError> {
     match opt_col_str(row, name)? {
         Some(raw) if !raw.is_empty() => Ok(Some(source::timestamp_ms(raw)?)),
         _ => Ok(None),

@@ -13,7 +13,10 @@ use super::{
     PORTABLE_ARCHIVE_FORMAT, PORTABLE_TABLES, SQLITE_MAGIC, SourceSnapshot, WalkReceiptRow,
 };
 
-pub(super) fn query_table_exists(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<bool> {
+pub(super) fn query_table_exists(
+    conn: &rusqlite::Connection,
+    name: &str,
+) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
         [name],

@@ -183,7 +183,9 @@ impl StrataStore {
         self.export_chain(&export_dir)?;
 
         let meta_live = self.dir.join(crate::store::store::META_NAME);
-        let meta_pending = self.dir.join(format!("{}.pending", crate::store::store::META_NAME));
+        let meta_pending = self
+            .dir
+            .join(format!("{}.pending", crate::store::store::META_NAME));
         let meta_backup = self.dir.join("mesh/pre-fork-store.meta");
         if let Some(parent) = meta_backup.parent() {
             fs::create_dir_all(parent)?;

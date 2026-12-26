@@ -165,7 +165,10 @@ impl ReplicaLog {
         self.append_trailer_locked(trailer)
     }
 
-    pub(super) fn append_trailer_locked(&self, trailer: &SegmentTrailer) -> Result<(), StrataError> {
+    pub(super) fn append_trailer_locked(
+        &self,
+        trailer: &SegmentTrailer,
+    ) -> Result<(), StrataError> {
         let (path, bytes) = self.active_unsealed()?;
         let header = parse_header(&bytes).ok_or_else(|| {
             StrataError::Corrupt("replica active segment header does not decode".into())

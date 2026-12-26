@@ -16,10 +16,10 @@ pub use types::{
     HYPOTHESIS_NODE_TYPE, HYPOTHESIS_SOURCE_PREFIX, HYPOTHESIS_TAG, LEGACY_INFERRED,
     LENS_TAG_PREFIX, Lane, MEASURED_MEMBER_CAP, OUTCOME_MULTIPLIER_MAX_Q16,
     OUTCOME_MULTIPLIER_MIN_Q16, OUTCOME_TAG_PREFIX, OutcomeConductanceEdge, PathStep, PathVia,
-    PoolFilter, W_CLOSED_BY, W_DERIVED_FROM, W_TOUCHED_ARTIFACT, W_TOUCHED_ASSOCIATION, WEAVE_TAG,
-    WEAVE_SOURCE_PREFIX, apply_outcome_conductance_q16, composition_pair, hypothesis_record,
-    outcome_conductance_delta_q16, outcome_conductance_multiplier_q16, parse_weave_source,
-    series_resistance_from_conductance_q16, weave_source,
+    PoolFilter, W_CLOSED_BY, W_DERIVED_FROM, W_TOUCHED_ARTIFACT, W_TOUCHED_ASSOCIATION,
+    WEAVE_SOURCE_PREFIX, WEAVE_TAG, apply_outcome_conductance_q16, composition_pair,
+    hypothesis_record, outcome_conductance_delta_q16, outcome_conductance_multiplier_q16,
+    parse_weave_source, series_resistance_from_conductance_q16, weave_source,
 };
 
 impl StrataStore {

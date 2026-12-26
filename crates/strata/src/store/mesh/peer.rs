@@ -12,8 +12,8 @@ use strata::gate::log::EventLog;
 use strata::gate::record::{GateEvent, GateRecord, RecordKind, Verdict};
 use strata::gate::{Policy, rederive_verdicts, sweep};
 
-use crate::store::op::{FrameFail, StoreOp, is_mesh_receipt};
 use crate::store::StoreError;
+use crate::store::op::{FrameFail, StoreOp, is_mesh_receipt};
 use crate::store::store::{GateAdmissionTracker, WritePayload, classify_write_payload, hash32};
 
 use super::types::{ChainIn, ChainManifest, EffectIn, MANIFEST, writer_did};

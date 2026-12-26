@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-pub use vestige_core::storage::PortableValue;
 use vestige_core::storage::PortableArchive;
+pub use vestige_core::storage::PortableValue;
 
 use crate::migrate::MigrationError;
 
@@ -282,4 +282,3 @@ pub fn load_snapshot(files: &SourceFiles) -> Result<SourceSnapshot, MigrationErr
         walk_receipts,
     )
 }
-
