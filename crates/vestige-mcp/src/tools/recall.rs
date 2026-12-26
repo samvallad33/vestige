@@ -676,6 +676,12 @@ fn handle_resolution_payload(
                     .cmp(&a.is_currently_valid())
                     .then_with(|| super::memory_packet::compare(a, b, &salience))
             });
+            if handle.starts_with("file:") {
+                let newest = super::lessons::newest(indexed_nodes.iter().map(|(_, node)| node));
+                indexed_nodes.sort_by_key(|(id, _)| {
+                    newest.iter().position(|n| n == id).unwrap_or(usize::MAX)
+                });
+            }
         }
         if opts.offset > 0 {
             indexed_nodes.drain(..opts.offset.min(indexed_nodes.len()));

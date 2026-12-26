@@ -1739,6 +1739,25 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                 (None, None) => std::cmp::Ordering::Equal,
             })
     });
+    // A prompt that names a file gets that file's newest lessons first, after any health guard.
+    if entities.iter().any(|tag| tag.starts_with("file:")) {
+        let newest = super::lessons::newest(
+            keyed
+                .iter()
+                .filter_map(|(_, index)| nodes.get(*index))
+                .filter(|node| {
+                    node.tags
+                        .iter()
+                        .any(|tag| tag.starts_with("file:") && entities.contains(tag))
+                }),
+        );
+        keyed.sort_by_key(|(key, index)| {
+            let place = nodes
+                .get(*index)
+                .and_then(|node| newest.iter().position(|id| *id == node.id));
+            (!key.0, place.unwrap_or(usize::MAX))
+        });
+    }
     let packed_hits: Vec<lexical::LexicalHit> = keyed
         .into_iter()
         .map(|(_, index)| lexical::LexicalHit {
