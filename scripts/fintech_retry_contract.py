@@ -474,6 +474,26 @@ def main() -> int:
                 },
             )
             assert rc == 0 and not is_denied(out, rc), f"Read must unlock after call_mcp_tool causal_walk: {rc} {out} {err}"
+            time.sleep(6.0)
+            run_hook(
+                hook_bin, mcp_bin, "antigravity", "UserPromptSubmit", store, op_home,
+                {
+                    "hookEventName": "UserPromptSubmit",
+                    "conversationId": sess_cf,
+                    "cwd": str(repo),
+                    "prompt": "Why did retry.rs regress and start timing out?",
+                },
+            )
+            rc, out, err, _ = run_hook(
+                hook_bin, mcp_bin, "antigravity", "PreToolUse", store, op_home,
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": sess_cf,
+                    "cwd": str(repo),
+                    "toolCall": {"id": "rd-after-6s", "name": "Read", "args": {"file_path": str(retry_rs)}},
+                },
+            )
+            assert rc == 0 and not is_denied(out, rc), f"Read must stay unlocked after 6s same prompt_hash: {rc} {out} {err}"
             print("[op-causal-first] ToolSearch open and call_mcp_tool causal_walk unlocked")
 
             sess_st = "fintech-stop-51"

@@ -7925,6 +7925,7 @@ mod tests {
         rem_post.tool_input = json!({
             "action": "save",
             "node_type": "fact",
+            "tags": ["research"],
             "content": "Webhook retries require idempotency key header.",
             "evidence": "Provider docs section 4.2",
             "implication": "Pass X-Idempotency-Key before retrying failed test."

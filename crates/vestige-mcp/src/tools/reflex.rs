@@ -1612,12 +1612,13 @@ impl SessionState {
     }
 
     fn is_new_prompt_turn(&self, now: i64, prompt_hash: &str) -> bool {
-        self.turn == 0
-            || self.turn_ended
-            || now - self.turn_started > SAME_FIRING_SECS
-            || (!prompt_hash.is_empty()
-                && !self.last_prompt_hash.is_empty()
-                && self.last_prompt_hash != prompt_hash)
+        if self.turn == 0 || self.turn_ended {
+            return true;
+        }
+        if !prompt_hash.is_empty() && !self.last_prompt_hash.is_empty() {
+            return self.last_prompt_hash != prompt_hash;
+        }
+        now - self.turn_started > SAME_FIRING_SECS
     }
 
     fn effective_turn_for_prompt(&self, now: i64, prompt_hash: &str) -> u32 {
