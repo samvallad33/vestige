@@ -3854,8 +3854,8 @@ const NEW_TEXT_KEYS: [&str; 6] = [
     "replacement",
 ];
 
-/// The file as it would be after a replace-text edit, or `None` when the call is another kind of write
-/// or names text the file does not hold. Several edits in one call apply in order.
+/// The file as it would be after a replace-text edit, or `None` when the call is another kind of write,
+/// names text the file does not hold, or does not say what replaces it. Several edits in one call apply in order.
 fn file_after_edit(before: &str, tool_input: &Value) -> Option<String> {
     let text = |v: &Value, keys: &[&str]| {
         keys.iter()
@@ -3876,7 +3876,8 @@ fn file_after_edit(before: &str, tool_input: &Value) -> Option<String> {
         let Some(old) = text(step, &OLD_TEXT_KEYS).filter(|t| !t.is_empty()) else {
             continue;
         };
-        let new = text(step, &NEW_TEXT_KEYS).unwrap_or_default();
+        // No new text named: the file after this edit is unknown, so the edit is checked by its own text
+        let new = text(step, &NEW_TEXT_KEYS)?;
         // A file with Windows line ends is edited with plain ones by some tools
         let old = if after.contains(&old) {
             old
@@ -4572,8 +4573,8 @@ fn offline_copy_stamps(data_dir: &Path) -> Vec<Option<(u64, std::time::SystemTim
     ["offline_lessons.json", "rules_context.json", "offline.key"]
         .iter()
         .map(|name| {
-            let meta = std::fs::metadata(data_dir.join("rules").join(name)).ok()?;
-            Some((meta.len(), meta.modified().ok()?))
+            let meta = std::fs::metadata(data_dir.join("rules").join(name)).ok()?; // SILENT-OK: a missing copy is written again
+            Some((meta.len(), meta.modified().ok()?)) // SILENT-OK: a copy with no readable time is written again
         })
         .collect()
 }
