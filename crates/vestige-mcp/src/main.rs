@@ -124,7 +124,11 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
                 std::process::exit(0);
             }
             "--version" | "-V" => {
-                println!("vestige-mcp {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "vestige-mcp {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("VESTIGE_GIT_SHA")
+                );
                 std::process::exit(0);
             }
             "--data-dir" => {

@@ -480,14 +480,20 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
                     return true;
                 }
                 let body = v_str(row, &["content"]).unwrap_or("").to_string();
+                let body_hash = sha256_prefix(&body, 16);
                 let decay_turns = MEMORY_HOLD_DECAY_TURNS;
                 let existing = ctx.get(&id).cloned();
                 let decayed = existing
                     .as_ref()
                     .is_some_and(|h| turn.saturating_sub(h.turn) >= decay_turns);
-                let held_fresh = existing
-                    .as_ref()
-                    .is_some_and(|h| h.chars >= body.len() && !decayed);
+                let held_fresh = existing.as_ref().is_some_and(|h| {
+                    let same_body = if h.hash.is_empty() {
+                        h.chars >= body.len()
+                    } else {
+                        h.hash == body_hash
+                    };
+                    same_body && !decayed
+                });
                 if !came_back.contains(&id) && held_fresh {
                     skipped.push(id);
                     return false;
@@ -886,12 +892,18 @@ fn decode_json(v: &Value, depth: u8) -> Value {
             if let Some(inner) = map.get("structuredContent").filter(|x| x.is_object()) {
                 return inner.clone();
             }
-            if let Some(content) = map.get("content").filter(|x| x.is_array())
-                && map.len() <= 2
-            {
+            if let Some(content) = map.get("content").filter(|x| x.is_array()) {
                 let parsed = decode_json(content, depth + 1);
-                if parsed.is_object() {
+                if map.len() == 1 && parsed.is_object() {
                     return parsed;
+                }
+                if let Value::Object(mut inner) = parsed {
+                    for (k, val) in map {
+                        if k != "content" {
+                            inner.entry(k.clone()).or_insert_with(|| val.clone());
+                        }
+                    }
+                    return Value::Object(inner);
                 }
             }
             v.clone()
@@ -904,7 +916,7 @@ fn raw(args: &Value, keys: &[&str]) -> String {
     for k in keys {
         if let Some(s) = args.pointer(k).and_then(Value::as_str) {
             let t = s.trim();
-            if is_unfilled_placeholder(t) {
+            if t.is_empty() || is_unfilled_placeholder(t) {
                 continue;
             }
             return s.to_string();
@@ -940,50 +952,206 @@ fn clipped_text(args: &Value, keys: &[&str], max_chars: usize) -> String {
 fn is_true(a: &Value, bool_keys: &[&str], str_keys: &[&str]) -> bool {
     bool_keys
         .iter()
-        .find_map(|k| a.get(*k))
-        .and_then(Value::as_bool)
-        == Some(true)
-        || field(a, str_keys) == "true"
+        .any(|k| a.get(*k).and_then(Value::as_bool) == Some(true))
+        || str_keys.iter().any(|k| {
+            a.get(*k).and_then(Value::as_str).is_some_and(|s| {
+                let t = s.trim();
+                t.eq_ignore_ascii_case("true") || t == "1"
+            })
+        })
+}
+
+fn command_from_val(v: &Value) -> (String, bool) {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            if !t.is_empty() && !is_unfilled_placeholder(t) {
+                (t.to_string(), false)
+            } else {
+                (String::new(), false)
+            }
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return (String::new(), true);
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return (String::new(), true);
+                };
+                parts.push(s);
+            }
+            if parts.len() == 3 {
+                let exe = parts.first().map_or_default(|p| {
+                    p.rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(p)
+                        .to_ascii_lowercase()
+                });
+                let flag = parts.get(1).copied().unwrap_or("");
+                if (matches!(exe.as_str(), "bash" | "sh" | "zsh" | "dash" | "bash.exe")
+                    && matches!(flag, "-lc" | "-c" | "-cl"))
+                    || (matches!(exe.as_str(), "pwsh" | "powershell" | "pwsh.exe" | "powershell.exe")
+                        && flag.eq_ignore_ascii_case("-command"))
+                    || (matches!(exe.as_str(), "cmd" | "cmd.exe")
+                        && flag.eq_ignore_ascii_case("/c"))
+                {
+                    let inner = parts.get(2).copied().unwrap_or("").trim();
+                    return if inner.is_empty() {
+                        (String::new(), true)
+                    } else {
+                        (inner.to_string(), false)
+                    };
+                }
+            }
+            let joined = parts.join(" ").trim().to_string();
+            if joined.is_empty() {
+                (String::new(), true)
+            } else {
+                (joined, false)
+            }
+        }
+        Value::Null => (String::new(), false),
+        _ => (String::new(), true),
+    }
+}
+
+fn parse_i64_val(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn error_text_from_obj(obj: &Value) -> String {
+    for k in ["error", "error_message", "errorMessage"] {
+        if let Some(v) = obj.get(k) {
+            if let Some(s) = v.as_str() {
+                let t = s.trim();
+                if !t.is_empty() && !is_unfilled_placeholder(t) {
+                    return t.to_string();
+                }
+            } else if let Some(msg) = v.get("message").and_then(Value::as_str) {
+                let t = msg.trim();
+                if !t.is_empty() && !is_unfilled_placeholder(t) {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 impl Input {
     fn parse(args: Option<&Value>) -> Input {
         let empty = json!({});
         let a = args.unwrap_or(&empty);
-        let nested = json_field(a, "tool_input");
-        let command = {
-            let c = field(a, &["command", "command_line", "CommandLine"]);
-            if c.is_empty() {
-                field(&nested, &["command", "cmd", "command_line", "CommandLine"])
+        let raw_tool = field(a, &["tool", "tool_name", "toolName"]);
+        let mut tool = raw_tool.clone();
+        let mut nested = json_field(a, "tool_input");
+        if raw_tool.eq_ignore_ascii_case("call_mcp_tool")
+            && let Some(raw_leaf) = v_str(&nested, &["ToolName", "tool_name", "name"])
+                .map(|s| s.trim().trim_matches('"'))
+                .filter(|s| !s.is_empty())
+        {
+            let srv = v_str(&nested, &["ServerName", "server_name"])
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let is_vestige_srv = matches!(
+                srv.as_str(),
+                "vestige"
+                    | "vestige-mcp"
+                    | "vestige_mcp"
+                    | "vestige_vestige"
+                    | "plugin_vestige_vestige"
+            );
+            tool = if is_vestige_srv {
+                if raw_leaf.to_ascii_lowercase().starts_with("mcp__") {
+                    raw_leaf.to_string()
+                } else {
+                    format!("mcp__vestige__{raw_leaf}")
+                }
             } else {
-                c
+                raw_leaf.to_string()
+            };
+            if let Some(inner_raw) = nested
+                .get("Arguments")
+                .or_else(|| nested.get("arguments"))
+                .or_else(|| nested.get("args"))
+            {
+                let decoded = decode_json(inner_raw, 0);
+                if decoded.is_object() {
+                    nested = decoded;
+                }
             }
+        }
+        let (command, command_unreadable) = {
+            let mut found = String::new();
+            let mut unreadable = false;
+            for src in [a, &nested] {
+                for k in ["command", "cmd", "command_line", "CommandLine"] {
+                    if let Some(v) = src.get(k) {
+                        let (c, bad) = command_from_val(v);
+                        if !c.is_empty() {
+                            found = c;
+                            unreadable = false;
+                            break;
+                        }
+                        if bad {
+                            unreadable = true;
+                        }
+                    }
+                }
+                if !found.is_empty() {
+                    break;
+                }
+            }
+            if found.is_empty() && !nested.is_null() && !nested.is_object() {
+                unreadable = true;
+            }
+            (found, unreadable)
         };
-        let command_unreadable = command.is_empty()
-            && (["command", "cmd", "command_line", "CommandLine"]
-                .iter()
-                .any(|k| {
-                    nested
-                        .get(*k)
-                        .or_else(|| a.get(*k))
-                        .is_some_and(|v| !v.is_null() && !v.is_string())
-                })
-                || (!nested.is_null() && !nested.is_object()));
         let action = field(a, &["action"]);
         let host = field(a, &["host", "client"]);
-        let file = field(a, &["file", "file_path"]);
+        let file = field(
+            a,
+            &[
+                "file",
+                "file_path",
+                "filePath",
+                "path",
+                "Path",
+                "TargetFile",
+                "target_file",
+                "absolute_path",
+                "AbsolutePath",
+                "FilePath",
+                "File",
+                "notebook_path",
+            ],
+        );
         let raw_tool_response = json_field(a, "tool_response");
         let exit_code = a
             .get("exit_code")
             .or_else(|| a.get("exitCode"))
             .or_else(|| raw_tool_response.get("exit_code"))
             .or_else(|| raw_tool_response.get("exitCode"))
-            .and_then(Value::as_i64);
+            .and_then(parse_i64_val);
         let top_is_error = is_true(a, &["is_error", "isError"], &["is_error", "isError"]);
-        let resp_is_error = raw_tool_response.get("isError") == Some(&Value::Bool(true))
-            || raw_tool_response.get("is_error") == Some(&Value::Bool(true));
+        let resp_is_error = is_true(
+            &raw_tool_response,
+            &["isError", "is_error"],
+            &["isError", "is_error"],
+        );
         let mut event = field(a, &["event", "hook_event_name", "hookEventName"]);
-        let mut error = field(a, &["error"]);
+        let mut error = {
+            let e = error_text_from_obj(a);
+            if e.is_empty() {
+                error_text_from_obj(&raw_tool_response)
+            } else {
+                e
+            }
+        };
         if event == "PostToolUse"
             && (!error.trim().is_empty()
                 || top_is_error
@@ -998,6 +1166,10 @@ impl Input {
                 );
             }
         }
+        let cwd_top = field(
+            a,
+            &["cwd", "Cwd", "workdir", "working_directory", "workingDirectory"],
+        );
         Input {
             action: if action.is_empty() {
                 "hook".into()
@@ -1007,14 +1179,20 @@ impl Input {
             event,
             session: field(
                 a,
-                &["session", "session_id", "sessionId", "conversation_id"],
+                &[
+                    "session",
+                    "session_id",
+                    "sessionId",
+                    "conversation_id",
+                    "conversationId",
+                ],
             ),
             host: if host.is_empty() {
                 "claude".into()
             } else {
                 host
             },
-            tool: field(a, &["tool", "tool_name", "toolName"]),
+            tool,
             call: field(a, &["call", "tool_use_id", "toolUseId"]),
             agent: field(a, &["agent", "agent_id", "agentId"]),
             command,
@@ -1036,12 +1214,14 @@ impl Input {
                 field(
                     &nested,
                     &[
+                        "file",
                         "file_path",
+                        "filePath",
                         "path",
                         "Path",
                         "TargetFile",
-                        "filePath",
                         "target_file",
+                        "absolute_path",
                         "AbsolutePath",
                         "FilePath",
                         "File",
@@ -1051,14 +1231,55 @@ impl Input {
             } else {
                 file
             },
-            cwd: field(a, &["cwd"]),
+            cwd: if cwd_top.is_empty() {
+                field(
+                    &nested,
+                    &["cwd", "Cwd", "workdir", "working_directory", "workingDirectory"],
+                )
+            } else {
+                cwd_top
+            },
             summary: v_str(a, &["summary", "compact_summary"])
-                .filter(|s| !s.trim_start().starts_with("${"))
+                .filter(|s| !is_unfilled_placeholder(s.trim()))
                 .map_or_default(|s| trim_chars(s, 200_000)),
             trigger: field(a, &["trigger"]),
-            stdout: raw(a, &["/stdout", "/tool_response/stdout"]),
-            stderr: raw(a, &["/stderr", "/tool_response/stderr"]),
-            error_raw: raw(a, &["/error"]),
+            stdout: {
+                let s = raw(a, &["/stdout", "/output"]);
+                if s.is_empty() {
+                    let inner = raw(&raw_tool_response, &["/stdout", "/output"]);
+                    if inner.is_empty() {
+                        raw(a, &["/tool_response/stdout", "/tool_response/output"])
+                    } else {
+                        inner
+                    }
+                } else {
+                    s
+                }
+            },
+            stderr: {
+                let s = raw(a, &["/stderr"]);
+                if s.is_empty() {
+                    let inner = raw(&raw_tool_response, &["/stderr"]);
+                    if inner.is_empty() {
+                        raw(a, &["/tool_response/stderr"])
+                    } else {
+                        inner
+                    }
+                } else {
+                    s
+                }
+            },
+            error_raw: {
+                let s = raw(a, &["/error", "/error_message", "/errorMessage"]);
+                if s.is_empty() {
+                    raw(
+                        &raw_tool_response,
+                        &["/error", "/error_message", "/errorMessage"],
+                    )
+                } else {
+                    s
+                }
+            },
             background: is_true(a, &["background"], &["background"])
                 || nested.get("run_in_background") == Some(&Value::Bool(true)),
             prompt: clipped_text(a, &["prompt", "user_prompt", "message"], 16_000),
@@ -1287,6 +1508,8 @@ struct Held {
     chars: usize,
     hashes: Vec<String>,
     #[serde(default)]
+    hash: String,
+    #[serde(default)]
     seq: u64,
 }
 
@@ -1322,6 +1545,7 @@ impl Context {
         };
         if let Some(body) = body {
             h.chars = h.chars.max(body.len());
+            h.hash = sha256_prefix(body, 16);
             let fp = fingerprint(body);
             if !h.hashes.contains(&fp) {
                 h.hashes.push(fp);
@@ -1744,11 +1968,13 @@ fn day_files(rdir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+const MAX_RECEIPT_READ_BYTES: u64 = 4 * 1024 * 1024;
+
 struct ScannedReceiptBatch {
     present_names: Vec<String>,
     mark_started: bool,
     skipped_old: Vec<(String, u64, Option<String>)>,
-    read_chunks: Vec<(String, u64, String)>,
+    read_chunks: Vec<(String, u64, String, bool)>,
 }
 
 fn read_receipt_deltas_from_disk(
@@ -1782,7 +2008,8 @@ fn read_receipt_deltas_from_disk(
             continue;
         };
         let mut start = lookup(&working_files, name).copied().unwrap_or(0);
-        if start > size {
+        let truncated = start > size;
+        if truncated {
             start = 0;
         }
         if start == size {
@@ -1794,8 +2021,9 @@ fn read_receipt_deltas_from_disk(
         if f.seek(SeekFrom::Start(start)).is_err() {
             continue;
         }
-        let mut buf = Vec::with_capacity(usize::try_from(size - start).unwrap_or(0));
-        if f.take(size - start).read_to_end(&mut buf).is_err() {
+        let to_read = (size - start).min(MAX_RECEIPT_READ_BYTES);
+        let mut buf = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0));
+        if f.take(to_read).read_to_end(&mut buf).is_err() {
             continue;
         }
         let end = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
@@ -1803,7 +2031,7 @@ fn read_receipt_deltas_from_disk(
             continue;
         }
         let chunk = String::from_utf8_lossy(buf.get(..end).unwrap_or_default()).into_owned();
-        read_chunks.push((name.clone(), start + usize_to_u64(end), chunk));
+        read_chunks.push((name.clone(), start + usize_to_u64(end), chunk, truncated));
     }
     let present_names = files.into_iter().map(|(n, _)| n).collect();
     Some(ScannedReceiptBatch {
@@ -1825,10 +2053,13 @@ fn apply_scanned_receipts(g: &mut Global, batch: ScannedReceiptBatch) {
             }
         }
     }
-    for (name, new_offset, chunk) in batch.read_chunks {
+    for (name, new_offset, chunk, truncated) in batch.read_chunks {
         let cur_offset = lookup(&g.p.files, &name).copied().unwrap_or(0);
-        if new_offset <= cur_offset && cur_offset > 0 {
+        if !truncated && new_offset <= cur_offset && cur_offset > 0 {
             continue;
+        }
+        if truncated {
+            g.p.tip = None;
         }
         for line in chunk.lines() {
             if line.trim().is_empty() {
@@ -1846,16 +2077,16 @@ fn apply_scanned_receipts(g: &mut Global, batch: ScannedReceiptBatch) {
                         g.p.tip
                             .as_deref()
                             .is_none_or(|t| v_str(rec, &["prev"]) == Some(t));
-                    let own = super::precedent::gate_digest(rec).is_none_or(|x| x == *d);
+                    let own = super::precedent::gate_digest(rec).is_some_and(|x| x == *d);
                     !(linked && own)
                 }
                 _ => true,
             };
-            g.p.tip = stored;
             if broke {
                 g.p.chain_breaks += 1;
                 continue;
             }
+            g.p.tip = stored;
             if let Some(row) = parsed.as_ref().and_then(GateRow::from_receipt) {
                 let d16 = row.d16();
                 if lookup(&g.p.done, &d16).is_none()
@@ -2333,6 +2564,26 @@ fn job_row(job: &Job) -> &GateRow {
     }
 }
 
+struct BgRunGuard {
+    global: Arc<std::sync::Mutex<Global>>,
+    digests: Vec<String>,
+    disarmed: bool,
+}
+
+impl Drop for BgRunGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Ok(mut g) = self.global.lock() {
+            g.bg_running = false;
+            for d in &self.digests {
+                g.in_flight.retain(|x| x != d);
+            }
+        }
+    }
+}
+
 fn spawn_background(
     global: &Arc<std::sync::Mutex<Global>>,
     storage: &Arc<Storage>,
@@ -2343,13 +2594,13 @@ fn spawn_background(
     if jobs.is_empty() {
         return;
     }
+    let digests: Vec<String> = jobs.iter().map(|j| job_row(j).digest.clone()).collect();
     {
         let Ok(mut g) = global.lock() else {
             return;
         };
         if g.bg_running || tokio::runtime::Handle::try_current().is_err() {
-            for j in &jobs {
-                let d = &job_row(j).digest;
+            for d in &digests {
                 g.in_flight.retain(|x| x != d);
             }
             return;
@@ -2361,6 +2612,11 @@ fn spawn_background(
     let cognitive = Arc::clone(cognitive);
     let output_config = Arc::clone(output_config);
     tokio::spawn(async move {
+        let mut bg_guard = BgRunGuard {
+            global: Arc::clone(&global),
+            digests,
+            disarmed: false,
+        };
         let started = Instant::now();
         let ctx = Ctx {
             storage: &storage,
@@ -2406,6 +2662,7 @@ fn spawn_background(
                 (Some(l), s)
             };
             g.bg_running = false;
+            bg_guard.disarmed = true;
             (ledger, snap)
         };
         if let Some(l) = pending_ledger
@@ -3020,7 +3277,14 @@ fn status_view(g: &Global, home: &Path) -> Value {
 // ---------------------------------------------------------------------------
 
 fn shape(inp: &Input, text: &str, decision: &enforce::HostDecision) -> Value {
-    let mut out = enforce::host_json(&inp.event, &inp.format, text, decision);
+    let merged_text = if decision.rewrite_notes.is_empty() {
+        text.to_string()
+    } else if text.trim().is_empty() {
+        decision.rewrite_notes.join(" ")
+    } else {
+        format!("{}\n{}", text, decision.rewrite_notes.join(" "))
+    };
+    let mut out = enforce::host_json(&inp.event, &inp.format, &merged_text, decision);
     if inp.event == "PreToolUse"
         && let Some(obj) = out.as_object_mut()
     {
@@ -3037,6 +3301,7 @@ fn shape(inp: &Input, text: &str, decision: &enforce::HostDecision) -> Value {
                 "call": inp.call,
                 "session": inp.session,
                 "event": inp.event,
+                "gitSha": env!("VESTIGE_GIT_SHA"),
             }),
         );
     }
@@ -3102,7 +3367,10 @@ pub async fn execute_with(
                     inp.event, inp.call, inp.agent, inp.source, prompt_hash, eff_turn
                 )
             } else {
-                format!("{}|{}|{}|{}", inp.event, inp.call, inp.agent, inp.source)
+                format!(
+                    "{}|{}|{}|{}|t{}",
+                    inp.event, inp.call, inp.agent, inp.source, s.turn
+                )
             };
             let once_per_turn = matches!(
                 inp.event.as_str(),
@@ -3232,7 +3500,9 @@ pub async fn execute_with(
             .chain(lead_extra)
             .collect();
         let (text, told) = compose(&mut g, &inp, &lead);
-        let decision = if inp.session.is_empty() {
+        let decision = if inp.session.is_empty()
+            && !matches!(inp.event.as_str(), "PreToolUse" | "Stop" | "SubagentStop")
+        {
             enforce::HostDecision::default()
         } else {
             enforce::decide(&mut g, &inp, storage, &text, &probes)

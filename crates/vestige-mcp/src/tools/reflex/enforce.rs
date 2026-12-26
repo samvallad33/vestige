@@ -30,27 +30,25 @@ const STOP_ERRORS: &[&str] = &[
 ];
 
 const HANDLE_KEYS: &[&str] = &[
-    "id",
-    "memoryId",
-    "memory_id",
-    "node_id",
-    "from_handle",
     "handle",
     "to",
     "source",
     "source_id",
     "target",
     "target_id",
-    "supersedes",
 ];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Permit {
     pub id: String,
     pub command: String,
+    #[serde(default)]
+    pub command_hash: String,
     pub session: String,
     pub expires: i64,
     pub consumed: bool,
+    #[serde(default)]
+    pub consumed_call: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -60,6 +58,8 @@ pub(super) struct Unpaired {
     pub command: String,
     pub exit_code: i64,
     pub turn: u32,
+    #[serde(default)]
+    pub repo_root: String,
     #[serde(default)]
     pub cause_ids: Vec<String>,
     #[serde(default)]
@@ -175,6 +175,8 @@ pub(super) struct TurnLedger {
     pub subagents_spawned_this_turn: u32,
     #[serde(default)]
     pub spawned_subagent_ids: Vec<String>,
+    #[serde(skip)]
+    pub pending_subagent_reservations: u32,
 }
 
 impl TurnLedger {
@@ -184,11 +186,14 @@ impl TurnLedger {
         self.pending.clear();
         self.stop_blocks = 0;
         self.agent_stop_blocks.clear();
-        self.researched.clear();
-        self.research_saved = false;
+        if self.researched.is_empty() {
+            self.research_saved = false;
+        }
         self.head_before_turn.clear();
         self.turn_started_ms = chrono::Utc::now().timestamp_millis();
-        self.gates.clear();
+        if self.unreceipted.is_empty() {
+            self.gates.clear();
+        }
         self.last_prompt.clear();
         self.tool_calls_this_turn = 0;
         self.reset_spiral_state();
@@ -200,9 +205,12 @@ impl TurnLedger {
         self.require_causal_walk_this_turn = false;
         self.causal_walk_satisfied_this_turn = false;
         self.causal_walk_empty_this_turn = false;
-        self.research_required_before_edit = false;
+        if !self.researched.is_empty() {
+            self.research_required_before_edit = false;
+        }
         self.subagents_spawned_this_turn = 0;
         self.spawned_subagent_ids.clear();
+        self.pending_subagent_reservations = 0;
         if self.quarantined_subagent_ids.is_empty() {
             self.quarantined_subagent_error = None;
         }
@@ -244,8 +252,15 @@ impl TurnLedger {
         !self.pending.is_empty()
             || !self.unpaired.is_empty()
             || !self.unreceipted.is_empty()
+            || !self.receipt_gaps.is_empty()
+            || !self.commits.is_empty()
+            || !self.gates.is_empty()
+            || !self.head_before_turn.is_empty()
+            || !self.intentions.is_empty()
             || !self.edited.is_empty()
             || !self.saved.is_empty()
+            || self.stop_blocks > 0
+            || !self.agent_stop_blocks.is_empty()
             || self.spiral_stage > 0
             || !self.repeated_failure.is_empty()
             || self.consecutive_same_fail > 0
@@ -255,10 +270,16 @@ impl TurnLedger {
             || self.stop_failure.is_some()
             || !self.rejected_disk_debts.is_empty()
             || !self.subagent_stopped_with_debt.is_empty()
+            || !self.quarantined_subagent_ids.is_empty()
+            || self.quarantined_subagent_error.is_some()
+            || self.subagents_spawned_this_turn > 0
+            || !self.spawned_subagent_ids.is_empty()
+            || self.turn_started_ms > 0
             || self.require_causal_walk_this_turn
             || self.causal_walk_empty_this_turn
             || self.research_required_before_edit
             || !self.researched.is_empty()
+            || self.research_saved
     }
 }
 
@@ -276,6 +297,7 @@ pub(super) struct HostDecision {
     pub exit_code: Option<i32>,
     pub overdue_item: Option<Value>,
     pub system_message: Option<String>,
+    pub rewrite_notes: Vec<String>,
     pub ledger: Value,
 }
 
@@ -444,12 +466,21 @@ pub(super) fn register_single_use(g: &mut Global, row: &GateRow, stop_d16: &str)
     if g.p.permits.iter().any(|p| p.id == id) {
         return;
     }
+    let command_hash = g
+        .p
+        .commands
+        .iter()
+        .rev()
+        .find(|(_, d16)| d16 == stop_d16)
+        .map_or_default(|(h, _)| h.clone());
     g.p.permits.push(Permit {
         id,
         command: preview,
+        command_hash,
         session: row.session.clone(),
         expires: Utc::now().timestamp() + PERMIT_TTL_SECS,
         consumed: false,
+        consumed_call: String::new(),
     });
     cap_vec_tail(&mut g.p.permits, 100);
     g.dirty = true;
@@ -459,10 +490,15 @@ fn find_valid_permit_pos(
     permits: &[Permit],
     session: &str,
     norm_cmd: &str,
+    cmd_hash: &str,
     now: i64,
 ) -> Option<usize> {
     permits.iter().position(|p| {
-        !p.consumed && p.session == session && p.command == norm_cmd && p.expires > now
+        !p.consumed
+            && p.session == session
+            && p.expires > now
+            && (p.command == norm_cmd
+                || (!p.command_hash.is_empty() && !cmd_hash.is_empty() && p.command_hash == cmd_hash))
     })
 }
 
@@ -712,8 +748,23 @@ fn observe_post_tool_use(
             }
         }
         if !mcp_has_error && is_subagent_spawn_tool(&inp.tool) {
-            s.ledger.subagents_spawned_this_turn =
-                s.ledger.subagents_spawned_this_turn.saturating_add(1);
+            if inp.call.is_empty() {
+                if s.ledger.pending_subagent_reservations > 0 {
+                    s.ledger.pending_subagent_reservations =
+                        s.ledger.pending_subagent_reservations.saturating_sub(1);
+                } else {
+                    s.ledger.subagents_spawned_this_turn =
+                        s.ledger.subagents_spawned_this_turn.saturating_add(1);
+                }
+            } else if !s
+                .ledger
+                .spawned_subagent_ids
+                .iter()
+                .any(|id| id == &inp.call)
+            {
+                s.ledger.subagents_spawned_this_turn =
+                    s.ledger.subagents_spawned_this_turn.saturating_add(1);
+            }
         }
         if !mcp_has_error && is_external_research_tool(&inp.tool) {
             let summary = summarize_research_tool_call(&inp.tool, &inp.tool_input);
@@ -725,6 +776,9 @@ fn observe_post_tool_use(
             s.ledger.spiral_stage = 0;
             s.ledger.spiral_sig.clear();
         }
+    }
+    if hides_failed_tests(inp) {
+        note_failure(g, inp, storage);
     }
     if pairing::is_shell(&inp.tool) {
         super::lease::release_mutex_for_session(storage.data_dir(), &inp.session);
@@ -1236,7 +1290,14 @@ fn instruction_file_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -
     }
     g.session(&inp.session).ledger.instruction_checked = true;
     let retired = g.p.retired.clone();
-    let sup = SupersessionIndex::load(storage);
+    let sup = match SupersessionIndex::load(storage) {
+        Ok(idx) => idx,
+        Err(err) => {
+            return vec![format!(
+                "Vestige ledger [OP-STORAGE-ERR]: failed to load supersession index ({err}); instruction handle check failed closed."
+            )];
+        }
+    };
     let cwd = Path::new(&inp.cwd);
     let mut issues = Vec::new();
     for rel in FILES {
@@ -1330,7 +1391,7 @@ fn subagent_lines(g: &mut Global, inp: &Input, storage: &Storage) -> (Vec<String
             .collect();
     let mut debts = Vec::new();
     let mut intents = Vec::new();
-    for s in g.sessions.values() {
+    if let Some(s) = g.sessions.get(&inp.session) {
         debts.extend(s.ledger.pending.iter().cloned());
         intents.extend(s.ledger.intentions.iter().map(|i| i.id.clone()));
     }
@@ -1470,7 +1531,19 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         && no_error_exit
         && (inp.exit_code == Some(0) || resp_exit == Some(true) || claude_bash_implicit_ok);
     let is_passing_shell_verify = pairing::is_shell(&inp.tool) && shell_exit_zero;
-    if is_prove(inp) {
+    let cur_repo_root = if inp.cwd.trim().is_empty() {
+        String::new()
+    } else {
+        find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
+    };
+    if is_prove(inp)
+        && !mcp_has_error
+        && inp.error.trim().is_empty()
+        && inp.error_raw.trim().is_empty()
+        && !inp.interrupt
+        && !is_bg
+        && no_error_exit
+    {
         s.ledger
             .unpaired
             .retain(|u| !matches_target_agent(&u.agent));
@@ -1478,7 +1551,13 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         s.ledger.reset_spiral_state();
     } else if is_passing_shell_verify {
         s.ledger.unpaired.retain(|u| {
-            !(matches_target_agent(&u.agent) && command_clears_unpaired(&u.command, &inp.command))
+            !(matches_target_agent(&u.agent)
+                && command_clears_unpaired_with_repo(
+                    &u.command,
+                    &inp.command,
+                    &u.repo_root,
+                    &cur_repo_root,
+                ))
         });
         let still_open_sigs: HashSet<String> = s
             .ledger
@@ -1498,7 +1577,7 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
             s.ledger.last_shell_exit_code = 0;
             if is_test_execution_command(&inp.command) {
                 let parsed_count = count_executed_tests_from_output(&inp.stdout, &inp.stderr);
-                s.ledger.last_executed_tests = parsed_count.max(1);
+                s.ledger.last_executed_tests = parsed_count;
                 s.ledger.last_test_stdout = trim_chars(
                     &format!(
                         "{}
@@ -1512,11 +1591,15 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         }
         let (shell_write_targets, _) = super::shell_ast::extract_write_targets(&inp.command);
         for raw_t in shell_write_targets {
-            if is_ignored_or_ephemeral_shell_target(&raw_t, &inp.cwd) {
+            let eff_cwd = target_repo_cwd(&raw_t, &inp.cwd);
+            if is_ignored_or_ephemeral_shell_target(&raw_t, &eff_cwd) {
                 continue;
             }
-            let norm = normalize_repo_path(&raw_t, &inp.cwd);
-            if !norm.is_empty() && is_savable_repo_path(&raw_t, &inp.cwd) {
+            let norm = normalize_repo_path(&raw_t, &eff_cwd);
+            if !norm.is_empty() && is_savable_repo_path(&raw_t, &eff_cwd) {
+                if s.ledger.turn_started_ms == 0 {
+                    s.ledger.turn_started_ms = Utc::now().timestamp_millis();
+                }
                 push_unique(&mut s.ledger.edited, &norm);
                 s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
             }
@@ -1525,6 +1608,9 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
     let cur_fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
     let matches_locked_key = !mcp_has_error
         && no_error_exit
+        && !is_bg
+        && !inp.interrupt
+        && (!pairing::is_shell(&inp.tool) || shell_exit_zero)
         && !hides_failed_tests(inp)
         && s.ledger.repeated_failure.has_command(&cur_fail_key);
     if matches_locked_key {
@@ -1533,10 +1619,14 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
     if is_edit_tool(&inp.tool) && !mcp_has_error && no_error_exit {
         let declared = extract_all_candidate_paths(&inp.file, &inp.tool_input);
         for d in &declared {
-            if !is_savable_repo_path(d, &inp.cwd) {
+            let eff_cwd = target_repo_cwd(d, &inp.cwd);
+            if !is_savable_repo_path(d, &eff_cwd) {
                 continue;
             }
-            let norm = normalize_repo_path(d, &inp.cwd);
+            let norm = normalize_repo_path(d, &eff_cwd);
+            if s.ledger.turn_started_ms == 0 {
+                s.ledger.turn_started_ms = Utc::now().timestamp_millis();
+            }
             push_unique(&mut s.ledger.edited, &norm);
             s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
         }
@@ -1581,12 +1671,16 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
             s.ledger.commits.push(facts.clone());
         }
         if is_git_commit(&inp.command)
+            && shell_exit_zero
+            && !s.ledger.head_before_turn.trim().is_empty()
             && !sha.trim().is_empty()
             && !sha.eq_ignore_ascii_case(&s.ledger.head_before_turn)
         {
             push_unique(&mut s.ledger.unreceipted, &sha);
         }
-        s.ledger.head_before_turn = sha;
+        if shell_exit_zero {
+            s.ledger.head_before_turn = sha;
+        }
     }
     if is_memory_write(inp) {
         let blob = format!("{}{}", inp.tool_response, inp.tool_input);
@@ -1598,15 +1692,23 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         }
         let edited = s.ledger.edited.clone();
         let covered = extract_remember_covered_files(&inp.tool_input, &inp.cwd);
-        let thin_without_input = inp
-            .tool_input
-            .as_object()
-            .is_none_or(serde_json::Map::is_empty);
-        for path in edited {
-            let matches_covered =
-                thin_without_input || covered.iter().any(|c| path_matches_covered(&path, c));
-            if matches_covered {
-                push_unique(&mut s.ledger.saved, &path);
+        for c in &covered {
+            let exact_hits: Vec<String> = edited.iter().filter(|p| p.as_str() == c.as_str()).cloned().collect();
+            if !exact_hits.is_empty() {
+                for path in exact_hits {
+                    push_unique(&mut s.ledger.saved, &path);
+                }
+                continue;
+            }
+            let suffix_hits: Vec<String> = edited
+                .iter()
+                .filter(|p| path_matches_covered(p, c))
+                .cloned()
+                .collect();
+            if suffix_hits.len() == 1
+                && let Some(only) = suffix_hits.first()
+            {
+                push_unique(&mut s.ledger.saved, only);
             }
         }
     }
@@ -1622,7 +1724,10 @@ fn settle_receipts(ledger: &mut TurnLedger, blob: &str) {
             .commits
             .iter()
             .find(|c| c.sha.eq_ignore_ascii_case(&sha))
-            .map_or_default(|c| c.missing_in(blob, &ledger.gates));
+            .map_or_else(
+                || vec!["missing commit facts for verification".to_string()],
+                |c| c.missing_in(blob, &ledger.gates),
+            );
         ledger
             .receipt_gaps
             .retain(|(s, _)| !s.eq_ignore_ascii_case(&sha));
@@ -1649,21 +1754,38 @@ fn note_gate(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
 
 fn note_store_receipts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
     if matches!(tool_leaf(&inp.tool), "remember" | "curate") {
-        settle_from_store(g, &inp.session, storage);
+        settle_from_store(g, &inp.session, &inp.cwd, storage);
     }
 }
 
-fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
+fn settle_from_store(g: &mut Global, session: &str, cwd: &str, storage: &Arc<Storage>) {
+    let Ok(retired) = storage.superseded_node_ids() else {
+        tracing::error!("settle_from_store: failed to load superseded_node_ids; failing closed");
+        return;
+    };
+    let repo = RepoScope::new(cwd);
+    let node_settles = |node: &vestige_core::KnowledgeNode| -> bool {
+        !retired.contains(&node.id)
+            && node.suppression_count == 0
+            && node.is_currently_valid()
+            && repo.matches(&node.tags)
+            && !node.tags.iter().any(|t| {
+                t == crate::commit_receipt::AUTO_TAG
+                    || t == crate::commit_receipt::RECEIPT_TAG
+                    || t == "operator-stop"
+            })
+    };
     for sha in g.session(session).ledger.unreceipted.clone() {
         let mut texts = Vec::new();
         for id in storage
             .resolve_handle(&format!("commit:{sha}"))
             .ids
             .iter()
+            .rev()
             .take(16)
         {
             if let Some(node) = storage.get_node(id).ok().flatten()
-                && !node.tags.iter().any(|t| t == "operator-stop")
+                && node_settles(&node)
             {
                 texts.push(node.content);
             }
@@ -1694,18 +1816,13 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
                 .resolve_handle(&handle)
                 .ids
                 .iter()
+                .rev()
                 .take(16)
                 .any(|id| {
                     let Ok(Some(node)) = storage.get_node(id) else {
                         return false;
                     };
-                    node.created_at.timestamp_millis() >= turn_started_ms
-                        && node.is_currently_valid()
-                        && !node.tags.iter().any(|t| {
-                            t == crate::commit_receipt::AUTO_TAG
-                                || t == crate::commit_receipt::RECEIPT_TAG
-                                || t == "operator-stop"
-                        })
+                    node.created_at.timestamp_millis() >= turn_started_ms && node_settles(&node)
                 });
             if matched {
                 newly_saved.push(path);
@@ -1718,6 +1835,50 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
             }
         }
     }
+    let needs_research_settle = {
+        let s = g.session(session);
+        s.ledger.turn_started_ms > 0 && !s.ledger.researched.is_empty() && !s.ledger.research_saved
+    };
+    if needs_research_settle {
+        let turn_ms = g.session(session).ledger.turn_started_ms;
+        let saved_research = ["research", "finding", "web-research"]
+            .iter()
+            .any(|handle| {
+                storage
+                    .resolve_handle(handle)
+                    .ids
+                    .iter()
+                    .rev()
+                    .take(16)
+                    .any(|id| {
+                        let Ok(Some(node)) = storage.get_node(id) else {
+                            return false;
+                        };
+                        let has_research_tag = node
+                            .tags
+                            .iter()
+                            .any(|t| matches!(t.as_str(), "research" | "finding" | "web-research"));
+                        node.created_at.timestamp_millis() >= turn_ms
+                            && node_settles(&node)
+                            && has_research_tag
+                    })
+            });
+        if saved_research {
+            let s = g.session(session);
+            s.ledger.researched.clear();
+            s.ledger.research_saved = true;
+        }
+    }
+}
+
+fn target_repo_cwd(raw_path: &str, fallback_cwd: &str) -> String {
+    let clean = raw_path.replace('\\', "/");
+    if (clean.starts_with('/') || has_win_drive_prefix(&clean))
+        && let Some(root) = find_git_root_for(&canonicalize_deepest_path(&clean))
+    {
+        return root;
+    }
+    fallback_cwd.to_string()
 }
 
 fn parse_command_program_and_args(cmd: &str) -> Vec<String> {
@@ -1750,6 +1911,37 @@ fn is_unfiltered_same_test_runner(failed_cmd: &str, passing_cmd: &str) -> bool {
         .skip(1)
         .map(|s| s.to_ascii_lowercase())
         .collect();
+    let is_narrowing_flag = |tok: &str| {
+        let key = tok.split('=').next().unwrap_or(tok);
+        matches!(
+            key,
+            "-k" | "--keyword"
+                | "-m"
+                | "-t"
+                | "--testnamepattern"
+                | "-g"
+                | "--grep"
+                | "-run"
+                | "--run"
+                | "--filter"
+                | "-e"
+                | "--exact"
+                | "--skip"
+                | "--lib"
+                | "--bin"
+                | "--bins"
+                | "--test"
+                | "--example"
+                | "--examples"
+                | "--doc"
+                | "--bench"
+                | "--benches"
+                | "-p"
+                | "--package"
+                | "--ignored"
+                | "--include-ignored"
+        )
+    };
     match head.as_str() {
         "cargo" => {
             let f_sub = f_toks
@@ -1763,33 +1955,62 @@ fn is_unfiltered_same_test_runner(failed_cmd: &str, passing_cmd: &str) -> bool {
             if !matches!(ps.as_str(), "test" | "nextest") || f_sub.as_deref() != Some(ps.as_str()) {
                 return false;
             }
-            p_rest
+            let after_sub: Vec<&str> = p_rest
                 .iter()
                 .skip_while(|t| *t != &ps)
                 .skip(1)
-                .all(|t| t.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+            let after_nextest_run = if ps == "nextest" && after_sub.first() == Some(&"run") {
+                after_sub.get(1..).unwrap_or(&[])
+            } else {
+                &after_sub[..]
+            };
+            let before_dd = after_nextest_run.split(|t| *t == "--").next().unwrap_or(&[]);
+            before_dd
+                .iter()
+                .all(|t| t.starts_with('-') && !is_narrowing_flag(t))
+                && after_nextest_run
+                    .iter()
+                    .skip_while(|t| **t != "--")
+                    .skip(1)
+                    .all(|t| matches!(*t, "--nocapture" | "--quiet" | "-q"))
         }
-        "pytest" | "vitest" | "jest" | "mocha" => p_rest.iter().all(|t| t.starts_with('-')),
+        "pytest" | "vitest" | "jest" | "mocha" => p_rest
+            .iter()
+            .all(|t| t.starts_with('-') && !is_narrowing_flag(t)),
         "go" => {
             p_rest.first().map(String::as_str) == Some("test")
                 && p_rest
                     .iter()
                     .skip(1)
-                    .all(|t| t == "./..." || t.starts_with('-'))
+                    .all(|t| t == "./..." || (t.starts_with('-') && !is_narrowing_flag(t)))
         }
         _ => false,
     }
 }
 
-fn command_clears_unpaired(failed_cmd: &str, passing_cmd: &str) -> bool {
+pub(super) fn command_clears_unpaired(failed_cmd: &str, passing_cmd: &str) -> bool {
+    command_clears_unpaired_with_repo(failed_cmd, passing_cmd, "", "")
+}
+
+fn command_clears_unpaired_with_repo(
+    failed_cmd: &str,
+    passing_cmd: &str,
+    failed_repo: &str,
+    passing_repo: &str,
+) -> bool {
+    if !failed_repo.is_empty() && !passing_repo.is_empty() && failed_repo != passing_repo {
+        return false;
+    }
     if !is_test_execution_command(passing_cmd) && !is_build_or_test_verification_cmd(passing_cmd) {
         return false;
     }
     if is_test_execution_command(failed_cmd) && !is_test_execution_command(passing_cmd) {
         return false;
     }
-    let fn_cmd = normalize_command(failed_cmd);
-    let pn_cmd = normalize_command(passing_cmd);
+    let fn_cmd = normalize_command(&pairing::redact(failed_cmd));
+    let pn_cmd = normalize_command(&pairing::redact(passing_cmd));
     if fn_cmd == pn_cmd {
         return true;
     }
@@ -1906,7 +2127,7 @@ fn collect_rsb_cause_ids(
     let mut start_points: Vec<Value> = Vec::new();
     let mut seen_sp: HashSet<String> = HashSet::new();
     let mut push_sp = |sp: &mut Vec<Value>, handle: &str, limit: usize| {
-        for id in storage.resolve_handle(handle).ids.into_iter().take(limit) {
+        for id in storage.resolve_handle(handle).ids.into_iter().rev().take(limit) {
             if seen_sp.insert(id.clone()) && sp.len() < 16 {
                 sp.push(json!({"kind": "logged_write", "node_id": id}));
             }
@@ -2028,6 +2249,11 @@ fn note_failure(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
         &edited_snap,
         25,
     );
+    let repo_root = if inp.cwd.trim().is_empty() {
+        String::new()
+    } else {
+        find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
+    };
     let current_words = pairing::words_of(&inp.tool, &inp.command);
     let turn = g.session(&inp.session).turn;
     let s = g.session(&inp.session);
@@ -2037,6 +2263,9 @@ fn note_failure(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
                 || (!current_words.is_empty() && existing.command == current_words))
         {
             existing.exit_code = exit;
+            if existing.repo_root.is_empty() && !repo_root.is_empty() {
+                existing.repo_root.clone_from(&repo_root);
+            }
             if !last_error.is_empty() {
                 existing.last_error.clone_from(&last_error);
             }
@@ -2068,6 +2297,7 @@ fn note_failure(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
             },
             exit_code: exit,
             turn,
+            repo_root: repo_root.clone(),
             cause_ids: cause_ids.clone(),
             shown_cause_ids: Vec::new(),
             last_error: last_error.clone(),
@@ -2087,6 +2317,7 @@ fn note_failure(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
                 command,
                 exit_code: exit,
                 turn,
+                repo_root,
                 cause_ids,
                 shown_cause_ids: Vec::new(),
                 last_error,
@@ -2179,7 +2410,7 @@ fn failure_causal_walk_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>
     let mut start_points: Vec<Value> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut push_resolved = |out: &mut Vec<Value>, handle: &str, limit: usize| {
-        for id in storage.resolve_handle(handle).ids.into_iter().take(limit) {
+        for id in storage.resolve_handle(handle).ids.into_iter().rev().take(limit) {
             if seen_ids.insert(id.clone()) && out.len() < 12 {
                 out.push(json!({"kind": "logged_write", "node_id": id}));
             }
@@ -2370,14 +2601,14 @@ fn pre_tool_security_gates(
     let env_pass_tok = std::env::var(vestige_hook::passport::PASSPORT_ENV_VAR)
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let inp_pass_tok = inp
-        .tool_input
-        .get("vestige_passport")
-        .or_else(|| inp.tool_input.get("passport"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .or(env_pass_tok);
+    let inp_pass_tok = env_pass_tok.or_else(|| {
+        inp.tool_input
+            .get("vestige_passport")
+            .or_else(|| inp.tool_input.get("passport"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    });
     let require_passport = std::env::var("VESTIGE_REQUIRE_PASSPORT").ok().as_deref() == Some("1");
     if !inp.agent.is_empty() || inp_pass_tok.is_some() || require_passport {
         if is_shell && shell_has_dynamic_write {
@@ -2546,8 +2777,13 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         let cmd_hash = super::command_hash(&inp.command);
         let norm_cmd = normalize_command(&inp.command);
         let now = Utc::now().timestamp();
-        if find_valid_permit_pos(&g.p.permits, &inp.session, &norm_cmd, now).is_none()
-            && let Some(d16) = super::lookup(&g.p.commands, &cmd_hash).cloned()
+        if let Some(pos) = find_valid_permit_pos(&g.p.permits, &inp.session, &norm_cmd, &cmd_hash, now) {
+            if let Some(permit) = g.p.permits.get_mut(pos) {
+                permit.consumed = true;
+                permit.consumed_call.clone_from(&inp.call);
+                g.dirty = true;
+            }
+        } else if let Some(d16) = super::lookup(&g.p.commands, &cmd_hash).cloned()
             && g.p.open.iter().any(|o| o.d16 == d16)
         {
             let node = super::lookup(&g.p.done, &d16).cloned().unwrap_or_default();
@@ -2596,7 +2832,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     }
     if !inp.no_enforce
         && is_subagent_spawn_tool(&inp.tool)
-        && let Some(limit) = resolve_owner_subagent_limit(storage.as_ref())
+        && let Some(limit) = resolve_owner_subagent_limit(storage.as_ref(), &inp.cwd)
     {
         let used = g.sessions.get(&inp.session).map_or(0, |s| {
             let ids = u32::try_from(s.ledger.spawned_subagent_ids.len()).unwrap_or(u32::MAX);
@@ -2623,20 +2859,6 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         return;
     }
     let is_real_file_edit = is_edit_tool(&inp.tool);
-    // A lesson belongs to the edited file's repo, wherever the agent is standing.
-    if is_real_file_edit
-        && let Some(target) = extract_all_candidate_paths(&inp.file, &inp.tool_input)
-            .iter()
-            .map(|p| p.replace('\\', "/"))
-            .find(|p| p.starts_with('/') || has_win_drive_prefix(p))
-        && let Some(root) = find_git_root_for(&canonicalize_deepest_path(&target))
-        && find_git_root_for(&inp.cwd).as_deref() != Some(root.as_str())
-    {
-        let mut in_repo = inp.clone();
-        in_repo.cwd = root;
-        pre_tool_decision(g, &in_repo, storage, d);
-        return;
-    }
     let carries_command = !inp.command.trim().is_empty() || inp.command_unreadable;
     let effective_is_shell = pairing::is_shell(&inp.tool)
         || (!is_real_file_edit
@@ -2728,12 +2950,13 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             } else {
                 inp.tool.as_str()
             };
-            let candidate_paths = if is_real_file_edit {
+            let is_reader_check = vestige_hook::rules::is_reader_tool(&inp.tool);
+            let candidate_paths = if is_real_file_edit || is_reader_check {
                 extract_all_candidate_paths(&inp.file, &inp.tool_input)
             } else {
                 Vec::new()
             };
-            let mut violations = if !is_real_file_edit && cmd_opt.is_none() {
+            let mut violations = if !is_real_file_edit && !is_reader_check && cmd_opt.is_none() {
                 Vec::new()
             } else if candidate_paths.is_empty() {
                 engine.evaluate_tool_payload_with_old(
@@ -2748,13 +2971,15 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 candidate_paths
                     .iter()
                     .find_map(|p| {
+                        let file_cwd = target_repo_cwd(p, &inp.cwd);
+                        let file_cwd_path = (!file_cwd.is_empty()).then(|| Path::new(&file_cwd));
                         let v = engine.evaluate_tool_payload_with_old(
                             eval_tool,
                             Some(p.as_str()),
                             old_text_for_rule.as_deref(),
                             write_text.as_deref(),
                             cmd_opt,
-                            cwd_path,
+                            file_cwd_path.or(cwd_path),
                         );
                         (!v.is_empty()).then_some(v)
                     })
@@ -2861,7 +3086,6 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 candidate_paths.push(st.clone());
             }
         }
-        let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
         // Ignore caller-supplied `tool_input.scope`; use server-controlled active scope only.
         let active_scope = "user";
         let (
@@ -2896,9 +3120,23 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         let new_write_text = extract_added_write_payload_text(&inp.tool_input);
         let old_write_text = extract_old_payload_text(&inp.tool_input);
         for candidate in candidate_paths {
-            let norm_file = normalize_repo_path(&candidate, &inp.cwd);
-            let required_sigs =
-                compute_file_fence_sigs(storage.as_ref(), &norm_file, cwd_path, active_scope);
+            let file_cwd = target_repo_cwd(&candidate, &inp.cwd);
+            let file_cwd_path = (!file_cwd.is_empty()).then(|| Path::new(&file_cwd));
+            let norm_file = normalize_repo_path(&candidate, &file_cwd);
+            let required_sigs = match compute_file_fence_sigs(
+                storage.as_ref(),
+                &norm_file,
+                file_cwd_path,
+                active_scope,
+            ) {
+                Ok(sigs) => sigs,
+                Err(err) => {
+                    d.deny_pre_tool(format!(
+                        "Vestige Pre-Edit Gate [OP-STORAGE-ERR]: failed to verify fences on `{norm_file}` ({err}); failing closed."
+                    ));
+                    return;
+                }
+            };
             let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
                 if required_sigs.is_empty() {
                     s.ledger.fenced_files.iter().any(|f| {
@@ -2916,7 +3154,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 if let Some(danger_deny) = crate::cognitive_kernel::evaluate_danger_costimulation(
                     storage.as_ref(),
                     &norm_file,
-                    cwd_path,
+                    file_cwd_path,
                     has_open_danger,
                 ) {
                     d.deny_pre_tool(danger_deny);
@@ -2925,10 +3163,14 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 let report = crate::cognitive_kernel::simulate_edit_blast_radius(
                     storage.as_ref(),
                     &norm_file,
-                    cwd_path,
+                    file_cwd_path,
                 );
-                let owner_fence_line =
-                    classify_repo_rel_fence(storage.as_ref(), &norm_file, cwd_path, active_scope);
+                let owner_fence_line = classify_repo_rel_fence(
+                    storage.as_ref(),
+                    &norm_file,
+                    file_cwd_path,
+                    active_scope,
+                );
                 let gov_report = crate::cognitive_kernel::evaluate_cognitive_governors(
                     &vestige_core::cognitive::CognitiveSuiteInput {
                         expected_min_tests: u32::try_from(expected_min_tests).unwrap_or(u32::MAX),
@@ -2971,12 +3213,12 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                             .collect();
                         detail.push(format!("governors=[{}]", codes.join(",")));
                     }
-                    let repo_root = if inp.cwd.trim().is_empty() {
+                    let repo_root = if file_cwd.trim().is_empty() {
                         ".".to_string()
                     } else {
-                        find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
+                        find_git_root_for(&file_cwd).unwrap_or_else(|| file_cwd.clone())
                     };
-                    let line_count = read_repo_file_text(&norm_file, &inp.cwd)
+                    let line_count = read_repo_file_text(&norm_file, &file_cwd)
                         .map_or(1, |s| s.lines().count().max(1));
                     let fence_json = serde_json::json!({
                         "action": "fence",
@@ -2998,7 +3240,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     &candidate,
                     old_write_text.as_deref(),
                     new_write_text.as_deref(),
-                    &inp.cwd,
+                    &file_cwd,
                 )
             {
                 d.deny_pre_tool(rejected_deny);
@@ -3007,7 +3249,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             // The edit alone can hold too little of a rejected fix to be recognized: one changed line of
             // it completes the rest that is already in the file. So the file is checked as it would be.
             if is_real_file_edit
-                && let Some(before) = read_repo_file_text(&norm_file, &inp.cwd)
+                && let Some(before) = read_repo_file_text(&norm_file, &file_cwd)
                 && let Some(after) = file_after_edit(&before, &inp.tool_input)
                 && let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
                     storage.as_ref(),
@@ -3015,21 +3257,21 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     &candidate,
                     Some(&before),
                     Some(&after),
-                    &inp.cwd,
+                    &file_cwd,
                 )
             {
                 d.deny_pre_tool(rejected_deny);
                 return;
             }
             if effective_is_shell {
-                let disk_old = read_repo_file_text(&norm_file, &inp.cwd);
+                let disk_old = read_repo_file_text(&norm_file, &file_cwd);
                 if let Some(rejected_deny) = check_counterfactual_rejected_alternatives_shell(
                     storage.as_ref(),
                     &norm_file,
                     &candidate,
                     disk_old.as_deref(),
                     &inp.command,
-                    &inp.cwd,
+                    &file_cwd,
                 ) {
                     d.deny_pre_tool(rejected_deny);
                     return;
@@ -3073,8 +3315,22 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     }
     if rewritten {
         d.updated_input = Some(current_input);
-        if !notes.is_empty() {
-            d.permission_reason = Some(notes.join(" "));
+        d.rewrite_notes.extend(notes);
+    }
+    if !inp.no_enforce
+        && d.permission_decision.is_none()
+        && !d.halt_loop
+        && is_subagent_spawn_tool(&inp.tool)
+        && resolve_owner_subagent_limit(storage.as_ref(), &inp.cwd).is_some()
+    {
+        let s = g.session(&inp.session);
+        if inp.call.is_empty() {
+            s.ledger.subagents_spawned_this_turn =
+                s.ledger.subagents_spawned_this_turn.saturating_add(1);
+            s.ledger.pending_subagent_reservations =
+                s.ledger.pending_subagent_reservations.saturating_add(1);
+        } else {
+            push_unique(&mut s.ledger.spawned_subagent_ids, &inp.call);
         }
     }
 }
@@ -3103,14 +3359,14 @@ fn spiral_counts_failure(inp: &Input) -> bool {
 
 pub(super) fn is_vestige_tool_name(tool: &str) -> bool {
     let trimmed = tool.trim();
-    if let Some(rest) = trimmed.strip_prefix("mcp__") {
-        let Some((srv, leaf)) = rest.split_once("__") else {
-            return false;
-        };
-        return matches!(
+    let is_srv = |srv: &str| {
+        matches!(
             srv.to_ascii_lowercase().as_str(),
-            "vestige" | "vestige-mcp" | "vestige_mcp" | "vestige_vestige"
-        ) && matches!(
+            "vestige" | "vestige-mcp" | "vestige_mcp" | "vestige_vestige" | "plugin_vestige_vestige"
+        )
+    };
+    let is_leaf = |leaf: &str| {
+        matches!(
             leaf,
             "session"
                 | "remember"
@@ -3121,17 +3377,28 @@ pub(super) fn is_vestige_tool_name(tool: &str) -> bool {
                 | "memory"
                 | "smart_ingest"
                 | "ghostlink"
-        );
+        )
+    };
+    if let Some(rest) = trimmed.strip_prefix("mcp__") {
+        let Some((srv, leaf)) = rest.split_once("__") else {
+            return false;
+        };
+        return is_srv(srv) && is_leaf(leaf);
     }
-    if trimmed.starts_with("mcp_") {
-        return trimmed.to_ascii_lowercase().starts_with("mcp_vestige");
+    if trimmed.len() > 12
+        && trimmed
+            .as_bytes()
+            .get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"mcp_vestige_"))
+    {
+        return is_leaf(trimmed.get(12..).unwrap_or(""));
     }
-    if let Some((prefix, _)) = trimmed
+    if let Some((prefix, leaf)) = trimmed
         .split_once("__")
         .or_else(|| trimmed.split_once(':'))
         .or_else(|| trimmed.split_once('/'))
     {
-        return prefix.to_ascii_lowercase().contains("vestige");
+        return is_srv(prefix) && is_leaf(leaf);
     }
     matches!(
         trimmed,
@@ -3455,8 +3722,22 @@ fn permit_decision(g: &mut Global, inp: &Input, d: &mut HostDecision) {
     if command.is_empty() {
         return;
     }
+    let cmd_hash = super::command_hash(&inp.command);
     let now = Utc::now().timestamp();
-    let Some(pos) = find_valid_permit_pos(&g.p.permits, &inp.session, &command, now) else {
+    let pos_opt = find_valid_permit_pos(&g.p.permits, &inp.session, &command, &cmd_hash, now)
+        .or_else(|| {
+            (!inp.call.is_empty()).then(|| {
+                g.p.permits.iter().position(|p| {
+                    p.consumed
+                        && p.consumed_call == inp.call
+                        && p.session == inp.session
+                        && p.expires > now
+                        && (p.command == command
+                            || (!p.command_hash.is_empty() && p.command_hash == cmd_hash))
+                })
+            })?
+        });
+    let Some(pos) = pos_opt else {
         return;
     };
     let Some(permit) = g.p.permits.get_mut(pos) else {
@@ -3464,6 +3745,7 @@ fn permit_decision(g: &mut Global, inp: &Input, d: &mut HostDecision) {
     };
     let id = permit.id.clone();
     permit.consumed = true;
+    permit.consumed_call.clear();
     g.dirty = true;
     d.permit_behavior = Some("allow".into());
     d.permit_message = Some(format!(
@@ -3473,9 +3755,16 @@ fn permit_decision(g: &mut Global, inp: &Input, d: &mut HostDecision) {
 
 fn permission_denied_decision(g: &mut Global, inp: &Input, d: &mut HostDecision) {
     let command = normalize_command(&inp.command);
+    let cmd_hash = super::command_hash(&inp.command);
     if !command.is_empty()
-        && find_valid_permit_pos(&g.p.permits, &inp.session, &command, Utc::now().timestamp())
-            .is_some()
+        && find_valid_permit_pos(
+            &g.p.permits,
+            &inp.session,
+            &command,
+            &cmd_hash,
+            Utc::now().timestamp(),
+        )
+        .is_some()
     {
         d.retry = Some(true);
     }
@@ -3799,26 +4088,32 @@ fn compute_file_fence_sigs(
     norm_file: &str,
     cwd: Option<&Path>,
     active_scope: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let cwd_str = cwd.and_then(|p| p.to_str()).unwrap_or("");
     let clean = norm_file.trim().trim_start_matches("./").replace('\\', "/");
     if clean.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let exact_tag = format!("file:{clean}");
-    let Ok(retired) = storage.superseded_node_ids() else {
-        return vec![clean];
-    };
+    let retired = storage
+        .superseded_node_ids()
+        .map_err(|e| format!("superseded_node_ids: {e}"))?;
     let repo = RepoScope::new(cwd_str);
     let mut sigs = Vec::new();
     for id in storage.resolve_handle(&exact_tag).ids {
         if retired.contains(&id) {
             continue;
         }
-        if !matches!(storage.node_is_in_scope(&id, active_scope), Ok(true)) {
+        let in_scope = storage
+            .node_is_in_scope(&id, active_scope)
+            .map_err(|e| format!("node_is_in_scope({id}): {e}"))?;
+        if !in_scope {
             continue;
         }
-        let Ok(Some(node)) = storage.get_node(&id) else {
+        let node_opt = storage
+            .get_node(&id)
+            .map_err(|e| format!("get_node({id}): {e}"))?;
+        let Some(node) = node_opt else {
             continue;
         };
         if node.suppression_count > 0
@@ -3846,7 +4141,7 @@ fn compute_file_fence_sigs(
             sigs.push(format!("{clean}#{}#{short}", node.id));
         }
     }
-    sigs
+    Ok(sigs)
 }
 
 fn is_readonly_corrupt_fallback(cmd: &str) -> bool {
@@ -4731,19 +5026,54 @@ fn extract_shell_write_candidates_fast(
         !targets.is_empty() || analysis.parse_failed || analysis.has_dynamic_write || has_ast_writer;
     let mut hidden_var = false;
     if has_shell_writer {
-        // Detect redirection or sed/tee target hidden in a variable (`> "$f"`, `> $target`, `tee $f`).
+        // Detect redirection or sed/perl/PowerShell/tee target hidden in a variable (`> "$f"`, `>$f`, `-Path $f`, `sed -i ... $f`).
         let toks: Vec<&str> = cmd.split_whitespace().collect();
+        let is_var_ref = |raw: &str| -> bool {
+            let c = raw.trim_matches(['"', '\'', ';', ')', '(', ',']);
+            c.starts_with('$') || c.starts_with("${")
+        };
+        for tok in &toks {
+            if let Some(pos) = tok.find('>') {
+                let rhs = tok.get(pos + 1..).unwrap_or("").trim_start_matches(['>', '|', '&']);
+                if !rhs.is_empty() && is_var_ref(rhs) {
+                    hidden_var = true;
+                }
+            }
+        }
         for w in toks.windows(2) {
             if let [op, arg] = w {
-                let clean_arg = arg.trim_matches(['"', '\'', ';', ')']);
-                if (matches!(*op, ">" | ">>" | ">|" | "1>" | "tee")
-                    || op.ends_with('>')
-                    || *op == "-i"
-                    || *op == "-pi")
-                    && (clean_arg.starts_with('$') || clean_arg.starts_with("${"))
+                let op_low = op.to_ascii_lowercase();
+                if (matches!(
+                    op_low.as_str(),
+                    ">" | ">>" | ">|" | "1>" | "tee" | "-path" | "-literalpath" | "-filepath"
+                ) || op.ends_with('>')
+                    || op_low == "-i"
+                    || op_low == "-pi")
+                    && is_var_ref(arg)
                 {
                     hidden_var = true;
                 }
+            }
+        }
+        for sc in &analysis.simple_commands {
+            let Some(first) = sc.words.first() else {
+                continue;
+            };
+            let exe = super::shell_ast::exe_basename(first);
+            let is_inplace = match exe.as_str() {
+                "sed" => sc.words.iter().skip(1).any(|a| {
+                    a == "-i" || a == "--in-place" || a.starts_with("-i") || a.starts_with("--in-place=")
+                }),
+                "perl" => sc.words.iter().skip(1).any(|a| {
+                    a == "-i" || a == "-pi" || a.starts_with("-i") || a.starts_with("-pi")
+                }),
+                _ => false,
+            };
+            if is_inplace
+                && let Some(last) = sc.words.iter().skip(1).rev().find(|w| !w.starts_with('-'))
+                && is_var_ref(last)
+            {
+                hidden_var = true;
             }
         }
         if !protected_files.is_empty() {
@@ -4775,6 +5105,48 @@ fn extract_shell_write_candidates_fast(
                     }
                 }
             }
+            // Match cwd-relative suffixes when running a script writer from a subdirectory.
+            let subdir_prefix = if cwd.trim().is_empty() {
+                None
+            } else {
+                find_git_root_for(&canonicalize_deepest_path(cwd)).and_then(|root| {
+                    let cwd_canon = canonicalize_deepest_path(cwd);
+                    strip_dir_prefix_rel(&cwd_canon, &root).filter(|r| !r.is_empty())
+                })
+            };
+            if let Some(prefix) = subdir_prefix {
+                let pfx = format!("{}/", prefix.trim_end_matches('/'));
+                let sub_pairs: Vec<(String, String)> = protected_files
+                    .iter()
+                    .filter_map(|pf| {
+                        pf.strip_prefix(&pfx)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| (s.to_string(), pf.clone()))
+                    })
+                    .collect();
+                if !sub_pairs.is_empty() {
+                    let sub_names: Vec<String> = sub_pairs.iter().map(|(s, _)| s.clone()).collect();
+                    if let Some(sub_ac) = build_protected_files_matcher(&sub_names) {
+                        for m in sub_ac.find_overlapping_iter(&cmd_slash) {
+                            let start = m.start();
+                            let end = m.end();
+                            let left_ok = start == 0
+                                || bytes
+                                    .get(start.saturating_sub(1))
+                                    .is_some_and(|&b| is_shell_path_boundary(b) || b == b'/');
+                            let right_ok = end == bytes.len()
+                                || bytes.get(end).is_some_and(|&b| is_shell_path_boundary(b));
+                            if left_ok
+                                && right_ok
+                                && let Some((_, full_pf)) = sub_pairs.get(m.value() as usize)
+                                && !targets.iter().any(|x| x == full_pf)
+                            {
+                                targets.push(full_pf.clone());
+                            }
+                        }
+                    }
+                }
+            }
             // Only resolve tokens containing `..` (e.g., `src/sub/../file.rs`) through the filesystem.
             if cmd_slash.contains("..") {
                 let owned_repo;
@@ -4785,7 +5157,9 @@ fn extract_shell_write_candidates_fast(
                     &owned_repo
                 };
                 let resolved_dotdot: HashSet<String> = cmd_slash
-                    .split(|c: char| c.is_ascii_whitespace() || is_shell_path_boundary(c as u8))
+                    .split(|c: char| {
+                        c.is_ascii_whitespace() || (c.is_ascii() && is_shell_path_boundary(c as u8))
+                    })
                     .filter(|t| t.contains(".."))
                     .map(|t| repo.normalize_path(t.trim_start_matches("./"), cwd))
                     .filter(|t| !t.is_empty())
@@ -4919,14 +5293,34 @@ pub fn sync_offline_lessons_snapshot(storage: &Storage) {
         "lessons": lessons_val,
     });
     if let Ok(encoded) = serde_json::to_vec_pretty(&envelope) {
-        let tmp = rules_dir.join(format!("offline_lessons.json.tmp.{}", std::process::id()));
+        static SNAP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let nonce = SNAP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = rules_dir.join(format!(
+            "offline_lessons.json.tmp.{}.{nonce}",
+            std::process::id()
+        ));
         let dest = rules_dir.join("offline_lessons.json");
-        if std::fs::write(&tmp, &encoded).is_ok()
-            && std::fs::rename(&tmp, &dest).is_err()
-            && let Err(err) =
-                std::fs::remove_file(&dest).and_then(|()| std::fs::rename(&tmp, &dest))
-        {
-            tracing::warn!(error = %err, "could not replace the offline lessons copy");
+        if std::fs::write(&tmp, &encoded).is_ok() {
+            let mut replaced = false;
+            let mut last_err = None;
+            for attempt in 0..6u64 {
+                match std::fs::rename(&tmp, &dest) {
+                    Ok(()) => {
+                        replaced = true;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        std::thread::sleep(std::time::Duration::from_millis(5 + attempt * 5));
+                    }
+                }
+            }
+            if !replaced {
+                let _ = std::fs::remove_file(&tmp);
+                if let Some(err) = last_err {
+                    tracing::warn!(error = %err, "could not replace the offline lessons copy");
+                }
+            }
         }
     }
 }
@@ -5275,7 +5669,7 @@ fn debts(
             }
         }
     }
-    settle_from_store(g, &inp.session, storage);
+    settle_from_store(g, &inp.session, &inp.cwd, storage);
     let (shas, gaps, commits_snap, gates_snap) = {
         let s = g.session(&inp.session);
         (
@@ -5369,7 +5763,23 @@ fn debts(
         }
     }
     let held = held_ids(g, &inp.session, &inp.agent);
-    reasons.extend(citation_reasons(storage, &g.p.retired, &held, inp, probes));
+    let known_repo_files: Vec<String> = {
+        let s = g.session(&inp.session);
+        s.ledger
+            .edited
+            .iter()
+            .chain(s.ledger.fenced_files.iter())
+            .cloned()
+            .collect()
+    };
+    reasons.extend(citation_reasons(
+        storage,
+        &g.p.retired,
+        &held,
+        &known_repo_files,
+        inp,
+        probes,
+    ));
     if !inp.no_enforce
         && !inp.cwd.is_empty()
         && matches!(inp.event.as_str(), "Stop" | "SubagentStop")
@@ -5561,6 +5971,7 @@ fn citation_reasons(
     storage: &Arc<Storage>,
     retired: &[super::stale::Retirement],
     held: &HashSet<String>,
+    known_repo_files: &[String],
     inp: &Input,
     probes: &ExternalProbes,
 ) -> Vec<String> {
@@ -5571,13 +5982,21 @@ fn citation_reasons(
     let handles = memory_handles(text);
     let mut reasons = Vec::new();
     if !handles.is_empty() {
-        let sup = SupersessionIndex::load(storage);
-        for handle in handles {
-            reasons.extend(memory_reason_with_index(
-                storage, retired, &handle, held, &sup,
-            ));
-            if reasons.len() >= 8 {
-                break;
+        match SupersessionIndex::load(storage) {
+            Ok(sup) => {
+                for handle in handles {
+                    reasons.extend(memory_reason_with_index(
+                        storage, retired, &handle, held, &sup,
+                    ));
+                    if reasons.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                reasons.push(format!(
+                    "Turn blocked [OP-STORAGE-ERR]: failed to verify cited memory handles ({err})."
+                ));
             }
         }
     }
@@ -5586,7 +6005,26 @@ fn citation_reasons(
             "Turn blocked: commit {sha} is not in this repository."
         ));
     }
+    let known_repo_roots: Vec<String> = known_repo_files
+        .iter()
+        .filter_map(|p| {
+            let norm = p.replace('\\', "/");
+            (norm.starts_with('/') || has_win_drive_prefix(&norm))
+                .then(|| find_git_root_for(&canonicalize_deepest_path(&norm)))
+                .flatten()
+        })
+        .collect();
     for path in &probes.missing_files {
+        let clean = strip_file_line_col_suffix(path.trim()).replace('\\', "/");
+        if known_repo_files
+            .iter()
+            .any(|k| k == &clean || k.ends_with(&format!("/{clean}")))
+            || known_repo_roots
+                .iter()
+                .any(|root| Path::new(root).join(&clean).exists())
+        {
+            continue;
+        }
         reasons.push(format!("Turn blocked: file {path} is not on disk."));
     }
     reasons.truncate(8);
@@ -5733,29 +6171,23 @@ struct SupersessionIndex {
 }
 
 impl SupersessionIndex {
-    fn load(storage: &Arc<Storage>) -> Self {
-        let pairs = match storage.supersession_pairs() {
-            Ok(p) => p,
-            Err(err) => {
-                tracing::error!(error = %err, "SupersessionIndex::load failed on supersession_pairs");
-                Vec::new()
-            }
-        };
+    fn load(storage: &Arc<Storage>) -> Result<Self, String> {
+        let pairs = storage.supersession_pairs().map_err(|err| {
+            tracing::error!(error = %err, "SupersessionIndex::load failed on supersession_pairs");
+            format!("supersession_pairs: {err}")
+        })?;
         let mut next_by_old = HashMap::with_capacity(pairs.len());
         for (old, new) in pairs {
             next_by_old.entry(old).or_insert(new);
         }
-        let superseded = match storage.superseded_node_ids() {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::error!(error = %err, "SupersessionIndex::load failed on superseded_node_ids");
-                HashSet::new()
-            }
-        };
-        Self {
+        let superseded = storage.superseded_node_ids().map_err(|err| {
+            tracing::error!(error = %err, "SupersessionIndex::load failed on superseded_node_ids");
+            format!("superseded_node_ids: {err}")
+        })?;
+        Ok(Self {
             next_by_old,
             superseded,
-        }
+        })
     }
 }
 
@@ -5767,6 +6199,11 @@ fn classify_handle_with_index(
 ) -> HandleDisposition {
     let pair_map = &sup.next_by_old;
     let superseded = &sup.superseded;
+    if handle.starts_with("eff-")
+        && storage.get_receipt(handle).ok().flatten().is_some()
+    {
+        return HandleDisposition::Live(handle.to_string());
+    }
     let edge_successor = |target: &str| -> Option<String> {
         storage
             .get_connections_for_memory(target)
@@ -5853,24 +6290,36 @@ fn swap_handle_keys(
     storage: &Arc<Storage>,
     sup: &mut Option<SupersessionIndex>,
     swapped: &mut Vec<String>,
-) {
+) -> Result<(), String> {
     match value {
         Value::Object(map) => {
+            let link_kind_is_mutation = map
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| matches!(k, "supersedes" | "closes"));
             for (k, v) in map.iter_mut() {
-                swap_handle_keys(v, Some(k.as_str()), storage, sup, swapped);
+                if link_kind_is_mutation && k == "to" {
+                    continue;
+                }
+                swap_handle_keys(v, Some(k.as_str()), storage, sup, swapped)?;
             }
         }
         Value::Array(arr) => {
             for item in arr.iter_mut() {
-                swap_handle_keys(item, parent_key, storage, sup, swapped);
+                swap_handle_keys(item, parent_key, storage, sup, swapped)?;
             }
         }
         Value::String(s) if parent_key.is_some_and(|k| HANDLE_KEYS.contains(&k)) => {
             let handles = memory_handles(s);
             if handles.is_empty() {
-                return;
+                return Ok(());
             }
-            let sup_ref = sup.get_or_insert_with(|| SupersessionIndex::load(storage));
+            if sup.is_none() {
+                *sup = Some(SupersessionIndex::load(storage)?);
+            }
+            let Some(sup_ref) = sup.as_ref() else {
+                return Ok(());
+            };
             for handle in handles {
                 if let Some(successor) = successor_of(storage, &handle, sup_ref)
                     && !successor.is_empty()
@@ -5885,20 +6334,33 @@ fn swap_handle_keys(
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn swap_replaced(inp: &Input, storage: &Arc<Storage>) -> Option<(Value, String)> {
+    let leaf = tool_leaf(&inp.tool);
     if !matches!(
-        tool_leaf(&inp.tool),
-        "remember" | "curate" | "memory" | "smart_ingest" | "ghostlink" | "causal_walk"
+        leaf,
+        "remember" | "curate" | "memory" | "smart_ingest" | "ghostlink"
     ) || !inp.tool_input.is_object()
+    {
+        return None;
+    }
+    if leaf == "curate"
+        && matches!(
+            v_str(&inp.tool_input, &["action"]).unwrap_or(""),
+            "suppress" | "edit" | "supersede" | "close" | "retire"
+        )
     {
         return None;
     }
     let mut updated = inp.tool_input.clone();
     let mut swapped = Vec::new();
     let mut sup = None;
-    swap_handle_keys(&mut updated, None, storage, &mut sup, &mut swapped);
+    if let Err(err) = swap_handle_keys(&mut updated, None, storage, &mut sup, &mut swapped) {
+        tracing::warn!(error = %err, "swap_replaced skipped due to supersession index error");
+        return None;
+    }
     (!swapped.is_empty()).then(|| {
         (
             updated,
@@ -5911,9 +6373,11 @@ fn swap_replaced(inp: &Input, storage: &Arc<Storage>) -> Option<(Value, String)>
 }
 
 fn path_matches_covered(edited: &str, covered: &str) -> bool {
-    covered == edited
-        || edited.ends_with(&format!("/{covered}"))
-        || covered.ends_with(&format!("/{edited}"))
+    if covered == edited {
+        return true;
+    }
+    (covered.contains('/') && edited.ends_with(&format!("/{covered}")))
+        || (edited.contains('/') && covered.ends_with(&format!("/{edited}")))
 }
 
 fn is_memory_write(inp: &Input) -> bool {
@@ -5928,26 +6392,35 @@ fn is_memory_write(inp: &Input) -> bool {
     }
 }
 
+fn obj_covers_research(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().filter_map(Value::as_str).any(|t| {
+                matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "research" | "finding" | "web-research"
+                )
+            })
+        })
+}
+
 fn memory_write_covers_research(tool_input: &Value) -> bool {
     let Some(obj) = tool_input.as_object() else {
-        return true;
+        return false;
     };
-    obj.is_empty()
-        || [
-            "source",
-            "source_url",
-            "sourceUrl",
-            "evidence",
-            "implication",
-            "decision_why",
-        ]
-        .iter()
-        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
-        || v_str(tool_input, &["content"]).is_some_and(|c| !c.trim().is_empty())
+    if obj.is_empty() {
+        return false;
+    }
+    obj_covers_research(obj)
         || obj
             .get("items")
             .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_object)
+                    .any(obj_covers_research)
+            })
 }
 
 fn extract_remember_covered_files(tool_input: &Value, cwd: &str) -> Vec<String> {
@@ -5968,7 +6441,7 @@ fn extract_remember_covered_files(tool_input: &Value, cwd: &str) -> Vec<String> 
         }
         if let Some(arr) = obj.get("tags").and_then(Value::as_array) {
             for t in arr.iter().filter_map(Value::as_str) {
-                if t.starts_with("file:") || t.contains('/') || t.contains('.') {
+                if t.starts_with("file:") || t.contains('/') {
                     push(t);
                 }
             }
@@ -5976,20 +6449,6 @@ fn extract_remember_covered_files(tool_input: &Value, cwd: &str) -> Vec<String> 
         if let Some(content) = obj.get("content").and_then(Value::as_str) {
             for fh in file_handles(content) {
                 push(&fh);
-            }
-            for tok in content.split_whitespace() {
-                let clean = tok.trim_matches(|c: char| {
-                    matches!(
-                        c,
-                        '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | ':'
-                    )
-                });
-                if !clean.contains("://")
-                    && (clean.contains('/') || clean.contains('.'))
-                    && clean.len() <= 200
-                {
-                    push(clean);
-                }
             }
         }
     };
@@ -6174,12 +6633,13 @@ fn parse_subagent_cap_in_text(text: &str) -> Option<u32> {
     best
 }
 
-fn resolve_owner_subagent_limit(storage: &Storage) -> Option<u32> {
+fn resolve_owner_subagent_limit(storage: &Storage, cwd: &str) -> Option<u32> {
     if let Ok(raw) = std::env::var("VESTIGE_MAX_SUBAGENTS")
         && let Ok(n) = raw.trim().parse::<u32>()
     {
         return Some(n);
     }
+    let repo = RepoScope::new(cwd);
     let retired = storage.superseded_node_ids().unwrap_or_default();
     let mut seen = HashSet::new();
     let mut best: Option<u32> = None;
@@ -6200,6 +6660,7 @@ fn resolve_owner_subagent_limit(storage: &Storage) -> Option<u32> {
             };
             if node.suppression_count > 0
                 || !node.is_currently_valid()
+                || !repo.matches(&node.tags)
                 || vestige_hook::rules::is_unapproved_proposal(&node.tags)
             {
                 continue;
@@ -6317,6 +6778,8 @@ fn is_non_code_ui_tool(tool: &str) -> bool {
             | "update_focus"
             | "update_steps"
             | "ask_question"
+            | "toolsearch"
+            | "tool_search"
     )
 }
 
@@ -6401,7 +6864,9 @@ fn record_fenced_files(
             return;
         }
         let eff_cwd_path = (!effective_cwd.trim().is_empty()).then(|| Path::new(effective_cwd));
-        let sigs = compute_file_fence_sigs(storage, &norm, eff_cwd_path, active_scope);
+        let Ok(sigs) = compute_file_fence_sigs(storage, &norm, eff_cwd_path, active_scope) else {
+            return;
+        };
         if sigs.is_empty() {
             if !fenced.iter().any(|f| f == &norm) {
                 fenced.push(norm);
@@ -6448,21 +6913,34 @@ fn record_fenced_files(
 }
 
 fn is_test_execution_command(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    ![" --help", " -h", " --list", " --no-run", " --version"]
-        .iter()
-        .any(|f| lower.contains(f))
-        && [
-            "cargo test",
-            "cargo nextest",
-            "pytest",
-            "node --test",
-            "vitest",
-            "jest",
-            "go test",
-        ]
-        .iter()
-        .any(|r| lower.contains(r))
+    let analysis = super::shell_ast::analyze_shell(cmd);
+    analysis.simple_commands.iter().any(|sc| {
+        let Some(first) = sc.words.first() else {
+            return false;
+        };
+        let exe = super::shell_ast::exe_basename(first);
+        let args: Vec<&str> = sc.words.iter().skip(1).map(String::as_str).collect();
+        if args
+            .iter()
+            .any(|a| matches!(*a, "--help" | "-h" | "--list" | "--no-run" | "--version"))
+        {
+            return false;
+        }
+        match exe.as_str() {
+            "cargo" => {
+                let sub = args.iter().find(|a| !a.starts_with('+')).copied().unwrap_or("");
+                matches!(sub, "test" | "nextest")
+            }
+            "pytest" | "vitest" | "jest" | "mocha" => true,
+            "go" => args.first().copied() == Some("test"),
+            "node" => args.contains(&"--test"),
+            "python" | "python3" | "py" => {
+                args.first().copied() == Some("-m")
+                    && matches!(args.get(1).copied(), Some("pytest" | "unittest"))
+            }
+            _ => false,
+        }
+    })
 }
 
 pub(super) fn isolate_unexpected_efference_diff(
@@ -6609,7 +7087,7 @@ fn is_savable_repo_path(raw: &str, cwd: &str) -> bool {
         .is_some()
 }
 
-fn normalize_repo_path(raw: &str, cwd: &str) -> String {
+pub(super) fn normalize_repo_path(raw: &str, cwd: &str) -> String {
     let base = raw.trim().split('#').next().unwrap_or("");
     let no_range = match base.rsplit_once(':') {
         Some((prefix, suffix))
@@ -6688,8 +7166,6 @@ fn is_known_safe_readonly_tool(tool: &str) -> bool {
             | "todowrite"
             | "todo_write"
             | "todoread"
-            | "task"
-            | "agent"
             | "askuserquestion"
             | "ask_user_question"
             | "enterplanmode"
@@ -6698,6 +7174,8 @@ fn is_known_safe_readonly_tool(tool: &str) -> bool {
             | "update_focus"
             | "update_steps"
             | "ask_question"
+            | "toolsearch"
+            | "tool_search"
     )
 }
 
@@ -6744,7 +7222,22 @@ pub(super) fn is_edit_tool(tool: &str) -> bool {
 }
 
 fn tool_leaf(tool: &str) -> &str {
-    tool.rsplit("__").next().unwrap_or(tool)
+    let trimmed = tool.trim();
+    if trimmed.len() > 12
+        && trimmed
+            .as_bytes()
+            .get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"mcp_vestige_"))
+    {
+        return trimmed.get(12..).unwrap_or(trimmed);
+    }
+    trimmed
+        .rsplit("__")
+        .next()
+        .unwrap_or(trimmed)
+        .rsplit([':', '/'])
+        .next()
+        .unwrap_or(trimmed)
 }
 
 fn normalize_command(command: &str) -> String {
@@ -6852,7 +7345,18 @@ fn uuid_at(s: &str, i: usize) -> Option<&str> {
     if !is_memory_id(candidate) || candidate.starts_with("mem-") {
         return None;
     }
-    if i > 0 && is_token_char(s.get(..i)?.chars().next_back()?) {
+    if i > 0
+        && s.get(..i)?
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_token_char(c) || c == '/' || c == '\\')
+    {
+        return None;
+    }
+    if s.get(i + 36..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c == '/' || c == '\\')
+    {
         return None;
     }
     Some(candidate)
@@ -6992,15 +7496,20 @@ fn commit_exists(cwd: &str, sha: &str) -> bool {
 
 fn cited_file_exists(cwd: &str, path: &str) -> bool {
     let clean = strip_file_line_col_suffix(path.trim());
-    if clean.is_empty() || clean.contains('\0') || cwd.is_empty() {
+    if clean.is_empty() || clean.contains('\0') {
         return false;
     }
     let p = Path::new(clean);
     if p.is_absolute() {
-        p.exists()
-    } else {
-        Path::new(cwd).join(p).exists()
+        return p.exists();
     }
+    if cwd.is_empty() {
+        return false;
+    }
+    if Path::new(cwd).join(p).exists() {
+        return true;
+    }
+    find_git_root_for(cwd).is_some_and(|root| Path::new(&root).join(p).exists())
 }
 
 fn dirty_worktree(path: &str) -> Option<String> {

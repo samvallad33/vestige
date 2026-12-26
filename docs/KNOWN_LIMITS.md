@@ -42,5 +42,13 @@ The following lower-priority findings from the fail-open audit remain open and a
 - `crates/vestige-hook/src/egraph_fence.rs`: recursion depth cap on pathologically nested `${a:-${a:-...}}` parameter expansions.
 - `crates/strata/src/log.rs`: unsigned active crash window up to `MAX_BATCH_FRAMES` (64 frames) retained for crash recovery; `verify_path` full re-derivation sweep.
 - `crates/vestige-core/src/codebase/decision_why.rs`: language-aware AST/lexer matching for rejected alternatives instead of token/quote matching.
-- `crates/vestige-mcp/src/tools/reflex/lease.rs`: parsed-argv matching for lease command deny/mutex lists and cross-process locking on `consume_steers`.
+- `crates/vestige-mcp/src/tools/reflex/lease.rs`: parsed-argv matching for lease command deny/mutex lists.
 - `integrations/python/pyproject.toml`: legacy Python integration package remains at `3.0.0a1`; official workspace crates, npm packages, `vestige-client`, `vestige-client-py`, and Claude plugin manifest are aligned at `7.2.4`.
+
+## 7. Deferred to v7.2.5
+
+- `model_decision` sensitive-intention check and `pr_handles` citation checks in `crates/vestige-mcp/src/tools/reflex/enforce.rs`.
+- `invalid_flag_locks` and `verify_effect_snapshots` symlink cache key alignment in `crates/vestige-mcp/src/tools/reflex/enforce.rs`.
+- Additional `OP-005` bare `.git/hooks` mutator checks in `crates/vestige-hook/src/main.rs`.
+- Remaining lower-priority Reflex items: `enforce.rs` per-file `RepoScope` edge cases on non-git folders, `reflex.rs` `admit_injection` legacy `chars` migration after session restart, and `witness.rs` non-Bash host exit-code coverage.
+- Documentation reconciliation between 11 core numbered Operator gates `OP-001` through `OP-011` plus named fail-closed Reflex rules and legacy 102-rule references across docs.

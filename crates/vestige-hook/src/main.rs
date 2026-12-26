@@ -29,6 +29,7 @@ use vestige_hook::fast_ipc::{FastIpcFrame, FastIpcRing};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const GIT_SHA: &str = env!("VESTIGE_GIT_SHA");
 const TAIL_READ_BYTES: u64 = 8_192;
 const GENESIS_PREV: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const RECEIPT_LOCK_ATTEMPTS: u32 = 400;
@@ -3498,7 +3499,12 @@ fn is_fail_closed_exempt_read(req: &EvalReq) -> bool {
     }
     is_shell_tool(raw_tool)
         && req.command.as_deref().is_some_and(|c| {
-            !c.trim().is_empty() && is_strictly_readonly_shell_in_cwd(c, req.cwd.as_deref())
+            !c.trim().is_empty()
+                && is_strictly_readonly_shell_in_cwd(
+                    c,
+                    req.cwd.as_deref(),
+                    req.data_dir.as_deref(),
+                )
         })
 }
 
@@ -4141,19 +4147,73 @@ fn check_vestige_cli_tamper(segs: &[ParsedSeg]) -> Option<String> {
         if !matches!(seg.exe.as_str(), "vestige" | "vestige-mcp" | "vestige-cli") {
             continue;
         }
+        let before_dd = seg
+            .args
+            .split(|a| a == "--")
+            .next()
+            .unwrap_or(seg.args.as_slice());
+        let takes_global_val = |a: &str| {
+            matches!(
+                a.to_ascii_lowercase().as_str(),
+                "--data-dir" | "-d" | "--config" | "-c" | "--color" | "--log-level" | "--format"
+            )
+        };
+        let takes_sub_val = |a: &str| {
+            matches!(
+                a.to_ascii_lowercase().as_str(),
+                "--data-dir"
+                    | "-d"
+                    | "--config"
+                    | "-c"
+                    | "--color"
+                    | "--reason"
+                    | "--note"
+                    | "--format"
+                    | "--scope"
+                    | "--file"
+                    | "--tags"
+                    | "--source"
+            )
+        };
         let mut idx = 0usize;
-        while let Some(arg) = seg.args.get(idx) {
+        let mut saw_help = false;
+        while let Some(arg) = before_dd.get(idx) {
+            if matches!(arg.as_str(), "--help" | "-h") {
+                saw_help = true;
+                break;
+            }
             if !arg.starts_with('-') {
                 break;
             }
-            let takes_val = matches!(
-                arg.to_ascii_lowercase().as_str(),
-                "--data-dir" | "-d" | "--config" | "-c"
-            );
-            idx += if takes_val { 2 } else { 1 };
+            idx += if takes_global_val(arg) && !arg.contains('=') {
+                2
+            } else {
+                1
+            };
         }
-        let sub = seg.args.get(idx).map_or_default(|s| s.to_ascii_lowercase());
-        let rest = seg.args.get(idx + 1..).unwrap_or(&[]);
+        if saw_help {
+            continue;
+        }
+        let sub = before_dd
+            .get(idx)
+            .map_or_default(|s| s.to_ascii_lowercase());
+        let rest = before_dd.get(idx + 1..).unwrap_or(&[]);
+        let mut ridx = 0usize;
+        let mut rest_has_help = false;
+        while let Some(arg) = rest.get(ridx) {
+            if matches!(arg.as_str(), "--help" | "-h") {
+                rest_has_help = true;
+                break;
+            }
+            ridx += if takes_sub_val(arg) && !arg.contains('=') {
+                2
+            } else {
+                1
+            };
+        }
+        if rest_has_help {
+            continue;
+        }
         if sub == "uninstall" {
             return Some(
                 "Agent invocation of `vestige uninstall` is blocked (OP-005): removing Vestige hooks requires the owner."
@@ -4443,7 +4503,7 @@ fn check_offline_lessons(
 
     if effective_is_shell
         && let Some(raw_cmd) = req.command.as_deref()
-        && !is_strictly_readonly_shell_in_cwd(raw_cmd, req.cwd.as_deref())
+        && !is_strictly_readonly_shell_in_cwd(raw_cmd, req.cwd.as_deref(), req.data_dir.as_deref())
     {
         let is_ps = is_powershell_tool(&req.tool_name);
         let stripped = strip_shell_comment_for_dialect(raw_cmd, is_ps);
@@ -4726,7 +4786,11 @@ fn extract_search_tool_file_operands<'a>(exe: &str, args: &'a [String]) -> Vec<&
     paths
 }
 
-fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
+fn is_strictly_readonly_shell_in_cwd(
+    cmd: &str,
+    cwd: Option<&str>,
+    data_dir: Option<&Path>,
+) -> bool {
     if cmd.chars().any(contains_invisible_smuggling_char) {
         return false;
     }
@@ -4816,7 +4880,9 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
         };
         if !candidate.is_empty() {
             let resolved = lexical_normalize_path(candidate, cwd);
-            if is_sensitive_secret_path(&resolved) || is_protected_kernel_path(&resolved) {
+            if is_sensitive_secret_path(&resolved)
+                || is_protected_kernel_path_with_context(&resolved, false, data_dir)
+            {
                 return false;
             }
         }
@@ -5071,6 +5137,19 @@ fn is_strictly_readonly_inline_script(seg: &ParsedSeg) -> bool {
         "mode=\"w",
         "mode='a",
         "mode=\"a",
+        "os.open(",
+        "os.open (",
+        "io.open(",
+        "io.open (",
+        "tarfile",
+        "zipfile",
+        "truncate(",
+        ".truncate",
+        "o_wronly",
+        "o_rdwr",
+        "o_creat",
+        "o_trunc",
+        "o_append",
     ];
     if mutation_markers.iter().any(|m| low.contains(m)) {
         return false;
@@ -6321,7 +6400,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 
     if effective_is_shell
         && let Some(raw_cmd) = req.command.as_deref()
-        && !is_strictly_readonly_shell_in_cwd(raw_cmd, req.cwd.as_deref())
+        && !is_strictly_readonly_shell_in_cwd(raw_cmd, req.cwd.as_deref(), req.data_dir.as_deref())
     {
         let is_ps = is_powershell_tool(&req.tool_name);
         // 1. Strip unquoted `#` comments and smuggling chars FIRST (`FP-28`).
@@ -6716,10 +6795,27 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                         .iter()
                         .any(|a| a == "-i" || a.starts_with("-i") || a == "--in-place"))
                 || (seg.exe == "git"
-                    && seg
-                        .args
-                        .iter()
-                        .any(|t| t == "-o" || t.to_ascii_lowercase().starts_with("--output")))
+                    && seg.args.iter().any(|t| {
+                        t == "-o"
+                            || t.to_ascii_lowercase().starts_with("--output")
+                            || t.eq_ignore_ascii_case("apply")
+                    }))
+                || (seg.exe == "curl"
+                    && seg.args.iter().any(|a| {
+                        a == "-o"
+                            || a == "-O"
+                            || a == "--remote-name"
+                            || a == "--output"
+                            || a.starts_with("-o")
+                            || a.starts_with("--output=")
+                    }))
+                || (seg.exe == "wget"
+                    && seg.args.iter().any(|a| {
+                        a == "-O"
+                            || a == "--output-document"
+                            || a.starts_with("-O")
+                            || a.starts_with("--output-document=")
+                    }))
                 || (seg.exe == "find"
                     && seg.args.iter().any(|a| {
                         matches!(
@@ -6765,6 +6861,9 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                         | "ln"
                         | "dd"
                         | "install"
+                        | "patch"
+                        | "tar"
+                        | "unzip"
                 );
             let seg_is_inline_interp = matches!(
                 seg.exe.as_str(),
@@ -7000,8 +7099,9 @@ fn is_mutating_hook_tool(tool_name: &str, cmd: Option<&str>, cwd: Option<&str>) 
         return false;
     }
     if is_shell_tool(raw) {
-        return !cmd
-            .is_some_and(|c| !c.trim().is_empty() && is_strictly_readonly_shell_in_cwd(c, cwd));
+        return !cmd.is_some_and(|c| {
+            !c.trim().is_empty() && is_strictly_readonly_shell_in_cwd(c, cwd, None)
+        });
     }
     true
 }
@@ -8084,6 +8184,20 @@ fn evaluate_reflex_pretool_reply(
         .get("event")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let reply_sha = verdict_obj
+        .get("gitSha")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if GIT_SHA != "unknown"
+        && (reply_sha.is_empty() || reply_sha == "unknown" || reply_sha != GIT_SHA)
+    {
+        return ReflexPreToolVerdict::CouldNotCheck {
+            reason: format!(
+                "Vestige daemon version mismatch: hook is {GIT_SHA}, daemon is {reply_sha}. Restart vestige-mcp to load the matching build."
+            ),
+            is_timeout: false,
+        };
+    }
 
     if verdict_str == "deny" {
         let reason = rfx
@@ -8821,6 +8935,14 @@ fn spool_pending_post(data_dir: &Path, session_id: &str, params: &Value) {
 }
 
 fn replay_pending_post_spool(data_dir: &Path) -> Result<(), String> {
+    replay_pending_post_spool_with_timeout(data_dir, 2_500, 0)
+}
+
+fn replay_pending_post_spool_with_timeout(
+    data_dir: &Path,
+    timeout_ms: u64,
+    startup_retry_ms: u64,
+) -> Result<(), String> {
     let dir = pending_post_dir(data_dir);
     let entries = match fs::read_dir(&dir) {
         Ok(rd) => rd,
@@ -8848,7 +8970,7 @@ fn replay_pending_post_spool(data_dir: &Path) -> Result<(), String> {
                     path.display()
                 )
             })?;
-            match try_daemon_reflex_detailed(data_dir, &val, 2_500, 0) {
+            match try_daemon_reflex_detailed(data_dir, &val, timeout_ms, startup_retry_ms) {
                 DaemonRpcResult::Ok(_) => {}
                 DaemonRpcResult::Timeout(msg)
                 | DaemonRpcResult::Unreachable(msg)
@@ -8867,6 +8989,50 @@ fn replay_pending_post_spool(data_dir: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&path);
     }
     Ok(())
+}
+
+fn has_pending_post_spool(data_dir: &Path) -> bool {
+    fs::read_dir(pending_post_dir(data_dir))
+        .ok()
+        .is_some_and(|mut rd| {
+            rd.any(|e| {
+                e.ok()
+                    .is_some_and(|ent| ent.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            })
+        })
+}
+
+fn extract_reflex_rule_code(reason: &str) -> String {
+    const KNOWN: &[&str] = &[
+        "OP-REJECTED-ALT",
+        "ANTI-SPIRAL",
+        "OP-CAUSAL-FIRST",
+        "OP-RESEARCH-REQUIRED",
+        "OP-SUBAGENT-LIMIT",
+        "OP-RULES-CORRUPT",
+        "OP-PARSE-FAIL",
+        "OP-005",
+        "OP-001",
+    ];
+    for code in KNOWN {
+        if reason.contains(code) {
+            return (*code).to_string();
+        }
+    }
+    if let Some(start) = reason.find('[')
+        && let Some(end_rel) = reason.get(start + 1..).and_then(|s| s.find(']'))
+    {
+        let cand = reason.get(start + 1..start + 1 + end_rel).unwrap_or("");
+        if !cand.is_empty()
+            && cand.len() <= 32
+            && cand
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            return cand.to_string();
+        }
+    }
+    "REFLEX".to_string()
 }
 
 fn full_offline_rule_text(data_dir: &Path, mem_id: &str, fallback: &str) -> String {
@@ -9689,7 +9855,16 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
                 return;
             }
-            if let Err(replay_err) = replay_pending_post_spool(&data_dir) {
+            if has_pending_post_spool(&data_dir) && !no_enforce {
+                let probe_err = replay_pending_post_spool(&data_dir);
+                if probe_err.is_err() {
+                    let _ = try_autostart_daemon(&data_dir);
+                }
+            }
+            if has_pending_post_spool(&data_dir)
+                && let Err(replay_err) =
+                    replay_pending_post_spool_with_timeout(&data_dir, 4_000, 2_000)
+            {
                 if !no_enforce {
                     emit_dispatch_output(format_dispatch_stop_block(
                         &rt_lower,
@@ -9708,12 +9883,22 @@ fn run_dispatch_cmd(args: &[String]) {
                 "last_assistant_message": stop_msg,
             });
             let startup_retry_ms = if no_enforce { 0 } else { 1_500 };
-            match try_daemon_reflex_detailed(
+            let mut stop_rpc = try_daemon_reflex_detailed(
                 &data_dir,
                 &rfx_params,
                 BLOCKING_ANSWER_MS,
                 startup_retry_ms,
-            ) {
+            );
+            if matches!(stop_rpc, DaemonRpcResult::Unreachable(_)) && !no_enforce {
+                let _ = try_autostart_daemon(&data_dir);
+                stop_rpc = try_daemon_reflex_detailed(
+                    &data_dir,
+                    &rfx_params,
+                    BLOCKING_ANSWER_MS,
+                    2_000,
+                );
+            }
+            match stop_rpc {
                 DaemonRpcResult::Ok(rfx) => {
                     let base_sys = rfx.get("systemMessage").and_then(Value::as_str);
                     let eff_sys =
@@ -9874,11 +10059,49 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
             });
         let fwd_stderr = trim_ipc_field_str(
-            parsed.get("stderr").and_then(Value::as_str).unwrap_or(""),
+            parsed
+                .pointer("/stderr")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    parsed
+                        .pointer("/tool_response/stderr")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    parsed
+                        .pointer("/toolResponse/stderr")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or(""),
             64 * 1024,
         );
         let fwd_stdout = trim_ipc_field_str(
-            parsed.get("stdout").and_then(Value::as_str).unwrap_or(""),
+            parsed
+                .pointer("/stdout")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    parsed
+                        .pointer("/tool_response/stdout")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    parsed
+                        .pointer("/tool_response/output")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    parsed
+                        .pointer("/toolResponse/stdout")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or(""),
             64 * 1024,
         );
         if canonical_ev == "SubagentStop" {
@@ -9944,7 +10167,16 @@ fn run_dispatch_cmd(args: &[String]) {
                     }
                     return;
                 }
-                if let Err(replay_err) = replay_pending_post_spool(&data_dir) {
+                if has_pending_post_spool(&data_dir) && !no_enforce {
+                    let probe_err = replay_pending_post_spool(&data_dir);
+                    if probe_err.is_err() {
+                        let _ = try_autostart_daemon(&data_dir);
+                    }
+                }
+                if has_pending_post_spool(&data_dir)
+                    && let Err(replay_err) =
+                        replay_pending_post_spool_with_timeout(&data_dir, 4_000, 2_000)
+                {
                     if !no_enforce {
                         emit_dispatch_output(format_dispatch_stop_block(
                             &rt_lower,
@@ -9977,12 +10209,22 @@ fn run_dispatch_cmd(args: &[String]) {
                     "exit_code": exit_code_val,
                 });
                 let startup_retry_ms = if no_enforce { 0 } else { 1_500 };
-                match try_daemon_reflex_detailed(
+                let mut sub_rpc = try_daemon_reflex_detailed(
                     &data_dir,
                     &rfx_params,
                     BLOCKING_ANSWER_MS,
                     startup_retry_ms,
-                ) {
+                );
+                if matches!(sub_rpc, DaemonRpcResult::Unreachable(_)) && !no_enforce {
+                    let _ = try_autostart_daemon(&data_dir);
+                    sub_rpc = try_daemon_reflex_detailed(
+                        &data_dir,
+                        &rfx_params,
+                        BLOCKING_ANSWER_MS,
+                        2_000,
+                    );
+                }
+                match sub_rpc {
                     DaemonRpcResult::Ok(rfx) => {
                         let sys_msg = rfx.get("systemMessage").and_then(Value::as_str);
                         if !no_enforce
@@ -10069,18 +10311,6 @@ fn run_dispatch_cmd(args: &[String]) {
             });
             match try_daemon_reflex_detailed(&data_dir, &rfx_params, 3_500, 0) {
                 DaemonRpcResult::Ok(rfx) => {
-                    if !no_enforce
-                        && canonical_ev == "SubagentStop"
-                        && rfx.get("decision").and_then(Value::as_str) == Some("block")
-                    {
-                        let reason = rfx
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Vestige SubagentPassport quarantine blocked merge.");
-                        let sys_msg = rfx.get("systemMessage").and_then(Value::as_str);
-                        emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
-                        return;
-                    }
                     let base_sys = rfx.get("systemMessage").and_then(Value::as_str);
                     let eff_sys = (no_enforce && canonical_ev == "SessionStart")
                         .then(|| append_system_message(base_sys, ENFORCEMENT_OFF_MSG));
@@ -10140,98 +10370,223 @@ fn run_dispatch_cmd(args: &[String]) {
     }
     merge_session_completed_tools(&mut req, &data_dir);
     let hook_t0 = Instant::now();
-    let (verdict, receipt) = eval_with_permit_and_receipt(&req, write_receipt, mode);
-    let gate_latency_us = u32::try_from(hook_t0.elapsed().as_micros()).unwrap_or(u32::MAX);
-    emit_pre_tool_telemetry(
-        &data_dir,
-        runtime,
-        &req,
-        &verdict,
-        gate_latency_us,
-        receipt.as_ref(),
-    );
-    if verdict.deny && mode == HookMode::Enforce {
-        emit_dispatch_output(format_dispatch_pretool_deny(
-            &rt_lower,
-            verdict.rule_id.as_deref().unwrap_or("GATE"),
-            &verdict.reason,
-        ));
-        return;
+    let (verdict, receipt) =
+        eval_with_permit_and_receipt(&req, write_receipt && !with_reflex, mode);
+    if !with_reflex || (verdict.deny && mode == HookMode::Enforce) {
+        let final_receipt = if with_reflex && write_receipt && verdict.deny {
+            append_receipt(
+                &today_receipts_path(&env_dir_or("OPERATOR_HOME", ".operator")),
+                &req,
+                &verdict,
+                Some("STOP"),
+                None,
+            )
+        } else {
+            receipt
+        };
+        let gate_latency_us = u32::try_from(hook_t0.elapsed().as_micros()).unwrap_or(u32::MAX);
+        emit_pre_tool_telemetry(
+            &data_dir,
+            runtime,
+            &req,
+            &verdict,
+            gate_latency_us,
+            final_receipt.as_ref(),
+        );
+        if verdict.deny && mode == HookMode::Enforce {
+            emit_dispatch_output(format_dispatch_pretool_deny(
+                &rt_lower,
+                verdict.rule_id.as_deref().unwrap_or("GATE"),
+                &verdict.reason,
+            ));
+            return;
+        }
     }
     if with_reflex {
         let mut recovery_sys_msg: Option<String> = None;
+        let exempt_read = is_fail_closed_exempt_read(&req);
+        let cold_deadline = Instant::now() + Duration::from_millis(COLD_START_MS);
+        let op_receipts_path = today_receipts_path(&env_dir_or("OPERATOR_HOME", ".operator"));
         let outcome = if session_id.trim().is_empty() {
             ReflexPreToolVerdict::CouldNotCheck {
                 reason: "Empty session_id in PreToolUse hook payload; blocked fail-closed.".into(),
                 is_timeout: false,
             }
-        } else if !is_fail_closed_exempt_read(&req)
-            && let Err(replay_err) = replay_pending_post_spool(&data_dir)
-        {
-            ReflexPreToolVerdict::CouldNotCheck {
-                reason: replay_err,
-                is_timeout: false,
-            }
         } else {
-            let effective_call_id = if call_id.trim().is_empty() {
-                format!("vh-{}-{}", std::process::id(), now_telemetry_us())
-            } else {
-                call_id.trim().to_string()
-            };
-            let rfx_params = json!({
-                "event": "PreToolUse",
-                "session": session_id,
-                "call": effective_call_id,
-                "tool": req.tool_name,
-                "command": req.command.as_deref().unwrap_or(""),
-                "file": req.file_path.as_deref().unwrap_or(""),
-                "cwd": req.cwd.as_deref().unwrap_or(""),
-                "host": runtime,
-                "agent": req.agent_id.as_deref().unwrap_or(""),
-                "completed_tools": req.completed_tools,
-                "tool_input": sanitize_tool_input_for_ipc(&req.tool_input),
-            });
-            let exempt_read = is_fail_closed_exempt_read(&req);
-            let cold_deadline = Instant::now() + Duration::from_millis(COLD_START_MS);
-            let mut rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, BLOCKING_ANSWER_MS, 0);
-            if matches!(rpc, DaemonRpcResult::Unreachable(_)) && !exempt_read && !no_enforce {
-                let start_res = try_autostart_daemon(&data_dir);
-                if matches!(start_res, Ok(true)) {
-                    let left = cold_deadline.saturating_duration_since(Instant::now());
-                    let left_ms = u64::try_from(left.as_millis()).unwrap_or(BLOCKING_ANSWER_MS);
-                    rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, left_ms, 2_000);
-                }
-                if let DaemonRpcResult::Unreachable(ref umsg) = rpc {
-                    let recovery_cmd =
-                        format!("vestige-mcp --data-dir \"{}\" --daemon", data_dir.display());
-                    let start_note = match start_res {
-                        Ok(false) => "auto-start timed out waiting for endpoint".to_string(),
-                        Err(e) => format!("auto-start failed: {e}"),
-                        Ok(true) => "auto-started daemon did not answer".to_string(),
-                    };
-                    let inner_msg = format!("{umsg}; {start_note}. Start it with: {recovery_cmd}");
-                    recovery_sys_msg =
-                        Some(format!("Vestige reflex server unreachable ({inner_msg})"));
-                    rpc = DaemonRpcResult::Unreachable(inner_msg);
+            if !exempt_read && has_pending_post_spool(&data_dir) && !no_enforce {
+                let probe_err = replay_pending_post_spool(&data_dir);
+                if probe_err.is_err() {
+                    let _ = try_autostart_daemon(&data_dir);
                 }
             }
-            evaluate_reflex_pretool_reply(rpc, &effective_call_id, &session_id)
+            if !exempt_read
+                && has_pending_post_spool(&data_dir)
+                && let Err(replay_err) = {
+                    let left = cold_deadline.saturating_duration_since(Instant::now());
+                    let left_ms = u64::try_from(left.as_millis())
+                        .unwrap_or(2_500)
+                        .clamp(1_000, 5_000);
+                    replay_pending_post_spool_with_timeout(&data_dir, left_ms, 2_000)
+                }
+            {
+                ReflexPreToolVerdict::CouldNotCheck {
+                    reason: replay_err,
+                    is_timeout: false,
+                }
+            } else {
+                let effective_call_id = if call_id.trim().is_empty() {
+                    format!("vh-{}-{}", std::process::id(), now_telemetry_us())
+                } else {
+                    call_id.trim().to_string()
+                };
+                let rfx_params = json!({
+                    "event": "PreToolUse",
+                    "session": session_id,
+                    "call": effective_call_id,
+                    "tool": req.tool_name,
+                    "command": req.command.as_deref().unwrap_or(""),
+                    "file": req.file_path.as_deref().unwrap_or(""),
+                    "cwd": req.cwd.as_deref().unwrap_or(""),
+                    "host": runtime,
+                    "agent": req.agent_id.as_deref().unwrap_or(""),
+                    "completed_tools": req.completed_tools,
+                    "tool_input": sanitize_tool_input_for_ipc(&req.tool_input),
+                });
+                let mut rpc =
+                    try_daemon_reflex_detailed(&data_dir, &rfx_params, BLOCKING_ANSWER_MS, 0);
+                if matches!(rpc, DaemonRpcResult::Unreachable(_)) && !exempt_read && !no_enforce {
+                    let start_res = try_autostart_daemon(&data_dir);
+                    if matches!(start_res, Ok(true)) {
+                        let left = cold_deadline.saturating_duration_since(Instant::now());
+                        let left_ms = u64::try_from(left.as_millis()).unwrap_or(BLOCKING_ANSWER_MS);
+                        rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, left_ms, 2_000);
+                    }
+                    if let DaemonRpcResult::Unreachable(ref umsg) = rpc {
+                        let recovery_cmd =
+                            format!("vestige-mcp --data-dir \"{}\" --daemon", data_dir.display());
+                        let start_note = match start_res {
+                            Ok(false) => "auto-start timed out waiting for endpoint".to_string(),
+                            Err(e) => format!("auto-start failed: {e}"),
+                            Ok(true) => "auto-started daemon did not answer".to_string(),
+                        };
+                        let inner_msg =
+                            format!("{umsg}; {start_note}. Start it with: {recovery_cmd}");
+                        recovery_sys_msg =
+                            Some(format!("Vestige reflex server unreachable ({inner_msg})"));
+                        rpc = DaemonRpcResult::Unreachable(inner_msg);
+                    }
+                }
+                evaluate_reflex_pretool_reply(rpc, &effective_call_id, &session_id)
+            }
         };
+        let gate_latency_us = u32::try_from(hook_t0.elapsed().as_micros()).unwrap_or(u32::MAX);
         match outcome {
             ReflexPreToolVerdict::Allow { context } => {
+                let allow_verdict = EvalVerdict {
+                    deny: false,
+                    rule_id: verdict.rule_id.clone(),
+                    owasp_asi: verdict.owasp_asi.clone(),
+                    reason: verdict.reason.clone(),
+                    latency_us: u64::from(gate_latency_us),
+                };
+                let allow_receipt = write_receipt
+                    .then(|| append_receipt(&op_receipts_path, &req, &allow_verdict, None, None))
+                    .flatten();
+                if write_receipt && allow_receipt.is_none() && !exempt_read {
+                    let fail_v = EvalVerdict {
+                        deny: true,
+                        rule_id: Some("OP-RECEIPT-FAIL".into()),
+                        owasp_asi: Some("ASI09".into()),
+                        reason: "Operator receipt could not be written; mutating call blocked fail-closed.".into(),
+                        latency_us: u64::from(gate_latency_us),
+                    };
+                    emit_pre_tool_telemetry(&data_dir, runtime, &req, &fail_v, gate_latency_us, None);
+                    emit_dispatch_output(format_dispatch_pretool_deny(
+                        &rt_lower,
+                        "OP-RECEIPT-FAIL",
+                        &fail_v.reason,
+                    ));
+                    return;
+                }
+                emit_pre_tool_telemetry(
+                    &data_dir,
+                    runtime,
+                    &req,
+                    &allow_verdict,
+                    gate_latency_us,
+                    allow_receipt.as_ref(),
+                );
                 let ctx_out =
                     context.and_then(|ctx| format_dispatch_context(&rt_lower, "PreToolUse", &ctx));
                 emit_dispatch_allow(&rt_lower, ctx_out);
             }
             ReflexPreToolVerdict::Deny { reason } => {
+                let rule_code = extract_reflex_rule_code(&reason);
+                let deny_verdict = EvalVerdict {
+                    deny: true,
+                    rule_id: Some(rule_code.clone()),
+                    owasp_asi: Some(rule_owasp_asi(&rule_code).to_string()),
+                    reason: reason.clone(),
+                    latency_us: u64::from(gate_latency_us),
+                };
+                let stop_receipt = write_receipt
+                    .then(|| {
+                        append_receipt(
+                            &op_receipts_path,
+                            &req,
+                            &deny_verdict,
+                            Some("STOP"),
+                            Some("reflex"),
+                        )
+                    })
+                    .flatten();
+                emit_pre_tool_telemetry(
+                    &data_dir,
+                    runtime,
+                    &req,
+                    &deny_verdict,
+                    gate_latency_us,
+                    stop_receipt.as_ref(),
+                );
                 if !no_enforce {
                     emit_dispatch_output(format_dispatch_pretool_deny(
-                        &rt_lower, "REFLEX", &reason,
+                        &rt_lower, &rule_code, &reason,
                     ));
                 }
             }
             ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
-                if !no_enforce && !is_fail_closed_exempt_read(&req) {
+                if !no_enforce && !exempt_read {
+                    let rule_code = if is_timeout {
+                        "OP-HOOK-TIMEOUT"
+                    } else {
+                        "OP-FAIL-CLOSED"
+                    };
+                    let fail_verdict = EvalVerdict {
+                        deny: true,
+                        rule_id: Some(rule_code.into()),
+                        owasp_asi: Some(rule_owasp_asi(rule_code).to_string()),
+                        reason: reason.clone(),
+                        latency_us: u64::from(gate_latency_us),
+                    };
+                    let stop_receipt = write_receipt
+                        .then(|| {
+                            append_receipt(
+                                &op_receipts_path,
+                                &req,
+                                &fail_verdict,
+                                Some("STOP"),
+                                Some("reflex"),
+                            )
+                        })
+                        .flatten();
+                    emit_pre_tool_telemetry(
+                        &data_dir,
+                        runtime,
+                        &req,
+                        &fail_verdict,
+                        gate_latency_us,
+                        stop_receipt.as_ref(),
+                    );
                     if is_timeout {
                         exit_fail_closed(
                             &rt_lower,
@@ -10246,6 +10601,17 @@ fn run_dispatch_cmd(args: &[String]) {
                         recovery_sys_msg.as_deref(),
                     );
                 } else {
+                    let allow_receipt = write_receipt
+                        .then(|| append_receipt(&op_receipts_path, &req, &verdict, None, None))
+                        .flatten();
+                    emit_pre_tool_telemetry(
+                        &data_dir,
+                        runtime,
+                        &req,
+                        &verdict,
+                        gate_latency_us,
+                        allow_receipt.as_ref(),
+                    );
                     emit_dispatch_allow(&rt_lower, None);
                 }
             }
@@ -10268,8 +10634,19 @@ fn run_rules_cmd(args: &[String]) {
             })
         })
         .unwrap_or_else(default_store_data_dir);
-    let snap =
-        vestige_hook::rules::load_merged_snapshot(&data_dir, &resolve_extra_rule_dirs(&data_dir));
+    let snap = match vestige_hook::rules::try_load_merged_snapshot(
+        &data_dir,
+        &resolve_extra_rule_dirs(&data_dir),
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Vestige rules load failed (OP-RULES-CORRUPT): {err}"
+            );
+            std::process::exit(1);
+        }
+    };
     let out = json!({
         "revision": snap.revision,
         "count": snap.rules.len(),
@@ -10280,22 +10657,24 @@ fn run_rules_cmd(args: &[String]) {
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {
-        let _ = writeln!(
-            std::io::stderr(),
-            "Vestige gate (OP-INTERNAL-PANIC): hook panicked fail-closed: {info}"
+        let argv: Vec<String> = std::env::args().map(|a| a.to_ascii_lowercase()).collect();
+        let rt_lower = argv.get(2).cloned().unwrap_or_default();
+        let is_stop = argv.get(3).is_some_and(|e| e.ends_with("stop"));
+        exit_fail_closed(
+            &rt_lower,
+            is_stop,
+            &format!("Vestige gate (OP-INTERNAL-PANIC): hook panicked fail-closed: {info}"),
         );
-        let _ = std::io::stderr().flush();
-        std::process::exit(2);
     }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        println!("vestige-hook {VERSION}");
+        println!("vestige-hook {VERSION} ({GIT_SHA})");
         return;
     };
     match cmd {
-        "--version" | "-V" => println!("vestige-hook {VERSION}"),
+        "--version" | "-V" => println!("vestige-hook {VERSION} ({GIT_SHA})"),
         "--help" | "-h" | "help" => println!(
-            "vestige-hook {VERSION}\nUsage:\n  vestige-hook gate [--source <runtime>] [--data-dir <dir>] [--mode enforce|shadow] [--completed-tools <csv>] [--no-receipt]\n  vestige-hook dispatch <runtime> <event> [--data-dir <dir>] [--mode enforce|shadow] [--with-reflex] [--no-enforce] [--no-receipt]\n  vestige-hook rules [--data-dir <dir>]\n  vestige-hook verify-gpu <script.py> [--summary <text>]\n  vestige-hook --version | --help"
+            "vestige-hook {VERSION} ({GIT_SHA})\nUsage:\n  vestige-hook gate [--source <runtime>] [--data-dir <dir>] [--mode enforce|shadow] [--completed-tools <csv>] [--no-receipt]\n  vestige-hook dispatch <runtime> <event> [--data-dir <dir>] [--mode enforce|shadow] [--with-reflex] [--no-enforce] [--no-receipt]\n  vestige-hook rules [--data-dir <dir>]\n  vestige-hook verify-gpu <script.py> [--summary <text>]\n  vestige-hook --version | --help"
         ),
         "gate" => {
             arm_hook_watchdog();

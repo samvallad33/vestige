@@ -244,10 +244,31 @@ async fn restore_lines(
     (lines, told, remaining)
 }
 
+fn is_readonly_inspection_tool(tool: &str) -> bool {
+    let leaf = tool.rsplit("__").next().unwrap_or(tool);
+    matches!(
+        leaf.to_ascii_lowercase().as_str(),
+        "read"
+            | "read_file"
+            | "view_file"
+            | "grep"
+            | "grep_search"
+            | "glob"
+            | "find_by_name"
+            | "list_dir"
+            | "ls"
+            | "search"
+    )
+}
+
 fn note_done(global: &Arc<std::sync::Mutex<Global>>, inp: &Input) {
+    let is_effectful = super::enforce::is_edit_tool(&inp.tool)
+        || (super::pairing::is_shell(&inp.tool) && !inp.command.trim().is_empty());
     if inp.event != "PostToolUse"
         || inp.interrupt
         || !inp.error.is_empty()
+        || !is_effectful
+        || is_readonly_inspection_tool(&inp.tool)
         || (inp.file.is_empty() && inp.command.is_empty())
     {
         return;
@@ -282,7 +303,11 @@ fn note_done(global: &Arc<std::sync::Mutex<Global>>, inp: &Input) {
 }
 
 fn redo_line(global: &Arc<std::sync::Mutex<Global>>, inp: &Input) -> Option<String> {
-    if inp.event != "PreToolUse" || inp.file.is_empty() {
+    if inp.event != "PreToolUse"
+        || inp.file.is_empty()
+        || !super::enforce::is_edit_tool(&inp.tool)
+        || is_readonly_inspection_tool(&inp.tool)
+    {
         return None;
     }
     let g = global.lock().ok()?;

@@ -56,6 +56,32 @@ fn is_corrupt_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> bool {
             .is_none_or(|raw| serde_json::from_str::<T>(&raw).is_err())
 }
 
+struct LeaseFileLock {
+    _file: fs::File,
+}
+
+fn acquire_lease_file_lock(data_dir: &Path) -> Option<LeaseFileLock> {
+    let dir = data_dir.join("reflex");
+    fs::create_dir_all(&dir).ok()?;
+    let lock_path = dir.join(".lease.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    for _ in 0..200 {
+        match file.try_lock() {
+            Ok(()) => return Some(LeaseFileLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
+        }
+    }
+    None
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
     static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if let Some(parent) = path.parent() {
@@ -65,12 +91,23 @@ fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
     let body = serde_json::to_string_pretty(val).map_err(|e| format!("serialize: {e}"))?;
     fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if fs::rename(&tmp, path).is_ok() {
-        return Ok(());
+    let mut last_err = None;
+    for attempt in 0..6u64 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(5 + attempt * 5));
+            }
+        }
     }
-    let fallback = fs::write(path, &body);
     let _ = fs::remove_file(&tmp);
-    fallback.map_err(|e| format!("write {}: {e}", path.display()))
+    Err(format!(
+        "atomic rename {} -> {} failed: {}",
+        tmp.display(),
+        path.display(),
+        last_err.map_or_else(|| "unknown error".to_string(), |e| e.to_string())
+    ))
 }
 
 pub fn load_lease(data_dir: &Path) -> Option<ExecutionLease> {
@@ -78,10 +115,20 @@ pub fn load_lease(data_dir: &Path) -> Option<ExecutionLease> {
 }
 
 pub fn save_lease(data_dir: &Path, lease: &ExecutionLease) -> Result<(), String> {
+    let _guard = lease_io_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = acquire_lease_file_lock(data_dir)
+        .ok_or_else(|| "failed to acquire cross-process lease file lock".to_string())?;
     write_json_atomic(&lease_path(data_dir), lease)
 }
 
 pub fn clear_lease(data_dir: &Path) -> Result<(), String> {
+    let _guard = lease_io_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = acquire_lease_file_lock(data_dir)
+        .ok_or_else(|| "failed to acquire cross-process lease file lock".to_string())?;
     let lp = lease_path(data_dir);
     if lp.exists() {
         fs::remove_file(&lp).map_err(|e| format!("remove {}: {e}", lp.display()))?;
@@ -98,6 +145,11 @@ pub fn set_emergency_halt(
     reason: &str,
     session_filter: Option<String>,
 ) -> Result<ExecutionLease, String> {
+    let _guard = lease_io_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = acquire_lease_file_lock(data_dir)
+        .ok_or_else(|| "failed to acquire cross-process lease file lock".to_string())?;
     let now = Utc::now().timestamp();
     let mut lease = load_lease(data_dir).unwrap_or_else(|| ExecutionLease {
         id: format!("lease-{now}"),
@@ -111,7 +163,7 @@ pub fn set_emergency_halt(
         lease.session_filter = session_filter;
     }
     lease.updated_at = now;
-    save_lease(data_dir, &lease)?;
+    write_json_atomic(&lease_path(data_dir), &lease)?;
     Ok(lease)
 }
 
@@ -131,6 +183,8 @@ pub fn push_steer(
     let _guard = lease_io_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = acquire_lease_file_lock(data_dir)
+        .ok_or_else(|| "failed to acquire cross-process lease file lock".to_string())?;
     let now = Utc::now().timestamp();
     let mut q = load_steer_queue(data_dir);
     let item = SteerDirective {
@@ -152,6 +206,12 @@ pub fn consume_steers_for_session(data_dir: &Path, session: &str) -> (Vec<String
     if session.is_empty() || !path.exists() {
         return (Vec::new(), None);
     }
+    let _guard = lease_io_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(_file_lock) = acquire_lease_file_lock(data_dir) else {
+        return (Vec::new(), None);
+    };
     let mut q = load_steer_queue(data_dir);
     let mut lines = Vec::new();
     let mut halt_reason = None;
@@ -200,6 +260,9 @@ pub fn release_mutex_for_session(data_dir: &Path, session: &str) {
     let _guard = lease_io_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(_file_lock) = acquire_lease_file_lock(data_dir) else {
+        return;
+    };
     if let Some(cur) = load_mutex(data_dir)
         && (cur.session == session || Utc::now().timestamp() >= cur.expires_at)
     {
@@ -208,23 +271,94 @@ pub fn release_mutex_for_session(data_dir: &Path, session: &str) {
 }
 
 fn normalize_path_key(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .to_ascii_lowercase()
+    let slash = raw.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    let has_leading_slash = slash.starts_with('/');
+    for seg in slash.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(last) = parts.last()
+                && *last != ".."
+                && !last.ends_with(':')
+            {
+                parts.pop();
+            } else if !has_leading_slash {
+                parts.push("..");
+            }
+            continue;
+        }
+        parts.push(seg);
+    }
+    let joined = parts.join("/").to_ascii_lowercase();
+    if has_leading_slash {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+fn glob_match_path(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if let Some(&pc) = p.get(pi) {
+            if pc == '*' {
+                let is_doublestar = p.get(pi + 1) == Some(&'*');
+                while p.get(pi) == Some(&'*') {
+                    pi += 1;
+                }
+                if is_doublestar && p.get(pi) == Some(&'/') {
+                    pi += 1;
+                }
+                star_p = Some((pi, is_doublestar));
+                star_t = ti;
+                continue;
+            }
+            let tc = t.get(ti).copied().unwrap_or_default();
+            if pc == tc || (pc == '?' && tc != '/') {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+        }
+        if let Some((sp, doublestar)) = star_p {
+            let skipped = t.get(star_t).copied().unwrap_or_default();
+            if !doublestar && skipped == '/' {
+                return false;
+            }
+            star_t += 1;
+            ti = star_t;
+            pi = sp;
+            continue;
+        }
+        return false;
+    }
+    while p.get(pi) == Some(&'*') {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn path_matches_rule(target_norm: &str, rule: &str) -> bool {
+    let t = normalize_path_key(target_norm);
     let r = normalize_path_key(rule);
     if r.is_empty() {
         return false;
     }
-    let r_trimmed = r.trim_end_matches('*').trim_end_matches('/');
+    if r.contains('*') || r.contains('?') {
+        return glob_match_path(&r, &t)
+            || (!r.starts_with('/') && glob_match_path(&format!("**/{r}"), &t));
+    }
+    let r_trimmed = r.trim_end_matches('/');
     r_trimmed.is_empty()
-        || target_norm == r_trimmed
-        || target_norm.starts_with(&format!("{r_trimmed}/"))
-        || target_norm.ends_with(&format!("/{r_trimmed}"))
-        || target_norm.contains(&format!("/{r_trimmed}/"))
+        || t == r_trimmed
+        || t.starts_with(&format!("{r_trimmed}/"))
+        || t.ends_with(&format!("/{r_trimmed}"))
+        || t.contains(&format!("/{r_trimmed}/"))
 }
 
 fn command_matches_pattern(command: &str, pattern: &str) -> bool {
@@ -415,6 +549,15 @@ pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
             let _guard = lease_io_lock()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(_file_lock) = acquire_lease_file_lock(ctx.data_dir) else {
+                return LeaseVerdict::deny(
+                    format!(
+                        "Vestige Execution Lease [MUTEX-LOCK-FAILED {}]: failed to acquire cross-process lease file lock; failing closed.",
+                        lease.id
+                    ),
+                    false,
+                );
+            };
             if is_corrupt_json_file::<CommandMutex>(&mutex_path(ctx.data_dir)) {
                 return LeaseVerdict::deny(
                     format!(

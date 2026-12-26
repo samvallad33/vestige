@@ -112,10 +112,39 @@ pub fn is_pure_cli_help_ast(command: &str) -> bool {
     let Some(cmd) = analysis.simple_commands.first() else {
         return false;
     };
+    let exe = cmd.words.first().map_or_default(|w| exe_basename(w));
     let tail = cmd.words.get(1..).unwrap_or(&[]);
-    tail.iter().any(|arg| {
-        arg == "--help" || arg == "-h" || arg.eq_ignore_ascii_case("help") || arg == "--version"
-    })
+    let is_interp = matches!(
+        exe.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "python"
+            | "python3"
+            | "py"
+            | "node"
+            | "perl"
+            | "ruby"
+    );
+    if is_interp
+        && tail.iter().any(|arg| {
+            let low = arg.to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "-c" | "-e" | "--eval" | "-command" | "-encodedcommand" | "-enc" | "-ec"
+            ) || low.starts_with("-c=")
+                || low.starts_with("-e=")
+                || low.starts_with("--eval=")
+        })
+    {
+        return false;
+    }
+    tail.iter()
+        .any(|arg| arg == "--help" || arg == "-h" || arg == "--version")
 }
 
 /// Detect shell attempts to touch `.serve.control`, spawn `--control-plane`,
@@ -272,9 +301,33 @@ fn check_git_command_bypass(words: &[String]) -> Option<String> {
         subcmd.to_ascii_lowercase().as_str(),
         "commit" | "merge" | "cherry-pick" | "push" | "am"
     ) {
-        for arg in words.get(idx..).unwrap_or(&[]) {
+        let sub_args = words.get(idx..).unwrap_or(&[]);
+        let mut sidx = 0usize;
+        while let Some(arg) = sub_args.get(sidx) {
             if arg == "--" {
                 break;
+            }
+            if matches!(
+                arg.as_str(),
+                "-m" | "-F" | "-C" | "-c" | "-t" | "--message" | "--file" | "--author" | "--template"
+                    | "--date"
+            ) {
+                sidx += 2;
+                continue;
+            }
+            if arg.starts_with("-m")
+                || arg.starts_with("-F")
+                || arg.starts_with("-C")
+                || arg.starts_with("-c")
+                || arg.starts_with("-t")
+                || arg.starts_with("--message=")
+                || arg.starts_with("--file=")
+                || arg.starts_with("--author=")
+                || arg.starts_with("--template=")
+                || arg.starts_with("--date=")
+            {
+                sidx += 1;
+                continue;
             }
             if arg == "--no-verify"
                 || (subcmd.eq_ignore_ascii_case("commit") && is_short_flag_with_n(arg))
@@ -284,6 +337,7 @@ fn check_git_command_bypass(words: &[String]) -> Option<String> {
                         .to_string(),
                 );
             }
+            sidx += 1;
         }
     }
     None
@@ -471,7 +525,102 @@ fn walk_simple_command(simple: &SimpleCommand, depth: usize, analysis: &mut Shel
         return;
     }
 
+    for raw_w in &raw_words {
+        if raw_w.contains("$(") || raw_w.contains('`') {
+            let subs = extract_embedded_substitutions(raw_w);
+            if !subs.is_empty() {
+                analysis.has_dynamic_write = true;
+                for inner in subs {
+                    if depth < MAX_WRAPPER_DEPTH {
+                        parse_into(&inner, depth + 1, analysis);
+                    }
+                }
+            }
+        }
+    }
     process_unwrapped_command(raw_assignments, &raw_words, depth, analysis);
+}
+
+fn extract_embedded_substitutions(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes.get(i).copied().unwrap_or_default();
+        if b == b'\\' && !in_single {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            i += 1;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+            // Skip POSIX arithmetic expansion `$((...))`.
+            if bytes.get(i + 2) == Some(&b'(') {
+                let mut depth = 2usize;
+                let mut j = i + 3;
+                while j < bytes.len() && depth > 0 {
+                    match bytes.get(j) {
+                        Some(b'(') => depth += 1,
+                        Some(b')') => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            let start = i + 2;
+            let mut depth = 1usize;
+            let mut j = start;
+            while j < bytes.len() && depth > 0 {
+                match bytes.get(j) {
+                    Some(b'(') => depth += 1,
+                    Some(b')') => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0
+                && let Some(inner) = raw.get(start..j.saturating_sub(1))
+                && !inner.trim().is_empty()
+            {
+                out.push(inner.to_string());
+            }
+            i = j;
+            continue;
+        }
+        if b == b'`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes.get(j) != Some(&b'`') {
+                j += 1;
+            }
+            if j < bytes.len()
+                && let Some(inner) = raw.get(start..j)
+                && !inner.trim().is_empty()
+            {
+                out.push(inner.to_string());
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn process_unwrapped_command(

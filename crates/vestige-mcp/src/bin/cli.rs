@@ -150,7 +150,7 @@ fn set_unix_mode(path: &Path, mode: u32) -> std::io::Result<()> {
 #[derive(Parser)]
 #[command(name = "vestige")]
 #[command(author = "samvallad33")]
-#[command(version = env!("CARGO_PKG_VERSION"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("VESTIGE_GIT_SHA"), ")"))]
 #[command(about = "CLI for Vestige, the Causal Proof Engine and operating system for AI agents")]
 #[command(
     long_about = "Vestige is the Causal Proof Engine and the operating system for AI agents.\n\nIts kernel, Strata, is an append-only, hash-chained, signed log in the data directory (log/): every write passes a gate and returns a receipt, and FSRS-6 schedules review. Zero vectors, zero RAG, no lookalike text: recall is by exact handle (a full memory id or an exact tag; a unique id prefix of 8+ characters also resolves) and every result carries its proof. Builds with the legacy-sqlite feature keep the v3 SQLite engine."
@@ -4901,7 +4901,7 @@ fn run_init(
         })?;
     let report = vestige_mcp::native_init_proxy::run_native_runtime_init(
         &vestige_mcp::native_init_proxy::NativeInitOptions {
-            home_dir,
+            home_dir: home_dir.clone(),
             explicit_home,
             data_dir: cli_data_dir()?,
             requested_runtimes: parse_csv_tags(runtime.as_deref()),
@@ -4926,6 +4926,20 @@ fn run_init(
         .bold()
     );
     kv("Store", &report.data_dir);
+    if CLI_DATA_DIR.get().is_none()
+        && env::var_os("VESTIGE_DATA_DIR").is_none_or(|v| v.is_empty())
+    {
+        let legacy_store = home_dir.join(".vestige").join("store");
+        if legacy_store.exists() && legacy_store != Path::new(&report.data_dir) {
+            println!(
+                "  {} Default store `{}` differs from existing `{}`. Pass `--data-dir {}` to wire the existing store.",
+                "WARNING".yellow().bold(),
+                report.data_dir,
+                legacy_store.display(),
+                legacy_store.display()
+            );
+        }
+    }
     kv("MCP Server", &report.mcp_binary);
     kv("Hook Engine", &report.hook_binary);
     if report.detected_runtimes.is_empty() {
@@ -4936,9 +4950,15 @@ fn run_init(
     } else {
         kv("Runtimes", report.detected_runtimes.join(", ").green());
     }
-    let prefix = if report.dry_run { "PREVIEW" } else { "WIRED  " }
-        .green()
-        .bold();
+    let prefix = if report.dry_run {
+        "PREVIEW"
+    } else if uninstall {
+        "REMOVED"
+    } else {
+        "WIRED  "
+    }
+    .green()
+    .bold();
     for change in &report.changes {
         println!(
             "  {prefix} [{}] {} ({})",

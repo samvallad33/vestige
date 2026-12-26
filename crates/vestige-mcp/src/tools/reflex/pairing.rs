@@ -30,6 +30,7 @@ pub(super) struct OpenFailure {
     pub extra_nodes: Vec<String>,
     pub tool: String,
     pub words: String,
+    pub target: String,
     pub agent: String,
     pub edited: Vec<String>,
 }
@@ -143,7 +144,8 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
         "user rejected",
         "request interrupted",
         "permission denied by user",
-        "hook error",
+        "pre-tool hook error",
+        "post-tool hook error",
         "operator: stopped",
         "blocked by hook",
         "tool call denied by pre-tool hook",
@@ -488,11 +490,17 @@ pub(super) async fn on_event(
             if super::enforce::is_vestige_tool_name(&inp.tool) {
                 return out;
             }
-            let combined_err = if inp.stderr.trim().is_empty() {
-                inp.error.clone()
-            } else {
-                format!("{}\n{}", inp.error, inp.stderr)
-            };
+            let mut parts = Vec::new();
+            if !inp.error.trim().is_empty() {
+                parts.push(inp.error.as_str());
+            }
+            if !inp.stderr.trim().is_empty() {
+                parts.push(inp.stderr.as_str());
+            }
+            if !inp.stdout.trim().is_empty() {
+                parts.push(inp.stdout.as_str());
+            }
+            let combined_err = parts.join("\n");
             let Some(f) = classify(&inp.tool, &inp.command, &combined_err, inp.interrupt) else {
                 return out;
             };
@@ -556,12 +564,18 @@ pub(super) async fn on_event(
                             false
                         });
                         cap_vec_tail(&mut extra_nodes, EXTRA_KEEP);
+                        let fail_target = if super::enforce::is_edit_tool(&inp.tool) {
+                            super::enforce::normalize_repo_path(&inp.file, &inp.cwd)
+                        } else {
+                            inp.command.split_whitespace().collect::<Vec<_>>().join(" ")
+                        };
                         s.open_failures.push(OpenFailure {
                             sig: f.sig.clone(),
                             node: node.clone(),
                             extra_nodes,
                             tool: f.tool.clone(),
                             words: f.words.clone(),
+                            target: fail_target,
                             agent: inp.agent.clone(),
                             edited: prior_edited,
                         });
@@ -590,9 +604,28 @@ pub(super) async fn on_event(
                 if words.is_empty() {
                     Vec::new()
                 } else {
+                    let pass_target = if edits {
+                        super::enforce::normalize_repo_path(&inp.file, &inp.cwd)
+                    } else {
+                        inp.command.split_whitespace().collect::<Vec<_>>().join(" ")
+                    };
                     let (closed, kept): (Vec<_>, Vec<_>) =
                         s.open_failures.drain(..).partition(|o| {
-                            o.tool == inp.tool && o.agent == inp.agent && o.words == words
+                            if o.tool != inp.tool || o.agent != inp.agent || o.words != words {
+                                return false;
+                            }
+                            if o.target.is_empty() || pass_target.is_empty() {
+                                return true;
+                            }
+                            if edits {
+                                o.target == pass_target
+                            } else {
+                                o.target == pass_target
+                                    || super::enforce::command_clears_unpaired(
+                                        &o.target,
+                                        &pass_target,
+                                    )
+                            }
                         });
                     s.open_failures = kept;
                     closed
