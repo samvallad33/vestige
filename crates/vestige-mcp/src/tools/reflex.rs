@@ -31,6 +31,7 @@ mod enforce;
 pub mod lease;
 pub mod pairing;
 pub mod shell_ast;
+mod spiral;
 mod stale;
 mod witness;
 

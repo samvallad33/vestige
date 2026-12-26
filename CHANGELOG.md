@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [7.2.4] - 2026-12-25
 
 ### Fail-Closed Hardening, Zero Passive Warnings & Complete Nervous System Wiring
+- **Edits no longer hide a spiral (`tools/reflex/spiral.rs`):** Anti-Spiral counts the failure itself. When the same failure comes back a third time, the failing command is blocked until `causal_walk` or `recall` runs, whatever was edited in between. A different failure starts the count again, so progress is never blocked. Every edit had cleared the count since December 17.
 - **Only the owner makes rules (`tools/remember_unified.rs`, `vestige approve-rule`):** A `RULE:` line or `forbid:` tag saved by an agent is a proposal. It is not enforced and is not shown to other agents as a rule until the owner runs `vestige approve-rule <id>` in a real terminal. Rejected fixes inside a lesson still block at once.
 - **No rebuild on every call (`tools/reflex/enforce.rs`):** The offline copies of lessons and rules are written when the store changed, a copy was altered, or a minute has passed. They were rewritten from the whole store on every hook call.
 - **One changed line (`tools/reflex/enforce.rs`):** An edit is also checked as the file would be after it, so a rejected fix cannot be completed one line at a time.

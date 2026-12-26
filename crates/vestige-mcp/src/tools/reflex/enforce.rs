@@ -120,19 +120,11 @@ pub(super) struct TurnLedger {
     #[serde(default)]
     pub consecutive_same_fail: u32,
     #[serde(default)]
-    pub spiral_fail_key: String,
-    #[serde(default)]
-    pub spiral_fail_count: u32,
+    pub repeated_failure: super::spiral::RepeatedFailure,
     #[serde(default)]
     pub spiral_stage: u8,
     #[serde(default)]
     pub spiral_sig: String,
-    #[serde(default)]
-    pub spiral_investigated: bool,
-    #[serde(default)]
-    pub spiral_escalated: bool,
-    #[serde(default)]
-    pub spiral_requires_web: bool,
     #[serde(default)]
     pub fenced_files: Vec<String>,
     #[serde(default)]
@@ -199,36 +191,32 @@ impl TurnLedger {
     fn reset_spiral_state(&mut self) {
         self.last_fail_key.clear();
         self.consecutive_same_fail = 0;
-        self.spiral_fail_key.clear();
-        self.spiral_fail_count = 0;
+        self.repeated_failure = super::spiral::RepeatedFailure::default();
         self.spiral_stage = 0;
         self.spiral_sig.clear();
-        self.spiral_investigated = false;
-        self.spiral_escalated = false;
-        self.spiral_requires_web = false;
     }
 
-    fn bump_failure_counters(&mut self, fail_key: &str, reset_on_new_key: bool) {
+    /// Counts a failure for Anti-Spiral. Returns what to tell the agent once it is going in circles.
+    fn count_repeated_failure(&mut self, fail_key: &str, inp: &Input) -> Option<String> {
+        let output = format!("{}\n{}\n{}", inp.error, inp.stderr, inp.stdout);
+        let count = self.repeated_failure.record(fail_key, &output);
+        if !self.repeated_failure.is_locked() {
+            return None;
+        }
+        self.spiral_stage = 1;
+        self.spiral_sig = fail_key.to_string();
+        Some(format!(
+            "Vestige Anti-Spiral [Stage 1]: `{fail_key}` has now ended in the same failure {count} times. The edits in between did not change it. Call `causal_walk` or `recall` before running it again."
+        ))
+    }
+
+    fn bump_failure_counters(&mut self, fail_key: &str) {
         if self.last_fail_key == fail_key {
             self.consecutive_same_fail = self.consecutive_same_fail.saturating_add(1);
         } else {
             self.last_fail_key.clear();
             self.last_fail_key.push_str(fail_key);
             self.consecutive_same_fail = 1;
-        }
-        if self.spiral_fail_key == fail_key {
-            self.spiral_fail_count = self.spiral_fail_count.saturating_add(1);
-        } else {
-            self.spiral_fail_key.clear();
-            self.spiral_fail_key.push_str(fail_key);
-            self.spiral_fail_count = 1;
-            if reset_on_new_key {
-                self.spiral_escalated = false;
-                self.spiral_investigated = false;
-                self.spiral_stage = 0;
-                self.spiral_sig.clear();
-                self.spiral_requires_web = false;
-            }
         }
     }
 
@@ -239,13 +227,11 @@ impl TurnLedger {
             || !self.edited.is_empty()
             || !self.saved.is_empty()
             || self.spiral_stage > 0
-            || self.spiral_fail_count > 0
+            || !self.repeated_failure.is_empty()
             || self.consecutive_same_fail > 0
             || !self.last_fail_key.is_empty()
             || !self.fenced_files.is_empty()
             || !self.completed_tools.is_empty()
-            || self.spiral_investigated
-            || self.spiral_escalated
             || self.stop_failure.is_some()
             || !self.rejected_disk_debts.is_empty()
             || !self.subagent_stopped_with_debt.is_empty()
@@ -653,7 +639,13 @@ fn observe_post_tool_use(
         let s = g.session(&inp.session);
         s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
         if is_edit_tool(&inp.tool) {
-            s.ledger.reset_spiral_state();
+            // The lease counts retries without an edit. Anti-Spiral keeps counting across edits.
+            s.ledger.last_fail_key.clear();
+            s.ledger.consecutive_same_fail = 0;
+        }
+        if hides_failed_tests(inp) {
+            let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
+            lines.extend(s.ledger.count_repeated_failure(&fail_key, inp));
         }
         let mcp_has_error = response_has_mcp_error(&inp.tool_response);
         if !mcp_has_error
@@ -668,7 +660,9 @@ fn observe_post_tool_use(
             record_fenced_files(storage.as_ref(), &mut s.ledger.fenced_files, inp, cwd_path);
         }
         if is_recall_or_walk(inp) && !mcp_has_error {
-            s.ledger.spiral_investigated = true;
+            s.ledger.repeated_failure.investigated();
+            s.ledger.spiral_stage = 0;
+            s.ledger.spiral_sig.clear();
         }
     }
     if pairing::is_shell(&inp.tool) {
@@ -803,17 +797,8 @@ fn observe_post_tool_failure(
         )
         .unwrap_or(1);
         if spiral_eligible {
-            s.ledger.bump_failure_counters(&fail_key, true);
-            if s.ledger.consecutive_same_fail >= 3 && !s.ledger.spiral_investigated {
-                s.ledger.spiral_stage = 1;
-                s.ledger.spiral_sig.clone_from(&fail_key);
-                Some(format!(
-                    "Vestige Anti-Spiral [Stage 1]: `{fail_key}` failed {} consecutive times without intervening edits. Call `causal_walk` or `recall` before retrying.",
-                    s.ledger.consecutive_same_fail
-                ))
-            } else {
-                None
-            }
+            s.ledger.bump_failure_counters(&fail_key);
+            s.ledger.count_repeated_failure(&fail_key, inp)
         } else {
             None
         }
@@ -1410,7 +1395,8 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
         && no_error_exit
         && inp.exit_code.is_none()
         && resp_exit.is_none();
-    let shell_exit_zero = !mcp_has_error
+    let shell_exit_zero = !hides_failed_tests(inp)
+        && !mcp_has_error
         && !is_bg
         && !inp.interrupt
         && no_error_exit
@@ -1435,7 +1421,7 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
             .collect();
         s.open_failures
             .retain(|o| !matches_target_agent(&o.agent) || still_open_sigs.contains(&o.sig));
-        if is_test_execution_command(&inp.command) {
+        if is_test_execution_command(&inp.command) && still_open_sigs.is_empty() {
             s.ledger.reset_spiral_state();
         }
     }
@@ -1471,8 +1457,8 @@ fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
     let cur_fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
     let matches_locked_key = !mcp_has_error
         && no_error_exit
-        && !s.ledger.spiral_fail_key.is_empty()
-        && cur_fail_key == s.ledger.spiral_fail_key;
+        && !hides_failed_tests(inp)
+        && s.ledger.repeated_failure.has_command(&cur_fail_key);
     if matches_locked_key {
         s.ledger.reset_spiral_state();
     }
@@ -2962,6 +2948,16 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             d.permission_reason = Some(notes.join(" "));
         }
     }
+}
+
+/// A test run that failed although its shell reported success.
+fn hides_failed_tests(inp: &Input) -> bool {
+    pairing::is_shell(&inp.tool)
+        && is_test_execution_command(&inp.command)
+        && super::spiral::hides_failed_tests(
+            &inp.command,
+            &format!("{}\n{}", inp.stdout, inp.stderr),
+        )
 }
 
 fn spiral_counts_failure(inp: &Input) -> bool {
@@ -5965,22 +5961,9 @@ fn anti_spiral_pre_tool_check(g: &Global, inp: &Input, current_fail_key: &str) -
         // Read, Grep, Glob, and file Edit tools are NEVER blocked by Anti-Spiral (`FP-47`).
         return None;
     }
-    if s.ledger.consecutive_same_fail < 3 || s.ledger.spiral_investigated {
-        return None;
-    }
-    if !current_fail_key.is_empty() && s.ledger.last_fail_key != current_fail_key {
-        return None;
-    }
-    let sig = if !s.ledger.spiral_sig.is_empty() {
-        s.ledger.spiral_sig.as_str()
-    } else if !s.ledger.last_fail_key.is_empty() {
-        s.ledger.last_fail_key.as_str()
-    } else {
-        "repeated command failure"
-    };
+    let count = s.ledger.repeated_failure.blocks(current_fail_key)?;
     Some(format!(
-        "Vestige Anti-Spiral [Stage 1]: `{sig}` failed {} consecutive times without intervening file edits. Call `causal_walk` or `recall` before retrying the same command.",
-        s.ledger.consecutive_same_fail
+        "Vestige Anti-Spiral [Stage 1]: `{current_fail_key}` ended in the same failure {count} times, and the edits in between did not change it. Call `causal_walk` or `recall` to look at the recorded cause before running it again."
     ))
 }
 
