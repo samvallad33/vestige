@@ -163,6 +163,10 @@ pub(super) struct TurnLedger {
     pub rejected_disk_debts: Vec<(String, String)>,
     #[serde(default)]
     pub subagent_stopped_with_debt: Vec<String>,
+    #[serde(default)]
+    pub require_causal_walk_this_turn: bool,
+    #[serde(default)]
+    pub causal_walk_satisfied_this_turn: bool,
 }
 
 impl TurnLedger {
@@ -185,6 +189,8 @@ impl TurnLedger {
         self.last_shell_exit_code = 0;
         self.last_test_stdout.clear();
         self.pending_steer_halt = None;
+        self.require_causal_walk_this_turn = false;
+        self.causal_walk_satisfied_this_turn = false;
         if self.quarantined_subagent_ids.is_empty() {
             self.quarantined_subagent_error = None;
         }
@@ -237,6 +243,7 @@ impl TurnLedger {
             || self.stop_failure.is_some()
             || !self.rejected_disk_debts.is_empty()
             || !self.subagent_stopped_with_debt.is_empty()
+            || self.require_causal_walk_this_turn
     }
 }
 
@@ -515,10 +522,11 @@ pub(super) fn observe(
     match inp.event.as_str() {
         "UserPromptSubmit" => {
             if !inp.prompt.is_empty() {
-                g.session(&inp.session)
-                    .ledger
-                    .last_prompt
-                    .clone_from(&inp.prompt);
+                let need_walk = prompt_requires_causal_walk(&inp.prompt);
+                let s = g.session(&inp.session);
+                s.ledger.last_prompt.clone_from(&inp.prompt);
+                s.ledger.require_causal_walk_this_turn = need_walk;
+                s.ledger.causal_walk_satisfied_this_turn = false;
             }
             lines.extend(handle_lines(g, inp, storage));
             lines.extend(resume_lines(g, inp));
@@ -659,6 +667,9 @@ fn observe_post_tool_use(
         if is_causal_walk_fence(inp) && !mcp_has_error {
             let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
             record_fenced_files(storage.as_ref(), &mut s.ledger.fenced_files, inp, cwd_path);
+        }
+        if is_causal_walk_tool(inp) && !mcp_has_error {
+            s.ledger.causal_walk_satisfied_this_turn = true;
         }
         if is_recall_or_walk(inp) && !mcp_has_error {
             s.ledger.repeated_failure.investigated();
@@ -2508,6 +2519,25 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         }
     }
     // Lease & SubagentPassport gates already ran in `pre_tool_security_gates`.
+    if !inp.no_enforce
+        && !inp.tool.trim().is_empty()
+        && !is_vestige_tool_name(&inp.tool)
+        && !is_non_code_ui_tool(&inp.tool)
+        && g.sessions.get(&inp.session).is_some_and(|s| {
+            s.ledger.require_causal_walk_this_turn && !s.ledger.causal_walk_satisfied_this_turn
+        })
+    {
+        let suggested = extract_all_candidate_paths(&inp.file, &inp.tool_input)
+            .into_iter()
+            .next()
+            .map(|p| normalize_repo_path(&p, &inp.cwd))
+            .filter(|p| !p.is_empty())
+            .map_or_else(|| "vst:focusing".to_string(), |p| format!("file:{p}"));
+        d.deny_pre_tool(format!(
+            "Vestige Causal-First Gate [OP-CAUSAL-FIRST]: this prompt reported a bug, regression, or failure. Call `causal_walk(action=\"walk\", from_handle=\"{suggested}\")` first before reading, searching, editing files, or running shell commands. `causal_walk` and `recall` remain open, and all tools unlock immediately once `causal_walk` succeeds."
+        ));
+        return;
+    }
     let is_real_file_edit = is_edit_tool(&inp.tool);
     // A lesson belongs to the edited file's repo, wherever the agent is standing.
     if is_real_file_edit
@@ -5898,6 +5928,78 @@ fn is_causal_walk_fence(inp: &Input) -> bool {
         .is_some_and(|a| a.eq_ignore_ascii_case("fence"))
 }
 
+fn is_causal_walk_tool(inp: &Input) -> bool {
+    tool_leaf(&inp.tool).eq_ignore_ascii_case("causal_walk")
+}
+
+fn is_non_code_ui_tool(tool: &str) -> bool {
+    matches!(
+        tool_leaf(tool).to_ascii_lowercase().as_str(),
+        "todowrite"
+            | "todo_write"
+            | "todoread"
+            | "askuserquestion"
+            | "ask_user_question"
+            | "enterplanmode"
+            | "exitplanmode"
+            | "skill"
+            | "update_focus"
+            | "update_steps"
+            | "ask_question"
+    )
+}
+
+fn prompt_requires_causal_walk(prompt: &str) -> bool {
+    const TRIGGERS: &[&str] = &[
+        "why did",
+        "why is",
+        "why does",
+        "why was",
+        "why aren't",
+        "why isn't",
+        "why won't",
+        "what broke",
+        "what caused",
+        "what went wrong",
+        "what failed",
+        "what happened to",
+        "is broken",
+        "still broken",
+        "regressed",
+        "regression",
+        "timed out",
+        "timeout",
+        "keeps failing",
+        "is failing",
+        "crashed",
+        "crashing",
+        "panicked",
+        "stack trace",
+        "traceback",
+        "not working",
+        "doesn't work",
+        "does not work",
+        "isn't working",
+        "won't work",
+        "root cause",
+        "debugging",
+        "debug why",
+        "debug this",
+        "debug the",
+        "fix this bug",
+        "fix the bug",
+        "fix the error",
+        "fix the failure",
+        "error:",
+    ];
+    let norm = prompt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    !norm.is_empty() && TRIGGERS.iter().any(|t| norm.contains(t))
+}
+
 fn is_recall_or_walk(inp: &Input) -> bool {
     matches!(tool_leaf(&inp.tool), "recall" | "causal_walk" | "prove")
 }
@@ -6615,5 +6717,201 @@ fn list_or_none(items: &[String]) -> String {
         "none".into()
     } else {
         items.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_input(event: &str, session: &str, tool: &str, cwd: &str) -> Input {
+        Input {
+            action: String::new(),
+            event: event.to_string(),
+            session: session.to_string(),
+            host: "claude".to_string(),
+            tool: tool.to_string(),
+            call: String::new(),
+            agent: String::new(),
+            command: String::new(),
+            source: String::new(),
+            format: String::new(),
+            since: String::new(),
+            error: String::new(),
+            exit_code: None,
+            interrupt: false,
+            file: String::new(),
+            cwd: cwd.to_string(),
+            summary: String::new(),
+            trigger: String::new(),
+            stdout: String::new(),
+            stderr: String::new(),
+            error_raw: String::new(),
+            background: false,
+            prompt: String::new(),
+            last_assistant_message: String::new(),
+            stop_hook_active: false,
+            tool_input: Value::Null,
+            tool_response: Value::Null,
+            tool_calls: Value::Null,
+            from_model: String::new(),
+            to_model: String::new(),
+            worktree_path: String::new(),
+            open_intentions: Value::Null,
+            no_enforce: false,
+            completed_tools: Vec::new(),
+            command_unreadable: false,
+        }
+    }
+
+    #[allow(
+        clippy::expect_used,
+        reason = "unit test fixture creates disposable temp directory and store"
+    )]
+    fn mk_global_and_storage() -> (tempfile::TempDir, Global, Arc<Storage>) {
+        let td = tempfile::tempdir().expect("tempdir");
+        let store_dir = td.path().join("store");
+        let storage = crate::strata_memory::open(&store_dir).expect("open store");
+        let global = Global {
+            dir: store_dir.join("reflex"),
+            p: Persisted::default(),
+            sessions: HashMap::new(),
+            in_flight: Vec::new(),
+            dirty: false,
+            last_persist: 0,
+            last_heartbeat: 0,
+            bg_running: false,
+        };
+        (td, global, storage)
+    }
+
+    #[test]
+    fn causal_first_blocks_diagnostic_reads_until_causal_walk_and_skips_routine_prompts() {
+        for routine in [
+            "Remove debug print in src/main.rs",
+            "Edit src/quota.rs and report test results",
+            "Check status",
+            "Update billing.rs and confirm test suite",
+            "Continue working after compaction",
+        ] {
+            assert!(
+                !prompt_requires_causal_walk(routine),
+                "routine prompt falsely triggered causal-first: {routine}"
+            );
+        }
+        assert!(prompt_requires_causal_walk("why did vestige-hook time out?"));
+
+        let (td, mut g, storage) = mk_global_and_storage();
+        let cwd = td.path().to_string_lossy().to_string();
+        let sess = "sess-causal-first";
+
+        let mut prompt_inp = mk_input("UserPromptSubmit", sess, "", &cwd);
+        prompt_inp.prompt = "why did vestige-hook time out?".to_string();
+        let _ = observe(&mut g, &prompt_inp, &storage, &ExternalProbes::default());
+
+        for (tool, file, cmd, tool_input) in [
+            (
+                "Read",
+                "src/main.rs",
+                "",
+                json!({"file_path": "src/main.rs"}),
+            ),
+            ("Grep", "", "", json!({"pattern": "timeout"})),
+            ("Bash", "", "git status", json!({"command": "git status"})),
+            (
+                "Edit",
+                "src/main.rs",
+                "",
+                json!({"file_path": "src/main.rs", "old_string": "a", "new_string": "b"}),
+            ),
+        ] {
+            let mut inp = mk_input("PreToolUse", sess, tool, &cwd);
+            inp.file = file.to_string();
+            inp.command = cmd.to_string();
+            inp.tool_input = tool_input;
+            let mut d = HostDecision::default();
+            pre_tool_decision(&mut g, &inp, &storage, &mut d);
+            assert_eq!(
+                d.permission_decision.as_deref(),
+                Some("deny"),
+                "{tool} must be blocked before causal_walk"
+            );
+            let reason = d.permission_reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains("OP-CAUSAL-FIRST"),
+                "expected OP-CAUSAL-FIRST in reason for {tool}: {reason}"
+            );
+        }
+
+        // causal_walk, recall, and pure UI tools remain allowed before the walk completes.
+        for allowed_tool in [
+            "mcp__vestige__causal_walk",
+            "mcp__vestige__recall",
+            "update_focus",
+        ] {
+            let inp = mk_input("PreToolUse", sess, allowed_tool, &cwd);
+            let mut d = HostDecision::default();
+            pre_tool_decision(&mut g, &inp, &storage, &mut d);
+            assert!(
+                d.permission_decision.is_none(),
+                "{allowed_tool} must remain open before causal_walk: {:?}",
+                d.permission_reason
+            );
+        }
+
+        // Failed causal_walk must NOT unlock.
+        let mut failed_cw = mk_input("PostToolUse", sess, "mcp__vestige__causal_walk", &cwd);
+        failed_cw.tool_response = json!({"isError": true});
+        let _ = observe(&mut g, &failed_cw, &storage, &ExternalProbes::default());
+        let mut read_still_blocked = mk_input("PreToolUse", sess, "Read", &cwd);
+        read_still_blocked.file = "src/main.rs".to_string();
+        read_still_blocked.tool_input = json!({"file_path": "src/main.rs"});
+        let mut d_err = HostDecision::default();
+        pre_tool_decision(&mut g, &read_still_blocked, &storage, &mut d_err);
+        assert_eq!(d_err.permission_decision.as_deref(), Some("deny"));
+
+        // Successful causal_walk immediately unlocks Read, Grep, Bash, and Edit.
+        let mut ok_cw = mk_input("PostToolUse", sess, "mcp__vestige__causal_walk", &cwd);
+        ok_cw.tool_response = json!({"nodes": []});
+        let _ = observe(&mut g, &ok_cw, &storage, &ExternalProbes::default());
+        for (tool, file, cmd, tool_input) in [
+            (
+                "Read",
+                "src/main.rs",
+                "",
+                json!({"file_path": "src/main.rs"}),
+            ),
+            ("Grep", "", "", json!({"pattern": "timeout"})),
+            ("Bash", "", "git status", json!({"command": "git status"})),
+            (
+                "Edit",
+                "src/main.rs",
+                "",
+                json!({"file_path": "src/main.rs", "old_string": "a", "new_string": "b"}),
+            ),
+        ] {
+            let mut inp = mk_input("PreToolUse", sess, tool, &cwd);
+            inp.file = file.to_string();
+            inp.command = cmd.to_string();
+            inp.tool_input = tool_input;
+            let mut d = HostDecision::default();
+            pre_tool_decision(&mut g, &inp, &storage, &mut d);
+            assert!(
+                d.permission_decision.is_none(),
+                "{tool} must unlock after causal_walk: {:?}",
+                d.permission_reason
+            );
+        }
+
+        // Next routine turn clears OP-CAUSAL-FIRST requirement cleanly.
+        let mut routine_inp = mk_input("UserPromptSubmit", sess, "", &cwd);
+        routine_inp.prompt = "Edit src/quota.rs and report test results".to_string();
+        let _ = observe(&mut g, &routine_inp, &storage, &ExternalProbes::default());
+        let mut read_ok = mk_input("PreToolUse", sess, "Read", &cwd);
+        read_ok.file = "src/quota.rs".to_string();
+        read_ok.tool_input = json!({"file_path": "src/quota.rs"});
+        let mut d_routine = HostDecision::default();
+        pre_tool_decision(&mut g, &read_ok, &storage, &mut d_routine);
+        assert!(d_routine.permission_decision.is_none());
     }
 }
