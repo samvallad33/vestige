@@ -47,7 +47,7 @@ pub fn schema() -> Value {
         "type": "object",
         "properties": {
             "action": {"type":"string", "enum":["save"], "default":"save"},
-            "content": { "type": "string", "description": "Text of the memory or research finding to save. For enforceable rules, set node_type=\"rule\" and write lines using: RULE: forbid-command <cmd>, RULE: forbid-path <path>, RULE: forbid <phrase>, RULE: forbid-tool <tool>, or RULE: require-tool A before B. Put rejected values in backticks inside decision_why.rejected_alternatives so Vestige enforces them." },
+            "content": { "type": "string", "description": "Text of the memory or research finding to save. Only the owner makes rules: a RULE: line you save is a proposal and is not enforced until the owner approves it. Put rejected values in backticks inside decision_why.rejected_alternatives so Vestige enforces them." },
             "source": { "type": "string", "description": "Origin witness: URL, doc/tool source, or directive handle." },
             "source_url": { "type": "string", "description": "Canonical URL or URI of the external research source." },
             "evidence": { "type": "string", "description": "Mandatory for research saves without decision_why: concrete observation, measurement, or quote." },
@@ -74,7 +74,7 @@ pub fn schema() -> Value {
                 },
                 "description": "Batch save of up to 20 memories (each validated individually)."
             },
-            "node_type": { "type": "string", "default": "note", "description": "Kind of knowledge record (e.g. fact, pattern, decision, note, preference, rule, lesson, correction, event, intention; use 'rule' for RULE: directives)." },
+            "node_type": { "type": "string", "default": "note", "description": "Kind of knowledge record (e.g. fact, pattern, decision, note, preference, rule, lesson, correction, event, intention)." },
             "tags": { "type": "array", "items": { "type": "string" }, "description": "Exact tag handles for retrieval (e.g. ['pinned', 'auth'])." },
             "repo_path": { "type": "string", "description": "Git repository path to anchor codebase memory." },
             "files": { "type": "array", "items": { "type": "string" }, "description": "Source file anchors (e.g. ['src/auth.rs#verify_token'])." },
@@ -148,6 +148,55 @@ where
             }
         }
     }
+}
+
+/// Tags every rule in an agent's save as a proposal: `RULE:` lines, `forbid:` tags and `rule`
+/// records, at the top level and in batch items. The owner approves one with
+/// `vestige approve-rule <id>`. Returns whether it tagged anything.
+fn mark_agent_rules_as_proposals(payload: &mut Map<String, Value>) -> bool {
+    fn text<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+        obj.get(key).and_then(Value::as_str)
+    }
+    fn node_type(obj: &Map<String, Value>) -> Option<&str> {
+        text(obj, "node_type").or_else(|| text(obj, "nodeType"))
+    }
+    fn proposes_rule(content: &str, node_type: &str, tags: &[String]) -> bool {
+        node_type.trim().eq_ignore_ascii_case("rule")
+            || content_contains_rule_directive(content)
+            || !vestige_hook::rules::compile_memory_to_rules(
+                "proposal", content, node_type, tags, "user", 0,
+            )
+            .is_empty()
+    }
+    let top_tags = extract_string_tags(Some(&Value::Object(payload.clone())));
+    let top_type = node_type(payload).unwrap_or("note").to_string();
+    let mut tagged = false;
+    if proposes_rule(text(payload, "content").unwrap_or(""), &top_type, &top_tags) {
+        ensure_json_tags(payload, [vestige_hook::rules::PROPOSAL_TAG]);
+        tagged = true;
+    }
+    for item in payload
+        .get_mut("items")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let mut tags = top_tags.clone();
+        for tag in extract_string_tags(Some(item)) {
+            push_unique(&mut tags, tag);
+        }
+        if let Some(obj) = item.as_object_mut()
+            && proposes_rule(
+                text(obj, "content").unwrap_or(""),
+                node_type(obj).unwrap_or(&top_type),
+                &tags,
+            )
+        {
+            ensure_json_tags(obj, [vestige_hook::rules::PROPOSAL_TAG]);
+            tagged = true;
+        }
+    }
+    tagged
 }
 
 fn ensure_json_link(
@@ -710,6 +759,10 @@ pub async fn execute_with_authority(
     {
         ensure_json_tags(obj, ["quarantined"]);
     }
+    let has_rule_proposal = !is_control_plane
+        && ingest_payload
+            .as_object_mut()
+            .is_some_and(mark_agent_rules_as_proposals);
 
     let explicit_files_for_intake = parsed.files.clone().unwrap_or_default();
     let mut explicit_files = explicit_files_for_intake.clone();
@@ -867,6 +920,7 @@ pub async fn execute_with_authority(
     let mut compiled_rule_ids: Vec<String> = Vec::new();
     let mut enforced_rule_entries: Vec<Value> = Vec::new();
     let mut context_only_lines: Vec<String> = Vec::new();
+    let mut proposal_ids: Vec<String> = Vec::new();
     let mut intake_reports = Vec::new();
     let mut all_conflict_holds: Vec<String> = Vec::new();
     let mut auto_superseded_links = Vec::new();
@@ -931,15 +985,19 @@ pub async fn execute_with_authority(
                         "where": format!("{:?}", rule.surface),
                     }));
                 }
-                collect_context_only_lines(
-                    &node.id,
-                    &node.content,
-                    &node.node_type,
-                    &node.tags,
-                    scope,
-                    now_ms,
-                    &mut context_only_lines,
-                );
+                if vestige_hook::rules::is_unapproved_proposal(&node.tags) {
+                    push_unique(&mut proposal_ids, node.id.clone());
+                } else {
+                    collect_context_only_lines(
+                        &node.id,
+                        &node.content,
+                        &node.node_type,
+                        &node.tags,
+                        scope,
+                        now_ms,
+                        &mut context_only_lines,
+                    );
+                }
             }
             let report = crate::cognitive_kernel::compile_ingest_write(
                 storage.as_ref(),
@@ -1164,6 +1222,18 @@ pub async fn execute_with_authority(
             if !context_only_lines.is_empty() {
                 obj.insert("context_only".to_string(), json!(context_only_lines));
             }
+        }
+        if has_rule_proposal && !proposal_ids.is_empty() {
+            obj.insert(
+                "rule_proposals".to_string(),
+                json!({
+                    "status": "saved, not enforced: only the owner can approve a rule",
+                    "owner_runs": proposal_ids
+                        .iter()
+                        .map(|id| format!("vestige approve-rule {id}"))
+                        .collect::<Vec<_>>(),
+                }),
+            );
         }
         if !standing_policies.is_empty() {
             obj.insert("standing_policies".to_string(), json!(standing_policies));

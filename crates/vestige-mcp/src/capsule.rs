@@ -224,6 +224,9 @@ fn render(
         if record.valid_from_ms > clock || clock >= record.valid_until_ms {
             continue;
         }
+        if vestige_hook::rules::is_unapproved_proposal(&record.tags) {
+            continue;
+        }
         if record.tags.iter().any(|t| {
             t.eq_ignore_ascii_case("quarantined")
                 || t == crate::commit_receipt::RECEIPT_TAG

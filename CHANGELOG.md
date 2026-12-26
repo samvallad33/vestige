@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [7.2.4] - 2026-12-25
 
 ### Fail-Closed Hardening, Zero Passive Warnings & Complete Nervous System Wiring
+- **Only the owner makes rules (`tools/remember_unified.rs`, `vestige approve-rule`):** A `RULE:` line or `forbid:` tag saved by an agent is a proposal. It is not enforced and is not shown to other agents as a rule until the owner runs `vestige approve-rule <id>` in a real terminal. Rejected fixes inside a lesson still block at once.
 - **No rebuild on every call (`tools/reflex/enforce.rs`):** The offline copies of lessons and rules are written when the store changed, a copy was altered, or a minute has passed. They were rewritten from the whole store on every hook call.
 - **One changed line (`tools/reflex/enforce.rs`):** An edit is also checked as the file would be after it, so a rejected fix cannot be completed one line at a time.
 - **Slow start (`crates/vestige-hook`):** A hook that has to start the server now waits up to 10.5 seconds for its first answer, and a blocking check waits 8, both inside the hook's own 12-second limit. It waited 2.5, so on a large store the first ordinary call was refused. A server that never answers still blocks the call.

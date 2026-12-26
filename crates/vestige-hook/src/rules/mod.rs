@@ -35,6 +35,16 @@ pub use store::{
     try_load_last_good_snapshot, try_load_merged_snapshot, try_load_snapshot, upsert_memory_rules,
 };
 
+/// Marks a rule an agent wrote. It is saved, but it is not a rule until the owner approves it.
+pub const PROPOSAL_TAG: &str = "law-proposal";
+
+/// True for a proposed rule the owner has not approved.
+pub fn is_unapproved_proposal(tags: &[String]) -> bool {
+    tags.iter()
+        .any(|t| t.trim().eq_ignore_ascii_case(PROPOSAL_TAG))
+        && !tags.iter().any(|t| is_authority_tag(t))
+}
+
 pub fn is_authority_tag(tag: &str) -> bool {
     matches!(
         tag.trim().to_ascii_lowercase().as_str(),

@@ -4184,6 +4184,12 @@ fn check_vestige_cli_tamper(segs: &[ParsedSeg]) -> Option<String> {
                     .into(),
             );
         }
+        if sub == "approve-rule" {
+            return Some(
+                "Agent invocation of `vestige approve-rule` is blocked (OP-005): only the owner can turn a proposed rule into an enforced one, in an interactive terminal."
+                    .into(),
+            );
+        }
         if sub == "waive" {
             return Some(
                 "Agent invocation of `vestige waive` is blocked (OP-005): waiving active Vestige debts requires the human owner in an interactive terminal."

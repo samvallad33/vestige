@@ -919,6 +919,12 @@ enum Commands {
         #[arg(long, default_value = "owner terminal waiver")]
         reason: String,
     },
+    /// Enforce a rule an agent proposed (owner terminal only)
+    #[command(name = "approve-rule")]
+    ApproveRule {
+        /// Memory ID of the proposed rule
+        id: String,
+    },
     /// Replicate per-writer chains between this store and a paired device
     Mesh {
         #[command(subcommand)]
@@ -1035,14 +1041,12 @@ enum LeaseCommands {
     Status,
 }
 
-fn run_waive(id: &str, reason: &str) -> anyhow::Result<()> {
-    use std::io::{BufRead, IsTerminal};
+fn require_owner_terminal(command: &str) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
 
-    let clean_id = id.trim();
-    anyhow::ensure!(!clean_id.is_empty(), "waiver id cannot be empty");
     anyhow::ensure!(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-        "vestige waive requires an interactive owner terminal (refused non-TTY invocation)."
+        "vestige {command} requires an interactive owner terminal (refused non-TTY invocation)."
     );
     for agent_env in [
         "CLAUDECODE",
@@ -1055,9 +1059,96 @@ fn run_waive(id: &str, reason: &str) -> anyhow::Result<()> {
     ] {
         anyhow::ensure!(
             env::var_os(agent_env).is_none_or(|v| v.is_empty()),
-            "vestige waive is owner-only and cannot run inside an agent environment ({agent_env})."
+            "vestige {command} is owner-only and cannot run inside an agent environment ({agent_env})."
         );
     }
+    Ok(())
+}
+
+/// Saves the text of a proposed rule again with the owner's authority, linked to the proposal.
+fn run_approve_rule(id: &str) -> anyhow::Result<()> {
+    use std::io::BufRead;
+
+    let clean_id = id.trim();
+    anyhow::ensure!(!clean_id.is_empty(), "rule id cannot be empty");
+    require_owner_terminal("approve-rule")?;
+    // The store must be closed again before the approved rule is saved.
+    let proposal = {
+        let storage = open_storage_readonly()?;
+        storage
+            .get_node(clean_id)?
+            .ok_or_else(|| anyhow::anyhow!("no memory has the id `{clean_id}`"))?
+    };
+    anyhow::ensure!(
+        vestige_hook::rules::is_unapproved_proposal(&proposal.tags),
+        "`{clean_id}` is not a rule waiting for approval."
+    );
+    let expected = format!("APPROVE {clean_id}");
+    println!("An agent proposed this rule:\n\n{}\n", proposal.content);
+    println!("Type exact confirmation `{expected}` to enforce it for every agent:");
+    let _ = std::io::stdout().flush();
+    let mut reply = String::new();
+    std::io::stdin().lock().read_line(&mut reply)?;
+    anyhow::ensure!(
+        reply.trim() == expected,
+        "Confirmation mismatch: expected `{expected}`. Nothing was approved."
+    );
+    let mut tags: Vec<String> = proposal
+        .tags
+        .into_iter()
+        .filter(|t| {
+            !t.trim()
+                .eq_ignore_ascii_case(vestige_hook::rules::PROPOSAL_TAG)
+        })
+        .collect();
+    tags.push("owner-directive".to_string());
+    let args = json!({
+        "content": proposal.content,
+        "node_type": "rule",
+        "tags": tags,
+        "links": [{"kind": "derived_from", "to": clean_id}],
+        "forceCreate": true,
+    });
+    let dir = cli_data_dir()?;
+    let saved = if let Some(lock) = take_cli_lock_arc(&dir)? {
+        let storage = vestige_mcp::strata_memory::open_with_serve_lock(&dir, lock)?;
+        let cognitive = Arc::new(tokio::sync::Mutex::new(
+            vestige_mcp::cognitive::CognitiveEngine::new(),
+        ));
+        tokio::runtime::Runtime::new()?
+            .block_on(
+                vestige_mcp::tools::remember_unified::execute_with_authority(
+                    &storage,
+                    &cognitive,
+                    Some(args),
+                    true,
+                ),
+            )
+            .map_err(|err| anyhow::anyhow!(err))?
+    } else {
+        vestige_mcp::attach::call_owner_ingest_blocking(&dir, args)?
+    };
+    let enforced = saved
+        .get("compiled_rules_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    anyhow::ensure!(
+        enforced > 0,
+        "Saved as an owner rule, but no line in it can be enforced: {saved}"
+    );
+    println!(
+        "Approved. {enforced} rule(s) now enforced from `{}`.",
+        jstr(&saved, "nodeId", "")
+    );
+    Ok(())
+}
+
+fn run_waive(id: &str, reason: &str) -> anyhow::Result<()> {
+    use std::io::BufRead;
+
+    let clean_id = id.trim();
+    anyhow::ensure!(!clean_id.is_empty(), "waiver id cannot be empty");
+    require_owner_terminal("waive")?;
     let expected = format!("WAIVE {clean_id}");
     println!("Type exact confirmation `{expected}` to waive Vestige debt `{clean_id}`:");
     let _ = std::io::stdout().flush();
@@ -1812,6 +1903,7 @@ fn main() -> anyhow::Result<()> {
             print_json(&report)
         }
         Commands::Waive { id, reason } => run_waive(&id, &reason),
+        Commands::ApproveRule { id } => run_approve_rule(&id),
         Commands::BenchProof {
             markdown,
             json,

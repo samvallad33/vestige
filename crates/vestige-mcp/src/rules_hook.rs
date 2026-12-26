@@ -148,8 +148,11 @@ pub fn nodes_from_recall(value: &Value) -> Vec<RuleNode> {
                     arr.iter()
                         .filter_map(Value::as_str)
                         .map(str::to_string)
-                        .collect()
+                        .collect::<Vec<String>>()
                 });
+            if vestige_hook::rules::is_unapproved_proposal(&tags) {
+                return None;
+            }
             Some(RuleNode {
                 id: node.get("id")?.as_str()?.to_string(),
                 node_type: node
@@ -274,6 +277,7 @@ pub fn collect_authoritative_rules(
         if retired.contains(&node.id)
             || node.suppression_count > 0
             || !node.is_currently_valid()
+            || vestige_hook::rules::is_unapproved_proposal(&node.tags)
             || node.tags.iter().any(|t| {
                 t.eq_ignore_ascii_case("quarantined")
                     || t == crate::commit_receipt::RECEIPT_TAG
@@ -367,6 +371,7 @@ pub fn render_context_with_data_dir(
                 .tags
                 .iter()
                 .any(|t| t.eq_ignore_ascii_case("quarantined"))
+                || vestige_hook::rules::is_unapproved_proposal(&node.tags)
             {
                 continue;
             }
