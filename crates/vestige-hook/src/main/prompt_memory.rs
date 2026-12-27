@@ -215,7 +215,15 @@ pub(super) fn default_store_data_dir() -> PathBuf {
     vestige_hook::rules::platform_default_data_dir()
 }
 
-pub(super) fn resolve_extra_rule_dirs(primary: &Path) -> Vec<PathBuf> {
+pub(super) fn resolve_extra_rule_dirs(primary: &Path) -> Result<Vec<PathBuf>, UnreadableRegistry> {
+    resolve_extra_rule_dirs_from(primary, &home_dir())
+}
+
+/// `home` holds the store registry.
+pub(super) fn resolve_extra_rule_dirs_from(
+    primary: &Path,
+    home: &Path,
+) -> Result<Vec<PathBuf>, UnreadableRegistry> {
     let mut dirs = Vec::new();
     if let Ok(raw) = std::env::var("VESTIGE_EXTRA_DATA_DIRS") {
         for part in raw.split(if cfg!(windows) { ';' } else { ':' }) {
@@ -226,12 +234,19 @@ pub(super) fn resolve_extra_rule_dirs(primary: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    for p in vestige_hook::rules::discover_registered_store_dirs(&home_dir()) {
+    let (registered, error) = match vestige_hook::rules::try_discover_registered_store_dirs(home) {
+        Ok(found) => (found, None),
+        Err(broken) => (broken.dirs, Some(broken.error)),
+    };
+    for p in registered {
         if p != primary && !dirs.contains(&p) {
             dirs.push(p);
         }
     }
-    dirs
+    match error {
+        None => Ok(dirs),
+        Some(error) => Err(UnreadableRegistry { dirs, error }),
+    }
 }
 
 pub(super) enum TranscriptReadOutcome {

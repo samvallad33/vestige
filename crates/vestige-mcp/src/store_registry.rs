@@ -13,6 +13,7 @@ pub const STORES_REGISTRY_ENV: &str = "VESTIGE_STORES_REGISTRY";
 pub struct StoreEntry {
     #[serde(alias = "data_dir")]
     pub path: String,
+    #[serde(default)]
     pub name: String,
     #[serde(rename = "repoPath", default, skip_serializing_if = "Option::is_none")]
     pub repo_path: Option<String>,
@@ -113,34 +114,28 @@ pub fn derive_store_name(store_dir: &Path) -> String {
     base
 }
 
-fn parse_registry_bytes(raw: &str) -> StoreRegistryFile {
-    if let Ok(parsed) = serde_json::from_str::<StoreRegistryFile>(raw) {
-        return parsed;
-    }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
-        && let Some(items) = val
-            .as_array()
-            .or_else(|| val.get("stores").and_then(serde_json::Value::as_array))
-    {
-        let mut stores = Vec::new();
-        for item in items {
-            if let Some(p) = item.as_str() {
-                stores.push(StoreEntry {
-                    path: p.to_string(),
-                    name: derive_store_name(Path::new(p)),
-                    repo_path: None,
-                    last_seen: None,
-                });
-            } else if let Ok(entry) = serde_json::from_value::<StoreEntry>(item.clone()) {
-                stores.push(entry);
-            }
-        }
-        return StoreRegistryFile { version: 1, stores };
-    }
-    StoreRegistryFile {
-        version: 1,
-        stores: Vec::new(),
-    }
+/// An error for any registry that cannot be rewritten without losing a store it names.
+fn parse_registry_bytes(raw: &str) -> io::Result<StoreRegistryFile> {
+    let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| invalid(e.to_string()))?;
+    let items = val
+        .as_array()
+        .or_else(|| val.get("stores").and_then(serde_json::Value::as_array))
+        .ok_or_else(|| invalid("no list of stores".to_string()))?;
+    let stores = items
+        .iter()
+        .map(|item| match item.as_str() {
+            Some(p) => Ok(StoreEntry {
+                path: p.to_string(),
+                name: derive_store_name(Path::new(p)),
+                repo_path: None,
+                last_seen: None,
+            }),
+            None => serde_json::from_value::<StoreEntry>(item.clone())
+                .map_err(|e| invalid(e.to_string())),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(StoreRegistryFile { version: 1, stores })
 }
 
 pub fn register_store_at(
@@ -158,14 +153,15 @@ pub fn register_store_at(
     let derived_name = derive_store_name(&norm_dir);
     let now = Utc::now().to_rfc3339();
 
-    let mut reg = fs::read_to_string(registry_path).map_or_else(
-        |_| StoreRegistryFile {
+    // Only a missing registry starts an empty one: rewriting a broken one would drop the other stores.
+    let mut reg = match fs::read_to_string(registry_path) {
+        Ok(raw) => parse_registry_bytes(&raw)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => StoreRegistryFile {
             version: 1,
             stores: Vec::new(),
         },
-        |raw| parse_registry_bytes(&raw),
-    );
-    reg.version = 1;
+        Err(err) => return Err(err),
+    };
 
     if let Some(existing) = reg
         .stores
@@ -218,4 +214,35 @@ pub fn register_store(store_dir: &Path) -> io::Result<bool> {
         return Ok(false);
     };
     register_store_at(store_dir, &reg_path, explicit_env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_registry_is_left_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let registry = dir.path().join("stores.json");
+        for body in ["{not json", "{}", r#"{"stores":[{"name":"no path"}]}"#] {
+            fs::write(&registry, body)?;
+            let result = register_store_at(dir.path(), &registry, true);
+            assert!(result.is_err(), "`{body}` was rewritten");
+            assert_eq!(fs::read_to_string(&registry)?, body);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_listed_without_a_name_survives_a_rewrite() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let registry = dir.path().join("stores.json");
+        fs::write(&registry, r#"{"stores":[{"path":"/other/store"}]}"#)?;
+        register_store_at(dir.path(), &registry, true)?;
+        let stores = parse_registry_bytes(&fs::read_to_string(&registry)?)?.stores;
+        assert_eq!(stores.len(), 2);
+        assert!(stores.iter().any(|s| s.path == "/other/store"));
+        Ok(())
+    }
 }

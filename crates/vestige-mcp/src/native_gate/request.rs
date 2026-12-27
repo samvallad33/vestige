@@ -1,8 +1,55 @@
 use super::{
     GuardDecision, GuardEvalRequest, GuardEvalVerdict, Instant, Path, PathBuf, Utc, Value,
     active_seed_guard_provider, evaluate_deterministic_rules, extract_request_candidate_paths,
-    is_write_tool, query_daemon_tag_nodes_sync,
+    is_read_tool, is_shell_tool, is_strictly_readonly_shell_in_cwd, is_write_tool,
+    query_daemon_tag_nodes_sync,
 };
+use vestige_hook::rules::{UnreadableRegistry, try_discover_registered_store_dirs};
+
+/// The stores the registry under the user's home names.
+pub(crate) fn registered_rule_dirs() -> Result<Vec<PathBuf>, UnreadableRegistry> {
+    directories::BaseDirs::new().map_or_else(
+        || Ok(Vec::new()),
+        |base| try_discover_registered_store_dirs(base.home_dir()),
+    )
+}
+
+fn is_read_only_call(req: &GuardEvalRequest) -> bool {
+    let tool = req.tool_name.to_ascii_lowercase();
+    is_read_tool(&tool)
+        || matches!(
+            tool.as_str(),
+            "recall"
+                | "causal_walk"
+                | "mcp__vestige__recall"
+                | "mcp__vestige__causal_walk"
+                | "mcp__vestige_vestige__recall"
+                | "mcp__vestige_vestige__causal_walk"
+        )
+        || (is_shell_tool(&tool)
+            && req.command.as_deref().is_some_and(|c| {
+                !c.trim().is_empty() && is_strictly_readonly_shell_in_cwd(c, req.cwd.as_deref())
+            }))
+}
+
+/// The extra stores whose rules this call is held to. A registry that cannot be read denies every call
+/// that can change something; a read-only call keeps the stores that did resolve.
+pub(crate) fn extra_rule_dirs_for(
+    req: &GuardEvalRequest,
+    registry: Result<Vec<PathBuf>, UnreadableRegistry>,
+) -> Result<Vec<PathBuf>, Box<GuardEvalVerdict>> {
+    match registry {
+        Ok(dirs) => Ok(dirs),
+        Err(broken) if is_read_only_call(req) => Ok(broken.dirs),
+        Err(broken) => Err(Box::new(GuardEvalVerdict::deny(
+            "vestige-rule-gate",
+            "OP-RULES-CORRUPT",
+            Some("ASI01".to_string()),
+            broken.error.to_string(),
+            0,
+        ))),
+    }
+}
 
 pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
     crate::seed_provider::maybe_install_local_seed_provider();
@@ -152,9 +199,13 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
             .map(PathBuf::from)
             .or_else(vestige_core::data_dir::default_data_dir);
         if let Some(dir) = data_dir {
-            let extra_dirs = directories::BaseDirs::new().map_or_default(|b| {
-                vestige_hook::rules::discover_registered_store_dirs(b.home_dir())
-            });
+            let extra_dirs = match extra_rule_dirs_for(&req, registered_rule_dirs()) {
+                Ok(dirs) => dirs,
+                Err(mut verdict) => {
+                    verdict.latency_us = elapsed_us();
+                    return *verdict;
+                }
+            };
             let compiled = match vestige_hook::rules::try_load_merged_snapshot(&dir, &extra_dirs) {
                 Ok(c) => c,
                 Err(err) => {
@@ -405,4 +456,45 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
         verdict.latency_us = elapsed_us();
     }
     verdict
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn a_corrupt_store_registry_denies_calls_that_can_change_something()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        std::fs::create_dir_all(home.path().join(".vestige"))?;
+        std::fs::write(home.path().join(".vestige/stores.json"), "{not json")?;
+        let call = |tool: &str, command: Option<&str>| GuardEvalRequest {
+            tool_name: tool.to_string(),
+            command: command.map(str::to_string),
+            ..Default::default()
+        };
+        let gate = |req: &GuardEvalRequest| {
+            extra_rule_dirs_for(req, try_discover_registered_store_dirs(home.path()))
+        };
+        for req in [
+            call("Write", None),
+            call("delete_file", None),
+            call("Bash", Some("rm notes.txt")),
+            call("Bash", None),
+        ] {
+            let Err(verdict) = gate(&req) else {
+                return Err(format!("`{}` passed with a corrupt registry", req.tool_name).into());
+            };
+            assert_eq!(verdict.decision, GuardDecision::Deny);
+            assert_eq!(verdict.rule_id.as_deref(), Some("OP-RULES-CORRUPT"));
+        }
+        for req in [
+            call("Read", None),
+            call("recall", None),
+            call("Bash", Some("ls")),
+        ] {
+            assert!(gate(&req).is_ok(), "`{}` was blocked", req.tool_name);
+        }
+        Ok(())
+    }
 }

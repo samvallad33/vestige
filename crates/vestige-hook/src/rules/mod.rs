@@ -10,6 +10,7 @@ pub mod offline;
 mod path_match;
 pub mod payloads;
 pub mod prose;
+mod registry;
 pub mod robdd;
 mod shell_match;
 pub mod store;
@@ -29,11 +30,13 @@ use path_match::is_public_copy_path;
 pub(crate) use path_match::is_public_copy_path_in_cwd;
 pub use payloads::extract_shell_copy_payloads;
 pub use prose::{validate_rule_lines, validate_rule_lines_with_authority};
+pub use registry::{UnreadableRegistry, try_discover_registered_store_dirs};
 pub use store::{
     RULES_SCHEMA_VERSION, RuleStoreError, bootstrap_snapshot, bootstrap_snapshot_preserving_live,
-    discover_registered_store_dirs, load_merged_snapshot, load_snapshot, platform_default_data_dir,
+    has_rules_state, load_merged_snapshot, load_snapshot, platform_default_data_dir,
     preserve_corrupt_snapshot_copy, remove_memory_rules, rules_snapshot_path, save_snapshot_atomic,
-    try_load_last_good_snapshot, try_load_merged_snapshot, try_load_snapshot, upsert_memory_rules,
+    try_load_last_good_snapshot, try_load_merged_snapshot, try_load_merged_snapshot_with,
+    try_load_snapshot, upsert_memory_rules,
 };
 
 pub use tools::{

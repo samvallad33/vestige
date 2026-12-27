@@ -198,7 +198,9 @@ async fn serve() {
         },
     };
 
-    let _ = store_registry::register_store(&strata_dir);
+    if let Err(err) = store_registry::register_store(&strata_dir) {
+        tracing::warn!(error = %err, "could not add this store to the store registry");
+    }
 
     if let Err(err) = vestige_mcp::v3_launch::upgrade_or_refuse(&db_path) {
         if !err.to_string().is_empty() {

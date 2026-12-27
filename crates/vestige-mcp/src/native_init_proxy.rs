@@ -12,8 +12,9 @@ use serde_json::{Map, Value, json};
 use vestige_core::providers::{GuardAuthority, GuardDecision, GuardEvalRequest, GuardEvalVerdict};
 
 use crate::native_gate::{
-    append_receipt_o1, compute_action_digest, evaluate_gate_request, format_stop_stderr,
-    operator_home_dir, today_receipts_path, try_consume_single_use_permit,
+    append_receipt_o1, compute_action_digest, evaluate_gate_request, extra_rule_dirs_for,
+    format_stop_stderr, operator_home_dir, registered_rule_dirs, today_receipts_path,
+    try_consume_single_use_permit,
 };
 use crate::store_registry::register_store;
 

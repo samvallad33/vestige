@@ -1,8 +1,8 @@
 use super::{
     EvalReq, HookMode, Instant, Path, PathBuf, Read, Utc, Value, default_store_data_dir,
     emit_pre_tool_telemetry, eval_with_permit_and_receipt, format_dispatch_deny,
-    format_stop_stderr, fs, gpu_dryruns_dir, json, json_str, parse_eval_req, sha256_hex,
-    strip_mcp_prefix, validate_stdin_json_object,
+    format_stop_stderr, fs, gpu_dryruns_dir, json, json_str, parse_eval_req,
+    resolve_extra_rule_dirs, sha256_hex, strip_mcp_prefix, validate_stdin_json_object,
 };
 
 pub(super) fn format_dispatch_stop_block(
@@ -335,4 +335,37 @@ pub(super) fn run_verify_gpu_cmd(args: &[String]) {
         std::process::exit(1);
     }
     println!("{body}");
+}
+
+pub(super) fn run_rules_cmd(args: &[String]) {
+    let data_dir = args
+        .iter()
+        .find_map(|a| {
+            a.strip_prefix("--data-dir=")
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            args.windows(2).find_map(|w| match w {
+                [flag, val] if flag == "--data-dir" => Some(PathBuf::from(val)),
+                _ => None,
+            })
+        })
+        .unwrap_or_else(default_store_data_dir);
+    let loaded = resolve_extra_rule_dirs(&data_dir)
+        .map_err(|broken| broken.error)
+        .and_then(|dirs| vestige_hook::rules::try_load_merged_snapshot(&data_dir, &dirs));
+    let snap = match loaded {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Vestige rules load failed (OP-RULES-CORRUPT): {err}");
+            std::process::exit(1);
+        }
+    };
+    let out = json!({
+        "revision": snap.revision,
+        "count": snap.rules.len(),
+        "rules": snap.rules,
+    });
+    println!("{out}");
 }

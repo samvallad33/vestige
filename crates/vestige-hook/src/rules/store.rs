@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::rules::compiler::compile_memory_to_rules;
 use crate::rules::prose::validate_rule_lines_with_authority;
-use crate::rules::{CompiledPredicate, CompiledRule, CompiledRuleSet};
+use crate::rules::{CompiledPredicate, CompiledRule, CompiledRuleSet, RuleCompileError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleStoreError {
@@ -20,6 +20,7 @@ pub enum RuleStoreError {
     SchemaMismatch { found: u32, expected: u32 },
     Sha256Mismatch { expected: String, actual: String },
     CacheLockError(String),
+    Compile(RuleCompileError),
 }
 
 impl std::fmt::Display for RuleStoreError {
@@ -40,6 +41,7 @@ impl std::fmt::Display for RuleStoreError {
                 )
             }
             Self::CacheLockError(msg) => write!(f, "OP-RULES-CORRUPT cache lock error: {msg}"),
+            Self::Compile(err) => err.fmt(f),
         }
     }
 }
@@ -106,20 +108,22 @@ pub fn try_load_last_good_snapshot(
             )));
         }
     };
+    // An unsigned backup is anyone's file, so it is never served.
     let sig_path = rules_backup_sig_path(data_dir);
-    if let Ok(sig_bytes) = fs::read(&sig_path) {
-        let expected_hex = String::from_utf8_lossy(&sig_bytes).trim().to_string();
-        let actual = compute_last_good_mac(data_dir, &raw);
-        let actual_hex = actual.iter().fold(String::with_capacity(64), |mut s, b| {
-            let _ = write!(s, "{b:02x}"); // SILENT-OK: writing to a String cannot fail
-            s
+    let sig_bytes = fs::read(&sig_path).map_err(|err| {
+        RuleStoreError::IoError(format!("read {} failed: {err}", sig_path.display()))
+    })?;
+    let expected_hex = String::from_utf8_lossy(&sig_bytes).trim().to_string();
+    let actual = compute_last_good_mac(data_dir, &raw);
+    let actual_hex = actual.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}"); // SILENT-OK: writing to a String cannot fail
+        s
+    });
+    if expected_hex != actual_hex {
+        return Err(RuleStoreError::Sha256Mismatch {
+            expected: expected_hex,
+            actual: actual_hex,
         });
-        if !expected_hex.is_empty() && expected_hex != actual_hex {
-            return Err(RuleStoreError::Sha256Mismatch {
-                expected: expected_hex,
-                actual: actual_hex,
-            });
-        }
     }
     let parsed: CompiledRuleSet = serde_json::from_slice(&raw)
         .map_err(|e| RuleStoreError::CorruptJson(format!("{}: {e}", backup.display())))?;
@@ -203,7 +207,7 @@ fn write_file_atomic(path: &Path, bytes: &[u8], label: &str) -> Result<(), Strin
     ))
 }
 
-fn env_non_empty(key: &str) -> Option<String> {
+pub(super) fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|s| !s.trim().is_empty())
 }
 
@@ -229,13 +233,36 @@ fn snapshot_cache() -> &'static std::sync::Mutex<SnapshotCacheMap> {
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Strict loader that distinguishes `NotFound` (`Ok(None)`) from I/O, JSON,
-/// schema, and SHA-256 tamper failures (`Err(RuleStoreError)`). Never caches errors.
+/// True when this store has a snapshot or a last-good copy of one, or when that cannot be told.
+pub fn has_rules_state(data_dir: &Path) -> bool {
+    [rules_snapshot_path(data_dir), rules_backup_path(data_dir)]
+        .iter()
+        .any(|path| !matches!(path.try_exists(), Ok(false)))
+}
+
+/// Strict loader that distinguishes a store with no rules (`Ok(None)`: neither snapshot nor last-good
+/// copy) from a missing snapshot beside its copy and from I/O, JSON, schema, and SHA-256 tamper
+/// failures (`Err(RuleStoreError)`). Never caches errors.
 pub fn try_load_snapshot(data_dir: &Path) -> Result<Option<CompiledRuleSet>, RuleStoreError> {
     let path = rules_snapshot_path(data_dir);
     let raw = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // A last-good copy is only written after a snapshot, so without one the snapshot was lost.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let backup = rules_backup_path(data_dir);
+            return match backup.try_exists() {
+                Ok(false) => Ok(None),
+                Ok(true) => Err(RuleStoreError::IoError(format!(
+                    "{} is missing but {} exists",
+                    path.display(),
+                    backup.display()
+                ))),
+                Err(err) => Err(RuleStoreError::IoError(format!(
+                    "stat {} failed: {err}",
+                    backup.display()
+                ))),
+            };
+        }
         Err(err) => {
             return Err(RuleStoreError::IoError(format!(
                 "read {} failed: {err}",
@@ -286,7 +313,7 @@ pub fn load_snapshot(data_dir: &Path) -> CompiledRuleSet {
         .unwrap_or_default() // SILENT-OK: non-strict compat wrapper; security gates use try_load_snapshot
 }
 
-fn holds_vestige_store(dir: &Path) -> bool {
+pub(super) fn holds_vestige_store(dir: &Path) -> bool {
     dir.join("vestige.db").is_file()
         || rules_snapshot_path(dir).is_file()
         || (dir.join("log").is_dir()
@@ -325,54 +352,28 @@ pub fn platform_default_data_dir() -> PathBuf {
     }
 }
 
-pub fn discover_registered_store_dirs(home_dir: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let reg = env_non_empty("VESTIGE_STORES_REGISTRY")
-        .map_or_else(|| home_dir.join(".vestige/stores.json"), PathBuf::from);
-    match fs::read_to_string(&reg) {
-        Ok(raw) => {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                && let Some(arr) = val
-                    .as_array()
-                    .or_else(|| val.get("stores").and_then(serde_json::Value::as_array))
-            {
-                for item in arr {
-                    if let Some(s) = item
-                        .as_str()
-                        .or_else(|| item.get("path").and_then(serde_json::Value::as_str))
-                        .or_else(|| item.get("data_dir").and_then(serde_json::Value::as_str))
-                    {
-                        let p = PathBuf::from(s);
-                        if p.exists() && !dirs.contains(&p) {
-                            dirs.push(p);
-                        }
-                    }
-                }
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {}
-    }
-    let legacy = home_dir.join(".vestige/store");
-    if holds_vestige_store(&legacy) && !dirs.contains(&legacy) {
-        dirs.push(legacy);
-    }
-    dirs
-}
-
 /// Strict multi-store loader propagating any corrupt, tampered, or unreadable rule snapshot.
 pub fn try_load_merged_snapshot(
     primary_dir: &Path,
     extra_dirs: &[PathBuf],
 ) -> Result<CompiledRuleSet, RuleStoreError> {
-    let mut base = try_load_snapshot(primary_dir)?.unwrap_or_else(CompiledRuleSet::default);
+    try_load_merged_snapshot_with(primary_dir, extra_dirs, try_load_snapshot)
+}
+
+/// [`try_load_merged_snapshot`] with the caller's own way of loading one store.
+pub fn try_load_merged_snapshot_with(
+    primary_dir: &Path,
+    extra_dirs: &[PathBuf],
+    load: impl Fn(&Path) -> Result<Option<CompiledRuleSet>, RuleStoreError>,
+) -> Result<CompiledRuleSet, RuleStoreError> {
+    let mut base = load(primary_dir)?.unwrap_or_else(CompiledRuleSet::default);
     if extra_dirs.is_empty() {
         return Ok(base);
     }
     let mut seen: HashSet<String> = base.rules.iter().map(|r| r.rule_id.clone()).collect();
     for dir in extra_dirs {
         if dir != primary_dir
-            && let Some(extra) = try_load_snapshot(dir)?
+            && let Some(extra) = load(dir)?
         {
             for rule in extra.rules {
                 if seen.insert(rule.rule_id.clone()) {
@@ -554,3 +555,6 @@ where
     save_snapshot_atomic_locked(data_dir, &mut snap)?;
     Ok(snap)
 }
+
+#[cfg(test)]
+mod tests;

@@ -16,24 +16,24 @@ pub(super) fn debts(
     };
     if !inp.no_enforce && !inp.last_assistant_message.trim().is_empty() {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
-        match try_load_effective_rules_snapshot(storage.data_dir()) {
-            Ok(snap) => {
-                if !snap.rules.is_empty() {
-                    let engine = vestige_hook::rules::RuleEngine::new(&snap);
-                    for v in engine.evaluate_stop_message(&inp.last_assistant_message) {
-                        if vestige_hook::rules::waivers::is_waived(
-                            &waivers,
-                            &[&v.rule_id, &v.source_memory_id],
-                        ) {
-                            continue;
-                        }
-                        let rule_full =
-                            full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
-                        reasons.push(format!(
-                            "Turn blocked [MEM-RULE {}]: {} (matched: `{}`). Rewrite before stopping. Only the owner can lift it.",
-                            v.source_memory_id, rule_full, v.matched_snippet
-                        ));
+        match try_load_effective_rule_engine(storage.data_dir()) {
+            Ok(engine) => {
+                for v in engine
+                    .iter()
+                    .flat_map(|e| e.evaluate_stop_message(&inp.last_assistant_message))
+                {
+                    if vestige_hook::rules::waivers::is_waived(
+                        &waivers,
+                        &[&v.rule_id, &v.source_memory_id],
+                    ) {
+                        continue;
                     }
+                    let rule_full =
+                        full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
+                    reasons.push(format!(
+                        "Turn blocked [MEM-RULE {}]: {} (matched: `{}`). Rewrite before stopping. Only the owner can lift it.",
+                        v.source_memory_id, rule_full, v.matched_snippet
+                    ));
                 }
             }
             Err(err) => {
@@ -472,4 +472,78 @@ pub(super) fn debts(
         &last_prompt,
     ));
     reasons
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vestige_hook::rules::{CompiledPredicate, CompiledRule, CompiledRuleSet, RuleSurface};
+
+    /// More rules than the compiler's depth limit (4096) can combine, so the set cannot compile.
+    fn uncompilable_rules() -> CompiledRuleSet {
+        let rules = (0..4100)
+            .map(|n| CompiledRule {
+                rule_id: format!("r{n}"),
+                source_memory_id: format!("mem-{n}"),
+                surface: RuleSurface::ToolShell,
+                summary: String::new(),
+                predicate: CompiledPredicate::ForbidPathPrefix {
+                    path_fragment: format!("dir{n}/"),
+                },
+                scope: "user".to_string(),
+                explicit_owner: true,
+                created_at_ms: 0,
+            })
+            .collect();
+        CompiledRuleSet {
+            rules,
+            ..CompiledRuleSet::default()
+        }
+    }
+
+    fn stop_reasons_with_uncompilable_rules() -> Result<Vec<String>, String> {
+        let td = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let store_dir = td.path().join("store");
+        let storage = crate::strata_memory::open(&store_dir).map_err(|e| e.to_string())?;
+        vestige_hook::rules::save_snapshot_atomic(storage.data_dir(), &mut uncompilable_rules())?;
+        let mut global = Global {
+            dir: store_dir.join("reflex"),
+            p: Persisted::default(),
+            sessions: HashMap::new(),
+            in_flight: Vec::new(),
+            dirty: false,
+            last_persist: 0,
+            last_heartbeat: 0,
+            bg_running: false,
+        };
+        let input = Input {
+            event: "Stop".to_string(),
+            session: "uncompilable-rules".to_string(),
+            last_assistant_message: "All done.".to_string(),
+            ..Input::default()
+        };
+        Ok(debts(
+            &mut global,
+            &input,
+            &storage,
+            &ExternalProbes::default(),
+        ))
+    }
+
+    #[test]
+    fn rules_that_cannot_compile_block_the_stop() -> Result<(), Box<dyn std::error::Error>> {
+        // The compiler recurses once per rule, deeper than a test thread's stack holds.
+        let reasons = std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(stop_reasons_with_uncompilable_rules)?
+            .join()
+            .map_err(|_| "the stop check panicked")??;
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("[OP-RULES-CORRUPT]") && r.contains("compile error")),
+            "{reasons:?}"
+        );
+        Ok(())
+    }
 }

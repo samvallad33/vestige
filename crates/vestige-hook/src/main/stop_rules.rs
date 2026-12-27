@@ -5,15 +5,26 @@ pub(super) fn check_stop_compiled_rules(
     session_id: &str,
     assistant_msg: &str,
 ) -> Option<(String, EvalVerdict)> {
+    let extra = resolve_extra_rule_dirs(data_dir);
+    check_stop_compiled_rules_in(data_dir, session_id, assistant_msg, extra)
+}
+
+/// [`check_stop_compiled_rules`] with the extra stores already looked up.
+pub(super) fn check_stop_compiled_rules_in(
+    data_dir: &Path,
+    session_id: &str,
+    assistant_msg: &str,
+    extra: Result<Vec<PathBuf>, UnreadableRegistry>,
+) -> Option<(String, EvalVerdict)> {
     let started = Instant::now();
     if assistant_msg.trim().is_empty() {
         reset_stop_rule_blocks(data_dir, session_id);
         return None;
     }
-    let snap = match vestige_hook::rules::try_load_merged_snapshot(
-        data_dir,
-        &resolve_extra_rule_dirs(data_dir),
-    ) {
+    let loaded = extra
+        .map_err(|broken| broken.error)
+        .and_then(|dirs| vestige_hook::rules::try_load_merged_snapshot(data_dir, &dirs));
+    let snap = match loaded {
         Ok(s) => s,
         Err(err) => {
             let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir);
@@ -127,9 +138,9 @@ pub(super) fn check_stop_compiled_rules(
 }
 
 pub(super) fn has_active_stop_output_rules(data_dir: &Path) -> Result<bool, String> {
-    let snap =
-        vestige_hook::rules::try_load_merged_snapshot(data_dir, &resolve_extra_rule_dirs(data_dir))
-            .map_err(|e| e.to_string())?;
+    let extra = resolve_extra_rule_dirs(data_dir).map_err(|broken| broken.error.to_string())?;
+    let snap = vestige_hook::rules::try_load_merged_snapshot(data_dir, &extra)
+        .map_err(|e| e.to_string())?;
     Ok(snap.rules.iter().any(|r| {
         matches!(
             r.surface,

@@ -222,7 +222,8 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     let snap_stamp = std::fs::metadata(&snap_path)
         .ok()
         .and_then(|m| Some((m.len(), m.modified().ok()?)));
-    let snap_exists = snap_stamp.is_some() || snap_path.exists();
+    // A lost snapshot beside its last-good copy is rebuilt like any other corrupt one.
+    let snap_exists = vestige_hook::rules::has_rules_state(data_dir);
     if let Some(stamp) = snap_stamp {
         let verified = VERIFIED_SNAP
             .get_or_init(std::sync::Mutex::default)
@@ -370,7 +371,7 @@ pub(super) fn try_load_effective_rule_engine(
     let any_exists_without_stamp = dirs
         .iter()
         .zip(stamps.iter())
-        .any(|(d, st)| st.is_none() && vestige_hook::rules::rules_snapshot_path(d).exists());
+        .any(|(d, st)| st.is_none() && vestige_hook::rules::has_rules_state(d));
     if !any_exists_without_stamp {
         let cache = ENGINE_CACHE
             .get_or_init(std::sync::Mutex::default)
@@ -383,8 +384,13 @@ pub(super) fn try_load_effective_rule_engine(
         }
     }
     let snap = try_load_effective_rules_snapshot(primary_dir)?;
-    let engine =
-        (!snap.rules.is_empty()).then(|| Arc::new(vestige_hook::rules::RuleEngine::new(&snap)));
+    let engine = if snap.rules.is_empty() {
+        None
+    } else {
+        let built = vestige_hook::rules::RuleEngine::try_new(&snap)
+            .map_err(vestige_hook::rules::RuleStoreError::Compile)?;
+        Some(Arc::new(built))
+    };
     if !any_exists_without_stamp {
         ENGINE_CACHE
             .get_or_init(std::sync::Mutex::default)
@@ -404,22 +410,34 @@ pub(super) fn try_load_effective_rule_engine(
 pub(super) fn try_load_effective_rules_snapshot(
     primary_dir: &Path,
 ) -> Result<vestige_hook::rules::CompiledRuleSet, vestige_hook::rules::RuleStoreError> {
-    let extra_dirs = extra_rule_data_dirs(primary_dir);
-    match vestige_hook::rules::try_load_merged_snapshot(primary_dir, &extra_dirs) {
-        Ok(set) => Ok(set),
-        Err(err) => {
-            if let Ok(Some(backup)) = vestige_hook::rules::try_load_last_good_snapshot(primary_dir)
-            {
-                tracing::error!(
-                    error = %err,
-                    dir = %primary_dir.display(),
-                    "primary compiled_rules.json failed verification; serving signed last_good backup"
-                );
-                return Ok(backup);
+    try_load_rules_with_backups(primary_dir, &extra_rule_data_dirs(primary_dir))
+}
+
+/// Every store's rules. A store whose snapshot fails verification is served from its own signed
+/// last-good copy. A store with neither fails the whole load, so no store's rules are dropped.
+pub(super) fn try_load_rules_with_backups(
+    primary_dir: &Path,
+    extra_dirs: &[PathBuf],
+) -> Result<vestige_hook::rules::CompiledRuleSet, vestige_hook::rules::RuleStoreError> {
+    vestige_hook::rules::try_load_merged_snapshot_with(primary_dir, extra_dirs, |dir| {
+        vestige_hook::rules::try_load_snapshot(dir).or_else(|err| {
+            match vestige_hook::rules::try_load_last_good_snapshot(dir) {
+                Ok(Some(backup)) => {
+                    tracing::error!(
+                        error = %err,
+                        dir = %dir.display(),
+                        "compiled_rules.json failed verification; serving signed last_good backup"
+                    );
+                    Ok(Some(backup))
+                }
+                Ok(None) => Err(err),
+                Err(backup_err) => {
+                    tracing::error!(error = %backup_err, dir = %dir.display(), "last_good backup unusable");
+                    Err(err)
+                }
             }
-            Err(err)
-        }
-    }
+        })
+    })
 }
 
 #[allow(
@@ -435,5 +453,84 @@ pub(super) fn load_effective_rules_snapshot(
             tracing::error!(error = %err, "active rules could not be loaded");
             vestige_hook::rules::CompiledRuleSet::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vestige_hook::rules::{CompiledPredicate, CompiledRule, CompiledRuleSet, RuleSurface};
+
+    fn save_one_rule(dir: &Path, rule_id: &str) -> Result<(), String> {
+        let mut set = CompiledRuleSet {
+            rules: vec![CompiledRule {
+                rule_id: rule_id.to_string(),
+                source_memory_id: format!("mem-{rule_id}"),
+                surface: RuleSurface::ToolShell,
+                summary: "never write to secrets".to_string(),
+                predicate: CompiledPredicate::ForbidPathPrefix {
+                    path_fragment: "secrets/".to_string(),
+                },
+                scope: "user".to_string(),
+                explicit_owner: true,
+                created_at_ms: 0,
+            }],
+            ..CompiledRuleSet::default()
+        };
+        vestige_hook::rules::save_snapshot_atomic(dir, &mut set)
+    }
+
+    #[test]
+    fn a_backup_served_for_one_store_keeps_the_other_stores_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary = tempfile::tempdir()?;
+        let extra = tempfile::tempdir()?;
+        save_one_rule(primary.path(), "primary")?;
+        save_one_rule(extra.path(), "extra")?;
+        let extras = [extra.path().to_path_buf()];
+        std::fs::write(
+            vestige_hook::rules::rules_snapshot_path(primary.path()),
+            "{not json",
+        )?;
+        let served = try_load_rules_with_backups(primary.path(), &extras)?;
+        let ids: Vec<&str> = served.rules.iter().map(|r| r.rule_id.as_str()).collect();
+        assert_eq!(ids, ["primary", "extra"]);
+
+        // A store with no usable copy fails the load instead of being left out.
+        std::fs::write(
+            vestige_hook::rules::rules_snapshot_path(extra.path()),
+            "{not json",
+        )?;
+        std::fs::remove_file(extra.path().join("rules/compiled_rules.last_good.json"))?;
+        let unusable = try_load_rules_with_backups(primary.path(), &extras);
+        assert!(unusable.is_err(), "{unusable:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_that_appears_alone_is_not_hidden_by_a_cached_empty_engine()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        assert!(try_load_effective_rule_engine(dir.path())?.is_none());
+        std::fs::create_dir_all(dir.path().join("rules"))?;
+        std::fs::write(
+            dir.path().join("rules/compiled_rules.last_good.json"),
+            "{not json",
+        )?;
+        assert!(try_load_effective_rule_engine(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_snapshot_is_rebuilt_even_when_the_log_holds_no_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = crate::strata_memory::open(&dir.path().join("store"))?;
+        save_one_rule(storage.data_dir(), "stale")?;
+        std::fs::remove_file(vestige_hook::rules::rules_snapshot_path(storage.data_dir()))?;
+        ensure_compiled_rules_bootstrapped(storage.as_ref());
+        let rebuilt = vestige_hook::rules::try_load_snapshot(storage.data_dir())?;
+        assert_eq!(rebuilt.map(|set| set.rules.len()), Some(0));
+        Ok(())
     }
 }

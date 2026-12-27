@@ -77,8 +77,11 @@ impl LocalSeedGuardProvider {
             ..Default::default()
         };
 
-        let extra_dirs = directories::BaseDirs::new()
-            .map_or_default(|b| vestige_hook::rules::discover_registered_store_dirs(b.home_dir()));
+        // The gate that asks this provider denies on a broken registry itself.
+        let extra_dirs = directories::BaseDirs::new().map_or_default(|b| {
+            vestige_hook::rules::try_discover_registered_store_dirs(b.home_dir())
+                .unwrap_or_else(|broken| broken.dirs)
+        });
         let compiled = load_merged_snapshot(&data_dir, &extra_dirs);
         hydrate_compiled_rules(req, &compiled, &mut ctx);
 

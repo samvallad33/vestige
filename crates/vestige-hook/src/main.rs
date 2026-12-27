@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vestige_hook::binary_forensics::shannon_entropy_q16;
 use vestige_hook::fast_ipc::{FastIpcFrame, FastIpcRing};
+use vestige_hook::rules::UnreadableRegistry;
 
 #[path = "main/ast_checks.rs"]
 mod ast_checks;
@@ -100,7 +101,7 @@ use gate_cli::{
     clear_session_completed_tools, emit_dispatch_allow, emit_dispatch_output,
     format_dispatch_context, format_dispatch_pretool_deny, format_dispatch_stop_block,
     forward_subagent_tool_input, merge_session_completed_tools, record_session_completed_tool,
-    run_gate_cmd, run_verify_gpu_cmd,
+    run_gate_cmd, run_rules_cmd, run_verify_gpu_cmd,
 };
 use git_hygiene::{
     check_git_hygiene, is_dry_run_arg, is_local_docker_registry_target, unwrap_js_package_runner,
@@ -127,8 +128,8 @@ use prompt_memory::read_transcript_last_assistant_message;
 use prompt_memory::{
     TranscriptReadOutcome, attach_system_message, default_store_data_dir, extract_prompt_text,
     read_transcript_last_assistant_message_detailed, render_offline_rules_fallback,
-    reset_stop_rule_blocks, resolve_extra_rule_dirs, stop_block_counter_path,
-    try_daemon_prompt_memory,
+    reset_stop_rule_blocks, resolve_extra_rule_dirs, resolve_extra_rule_dirs_from,
+    stop_block_counter_path, try_daemon_prompt_memory,
 };
 use ps_inert::ps_inert_values;
 use protected_paths::{
@@ -195,6 +196,11 @@ const HF_MIN_ENTROPY_Q16: u64 = 249_037;
 const SECRET_MIN_ENTROPY_Q16: u64 = 229_376;
 
 fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
+    evaluate_gate_with_home(req, &home_dir())
+}
+
+/// `home` holds the store registry.
+fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
     let started = Instant::now();
     let elapsed_us = || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let strict_ci_referee =
@@ -263,7 +269,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             let mut as_shell = req.clone();
             as_shell.tool_name = "Bash".to_string();
             as_shell.command = Some(script.to_string());
-            return evaluate_gate(&as_shell);
+            return evaluate_gate_with_home(&as_shell, home);
         }
         let named = vestige_hook::rules::unknown_tool_paths(&req.tool_input);
         if !named.is_empty() || !candidate_paths.is_empty() {
@@ -274,7 +280,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 "Write".to_string()
             };
             as_write.extra_paths.extend(named);
-            return evaluate_gate(&as_write);
+            return evaluate_gate_with_home(&as_write, home);
         }
     }
 
@@ -991,17 +997,27 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
     {
         return deny_verdict(started, rule, reason);
     }
-    let extra_dirs = resolve_extra_rule_dirs(&primary_data_dir);
+    let (extra_dirs, registry_error) = match resolve_extra_rule_dirs_from(&primary_data_dir, home) {
+        Ok(dirs) => (dirs, None),
+        Err(broken) => (broken.dirs, Some(broken.error)),
+    };
     let snap_res = vestige_hook::rules::try_load_merged_snapshot(&primary_data_dir, &extra_dirs);
     let read_or_vestige_exempt =
         !is_mutating_hook_tool(&req.tool_name, req.command.as_deref(), req.cwd.as_deref())
             || is_vestige_known_tool(&req.tool_name);
+    // An unreadable registry hides whole stores, so their rules cannot be checked.
+    if let Some(err) = registry_error
+        && !read_or_vestige_exempt
+    {
+        return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());
+    }
     let snap = match snap_res {
         Ok(s) => s,
         Err(err) => {
             let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(&primary_data_dir);
             if read_or_vestige_exempt {
-                vestige_hook::rules::CompiledRuleSet::default()
+                // The rules of the stores that still verify keep applying.
+                vestige_hook::rules::load_merged_snapshot(&primary_data_dir, &extra_dirs)
             } else {
                 return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());
             }
@@ -2262,42 +2278,6 @@ fn run_dispatch_cmd(args: &[String]) {
     }
 }
 
-fn run_rules_cmd(args: &[String]) {
-    let data_dir = args
-        .iter()
-        .find_map(|a| {
-            a.strip_prefix("--data-dir=")
-                .filter(|v| !v.trim().is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| {
-            args.windows(2).find_map(|w| match w {
-                [flag, val] if flag == "--data-dir" => Some(PathBuf::from(val)),
-                _ => None,
-            })
-        })
-        .unwrap_or_else(default_store_data_dir);
-    let snap = match vestige_hook::rules::try_load_merged_snapshot(
-        &data_dir,
-        &resolve_extra_rule_dirs(&data_dir),
-    ) {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "Vestige rules load failed (OP-RULES-CORRUPT): {err}"
-            );
-            std::process::exit(1);
-        }
-    };
-    let out = json!({
-        "revision": snap.revision,
-        "count": snap.rules.len(),
-        "rules": snap.rules,
-    });
-    println!("{out}");
-}
-
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         let argv: Vec<String> = std::env::args().map(|a| a.to_ascii_lowercase()).collect();
@@ -2335,6 +2315,10 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "main/tests.rs"]
+mod registry_gate_tests;
 
 #[cfg(test)]
 mod git_config_hygiene_tests {

@@ -229,8 +229,10 @@ pub(super) fn evaluate_proxy_data_dir_gates(
         }
     }
 
-    let extra_dirs = directories::BaseDirs::new()
-        .map_or_default(|b| vestige_hook::rules::discover_registered_store_dirs(b.home_dir()));
+    let extra_dirs = match extra_rule_dirs_for(req, registered_rule_dirs()) {
+        Ok(dirs) => dirs,
+        Err(verdict) => return Some(*verdict),
+    };
     let compiled = match vestige_hook::rules::try_load_merged_snapshot(data_dir, &extra_dirs) {
         Ok(c) => c,
         Err(err) => {
