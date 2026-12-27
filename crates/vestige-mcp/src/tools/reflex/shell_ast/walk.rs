@@ -1,9 +1,11 @@
 use super::{
-    Command, CommandPrefixOrSuffixItem, CompoundCommand, Cursor, MAX_WRAPPER_DEPTH, ParsedCommand,
-    Parser, ParserOptions, RedirectList, ShellAnalysis, SimpleCommand, ast, exe_basename,
-    extract_mutating_command_targets, find_dash_c_script, inspect_io_redirect, unquote_word,
-    unwrap_env, unwrap_nice, unwrap_simple_prefix, unwrap_stdbuf, unwrap_sudo, unwrap_timeout,
-    walk_as_word, walk_in_subshell, walk_test_expr, walk_value_text, word_has_dynamic_expansion,
+    Command, CommandPrefixOrSuffixItem, CompoundCommand, Cursor, IoRedirect, MAX_WRAPPER_DEPTH,
+    ParsedCommand, Parser, ParserOptions, RedirectList, ShellAnalysis, SimpleCommand, ast,
+    exe_basename, extract_mutating_command_targets, feeds_stdin, find_dash_c_script,
+    inspect_io_redirect, is_posix_shell, parse_script_word, piped_literal_script,
+    reads_script_from_stdin, unquote_word, unwrap_env, unwrap_nice, unwrap_simple_prefix,
+    unwrap_stdbuf, unwrap_sudo, unwrap_timeout, walk_as_word, walk_in_subshell, walk_stdin_script,
+    walk_test_expr, walk_value_text,
 };
 
 pub(super) fn is_short_flag_with_n(arg: &str) -> bool {
@@ -72,8 +74,13 @@ pub(super) fn walk_and_or_list(list: &ast::AndOrList, depth: usize, analysis: &m
 }
 
 pub(super) fn walk_pipeline(pipeline: &ast::Pipeline, depth: usize, analysis: &mut ShellAnalysis) {
-    for cmd in &pipeline.seq {
+    for (idx, cmd) in pipeline.seq.iter().enumerate() {
         walk_command(cmd, depth, analysis);
+        if let Some(upstream) = idx.checked_sub(1).and_then(|i| pipeline.seq.get(i))
+            && let Some(script) = piped_literal_script(upstream, cmd)
+        {
+            walk_in_subshell(analysis, |child| parse_into(&script, depth + 1, child));
+        }
     }
 }
 
@@ -172,12 +179,16 @@ pub(super) fn walk_simple_command(
 ) {
     let mut raw_assignments: Vec<String> = Vec::new();
     let mut raw_words: Vec<String> = Vec::new();
+    let mut stdin: Vec<&IoRedirect> = Vec::new();
 
     if let Some(prefix) = &simple.prefix {
         for item in &prefix.0 {
             match item {
                 CommandPrefixOrSuffixItem::IoRedirect(redir) => {
                     inspect_io_redirect(redir, depth, analysis);
+                    if feeds_stdin(redir) {
+                        stdin.push(redir);
+                    }
                 }
                 CommandPrefixOrSuffixItem::Word(word) => raw_words.push(word.value.clone()),
                 CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
@@ -203,6 +214,9 @@ pub(super) fn walk_simple_command(
             match item {
                 CommandPrefixOrSuffixItem::IoRedirect(redir) => {
                     inspect_io_redirect(redir, depth, analysis);
+                    if feeds_stdin(redir) {
+                        stdin.push(redir);
+                    }
                 }
                 CommandPrefixOrSuffixItem::Word(word) => raw_words.push(word.value.clone()),
                 CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
@@ -232,12 +246,13 @@ pub(super) fn walk_simple_command(
     for raw_w in &raw_words {
         walk_as_word(raw_w, depth, analysis);
     }
-    process_unwrapped_command(raw_assignments, &raw_words, depth, analysis);
+    process_unwrapped_command(raw_assignments, &raw_words, &stdin, depth, analysis);
 }
 
 pub(super) fn process_unwrapped_command(
     mut env_assignments: Vec<String>,
     raw_words: &[String],
+    stdin: &[&IoRedirect],
     depth: usize,
     analysis: &mut ShellAnalysis,
 ) {
@@ -289,28 +304,27 @@ pub(super) fn process_unwrapped_command(
         analysis.has_dynamic_write = true;
     }
 
-    if matches!(exe.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
+    if is_posix_shell(&exe)
         && let Some((script_raw, script_unquoted)) = find_dash_c_script(raw_slice, &unquoted)
     {
-        if word_has_dynamic_expansion(&script_raw) {
-            // Double-quoted outer `-c` script with `$` still gets parsed so static bypasses
-            // or dynamic redirect targets inside it are classified accurately.
-            if script_unquoted.trim().starts_with('$') || script_unquoted.trim().starts_with('`') {
-                analysis.has_dynamic_write = true;
-            } else {
-                analysis.has_dynamic_write = true;
-                parse_into(&script_unquoted, depth + 1, analysis);
-            }
-        } else {
-            parse_into(&script_unquoted, depth + 1, analysis);
+        if exe.starts_with('$') {
+            analysis.has_dynamic_write = true;
         }
+        parse_script_word(&script_raw, &script_unquoted, depth, analysis);
+    }
+    if reads_script_from_stdin(&exe, unquoted.get(1..).unwrap_or(&[])) {
+        walk_stdin_script(&exe, stdin, depth, analysis);
     }
 
     extract_mutating_command_targets(&exe, raw_slice, &unquoted, analysis);
 
-    analysis.simple_commands.push(ParsedCommand {
+    let cmd = ParsedCommand {
         env_assignments,
         words: unquoted,
         in_subshell: false,
-    });
+    };
+    if cmd.is_cd() && analysis.write_targets_before_cd.is_none() {
+        analysis.write_targets_before_cd = Some(analysis.write_targets.len());
+    }
+    analysis.simple_commands.push(cmd);
 }

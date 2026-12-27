@@ -111,3 +111,42 @@ fn a_lost_primary_snapshot_keeps_the_other_stores_rules_on_reads() -> Result<(),
     assert_eq!(read.rule_id.as_deref(), Some("MEM-RULE"));
     Ok(())
 }
+
+#[test]
+fn piped_and_herestring_scripts_into_shells_are_checked() {
+    let shell = |cmd: &str| {
+        evaluate_gate(&EvalReq {
+            event: "PreToolUse".to_string(),
+            runtime: "claude".to_string(),
+            tool_name: "Bash".to_string(),
+            command: Some(cmd.to_string()),
+            data_dir: Some(PathBuf::from("__nonexistent_test_data_dir__")),
+            ..EvalReq::default()
+        })
+    };
+    let hs = shell("bash <<< 'rm -rf /'");
+    assert!(hs.deny, "here-string rm -rf / must be denied");
+    assert_eq!(hs.rule_id.as_deref(), Some("OP-001"));
+
+    let piped_rm = shell("echo 'rm -rf /' | bash");
+    assert!(piped_rm.deny, "piped echo rm -rf / must be denied");
+    assert_eq!(piped_rm.rule_id.as_deref(), Some("OP-001"));
+
+    let piped_git = shell("printf 'git commit --no-verify -m x\\n' | sh -s");
+    assert!(piped_git.deny, "piped printf git --no-verify must be denied");
+    assert_eq!(piped_git.rule_id.as_deref(), Some("OP-004"));
+
+    let plain_echo = shell("echo 'rm -rf /'");
+    assert!(
+        !plain_echo.deny,
+        "plain echo must stay allowed: {}",
+        plain_echo.reason
+    );
+
+    let safe_pipe = shell("echo 'ls -la' | bash");
+    assert!(
+        !safe_pipe.deny,
+        "safe piped ls must stay allowed: {}",
+        safe_pipe.reason
+    );
+}

@@ -204,8 +204,9 @@ fn closing_unescaped(bytes: &[u8], start: usize, closer: u8) -> Option<usize> {
     None
 }
 
-/// Inside backticks, `\` escapes a backtick, `$` or `\` before the script is read.
-fn unescape_backticked(script: &str) -> String {
+/// Inside backticks and unquoted here-documents, `\` escapes a backtick, `$` or `\` before the
+/// script is read.
+pub(super) fn unescape_backticked(script: &str) -> String {
     let mut out = String::with_capacity(script.len());
     let mut chars = script.chars().peekable();
     while let Some(c) = chars.next() {
@@ -440,6 +441,14 @@ mod tests {
         assert_eq!(
             targets("x=$(date); cd sub && rm -f locked.rs"),
             ["sub/locked.rs"]
+        );
+        assert_eq!(
+            targets("rm -f early.rs; cd sub && rm -f late.rs"),
+            ["early.rs", "sub/late.rs"]
+        );
+        assert_eq!(
+            targets("rm -f same.rs; cd sub && rm -f same.rs"),
+            ["same.rs", "sub/same.rs"]
         );
     }
 }

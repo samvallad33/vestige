@@ -66,6 +66,8 @@ mod receipts;
 mod secrets_pipes;
 #[path = "main/segments.rs"]
 mod segments;
+#[path = "main/stdin_scripts.rs"]
+mod stdin_scripts;
 #[path = "main/stop_rules.rs"]
 mod stop_rules;
 #[path = "main/tamper_lessons.rs"]
@@ -107,6 +109,7 @@ use git_hygiene::{
     check_git_hygiene, is_dry_run_arg, is_local_docker_registry_target, unwrap_js_package_runner,
 };
 use heredoc::{consume_heredocs, decode_ansi_c_escape};
+use stdin_scripts::extract_stdin_script_fragments;
 use infra_supply::{
     check_cloud_infra_destruction, check_supply_chain_shell, check_test_exit_masking,
 };
@@ -458,6 +461,18 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                         &strip_shell_comment_for_dialect(&sub_frag, is_ps),
                         is_ps,
                     ));
+                }
+            }
+        }
+
+        let stdin_script_frags = extract_stdin_script_fragments(&segs);
+        for frag in stdin_script_frags {
+            for extra in parse_shell_commands_for_dialect(
+                &strip_shell_comment_for_dialect(&frag, is_ps),
+                is_ps,
+            ) {
+                if !segs.iter().any(|existing| existing.raw == extra.raw) {
+                    segs.push(extra);
                 }
             }
         }

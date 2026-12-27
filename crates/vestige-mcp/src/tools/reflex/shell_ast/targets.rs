@@ -269,8 +269,14 @@ pub(super) fn push_static_target(clean: &str, analysis: &mut ShellAnalysis) {
     {
         return;
     }
+    let start = analysis
+        .write_targets_before_cd
+        .unwrap_or(0)
+        .min(analysis.write_targets.len());
     if !analysis
         .write_targets
+        .get(start..)
+        .unwrap_or(&[])
         .iter()
         .any(|existing| existing == trimmed)
     {

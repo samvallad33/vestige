@@ -12,6 +12,8 @@ use brush_parser::ast::{
 };
 use brush_parser::{Parser, ParserOptions};
 
+#[path = "shell_ast/indirect.rs"]
+mod indirect;
 #[path = "shell_ast/substitutions.rs"]
 mod substitutions;
 #[path = "shell_ast/targets.rs"]
@@ -20,6 +22,10 @@ mod targets;
 mod unwrap;
 #[path = "shell_ast/walk.rs"]
 mod walk;
+use indirect::{
+    feeds_stdin, is_posix_shell, parse_script_word, piped_literal_script, reads_script_from_stdin,
+    walk_stdin_script,
+};
 use substitutions::{
     walk_as_word, walk_in_subshell, walk_redirect_values, walk_test_expr, walk_value_text,
 };
@@ -42,6 +48,8 @@ pub struct ShellAnalysis {
     pub export_or_env_vars: Vec<String>,
     /// Targets written by a child shell started before any `cd`: no `cd` prefix applies.
     pub unprefixed_targets: Vec<String>,
+    /// Index in `write_targets` where the first top-level `cd`/`pushd` takes effect.
+    pub write_targets_before_cd: Option<usize>,
 }
 
 /// One unwrapped simple command invocation observed anywhere in the AST.
@@ -88,29 +96,34 @@ pub fn extract_write_targets(command: &str) -> (Vec<String>, bool) {
 /// Apply `cd`/`pushd` relative-path prefixing to a previously computed [`ShellAnalysis`].
 pub fn write_targets_from_analysis(analysis: &ShellAnalysis) -> Vec<String> {
     let mut targets = analysis.write_targets.clone();
-    // `cd dir && write x` writes dir/x.
-    let mut cds = analysis
-        .simple_commands
-        .iter()
-        .filter(|c| !c.in_subshell)
-        .enumerate()
-        .filter(|(_, c)| c.is_cd());
-    if let (Some((0, cd)), None) = (cds.next(), cds.next())
+    // `cmd_before; cd dir && write x` leaves `cmd_before`'s targets alone and writes `dir/x`.
+    let mut cds = analysis.simple_commands.iter().filter(|c| c.is_cd());
+    if let (Some(cd), None) = (cds.next(), cds.next())
         && let Some(dir) = cd.words.get(1).filter(|d| !d.starts_with(['-', '~', '$']))
     {
         let dir = dir.trim_end_matches(['/', '\\']).to_string();
-        for t in &mut targets {
-            if !t.starts_with(['/', '~', '$']) && t.as_bytes().get(1) != Some(&b':') {
-                *t = format!("{dir}/{t}");
+        let start = analysis
+            .write_targets_before_cd
+            .unwrap_or(0)
+            .min(targets.len());
+        if let Some(after_cd) = targets.get_mut(start..) {
+            for t in after_cd {
+                if !t.starts_with(['/', '~', '$']) && t.as_bytes().get(1) != Some(&b':') {
+                    *t = format!("{dir}/{t}");
+                }
             }
         }
     }
-    for target in &analysis.unprefixed_targets {
-        if !targets.contains(target) {
-            targets.push(target.clone());
+    let mut deduped = Vec::with_capacity(targets.len() + analysis.unprefixed_targets.len());
+    for target in targets
+        .into_iter()
+        .chain(analysis.unprefixed_targets.iter().cloned())
+    {
+        if !deduped.contains(&target) {
+            deduped.push(target);
         }
     }
-    targets
+    deduped
 }
 
 /// True when any parsed command in `command` (including wrappers and `-c` scripts)
