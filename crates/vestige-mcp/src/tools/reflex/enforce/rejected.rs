@@ -1,5 +1,65 @@
 use super::*;
 
+/// `rel` and, for a Rust file, the module files that own it. Code split out of `foo.rs` into
+/// `foo/*.rs` stays guarded by the decisions anchored to `foo.rs` or `foo/mod.rs`.
+fn anchor_paths(rel: &str) -> Vec<String> {
+    let mut out = vec![rel.to_string()];
+    if is_rust_file(rel) {
+        let mut inner = rel;
+        while let Some((dir, _)) = inner.rsplit_once('/') {
+            out.push(format!("{dir}.rs"));
+            out.push(format!("{dir}/mod.rs"));
+            inner = dir;
+        }
+    }
+    out
+}
+
+fn is_rust_file(rel: &str) -> bool {
+    Path::new(rel)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+}
+
+fn file_handles(norm_file: &str, candidate: &str) -> Vec<String> {
+    let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
+    let mut handles = Vec::new();
+    for path in [norm_file, cand_clean.as_str()] {
+        if !path.is_empty() {
+            for anchor in anchor_paths(path) {
+                push_unique(&mut handles, &format!("file:{anchor}"));
+            }
+        }
+    }
+    handles
+}
+
+/// Files on disk in the folder of the module `rel` declares, so that shell writes to them are
+/// protected like writes to `rel` itself.
+fn module_child_files(root: &str, rel: &str) -> Vec<String> {
+    let Some(stem) = rel.strip_suffix(".rs") else {
+        return Vec::new();
+    };
+    let dir = stem.strip_suffix("/mod").unwrap_or(stem);
+    let mut pending = vec![dir.to_string()];
+    let mut out = Vec::new();
+    while let Some(folder) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(Path::new(root).join(&folder)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = format!("{folder}/{}", entry.file_name().to_string_lossy());
+            if entry.path().is_dir() {
+                pending.push(path);
+            } else if is_rust_file(&path) && path != rel {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 pub(super) fn check_counterfactual_rejected_alternatives_with_scope(
     storage: &Storage,
     norm_file: &str,
@@ -26,13 +86,8 @@ pub(super) fn check_counterfactual_rejected_alternatives_with_scope(
         };
         &owned_retired
     };
-    let mut handles = vec![format!("file:{norm_file}")];
-    let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
-    if !cand_clean.is_empty() {
-        push_unique(&mut handles, &format!("file:{cand_clean}"));
-    }
     let mut seen_ids = HashSet::new();
-    for h in handles {
+    for h in file_handles(norm_file, candidate) {
         for id in storage.resolve_handle(&h).ids {
             if !seen_ids.insert(id.clone()) || retired.contains(&id) {
                 continue;
@@ -90,13 +145,8 @@ pub(super) fn check_counterfactual_rejected_alternatives_shell(
             ));
         }
     };
-    let mut handles = vec![format!("file:{norm_file}")];
-    let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
-    if !cand_clean.is_empty() {
-        push_unique(&mut handles, &format!("file:{cand_clean}"));
-    }
     let mut seen_ids = HashSet::new();
-    for h in handles {
+    for h in file_handles(norm_file, candidate) {
         for id in storage.resolve_handle(&h).ids {
             if !seen_ids.insert(id.clone()) || retired.contains(&id) {
                 continue;
@@ -190,8 +240,13 @@ pub(super) fn compute_active_decision_why_files(
         for tag in &node.tags {
             if let Some(rel) = tag.strip_prefix("file:") {
                 let clean = rel.trim().trim_start_matches("./").replace('\\', "/");
-                if !clean.is_empty() && !out.iter().any(|x| x == &clean) {
-                    out.push(clean);
+                if !clean.is_empty() {
+                    if let Some(root) = repo.raw_root() {
+                        for child in module_child_files(root, &clean) {
+                            push_unique(&mut out, &child);
+                        }
+                    }
+                    push_unique(&mut out, &clean);
                 }
             }
         }
@@ -341,4 +396,58 @@ pub(super) fn came_from_git(ledger: &TurnLedger, base: &str, rel: &str) -> bool 
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|st| st.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vestige_core::codebase::{DecisionWhy, RejectedAlternative};
+
+    #[test]
+    fn decision_on_a_parent_file_guards_its_child_modules() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let td = tempfile::tempdir()?;
+        let storage = crate::strata_memory::open(&td.path().join("store"))?;
+        let why = DecisionWhy {
+            root_cause: "an error path allowed the action".to_string(),
+            invariant: "the gate denies when it cannot check".to_string(),
+            rejected_alternatives: vec![RejectedAlternative {
+                alternative: "`allow_on_error`".to_string(),
+                why_rejected: "fails open".to_string(),
+            }],
+            verification: "unit test".to_string(),
+        };
+        storage.ingest(vestige_core::IngestInput {
+            content: why.render_canonical_block(),
+            node_type: "decision".to_string(),
+            tags: vec!["file:src/gate.rs".to_string()],
+            ..Default::default()
+        })?;
+        let repo = RepoScope::new("");
+        let denied = |path: &str| {
+            check_counterfactual_rejected_alternatives_with_scope(
+                &storage,
+                path,
+                path,
+                Some("fn f() {}"),
+                "fn f() { allow_on_error(); }",
+                &repo,
+                None,
+            )
+            .is_some()
+        };
+        assert!(denied("src/gate.rs"));
+        assert!(denied("src/gate/check.rs"));
+        assert!(denied("src/gate/check/inner.rs"));
+        assert!(!denied("src/other/check.rs"));
+
+        std::fs::create_dir_all(td.path().join("src/gate"))?;
+        std::fs::write(td.path().join("src/gate/check.rs"), "fn f() {}")?;
+        let root = td.path().to_string_lossy();
+        assert_eq!(
+            module_child_files(&root, "src/gate.rs"),
+            ["src/gate/check.rs"]
+        );
+        Ok(())
+    }
 }
