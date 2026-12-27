@@ -338,6 +338,8 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                     s.ledger.turn_started_ms = Utc::now().timestamp_millis();
                 }
                 push_unique(&mut s.ledger.edited, &norm);
+                s.ledger
+                    .note_edit_root(&norm, edit_repo_root(&raw_t, &eff_cwd));
                 s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
             }
         }
@@ -365,6 +367,7 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                 s.ledger.turn_started_ms = Utc::now().timestamp_millis();
             }
             push_unique(&mut s.ledger.edited, &norm);
+            s.ledger.note_edit_root(&norm, edit_repo_root(d, &eff_cwd));
             s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
         }
         let mut observed: Vec<String> = Vec::new();
@@ -391,6 +394,12 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                 continue;
             }
             push_unique(&mut s.ledger.edited, &collateral);
+            for raw in &observed {
+                if normalize_repo_path(raw, &inp.cwd) == collateral {
+                    s.ledger
+                        .note_edit_root(&collateral, edit_repo_root(raw, &inp.cwd));
+                }
+            }
             s.ledger
                 .saved
                 .retain(|sv| !path_matches_covered(&collateral, sv));
@@ -414,6 +423,9 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
             && !sha.eq_ignore_ascii_case(&s.ledger.head_before_turn)
         {
             push_unique(&mut s.ledger.unreceipted, &sha);
+            if let Some(root) = find_git_root_for(&inp.cwd) {
+                s.ledger.commit_roots.insert(sha.clone(), root);
+            }
         }
         if shell_exit_zero {
             s.ledger.head_before_turn = sha;
@@ -429,27 +441,22 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
         }
         let edited = s.ledger.edited.clone();
         let covered = extract_remember_covered_files(&inp.tool_input, &inp.cwd);
-        for c in &covered {
-            let exact_hits: Vec<String> = edited
-                .iter()
-                .filter(|p| p.as_str() == c.as_str())
-                .cloned()
-                .collect();
-            if !exact_hits.is_empty() {
-                for path in exact_hits {
-                    push_unique(&mut s.ledger.saved, &path);
+        for (c, repo) in &covered {
+            let mut hits: Vec<&String> = edited.iter().filter(|p| *p == c).collect();
+            if hits.is_empty() {
+                hits = edited
+                    .iter()
+                    .filter(|p| path_matches_covered(p, c))
+                    .collect();
+                // A short name that fits several edited paths says nothing about which.
+                if hits.len() > 1 {
+                    hits.clear();
                 }
-                continue;
             }
-            let suffix_hits: Vec<String> = edited
-                .iter()
-                .filter(|p| path_matches_covered(p, c))
-                .cloned()
-                .collect();
-            if suffix_hits.len() == 1
-                && let Some(only) = suffix_hits.first()
-            {
-                push_unique(&mut s.ledger.saved, only);
+            for path in hits {
+                if s.ledger.repo_pays(path, repo.as_deref(), &inp.cwd) {
+                    push_unique(&mut s.ledger.saved, path);
+                }
             }
         }
     }

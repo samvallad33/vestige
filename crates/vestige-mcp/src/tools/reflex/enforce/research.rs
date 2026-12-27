@@ -157,7 +157,18 @@ pub(super) fn memory_write_covers_research(tool_input: &Value) -> bool {
             })
 }
 
-pub(super) fn extract_remember_covered_files(tool_input: &Value, cwd: &str) -> Vec<String> {
+/// The files a `remember` call names, each with the repo the call names it in.
+pub(super) fn extract_remember_covered_files(
+    tool_input: &Value,
+    cwd: &str,
+) -> Vec<(String, Option<String>)> {
+    // The directory `remember` anchors to, in the order it reads them.
+    let named = v_str(tool_input, &["cwd", "repo_path", "repoPath"])
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(cwd).join(dir).to_string_lossy().into_owned());
+    let anchor = named.as_deref().map(find_git_root_for);
+    let base = named.as_deref().unwrap_or(cwd);
     let mut out = Vec::new();
     let mut push_raw = |raw: &str| {
         let trimmed = raw.trim();
@@ -167,7 +178,18 @@ pub(super) fn extract_remember_covered_files(tool_input: &Value, cwd: &str) -> V
             .unwrap_or(trimmed);
         let before_sym = stripped.split("::").next().unwrap_or(stripped);
         let parsed = vestige_core::codebase::AnchorDraft::parse(before_sym);
-        push_unique(&mut out, &normalize_repo_path(&parsed.file_path, cwd));
+        let covered = (
+            normalize_repo_path(&parsed.file_path, cwd),
+            // A call anchored to one repo does not speak for a file in another.
+            edit_repo_root(&parsed.file_path, base).filter(|found| {
+                anchor
+                    .as_ref()
+                    .is_none_or(|root| root.as_ref() == Some(found))
+            }),
+        );
+        if !out.contains(&covered) {
+            out.push(covered);
+        }
     };
     let collect_obj = |obj: &serde_json::Map<String, Value>, push: &mut dyn FnMut(&str)| {
         if let Some(arr) = obj.get("files").and_then(Value::as_array) {

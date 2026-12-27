@@ -116,6 +116,7 @@ pub(super) fn verify_effect_snapshots(
             continue;
         }
         push_unique(&mut ledger.edited, &rel);
+        ledger.note_edit_root(&rel, find_git_root_for(base));
         let old_s = String::from_utf8_lossy(&prev_snap.bytes);
         let new_s = String::from_utf8_lossy(&cur_bytes);
         if let Some(deny) = check_counterfactual_rejected_alternatives_with_scope(

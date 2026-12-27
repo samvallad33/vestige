@@ -179,7 +179,9 @@ pub(super) fn is_savable_repo_path(raw: &str, cwd: &str) -> bool {
         .is_some()
 }
 
-pub(in crate::tools::reflex) fn normalize_repo_path(raw: &str, cwd: &str) -> String {
+/// `raw` without its line range or symbol, joined to `cwd` and resolved on disk. Empty when
+/// `raw` names nothing.
+fn resolve_raw_path(raw: &str, cwd: &str) -> String {
     let base = raw.trim().split('#').next().unwrap_or("");
     let no_range = match base.rsplit_once(':') {
         Some((prefix, suffix))
@@ -201,11 +203,28 @@ pub(in crate::tools::reflex) fn normalize_repo_path(raw: &str, cwd: &str) -> Str
     } else {
         lexical_collapse_slashes(&format!("{}/{}", cwd.trim().replace('\\', "/"), trimmed))
     };
-    let resolved = if is_abs || !cwd.trim().is_empty() {
+    if is_abs || !cwd.trim().is_empty() {
         canonicalize_deepest_path(&combined)
     } else {
         combined
-    };
+    }
+}
+
+/// The repo `normalize_repo_path` makes `raw` relative to. Ask while `raw` still says where
+/// the file is: the relative path alone cannot.
+pub(super) fn edit_repo_root(raw: &str, cwd: &str) -> Option<String> {
+    let resolved = resolve_raw_path(raw, cwd);
+    if resolved.is_empty() {
+        return None;
+    }
+    find_git_root_for(&resolved).or_else(|| find_git_root_for(cwd))
+}
+
+pub(in crate::tools::reflex) fn normalize_repo_path(raw: &str, cwd: &str) -> String {
+    let resolved = resolve_raw_path(raw, cwd);
+    if resolved.is_empty() {
+        return String::new();
+    }
     if let Some(git_root) = find_git_root_for(&resolved).or_else(|| find_git_root_for(cwd))
         && let Some(rel) = strip_dir_prefix_rel(&resolved, &git_root)
     {

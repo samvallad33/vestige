@@ -49,8 +49,10 @@ pub(super) fn settle_from_store(g: &mut Global, session: &str, cwd: &str, storag
         tracing::error!("settle_from_store: failed to load superseded_node_ids; failing closed");
         return;
     };
-    let repo = RepoScope::new(cwd);
-    let node_settles = |node: &vestige_core::KnowledgeNode| -> bool {
+    // A debt is judged in the repo it was recorded in. The cwd stands in only when none was:
+    // it may be a scratch folder that matches no repo's memories.
+    let cwd_repo = RepoScope::new(cwd);
+    let node_settles = |node: &vestige_core::KnowledgeNode, repo: &RepoScope| -> bool {
         !retired.contains(&node.id)
             && node.suppression_count == 0
             && node.is_currently_valid()
@@ -62,6 +64,13 @@ pub(super) fn settle_from_store(g: &mut Global, session: &str, cwd: &str, storag
             })
     };
     for sha in g.session(session).ledger.unreceipted.clone() {
+        let commit_repo = g
+            .session(session)
+            .ledger
+            .commit_roots
+            .get(&sha)
+            .map(|root| RepoScope::new(root));
+        let repo = commit_repo.as_ref().unwrap_or(&cwd_repo);
         let mut texts = Vec::new();
         for id in storage
             .resolve_handle(&format!("commit:{sha}"))
@@ -71,7 +80,7 @@ pub(super) fn settle_from_store(g: &mut Global, session: &str, cwd: &str, storag
             .take(16)
         {
             if let Some(node) = storage.get_node(id).ok().flatten()
-                && node_settles(&node)
+                && node_settles(&node, repo)
             {
                 texts.push(node.content);
             }
@@ -85,31 +94,47 @@ pub(super) fn settle_from_store(g: &mut Global, session: &str, cwd: &str, storag
     }
     let (unsaved_paths, turn_started_ms) = {
         let s = g.session(session);
-        let paths: Vec<String> = s
+        let paths: Vec<(String, Vec<String>)> = s
             .ledger
             .edited
             .iter()
             .filter(|p| !s.ledger.saved.iter().any(|sv| path_matches_covered(p, sv)))
-            .cloned()
+            .map(|p| {
+                let roots = s.ledger.edited_roots.get(p).cloned();
+                (p.clone(), roots.unwrap_or_default())
+            })
             .collect();
         (paths, s.ledger.turn_started_ms)
     };
     if turn_started_ms > 0 && !unsaved_paths.is_empty() {
         let mut newly_saved = Vec::new();
-        for path in unsaved_paths {
+        for (path, roots) in unsaved_paths {
             let handle = format!("file:{path}");
-            let matched = storage
+            let recent: Vec<_> = storage
                 .resolve_handle(&handle)
                 .ids
                 .iter()
                 .rev()
                 .take(16)
-                .any(|id| {
-                    let Ok(Some(node)) = storage.get_node(id) else {
-                        return false;
-                    };
-                    node.created_at.timestamp_millis() >= turn_started_ms && node_settles(&node)
-                });
+                .filter_map(|id| storage.get_node(id).ok().flatten())
+                .filter(|node| node.created_at.timestamp_millis() >= turn_started_ms)
+                .collect();
+            // A memory that names no repo matches every repo, so it pays for none of them.
+            let settled_in = |repo: &RepoScope| {
+                recent.iter().any(|node| {
+                    node.tags.iter().any(|tag| {
+                        ["git-root:", "repo:", "project:", "codebase:"]
+                            .iter()
+                            .any(|prefix| tag.starts_with(prefix))
+                    }) && node_settles(node, repo)
+                })
+            };
+            // Every repo the path is owed in needs its own memory.
+            let matched = if roots.is_empty() {
+                settled_in(&cwd_repo)
+            } else {
+                roots.iter().all(|root| settled_in(&RepoScope::new(root)))
+            };
             if matched {
                 newly_saved.push(path);
             }
@@ -127,6 +152,21 @@ pub(super) fn settle_from_store(g: &mut Global, session: &str, cwd: &str, storag
     };
     if needs_research_settle {
         let turn_ms = g.session(session).ledger.turn_started_ms;
+        // Outside any repo, the repos this session edited or committed in stand for it.
+        let recorded_repos: Vec<RepoScope> = if find_git_root_for(cwd).is_none() {
+            let ledger = &g.session(session).ledger;
+            ledger
+                .edited_roots
+                .values()
+                .flatten()
+                .chain(ledger.commit_roots.values())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .map(|root| RepoScope::new(root))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let saved_research = ["research", "finding", "web-research"]
             .iter()
             .any(|handle| {
@@ -145,7 +185,8 @@ pub(super) fn settle_from_store(g: &mut Global, session: &str, cwd: &str, storag
                             .iter()
                             .any(|t| matches!(t.as_str(), "research" | "finding" | "web-research"));
                         node.created_at.timestamp_millis() >= turn_ms
-                            && node_settles(&node)
+                            && (node_settles(&node, &cwd_repo)
+                                || recorded_repos.iter().any(|r| node_settles(&node, r)))
                             && has_research_tag
                     })
             });
@@ -362,3 +403,7 @@ pub(super) fn is_ignored_or_ephemeral_shell_target(raw: &str, cwd: &str) -> bool
     }
     false
 }
+
+#[cfg(test)]
+#[path = "settle_tests.rs"]
+mod tests;

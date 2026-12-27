@@ -166,23 +166,24 @@ pub(super) fn debts(
         }
     }
     settle_from_store(g, &inp.session, &inp.cwd, storage);
-    let (shas, gaps, commits_snap, gates_snap) = {
+    let (shas, gaps, commits_snap, gates_snap, commit_roots) = {
         let s = g.session(&inp.session);
         (
             s.ledger.unreceipted.clone(),
             s.ledger.receipt_gaps.clone(),
             s.ledger.commits.clone(),
             s.ledger.gates.clone(),
+            s.ledger.commit_roots.clone(),
         )
     };
     for sha in shas {
         if vestige_hook::rules::waivers::is_waived(&waivers, &[&sha]) {
             continue;
         }
-        let repo_root = if inp.cwd.trim().is_empty() {
-            ".".to_string()
-        } else {
-            find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
+        let repo_root = match commit_roots.get(&sha) {
+            Some(root) => root.clone(),
+            None if inp.cwd.trim().is_empty() => ".".to_string(),
+            None => find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone()),
         };
         let facts_opt = commits_snap
             .iter()
@@ -322,13 +323,14 @@ pub(super) fn debts(
         }
         g.session(&inp.session).ledger.rejected_disk_debts = remaining_disk_debts;
     }
-    let (edited, saved, gates, last_prompt) = {
+    let (edited, saved, gates, last_prompt, edited_roots) = {
         let s = g.session(&inp.session);
         (
             s.ledger.edited.clone(),
             s.ledger.saved.clone(),
             s.ledger.gates.clone(),
             s.ledger.last_prompt.clone(),
+            s.ledger.edited_roots.clone(),
         )
     };
     if !inp.no_enforce && matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
@@ -343,38 +345,57 @@ pub(super) fn debts(
             .collect();
         if !unsaved.is_empty() {
             let wid = vestige_hook::rules::waivers::short_waiver_id("edit", &unsaved.join(","));
-            let repo_root = if inp.cwd.trim().is_empty() {
+            let cwd_root = if inp.cwd.trim().is_empty() {
                 ".".to_string()
             } else {
                 find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
             };
-            let files_vec: Vec<String> = unsaved.iter().map(|s| (*s).to_string()).collect();
-            let anchors: Vec<String> = files_vec
-                .iter()
-                .map(|f| {
-                    if f.contains(':') {
-                        f.clone()
-                    } else {
-                        format!("{f}:1")
+            // One call per repo: `remember` checks the files against its `repo_path`.
+            let mut by_root: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for path in &unsaved {
+                match edited_roots.get(*path) {
+                    Some(roots) if !roots.is_empty() => {
+                        for root in roots {
+                            by_root.entry(root).or_default().push(path);
+                        }
                     }
+                    _ => by_root.entry(&cwd_root).or_default().push(path),
+                }
+            }
+            let calls: Vec<String> = by_root
+                .into_iter()
+                .map(|(repo_root, files)| {
+                    let files_vec: Vec<String> = files.iter().map(|s| (*s).to_string()).collect();
+                    let anchors: Vec<String> = files_vec
+                        .iter()
+                        .map(|f| {
+                            if f.contains(':') {
+                                f.clone()
+                            } else {
+                                format!("{f}:1")
+                            }
+                        })
+                        .collect();
+                    let content = format!(
+                        "Updated {} to record what changed and why.",
+                        anchors.join(", ")
+                    );
+                    let tags = vec!["code-change".to_string()];
+                    let link_id = find_real_link_id(storage.as_ref(), &files, None);
+                    let ready_json = build_ready_remember_call_json(
+                        repo_root,
+                        &files_vec,
+                        &content,
+                        &tags,
+                        link_id.as_deref(),
+                    );
+                    format!("remember({ready_json})")
                 })
                 .collect();
-            let content = format!(
-                "Updated {} to record what changed and why.",
-                anchors.join(", ")
-            );
-            let tags = vec!["code-change".to_string()];
-            let link_id = find_real_link_id(storage.as_ref(), &unsaved, None);
-            let ready_json = build_ready_remember_call_json(
-                &repo_root,
-                &files_vec,
-                &content,
-                &tags,
-                link_id.as_deref(),
-            );
             reasons.push(format!(
-                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt [waive:{wid}]. Call: remember({ready_json})",
-                unsaved.join(", ")
+                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt [waive:{wid}]. Call: {}",
+                unsaved.join(", "),
+                calls.join(" and ")
             ));
         }
         if !grounded_idk {

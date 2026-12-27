@@ -89,6 +89,13 @@ pub(in crate::tools::reflex) struct TurnLedger {
     pub handles_told: Vec<String>,
     pub edited: Vec<String>,
     pub saved: Vec<String>,
+    /// The repos each path in `edited` is relative to, recorded while the full path was known.
+    /// More than one when the same relative path is owed in several repos.
+    #[serde(default)]
+    pub edited_roots: BTreeMap<String, Vec<String>>,
+    /// The repo each commit in `unreceipted` was made in.
+    #[serde(default)]
+    pub commit_roots: BTreeMap<String, String>,
     pub intentions: Vec<Intention>,
     pub stop_failure: Option<StopSnap>,
     #[serde(default)]
@@ -201,6 +208,38 @@ impl TurnLedger {
         self.pending_subagent_reservations = 0;
         if self.quarantined_subagent_ids.is_empty() {
             self.quarantined_subagent_error = None;
+        }
+    }
+
+    /// Records the repo of an edit. Call before the path leaves `saved`: a path that was
+    /// already paid for starts its list of repos over.
+    pub(super) fn note_edit_root(&mut self, path: &str, root: Option<String>) {
+        if self.saved.iter().any(|sv| path_matches_covered(path, sv)) {
+            self.edited_roots.remove(path);
+        }
+        if let Some(root) = root {
+            push_unique(
+                self.edited_roots.entry(path.to_string()).or_default(),
+                &root,
+            );
+        }
+    }
+
+    /// Whether a memory naming `path` in `repo` pays its debt: every repo the path is owed in
+    /// must be that one. With no repo recorded the cwd stands in, as it does for a stored
+    /// memory. A call that names no repo pays nothing.
+    pub(super) fn repo_pays(&self, path: &str, repo: Option<&str>, cwd: &str) -> bool {
+        let Some(repo) = repo else {
+            return false;
+        };
+        let tag = [format!("git-root:{repo}")];
+        match self
+            .edited_roots
+            .get(path)
+            .filter(|roots| !roots.is_empty())
+        {
+            Some(roots) => roots.iter().all(|root| RepoScope::new(root).matches(&tag)),
+            None => RepoScope::new(cwd).matches(&tag),
         }
     }
 
