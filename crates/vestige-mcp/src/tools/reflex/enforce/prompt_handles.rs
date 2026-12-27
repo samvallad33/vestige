@@ -79,14 +79,45 @@ pub(super) fn is_token_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+fn strip_line_suffix(raw: &str) -> &str {
+    let without_hash = raw
+        .rsplit_once("#L")
+        .filter(|(_, tail)| {
+            !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '-' || c == 'L')
+        })
+        .map_or(raw, |(head, _)| head);
+    if let Some((head, tail)) = without_hash.rsplit_once(':')
+        && !head.is_empty()
+        && head.len() > 1
+        && tail
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-')
+        && !tail.is_empty()
+    {
+        head
+    } else {
+        without_hash
+    }
+}
+
 pub(super) fn prompt_handles(prompt: &str) -> Vec<String> {
     let mut out = memory_handles(prompt);
     for token in prompt.split_whitespace() {
-        let token = token.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | '.' | ':' | ';')
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | '.' | ';'
+            )
         });
-        if token.contains('/') && !token.contains("://") && token.len() <= 240 {
-            push_unique(&mut out, token);
+        let trimmed = trimmed.trim_end_matches(':');
+        if (trimmed.contains('/') || trimmed.contains('\\'))
+            && !trimmed.contains("://")
+            && trimmed.len() <= 260
+        {
+            let normalized = strip_line_suffix(trimmed).replace('\\', "/");
+            if !normalized.is_empty() {
+                push_unique(&mut out, &normalized);
+            }
         }
     }
     out.truncate(MAX_CITATIONS);

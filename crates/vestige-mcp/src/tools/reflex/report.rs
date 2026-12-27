@@ -153,13 +153,23 @@ pub(super) fn ledger_at(dir: &Path, since: &str) -> Value {
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut prev: Option<String> = None;
     let (mut checked, mut breaks, mut firings) = (0usize, 0usize, 0usize);
-    let (mut chars, mut stops, mut resolutions, mut told, mut folds, mut saved) =
-        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (
+        mut chars,
+        mut stops,
+        mut resolutions,
+        mut told,
+        mut folds,
+        mut saved,
+        mut blocks,
+        mut proactive_injections,
+    ) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut injected, mut skipped, mut dropped, mut duplicates) = (0u64, 0u64, 0u64, 0u64);
     let mut by_event: BTreeMap<String, u64> = BTreeMap::new();
     let mut saved_by_tool: BTreeMap<String, u64> = BTreeMap::new();
     let mut sessions: Vec<String> = Vec::new();
     let mut last: VecDeque<Value> = VecDeque::new();
+    let mut recent_blocks: VecDeque<Value> = VecDeque::new();
+    let mut recent_injections: VecDeque<Value> = VecDeque::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             breaks += 1;
@@ -230,6 +240,45 @@ pub(super) fn ledger_at(dir: &Path, since: &str) -> Value {
         {
             sessions.push(s.to_string());
         }
+        if let Some(decision) = row
+            .pointer("/enforce/decision")
+            .and_then(Value::as_str)
+            .filter(|d| matches!(*d, "deny" | "block"))
+        {
+            blocks += 1;
+            recent_blocks.push_back(json!({
+                "ts": row.get("ts").cloned().unwrap_or(Value::Null),
+                "event": row.get("event").cloned().unwrap_or(Value::Null),
+                "tool": row.get("tool").cloned().unwrap_or(Value::Null),
+                "decision": decision,
+                "rule": row.pointer("/enforce/rule").cloned().unwrap_or(Value::Null),
+                "reason": row.pointer("/enforce/reason").cloned().unwrap_or(Value::Null),
+                "ms": row.get("ms").cloned().unwrap_or(Value::Null),
+                "digest": row.get("digest").cloned().unwrap_or(Value::Null),
+            }));
+            if recent_blocks.len() > 10 {
+                recent_blocks.pop_front();
+            }
+        }
+        if let Some(items) = row.get("reflexInjections").and_then(Value::as_array) {
+            for item in items {
+                proactive_injections += 1;
+                recent_injections.push_back(json!({
+                    "ts": row.get("ts").cloned().unwrap_or(Value::Null),
+                    "event": row.get("event").cloned().unwrap_or(Value::Null),
+                    "handle": item.get("handle").cloned().unwrap_or(Value::Null),
+                    "memoryId": item.get("memoryId").cloned().unwrap_or(Value::Null),
+                    "kind": item.get("kind").cloned().unwrap_or(Value::Null),
+                    "invariant": item.get("invariant").cloned().unwrap_or(Value::Null),
+                    "rejectedAlternatives": item.get("rejectedAlternatives").cloned().unwrap_or(Value::Null),
+                    "summary": item.get("summary").cloned().unwrap_or(Value::Null),
+                    "digest": row.get("digest").cloned().unwrap_or(Value::Null),
+                }));
+                if recent_injections.len() > 10 {
+                    recent_injections.pop_front();
+                }
+            }
+        }
         last.push_back(row);
         if last.len() > 10 {
             last.pop_front();
@@ -239,6 +288,8 @@ pub(super) fn ledger_at(dir: &Path, since: &str) -> Value {
         "ledger": path.display().to_string(),
         "since": since_label,
         "firings": firings,
+        "proactiveInjections": proactive_injections,
+        "blocks": blocks,
         "byEvent": by_event,
         "charsTold": chars,
         "stopsTold": told,
@@ -260,6 +311,117 @@ pub(super) fn ledger_at(dir: &Path, since: &str) -> Value {
             "breaks": breaks,
             "integrity": "reference_digest_not_signature",
         },
+        "recentInjections": recent_injections,
+        "recentBlocks": recent_blocks,
         "recent": last,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ledger_at_counts_and_lists_proactive_injections_and_blocks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let ts = Utc::now().to_rfc3339();
+        let mut inject_row = json!({
+            "v": 1,
+            "ts": ts,
+            "event": "UserPromptSubmit",
+            "session": "s1",
+            "host": "antigravity",
+            "tool": "",
+            "call": "",
+            "chars": 120,
+            "told": [],
+            "wrote": [],
+            "pending": 0,
+            "chainBreaks": 0,
+            "ms": 4,
+            "prev": "0".repeat(64),
+            "reflexInjections": [{
+                "handle": "file:crates/strata/src/store/mesh.rs",
+                "memoryId": "mem-000000000001e7fc",
+                "kind": "decision_why",
+                "invariant": "Keep explicit #[path] attributes on mesh submodules.",
+                "rejectedAlternatives": ["`mod fold;`: triggers duplicate_mod"],
+                "summary": "Vestige Reflex: [file:crates/strata/src/store/mesh.rs] (mem-000000000001e7fc) Invariant: Keep explicit #[path] attributes on mesh submodules."
+            }]
+        });
+        let d1 = ledger_digest(&inject_row);
+        if let Some(obj) = inject_row.as_object_mut() {
+            obj.insert("digest".into(), json!(d1));
+        }
+
+        let mut deny_row = json!({
+            "v": 1,
+            "ts": ts,
+            "event": "PreToolUse",
+            "session": "s1",
+            "host": "antigravity",
+            "tool": "edit_file",
+            "call": "c1",
+            "chars": 0,
+            "told": [],
+            "wrote": [],
+            "pending": 0,
+            "chainBreaks": 0,
+            "ms": 19,
+            "prev": d1,
+            "enforce": {
+                "decision": "deny",
+                "rule": "OP-REJECTED-ALT",
+                "reason": "Vestige Counterfactual Gate [OP-REJECTED-ALT]: blocked parsed_count.max(1)"
+            }
+        });
+        let d2 = ledger_digest(&deny_row);
+        if let Some(obj) = deny_row.as_object_mut() {
+            obj.insert("digest".into(), json!(d2));
+        }
+        std::fs::write(
+            dir.path().join("ledger.jsonl"),
+            format!("{inject_row}\n{deny_row}\n"),
+        )?;
+
+        let view = ledger_at(dir.path(), "24h");
+        assert_eq!(
+            view.get("proactiveInjections").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(view.get("blocks").and_then(Value::as_u64), Some(1));
+        let recent_inj = view
+            .get("recentInjections")
+            .and_then(Value::as_array)
+            .ok_or("missing recentInjections")?;
+        assert_eq!(recent_inj.len(), 1);
+        assert_eq!(
+            recent_inj
+                .first()
+                .and_then(|v| v.get("memoryId"))
+                .and_then(Value::as_str),
+            Some("mem-000000000001e7fc")
+        );
+        let recent_blk = view
+            .get("recentBlocks")
+            .and_then(Value::as_array)
+            .ok_or("missing recentBlocks")?;
+        assert_eq!(recent_blk.len(), 1);
+        assert_eq!(
+            recent_blk
+                .first()
+                .and_then(|v| v.get("rule"))
+                .and_then(Value::as_str),
+            Some("OP-REJECTED-ALT")
+        );
+        assert_eq!(
+            recent_blk
+                .first()
+                .and_then(|v| v.get("decision"))
+                .and_then(Value::as_str),
+            Some("deny")
+        );
+        Ok(())
+    }
 }

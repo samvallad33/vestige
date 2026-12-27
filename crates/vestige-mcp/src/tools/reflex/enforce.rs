@@ -34,6 +34,8 @@ mod offline;
 mod paths;
 #[path = "enforce/pre_tool.rs"]
 mod pre_tool;
+#[path = "enforce/proactive.rs"]
+mod proactive;
 #[path = "enforce/prompt_handles.rs"]
 mod prompt_handles;
 #[path = "enforce/rejected.rs"]
@@ -71,9 +73,10 @@ pub(in crate::tools::reflex) use observe::*;
 pub use offline::*;
 pub(in crate::tools::reflex) use paths::*;
 use pre_tool::pre_tool_decision;
+pub(in crate::tools::reflex) use proactive::ProactiveInjection;
 pub(in crate::tools::reflex) use prompt_handles::*;
 use rejected::{
-    active_decision_why_cached, active_decision_why_cached_with_scope,
+    active_decision_why_cached, active_decision_why_cached_with_scope, anchor_paths,
     build_protected_files_matcher, came_from_git, capture_effect_snapshots,
     check_counterfactual_rejected_alternatives_shell,
     check_counterfactual_rejected_alternatives_with_scope, compute_active_decision_why_files,

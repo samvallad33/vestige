@@ -252,8 +252,13 @@ pub async fn execute_with(
             enforce::decide(&mut g, &inp, storage, &text, &probes)
         };
         let overdue = decision.overdue_item.clone();
-        let extra = if inp.session.is_empty() {
-            json!({})
+        let proactive_injections = if inp.session.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut g.session(&inp.session).ledger.last_proactive_injections)
+        };
+        let mut extra = if inp.session.is_empty() {
+            decision.ledger.clone()
         } else {
             let s = g.session(&inp.session);
             if inp.event == "Stop" && decision.block_reason.is_none() && !decision.halt_loop {
@@ -278,6 +283,18 @@ pub async fn execute_with(
             }
             extra
         };
+        if !proactive_injections.is_empty() {
+            if !extra.is_object() {
+                extra = json!({});
+            }
+            if let Some(obj) = extra.as_object_mut() {
+                let items: Vec<Value> = proactive_injections
+                    .iter()
+                    .map(enforce::ProactiveInjection::to_json)
+                    .collect();
+                obj.insert("reflexInjections".into(), Value::Array(items));
+            }
+        }
         let pending_ledger = prepare_ledger_write(
             &mut g,
             &inp,

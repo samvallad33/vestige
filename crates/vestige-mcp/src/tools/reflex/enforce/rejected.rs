@@ -2,7 +2,7 @@ use super::*;
 
 /// `rel` and, for a Rust file, the module files that own it. Code split out of `foo.rs` into
 /// `foo/*.rs` stays guarded by the decisions anchored to `foo.rs` or `foo/mod.rs`.
-fn anchor_paths(rel: &str) -> Vec<String> {
+pub(super) fn anchor_paths(rel: &str) -> Vec<String> {
     let mut out = vec![rel.to_string()];
     if is_rust_file(rel) {
         let mut inner = rel;

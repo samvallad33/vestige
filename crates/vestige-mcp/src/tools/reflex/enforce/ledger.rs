@@ -173,6 +173,8 @@ pub(in crate::tools::reflex) struct TurnLedger {
     pub spawned_subagent_ids: Vec<String>,
     #[serde(skip)]
     pub pending_subagent_reservations: u32,
+    #[serde(skip)]
+    pub last_proactive_injections: Vec<super::proactive::ProactiveInjection>,
     #[serde(default)]
     pub touched_repo_roots: Vec<String>,
 }

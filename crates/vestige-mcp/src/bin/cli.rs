@@ -58,6 +58,8 @@ mod hooks_ingest;
 mod maintenance;
 #[path = "cli/recall_project.rs"]
 mod recall_project;
+#[path = "cli/reflex_watch.rs"]
+mod reflex_watch;
 #[path = "cli/scan_backfill.rs"]
 mod scan_backfill;
 #[path = "cli/selftest_export.rs"]
@@ -334,6 +336,18 @@ enum Commands {
         since: String,
         #[arg(long, num_args = 1..)]
         replay: Vec<PathBuf>,
+        /// Stream proactive Reflex injections and reactive Operator stops live
+        #[arg(long)]
+        watch: bool,
+        /// Number of recent events to display on startup with --watch
+        #[arg(long, default_value_t = 10)]
+        last: usize,
+        /// Include Operator PASS events in --watch output
+        #[arg(long)]
+        all: bool,
+        /// Emit raw JSON lines in --watch mode
+        #[arg(long)]
+        json: bool,
     },
     /// Call Coach (#520): offline replay of recorded tool calls against rules CC-001..CC-012
     Coach {
@@ -937,7 +951,20 @@ fn main() -> anyhow::Result<()> {
             accept_wal_snapshot,
         } => run_migrate_to_strata(&from, to, dry_run, accept_wal_snapshot),
         Commands::StrataVerify { dir, expect_key } => run_strata_verify(dir, expect_key),
-        Commands::Reflex { since, replay } => run_reflex(since, replay),
+        Commands::Reflex {
+            since,
+            replay,
+            watch,
+            last,
+            all,
+            json,
+        } => {
+            if watch {
+                reflex_watch::run_reflex_watch(&cli_data_dir()?, last, all, json)
+            } else {
+                run_reflex(since, replay)
+            }
+        }
         Commands::Coach { replay } => run_coach(replay),
         Commands::VerifyProof { args } => std::process::exit(strata::proof::cli::run(&args)),
         Commands::Export {

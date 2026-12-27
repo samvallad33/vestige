@@ -23,6 +23,7 @@ pub(in crate::tools::reflex) fn decide(
             let pre_t0 = Instant::now();
             pre_tool_security_gates(g, inp, storage, &mut d);
             emit_reflex_pre_tool_telemetry(inp, storage.data_dir(), &d, pre_t0.elapsed());
+            d.ledger = pre_tool_ledger_entry(&d);
         }
         return d;
     }
@@ -32,6 +33,7 @@ pub(in crate::tools::reflex) fn decide(
             let pre_t0 = Instant::now();
             pre_tool_decision(g, inp, storage, &mut d);
             emit_reflex_pre_tool_telemetry(inp, storage.data_dir(), &d, pre_t0.elapsed());
+            d.ledger = pre_tool_ledger_entry(&d);
         }
         "PermissionRequest" => permit_decision(g, inp, &mut d),
         "PermissionDenied" => permission_denied_decision(g, inp, &mut d),
@@ -57,15 +59,42 @@ pub(in crate::tools::reflex) fn decide(
     }
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
         let blocks = g.session(&inp.session).ledger.stop_blocks;
-        d.ledger = json!({
-            "enforce": {
-                "decision": if d.block_reason.is_some() { "block" } else { "allow" },
-                "stopBlocks": blocks,
-                "overdue": d.overdue_item.is_some(),
-            }
+        let mut enforce = json!({
+            "decision": if d.block_reason.is_some() { "block" } else { "allow" },
+            "stopBlocks": blocks,
+            "overdue": d.overdue_item.is_some(),
         });
+        if let Some(ref reason) = d.block_reason
+            && let Some(obj) = enforce.as_object_mut()
+        {
+            obj.insert("rule".into(), json!(extract_reflex_rule_tag(reason)));
+            obj.insert("reason".into(), json!(reason));
+        }
+        d.ledger = json!({ "enforce": enforce });
     }
     d
+}
+
+pub(super) fn pre_tool_ledger_entry(d: &HostDecision) -> Value {
+    let denied =
+        d.permission_decision.as_deref() == Some("deny") || d.block_reason.is_some() || d.halt_loop;
+    if !denied {
+        return json!({ "enforce": { "decision": "allow" } });
+    }
+    let reason = d
+        .permission_reason
+        .as_deref()
+        .or(d.block_reason.as_deref())
+        .or(d.stop_reason.as_deref())
+        .unwrap_or("");
+    let rule = extract_reflex_rule_tag(reason);
+    json!({
+        "enforce": {
+            "decision": "deny",
+            "rule": rule,
+            "reason": reason,
+        }
+    })
 }
 
 pub(super) fn extract_reflex_rule_tag(reason: &str) -> &str {
@@ -282,30 +311,7 @@ pub(super) fn note_intentions(g: &mut Global, inp: &Input) {
 }
 
 pub(super) fn handle_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
-    let mut lines = Vec::new();
-    let handles = prompt_handles(&inp.prompt);
-    if handles.is_empty() {
-        return lines;
-    }
-    let held = held_ids(g, &inp.session, &inp.agent);
-    let s = g.session(&inp.session);
-    for handle in handles {
-        if s.ledger.handles_told.iter().any(|h| h == &handle) {
-            continue;
-        }
-        let resolution = storage.resolve_handle(&handle);
-        let [id] = resolution.ids.as_slice() else {
-            continue;
-        };
-        s.ledger.handles_told.push(handle.clone());
-        if !held.contains(id) {
-            lines.push(format!("Vestige ledger: {handle} is on the log as {id}."));
-            if lines.len() == 4 {
-                break;
-            }
-        }
-    }
-    lines
+    proactive::proactive_handle_lines(g, inp, storage)
 }
 
 pub(super) fn scope_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
@@ -334,4 +340,29 @@ pub(super) fn scope_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_tool_ledger_entry_records_denial_rule_and_reason() {
+        let mut d = HostDecision::default();
+        d.deny_pre_tool(
+            "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Edit to `witness.rs` re-introduces `parsed_count.max(1)`.",
+        );
+        let entry = pre_tool_ledger_entry(&d);
+        assert_eq!(entry.pointer("/enforce/decision").and_then(Value::as_str), Some("deny"));
+        assert_eq!(entry.pointer("/enforce/rule").and_then(Value::as_str), Some("OP-REJECTED-ALT"));
+        assert!(
+            entry
+                .pointer("/enforce/reason")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.contains("parsed_count.max(1)"))
+        );
+
+        let allow = pre_tool_ledger_entry(&HostDecision::default());
+        assert_eq!(allow.pointer("/enforce/decision").and_then(Value::as_str), Some("allow"));
+    }
 }
