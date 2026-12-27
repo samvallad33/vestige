@@ -17,7 +17,8 @@
           {
             "type": "command",
             "command": "vestige-hook dispatch claude-code UserPromptSubmit --with-reflex",
-            "timeout": 15
+            "timeout": 15,
+            "onFailure": "block"
           }
         ]
       }
@@ -87,7 +88,8 @@
           {
             "type": "command",
             "command": "vestige-hook dispatch claude-code PreCompact --with-reflex",
-            "timeout": 15
+            "timeout": 15,
+            "onFailure": "block"
           }
         ]
       }

@@ -1,7 +1,7 @@
 use super::{
-    CLINE_EVENTS, Map, NativeInitFileChange, Path, build_antigravity_hooks_doc, ensure_obj_field,
-    fs, json, read_json_object_or_empty, remove_file_if_present, shell_quote, write_json_doc,
-    write_text_file,
+    CLINE_EVENTS, HOOK_HOST_TIMEOUT_MS, Map, NativeInitFileChange, Path,
+    build_antigravity_hooks_doc, ensure_obj_field, fs, json, read_json_object_or_empty,
+    remove_file_if_present, shell_quote, write_json_doc, write_text_file,
 };
 
 pub(super) fn install_antigravity_plugin_bundle(
@@ -203,7 +203,7 @@ function callVestigeHook(event, payload, cwd) {{
       cwd,
       input: JSON.stringify({{ ...payload, hook_event_name: event, cwd }}),
       encoding: "utf8",
-      timeout: 12000,
+      timeout: {HOOK_HOST_TIMEOUT_MS},
       windowsHide: true,
     }}
   );

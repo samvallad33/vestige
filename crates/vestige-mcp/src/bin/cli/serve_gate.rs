@@ -182,21 +182,51 @@ pub(super) async fn open_cli_attach_point(
     }
 }
 
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "CLI subcommand handler receives owned clap arguments and matches Result<()> dispatch"
-)]
-pub(super) fn run_gate_hook(source: String, write_receipt: bool) -> anyhow::Result<()> {
+const MAX_HOOK_STDIN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Ends a hook entry point that reached no verdict. Hosts run the action on any
+/// exit code but 2. Antigravity runs it on any non-zero code, so it gets a JSON
+/// answer instead.
+fn exit_blocked(runtime: &str, event: &str, reason: &str) -> ! {
+    let msg = format!("Vestige gate (OP-HOOK-ENTRY): {reason}; blocked fail-closed.");
+    if runtime.eq_ignore_ascii_case("antigravity") {
+        let is_stop = event.to_ascii_lowercase().ends_with("stop");
+        let decision = if is_stop { "continue" } else { "deny" };
+        let out = json!({ "decision": decision, "reason": msg });
+        let _ = writeln!(std::io::stdout(), "{out}");
+        let _ = std::io::stdout().flush();
+        std::process::exit(0);
+    }
+    let _ = writeln!(std::io::stderr(), "{msg}");
+    std::process::exit(2);
+}
+
+/// A panic would exit with a code the host ignores. Release builds abort on
+/// panic, so the hook is the only place left to choose the code.
+fn block_on_panic(runtime: String, event: String) {
+    std::panic::set_hook(Box::new(move |info| {
+        exit_blocked(&runtime, &event, &format!("hook panicked: {info}"));
+    }));
+}
+
+pub(super) fn run_gate_hook(source: &str, write_receipt: bool) {
+    // `gate hook` answers with exit codes for every source, errors included.
+    block_on_panic(String::new(), String::new());
+    if let Err(err) = gate_hook(source, write_receipt) {
+        exit_blocked("", "", &err.to_string());
+    }
+}
+
+fn gate_hook(source: &str, write_receipt: bool) -> anyhow::Result<()> {
     use std::io::Read;
-    const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
     let mut raw = String::new();
     let n = std::io::stdin()
-        .take(MAX_STDIN_BYTES + 1)
+        .take(MAX_HOOK_STDIN_BYTES + 1)
         .read_to_string(&mut raw)?;
-    if n as u64 > MAX_STDIN_BYTES {
-        anyhow::bail!("stdin payload exceeds {MAX_STDIN_BYTES} byte cap");
+    if n as u64 > MAX_HOOK_STDIN_BYTES {
+        anyhow::bail!("stdin payload exceeds {MAX_HOOK_STDIN_BYTES} byte cap");
     }
-    let mut req = vestige_mcp::native_gate::request_from_hook_stdin(&source, &raw);
+    let mut req = vestige_mcp::native_gate::request_from_hook_stdin(source, &raw);
     if req.runtime == "self-test" {
         req.runtime = "external".to_string();
     }
@@ -384,34 +414,48 @@ pub(super) fn resolve_vestige_hook_binary() -> PathBuf {
     PathBuf::from(bin_name)
 }
 
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "CLI subcommand handler receives owned clap arguments"
-)]
+/// The child's answer stands only when the host acts on its exit code.
+fn child_answer_stands(code: Option<i32>, runtime: &str) -> bool {
+    code == Some(0) || (code == Some(2) && !runtime.eq_ignore_ascii_case("antigravity"))
+}
+
 pub(super) fn run_hook_dispatch(
-    runtime: String,
-    event: String,
+    runtime: &str,
+    event: &str,
+    data_dir: Option<PathBuf>,
+    mode: Option<String>,
+    no_enforce: bool,
+    write_receipt: bool,
+) {
+    block_on_panic(runtime.to_string(), event.to_string());
+    if let Err(err) = dispatch_hook(runtime, event, data_dir, mode, no_enforce, write_receipt) {
+        exit_blocked(runtime, event, &err.to_string());
+    }
+}
+
+fn dispatch_hook(
+    runtime: &str,
+    event: &str,
     data_dir: Option<PathBuf>,
     mode: Option<String>,
     no_enforce: bool,
     write_receipt: bool,
 ) -> anyhow::Result<()> {
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::process::Stdio;
-    const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
     let mut raw = Vec::new();
     let n = std::io::stdin()
-        .take(MAX_STDIN_BYTES + 1)
+        .take(MAX_HOOK_STDIN_BYTES + 1)
         .read_to_end(&mut raw)?;
-    if n as u64 > MAX_STDIN_BYTES {
-        anyhow::bail!("stdin payload exceeds {MAX_STDIN_BYTES} byte cap");
+    if n as u64 > MAX_HOOK_STDIN_BYTES {
+        anyhow::bail!("stdin payload exceeds {MAX_HOOK_STDIN_BYTES} byte cap");
     }
 
     let hook_bin = resolve_vestige_hook_binary();
     let mut cmd = Command::new(&hook_bin);
     cmd.arg("dispatch")
-        .arg(&runtime)
-        .arg(&event)
+        .arg(runtime)
+        .arg(event)
         .arg("--with-reflex");
     if let Some(dir) = data_dir
         .filter(|p| !p.as_os_str().is_empty())
@@ -432,16 +476,12 @@ pub(super) fn run_hook_dispatch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!(
-                "OP-HOOK-BIN-MISSING: failed to spawn canonical `{}` ({err}); refusing split-brain fallback",
-                hook_bin.display()
-            );
-            std::process::exit(2);
-        }
-    };
+    let mut child = cmd.spawn().map_err(|err| {
+        anyhow::anyhow!(
+            "OP-HOOK-BIN-MISSING: failed to spawn canonical `{}` ({err}); refusing split-brain fallback",
+            hook_bin.display()
+        )
+    })?;
     let mut stdin_pipe = child
         .stdin
         .take()
@@ -464,15 +504,22 @@ pub(super) fn run_hook_dispatch(
     if !output.stderr.is_empty() {
         std::io::stderr().write_all(&output.stderr)?;
     }
+    let code = output.status.code();
+    if !child_answer_stands(code, runtime) {
+        anyhow::bail!("vestige-hook ended without a verdict ({})", output.status);
+    }
     if !output.stdout.is_empty() {
         std::io::stdout().write_all(&output.stdout)?;
     }
-    let code = output.status.code().unwrap_or(2);
-    if code != 0 {
-        std::process::exit(code);
+    if code == Some(2) {
+        std::process::exit(2);
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "serve_gate/tests.rs"]
+mod tests;
 
 pub(super) fn truncate(s: &str, max_chars: usize) -> String {
     let s = s.replace('\n', " ");

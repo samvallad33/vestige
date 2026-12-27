@@ -46,6 +46,9 @@ use plugins::{
     uninstall_antigravity_plugin_bundle, uninstall_cline_hook_scripts, uninstall_opencode_plugin,
 };
 pub use proxy::*;
+#[cfg(test)]
+#[path = "native_init_proxy/tests.rs"]
+mod tests;
 
 #[derive(Debug, Clone, Default)]
 pub struct NativeInitOptions {
@@ -116,6 +119,11 @@ struct RuntimeSpec {
     hook_shape: HookShape,
     events: &'static [&'static str],
 }
+
+/// Timeout written into host hook entries: 3 s above the hook's own watchdog,
+/// so the hook blocks by itself before the host gives up and proceeds.
+const HOOK_HOST_TIMEOUT_SECS: u64 = vestige_hook::HOOK_WATCHDOG_MS / 1000 + 3;
+const HOOK_HOST_TIMEOUT_MS: u64 = HOOK_HOST_TIMEOUT_SECS * 1000;
 
 const CLINE_EVENTS: &[&str] = &[
     "TaskStart",

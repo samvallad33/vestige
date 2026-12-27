@@ -1,11 +1,12 @@
 use super::{
-    HookShape, Map, McpShape, NativeInitFileChange, NativeInitOptions, NativeInitReport, Path,
-    RuntimeSpec, Value, backup_and_write_atomic, ensure_arr_field, ensure_obj_field, fs, json,
-    powershell_quote, push_event_hook, push_unique_hook, read_json_object_or_empty,
-    remove_file_if_present, remove_legacy_hooks, remove_vestige_hooks_from_json,
-    runtime_is_detected, shell_quote, strip_vestige_codex_toml_section,
-    uninstall_antigravity_plugin_bundle, uninstall_cline_hook_scripts, uninstall_opencode_plugin,
-    unwrap_and_remove_vestige_mcp_servers, write_json_doc,
+    HOOK_HOST_TIMEOUT_MS, HOOK_HOST_TIMEOUT_SECS, HookShape, Map, McpShape, NativeInitFileChange,
+    NativeInitOptions, NativeInitReport, Path, RuntimeSpec, Value, backup_and_write_atomic,
+    ensure_arr_field, ensure_obj_field, fs, json, powershell_quote, push_event_hook,
+    push_unique_hook, read_json_object_or_empty, remove_file_if_present, remove_legacy_hooks,
+    remove_vestige_hooks_from_json, runtime_is_detected, shell_quote,
+    strip_vestige_codex_toml_section, uninstall_antigravity_plugin_bundle,
+    uninstall_cline_hook_scripts, uninstall_opencode_plugin, unwrap_and_remove_vestige_mcp_servers,
+    write_json_doc,
 };
 
 pub(super) fn merge_hooks_into_json(
@@ -82,7 +83,7 @@ pub(super) fn merge_hooks_into_json(
                 push_event_hook(
                     hooks_obj,
                     "SessionStart",
-                    json!({"hooks": [{"type": "command", "command": command, "timeout": 8}]}),
+                    json!({"hooks": [{"type": "command", "command": command, "timeout": HOOK_HOST_TIMEOUT_SECS}]}),
                     "capsule --data-dir",
                 );
             }
@@ -99,8 +100,16 @@ pub(super) fn merge_hooks_into_json(
                 }
                 handler.insert("type".into(), json!("command"));
                 handler.insert("command".into(), json!(mk_cmd(ev)));
-                handler.insert("timeout".into(), json!(if is_ms { 15000 } else { 15 }));
-                if is_pre && !is_ms && rt.id != "codex" {
+                let timeout = if is_ms {
+                    HOOK_HOST_TIMEOUT_MS
+                } else {
+                    HOOK_HOST_TIMEOUT_SECS
+                };
+                handler.insert("timeout".into(), json!(timeout));
+                // Events where a failed hook can still stop the action. Stop
+                // events are left out: blocking there keeps the agent running.
+                let can_block = is_pre || matches!(ev, "UserPromptSubmit" | "PreCompact");
+                if can_block && !is_ms && rt.id != "codex" {
                     handler.insert("onFailure".into(), json!("block"));
                 }
                 let mut group = Map::new();
@@ -127,7 +136,7 @@ pub(super) fn merge_hooks_into_json(
                 );
                 let mut entry = Map::from_iter([
                     ("command".into(), json!(mk_cmd(ev))),
-                    ("timeout".into(), json!(12)),
+                    ("timeout".into(), json!(HOOK_HOST_TIMEOUT_SECS)),
                     ("failClosed".into(), json!(fail_closed)),
                 ]);
                 if matches!(ev, "preToolUse" | "postToolUse" | "postToolUseFailure") {
@@ -149,7 +158,7 @@ pub(super) fn merge_hooks_into_json(
                     "type": "command",
                     "bash": mk_cmd(ev),
                     "powershell": mk_ps_cmd(ev),
-                    "timeoutSec": 15,
+                    "timeoutSec": HOOK_HOST_TIMEOUT_SECS,
                 });
                 push_event_hook(hooks_obj, ev, entry, &marker);
             }
@@ -204,7 +213,7 @@ pub(super) fn merge_hooks_into_json(
                     "name": format!("vestige-{}", ev.to_ascii_lowercase()),
                     "matcher": ".*",
                     "command": mk_cmd(ev),
-                    "timeout": 12,
+                    "timeout": HOOK_HOST_TIMEOUT_SECS,
                 });
                 push_event_hook(hooks_obj, ev, entry, &marker);
             }
@@ -222,7 +231,7 @@ pub(super) fn merge_hooks_into_json(
                     entry.insert("matcher".into(), json!("*"));
                 }
                 entry.insert("command".into(), json!(mk_cmd(ev)));
-                entry.insert("timeout_ms".into(), json!(12000));
+                entry.insert("timeout_ms".into(), json!(HOOK_HOST_TIMEOUT_MS));
                 push_event_hook(hooks_obj, ev, Value::Object(entry), &marker);
             }
         }

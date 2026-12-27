@@ -1056,10 +1056,16 @@ fn main() -> anyhow::Result<()> {
                 no_enforce,
                 no_receipt,
                 with_reflex: _,
-            } => run_hook_dispatch(runtime, event, data_dir, mode, no_enforce, !no_receipt),
+            } => {
+                run_hook_dispatch(&runtime, &event, data_dir, mode, no_enforce, !no_receipt);
+                Ok(())
+            }
         },
         Commands::Gate { command } => match command {
-            GateCommands::Hook { source, no_receipt } => run_gate_hook(source, !no_receipt),
+            GateCommands::Hook { source, no_receipt } => {
+                run_gate_hook(&source, !no_receipt);
+                Ok(())
+            }
             GateCommands::Check {
                 tool,
                 command,

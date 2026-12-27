@@ -163,8 +163,8 @@ pub(super) fn arm_hook_watchdog() {
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(12_000)
-        .min(12_000);
+        .unwrap_or(vestige_hook::HOOK_WATCHDOG_MS)
+        .min(vestige_hook::HOOK_WATCHDOG_MS);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(ms));
         exit_fail_closed(
