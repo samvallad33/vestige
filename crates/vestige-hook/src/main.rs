@@ -53,6 +53,8 @@ mod passport_paths;
 mod prompt_memory;
 #[path = "main/protected_paths.rs"]
 mod protected_paths;
+#[path = "main/ps_inert.rs"]
+mod ps_inert;
 #[path = "main/readonly.rs"]
 mod readonly;
 #[path = "main/readonly_inline.rs"]
@@ -128,6 +130,7 @@ use prompt_memory::{
     reset_stop_rule_blocks, resolve_extra_rule_dirs, stop_block_counter_path,
     try_daemon_prompt_memory,
 };
+use ps_inert::ps_inert_values;
 use protected_paths::{
     check_protected_attach_token_shell, cwd_is_vestige_referee_workspace,
     has_unquoted_file_redirect_target, is_protected_attach_token_path, is_protected_kernel_path,
@@ -462,6 +465,8 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             }
         }
 
+        let inert = ps_inert_values(is_ps, &effective_shell, &mut segs);
+
         // Unwrap variable-renamed & ANSI-C escaped e-graph segments (`export X=git; $X ...`, `$'\x2e\x65\x6e\x76'`)
         // directly from token lists so quoted regex/argument tokens containing `|` or `;` are NEVER re-split!
         for canon_toks in vestige_hook::egraph_fence::split_for_exec_token_lists(&effective_shell) {
@@ -514,6 +519,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             if let Some(head_tok) = strip_shell_wrappers(&seg.raw_toks).first()
                 && (head_tok.contains("$(") || head_tok.contains('`'))
                 && resolve_static_echo_cmdsub(&seg.raw).is_none()
+                && !inert.covers(&seg.raw)
             {
                 return deny_verdict(
                     started,
@@ -521,7 +527,8 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     "Dynamic command substitution in executable position is blocked fail-closed.",
                 );
             }
-            if exe.starts_with('!') && exe.len() > 1 {
+            // PowerShell has no history expansion; `!$x` and `!(...)` are negation there.
+            if !is_ps && exe.starts_with('!') && exe.len() > 1 {
                 return deny_verdict(
                     started,
                     "OP-002",

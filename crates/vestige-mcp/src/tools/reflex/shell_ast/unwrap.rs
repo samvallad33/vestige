@@ -1,6 +1,6 @@
 use super::{
     IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, ShellAnalysis, record_target_word,
-    walk_compound_list, word_has_dynamic_expansion,
+    walk_compound_list, walk_in_subshell, walk_redirect_values, word_has_dynamic_expansion,
 };
 
 pub(super) fn find_dash_c_script(
@@ -175,7 +175,16 @@ pub(super) fn is_env_assignment(word: &str) -> bool {
             .all(|(idx, b)| b == b'_' || b.is_ascii_alphabetic() || (idx > 0 && b.is_ascii_digit()))
 }
 
+/// `1`, `2`, `-` or `1-`, as in `2>&1` and `>&-`.
+fn names_descriptor(word: &str) -> bool {
+    word.strip_suffix('-')
+        .unwrap_or(word)
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+}
+
 pub(super) fn inspect_io_redirect(redir: &IoRedirect, depth: usize, analysis: &mut ShellAnalysis) {
+    walk_redirect_values(redir, depth, analysis);
     match redir {
         IoRedirect::File(_, kind, target) => {
             let is_mutating = matches!(
@@ -186,6 +195,21 @@ pub(super) fn inspect_io_redirect(redir: &IoRedirect, depth: usize, analysis: &m
                     | IoFileRedirectKind::Clobber
             );
             if !is_mutating {
+                match target {
+                    IoFileRedirectTarget::ProcessSubstitution(_, subshell) => {
+                        walk_in_subshell(analysis, |value| {
+                            walk_compound_list(&subshell.list, depth, value);
+                        });
+                    }
+                    // `>&word` writes a file unless the word names a descriptor.
+                    IoFileRedirectTarget::Duplicate(word)
+                        if matches!(kind, IoFileRedirectKind::DuplicateOutput)
+                            && !names_descriptor(&word.value) =>
+                    {
+                        record_target_word(&word.value, analysis);
+                    }
+                    _ => {}
+                }
                 return;
             }
             match target {
@@ -194,7 +218,9 @@ pub(super) fn inspect_io_redirect(redir: &IoRedirect, depth: usize, analysis: &m
                 }
                 IoFileRedirectTarget::ProcessSubstitution(_, subshell) => {
                     analysis.has_dynamic_write = true;
-                    walk_compound_list(&subshell.list, depth, analysis);
+                    walk_in_subshell(analysis, |child| {
+                        walk_compound_list(&subshell.list, depth, child);
+                    });
                 }
                 IoFileRedirectTarget::Duplicate(word) => {
                     if word_has_dynamic_expansion(&word.value) {

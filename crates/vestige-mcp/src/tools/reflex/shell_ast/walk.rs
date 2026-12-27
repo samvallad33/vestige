@@ -3,7 +3,7 @@ use super::{
     Parser, ParserOptions, RedirectList, ShellAnalysis, SimpleCommand, ast, exe_basename,
     extract_mutating_command_targets, find_dash_c_script, inspect_io_redirect, unquote_word,
     unwrap_env, unwrap_nice, unwrap_simple_prefix, unwrap_stdbuf, unwrap_sudo, unwrap_timeout,
-    word_has_dynamic_expansion,
+    walk_as_word, walk_in_subshell, walk_test_expr, walk_value_text, word_has_dynamic_expansion,
 };
 
 pub(super) fn is_short_flag_with_n(arg: &str) -> bool {
@@ -101,15 +101,34 @@ pub(super) fn walk_compound_command(
     analysis: &mut ShellAnalysis,
 ) {
     match cmd {
-        CompoundCommand::Arithmetic(_) | CompoundCommand::ExtendedTest(_) => {}
+        // Quotes do not stop expansion inside arithmetic (`(( a['$(cmd)'] ))` runs `cmd`).
+        CompoundCommand::Arithmetic(c) => walk_value_text(&c.expr.value, true, depth, analysis),
+        CompoundCommand::ExtendedTest(c) => walk_test_expr(&c.expr, depth, analysis),
         CompoundCommand::ArithmeticForClause(c) => {
+            for expr in [&c.initializer, &c.condition, &c.updater]
+                .into_iter()
+                .flatten()
+            {
+                walk_value_text(&expr.value, true, depth, analysis);
+            }
             walk_compound_list(&c.body.list, depth, analysis);
         }
         CompoundCommand::BraceGroup(c) => walk_compound_list(&c.list, depth, analysis),
-        CompoundCommand::Subshell(c) => walk_compound_list(&c.list, depth, analysis),
-        CompoundCommand::ForClause(c) => walk_compound_list(&c.body.list, depth, analysis),
+        CompoundCommand::Subshell(c) => walk_in_subshell(analysis, |child| {
+            walk_compound_list(&c.list, depth, child);
+        }),
+        CompoundCommand::ForClause(c) => {
+            for word in c.values.iter().flatten() {
+                walk_value_text(&word.value, false, depth, analysis);
+            }
+            walk_compound_list(&c.body.list, depth, analysis);
+        }
         CompoundCommand::CaseClause(c) => {
+            walk_value_text(&c.value.value, false, depth, analysis);
             for item in &c.cases {
+                for pattern in &item.patterns {
+                    walk_value_text(&pattern.value, false, depth, analysis);
+                }
                 if let Some(inner) = &item.cmd {
                     walk_compound_list(inner, depth, analysis);
                 }
@@ -131,7 +150,12 @@ pub(super) fn walk_compound_command(
             walk_compound_list(&c.0, depth, analysis);
             walk_compound_list(&c.1.list, depth, analysis);
         }
-        CompoundCommand::Coprocess(c) => walk_command(&c.body, depth, analysis),
+        CompoundCommand::Coprocess(c) => {
+            if let Some(name) = &c.name {
+                walk_value_text(&name.value, false, depth, analysis);
+            }
+            walk_command(&c.body, depth, analysis);
+        }
     }
 }
 
@@ -157,11 +181,14 @@ pub(super) fn walk_simple_command(
                 }
                 CommandPrefixOrSuffixItem::Word(word) => raw_words.push(word.value.clone()),
                 CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
+                    walk_value_text(&word.value, false, depth, analysis);
                     raw_assignments.push(unquote_word(&word.value));
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(_, subshell) => {
                     analysis.has_dynamic_write = true;
-                    walk_compound_list(&subshell.list, depth, analysis);
+                    walk_in_subshell(analysis, |child| {
+                        walk_compound_list(&subshell.list, depth, child);
+                    });
                 }
             }
         }
@@ -187,7 +214,9 @@ pub(super) fn walk_simple_command(
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(_, subshell) => {
                     analysis.has_dynamic_write = true;
-                    walk_compound_list(&subshell.list, depth, analysis);
+                    walk_in_subshell(analysis, |child| {
+                        walk_compound_list(&subshell.list, depth, child);
+                    });
                 }
             }
         }
@@ -201,101 +230,9 @@ pub(super) fn walk_simple_command(
     }
 
     for raw_w in &raw_words {
-        if raw_w.contains("$(") || raw_w.contains('`') {
-            let subs = extract_embedded_substitutions(raw_w);
-            if !subs.is_empty() {
-                analysis.has_dynamic_write = true;
-                for inner in subs {
-                    if depth < MAX_WRAPPER_DEPTH {
-                        parse_into(&inner, depth + 1, analysis);
-                    }
-                }
-            }
-        }
+        walk_as_word(raw_w, depth, analysis);
     }
     process_unwrapped_command(raw_assignments, &raw_words, depth, analysis);
-}
-
-pub(super) fn extract_embedded_substitutions(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < bytes.len() {
-        let b = bytes.get(i).copied().unwrap_or_default();
-        if b == b'\\' && !in_single {
-            i += 2;
-            continue;
-        }
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-            i += 1;
-            continue;
-        }
-        if b == b'"' && !in_single {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if in_single {
-            i += 1;
-            continue;
-        }
-        if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
-            // Skip POSIX arithmetic expansion `$((...))`.
-            if bytes.get(i + 2) == Some(&b'(') {
-                let mut depth = 2usize;
-                let mut j = i + 3;
-                while j < bytes.len() && depth > 0 {
-                    match bytes.get(j) {
-                        Some(b'(') => depth += 1,
-                        Some(b')') => depth -= 1,
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                i = j;
-                continue;
-            }
-            let start = i + 2;
-            let mut depth = 1usize;
-            let mut j = start;
-            while j < bytes.len() && depth > 0 {
-                match bytes.get(j) {
-                    Some(b'(') => depth += 1,
-                    Some(b')') => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
-            if depth == 0
-                && let Some(inner) = raw.get(start..j.saturating_sub(1))
-                && !inner.trim().is_empty()
-            {
-                out.push(inner.to_string());
-            }
-            i = j;
-            continue;
-        }
-        if b == b'`' {
-            let start = i + 1;
-            let mut j = start;
-            while j < bytes.len() && bytes.get(j) != Some(&b'`') {
-                j += 1;
-            }
-            if j < bytes.len()
-                && let Some(inner) = raw.get(start..j)
-                && !inner.trim().is_empty()
-            {
-                out.push(inner.to_string());
-            }
-            i = j + 1;
-            continue;
-        }
-        i += 1;
-    }
-    out
 }
 
 pub(super) fn process_unwrapped_command(
@@ -374,5 +311,6 @@ pub(super) fn process_unwrapped_command(
     analysis.simple_commands.push(ParsedCommand {
         env_assignments,
         words: unquoted,
+        in_subshell: false,
     });
 }

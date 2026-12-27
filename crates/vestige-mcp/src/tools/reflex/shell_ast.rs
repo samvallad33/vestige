@@ -12,12 +12,17 @@ use brush_parser::ast::{
 };
 use brush_parser::{Parser, ParserOptions};
 
+#[path = "shell_ast/substitutions.rs"]
+mod substitutions;
 #[path = "shell_ast/targets.rs"]
 mod targets;
 #[path = "shell_ast/unwrap.rs"]
 mod unwrap;
 #[path = "shell_ast/walk.rs"]
 mod walk;
+use substitutions::{
+    walk_as_word, walk_in_subshell, walk_redirect_values, walk_test_expr, walk_value_text,
+};
 pub use targets::*;
 use unwrap::{
     find_dash_c_script, inspect_io_redirect, unwrap_env, unwrap_nice, unwrap_simple_prefix,
@@ -35,6 +40,8 @@ pub struct ShellAnalysis {
     pub write_targets: Vec<String>,
     pub simple_commands: Vec<ParsedCommand>,
     pub export_or_env_vars: Vec<String>,
+    /// Targets written by a child shell started before any `cd`: no `cd` prefix applies.
+    pub unprefixed_targets: Vec<String>,
 }
 
 /// One unwrapped simple command invocation observed anywhere in the AST.
@@ -42,6 +49,18 @@ pub struct ShellAnalysis {
 pub struct ParsedCommand {
     pub env_assignments: Vec<String>,
     pub words: Vec<String>,
+    /// Run by a child shell (substitution or subshell), not as a statement of this sequence.
+    pub in_subshell: bool,
+}
+
+impl ParsedCommand {
+    fn is_cd(&self) -> bool {
+        !self.in_subshell
+            && self
+                .words
+                .first()
+                .is_some_and(|w| w == "cd" || w == "pushd")
+    }
 }
 
 /// Parse `command` with `brush-parser` and recursively analyze all subshells,
@@ -73,8 +92,9 @@ pub fn write_targets_from_analysis(analysis: &ShellAnalysis) -> Vec<String> {
     let mut cds = analysis
         .simple_commands
         .iter()
+        .filter(|c| !c.in_subshell)
         .enumerate()
-        .filter(|(_, c)| c.words.first().is_some_and(|w| w == "cd" || w == "pushd"));
+        .filter(|(_, c)| c.is_cd());
     if let (Some((0, cd)), None) = (cds.next(), cds.next())
         && let Some(dir) = cd.words.get(1).filter(|d| !d.starts_with(['-', '~', '$']))
     {
@@ -83,6 +103,11 @@ pub fn write_targets_from_analysis(analysis: &ShellAnalysis) -> Vec<String> {
             if !t.starts_with(['/', '~', '$']) && t.as_bytes().get(1) != Some(&b':') {
                 *t = format!("{dir}/{t}");
             }
+        }
+    }
+    for target in &analysis.unprefixed_targets {
+        if !targets.contains(target) {
+            targets.push(target.clone());
         }
     }
     targets
@@ -117,7 +142,7 @@ pub fn is_pure_cli_help_ast(command: &str) -> bool {
     let analysis = analyze_shell(command);
     if analysis.parse_failed
         || analysis.has_dynamic_write
-        || !analysis.write_targets.is_empty()
+        || !write_targets_from_analysis(&analysis).is_empty()
         || analysis.simple_commands.len() != 1
     {
         return false;
