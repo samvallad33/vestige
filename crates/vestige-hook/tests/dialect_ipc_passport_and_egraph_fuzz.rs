@@ -281,17 +281,47 @@ fn full_payload_permit_sha256_rejects_every_field_swap_and_accepts_canonical_key
     let permits_dir = data_dir.join("permits");
     fs::create_dir_all(&permits_dir).expect("mkdir permits");
     let permit_path = permits_dir.join(format!("{digest}.json"));
-    fs::write(
-        &permit_path,
-        json!({
-            "action_digest": digest,
-            "expires": Utc::now().timestamp() + 300,
-            "single_use": true,
-            "by": "owner"
-        })
-        .to_string(),
-    )
-    .expect("write permit");
+    let expires = Utc::now().timestamp() + 300;
+    let mut permit = json!({
+        "action_digest": digest,
+        "expires": expires,
+        "single_use": true,
+        "by": "owner"
+    });
+    fs::write(&permit_path, permit.to_string()).expect("write permit");
+
+    // Unsigned, this permit is refused on the exact approved request and stays unspent.
+    let unsigned = run_hook_raw(
+        &home_dir,
+        &data_dir,
+        &[
+            "gate",
+            "--source",
+            "claude",
+            "--data-dir",
+            data_str,
+            "--no-receipt",
+        ],
+        &approved_req.to_string(),
+    );
+    assert_eq!(
+        unsigned.status.code(),
+        Some(2),
+        "an unsigned permit MUST NOT allow the call"
+    );
+    assert!(
+        permit_path.is_file(),
+        "a refused unsigned permit must not be consumed"
+    );
+
+    // Sign the same permit with the owner's key, which lives in the Operator home.
+    let key = [7_u8; 32];
+    fs::write(op_home.join(vestige_hook::permit::KEY_FILE), key).expect("write permit key");
+    permit.as_object_mut().expect("permit object").insert(
+        "sig".to_string(),
+        json!(vestige_hook::permit::sign(&key, &digest, expires)),
+    );
+    fs::write(&permit_path, permit.to_string()).expect("write signed permit");
 
     // 2. Every single tampered field variant MUST be rejected (exit 2) without consuming the permit!
     let tampered_variants = [

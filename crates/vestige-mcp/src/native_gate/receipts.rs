@@ -4,6 +4,7 @@ use super::{
     emit_pre_tool_telemetry, extract_request_candidate_paths, fs, json, resolve_home_subdir,
     sha256_hex_bytes,
 };
+use vestige_hook::permit;
 
 pub fn operator_home_dir() -> PathBuf {
     resolve_home_subdir("OPERATOR_HOME", &[".operator"])
@@ -233,11 +234,7 @@ pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) 
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
         return false;
     };
-    if val
-        .get("action_digest")
-        .and_then(Value::as_str)
-        .is_some_and(|ad| ad != action_digest)
-    {
+    if val.get("action_digest").and_then(Value::as_str) != Some(action_digest) {
         return false;
     }
     let Some(exp_ts) = parse_permit_expiry_epoch(&val) else {
@@ -248,6 +245,10 @@ pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) 
             &permit_path,
             permits.join(format!("{action_digest}.json.expired")),
         );
+        return false;
+    }
+    let key_path = operator_home.join(permit::KEY_FILE);
+    if !permit::verify(&key_path, action_digest, exp_ts, &val) {
         return false;
     }
     fs::rename(
@@ -265,6 +266,46 @@ pub fn append_receipt_o1(
     append_receipt_with_decision(path, req, verdict, None)
 }
 
+/// The Operator home's permit signing key, created by the owner's first grant. An existing file
+/// that is not a 32-byte key is reported, never overwritten.
+fn load_or_create_permit_key(operator_home: &Path) -> std::io::Result<[u8; 32]> {
+    let path = operator_home.join(permit::KEY_FILE);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(mut file) => {
+            let mut key = [0u8; 32];
+            let written = getrandom::fill(&mut key)
+                .map_err(|err| std::io::Error::other(err.to_string()))
+                .and_then(|()| file.write_all(&key))
+                .and_then(|()| file.sync_all());
+            if let Err(err) = written {
+                drop(file);
+                fs::remove_file(&path)?;
+                return Err(err);
+            }
+            Ok(key)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            <[u8; 32]>::try_from(fs::read(&path)?.as_slice()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{} is not a 32-byte permit key; move it aside and approve again",
+                        path.display()
+                    ),
+                )
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub fn grant_single_use_permit(
     operator_home: &Path,
     action_digest: &str,
@@ -272,14 +313,17 @@ pub fn grant_single_use_permit(
 ) -> std::io::Result<PathBuf> {
     let permits = operator_home.join("permits");
     fs::create_dir_all(&permits)?;
+    let key = load_or_create_permit_key(operator_home)?;
     let now = Utc::now().timestamp();
+    let expires = now + 300;
     let permit_path = permits.join(format!("{action_digest}.json"));
     let body = json!({
         "action_digest": action_digest,
         "granted": now,
-        "expires": now + 300,
+        "expires": expires,
         "single_use": true,
         "by": by,
+        "sig": permit::sign(&key, action_digest, expires),
     });
     fs::write(
         &permit_path,
@@ -295,6 +339,13 @@ pub fn grant_single_use_permit(
     verdict.reason = format!("Owner granted single-use permit for {action_digest}.");
     let receipts_path = today_receipts_path(operator_home);
     let stop_receipt = find_latest_stop_digest_for_action(&receipts_path, action_digest);
+    let receipt_sig = permit::sign_receipt(
+        &key,
+        action_digest,
+        expires,
+        &req.session_id,
+        stop_receipt.as_deref().unwrap_or(""),
+    );
     let _ = append_receipt_with_decision_and_action(
         &receipts_path,
         &req,
@@ -302,6 +353,7 @@ pub fn grant_single_use_permit(
         Some("PERMIT_GRANTED"),
         Some(action_digest.to_string()),
         stop_receipt,
+        Some((expires, receipt_sig)),
     )?;
     Ok(permit_path)
 }
@@ -336,7 +388,7 @@ pub fn append_receipt_with_decision(
     verdict: &GuardEvalVerdict,
     decision_override: Option<&str>,
 ) -> std::io::Result<GateReceipt> {
-    append_receipt_with_decision_and_action(path, req, verdict, decision_override, None, None)
+    append_receipt_with_decision_and_action(path, req, verdict, decision_override, None, None, None)
 }
 
 pub(super) fn append_receipt_with_decision_and_action(
@@ -346,6 +398,7 @@ pub(super) fn append_receipt_with_decision_and_action(
     decision_override: Option<&str>,
     action_override: Option<String>,
     stop_receipt: Option<String>,
+    grant: Option<(i64, String)>,
 ) -> std::io::Result<GateReceipt> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -399,6 +452,8 @@ pub(super) fn append_receipt_with_decision_and_action(
         detail: Some(verdict.reason.clone()),
         gate_version: Some(format!("vestige-gate-{}", env!("CARGO_PKG_VERSION"))),
         stop_receipt,
+        permit_expires: grant.as_ref().map(|(expires, _)| *expires),
+        permit_sig: grant.map(|(_, sig)| sig),
         action_digest: action_override.unwrap_or_else(|| compute_action_digest(req)),
         provider_id: verdict.provider_id.clone(),
         latency_us: verdict.latency_us,
@@ -410,4 +465,105 @@ pub(super) fn append_receipt_with_decision_and_action(
     writeln!(f, "{}", serde_json::to_string(&receipt).unwrap_or_default())?;
     emit_pre_tool_telemetry(req, verdict, Some(&receipt));
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod permit_tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const AD: &str = "0123456789abcdef";
+    const KEY: [u8; 32] = [7; 32];
+
+    fn soon() -> i64 {
+        Utc::now().timestamp() + 120
+    }
+
+    /// Writes `body` as the permit for `AD`, then offers it to the gate.
+    fn consume(home: &Path, body: &Value) -> Result<bool, std::io::Error> {
+        let permits = home.join("permits");
+        fs::create_dir_all(&permits)?;
+        fs::write(permits.join(format!("{AD}.json")), body.to_string())?;
+        Ok(try_consume_single_use_permit(home, AD))
+    }
+
+    #[test]
+    fn unsigned_permit_with_no_key_is_refused() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let body = json!({ "action_digest": AD, "expires": soon() });
+        assert!(!consume(home.path(), &body)?);
+        assert!(home.path().join(format!("permits/{AD}.json")).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_wrong_signature_is_refused() -> TestResult {
+        let home = tempfile::tempdir()?;
+        fs::write(home.path().join(permit::KEY_FILE), KEY)?;
+        let exp = soon();
+        for sig in [
+            Value::Null,
+            json!("0".repeat(64)),
+            json!(permit::sign(&[8; 32], AD, exp)),
+            json!(permit::sign(&KEY, "fedcba9876543210", exp)),
+            // A genuine signature whose permit then had its expiry pushed out.
+            json!(permit::sign(&KEY, AD, exp - 60)),
+        ] {
+            let body = json!({ "action_digest": AD, "expires": exp, "sig": sig });
+            assert!(!consume(home.path(), &body)?, "accepted {body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_permit_without_action_digest_is_refused() -> TestResult {
+        let home = tempfile::tempdir()?;
+        fs::write(home.path().join(permit::KEY_FILE), KEY)?;
+        let exp = soon();
+        let body = json!({ "expires": exp, "sig": permit::sign(&KEY, AD, exp) });
+        assert!(!consume(home.path(), &body)?);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_grant_creates_the_key_signs_and_is_accepted_once() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let key_path = home.path().join(permit::KEY_FILE);
+        grant_single_use_permit(home.path(), AD, "owner-tty")?;
+        let key = fs::read(&key_path)?;
+        assert_eq!(key.len(), 32);
+        assert!(try_consume_single_use_permit(home.path(), AD));
+        assert!(!try_consume_single_use_permit(home.path(), AD));
+        grant_single_use_permit(home.path(), AD, "owner-tty")?;
+        assert_eq!(fs::read(&key_path)?, key, "a second grant keeps the key");
+        assert!(try_consume_single_use_permit(home.path(), AD));
+        Ok(())
+    }
+
+    #[test]
+    fn grant_receipt_is_signed_and_its_signature_is_no_permit() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let permit_path = grant_single_use_permit(home.path(), AD, "owner-tty")?;
+        let line: Value =
+            serde_json::from_str(fs::read_to_string(today_receipts_path(home.path()))?.trim())?;
+        let key = permit::load_key(&home.path().join(permit::KEY_FILE)).ok_or("no key")?;
+        let grant = permit::verify_receipt(&key, &line).ok_or("receipt is not signed")?;
+        // Receipts are readable: the line's signature must not work as a permit file.
+        fs::remove_file(permit_path)?;
+        let replay = json!({ "action_digest": AD, "expires": grant.expires, "sig": grant.sig });
+        assert!(!consume(home.path(), &replay)?);
+        Ok(())
+    }
+
+    #[test]
+    fn grant_refuses_to_overwrite_a_malformed_key() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let key_path = home.path().join(permit::KEY_FILE);
+        fs::write(&key_path, b"short")?;
+        assert!(grant_single_use_permit(home.path(), AD, "owner-tty").is_err());
+        assert_eq!(fs::read(&key_path)?, b"short");
+        assert!(!home.path().join(format!("permits/{AD}.json")).exists());
+        Ok(())
+    }
 }

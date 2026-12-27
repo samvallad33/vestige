@@ -101,6 +101,11 @@ pub struct GateReceipt {
     pub gate_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_receipt: Option<String>,
+    /// On `PERMIT_GRANTED` lines only: when the grant ends, and the owner key's signature over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit_expires: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit_sig: Option<String>,
     pub action_digest: String,
     pub provider_id: String,
     pub latency_us: u64,

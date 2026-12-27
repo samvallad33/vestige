@@ -27,6 +27,10 @@ pub(super) struct GateRow {
     pub(super) tries: u32,
     #[serde(default)]
     pub(super) single_use: bool,
+    /// Set only by `from_receipt` after the line's signature verifies. Never read back from
+    /// saved state, so a row planted there grants nothing.
+    #[serde(skip)]
+    pub(super) grant: Option<vestige_hook::permit::ReceiptGrant>,
 }
 
 pub(super) fn clip(v: Option<&Value>, n: usize) -> String {
@@ -39,13 +43,13 @@ pub(super) fn clip(v: Option<&Value>, n: usize) -> String {
 }
 
 impl GateRow {
-    pub(super) fn from_receipt(rec: &Value) -> Option<GateRow> {
+    pub(super) fn from_receipt(rec: &Value, permit_key: Option<&[u8; 32]>) -> Option<GateRow> {
         let kind = v_str(rec, &["decision"])?.to_string();
         let digest = v_str(rec, &["digest"])?.to_string();
         if !is_digest(&digest) {
             return None;
         }
-        let row = GateRow {
+        let mut row = GateRow {
             kind: kind.clone(),
             digest,
             prev: clip(rec.get("prev"), 64),
@@ -69,11 +73,14 @@ impl GateRow {
                 Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
                 _ => false,
             },
+            grant: None,
         };
         match kind.as_str() {
             "STOP" => is_rule(&row.rule).then_some(row),
             "ALLOW" => (row.via == "law_lift" || !row.action.is_empty()).then_some(row),
             "PERMIT_GRANTED" => {
+                // An unsigned or forged grant line is dropped: it closes no stop and permits nothing.
+                row.grant = Some(vestige_hook::permit::verify_receipt(permit_key?, rec)?);
                 (is_digest(&row.stop_receipt) || !row.action.is_empty()).then_some(row)
             }
             _ => None,
@@ -150,7 +157,8 @@ pub(super) struct Persisted {
     pub(super) retired: Vec<stale::Retirement>,
     #[serde(default)]
     pub(super) retire_seq: u64,
-    #[serde(default)]
+    /// Memory only. The saved state file is not signed, so a permit is never loaded from it.
+    #[serde(skip)]
     pub(super) permits: Vec<enforce::Permit>,
 }
 

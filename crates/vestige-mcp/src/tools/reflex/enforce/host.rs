@@ -178,6 +178,14 @@ pub(in crate::tools::reflex) fn register_single_use(g: &mut Global, row: &GateRo
     if row.kind != "PERMIT_GRANTED" || !row.single_use {
         return;
     }
+    // Only a signed, unexpired grant, for exactly the stop it was signed over.
+    let now = Utc::now().timestamp();
+    let Some(grant) = row.grant.as_ref().filter(|signed| signed.expires > now) else {
+        return;
+    };
+    if trim_chars(&row.stop_receipt, 16) != stop_d16 {
+        return;
+    }
     let Some(preview) =
         g.p.recent
             .iter()
@@ -189,7 +197,11 @@ pub(in crate::tools::reflex) fn register_single_use(g: &mut Global, row: &GateRo
         return;
     };
     let id = row.d16();
-    if g.p.permits.iter().any(|p| p.id == id) {
+    if g.p
+        .permits
+        .iter()
+        .any(|p| p.id == id || p.grant == grant.sig)
+    {
         return;
     }
     let command_hash =
@@ -203,9 +215,10 @@ pub(in crate::tools::reflex) fn register_single_use(g: &mut Global, row: &GateRo
         command: preview,
         command_hash,
         session: row.session.clone(),
-        expires: Utc::now().timestamp() + PERMIT_TTL_SECS,
+        expires: grant.expires.min(now + PERMIT_TTL_SECS),
         consumed: false,
         consumed_call: String::new(),
+        grant: grant.sig.clone(),
     });
     cap_vec_tail(&mut g.p.permits, 100);
     g.dirty = true;
@@ -273,4 +286,163 @@ pub(in crate::tools::reflex) fn precompute_external_probes(inp: &Input) -> Exter
         }
     }
     probes
+}
+
+#[cfg(test)]
+mod permit_line_tests {
+    use super::*;
+    use vestige_hook::permit;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const AD: &str = "0123456789abcdef01234567";
+    const KEY: [u8; 32] = [7; 32];
+    const CMD: &str = "git push --force";
+
+    /// A receipts file and the reflex state reading it, chained the way the gate chains lines.
+    struct Desk {
+        home: tempfile::TempDir,
+        lines: Vec<Value>,
+        g: Global,
+        stop: String,
+    }
+
+    impl Desk {
+        fn open() -> TestResult<Desk> {
+            let home = tempfile::tempdir()?;
+            std::fs::write(home.path().join(permit::KEY_FILE), KEY)?;
+            std::fs::create_dir_all(home.path().join("receipts"))?;
+            let g = Global::load(home.path().join("reflex"))?;
+            let mut desk = Desk {
+                home,
+                lines: Vec::new(),
+                g,
+                stop: String::new(),
+            };
+            desk.stop = desk.append(json!({
+                "decision": "STOP", "commitment": "OP-007", "session": "s1",
+                "action_digest": AD, "action_preview": CMD,
+            }))?;
+            desk.g.p.recent.push(Recent {
+                d16: trim_chars(&desk.stop, 16),
+                preview: CMD.to_string(),
+                ..Recent::default()
+            });
+            Ok(desk)
+        }
+
+        fn append(&mut self, mut line: Value) -> TestResult<String> {
+            let prev = self.lines.last().and_then(|l| l.get("digest")).cloned();
+            let obj = line.as_object_mut().ok_or("not an object")?;
+            obj.insert("prev".into(), prev.unwrap_or_else(|| json!("0".repeat(64))));
+            obj.insert("ts".into(), json!(Utc::now().to_rfc3339()));
+            obj.insert("seq".into(), json!(self.lines.len()));
+            let digest = crate::tools::precedent::gate_digest(&line).ok_or("no digest")?;
+            let obj = line.as_object_mut().ok_or("not an object")?;
+            obj.insert("digest".into(), json!(digest));
+            self.lines.push(line);
+            Ok(digest)
+        }
+
+        fn grant_line(&self, key: &[u8; 32], session: &str, expires: i64) -> Value {
+            json!({
+                "decision": "PERMIT_GRANTED", "session": session, "action_digest": AD,
+                "stop_receipt": self.stop, "single_use": true, "permit_expires": expires,
+                "permit_sig": permit::sign_receipt(key, AD, expires, session, &self.stop),
+            })
+        }
+
+        /// Reads the new lines, resolves them against the stop, then asks to run `CMD`.
+        fn ask(&mut self) -> TestResult<Option<String>> {
+            let day = Utc::now().format("%Y-%m-%d");
+            let text: Vec<String> = self.lines.iter().map(ToString::to_string).collect();
+            let path = self.home.path().join(format!("receipts/{day}.jsonl"));
+            std::fs::write(path, format!("{}\n", text.join("\n")))?;
+            let batch =
+                read_receipt_deltas_from_disk(self.home.path(), self.g.p.started, &self.g.p.files)
+                    .ok_or("no receipts read")?;
+            apply_scanned_receipts(&mut self.g, batch);
+            assert_eq!(self.g.p.chain_breaks, 0);
+            let stop_d16 = trim_chars(&self.stop, 16);
+            for row in std::mem::take(&mut self.g.p.pending) {
+                register_single_use(&mut self.g, &row, &stop_d16);
+            }
+            let inp = Input::parse(Some(&json!({
+                "event": "PermissionRequest", "session": "s1", "command": CMD,
+            })));
+            let mut d = HostDecision::default();
+            permit_decision(&mut self.g, &inp, &mut d);
+            Ok(d.permit_behavior)
+        }
+    }
+
+    fn soon() -> i64 {
+        Utc::now().timestamp() + 120
+    }
+
+    #[test]
+    fn forged_grant_line_never_answers_a_permission_request() -> TestResult {
+        for case in 0..4 {
+            let mut desk = Desk::open()?;
+            let line = match case {
+                0 => json!({
+                    "decision": "PERMIT_GRANTED", "session": "s1", "action_digest": AD,
+                    "stop_receipt": desk.stop, "single_use": true,
+                }),
+                1 => desk.grant_line(&[8; 32], "s1", soon()),
+                // The owner's real line for another session, rewritten to this one.
+                2 => {
+                    let mut line = desk.grant_line(&KEY, "", soon());
+                    let obj = line.as_object_mut().ok_or("not an object")?;
+                    obj.insert("session".into(), json!("s1"));
+                    line
+                }
+                _ => desk.grant_line(&KEY, "s1", Utc::now().timestamp() - 1),
+            };
+            desk.append(line)?;
+            assert_eq!(desk.ask()?, None, "case {case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_grant_line_allows_once_and_its_copy_does_not() -> TestResult {
+        let mut desk = Desk::open()?;
+        let line = desk.grant_line(&KEY, "s1", soon());
+        desk.append(line.clone())?;
+        assert_eq!(desk.ask()?.as_deref(), Some("allow"));
+        desk.append(line)?;
+        assert_eq!(desk.ask()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_state_supplies_no_permit() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let stop = "a".repeat(64);
+        let planted = json!({
+            "permits": [{
+                "id": "forged", "command": CMD, "session": "s1",
+                "expires": soon(), "consumed": false,
+            }],
+            "pending": [{
+                "kind": "PERMIT_GRANTED", "digest": "b".repeat(64), "prev": "", "rule": "",
+                "rule_name": "", "ts": "", "source": "", "session": "s1", "cwd": "", "tool": "",
+                "preview": "", "detail": "", "action": AD, "call": "", "gate_version": "",
+                "via": "", "stop_receipt": stop, "single_use": true,
+                "grant": { "expires": soon(), "sig": "c".repeat(64) },
+            }],
+            "recent": [{
+                "d16": trim_chars(&stop, 16), "node": "", "rule": "", "ts": "", "preview": CMD,
+            }],
+        });
+        write_enveloped_atomic(dir.path(), "state.json", &planted)?;
+        let mut g = Global::load(dir.path().to_path_buf())?;
+        assert!(g.p.permits.is_empty());
+        for row in std::mem::take(&mut g.p.pending) {
+            register_single_use(&mut g, &row, &trim_chars(&stop, 16));
+        }
+        assert!(g.p.permits.is_empty());
+        Ok(())
+    }
 }

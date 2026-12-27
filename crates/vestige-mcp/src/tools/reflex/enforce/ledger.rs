@@ -35,6 +35,9 @@ pub(in crate::tools::reflex) struct Permit {
     pub consumed: bool,
     #[serde(default)]
     pub consumed_call: String,
+    /// Signature of the grant line, so a copy of that line cannot grant a second time.
+    #[serde(default)]
+    pub grant: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

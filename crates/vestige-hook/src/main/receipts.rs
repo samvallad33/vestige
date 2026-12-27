@@ -1,4 +1,5 @@
 use super::*;
+use vestige_hook::permit;
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -219,59 +220,9 @@ pub(super) fn ct_eq_hex_digest(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-pub(super) fn verify_permit_signature(
-    key_path: &Path,
-    action_digest: &str,
-    exp_ts: i64,
-    val: &Value,
-) -> bool {
-    let Ok(key_bytes) = fs::read(key_path) else {
-        return false;
-    };
-    let Ok(key_32): Result<[u8; 32], _> = key_bytes.as_slice().try_into() else {
-        return false;
-    };
-    let Some(sig_hex) = val
-        .get("sig")
-        .or_else(|| val.get("signature"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    else {
-        return false;
-    };
-    let msg = format!("{action_digest}:{exp_ts}");
-    let expected = blake3::keyed_hash(&key_32, msg.as_bytes()).to_hex();
-    ct_eq_hex_digest(expected.as_bytes(), sig_hex.to_ascii_lowercase().as_bytes())
-}
-
-pub(super) fn find_permit_key_path(
-    op_home: &Path,
-    data_dir: Option<&Path>,
-    permits_dir: &Path,
-) -> Option<PathBuf> {
-    if let Some(parent) = permits_dir.parent() {
-        let p = parent.join("permit.key");
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let op_key = op_home.join("permit.key");
-    if op_key.exists() {
-        return Some(op_key);
-    }
-    if let Some(dd) = data_dir {
-        let dd_key = dd.join("permit.key");
-        if dd_key.exists() {
-            return Some(dd_key);
-        }
-    }
-    None
-}
-
 pub(super) fn try_consume_permit_in_dir(
     permits: &Path,
-    key_path: Option<&Path>,
+    key_path: &Path,
     action_digest: &str,
 ) -> bool {
     if action_digest.is_empty() || !action_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -304,15 +255,8 @@ pub(super) fn try_consume_permit_in_dir(
     if exp_ts.saturating_sub(now) > MAX_PERMIT_TTL_SECS {
         return false;
     }
-    let require_signed_env = env_non_empty("VESTIGE_REQUIRE_SIGNED_PERMITS")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    let has_sig_field = val.get("sig").is_some() || val.get("signature").is_some();
-    if key_path.is_some() || require_signed_env || has_sig_field {
-        let valid_sig =
-            key_path.is_some_and(|kp| verify_permit_signature(kp, action_digest, exp_ts, &val));
-        if !valid_sig {
-            return false;
-        }
+    if !permit::verify(key_path, action_digest, exp_ts, &val) {
+        return false;
     }
     fs::rename(
         &permit_path,
@@ -326,16 +270,11 @@ pub(super) fn try_consume_single_use_permit(
     data_dir: Option<&Path>,
     action_digest: &str,
 ) -> bool {
-    let op_permits = op_home.join("permits");
-    let op_key = find_permit_key_path(op_home, data_dir, &op_permits);
-    if try_consume_permit_in_dir(&op_permits, op_key.as_deref(), action_digest) {
-        return true;
-    }
-    data_dir.is_some_and(|dir| {
-        let dd_permits = dir.join("permits");
-        let dd_key = find_permit_key_path(op_home, data_dir, &dd_permits);
-        try_consume_permit_in_dir(&dd_permits, dd_key.as_deref(), action_digest)
-    })
+    // The one signing key is the Operator home's: write access to a data dir mints nothing.
+    let key = op_home.join(permit::KEY_FILE);
+    try_consume_permit_in_dir(&op_home.join("permits"), &key, action_digest)
+        || data_dir
+            .is_some_and(|dir| try_consume_permit_in_dir(&dir.join("permits"), &key, action_digest))
 }
 
 pub(super) struct ReceiptLockGuard {
@@ -426,4 +365,83 @@ pub(super) fn append_receipt(
     drop(lock_guard);
     write_res.ok()?;
     Some(receipt)
+}
+
+#[cfg(test)]
+mod permit_tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const AD: &str = "0123456789abcdef";
+    const KEY: [u8; 32] = [7; 32];
+
+    fn soon() -> i64 {
+        Utc::now().timestamp() + 120
+    }
+
+    /// Writes `body` as the permit for `AD`, then offers it to the gate.
+    fn consume(home: &Path, body: &Value) -> Result<bool, std::io::Error> {
+        let permits = home.join("permits");
+        fs::create_dir_all(&permits)?;
+        fs::write(permits.join(format!("{AD}.json")), body.to_string())?;
+        Ok(try_consume_single_use_permit(home, None, AD))
+    }
+
+    #[test]
+    fn unsigned_permit_is_refused_when_no_key_exists() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let exp = soon();
+        let body = json!({ "action_digest": AD, "expires": exp });
+        assert!(!consume(home.path(), &body)?);
+        assert!(home.path().join(format!("permits/{AD}.json")).is_file());
+        let sig = permit::sign(&KEY, AD, exp);
+        let body = json!({ "action_digest": AD, "expires": exp, "sig": sig });
+        assert!(!consume(home.path(), &body)?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_operator_home_key_authorizes_a_permit() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        fs::write(data.path().join(permit::KEY_FILE), KEY)?;
+        let exp = soon();
+        let signed = |key: &[u8; 32]| json!({ "action_digest": AD, "expires": exp, "sig": permit::sign(key, AD, exp) });
+        let data_permit = data.path().join(format!("permits/{AD}.json"));
+        fs::create_dir_all(data.path().join("permits"))?;
+        fs::write(&data_permit, signed(&KEY).to_string())?;
+        let offer = || try_consume_single_use_permit(home.path(), Some(data.path()), AD);
+
+        // Signed with the data dir's key: refused with no operator key, and with one.
+        assert!(!offer());
+        assert!(!consume(home.path(), &signed(&KEY))?);
+        let operator_key = [9; 32];
+        fs::write(home.path().join(permit::KEY_FILE), operator_key)?;
+        assert!(!offer());
+        assert!(data_permit.is_file());
+
+        for sig in [
+            Value::Null,
+            json!("0".repeat(64)),
+            json!(permit::sign(&KEY, AD, exp)),
+            json!(permit::sign(&operator_key, "fedcba9876543210", exp)),
+            // A genuine signature whose permit then had its expiry pushed out.
+            json!(permit::sign(&operator_key, AD, exp - 60)),
+        ] {
+            let body = json!({ "action_digest": AD, "expires": exp, "sig": sig });
+            assert!(!consume(home.path(), &body)?, "accepted {body}");
+        }
+        let unnamed = json!({ "expires": exp, "sig": permit::sign(&operator_key, AD, exp) });
+        assert!(!consume(home.path(), &unnamed)?);
+
+        assert!(consume(home.path(), &signed(&operator_key))?);
+        fs::write(&data_permit, signed(&operator_key).to_string())?;
+        assert!(
+            offer(),
+            "a data-dir permit signed by the operator key counts"
+        );
+        assert!(!offer(), "and counts once");
+        Ok(())
+    }
 }

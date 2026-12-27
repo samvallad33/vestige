@@ -62,6 +62,7 @@ pub(super) fn read_receipt_deltas_from_disk(
         mark_started: !already_started,
         skipped_old,
         read_chunks,
+        permit_key: vestige_hook::permit::load_key(&home.join(vestige_hook::permit::KEY_FILE)),
     })
 }
 
@@ -110,7 +111,10 @@ pub(super) fn apply_scanned_receipts(g: &mut Global, batch: ScannedReceiptBatch)
                 continue;
             }
             g.p.tip = stored;
-            if let Some(row) = parsed.as_ref().and_then(GateRow::from_receipt) {
+            if let Some(row) = parsed
+                .as_ref()
+                .and_then(|rec| GateRow::from_receipt(rec, batch.permit_key.as_ref()))
+            {
                 let d16 = row.d16();
                 if lookup(&g.p.done, &d16).is_none()
                     && !g.p.pending.iter().any(|r| r.digest == row.digest)

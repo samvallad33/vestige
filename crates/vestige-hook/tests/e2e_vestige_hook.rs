@@ -414,17 +414,46 @@ fn single_use_permit_allows_once_rejects_payload_swap_and_respects_data_dir() {
     let permits_dir = custom_data_dir.join("permits");
     fs::create_dir_all(&permits_dir).expect("mkdir permits");
     let permit_file = permits_dir.join(format!("{ad}.json"));
-    fs::write(
-        &permit_file,
-        json!({
-            "action_digest": ad,
-            "expires": Utc::now().timestamp() + 120,
-            "single_use": true,
-            "by": "owner-tty"
-        })
-        .to_string(),
-    )
-    .expect("write permit");
+    let expires = Utc::now().timestamp() + 120;
+    let mut permit = json!({
+        "action_digest": ad,
+        "expires": expires,
+        "single_use": true,
+        "by": "owner-tty"
+    });
+    fs::write(&permit_file, permit.to_string()).expect("write permit");
+
+    // Unsigned, this permit is refused and stays unspent. `--no-receipt` leaves the chain as is.
+    let unsigned = run_hook(
+        env_dir.path(),
+        &[
+            "gate",
+            "--source",
+            "claude",
+            "--data-dir",
+            custom_data_dir.to_str().expect("utf8 path"),
+            "--no-receipt",
+        ],
+        Some(&payload_v1),
+    );
+    assert_eq!(
+        unsigned.status.code(),
+        Some(2),
+        "an unsigned permit MUST NOT allow the call!"
+    );
+    assert!(
+        permit_file.is_file(),
+        "a refused unsigned permit must not be consumed"
+    );
+
+    // Sign the same permit with the owner's key, which lives in the Operator home.
+    let key = [7_u8; 32];
+    fs::write(op_home.join(vestige_hook::permit::KEY_FILE), key).expect("write permit key");
+    permit.as_object_mut().expect("permit object").insert(
+        "sig".to_string(),
+        json!(vestige_hook::permit::sign(&key, &ad, expires)),
+    );
+    fs::write(&permit_file, permit.to_string()).expect("write signed permit");
 
     // 3. P0 Payload-Swap Forgery Defense: keeping the same `tool_name`, `cwd`, and `file_path`
     //    while swapping `content` MUST produce a different SHA-256 digest, fail closed (exit 2),

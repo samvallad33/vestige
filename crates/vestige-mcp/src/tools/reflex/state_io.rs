@@ -314,4 +314,6 @@ pub(super) struct ScannedReceiptBatch {
     pub(super) mark_started: bool,
     pub(super) skipped_old: Vec<(String, u64, Option<String>)>,
     pub(super) read_chunks: Vec<(String, u64, String, bool)>,
+    /// The Operator home's permit key, read before the state lock is taken.
+    pub(super) permit_key: Option<[u8; 32]>,
 }
