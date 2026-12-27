@@ -72,7 +72,7 @@ impl Fixture {
 
     /// The deny an `Edit` of `FILE` gets once its fence has been walked, or "" when it is allowed.
     fn edit(&mut self, old: &str, new: &str) -> Result<String, Box<dyn std::error::Error>> {
-        let sigs = compute_file_fence_sigs(&self.storage, FILE, Some(&self.repo), "user")?;
+        let sigs = compute_file_fence_sigs(&*self.storage, FILE, Some(&self.repo), "user")?;
         self.global.session("edit").ledger.fenced_files = sigs;
         let mut inp = self.input("PreToolUse", "edit");
         inp.tool = "Edit".to_string();
@@ -122,9 +122,9 @@ fn a_rejected_fix_written_into_a_large_file_is_caught_after_the_call() -> TestRe
     let cwd = f.cwd();
     std::fs::write(f.file(), source(3, LARGE))?;
     let ledger = &mut f.global.session("s").ledger;
-    capture_effect_snapshots(ledger, &f.storage, &cwd);
+    capture_effect_snapshots(ledger, &*f.storage, &cwd);
     std::fs::write(f.repo.join(FILE), source(99, LARGE))?;
-    let alerts = verify_effect_snapshots(ledger, &f.storage, &cwd, false);
+    let alerts = verify_effect_snapshots(ledger, &*f.storage, &cwd, false);
     assert!(
         alerts
             .iter()
@@ -150,9 +150,9 @@ fn a_change_to_a_file_too_large_to_check_holds_stop() -> TestResult {
     let cwd = f.cwd();
     std::fs::write(f.file(), source(3, TOO_LARGE))?;
     let ledger = &mut f.global.session("s").ledger;
-    capture_effect_snapshots(ledger, &f.storage, &cwd);
+    capture_effect_snapshots(ledger, &*f.storage, &cwd);
     std::fs::write(f.repo.join(FILE), source(4444, TOO_LARGE))?;
-    let alerts = verify_effect_snapshots(ledger, &f.storage, &cwd, false);
+    let alerts = verify_effect_snapshots(ledger, &*f.storage, &cwd, false);
     assert!(
         alerts.iter().any(|a| a.contains("cannot be checked")),
         "{alerts:?}"
@@ -178,9 +178,9 @@ fn an_untracked_file_is_not_taken_to_have_come_from_git() -> TestResult {
     git(&f.repo, &["update-ref", "HEAD", &commit])?;
     std::fs::write(f.file(), source(3, 0))?;
     let ledger = &mut f.global.session("s").ledger;
-    capture_effect_snapshots(ledger, &f.storage, &cwd);
+    capture_effect_snapshots(ledger, &*f.storage, &cwd);
     std::fs::write(f.repo.join(FILE), source(99, 0))?;
-    let alerts = verify_effect_snapshots(ledger, &f.storage, &cwd, false);
+    let alerts = verify_effect_snapshots(ledger, &*f.storage, &cwd, false);
     assert!(
         alerts
             .iter()

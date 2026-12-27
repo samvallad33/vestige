@@ -338,7 +338,7 @@ mod tests {
         );
         // A new record heals the file. The lost ones are still lost.
         let _ = crate::cognitive_kernel::issue_subagent_passport(
-            &storage,
+            &*storage,
             "s",
             "child",
             Vec::new(),

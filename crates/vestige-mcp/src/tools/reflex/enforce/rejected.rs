@@ -457,7 +457,7 @@ mod tests {
         let repo = RepoScope::new("");
         let denied = |path: &str| {
             check_counterfactual_rejected_alternatives_with_scope(
-                &storage,
+                &*storage,
                 path,
                 path,
                 Some("fn f() {}"),
