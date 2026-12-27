@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 use proptest::prelude::*;
 use serde_json::json;
@@ -27,11 +27,15 @@ use vestige_hook::rules::{CompiledRuleSet, RuleEngine};
 #[path = "parser_fuzz_and_invariants/bypass_and_tamper.rs"]
 mod bypass_and_tamper;
 
+#[path = "support/isolation.rs"]
+mod isolation;
+use isolation::hook_command;
+
 const HOOK_BIN: &str = env!("CARGO_BIN_EXE_vestige-hook");
 
 fn run_gate_json(env_dir: &Path, payload: &serde_json::Value) -> Output {
     let op_home = env_dir.join(".operator");
-    let mut child = Command::new(HOOK_BIN)
+    let mut child = hook_command(HOOK_BIN, env_dir)
         .args(["gate", "--source", "claude", "--no-receipt"])
         .env("HOME", env_dir)
         .env("USERPROFILE", env_dir)

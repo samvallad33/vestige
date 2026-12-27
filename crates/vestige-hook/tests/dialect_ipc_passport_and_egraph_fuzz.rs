@@ -9,7 +9,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::time::Instant;
 
 use chrono::Utc;
@@ -22,6 +22,10 @@ use vestige_hook::egraph_fence::{
 use vestige_hook::passport::{
     CapabilityContext, Caveat, SubagentPassport, derive_store_passport_secret, revoke_passport,
 };
+
+#[path = "support/isolation.rs"]
+mod isolation;
+use isolation::hook_command;
 
 const HOOK_BIN: &str = env!("CARGO_BIN_EXE_vestige-hook");
 
@@ -54,7 +58,7 @@ const ALL_24_DIALECTS: [&str; 24] = [
 
 fn run_hook_raw(home_dir: &Path, data_dir: &Path, args: &[&str], stdin_body: &str) -> Output {
     let op_home = home_dir.join(".operator");
-    let mut child = Command::new(HOOK_BIN)
+    let mut child = hook_command(HOOK_BIN, home_dir)
         .args(args)
         .env("HOME", home_dir)
         .env("USERPROFILE", home_dir)
