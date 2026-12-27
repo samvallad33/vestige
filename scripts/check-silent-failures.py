@@ -36,6 +36,18 @@ PATTERNS = [
 ]
 
 
+def test_module_start(lines: list[str]) -> int | None:
+    """Line where the inline test module starts. A `#[cfg(test)]` on a `use`, a helper or a
+    `mod name;` declaration does not end the production code in a file."""
+    for idx, line in enumerate(lines):
+        if line.rstrip() != "#[cfg(test)]":
+            continue
+        rest = (l for l in lines[idx + 1 :] if l.strip() and not l.lstrip().startswith(("#[", "//")))
+        if re.match(r"(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{", next(rest, "")):
+            return idx + 1
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="HEAD~1", help="Git ref to diff against")
@@ -62,12 +74,7 @@ def main() -> int:
             if current_file not in cfg_test_starts:
                 try:
                     with open(current_file, "r", encoding="utf-8", errors="replace") as fh:
-                        start_ln = None
-                        for idx, text_line in enumerate(fh, 1):
-                            if "#[cfg(test)]" in text_line:
-                                start_ln = idx
-                                break
-                        cfg_test_starts[current_file] = start_ln
+                        cfg_test_starts[current_file] = test_module_start(fh.read().splitlines())
                 except OSError:
                     cfg_test_starts[current_file] = None
             continue

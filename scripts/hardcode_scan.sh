@@ -72,7 +72,7 @@ def is_test_file(p):
 
 for root, _, files in os.walk(ROOT):
     root_norm = root.replace("\\", "/")
-    if any(s in root_norm + "/" for s in SKIP_DIRS):
+    if any(s + "/" in root_norm + "/" for s in SKIP_DIRS):
         continue
     for f in files:
         if not f.endswith(".rs"):
