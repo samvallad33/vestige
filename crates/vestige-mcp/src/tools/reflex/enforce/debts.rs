@@ -304,7 +304,14 @@ pub(super) fn debts(
                 remaining_disk_debts.push((abs_key, rel));
                 continue;
             }
-            if let Ok(disk_bytes) = std::fs::read(&full) {
+            let disk_read = read_for_check(&full).unwrap_or_else(|why| {
+                reasons.push(format!(
+                    "Turn blocked [OP-REJECTED-ALT-DEBT]: `{rel}` cannot be checked for a rejected value ({why}) [waive:{disk_waive_id}]. Restore it or make it checkable before stopping."
+                ));
+                remaining_disk_debts.push((abs_key.clone(), rel.clone()));
+                None
+            });
+            if let Some(disk_bytes) = disk_read {
                 let disk_s = String::from_utf8_lossy(&disk_bytes);
                 if let Some(deny) = check_counterfactual_rejected_alternatives(
                     storage.as_ref(),

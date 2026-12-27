@@ -11,6 +11,8 @@ pub(super) fn load_persisted_runtime_locked(data_dir: &Path, k: &mut KernelState
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => {
             tracing::error!(error = %err, path = %path.display(), "kernel-runtime.json metadata error");
+            k.runtime_mtime = None;
+            k.unread = Some(err.to_string());
             return;
         }
     };
@@ -21,19 +23,27 @@ pub(super) fn load_persisted_runtime_locked(data_dir: &Path, k: &mut KernelState
         Ok(b) => b,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             k.runtime_mtime = None;
+            k.unread = None;
             return;
         }
         Err(err) => {
             tracing::error!(error = %err, path = %path.display(), "kernel-runtime.json read error; preserving in-memory state");
+            k.runtime_mtime = None;
+            k.unread = Some(err.to_string());
             return;
         }
     };
     let snap = match serde_json::from_slice::<PersistedKernelRuntime>(&bytes) {
         Ok(s) => s,
         Err(err) => {
-            let quarantined = path.with_extension("json.corrupt");
+            let quarantined = kernel_quarantine_path(data_dir);
+            k.runtime_mtime = None;
+            k.unread = None;
             if let Err(q_err) = std::fs::copy(&path, &quarantined) {
                 tracing::error!(error = %q_err, src = %path.display(), dst = %quarantined.display(), "failed to quarantine corrupt kernel-runtime.json");
+                k.unread = Some(format!(
+                    "it is corrupt and could not be set aside ({q_err})"
+                ));
             }
             tracing::error!(
                 error = %err,
@@ -45,6 +55,7 @@ pub(super) fn load_persisted_runtime_locked(data_dir: &Path, k: &mut KernelState
         }
     };
     k.runtime_mtime = disk_mtime;
+    k.unread = None;
     for (agent, passport) in snap.passports {
         let branch_name = format!("branch:{agent}");
         k.branch_dag.fork("main", &branch_name);
@@ -72,7 +83,16 @@ pub(super) fn load_persisted_runtime_locked(data_dir: &Path, k: &mut KernelState
     }
 }
 
+/// Where a corrupt `kernel-runtime.json` is set aside. While it is there, records are missing.
+pub(super) fn kernel_quarantine_path(data_dir: &Path) -> PathBuf {
+    kernel_runtime_path(data_dir).with_extension("json.corrupt")
+}
+
 pub(super) fn persist_runtime_locked(data_dir: &Path, k: &mut KernelState) {
+    if let Some(why) = &k.unread {
+        tracing::error!(why = %why, "kernel-runtime.json is unread; not writing over it");
+        return;
+    }
     let dir = data_dir.join("reflex");
     if let Err(err) = std::fs::create_dir_all(&dir) {
         tracing::error!(error = %err, dir = %dir.display(), "failed to create reflex dir for kernel-runtime.json");

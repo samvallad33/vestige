@@ -257,11 +257,14 @@ pub(super) fn pre_tool_decision(
         }
     }
     let dw_entry = if effective_is_shell {
-        let dw_repo = RepoScope::new(&inp.cwd);
-        Some((
-            dw_repo,
-            active_decision_why_cached(storage.as_ref(), &inp.cwd),
-        ))
+        match active_decision_why_cached(storage.as_ref(), &inp.cwd) {
+            Ok(entry) => Some((RepoScope::new(&inp.cwd), entry)),
+            Err(why) if !inp.no_enforce => {
+                d.deny_pre_tool(why);
+                return;
+            }
+            Err(_) => None,
+        }
     } else {
         None
     };
@@ -486,18 +489,15 @@ pub(super) fn pre_tool_decision(
                 d.deny_pre_tool(rejected_deny);
                 return;
             }
-            // The edit alone can hold too little of a rejected fix to be recognized: one changed line of
-            // it completes the rest that is already in the file. So the file is checked as it would be.
+            // One changed line can complete a rejected fix whose rest is already in the file, so the
+            // file is checked as it would be.
             if is_real_file_edit
-                && let Some(before) = read_repo_file_text(&norm_file, &file_cwd)
-                && let Some(after) = file_after_edit(&before, &inp.tool_input)
-                && let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
+                && let Some(rejected_deny) = check_file_after_edit(
                     storage.as_ref(),
                     &norm_file,
                     &candidate,
-                    Some(&before),
-                    Some(&after),
                     &file_cwd,
+                    &inp.tool_input,
                 )
             {
                 d.deny_pre_tool(rejected_deny);
@@ -534,7 +534,12 @@ pub(super) fn pre_tool_decision(
     // while preserving the user's own unsaved work that existed before this call.
     if !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
         let s = g.session(&inp.session);
-        capture_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd);
+        if let Some(why) = capture_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd)
+            && !inp.no_enforce
+        {
+            d.deny_pre_tool(why);
+            return;
+        }
     }
     if let Err(deny_reason) = coach_check_limits(inp) {
         d.deny_pre_tool(deny_reason);

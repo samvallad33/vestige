@@ -20,6 +20,11 @@ pub(super) fn stop_decision(
         .get(&agent_key)
         .copied()
         .unwrap_or(0);
+    if inp.event == "SubagentStop"
+        && let Some(fault) = crate::cognitive_kernel::kernel_runtime_fault(storage.as_ref())
+    {
+        reasons.push(fault);
+    }
     if inp.event == "SubagentStop" && !inp.agent.is_empty() {
         if reasons.is_empty() {
             if let Some(fold) =
@@ -283,4 +288,90 @@ pub(super) fn build_ready_remember_call_json(
         "links": links,
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn global(dir: &Path) -> Global {
+        Global {
+            dir: dir.join("reflex"),
+            p: Persisted::default(),
+            sessions: HashMap::new(),
+            in_flight: Vec::new(),
+            dirty: false,
+            last_persist: 0,
+            last_heartbeat: 0,
+            bg_running: false,
+        }
+    }
+
+    /// The reason a `SubagentStop` is blocked, or "" when it passes.
+    fn subagent_stop(g: &mut Global, storage: &Arc<Storage>, agent: &str) -> String {
+        let inp = Input {
+            event: "SubagentStop".to_string(),
+            session: "s".to_string(),
+            agent: agent.to_string(),
+            ..Default::default()
+        };
+        let mut decision = HostDecision::default();
+        stop_decision(g, &inp, storage, &ExternalProbes::default(), &mut decision);
+        decision.block_reason.unwrap_or_default()
+    }
+
+    #[test]
+    fn a_corrupt_kernel_file_blocks_subagent_stop_until_it_is_dealt_with() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let storage = crate::strata_memory::open(dir.path())?;
+        let reflex = storage.data_dir().join("reflex");
+        let file = reflex.join("kernel-runtime.json");
+        std::fs::create_dir_all(&reflex)?;
+        std::fs::write(&file, "{torn")?;
+        let mut g = global(dir.path());
+        let reason = subagent_stop(&mut g, &storage, "child");
+        assert!(
+            reason.contains("subagent records are missing"),
+            "{reason:?}"
+        );
+        // A new record heals the file. The lost ones are still lost.
+        let _ = crate::cognitive_kernel::issue_subagent_passport(
+            &storage,
+            "s",
+            "child",
+            Vec::new(),
+            &Value::Null,
+        );
+        for agent in ["child", ""] {
+            let reason = subagent_stop(&mut g, &storage, agent);
+            assert!(
+                reason.contains("subagent records are missing"),
+                "{reason:?}"
+            );
+        }
+        std::fs::remove_file(reflex.join("kernel-runtime.json.corrupt"))?;
+        let reason = subagent_stop(&mut g, &storage, "child");
+        assert!(reason.is_empty(), "{reason:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_kernel_file_blocks_subagent_stop() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let storage = crate::strata_memory::open(dir.path())?;
+        let file = storage
+            .data_dir()
+            .join("reflex")
+            .join("kernel-runtime.json");
+        std::fs::create_dir_all(&file)?;
+        let mut g = global(dir.path());
+        let reason = subagent_stop(&mut g, &storage, "child");
+        assert!(reason.contains("cannot be read"), "{reason:?}");
+        std::fs::remove_dir(&file)?;
+        let reason = subagent_stop(&mut g, &storage, "child");
+        assert!(reason.is_empty(), "{reason:?}");
+        Ok(())
+    }
 }

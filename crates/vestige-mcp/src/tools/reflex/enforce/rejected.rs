@@ -221,14 +221,35 @@ pub(super) fn build_protected_files_matcher(
 pub(super) fn compute_active_decision_why_files(
     storage: &Storage,
     repo: &RepoScope,
-) -> Option<Vec<String>> {
-    let retired = storage.superseded_node_ids().ok()?; // SILENT-OK: caller never caches None so transient read errors fail open only for zero retries
+) -> Result<Vec<String>, String> {
+    decision_why_files_from(
+        storage.superseded_node_ids(),
+        storage.resolve_handle("has:decision-why").ids,
+        |id| storage.get_node(id),
+        repo,
+    )
+}
+
+/// The files active Decision-Why records protect. `Err` when a record cannot be read: a shorter
+/// list would leave its file unchecked.
+pub(super) fn decision_why_files_from<E: std::fmt::Display>(
+    retired: Result<HashSet<String>, E>,
+    ids: Vec<String>,
+    read: impl Fn(&str) -> Result<Option<vestige_core::KnowledgeNode>, E>,
+    repo: &RepoScope,
+) -> Result<Vec<String>, String> {
+    let unread = |err: E| {
+        format!(
+            "Vestige Counterfactual Gate [OP-REJECTED-ALT]: cannot read the Decision-Why records ({err}); failing closed."
+        )
+    };
+    let retired = retired.map_err(unread)?;
     let mut out = Vec::new();
-    for id in storage.resolve_handle("has:decision-why").ids {
+    for id in ids {
         if retired.contains(&id) {
             continue;
         }
-        let Ok(Some(node)) = storage.get_node(&id) else {
+        let Some(node) = read(&id).map_err(unread)? else {
             continue;
         };
         if node.suppression_count > 0 || !node.is_currently_valid() {
@@ -251,13 +272,13 @@ pub(super) fn compute_active_decision_why_files(
             }
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 pub(super) fn active_decision_why_cached_with_scope(
     storage: &Storage,
     repo: &RepoScope,
-) -> ProtectedFilesEntry {
+) -> Result<ProtectedFilesEntry, String> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(PathBuf, String), CachedDwFiles>>> =
         std::sync::OnceLock::new();
 
@@ -275,16 +296,11 @@ pub(super) fn active_decision_why_cached_with_scope(
             && entry.log_head == head
             && entry.at.elapsed() < OFFLINE_COPY_MAX_AGE
         {
-            return (entry.files.clone(), entry.matcher.clone());
+            return Ok((entry.files.clone(), entry.matcher.clone()));
         }
     }
-    let Some(files) = compute_active_decision_why_files(storage, repo) else {
-        // Never cache a failed read: keep previous good cache entry if present, or return empty uncached.
-        tracing::error!(
-            "active_decision_why_files failed to read superseded_node_ids; skipping cache insert"
-        );
-        return (Vec::new(), None);
-    };
+    // A failed read is never cached.
+    let files = compute_active_decision_why_files(storage, repo)?;
     let matcher = build_protected_files_matcher(&files);
     if let Some(head) = log_head {
         let mut guard = CACHE
@@ -301,10 +317,13 @@ pub(super) fn active_decision_why_cached_with_scope(
             },
         );
     }
-    (files, matcher)
+    Ok((files, matcher))
 }
 
-pub(super) fn active_decision_why_cached(storage: &Storage, cwd: &str) -> ProtectedFilesEntry {
+pub(super) fn active_decision_why_cached(
+    storage: &Storage,
+    cwd: &str,
+) -> Result<ProtectedFilesEntry, String> {
     let repo = RepoScope::new(cwd);
     active_decision_why_cached_with_scope(storage, &repo)
 }
@@ -316,26 +335,33 @@ pub(super) fn read_repo_file_text(rel_path: &str, cwd: &str) -> Option<String> {
     }
     let full = Path::new(&base).join(rel_path);
     let meta = std::fs::metadata(&full).ok()?; // SILENT-OK: a missing file has no previous text
-    if meta.len() > 2 * 1024 * 1024 {
+    if meta.len() > MAX_CHECK_BYTES {
         return None;
     }
     std::fs::read_to_string(&full).ok() // SILENT-OK: a missing file has no previous text
 }
 
-pub(super) fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storage, cwd: &str) {
-    const MAX_SNAP_BYTES: u64 = 2 * 1024 * 1024;
+/// The reason to deny the call when what it must leave intact cannot be read.
+pub(super) fn capture_effect_snapshots(
+    ledger: &mut TurnLedger,
+    storage: &Storage,
+    cwd: &str,
+) -> Option<String> {
     let repo = RepoScope::new(cwd);
     let base = repo.raw_root().unwrap_or(cwd);
     if base.trim().is_empty() {
-        return;
+        return None;
     }
-    let (protected_files, _) = active_decision_why_cached_with_scope(storage, &repo);
+    let protected_files = match active_decision_why_cached_with_scope(storage, &repo) {
+        Ok((files, _)) => files,
+        Err(why) => return Some(why),
+    };
     for rel in protected_files {
         let abs = Path::new(base).join(&rel);
         let Ok(meta) = std::fs::metadata(&abs) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > MAX_SNAP_BYTES {
+        if !meta.is_file() {
             continue;
         }
         let file_len = meta.len();
@@ -349,11 +375,10 @@ pub(super) fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storag
         {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&abs) else {
+        let Some((blake3_hex, bytes)) = baseline_of(&abs) else {
             continue;
         };
         let abs_key = canonical_abs_key(&abs);
-        let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
         ledger.effect_snapshots.insert(
             abs_key.clone(),
             FileEffectSnapshot {
@@ -366,6 +391,7 @@ pub(super) fn capture_effect_snapshots(ledger: &mut TurnLedger, storage: &Storag
             },
         );
     }
+    None
 }
 
 /// Fast pure-Rust check via `gix` whether the worktree file bytes match the `HEAD` tree blob OID.
@@ -389,13 +415,18 @@ pub(super) fn came_from_git(ledger: &TurnLedger, base: &str, rel: &str) -> bool 
     if gix_file_matches_head(base, rel, &abs) == Some(true) {
         return true;
     }
-    std::process::Command::new("git")
-        .args(["-C", base, "diff", "--quiet", "HEAD", "--", rel])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|st| st.success())
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-C", base])
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+    };
+    // `git diff` also passes a file git does not track, so HEAD has to hold it.
+    git(&["cat-file", "-e", &format!("HEAD:{rel}")]) && git(&["diff", "--quiet", "HEAD", "--", rel])
 }
 
 #[cfg(test)]

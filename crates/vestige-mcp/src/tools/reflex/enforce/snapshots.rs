@@ -1,30 +1,156 @@
 use super::*;
 
+/// The largest protected file the rejected-fix check reads. A larger one cannot be checked.
+pub(super) const MAX_CHECK_BYTES: u64 = 16 * 1024 * 1024;
+
+fn is_missing(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidFilename, NotADirectory, NotFound};
+    matches!(err.kind(), NotFound | NotADirectory | InvalidFilename)
+}
+
+/// The bytes the check has to judge. `Ok(None)`: there is no file. `Err`: it cannot be checked.
+pub(super) fn read_for_check(abs: &Path) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    match std::fs::metadata(abs) {
+        Ok(meta) if !meta.is_file() => return Ok(None),
+        Err(err) if is_missing(&err) => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+        Ok(_) => {}
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(abs)
+        .and_then(|file| file.take(MAX_CHECK_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|err| err.to_string())?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CHECK_BYTES {
+        return Err(format!(
+            "it is larger than the {} MiB the check reads",
+            MAX_CHECK_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// What a file that cannot be checked is remembered by, so that a change to it is still seen.
+fn file_stamp(abs: &Path) -> String {
+    let mut hasher = blake3::Hasher::new();
+    match std::fs::File::open(abs).and_then(|mut file| std::io::copy(&mut file, &mut hasher)) {
+        Ok(_) => hasher.finalize().to_hex().to_string(),
+        Err(_) => "unreadable".to_string(),
+    }
+}
+
+/// The hash and bytes a protected file is compared with after a call. `None`: there is no file.
+pub(super) fn baseline_of(abs: &Path) -> Option<(String, Vec<u8>)> {
+    match read_for_check(abs) {
+        Ok(bytes) => bytes.map(|b| (blake3::hash(&b).to_hex().to_string(), b)),
+        Err(_) => Some((file_stamp(abs), Vec::new())),
+    }
+}
+
+/// A change to a protected file that cannot be checked holds Stop until it can be.
+fn hold_unchecked(
+    ledger: &mut TurnLedger,
+    base: &str,
+    rel: &str,
+    why: &str,
+    (file_len, file_mtime): (u64, Option<std::time::SystemTime>),
+) -> Option<String> {
+    let abs = Path::new(base).join(rel);
+    let abs_key = canonical_abs_key(&abs);
+    let stamp = file_stamp(&abs);
+    // The last bytes that could be read stay, as the text a later version is compared with.
+    let slot = ledger.effect_snapshots.entry(abs_key.clone()).or_default();
+    let seen = std::mem::replace(&mut slot.blake3_hex, stamp.clone());
+    rel.clone_into(&mut slot.rel_path);
+    slot.abs_path.clone_from(&abs_key);
+    slot.file_len = file_len;
+    slot.file_mtime = file_mtime;
+    if seen == stamp {
+        return None;
+    }
+    if came_from_git(ledger, base, rel) {
+        ledger.rejected_disk_debts.retain(|(k, _)| k != &abs_key);
+        return None;
+    }
+    if !ledger
+        .rejected_disk_debts
+        .iter()
+        .any(|(k, _)| k == &abs_key)
+    {
+        ledger.rejected_disk_debts.push((abs_key, rel.to_string()));
+    }
+    // First sight: no call to blame for it. The debt still holds Stop.
+    if seen.is_empty() {
+        return None;
+    }
+    push_unique(&mut ledger.edited, rel);
+    Some(format!(
+        "Vestige Effect Gate [OP-REJECTED-ALT]: `{rel}` changed and cannot be checked for a rejected value ({why}). Your file was not changed. Restore it or make it checkable before finishing."
+    ))
+}
+
+/// The rejected-fix check on the file as the edit would leave it: the edit alone can hold too
+/// little of a rejected fix to be recognized. A protected file that cannot be read is refused.
+pub(super) fn check_file_after_edit(
+    storage: &Storage,
+    norm_file: &str,
+    candidate: &str,
+    file_cwd: &str,
+    tool_input: &Value,
+) -> Option<String> {
+    let base = find_git_root_for(file_cwd).unwrap_or_else(|| file_cwd.to_string());
+    if base.trim().is_empty() {
+        return None;
+    }
+    let before = match read_for_check(&Path::new(&base).join(norm_file)) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes?).into_owned(),
+        Err(why) => {
+            let cand = candidate.trim().trim_start_matches("./").replace('\\', "/");
+            let protected = compute_active_decision_why_files(storage, &RepoScope::new(file_cwd))
+                .ok() // SILENT-OK: an unreadable list counts the file as protected
+                .is_none_or(|files| files.iter().any(|f| f == norm_file || f == &cand));
+            return protected.then(|| {
+                format!(
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: `{norm_file}` cannot be checked for a rejected value ({why}); failing closed."
+                )
+            });
+        }
+    };
+    let after = file_after_edit(&before, tool_input)?;
+    check_counterfactual_rejected_alternatives(
+        storage,
+        norm_file,
+        candidate,
+        Some(&before),
+        Some(&after),
+        file_cwd,
+    )
+}
+
 pub(super) fn verify_effect_snapshots(
     ledger: &mut TurnLedger,
     storage: &Storage,
     cwd: &str,
     force_full_hash: bool,
 ) -> Vec<String> {
-    const MAX_SNAP_BYTES: u64 = 2 * 1024 * 1024;
     let repo = RepoScope::new(cwd);
     let base = repo.raw_root().unwrap_or(cwd);
     if base.trim().is_empty() {
         return Vec::new();
     }
-    let (protected_files, _) = active_decision_why_cached_with_scope(storage, &repo);
+    let protected_files = match active_decision_why_cached_with_scope(storage, &repo) {
+        Ok((files, _)) => files,
+        Err(why) => return vec![why],
+    };
     let mut retired_cache: Option<HashSet<String>> = None;
     let mut alerts = Vec::new();
     for rel in protected_files {
         let abs = Path::new(base).join(&rel);
-        let Ok(meta) = std::fs::metadata(&abs) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > MAX_SNAP_BYTES {
+        let meta = std::fs::metadata(&abs);
+        if meta.as_ref().is_ok_and(|m| !m.is_file()) || meta.as_ref().is_err_and(is_missing) {
             continue;
         }
-        let file_len = meta.len();
-        let file_mtime = meta.modified().ok();
+        let (file_len, file_mtime) = meta.map_or((0, None), |m| (m.len(), m.modified().ok())); // SILENT-OK: with no time the file is read again
         let fast_key = normalize_repo_tag_path(&abs.to_string_lossy());
         if !force_full_hash
             && file_mtime.is_some()
@@ -39,8 +165,14 @@ pub(super) fn verify_effect_snapshots(
         {
             continue;
         }
-        let Ok(cur_bytes) = std::fs::read(&abs) else {
-            continue;
+        let cur_bytes = match read_for_check(&abs) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(why) => {
+                let stat = (file_len, file_mtime);
+                alerts.extend(hold_unchecked(ledger, base, &rel, &why, stat));
+                continue;
+            }
         };
         let abs_key = canonical_abs_key(&abs);
         let cur_hex = blake3::hash(&cur_bytes).to_hex().to_string();
@@ -375,3 +507,7 @@ pub(super) fn extract_shell_write_candidates_fast(
     }
     (targets, hidden_var)
 }
+
+#[cfg(test)]
+#[path = "snapshots/tests.rs"]
+mod tests;

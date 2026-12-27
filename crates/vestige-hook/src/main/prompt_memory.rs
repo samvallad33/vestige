@@ -249,6 +249,9 @@ pub(super) fn resolve_extra_rule_dirs_from(
     }
 }
 
+/// The most of a transcript's end that is read to find the reply a Stop rule must judge.
+const TRANSCRIPT_TAIL_CAP: u64 = 32 * 1024 * 1024;
+
 pub(super) enum TranscriptReadOutcome {
     NoPath,
     NoText,
@@ -286,12 +289,36 @@ pub(super) fn read_transcript_last_assistant_message_detailed(
             reason: "transcript path is not a regular file".to_string(),
         };
     }
-    let Some((buf, _)) = read_tail_window(path, 65_536, true) else {
-        return TranscriptReadOutcome::ReadError {
-            path: path_str.to_string(),
-            reason: "failed reading transcript tail".to_string(),
+    // A window holds whole lines only, so it grows until it reaches a reply or the whole file.
+    let mut window = 65_536u64;
+    loop {
+        let Some((buf, reached_start)) = read_tail_window(path, window, false) else {
+            return TranscriptReadOutcome::ReadError {
+                path: path_str.to_string(),
+                reason: "failed reading transcript tail".to_string(),
+            };
         };
-    };
+        if let Some(text) = last_assistant_text(&buf) {
+            return TranscriptReadOutcome::Found(text);
+        }
+        if reached_start {
+            return TranscriptReadOutcome::NoText;
+        }
+        if window >= TRANSCRIPT_TAIL_CAP {
+            return TranscriptReadOutcome::ReadError {
+                path: path_str.to_string(),
+                reason: format!(
+                    "no complete assistant message in its last {} MiB",
+                    TRANSCRIPT_TAIL_CAP / (1024 * 1024)
+                ),
+            };
+        }
+        window = window.saturating_mul(4).min(TRANSCRIPT_TAIL_CAP);
+    }
+}
+
+/// The last assistant reply among the complete lines of `buf`.
+fn last_assistant_text(buf: &str) -> Option<String> {
     for line in buf.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -314,14 +341,14 @@ pub(super) fn read_transcript_last_assistant_message_detailed(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
         }) {
-            return TranscriptReadOutcome::Found(s.to_string());
+            return Some(s.to_string());
         }
         let is_assistant = json_str(&v, &["role", "/message/role"]) == Some("assistant")
             || (json_str(&v, &["type"]) == Some("PLANNER_RESPONSE")
                 && json_str(&v, &["source"]) == Some("MODEL"));
         if is_assistant && let Some(content) = json_val(&v, &["content", "/message/content"]) {
             if let Some(s) = content.as_str().filter(|s| !s.trim().is_empty()) {
-                return TranscriptReadOutcome::Found(s.to_string());
+                return Some(s.to_string());
             }
             if let Some(blocks) = content.as_array() {
                 let joined: Vec<&str> = blocks
@@ -331,12 +358,12 @@ pub(super) fn read_transcript_last_assistant_message_detailed(
                     .filter(|s| !s.trim().is_empty())
                     .collect();
                 if !joined.is_empty() {
-                    return TranscriptReadOutcome::Found(joined.join("\n"));
+                    return Some(joined.join("\n"));
                 }
             }
         }
     }
-    TranscriptReadOutcome::NoText
+    None
 }
 
 pub(super) fn stop_block_counter_path(data_dir: &Path, session_id: &str) -> PathBuf {
@@ -356,5 +383,47 @@ pub(super) fn reset_stop_rule_blocks(data_dir: &Path, session_id: &str) {
     let p = stop_block_counter_path(data_dir, session_id);
     if p.exists() {
         let _ = fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn reply(text: &str) -> String {
+        json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+            .to_string()
+    }
+
+    fn read(lines: &[String]) -> Result<TranscriptReadOutcome, Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("transcript.jsonl");
+        fs::write(&path, format!("{}\n", lines.join("\n")))?;
+        Ok(read_transcript_last_assistant_message_detailed(
+            &path.to_string_lossy(),
+        ))
+    }
+
+    #[test]
+    fn a_final_reply_longer_than_the_first_window_is_read_whole() -> TestResult {
+        let last = format!("{} the end", "x".repeat(300 * 1024));
+        let TranscriptReadOutcome::Found(text) = read(&[reply("earlier"), reply(&last)])? else {
+            return Err("the long final reply was not read".into());
+        };
+        assert_eq!(text, last);
+        Ok(())
+    }
+
+    #[test]
+    fn a_final_line_past_the_cap_is_an_unreadable_transcript() -> TestResult {
+        let last = "x".repeat(33 * 1024 * 1024);
+        let outcome = read(&[reply("earlier"), reply(&last)])?;
+        assert!(
+            matches!(outcome, TranscriptReadOutcome::ReadError { .. }),
+            "an unread final reply must not pass as no text"
+        );
+        Ok(())
     }
 }

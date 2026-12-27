@@ -1,7 +1,7 @@
 use super::{
     BTreeSet, CapabilityContext, Caveat, Path, Storage, SubagentFoldReport, SubagentPassport, Utc,
-    Value, fold_child_trail, jstr, jstr_vec, kernel_runtime_path, make_edge,
-    persist_runtime_locked, store_root_secret, with_kernel,
+    Value, fold_child_trail, jstr, jstr_vec, kernel_quarantine_path, kernel_runtime_path,
+    make_edge, persist_runtime_locked, store_root_secret, with_kernel,
 };
 
 /// Mint an offline-attenuable HMAC-BLAKE3 `SubagentPassport` + fork `branch:<agent>`.
@@ -93,9 +93,6 @@ pub fn issue_subagent_passport(
         k.branch_dag.fork("main", &branch_name);
         k.vector_clock.tick(child_agent);
         persist_runtime_locked(dir, k);
-        k.runtime_mtime = std::fs::metadata(kernel_runtime_path(dir))
-            .and_then(|m| m.modified())
-            .ok();
         {
             let mut itc = [0u8; 32];
             let _ = vestige_telemetry::copy_truncated_utf8(branch_name.as_bytes(), &mut itc);
@@ -258,6 +255,28 @@ pub fn stage_subagent_write(storage: &Storage, child_agent: &str, mem_id: &str) 
             .push(mem_id.to_string());
         k.vector_clock.tick(child_agent);
     });
+}
+
+/// Why subagent records are missing, if they are: their merges and quarantines cannot be checked.
+/// A corrupt file stays set aside across restarts until the owner has dealt with it.
+pub fn kernel_runtime_fault(storage: &Storage) -> Option<String> {
+    let (unread, file, set_aside) = with_kernel(storage, false, false, |dir, k| {
+        (
+            k.unread.clone(),
+            kernel_runtime_path(dir),
+            kernel_quarantine_path(dir),
+        )
+    });
+    let why = match (unread, set_aside.try_exists()) {
+        (Some(why), _) => format!("`{}` cannot be read: {why}", file.display()),
+        (None, Ok(false)) => return None,
+        (None, Ok(true)) => format!("`{}` was corrupt", file.display()),
+        (None, Err(err)) => format!("cannot look for `{}`: {err}", set_aside.display()),
+    };
+    Some(format!(
+        "Output Operator blocked [COGNITIVE-KERNEL]: subagent records are missing because {why}. To recover, the owner restores or deletes an unreadable file, reviews the records in `{}`, then deletes that copy.",
+        set_aside.display()
+    ))
 }
 
 /// Fold a finishing subagent's signed child trail and execute `guarded_merge` on `SubagentStop`.

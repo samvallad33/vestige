@@ -49,7 +49,7 @@ pub use laws::*;
 use persist::{
     TypedSlotDecl, build_edge_index, edge_tension_partner, edges_of, has_episode_failure_tag,
     has_tangle_failure_tag, has_verified_receipt_tag, is_node_closed, is_non_tangle_node,
-    is_owner_tagged, kernel_registry, load_persisted_runtime_locked,
+    is_owner_tagged, kernel_quarantine_path, kernel_registry, load_persisted_runtime_locked,
     paths_match_component_boundary, persist_runtime_locked, resolve_watch_file, with_kernel,
 };
 pub use stop_audit::*;
@@ -184,6 +184,9 @@ struct PersistedKernelRuntime {
 struct KernelState {
     hydrated: bool,
     runtime_mtime: Option<std::time::SystemTime>,
+    /// Why `kernel-runtime.json` is there but could not be read or set aside. It is then never
+    /// written over.
+    unread: Option<String>,
     seq: u64,
     slots: ExclusiveSlotRegister,
     slot_provenance: HashMap<String, ProvenanceRecord>,
@@ -214,6 +217,7 @@ impl Default for KernelState {
         Self {
             hydrated: false,
             runtime_mtime: None,
+            unread: None,
             seq: 0,
             slots: ExclusiveSlotRegister::default(),
             slot_provenance: HashMap::new(),

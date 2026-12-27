@@ -76,7 +76,8 @@ use rejected::{
     active_decision_why_cached, active_decision_why_cached_with_scope,
     build_protected_files_matcher, came_from_git, capture_effect_snapshots,
     check_counterfactual_rejected_alternatives_shell,
-    check_counterfactual_rejected_alternatives_with_scope, read_repo_file_text,
+    check_counterfactual_rejected_alternatives_with_scope, compute_active_decision_why_files,
+    read_repo_file_text,
 };
 pub(crate) use repo_scope::*;
 use research::{
@@ -87,8 +88,8 @@ use research::{
 };
 pub(in crate::tools::reflex) use settle::*;
 use snapshots::{
-    extract_shell_write_candidates_fast, is_known_script_or_file_writer_cmd,
-    verify_effect_snapshots,
+    MAX_CHECK_BYTES, baseline_of, check_file_after_edit, extract_shell_write_candidates_fast,
+    is_known_script_or_file_writer_cmd, read_for_check, verify_effect_snapshots,
 };
 use stop_security::{
     build_ready_remember_call_json, find_real_link_id, full_rule_text, pre_tool_security_gates,
