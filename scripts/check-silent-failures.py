@@ -16,10 +16,13 @@ import sys
 CRITICAL_PREFIXES = (
     "crates/vestige-hook/src/",
     "crates/vestige-mcp/src/native_gate.rs",
+    "crates/vestige-mcp/src/native_gate/",
     "crates/vestige-mcp/src/native_hook.rs",
     "crates/vestige-mcp/src/native_init_proxy.rs",
+    "crates/vestige-mcp/src/native_init_proxy/",
     "crates/vestige-mcp/src/tools/reflex",
     "crates/vestige-mcp/src/cognitive_kernel.rs",
+    "crates/vestige-mcp/src/cognitive_kernel/",
     "crates/strata/src/",
     "packages/vestige-mcp-npm/",
     "packages/vestige-client",
