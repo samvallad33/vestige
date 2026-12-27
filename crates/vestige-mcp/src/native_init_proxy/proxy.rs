@@ -1,9 +1,9 @@
 use super::{
     Arc, BufRead, BufReader, Command, GuardAuthority, GuardDecision, GuardEvalRequest,
     GuardEvalVerdict, Mutex, Path, PoisonError, Stdio, SystemTime, UNIX_EPOCH, Value, Write,
-    append_receipt_o1, compute_action_digest, evaluate_gate_request, extract_proxy_fields,
-    format_stop_stderr, json, operator_home_dir, today_receipts_path,
-    try_consume_single_use_permit,
+    append_receipt_o1, compute_action_digest, evaluate_gate_request, extra_rule_dirs_for,
+    extract_proxy_fields, format_stop_stderr, json, operator_home_dir, registered_rule_dirs,
+    today_receipts_path, try_consume_single_use_permit,
 };
 
 /// Evaluate one JSON-RPC line inside the `vestige proxy` MCP stdio firewall.
