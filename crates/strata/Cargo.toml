@@ -45,7 +45,7 @@ fips204 = "0.5"
 getrandom = "0.4"
 libm = "0.2"
 rapidhash = "4.5"
-lz4_flex = { version = "0.11", default-features = false, features = ["frame", "std"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["frame", "std"] }
 unicode-normalization = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
@@ -57,10 +57,10 @@ thiserror = "2"
 iroh = { version = "1.5.0", default-features = false, features = ["metrics", "portmapper", "tls-aws-lc-rs"], optional = true }
 aws-lc-rs = { version = "1.19", features = ["prebuilt-nasm"], optional = true }
 spake2 = { version = "0.4", optional = true }
-qrcode = { version = "0.14", optional = true }
+qrcode = { version = "0.15", optional = true }
 
 # Optional v3 SQLite migration reader dependencies (never enabled in default feature graph)
-rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 chrono = { version = "0.4", features = ["serde"], optional = true }
 anyhow = { version = "1", optional = true }
 vestige-core = { path = "../vestige-core", default-features = false, optional = true }

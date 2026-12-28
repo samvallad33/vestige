@@ -42,7 +42,7 @@ blake3 = "1.8.8"
 sha2 = "0.11.2"
 base64 = "0.23"
 rapidhash = "4.5"
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 daachorse = "5.1"
 bytemuck = { version = "1.22", features = ["derive", "min_const_generics"] }
 vestige-telemetry = { path = "crates/vestige-telemetry" }
@@ -59,7 +59,7 @@ zeroize = "1"
 fixedbitset = "0.5.9"
 # Phase P3 Pure-Rust Git, OS-Sandboxed Ablation & Cryptographic Proofs
 dunce = "1.0.5"
-gix = { version = "0.90.0", default-features = false, features = ["sha1", "revision", "blob-diff", "blame", "index", "attributes"] }
+gix = { version = "0.91.0", default-features = false, features = ["sha1", "revision", "blob-diff", "blame", "index", "attributes"] }
 process-wrap = { version = "11.0.0", features = ["std"] }
 serde_json_canonicalizer = "0.4"
 # Phase P4 Maximum Token-Compression Wire Stack
