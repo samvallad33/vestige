@@ -23,6 +23,8 @@ CRITICAL_PREFIXES = (
     "crates/vestige-mcp/src/tools/reflex",
     "crates/vestige-mcp/src/cognitive_kernel.rs",
     "crates/vestige-mcp/src/cognitive_kernel/",
+    "crates/vestige-mcp/src/server/",
+    "crates/vestige-mcp/src/attach/",
     "crates/strata/src/",
     "packages/vestige-mcp-npm/",
     "packages/vestige-client",

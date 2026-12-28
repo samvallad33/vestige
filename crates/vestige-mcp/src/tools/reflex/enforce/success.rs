@@ -114,7 +114,7 @@ pub(super) fn subagent_lines(
         out.push(rendered.text);
         if !rendered.omitted_ids.is_empty() {
             omit_warn = Some(format!(
-                "Vestige rule budget capped (9,000 chars): omitted rules [{}].",
+                "Vestige rule budget capped (7,600 chars): omitted rules [{}].",
                 rendered.omitted_ids.join(", ")
             ));
         }

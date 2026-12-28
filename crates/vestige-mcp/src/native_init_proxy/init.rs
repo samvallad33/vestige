@@ -1,10 +1,13 @@
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
 use super::{
-    HookShape, Map, McpShape, NativeInitFileChange, NativeInitOptions, NativeInitReport, PathBuf,
-    Value, backup_and_write_atomic, build_catalog, ensure_obj_field,
+    HookShape, Map, McpShape, NativeInitFileChange, NativeInitOptions, NativeInitReport, Path,
+    PathBuf, Value, backup_and_write_atomic, build_catalog, ensure_obj_field,
     find_sibling_or_installed_binary, fs, install_antigravity_plugin_bundle,
     install_cline_hook_scripts, install_opencode_plugin, json, merge_hooks_into_json,
     normalize_runtime_id, read_json_object_or_empty, register_store, run_native_runtime_uninstall,
-    runtime_is_detected, strip_jsonc, wrap_other_mcp_servers, write_json_doc,
+    runtime_is_detected, strip_jsonc, wrap_other_mcp_servers, write_json_doc, write_text_file,
 };
 
 pub(super) const MIN_CLAUDE_CODE_VERSION: (u32, u32, u32) = (2, 1, 295);
@@ -228,17 +231,26 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
                             doc.remove("mcpServers");
                         }
                     }
-                    if let Some(servers) = ensure_obj_field(&mut doc, "mcp") {
-                        servers.insert(
-                            "vestige".to_string(),
-                            json!({
-                                "type": "local",
-                                "command": [mcp_cmd, "--data-dir", data_str],
-                                "enabled": true,
-                            }),
-                        );
-                        if opts.wrap_mcp {
-                            wrap_other_mcp_servers(servers, &vestige_bin, &opts.data_dir, rt.id);
+                    if let Some(mcp_obj) = ensure_obj_field(&mut doc, "mcp") {
+                        mcp_obj.remove("vestige");
+                        if let Some(servers) = ensure_obj_field(mcp_obj, "servers") {
+                            servers.insert(
+                                "vestige".to_string(),
+                                json!({
+                                    "type": "local",
+                                    "command": [mcp_cmd, "--data-dir", data_str],
+                                    "enabled": true,
+                                    "codemode": false,
+                                }),
+                            );
+                            if opts.wrap_mcp {
+                                wrap_other_mcp_servers(
+                                    servers,
+                                    &vestige_bin,
+                                    &opts.data_dir,
+                                    rt.id,
+                                );
+                            }
                         }
                     }
                 }
@@ -379,6 +391,23 @@ pub fn run_native_runtime_init(opts: &NativeInitOptions) -> Result<NativeInitRep
         }
     }
 
+    if opts.guard
+        && detected_runtimes.iter().any(|r| r == "claude-code")
+        && let Ok(cwd) = std::env::current_dir()
+        && let Some(repo_root) = find_git_repo_root(&cwd)
+    {
+        let rule_path = repo_root.join(".claude/rules/vestige-live.md");
+        write_text_file(
+            &rule_path,
+            &vestige_live_rule_markdown(&opts.data_dir),
+            false,
+            "claude-code",
+            "live_rule",
+            opts.dry_run,
+            &mut changes,
+        )?;
+    }
+
     Ok(NativeInitReport {
         data_dir: opts.data_dir.display().to_string(),
         mcp_binary: mcp_bin.display().to_string(),
@@ -409,4 +438,120 @@ pub(super) fn extract_proxy_fields(tool_input: &Value) -> (Option<String>, Optio
     .find_map(|k| tool_input.get(k).and_then(Value::as_str))
     .map(str::to_string);
     (command, primary_path)
+}
+
+pub(super) fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+fn vestige_live_rule_markdown(data_dir: &Path) -> String {
+    let store = data_dir.display().to_string().replace('\\', "/");
+    format!(
+        r"<!-- vestige-managed-rule -->
+# Vestige Live Control Plane (Compaction-Proof Pointer)
+
+- **Active Strata store:** `{store}`
+- **Loop:** `BLOCK -> WALK -> LOCK` — when `PreToolUse` or `Stop` blocks an action or edit, trace backward lineage with `causal_walk` (RSB backward tracing from the symptom/file) and inspect exact handles with `recall` before retrying.
+- **Closing debts:** Save verified root causes, rejected alternatives, and anchored code decisions with `remember`. Do not bypass `OP-*` or Chesterton's Fence blocks.
+- **Owner-only rules:** `RULE:` lines and `forbid:` tags saved by an agent are proposals until approved in a real terminal with `vestige approve-rule <id>`.
+- **Post-compaction recovery:** Re-read active rules and open stop debts via `recall` or `causal_walk` immediately after compaction; this file stays loaded across context resets.
+"
+    )
+}
+
+pub fn run_guard_self_check(hook_bin: &Path, data_dir: &Path) -> (bool, [String; 3]) {
+    let mut all_ok = true;
+    let payload = r#"{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}"#;
+    let block_line = match Command::new(hook_bin)
+        .args(["dispatch", "claude-code", "PreToolUse", "--data-dir"])
+        .arg(data_dir)
+        .args(["--mode", "enforce", "--no-receipt"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.as_bytes()); // SILENT-OK: child exit status checked below
+            }
+            child.wait_with_output()
+        }) {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let parsed: Option<Value> = serde_json::from_str(stdout.trim()).ok(); // SILENT-OK: invalid JSON fails self-check below
+            let decision = parsed
+                .as_ref()
+                .and_then(|v| v.pointer("/hookSpecificOutput/permissionDecision"))
+                .and_then(Value::as_str);
+            let reason = parsed
+                .as_ref()
+                .and_then(|v| v.pointer("/hookSpecificOutput/permissionDecisionReason"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if out.status.success() && decision == Some("deny") {
+                let tag = if reason.contains("OP-001") {
+                    "OP-001"
+                } else {
+                    "deny"
+                };
+                format!("  [PASS] BLOCK : vestige-hook denied `rm -rf /` ({tag}, --no-receipt)")
+            } else {
+                all_ok = false;
+                format!(
+                    "  [FAIL] BLOCK : expected PreToolUse deny (exit={:?}, decision={decision:?})",
+                    out.status.code()
+                )
+            }
+        }
+        Err(err) => {
+            all_ok = false;
+            format!(
+                "  [FAIL] BLOCK : failed to exec {}: {err}",
+                hook_bin.display()
+            )
+        }
+    };
+
+    let walk_line = if hook_bin.is_file() && data_dir.is_dir() {
+        format!("  [PASS] WALK  : store reachable ({})", data_dir.display())
+    } else {
+        all_ok = false;
+        format!(
+            "  [FAIL] WALK  : missing hook or store dir ({})",
+            data_dir.display()
+        )
+    };
+
+    let has_strata = data_dir.join("log").is_dir()
+        || data_dir.join("kernel.log").is_file()
+        || data_dir.join("strata.key").is_file();
+    let lock_line = if has_strata {
+        let report = strata::verify::verify_path(data_dir);
+        if report.ok {
+            let fp = report
+                .key_fingerprint
+                .get(..12)
+                .unwrap_or(&report.key_fingerprint);
+            if fp.is_empty() {
+                "  [PASS] LOCK  : strata-verify OK (read-only)".to_string()
+            } else {
+                format!("  [PASS] LOCK  : strata-verify OK (key={fp}...)")
+            }
+        } else {
+            all_ok = false;
+            let first = report
+                .failures
+                .first()
+                .map_or("verification failed", String::as_str);
+            format!("  [FAIL] LOCK  : strata-verify failed ({first})")
+        }
+    } else {
+        "  [PASS] LOCK  : Strata dir initialized (run `vestige strata-verify` after first write)"
+            .to_string()
+    };
+
+    (all_ok, [block_line, walk_line, lock_line])
 }

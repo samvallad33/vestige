@@ -158,7 +158,7 @@ pub(super) async fn connect(
             let client = loop {
                 match tokio::net::windows::named_pipe::ClientOptions::new().open(name) {
                     Ok(c) => break c,
-                    Err(err) if err.raw_os_error() == Some(231) && attempts < 20 => {
+                    Err(err) if matches!(err.raw_os_error(), Some(2 | 231)) && attempts < 20 => {
                         attempts += 1;
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }

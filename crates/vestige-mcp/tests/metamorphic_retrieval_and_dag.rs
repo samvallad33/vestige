@@ -30,10 +30,10 @@ use vestige_core::{OutputConfig, Storage};
 use vestige_mcp::cognitive::CognitiveEngine;
 use vestige_mcp::tools::{causal_walk, curate_unified, recall, remember_unified};
 
-#[path = "metamorphic_retrieval_and_dag/retrieval_invariants.rs"]
-mod retrieval_invariants;
 #[path = "metamorphic_retrieval_and_dag/dag_and_decision_why.rs"]
 mod dag_and_decision_why;
+#[path = "metamorphic_retrieval_and_dag/retrieval_invariants.rs"]
+mod retrieval_invariants;
 
 fn extract_node_id(payload: &Value) -> Result<String, String> {
     payload

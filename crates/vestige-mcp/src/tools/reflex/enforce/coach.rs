@@ -96,7 +96,7 @@ pub(super) fn coach_check_limits(inp: &Input) -> Result<(), String> {
             Some("delete" | "purge")
         )
     {
-        return Err("Call Coach [CC-010]: Strata is append-only; delete/purge are unavailable_in_4_0. Use curate(action=\"suppress\", ...) to hide a record permanently or curate(action=\"supersede\", ...) to replace a belief.".to_string());
+        return Err("Call Coach [CC-010]: Strata is append-only; delete/purge are unavailable_in_4_0. Use remember(supersedes=[\"<id>\"], content=\"...\") to replace a belief.".to_string());
     }
     if leaf == "remember"
         && v_str(&inp.tool_input, &["action"]).is_none_or(|a| a == "save")

@@ -109,7 +109,6 @@ use git_hygiene::{
     check_git_hygiene, is_dry_run_arg, is_local_docker_registry_target, unwrap_js_package_runner,
 };
 use heredoc::{consume_heredocs, decode_ansi_c_escape};
-use stdin_scripts::extract_stdin_script_fragments;
 use infra_supply::{
     check_cloud_infra_destruction, check_supply_chain_shell, check_test_exit_masking,
 };
@@ -134,13 +133,13 @@ use prompt_memory::{
     reset_stop_rule_blocks, resolve_extra_rule_dirs, resolve_extra_rule_dirs_from,
     stop_block_counter_path, try_daemon_prompt_memory,
 };
-use ps_inert::ps_inert_values;
 use protected_paths::{
     check_protected_attach_token_shell, cwd_is_vestige_referee_workspace,
     has_unquoted_file_redirect_target, is_protected_attach_token_path, is_protected_kernel_path,
     is_protected_kernel_path_with_context, is_sensitive_secret_path, looks_like_protected_glob,
     looks_like_secret_dotfile_glob,
 };
+use ps_inert::ps_inert_values;
 use readonly::{
     extract_search_tool_file_operands, is_rg_pre_flag, is_strictly_readonly_shell_in_cwd,
     strip_shell_comment_for_dialect,
@@ -160,6 +159,7 @@ use segments::{
     decode_ps_encoded_command, is_ps_encoded_flag, rm_has_recursive_and_force,
     split_top_level_segments_with_ops,
 };
+use stdin_scripts::extract_stdin_script_fragments;
 use stop_rules::{
     check_stop_compiled_rules, emit_dispatch_stop_block_with_sys, extract_reflex_rule_code,
     format_dispatch_deny, format_stop_stderr, full_offline_rule_text, has_active_stop_output_rules,
@@ -1098,8 +1098,13 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                     started,
                     "MEM-RULE",
                     format!(
-                        "Active Strata rule {} violated: {} (matched: `{}`). Do not run this. Only the owner can lift it.",
-                        v.source_memory_id, rule_full, v.matched_snippet
+                        "Active Strata rule [{} / {}] violated: {} (matched: `{}`). Remediation: {} Causal context: recall(handle=\"{}\"). Only the owner can lift it.",
+                        v.rule_id,
+                        v.source_memory_id,
+                        rule_full,
+                        v.matched_snippet,
+                        v.remediation,
+                        v.source_memory_id
                     ),
                 );
             }
@@ -1637,6 +1642,8 @@ fn run_dispatch_cmd(args: &[String]) {
             | "postinvocation"
             | "precompact"
             | "pre_compact"
+            | "precompress"
+            | "pre_compress"
             | "postcompact"
             | "post_compact"
             | "sessionend"
@@ -1655,7 +1662,7 @@ fn run_dispatch_cmd(args: &[String]) {
             "subagentstart" | "subagent_start" => "SubagentStart",
             "subagentstop" | "subagent_stop" => "SubagentStop",
             "posttoolusefailure" => "PostToolUseFailure",
-            "precompact" | "pre_compact" => "PreCompact",
+            "precompact" | "pre_compact" | "precompress" | "pre_compress" => "PreCompact",
             "postcompact" | "post_compact" => "PostCompact",
             "sessionend" | "session_end" => "SessionEnd",
             "postinvocation" | "post_invocation" => "PostInvocation",
@@ -1986,12 +1993,53 @@ fn run_dispatch_cmd(args: &[String]) {
                         .pointer("/hookSpecificOutput/additionalContext")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let out_val = attach_system_message(
-                        format_dispatch_context(&rt_lower, canonical_ev, ctx_text),
-                        sys_msg,
+                    let is_claude_default = !matches!(
+                        rt_lower.as_str(),
+                        "cline"
+                            | "copilot"
+                            | "cursor"
+                            | "grok"
+                            | "grok-build"
+                            | "roo-code"
+                            | "kilo-code"
+                            | "continue"
+                            | "zed"
+                            | "amp"
+                            | "antigravity"
+                            | "windsurf"
+                            | "devin"
+                            | "devin-desktop"
+                            | "kiro"
+                            | "amazon-q"
+                            | "goose"
+                            | "crush"
                     );
-                    if let Some(out) = out_val {
-                        println!("{out}");
+                    if is_claude_default && canonical_ev == "PreCompact" {
+                        let plain = if ctx_text.trim().is_empty() {
+                            sys_msg.unwrap_or("")
+                        } else {
+                            ctx_text
+                        };
+                        if !plain.trim().is_empty() {
+                            println!("{plain}");
+                        }
+                    } else if is_claude_default && canonical_ev == "PostCompact" {
+                        let merged = if ctx_text.trim().is_empty() {
+                            sys_msg.map(str::to_string)
+                        } else {
+                            Some(append_system_message(sys_msg, ctx_text))
+                        };
+                        if let Some(out) = attach_system_message(None, merged.as_deref()) {
+                            println!("{out}");
+                        }
+                    } else {
+                        let out_val = attach_system_message(
+                            format_dispatch_context(&rt_lower, canonical_ev, ctx_text),
+                            sys_msg,
+                        );
+                        if let Some(out) = out_val {
+                            println!("{out}");
+                        }
                     }
                 }
                 DaemonRpcResult::Timeout(_)
@@ -2153,7 +2201,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     deny: false,
                     rule_id: verdict.rule_id.clone(),
                     owasp_asi: verdict.owasp_asi.clone(),
-                    reason: verdict.reason.clone(),
+                    reason: verdict.reason,
                     latency_us: u64::from(gate_latency_us),
                 };
                 let allow_receipt = write_receipt

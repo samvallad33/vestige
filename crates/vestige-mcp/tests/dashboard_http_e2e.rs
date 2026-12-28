@@ -48,16 +48,16 @@ use tower::ServiceExt;
 use vestige_core::Storage;
 use vestige_core::memory::IngestInput;
 
+#[path = "dashboard_http_e2e/leases_and_streams.rs"]
+mod leases_and_streams;
+#[path = "dashboard_http_e2e/mutation_hardening.rs"]
+mod mutation_hardening;
 #[path = "dashboard_http_e2e/origin_and_reads.rs"]
 mod origin_and_reads;
 #[path = "dashboard_http_e2e/record_views.rs"]
 mod record_views;
-#[path = "dashboard_http_e2e/leases_and_streams.rs"]
-mod leases_and_streams;
 #[path = "dashboard_http_e2e/telemetry_views.rs"]
 mod telemetry_views;
-#[path = "dashboard_http_e2e/mutation_hardening.rs"]
-mod mutation_hardening;
 use leases_and_streams::*;
 
 const PORT: u16 = 47512;

@@ -284,6 +284,16 @@ pub fn on_node_suppressed(storage: &Storage, suppressed_id: &str) {
         return;
     }
     with_kernel(storage, false, true, |_, k| {
+        for (held_id, partners) in &k.conflict_holds {
+            if held_id == trimmed {
+                for partner_id in partners {
+                    k.untangled_pairs
+                        .insert(canonical_pair(held_id, partner_id));
+                }
+            } else if partners.contains(trimmed) {
+                k.untangled_pairs.insert(canonical_pair(held_id, trimmed));
+            }
+        }
         k.conflict_holds.retain(|held_id, partners| {
             partners.remove(trimmed);
             held_id != trimmed && !partners.is_empty()

@@ -142,7 +142,7 @@ pub(super) const ENFORCEMENT_OFF_MSG: &str =
 /// Fail closed for a hook that could not finish. Antigravity ignores any non-zero exit, so it needs a
 /// normal JSON answer; every other host blocks on exit 2.
 pub(super) fn exit_fail_closed(rt_lower: &str, is_stop: bool, msg: &str) -> ! {
-    if rt_lower == "antigravity" {
+    if matches!(rt_lower, "antigravity" | "agy") {
         let decision = if is_stop { "continue" } else { "deny" };
         let out = json!({ "decision": decision, "reason": msg });
         let mut so = std::io::stdout();

@@ -39,7 +39,7 @@ pub async fn execute_with_authority(
 
     if !matches!(action, "walk" | "prove" | "fence" | "why_not" | "ablate") {
         return Err(format!(
-            "unknown causal_walk action '{action}'; use walk, prove, fence, why_not, or ablate. Repository ingest_repo/verify use session action='codebase' with the native payload in params; log verification uses precedent query='verify_log'"
+            "unknown causal_walk action '{action}'; use walk, prove, fence, why_not, or ablate. Use the CLI (vestige ingest-git / vestige verify) for repository ingestion or log verification."
         ));
     }
 

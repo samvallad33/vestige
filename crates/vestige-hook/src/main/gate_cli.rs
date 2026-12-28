@@ -20,6 +20,15 @@ pub(super) fn format_dispatch_pretool_deny(
     format_dispatch_deny(rt_lower, false, &format!("Vestige gate ({rule}): {reason}"))
 }
 
+const CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS: usize = 9_500;
+
+fn truncate_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
 pub(super) fn format_dispatch_context(
     rt_lower: &str,
     canonical_ev: &str,
@@ -33,14 +42,24 @@ pub(super) fn format_dispatch_context(
         "copilot" => Some(json!({ "additionalContext": ctx_text })),
         "cursor" | "grok" | "grok-build" | "roo-code" | "kilo-code" | "continue" | "zed"
         | "amp" => Some(json!({ "additional_context": ctx_text })),
-        "antigravity" => Some(json!({
-            "injectSteps": [{ "systemMessage": { "systemMessage": ctx_text } }]
-        })),
-        "windsurf" | "devin" | "devin-desktop" | "kiro" | "amazon-q" | "goose" | "crush" => None,
+        "antigravity" | "agy" => {
+            if matches!(
+                canonical_ev,
+                "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+            ) {
+                None
+            } else {
+                Some(json!({
+                    "injectSteps": [{ "systemMessage": { "systemMessage": ctx_text } }]
+                }))
+            }
+        }
+        "windsurf" | "kiro" | "amazon-q" | "goose" | "crush" => None,
+        _ if matches!(canonical_ev, "PreCompact" | "PostCompact") => None,
         _ => Some(json!({
             "hookSpecificOutput": {
                 "hookEventName": canonical_ev,
-                "additionalContext": ctx_text
+                "additionalContext": truncate_chars(ctx_text, CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS)
             }
         })),
     }

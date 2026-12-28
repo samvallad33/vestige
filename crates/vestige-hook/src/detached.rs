@@ -75,9 +75,12 @@ pub fn spawn_server(bin: &Path, data_dir: &Path) -> io::Result<()> {
     if created == FALSE {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the call succeeded, so it returned two open handles, and each is closed once.
+    // SAFETY: CreateProcessW succeeded, so hThread is a valid open handle closed once here.
     unsafe {
         CloseHandle(process.hThread);
+    }
+    // SAFETY: CreateProcessW succeeded, so hProcess is a valid open handle closed once here.
+    unsafe {
         CloseHandle(process.hProcess);
     }
     Ok(())

@@ -234,7 +234,7 @@ pub(super) fn first_str_key<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> 
 }
 
 pub fn request_from_hook_stdin(source: &str, raw_stdin: &str) -> GuardEvalRequest {
-    let trimmed_raw = raw_stdin.trim();
+    let trimmed_raw = raw_stdin.trim_start_matches('\u{FEFF}').trim();
     let (v, parse_error) = match serde_json::from_str::<Value>(trimmed_raw) {
         Ok(val) if !trimmed_raw.is_empty() && val.is_object() => (val, false),
         _ => (json!({}), true),

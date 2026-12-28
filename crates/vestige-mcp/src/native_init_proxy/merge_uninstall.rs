@@ -1,13 +1,31 @@
 use super::{
     HOOK_HOST_TIMEOUT_MS, HOOK_HOST_TIMEOUT_SECS, HookShape, Map, McpShape, NativeInitFileChange,
     NativeInitOptions, NativeInitReport, Path, RuntimeSpec, Value, backup_and_write_atomic,
-    ensure_arr_field, ensure_obj_field, fs, json, powershell_quote, push_event_hook,
-    push_unique_hook, read_json_object_or_empty, remove_file_if_present, remove_legacy_hooks,
-    remove_vestige_hooks_from_json, runtime_is_detected, shell_quote,
+    ensure_arr_field, ensure_obj_field, find_git_repo_root, fs, json, powershell_quote,
+    push_event_hook, push_unique_hook, read_json_object_or_empty, remove_file_if_present,
+    remove_legacy_hooks, remove_vestige_hooks_from_json, runtime_is_detected, shell_quote,
     strip_vestige_codex_toml_section, uninstall_antigravity_plugin_bundle,
     uninstall_cline_hook_scripts, uninstall_opencode_plugin, unwrap_and_remove_vestige_mcp_servers,
     write_json_doc,
 };
+
+pub(super) fn quote_hook_path(path: &str, runtime_id: &str, is_windows: bool) -> String {
+    if is_windows
+        && matches!(
+            runtime_id,
+            "claude-code" | "cursor" | "codex" | "gemini-cli"
+        )
+    {
+        let normalized = path.replace('\\', "/").replace('"', "");
+        if runtime_id == "codex" && !normalized.contains(' ') {
+            normalized
+        } else {
+            format!("\"{normalized}\"")
+        }
+    } else {
+        shell_quote(path)
+    }
+}
 
 pub(super) fn merge_hooks_into_json(
     doc: &mut Map<String, Value>,
@@ -29,15 +47,7 @@ pub(super) fn merge_hooks_into_json(
     remove_legacy_hooks(doc);
     let hook_str = hook_bin.display().to_string();
     let data_str = data_dir.display().to_string();
-    // Claude Code runs hooks through a POSIX shell on Windows, which eats the
-    // backslashes of an unquoted path.
-    let quote = |path: &str| {
-        if cfg!(windows) && rt.id == "claude-code" {
-            format!("\"{}\"", path.replace('\\', "/").replace('"', ""))
-        } else {
-            shell_quote(path)
-        }
-    };
+    let quote = |path: &str| quote_hook_path(path, rt.id, cfg!(windows));
     let mk_cmd = |ev: &str| {
         format!(
             "{} dispatch {} {ev} --data-dir {} --with-reflex",
@@ -80,10 +90,17 @@ pub(super) fn merge_hooks_into_json(
                     quote(&data_str),
                     rt.id
                 );
+                let mut boot_handler = Map::new();
+                boot_handler.insert("type".into(), json!("command"));
+                boot_handler.insert("command".into(), json!(command));
+                boot_handler.insert("timeout".into(), json!(HOOK_HOST_TIMEOUT_SECS));
+                if rt.id == "codex" {
+                    boot_handler.insert("additionalContextLimit".into(), json!(0));
+                }
                 push_event_hook(
                     hooks_obj,
                     "SessionStart",
-                    json!({"hooks": [{"type": "command", "command": command, "timeout": HOOK_HOST_TIMEOUT_SECS}]}),
+                    json!({"hooks": [Value::Object(boot_handler)]}),
                     "capsule --data-dir",
                 );
             }
@@ -109,6 +126,9 @@ pub(super) fn merge_hooks_into_json(
                 // Events where a failed hook can still stop the action. Stop
                 // events are left out: blocking there keeps the agent running.
                 let can_block = is_pre || matches!(ev, "UserPromptSubmit" | "PreCompact");
+                if rt.id == "codex" {
+                    handler.insert("additionalContextLimit".into(), json!(0));
+                }
                 if can_block && !is_ms && rt.id != "codex" {
                     handler.insert("onFailure".into(), json!("block"));
                 }
@@ -387,6 +407,24 @@ pub(super) fn run_native_runtime_uninstall(
                     }
                 }
             }
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(repo_root) = find_git_repo_root(&cwd)
+    {
+        let rule_path = repo_root.join(".claude/rules/vestige-live.md");
+        if rule_path.is_file()
+            && fs::read_to_string(&rule_path)
+                .is_ok_and(|raw| raw.contains("<!-- vestige-managed-rule -->"))
+        {
+            remove_file_if_present(
+                &rule_path,
+                "claude-code",
+                "uninstall_live_rule",
+                opts.dry_run,
+                &mut changes,
+            )?;
         }
     }
 

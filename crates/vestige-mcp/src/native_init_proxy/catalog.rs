@@ -10,6 +10,7 @@ pub(super) fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec
         "SubagentStart",
         "SubagentStop",
         "PreCompact",
+        "PostCompact",
         "Stop",
     ];
     const CODEX_FULL: &[&str] = &[
@@ -263,7 +264,7 @@ pub(super) fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec
             Some(xdg.join("opencode")),
             xdg.join("opencode/opencode.json"),
             McpShape::OpenCodeMcp,
-            Some(xdg.join("opencode/plugins/vestige.js")),
+            Some(xdg.join("opencode/plugins/vestige/index.js")),
             HookShape::OpenCodePlugin,
             CLAUDE_STD,
         ),
@@ -311,7 +312,7 @@ pub(super) fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec
             "devin",
             Some(".config/devin"),
             Some(xdg.join("devin")),
-            xdg.join("devin/config.json"),
+            xdg.join("devin/mcp_config.json"),
             McpShape::McpServers,
             Some(xdg.join("devin/hooks.v1.json")),
             HookShape::Claude,

@@ -41,10 +41,10 @@ use vestige_mcp::upgrade::{
     LOG_DIR_NAME, UPGRADE_LOG_NAME, UpgradeOptions, UpgradeStatus, V311_RELEASE, staging_directory,
 };
 
-#[path = "upgrade/interrupted_upgrade.rs"]
-mod interrupted_upgrade;
 #[path = "upgrade/cli_and_intentions.rs"]
 mod cli_and_intentions;
+#[path = "upgrade/interrupted_upgrade.rs"]
+mod interrupted_upgrade;
 #[path = "upgrade/serve_lock_and_paths.rs"]
 mod serve_lock_and_paths;
 

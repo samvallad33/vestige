@@ -268,6 +268,56 @@ export const VestigePlugin = async ({{ directory, worktree }}) => {{
     }},
   }};
 }};
+
+export default {{
+  id: "vestige",
+  async setup(ctx) {{
+    const cwd = ctx?.location?.directory || process.cwd();
+    const seen = new Set();
+    if (ctx?.chat?.system?.hook) {{
+      await ctx.chat.system.hook(async (event) => {{
+        const sid = String(event?.sessionID || event?.sessionId || "opencode-default");
+        const ev = seen.has(sid) ? "UserPromptSubmit" : "SessionStart";
+        seen.add(sid);
+        const ans = callVestigeHook(ev, {{ session_id: sid, cwd }}, cwd);
+        const text = ans?.hookSpecificOutput?.additionalContext || ans?.additionalContext;
+        if (typeof text === "string" && text.trim() && Array.isArray(event?.system)) {{
+          event.system.push({{ type: "text", text }});
+        }}
+      }});
+    }}
+    if (ctx?.tool?.before?.hook) {{
+      await ctx.tool.before.hook(async (event) => {{
+        const sid = String(event?.sessionID || event?.sessionId || "opencode-default");
+        const ans = callVestigeHook("PreToolUse", {{
+          session_id: sid,
+          tool_use_id: event?.callID,
+          tool_name: event?.tool || "",
+          tool_input: event?.args || {{}},
+          cwd,
+        }}, cwd);
+        const decision = ans?.hookSpecificOutput?.permissionDecision || ans?.permissionDecision || ans?.decision;
+        if (ans?.deny || decision === "deny" || decision === "block") {{
+          throw new Error(ans?.hookSpecificOutput?.permissionDecisionReason || ans?.reason || "Vestige blocked tool execution.");
+        }}
+      }});
+    }}
+    if (ctx?.tool?.after?.hook) {{
+      await ctx.tool.after.hook(async (event) => {{
+        const sid = String(event?.sessionID || event?.sessionId || "opencode-default");
+        callVestigeHook("PostToolUse", {{
+          session_id: sid,
+          tool_use_id: event?.callID,
+          tool_name: event?.tool || "",
+          tool_input: event?.args || {{}},
+          tool_response: {{ exit_code: event?.metadata?.exit ?? (event?.metadata?.error ? 1 : 0), stdout: String(event?.output || "") }},
+          cwd,
+        }}, cwd);
+      }});
+    }}
+  }},
+  server: VestigePlugin,
+}};
 "#
     );
     write_text_file(

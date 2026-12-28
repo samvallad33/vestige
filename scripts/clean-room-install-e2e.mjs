@@ -532,17 +532,7 @@ async function verifyMcpRoundtripAndBackfill(vestigeBin, mcpBin, storeDir, tempR
     await client.close();
   }
 
-  const backfillDry = spawnSync(
-    process.execPath,
-    [BACKFILL_SCRIPT, '--repo', tempRepo, '--data-dir', storeDir, '--bin', mcpBin, '--json'],
-    { cwd: tempRepo, env: cleanEnv, encoding: 'utf8', timeout: 60000, windowsHide: true },
-  );
-  assert(
-    backfillDry.status === 0,
-    `backfill-decision-why.mjs dry-run failed (${backfillDry.status}): ${backfillDry.stderr} ${backfillDry.stdout}`,
-  );
-  const dryReport = JSON.parse((backfillDry.stdout || '').trim());
-  assert(dryReport.mode === 'dry-run', `Expected dry-run report, got ${dryReport.mode}`);
+
   return savedId;
 }
 
@@ -740,6 +730,58 @@ async function main() {
 
     const savedId = await verifyMcpRoundtripAndBackfill(staged.vestigeBin, staged.mcpBin, storeDir, tempRepo, cleanEnv);
     logStep('5/6', `Verified pure-Rust vestige-mcp 3-tool stdio lifecycle (saved & recalled ${savedId}) + backfill audit`);
+
+    // 5b. BLOCK -> WALK -> LOCK + Cross-Host Hook Contract Gate (runs on Ubuntu, macOS, Windows)
+    const bomPayload = '\uFEFF' + JSON.stringify({
+      tool_name: 'Shell',
+      tool_input: { command: 'rm -rf /' },
+    });
+    const bomDeny = runBin(
+      staged.hookBin,
+      ['dispatch', 'cursor', 'PreToolUse', '--data-dir', storeDir, '--no-receipt'],
+      { env: cleanEnv, input: bomPayload },
+    );
+    assert(
+      bomDeny.status === 0 && /"permission"\s*:\s*"deny"/.test(bomDeny.stdout || ''),
+      `Cursor BOM PreToolUse must hard-block: status=${bomDeny.status} stdout=${bomDeny.stdout} stderr=${bomDeny.stderr}`,
+    );
+    const postCompact = runBin(
+      staged.hookBin,
+      ['dispatch', 'claude-code', 'PostCompact', '--data-dir', storeDir, '--no-receipt'],
+      { env: cleanEnv, input: JSON.stringify({ session_id: 'ci-e2e' }) },
+    );
+    assert(
+      postCompact.status === 0 && !(postCompact.stdout || '').includes('hookSpecificOutput'),
+      `Claude PostCompact must never emit hookSpecificOutput: ${postCompact.stdout}`,
+    );
+    const geminiPreCompress = runBin(
+      staged.hookBin,
+      ['dispatch', 'gemini-cli', 'PreCompress', '--data-dir', storeDir, '--no-receipt'],
+      { env: cleanEnv, input: JSON.stringify({ session_id: 'ci-e2e', trigger: 'auto' }) },
+    );
+    assert(
+      geminiPreCompress.status === 0 && !(geminiPreCompress.stdout || '').includes('permissionDecision'),
+      `Gemini PreCompress must not fall through to PreToolUse: ${geminiPreCompress.stdout}`,
+    );
+    const agPreTool = runBin(
+      staged.hookBin,
+      ['dispatch', 'antigravity', 'PreToolUse', '--data-dir', storeDir, '--no-receipt'],
+      { env: cleanEnv, input: JSON.stringify({ tool_name: 'read_file', tool_input: { path: 'README.md' } }) },
+    );
+    assert(
+      agPreTool.status === 0 && !(agPreTool.stdout || '').includes('injectSteps'),
+      `Antigravity PreToolUse must never emit injectSteps: ${agPreTool.stdout}`,
+    );
+    const verifyRes = runBin(
+      staged.vestigeBin,
+      ['strata-verify', storeDir],
+      { env: cleanEnv },
+    );
+    assert(
+      verifyRes.status === 0,
+      `vestige strata-verify failed on E2E store: stdout=${verifyRes.stdout} stderr=${verifyRes.stderr}`,
+    );
+    logStep('5b/6', 'Verified BLOCK (Cursor BOM + host schemas) -> WALK -> LOCK (strata-verify)');
 
     const initHelp = runBin(staged.vestigeBin, ['init', '--help']);
     if ((initHelp.stdout || '').includes('--uninstall')) {

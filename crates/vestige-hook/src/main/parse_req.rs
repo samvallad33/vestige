@@ -4,7 +4,8 @@ use super::{
 };
 
 pub(super) fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
-    let v: Value = serde_json::from_str(raw_stdin).unwrap_or_else(|_| json!({}));
+    let v: Value = serde_json::from_str(raw_stdin.trim_start_matches('\u{FEFF}').trim())
+        .unwrap_or_else(|_| json!({}));
     let mut tool_name = json_str(
         &v,
         &[
@@ -254,7 +255,7 @@ pub(super) fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
 }
 
 pub(super) fn validate_stdin_json_object(raw_stdin: &str) -> Result<Value, &'static str> {
-    let trimmed = raw_stdin.trim();
+    let trimmed = raw_stdin.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
         return Err("Empty JSON stdin payload blocked fail-closed.");
     }

@@ -91,7 +91,7 @@ fn classify_node(
             node.id
         );
         if !rejected_alternatives.is_empty() {
-            let _ = write!(summary, " Rejected: {}.", rejected_alternatives.join("; "));
+            let _ = write!(summary, " Rejected: {}.", rejected_alternatives.join("; ")); // SILENT-OK: fmt::Write for String is infallible
         }
         return Some((
             0,
@@ -108,8 +108,8 @@ fn classify_node(
 
     let is_failure = node.tags.iter().any(|t| t == "reflex-failure");
     if is_failure {
-        let age_ok = now_ts.saturating_sub(node.created_at.timestamp())
-            <= RECENT_FAILURE_DAYS * 86_400;
+        let age_ok =
+            now_ts.saturating_sub(node.created_at.timestamp()) <= RECENT_FAILURE_DAYS * 86_400;
         if age_ok {
             let snippet = compact_trim(&node.content, MAX_SNIPPET_CHARS);
             let summary = format!(
@@ -133,10 +133,7 @@ fn classify_node(
 
     if direct_handle {
         let snippet = compact_trim(&node.content, MAX_SNIPPET_CHARS);
-        let summary = format!(
-            "Vestige Reflex: [{display_handle}] ({}) {snippet}",
-            node.id
-        );
+        let summary = format!("Vestige Reflex: [{display_handle}] ({}) {snippet}", node.id);
         return Some((
             2,
             ProactiveInjection {
@@ -161,7 +158,7 @@ pub(super) fn proactive_handle_lines(
     if handles.is_empty() {
         return Vec::new();
     }
-    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: on error old lessons stay in force, which is stricter
     let held = held_ids(g, &inp.session, &inp.agent);
     let now_ts = Utc::now().timestamp();
     let mut seen_ids = HashSet::new();
@@ -236,13 +233,64 @@ pub(super) fn proactive_handle_lines(
     for h in resolved_handles {
         push_unique(&mut s.ledger.handles_told, &h);
     }
+    let mut matched_ids = Vec::with_capacity(candidates.len());
     for (_, rec) in candidates {
         s.context(&inp.agent)
             .hold(&rec.memory_id, turn, "reflex", None);
+        matched_ids.push(rec.memory_id.clone());
         lines.push(rec.summary.clone());
         records.push(rec);
     }
     s.ledger.last_proactive_injections.extend(records);
+    lines.extend(rsb_receipt_lines(storage.as_ref(), &matched_ids, 2));
+    lines
+}
+
+pub(super) fn rsb_receipt_lines(
+    storage: &Storage,
+    memory_ids: &[String],
+    max_lines: usize,
+) -> Vec<String> {
+    if memory_ids.is_empty() || max_lines == 0 {
+        return Vec::new();
+    }
+    let id_set: HashSet<&str> = memory_ids.iter().map(String::as_str).collect();
+    let mut matching: Vec<Value> = storage
+        .salience_receipts()
+        .unwrap_or_else(|_| Vec::new())
+        .into_iter()
+        .filter(|r| {
+            r.get("memory_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id_set.contains(id))
+                || r.get("trigger_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id_set.contains(id))
+        })
+        .collect();
+    matching.sort_by_key(|r| {
+        std::cmp::Reverse(r.get("timestamp_ms").and_then(Value::as_i64).unwrap_or(0))
+    });
+    let mut seen_receipts = HashSet::new();
+    let mut lines = Vec::new();
+    for r in matching {
+        let rid = r.get("receipt_id").and_then(Value::as_str).unwrap_or("");
+        if !rid.is_empty() && !seen_receipts.insert(rid.to_string()) {
+            continue;
+        }
+        let mem_id = r.get("memory_id").and_then(Value::as_str).unwrap_or("?");
+        let trig = r.get("trigger_id").and_then(Value::as_str).unwrap_or("?");
+        let new_q = r.get("new_stability_q").and_then(Value::as_i64);
+        let old_q = r.get("old_stability_q").and_then(Value::as_i64);
+        let dir = if new_q > old_q { "raise" } else { "lower" };
+        let reason = compact_trim(r.get("reason").and_then(Value::as_str).unwrap_or(""), 120);
+        lines.push(format!(
+            "Vestige RSB: {dir} {mem_id} (via {trig}): {reason}"
+        ));
+        if lines.len() >= max_lines {
+            break;
+        }
+    }
     lines
 }
 
@@ -317,7 +365,9 @@ mod tests {
             stderr: String::new(),
             error_raw: String::new(),
             background: false,
-            prompt: r"Clean up C:\repo\crates\strata\src\store\mesh.rs by removing #[path] attributes.".into(),
+            prompt:
+                r"Clean up C:\repo\crates\strata\src\store\mesh.rs by removing #[path] attributes."
+                    .into(),
             last_assistant_message: String::new(),
             stop_hook_active: false,
             tool_input: Value::Null,
@@ -334,8 +384,8 @@ mod tests {
 
         let lines = proactive_handle_lines(&mut g, &inp, &storage);
         assert_eq!(lines.len(), 2, "got lines: {lines:?}");
-        let line0 = lines.first().map(String::as_str).unwrap_or("");
-        let line1 = lines.get(1).map(String::as_str).unwrap_or("");
+        let line0 = lines.first().map_or("", String::as_str);
+        let line1 = lines.get(1).map_or("", String::as_str);
         assert!(line0.starts_with("Vestige Reflex:"));
         assert!(line0.contains(&dw_node.id));
         assert!(line0.contains("Keep explicit #[path = \"mesh/<name>.rs\"]"));
@@ -347,7 +397,10 @@ mod tests {
         let saved = &g.session("s-proactive").ledger.last_proactive_injections;
         assert_eq!(saved.len(), 2);
         assert_eq!(saved.first().map(|s| s.kind.as_str()), Some("decision_why"));
-        assert_eq!(saved.get(1).map(|s| s.kind.as_str()), Some("recent_failure"));
+        assert_eq!(
+            saved.get(1).map(|s| s.kind.as_str()),
+            Some("recent_failure")
+        );
         Ok(())
     }
 }

@@ -438,7 +438,7 @@ mod tests {
     fn decision_on_a_parent_file_guards_its_child_modules() -> Result<(), Box<dyn std::error::Error>>
     {
         let td = tempfile::tempdir()?;
-        let storage = crate::strata_memory::open(&td.path().join("store"))?;
+        let storage = crate::strata_memory::open(td.path().join("store"))?;
         let why = DecisionWhy {
             root_cause: "an error path allowed the action".to_string(),
             invariant: "the gate denies when it cannot check".to_string(),

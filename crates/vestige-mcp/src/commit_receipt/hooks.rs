@@ -163,6 +163,13 @@ pub(super) fn hook_script(kind: &str, exe: &Path, data_dir: Option<&Path>) -> St
         "commit-msg" | "applypatch-msg" => format!(
             "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige commit-msg: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\"{data_dir_flag} hook commit-msg --file \"$1\" --repo \"$(git rev-parse --show-toplevel)\"\n"
         ),
+        "pre-push" => "\
+REPO_ROOT=\"$(git rev-parse --show-toplevel)\"\n\
+if [ -f \"$REPO_ROOT/.vestige/trusted-keys\" ]; then\n\
+  if [ ! -x \"$VESTIGE_BIN\" ]; then\n    echo \"vestige pre-push: $VESTIGE_BIN not found; push refused\" >&2\n    exit 1\n  fi\n\
+  exec \"$VESTIGE_BIN\" verify-proof --repo \"$REPO_ROOT\" --trust-file \"$REPO_ROOT/.vestige/trusted-keys\"\n\
+fi\n\
+exit 0\n".to_string(),
         _ => format!(
             "[ -x \"$VESTIGE_BIN\" ] || exit 0\n\"$VESTIGE_BIN\"{data_dir_flag} hook post-commit --repo \"$(git rev-parse --show-toplevel)\" || true\n"
         ),
@@ -207,6 +214,7 @@ pub fn install_git_hooks_for_data_dir(
         "applypatch-msg",
         "post-commit",
         "post-rewrite",
+        "pre-push",
     ] {
         let path = hooks.join(kind);
         let backup = hooks.join(format!("{kind}.pre-vestige"));

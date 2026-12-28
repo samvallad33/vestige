@@ -49,7 +49,7 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
                 scope_b,
             });
         reasons.push(format!(
-            "Output Operator blocked [FOCUSING-TANGLE]: active HoldConflict between {held_id} and {partner_id} remains untangled ({}; {}; {} [preserved: {}]). Scope, suppress, or supersede via curate(...) before stopping.",
+            "Output Operator blocked [FOCUSING-TANGLE]: active HoldConflict between {held_id} and {partner_id} remains untangled ({}; {}; {} [preserved: {}]). Resolve via remember(content='Resolved HoldConflict between {held_id} and {partner_id}: <reason>', closes=['{held_id}'], tags=['conflict-resolution']) before stopping.",
             stance.synthesis_statement,
             stance.disidentified_a,
             stance.disidentified_b,

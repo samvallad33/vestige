@@ -53,14 +53,14 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use vestige_mcp::walk_verify::stats::{Stats, Wald};
 
-#[path = "walk_verify_cli/walk_report.rs"]
-mod walk_report;
-#[path = "walk_verify_cli/walk_leads.rs"]
-mod walk_leads;
 #[path = "walk_verify_cli/walk_flaky.rs"]
 mod walk_flaky;
 #[path = "walk_verify_cli/walk_history.rs"]
 mod walk_history;
+#[path = "walk_verify_cli/walk_leads.rs"]
+mod walk_leads;
+#[path = "walk_verify_cli/walk_report.rs"]
+mod walk_report;
 
 struct Ran {
     ok: bool,

@@ -349,13 +349,7 @@ impl McpServer {
                     }),
                 );
             }
-            if operation_name == "session_start"
-                && operation_args
-                    .as_ref()
-                    .and_then(|a| a.get("memory_hook"))
-                    .is_none()
-                && content.get("focusing_space").is_none()
-            {
+            if operation_name == "session_start" && content.get("focusing_space").is_none() {
                 let sc = operation_args
                     .as_ref()
                     .and_then(|a| a.get("scope"))
@@ -433,11 +427,61 @@ impl McpServer {
                             .and_then(Value::as_str)
                     })
                     .unwrap_or("local-verified");
-                let badge = format!(
+                let mut badge = format!(
                     "⚡ Vestige v{}: Invariant verified in {}µs ($0.00 cost) · Strata receipt: {receipt_label}",
                     env!("CARGO_PKG_VERSION"),
                     call_started.elapsed().as_micros(),
                 );
+                if matches!(
+                    operation_name.as_str(),
+                    "recall" | "causal_walk" | "remember"
+                ) {
+                    let mut kernel_parts: Vec<String> = Vec::new();
+                    if let Some(n) = content
+                        .get("backfill_receipts")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .filter(|&n| n > 0)
+                    {
+                        kernel_parts.push(format!("rsb={n}"));
+                    }
+                    let tel = crate::cognitive_kernel::kernel_telemetry(self.storage.as_ref());
+                    if let Some(n) = tel
+                        .get("labileAnchors")
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0)
+                    {
+                        kernel_parts.push(format!("labile_anchors={n}"));
+                    }
+                    if let Some(n) = tel
+                        .get("pendingDueIntentions")
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0)
+                    {
+                        kernel_parts.push(format!("due_intentions={n}"));
+                    }
+                    if let Ok(inv) = crate::cognitive_kernel::build_focusing_inventory(
+                        self.storage.as_ref(),
+                        None,
+                        1,
+                    ) {
+                        let sat = inv
+                            .pointer("/clearingSpace/space_saturated")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let unres = inv
+                            .pointer("/clearingSpace/total_unresolved")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if sat || unres > 0 {
+                            kernel_parts.push(format!("focusing_unresolved={unres}"));
+                        }
+                    }
+                    if !kernel_parts.is_empty() {
+                        badge.push_str("\n[VESTIGE KERNEL] ");
+                        badge.push_str(&kernel_parts.join(" · "));
+                    }
+                }
                 call_tool_json(content, false, Some(badge))
             }
             Err(e) => call_tool_error(e),

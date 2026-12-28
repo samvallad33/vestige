@@ -33,10 +33,10 @@ use vestige_telemetry::{
     TelemetryFrame, copy_truncated_utf8, fnv1a_64,
 };
 
-#[path = "observatory_kernels_and_renderer/layout_and_picking.rs"]
-mod layout_and_picking;
 #[path = "observatory_kernels_and_renderer/gpu_workplane.rs"]
 mod gpu_workplane;
+#[path = "observatory_kernels_and_renderer/layout_and_picking.rs"]
+mod layout_and_picking;
 
 fn make_test_node(
     uid: u64,

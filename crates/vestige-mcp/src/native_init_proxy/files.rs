@@ -217,7 +217,7 @@ pub(super) fn read_json_object_or_empty(path: &Path) -> Result<Map<String, Value
     }
     let raw =
         fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let cleaned = strip_jsonc(&raw);
+    let cleaned = strip_jsonc(raw.strip_prefix('\u{feff}').unwrap_or(&raw));
     if cleaned.trim().is_empty() {
         Ok(Map::new())
     } else {

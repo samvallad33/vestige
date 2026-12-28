@@ -59,10 +59,10 @@ use vestige_mcp::native_gate::{
 };
 use vestige_mcp::tools::{recall, remember_unified};
 
-#[path = "deterministic_concurrency_sim/subagent_quarantine.rs"]
-mod subagent_quarantine;
 #[path = "deterministic_concurrency_sim/gate_replay_lease.rs"]
 mod gate_replay_lease;
+#[path = "deterministic_concurrency_sim/subagent_quarantine.rs"]
+mod subagent_quarantine;
 
 const DEFAULT_SHUTTLE_SEED: u64 = 0x2026_1209_u64;
 const DEFAULT_SHUTTLE_ITERATIONS: usize = 8;

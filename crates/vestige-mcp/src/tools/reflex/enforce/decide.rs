@@ -353,8 +353,14 @@ mod tests {
             "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Edit to `witness.rs` re-introduces `parsed_count.max(1)`.",
         );
         let entry = pre_tool_ledger_entry(&d);
-        assert_eq!(entry.pointer("/enforce/decision").and_then(Value::as_str), Some("deny"));
-        assert_eq!(entry.pointer("/enforce/rule").and_then(Value::as_str), Some("OP-REJECTED-ALT"));
+        assert_eq!(
+            entry.pointer("/enforce/decision").and_then(Value::as_str),
+            Some("deny")
+        );
+        assert_eq!(
+            entry.pointer("/enforce/rule").and_then(Value::as_str),
+            Some("OP-REJECTED-ALT")
+        );
         assert!(
             entry
                 .pointer("/enforce/reason")
@@ -363,6 +369,9 @@ mod tests {
         );
 
         let allow = pre_tool_ledger_entry(&HostDecision::default());
-        assert_eq!(allow.pointer("/enforce/decision").and_then(Value::as_str), Some("allow"));
+        assert_eq!(
+            allow.pointer("/enforce/decision").and_then(Value::as_str),
+            Some("allow")
+        );
     }
 }

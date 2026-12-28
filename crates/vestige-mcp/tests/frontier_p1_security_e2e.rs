@@ -65,12 +65,12 @@ use vestige_mcp::tools::reflex::shell_ast::{
 };
 use vestige_mcp::unicode_firewall::{SanitizedArgs, scan_concealed_unicode};
 
-#[path = "frontier_p1_security_e2e/unicode_and_provenance.rs"]
-mod unicode_and_provenance;
-#[path = "frontier_p1_security_e2e/shell_and_reflex.rs"]
-mod shell_and_reflex;
 #[path = "frontier_p1_security_e2e/role_and_tier.rs"]
 mod role_and_tier;
+#[path = "frontier_p1_security_e2e/shell_and_reflex.rs"]
+mod shell_and_reflex;
+#[path = "frontier_p1_security_e2e/unicode_and_provenance.rs"]
+mod unicode_and_provenance;
 
 fn open_test_server(
     data_dir: &std::path::Path,

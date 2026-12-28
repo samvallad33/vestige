@@ -105,10 +105,6 @@ pub fn ensure_not_v3(path: &Path) -> Result<()> {
     detect_v3(path)?.map_or(Ok(()), |info| Err(refuse_v3(&info)))
 }
 
-pub fn v3_rw_guard_armed() -> bool {
-    false
-}
-
 fn read_schema_version(header: &[u8; 100]) -> u32 {
     header
         .get(60..64)

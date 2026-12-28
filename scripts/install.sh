@@ -1,11 +1,11 @@
 #!/usr/bin/env sh
-# Install the latest Vestige release binaries without npm.
-# For the whole system (clients, the rules hook and Native Rust Gate), run: vestige init --guard
+# Install Vestige release binaries on macOS or Linux without npm.
 # Usage: curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.sh | sh
 set -eu
 
 REPO="samvallad33/vestige"
 INSTALL_DIR="${VESTIGE_INSTALL_DIR:-$HOME/.local/bin}"
+VERSION="${VESTIGE_VERSION:-}"
 
 fail() { printf '%s\n' "vestige install: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || fail "requires $1"; }
@@ -31,12 +31,21 @@ case "$(uname -s)" in
 esac
 
 archive="vestige-mcp-${target}.tar.gz"
-base="https://github.com/${REPO}/releases/latest/download/${archive}"
+if [ -n "$VERSION" ]; then
+  case "$VERSION" in
+    v*) tag="$VERSION" ;;
+    *) tag="v$VERSION" ;;
+  esac
+  base="https://github.com/${REPO}/releases/download/${tag}/${archive}"
+else
+  base="https://github.com/${REPO}/releases/latest/download/${archive}"
+fi
+
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/vestige-install.XXXXXX")"
 cleanup() { rm -rf "$workdir"; }
 trap cleanup EXIT HUP INT TERM
 
-printf '%s\n' "Downloading the latest Vestige release for ${target}..."
+printf '%s\n' "Downloading Vestige for ${target}..."
 curl --fail --location --silent --show-error "$base" --output "$workdir/$archive"
 curl --fail --location --silent --show-error "${base}.sha256" --output "$workdir/${archive}.sha256"
 
@@ -56,11 +65,25 @@ mkdir -p "$stage" "$INSTALL_DIR"
 tar -xzf "$workdir/$archive" -C "$stage"
 for binary in vestige-mcp vestige vestige-hook vestige-restore vestige-upgrade; do
   [ -f "$stage/$binary" ] || fail "release archive is missing $binary"
-  install -m 755 "$stage/$binary" "$INSTALL_DIR/$binary"
+  tmp_dest="$INSTALL_DIR/.${binary}.tmp.$$"
+  install -m 755 "$stage/$binary" "$tmp_dest"
+  mv -f "$tmp_dest" "$INSTALL_DIR/$binary"
 done
+
+case ":$PATH:" in
+  *":$INSTALL_DIR:"*) ;;
+  *)
+    export PATH="$INSTALL_DIR:$PATH"
+    printf '%s\n' "Note: add $INSTALL_DIR to your shell PATH (e.g. export PATH=\"$INSTALL_DIR:\$PATH\")"
+    ;;
+esac
 
 "$INSTALL_DIR/vestige-mcp" --version
 printf '%s\n' "Installed Vestige in $INSTALL_DIR"
-printf '%s\n' "Connect Claude Code: claude mcp add vestige $INSTALL_DIR/vestige-mcp -s user"
-printf '%s\n' "Connect Codex:       codex mcp add vestige -- $INSTALL_DIR/vestige-mcp"
-printf '%s\n' "Or set up everything at once (clients, rules hook, Native Rust Gate): vestige init --guard"
+
+if [ "${VESTIGE_SKIP_INIT:-0}" = "1" ]; then
+  printf '%s\n' "Skipped client setup (VESTIGE_SKIP_INIT=1). Run: vestige init --guard"
+else
+  printf '%s\n' "Wiring MCP clients, hooks, and Native Rust Gate..."
+  "$INSTALL_DIR/vestige" init --guard
+fi

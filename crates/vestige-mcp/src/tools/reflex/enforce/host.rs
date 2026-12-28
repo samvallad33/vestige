@@ -438,11 +438,11 @@ mod permit_line_tests {
         });
         write_enveloped_atomic(dir.path(), "state.json", &planted)?;
         let mut g = Global::load(dir.path().to_path_buf())?;
-        assert!(g.p.permits.is_empty());
+        assert_eq!(g.p.permits.len(), 0);
         for row in std::mem::take(&mut g.p.pending) {
             register_single_use(&mut g, &row, &trim_chars(&stop, 16));
         }
-        assert!(g.p.permits.is_empty());
+        assert_eq!(g.p.permits.len(), 0);
         Ok(())
     }
 }

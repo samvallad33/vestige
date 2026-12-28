@@ -86,6 +86,14 @@ pub(in crate::tools::reflex) fn observe(
                     .clone_from(head);
             }
             lines.extend(scope_lines(g, inp, storage));
+            if !inp.file.is_empty() {
+                let file_cwd = target_repo_cwd(&inp.file, &inp.cwd);
+                let norm = normalize_repo_path(&inp.file, &file_cwd);
+                if !norm.is_empty() {
+                    let ids = storage.resolve_handle(&format!("file:{norm}")).ids;
+                    lines.extend(proactive::rsb_receipt_lines(storage.as_ref(), &ids, 1));
+                }
+            }
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
             ));
@@ -264,7 +272,13 @@ pub(super) fn observe_post_tool_use(
                 || inp.command.contains("git merge")))
     {
         let touched = (!inp.file.is_empty()).then_some(inp.file.as_str());
-        let _ = crate::cognitive_kernel::sweep_anchor_watch(storage.as_ref(), touched);
+        let drifted = crate::cognitive_kernel::sweep_anchor_watch(storage.as_ref(), touched);
+        for a in drifted.into_iter().take(4) {
+            lines.push(format!(
+                "Anchor Watch: `{}` changed on disk without a fresh receipt; anchored memory {} is now Labile. Re-verify or supersede with remember(supersedes=[\"<id>\"]).",
+                a.file_path, a.decision_id
+            ));
+        }
     }
     clear_resolved_quarantine_on_post_tool(g, inp);
     if !inp.agent.is_empty() && is_memory_write(inp) {
@@ -373,7 +387,13 @@ pub(super) fn observe_post_tool_failure(
     let spiral_eligible = spiral_counts_failure(inp);
     if spiral_eligible {
         note_failure(g, inp, storage);
-        let _ = crate::cognitive_kernel::note_post_edit_failure_for_anchors(storage.as_ref());
+        let labile = crate::cognitive_kernel::note_post_edit_failure_for_anchors(storage.as_ref());
+        for a in labile.into_iter().take(4) {
+            lines.push(format!(
+                "Anchor Watch: `{}` failed after edit; anchored memory {} is now Labile (shunted in GhostCurrent). Re-verify or supersede with remember(supersedes=[\"<id>\"]).",
+                a.file_path, a.decision_id
+            ));
+        }
     }
     let fail_key = super::super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
     let spiral_msg = {

@@ -440,22 +440,6 @@ pub(super) fn try_load_rules_with_backups(
     })
 }
 
-#[allow(
-    dead_code,
-    reason = "kept for direct snapshot callers and parity with try_load_effective_rule_engine"
-)]
-pub(super) fn load_effective_rules_snapshot(
-    primary_dir: &Path,
-) -> vestige_hook::rules::CompiledRuleSet {
-    match try_load_effective_rules_snapshot(primary_dir) {
-        Ok(rules) => rules,
-        Err(err) => {
-            tracing::error!(error = %err, "active rules could not be loaded");
-            vestige_hook::rules::CompiledRuleSet::default()
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,7 +509,7 @@ mod tests {
     fn a_lost_snapshot_is_rebuilt_even_when_the_log_holds_no_rules()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let storage = crate::strata_memory::open(&dir.path().join("store"))?;
+        let storage = crate::strata_memory::open(dir.path().join("store"))?;
         save_one_rule(storage.data_dir(), "stale")?;
         std::fs::remove_file(vestige_hook::rules::rules_snapshot_path(storage.data_dir()))?;
         ensure_compiled_rules_bootstrapped(storage.as_ref());

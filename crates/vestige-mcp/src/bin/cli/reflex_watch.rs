@@ -1,4 +1,4 @@
-//! Live terminal monitor showing both Vestige layers side by side:
+﻿//! Live terminal monitor showing both Vestige layers side by side:
 //! - Layer 1: proactive `REFLEX INJECT` warnings from `<data_dir>/reflex/ledger.jsonl`
 //! - Layer 2: reactive `OPERATOR STOP` blocks from `.operator/receipts/<UTC-date>.jsonl`
 
@@ -151,7 +151,11 @@ fn format_proactive_injections(row: &Value, color: bool) -> Vec<String> {
             if let Some(rejs) = item.get("rejectedAlternatives").and_then(Value::as_array) {
                 let joined: Vec<&str> = rejs.iter().filter_map(Value::as_str).collect();
                 if !joined.is_empty() {
-                    let _ = write!(line, "\n  -> Rejected:  {}", trim_reason(&joined.join("; ")));
+                    let _ = write!(
+                        line,
+                        "\n  -> Rejected:  {}",
+                        trim_reason(&joined.join("; "))
+                    );
                 }
             }
         } else if !summary.trim().is_empty() {
@@ -399,7 +403,7 @@ mod tests {
         });
         let lines = format_proactive_injections(&row, false);
         assert_eq!(lines.len(), 1);
-        let first = lines.first().map(String::as_str).unwrap_or("");
+        let first = lines.first().map_or("", String::as_str);
         assert!(first.contains("REFLEX INJECT"));
         assert!(first.contains("file:crates/strata/src/store/mesh.rs"));
         assert!(first.contains("mem-000000000001e7fc"));

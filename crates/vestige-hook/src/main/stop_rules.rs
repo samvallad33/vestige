@@ -108,11 +108,14 @@ pub(super) fn check_stop_compiled_rules_in(
         let rule_full = full_offline_rule_text(data_dir, &v.source_memory_id, &v.summary);
         let _ = write!(
             reason,
-            "\n{}. Vestige Active Rule Gate [MEM-RULE] [{}] {} (matched: `{}`). Clear with: rewrite your final reply without `{}` (or the owner can run `vestige waive {}` in a terminal).",
+            "\n{}. Vestige Active Rule Gate [MEM-RULE] [{} / {}] {} (matched: `{}`). Remediation: {} Causal context: recall(handle=\"{}\"). Clear with: rewrite your final reply without `{}` (or the owner can run `vestige waive {}` in a terminal).",
             idx + 1,
+            v.rule_id,
             v.source_memory_id,
             rule_full,
             v.matched_snippet,
+            v.remediation,
+            v.source_memory_id,
             v.matched_snippet,
             v.rule_id
         );
@@ -281,15 +284,11 @@ pub(super) fn replay_pending_post_spool_with_timeout(
 }
 
 pub(super) fn has_pending_post_spool(data_dir: &Path) -> bool {
-    fs::read_dir(pending_post_dir(data_dir))
-        .ok()
-        .is_some_and(|mut rd| {
-            rd.any(|e| {
-                e.ok().is_some_and(|ent| {
-                    ent.path().extension().and_then(|s| s.to_str()) == Some("jsonl")
-                })
-            })
+    fs::read_dir(pending_post_dir(data_dir)).is_ok_and(|mut rd| {
+        rd.any(|e| {
+            e.is_ok_and(|ent| ent.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
         })
+    })
 }
 
 pub(super) fn extract_reflex_rule_code(reason: &str) -> String {
@@ -369,12 +368,12 @@ pub(super) fn format_dispatch_deny(
 ) -> (i32, Option<Value>, Option<String>) {
     match rt_lower {
         // Antigravity only keeps the agent running on "continue"; any other value lets it stop.
-        "antigravity" if is_stop => (
+        "antigravity" | "agy" if is_stop => (
             0,
             Some(json!({ "decision": "continue", "reason": msg })),
             None,
         ),
-        "antigravity" | "gemini" | "gemini-cli" => {
+        "antigravity" | "agy" | "gemini" | "gemini-cli" => {
             (0, Some(json!({ "decision": "deny", "reason": msg })), None)
         }
         "cursor" | "grok" | "grok-build" | "roo-code" | "kilo-code" | "continue" | "zed"
@@ -398,9 +397,8 @@ pub(super) fn format_dispatch_deny(
             Some(json!({ "cancel": true, "errorMessage": msg })),
             None,
         ),
-        "windsurf" | "devin" | "devin-desktop" | "kiro" | "amazon-q" | "goose" | "crush" => {
-            (2, None, Some(msg.to_string()))
-        }
+        "devin" | "devin-desktop" => (0, Some(json!({ "decision": "block", "reason": msg })), None),
+        "windsurf" | "kiro" | "amazon-q" | "goose" | "crush" => (2, None, Some(msg.to_string())),
         _ if is_stop => (0, Some(json!({ "decision": "block", "reason": msg })), None),
         _ => (
             0,

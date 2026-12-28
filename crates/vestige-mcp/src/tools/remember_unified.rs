@@ -934,9 +934,22 @@ pub async fn execute_with_authority(
             {
                 crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), close_id);
                 explicitly_closed_ids.push(close_id.clone());
-            } else if storage.get_node(close_id).ok().flatten().is_some() {
-                crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), close_id);
-                explicitly_closed_ids.push(close_id.clone());
+            } else if close_id != primary_new_id
+                && matches!(storage.get_node(close_id), Ok(Some(_)))
+            {
+                let closed_ok = match crate::strata_memory::supersede_with_successor(
+                    storage.as_ref(),
+                    close_id,
+                    primary_new_id,
+                ) {
+                    Ok(true) => true,
+                    Ok(false) => storage.suppress_memory(close_id).is_ok(),
+                    Err(_) => false,
+                };
+                if closed_ok {
+                    crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), close_id);
+                    explicitly_closed_ids.push(close_id.clone());
+                }
             }
         }
     }

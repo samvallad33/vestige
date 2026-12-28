@@ -471,7 +471,6 @@ pub fn render_context_with_data_dir(
             let enforced = compiled_ids.contains(&node.id);
             (node, matched, enforced)
         })
-        .filter(|(_, _, enforced)| data_dir.is_none() || *enforced)
         .collect();
     if rules.is_empty() {
         return None;

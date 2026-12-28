@@ -168,6 +168,8 @@ pub(crate) fn uses_context_packet(args: &Value) -> bool {
             .is_some_and(|f| matches!(f, "capsule" | "full"))
 }
 
+#[allow(dead_code, reason = "retired session MCP view")]
+#[allow(dead_code, reason = "retired session MCP view")]
 pub(crate) fn memory_prs(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
     if crate::strata_memory::is_strata_backend(storage.as_ref()) {
         return Ok(json!({

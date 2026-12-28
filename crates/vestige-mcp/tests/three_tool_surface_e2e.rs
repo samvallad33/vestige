@@ -657,8 +657,8 @@ fn git_hooks_commit_msg_trailers_and_compaction_session_isolation_e2e() {
         vestige_mcp::commit_receipt::install_git_hooks(&repo_dir, vestige_exe, true).unwrap();
     assert_eq!(
         installed.len(),
-        5,
-        "must install all 5 git hooks: {installed:?}"
+        6,
+        "must install all 6 git hooks: {installed:?}"
     );
     for hook_name in [
         "pre-commit",
@@ -666,6 +666,7 @@ fn git_hooks_commit_msg_trailers_and_compaction_session_isolation_e2e() {
         "applypatch-msg",
         "post-commit",
         "post-rewrite",
+        "pre-push",
     ] {
         let hook_path = repo_dir.join(".git/hooks").join(hook_name);
         let body = std::fs::read_to_string(&hook_path).unwrap();

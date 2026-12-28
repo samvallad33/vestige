@@ -121,7 +121,10 @@ fn extract_herestring_payload(raw: &str) -> Option<String> {
                     w_sq = false;
                     j += 1;
                     continue;
-                } else if w_dq && ch == '\\' && let Some(&nx) = chars.get(j + 1) {
+                } else if w_dq
+                    && ch == '\\'
+                    && let Some(&nx) = chars.get(j + 1)
+                {
                     if matches!(nx, '$' | '`' | '"' | '\\' | '\n') {
                         out.push(nx);
                     } else {

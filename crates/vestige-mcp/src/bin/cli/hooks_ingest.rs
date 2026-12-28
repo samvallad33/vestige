@@ -231,6 +231,16 @@ pub(super) fn run_init(
     if report.changes.is_empty() && !report.detected_runtimes.is_empty() {
         println!("  {}", "All detected runtimes are already wired.".green());
     }
+    if guard && !uninstall && !dry_run {
+        let (ok, lines) = vestige_mcp::native_init_proxy::run_guard_self_check(
+            Path::new(&report.hook_binary),
+            Path::new(&report.data_dir),
+        );
+        for line in lines {
+            println!("{line}");
+        }
+        anyhow::ensure!(ok, "vestige init --guard self-check failed");
+    }
     Ok(())
 }
 

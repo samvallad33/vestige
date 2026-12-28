@@ -46,10 +46,10 @@ use vestige_mcp::cognitive_kernel::{
     execute_focusing_movement, simulate_edit_blast_radius,
 };
 
-#[path = "focusing_and_governors_state_machine/scope_and_model.rs"]
-mod scope_and_model;
 #[path = "focusing_and_governors_state_machine/receipts_and_zero_fp.rs"]
 mod receipts_and_zero_fp;
+#[path = "focusing_and_governors_state_machine/scope_and_model.rs"]
+mod scope_and_model;
 
 fn open_store(dir: &Path) -> Arc<Storage> {
     vestige_mcp::strata_memory::open(dir).expect("open Strata store")

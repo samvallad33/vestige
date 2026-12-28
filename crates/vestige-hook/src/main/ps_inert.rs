@@ -250,7 +250,7 @@ mod tests {
     fn substitutions_inside_an_exempt_value_are_still_checked() {
         for cmd in [
             r#""done: $(rm -rf /)""#,
-            r#"$n=$(rm -rf /).Count"#,
+            r"$n=$(rm -rf /).Count",
             r#""C:\x\$(rm -rf /)""#,
             r#""($((mkfs.ext4 /dev/sda)))""#,
         ] {

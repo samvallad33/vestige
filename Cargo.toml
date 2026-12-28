@@ -17,8 +17,6 @@ default-members = [
     "crates/vestige-hook",
     "crates/vestige-mcp",
     "crates/vestige-telemetry",
-    "crates/vestige-audio",
-    "crates/vestige-observatory",
     "crates/vestige-ast-audit",
     "crates/vestige-wiring-audit",
 ]

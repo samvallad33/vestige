@@ -240,8 +240,13 @@ pub(super) fn pre_tool_decision(
             if let Some(v) = violations.first() {
                 let rule_full = full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
                 d.deny_pre_tool(format!(
-                    "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). Do not run this. Only the owner can lift it.",
-                    v.source_memory_id, rule_full, v.matched_snippet
+                    "Vestige Active Rule Gate [MEM-RULE {} / {}]: {} (matched: `{}`). Remediation: {} Causal context: recall(handle=\"{}\"). Do not run this. Only the owner can lift it.",
+                    v.rule_id,
+                    v.source_memory_id,
+                    rule_full,
+                    v.matched_snippet,
+                    v.remediation,
+                    v.source_memory_id
                 ));
                 return;
             }
@@ -312,8 +317,13 @@ pub(super) fn pre_tool_decision(
             if let Some(v) = vs.first() {
                 let rule_full = full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
                 d.deny_pre_tool(format!(
-                    "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). Do not run this. Only the owner can lift it.",
-                    v.source_memory_id, rule_full, v.matched_snippet
+                    "Vestige Active Rule Gate [MEM-RULE {} / {}]: {} (matched: `{}`). Remediation: {} Causal context: recall(handle=\"{}\"). Do not run this. Only the owner can lift it.",
+                    v.rule_id,
+                    v.source_memory_id,
+                    rule_full,
+                    v.matched_snippet,
+                    v.remediation,
+                    v.source_memory_id
                 ));
                 return;
             }

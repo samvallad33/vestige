@@ -118,9 +118,10 @@ pub(in crate::tools::reflex) async fn on_event(
                 };
                 let s = g.session(&inp.session);
                 if edits && !inp.file.is_empty() {
+                    let norm_file = super::super::enforce::normalize_repo_path(&inp.file, &inp.cwd);
                     for o in s.open_failures.iter_mut().filter(|o| o.agent == inp.agent) {
-                        if !o.edited.contains(&inp.file) && o.edited.len() < EDITED_KEEP {
-                            o.edited.push(inp.file.clone());
+                        if !o.edited.contains(&norm_file) && o.edited.len() < EDITED_KEEP {
+                            o.edited.push(norm_file.clone());
                         }
                     }
                 }

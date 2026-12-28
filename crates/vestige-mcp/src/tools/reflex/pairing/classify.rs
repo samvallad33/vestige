@@ -68,9 +68,9 @@ pub(in crate::tools::reflex) fn classify(
             .to_ascii_lowercase();
         let probe = match prog.as_str() {
             "ls" | "dir" | "get-childitem" | "gci" | "test" | "[" | "test-path" | "stat"
-            | "which" | "where" | "where.exe" | "get-command" | "gcm" | "type" | "command"
-            | "file" | "readlink" | "realpath" | "grep" | "egrep" | "fgrep" | "rg" | "ag"
-            | "ack" | "select-string" | "findstr" | "pgrep" | "pidof" | "diff" | "cmp" => {
+            | "which" | "where" | "get-command" | "gcm" | "type" | "command" | "file"
+            | "readlink" | "realpath" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack"
+            | "select-string" | "findstr" | "pgrep" | "pidof" | "diff" | "cmp" => {
                 exit == Some(1) || MISSING_MARKERS.iter().any(|m| lower.contains(m))
             }
             "git" => {

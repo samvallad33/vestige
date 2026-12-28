@@ -35,10 +35,10 @@ pub(super) fn exchange_rpc_detailed<R: Read, W: Write>(
     expected_welcome: &str,
     call: &Value,
 ) -> DaemonRpcResult {
-    let hello = if let Some(ct) = control_token.filter(|s| !s.is_empty()) {
-        format!("vestige-attach/1 {token} control {ct}\n")
-    } else if let Some(ht) = hook_token.filter(|s| !s.is_empty()) {
+    let hello = if let Some(ht) = hook_token.filter(|s| !s.is_empty()) {
         format!("vestige-attach/1 {token} hook {ht}\n")
+    } else if let Some(ct) = control_token.filter(|s| !s.is_empty()) {
+        format!("vestige-attach/1 {token} control {ct}\n")
     } else {
         return DaemonRpcResult::BadReply("missing .serve.hook token".into());
     };
@@ -171,10 +171,14 @@ pub(super) fn try_daemon_tool_call_once(
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let control_token = fs::read_to_string(data_dir.join(".serve.control"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let control_token = if hook_token.is_none() {
+        fs::read_to_string(data_dir.join(".serve.control"))
+            .ok() // SILENT-OK: fallback only when .serve.hook is absent
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     let expected_welcome = format!("vestige-attached/1 {pid_part}");
     let call = json!({
         "jsonrpc": "2.0",
@@ -265,10 +269,14 @@ pub(super) fn try_daemon_tool_call_once(
                         let _ = tx.send(res);
                         return;
                     }
-                    Err(_) if Instant::now() < deadline => {
-                        let sleep_ms = (10 + attempt.saturating_mul(8)).min(50);
+                    Err(err)
+                        if matches!(err.raw_os_error(), Some(2 | 231))
+                            && Instant::now() < deadline =>
+                    {
+                        let sleep_ms = (1 + attempt.saturating_mul(2)).min(25);
                         attempt = attempt.saturating_add(1);
-                        std::thread::sleep(Duration::from_millis(sleep_ms));
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
                     }
                     Err(err) => {
                         let _ = tx.send(DaemonRpcResult::Unreachable(format!(

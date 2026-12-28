@@ -1,4 +1,4 @@
-use super::{
+﻿use super::{
     Arc, KnowledgeNode, MeshCommands, PathBuf, PortableImportMode, STRATA_EXACT_RESTORE_HINT,
     Storage, TtyColorize, Utc, Value, Write, cli_data_dir, current_thread_rt, ensure_parent_dir,
     fetch_all_nodes, format_size, fs, is_strata, json, kv, open_storage, print_json, store_holder,
@@ -205,7 +205,7 @@ pub(super) fn mesh_args(command: MeshCommands) -> (&'static str, Value) {
 #[cfg(feature = "cloud-sync")]
 pub(super) fn run_sync_cloud(endpoint: Option<String>) -> anyhow::Result<()> {
     let endpoint = endpoint
-        .or_else(|| env::var("VESTIGE_CLOUD_ENDPOINT").ok())
+        .or_else(|| std::env::var("VESTIGE_CLOUD_ENDPOINT").ok())
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -215,7 +215,7 @@ pub(super) fn run_sync_cloud(endpoint: Option<String>) -> anyhow::Result<()> {
                  welcome email."
             )
         })?;
-    let sync_key = env::var("VESTIGE_CLOUD_SYNC_KEY")
+    let sync_key = std::env::var("VESTIGE_CLOUD_SYNC_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
@@ -226,7 +226,7 @@ pub(super) fn run_sync_cloud(endpoint: Option<String>) -> anyhow::Result<()> {
                  VESTIGE_CLOUD_SYNC_KEY from your welcome email."
             )
         })?;
-    let encryption_key = env::var("VESTIGE_CLOUD_ENCRYPTION_KEY")
+    let encryption_key = std::env::var("VESTIGE_CLOUD_ENCRYPTION_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
@@ -241,7 +241,7 @@ pub(super) fn run_sync_cloud(endpoint: Option<String>) -> anyhow::Result<()> {
     kv("Endpoint", &endpoint);
     kv(
         "Encryption",
-        "zero-knowledge (XChaCha20-Poly1305) — your data is encrypted before upload".green(),
+        "zero-knowledge (XChaCha20-Poly1305) â€” your data is encrypted before upload".green(),
     );
     let storage = open_storage()?;
     refuse_sync_on_strata(&storage)?;

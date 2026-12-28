@@ -83,15 +83,16 @@ fn strip_line_suffix(raw: &str) -> &str {
     let without_hash = raw
         .rsplit_once("#L")
         .filter(|(_, tail)| {
-            !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '-' || c == 'L')
+            !tail.is_empty()
+                && tail
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '-' || c == 'L')
         })
         .map_or(raw, |(head, _)| head);
     if let Some((head, tail)) = without_hash.rsplit_once(':')
         && !head.is_empty()
         && head.len() > 1
-        && tail
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == '-')
+        && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
         && !tail.is_empty()
     {
         head

@@ -31,8 +31,13 @@ pub(super) fn debts(
                     let rule_full =
                         full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
                     reasons.push(format!(
-                        "Turn blocked [MEM-RULE {}]: {} (matched: `{}`). Rewrite before stopping. Only the owner can lift it.",
-                        v.source_memory_id, rule_full, v.matched_snippet
+                        "Turn blocked [MEM-RULE {} / {}]: {} (matched: `{}`). Remediation: {} Causal context: recall(handle=\"{}\"). Rewrite before stopping. Only the owner can lift it.",
+                        v.rule_id,
+                        v.source_memory_id,
+                        rule_full,
+                        v.matched_snippet,
+                        v.remediation,
+                        v.source_memory_id
                     ));
                 }
             }

@@ -251,7 +251,7 @@ pub(super) fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, 
             line.len() + 1
         };
         if text.len() + add > body_cap {
-            break;
+            continue;
         }
         if !text.is_empty() {
             text.push('\n');

@@ -332,64 +332,13 @@ impl McpServer {
         ]
     }
 
-    pub(super) fn control_plane_tool_catalog() -> Vec<ToolDescription> {
-        vec![
-            build_tool(
-                "session",
-                "Session",
-                (false, false, false, false),
-                "Session lifecycle, memory hooks, Reflex, intentions, codebase context and rule projection. Use params for action=reflex/intention/codebase; other actions use root fields.",
-                &tools::session_unified::schema(),
-            ),
-            build_tool(
-                "remember",
-                "Remember",
-                (false, false, false, false),
-                "Single gated write and inline backfill. Save uses root fields; action=backfill takes its native payload in params. Anchors codebase records and recompiles fences on 'pinned'.",
-                &tools::remember_unified::schema(),
-            ),
-            build_tool(
-                "recall",
-                "Recall",
-                (true, false, true, false),
-                "Requires an exact id or handle (full memory id, unique 8+ char prefix, or exact tag such as file:<path> or op-receipt-<digest>). Free-text search is not supported. Parameters must be flat JSON keys; returns discovered_handles on refusal if an unindexed identifier is passed.",
-                &tools::recall::schema(),
-            ),
-            build_tool(
-                "causal_walk",
-                "Causal Walk & Prove",
-                (false, false, false, false),
-                "Recorded causal proof engine: action='walk' runs backward BFS enriched with diverse_causes, interaction_pairs, zombie_oscillations, trust_audit & env_drift; action='fence' runs forward Chesterton's Fence blame+Strata guard & zombie patch-id checks; action='why_not' proves minimal graph obstructions; action='ablate' runs isolated-worktree Halpern-Pearl hunk ablation + tautology check; action='prove' bundles Reflex test witnesses.",
-                &tools::causal_walk::schema(),
-            ),
-            build_tool(
-                "curate",
-                "Curate",
-                (false, true, false, false),
-                "Graph and state operations: promote, demote, edit, native typed link, bridge and suppress. Complete memory/graph/ghostlink/dream/maintain operations use action plus params.",
-                &tools::curate_unified::schema(),
-            ),
-            build_tool(
-                "precedent",
-                "Precedent",
-                (false, false, false, false),
-                "Guard stops, receipts, replay, commit proof, forgotten lessons, BLAKE3/Ed25519 verify_log, scan_secrets, and selftest. Proof may write artifacts when explicitly requested.",
-                &tools::precedent::schema(),
-            ),
-        ]
-    }
-
     pub(super) fn handle_tools_list(
         &self,
         params: Option<&Value>,
         era: Era,
     ) -> Result<Value, JsonRpcError> {
         reject_unknown_cursor(params)?;
-        let mut tools = if self.is_control_plane() {
-            Self::control_plane_tool_catalog()
-        } else {
-            Self::tool_catalog()
-        };
+        let mut tools = Self::tool_catalog();
         if crate::strata_memory::is_strata_backend(self.storage.as_ref()) {
             withhold_on_strata(&mut tools);
         }

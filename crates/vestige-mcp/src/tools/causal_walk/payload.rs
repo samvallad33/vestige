@@ -138,7 +138,7 @@ pub(super) fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) 
     })
 }
 
-pub(super) fn build_ingest_hints(walk: &WalkOut, scope: &str) -> Option<Vec<Value>> {
+pub(super) fn build_ingest_hints(walk: &WalkOut, _scope: &str) -> Option<Vec<Value>> {
     let mut hints = Vec::new();
     let unresolved_files: Vec<&str> = walk
         .rows
@@ -155,7 +155,7 @@ pub(super) fn build_ingest_hints(walk: &WalkOut, scope: &str) -> Option<Vec<Valu
             "code": "missing_file_anchor",
             "paths": unresolved_files,
             "action": format!(
-                "Run session(action='codebase', params={{'action':'ingest_repo','repo_path':'<repo>','scope':'{scope}'}}) or save memories with files=[...] so stack_frame/failing_test resolves to exact file: anchors."
+                "Save memories with remember(..., files=[...]) (or run vestige ingest-git in CLI) so stack_frame/failing_test resolves to exact file: anchors."
             ),
         }));
     }

@@ -49,7 +49,7 @@ impl RuleEngine {
                             (
                                 exact_slice_for_lower_span(ex, hay_low, m.start, m.end)
                                     .unwrap_or(matched_low),
-                                " (curate if retired).",
+                                " (supersede via remember if retired).",
                             )
                         } else {
                             (matched_low, ".")

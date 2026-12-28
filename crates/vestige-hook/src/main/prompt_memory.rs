@@ -17,10 +17,24 @@ pub(super) fn format_compact_memory_pointers(
             }
         }
     }
+    let has_non_empty_array = |key: &str| {
+        packet
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    };
+    let has_ptr_content = has_non_empty_array("memories")
+        || has_non_empty_array("backfill_receipts")
+        || has_non_empty_array("bridges");
+    let rules_cap = if has_ptr_content {
+        cap.saturating_sub(1_400).max(cap / 2)
+    } else {
+        cap
+    };
     let (rules_block, omitted_ids) = vestige_hook::rules::render_authoritative_rules_block(
         &rule_items,
         "Vestige rules (in force):",
-        cap,
+        rules_cap,
     );
     let sys_msg = (!omitted_ids.is_empty()).then(|| {
         format!(
@@ -36,46 +50,122 @@ pub(super) fn format_compact_memory_pointers(
             .min(1_200)
     };
     let mut ptr_block: Option<String> = None;
-    if ptr_budget >= 120
-        && let Some(rows) = packet.get("memories").and_then(Value::as_array)
-        && !rows.is_empty()
-    {
-        let mut out =
-            String::from("Vestige memory pointers (call recall(handle='<id>') for full text):");
-        let mut added = 0usize;
-        for row in rows {
-            if added >= 3 {
-                break;
+    if ptr_budget >= 120 {
+        let mut sections: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        if let Some(rows) = packet.get("memories").and_then(Value::as_array)
+            && !rows.is_empty()
+        {
+            let mut out =
+                String::from("Vestige memory pointers (call recall(handle='<id>') for full text):");
+            let mut added = 0usize;
+            for row in rows {
+                if added >= 3 {
+                    break;
+                }
+                let Some(id) = row.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if shown_rule_ids.contains(id) {
+                    continue;
+                }
+                let raw_text = row.get("content").and_then(Value::as_str).unwrap_or("");
+                let clean: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if clean.is_empty() {
+                    continue;
+                }
+                let clipped: String = if clean.chars().count() > 220 {
+                    let head: String = clean.chars().take(217).collect();
+                    format!("{head}...")
+                } else {
+                    clean
+                };
+                let line = format!("\n- {id}: {clipped}");
+                if out.len() + line.len() > ptr_budget {
+                    break;
+                }
+                out.push_str(&line);
+                added += 1;
             }
-            let Some(id) = row.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            if shown_rule_ids.contains(id) {
-                continue;
+            if added > 0 {
+                used += out.len();
+                sections.push(out);
             }
-            let raw_text = row
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let clean: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if clean.is_empty() {
-                continue;
-            }
-            let clipped: String = if clean.chars().count() > 220 {
-                let head: String = clean.chars().take(217).collect();
-                format!("{head}...")
-            } else {
-                clean
-            };
-            let line = format!("\n- {id}: {clipped}");
-            if out.len() + line.len() > ptr_budget {
-                break;
-            }
-            out.push_str(&line);
-            added += 1;
         }
-        if added > 0 {
-            ptr_block = Some(out);
+        if let Some(receipts) = packet.get("backfill_receipts").and_then(Value::as_array)
+            && !receipts.is_empty()
+        {
+            let mut out = String::from("Vestige RSB backfill receipts:");
+            let mut added = 0usize;
+            for r in receipts.iter().take(3) {
+                let mem_id = r.get("memory_id").and_then(Value::as_str).unwrap_or("?");
+                let trig = r.get("trigger_id").and_then(Value::as_str).unwrap_or("?");
+                let dir = r
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("shift");
+                let reason = r
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let clipped: String = if reason.chars().count() > 140 {
+                    let head: String = reason.chars().take(137).collect();
+                    format!("{head}...")
+                } else {
+                    reason
+                };
+                let line = format!("\n- RSB {dir} {mem_id} (via {trig}): {clipped}");
+                if used + 2 + out.len() + line.len() > ptr_budget {
+                    break;
+                }
+                out.push_str(&line);
+                added += 1;
+            }
+            if added > 0 {
+                used += 2 + out.len();
+                sections.push(out);
+            }
+        }
+        if let Some(bridges) = packet.get("bridges").and_then(Value::as_array)
+            && !bridges.is_empty()
+        {
+            let mut out = String::from("Vestige cross-memory bridges:");
+            let mut added = 0usize;
+            for b in bridges.iter().take(3) {
+                let id = b.get("id").and_then(Value::as_str).unwrap_or("?");
+                let path = b
+                    .get("path")
+                    .and_then(Value::as_array)
+                    .map_or_else(String::new, |p| {
+                        p.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" -> ")
+                    });
+                let raw = b.get("content").and_then(Value::as_str).unwrap_or("");
+                let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                let clipped: String = if clean.chars().count() > 140 {
+                    let head: String = clean.chars().take(137).collect();
+                    format!("{head}...")
+                } else {
+                    clean
+                };
+                let line = format!("\n- bridge {id} ({path}): {clipped}");
+                if used + 2 + out.len() + line.len() > ptr_budget {
+                    break;
+                }
+                out.push_str(&line);
+                added += 1;
+            }
+            if added > 0 {
+                sections.push(out);
+            }
+        }
+        if !sections.is_empty() {
+            ptr_block = Some(sections.join("\n\n"));
         }
     }
 

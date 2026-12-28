@@ -40,6 +40,8 @@ use hooks_json::{
     wrap_other_mcp_servers,
 };
 pub use init::*;
+#[cfg(test)]
+use merge_uninstall::quote_hook_path;
 use merge_uninstall::{merge_hooks_into_json, run_native_runtime_uninstall};
 use plugins::{
     install_antigravity_plugin_bundle, install_cline_hook_scripts, install_opencode_plugin,

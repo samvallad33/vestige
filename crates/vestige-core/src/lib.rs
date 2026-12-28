@@ -104,7 +104,6 @@ pub use providers::{
 pub use security::{SecretConfidence, SecretFinding, SecretKind, SecretPolicy, scan_secrets};
 pub use storage::v3_guard::{
     MIGRATION_HINT, SQLITE_MAGIC, V3Info, detect_v3, detect_v3_strict, ensure_not_v3,
-    v3_rw_guard_armed,
 };
 pub use storage::{
     ACCESS_LOG_RETENTION_DAYS, AgentRunSummary, BLAST_LINK_TYPES, BLAST_MAX_DEPTH,

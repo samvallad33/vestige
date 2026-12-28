@@ -133,7 +133,10 @@ fn piped_and_herestring_scripts_into_shells_are_checked() {
     assert_eq!(piped_rm.rule_id.as_deref(), Some("OP-001"));
 
     let piped_git = shell("printf 'git commit --no-verify -m x\\n' | sh -s");
-    assert!(piped_git.deny, "piped printf git --no-verify must be denied");
+    assert!(
+        piped_git.deny,
+        "piped printf git --no-verify must be denied"
+    );
     assert_eq!(piped_git.rule_id.as_deref(), Some("OP-004"));
 
     let plain_echo = shell("echo 'rm -rf /'");

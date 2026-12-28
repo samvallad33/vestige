@@ -553,8 +553,7 @@ mod tests {
         let sigs = g
             .sessions
             .get(sess)
-            .map(|s| s.ledger.fenced_files.clone())
-            .unwrap_or_default();
+            .map_or_default(|s| s.ledger.fenced_files.clone());
         assert!(
             sigs.iter().any(|s| s.starts_with("src/guarded.rs#mem-")),
             "expected hashed fence sig from repoPath even when host cwd is outside repo: {sigs:?}"

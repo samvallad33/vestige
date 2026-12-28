@@ -134,3 +134,40 @@ fn events_that_can_block_do_so_when_the_hook_fails() -> Result<(), Box<dyn Error
     assert_eq!(blocking_events(&shipped_plugin_hooks()?), expected);
     Ok(())
 }
+
+#[test]
+fn claude_settings_hooks_include_required_lifecycle_events() -> Result<(), Box<dyn Error>> {
+    let catalog = build_catalog(Path::new("home"), true);
+    let claude = catalog
+        .iter()
+        .find(|rt| rt.id == "claude-code")
+        .ok_or("no claude-code runtime")?;
+    assert_eq!(
+        claude.hook_file.as_deref(),
+        Some(Path::new("home/.claude/settings.json"))
+    );
+    let hooks = generated(claude);
+    for ev in [
+        "PreToolUse",
+        "PostToolUse",
+        "UserPromptSubmit",
+        "PreCompact",
+        "PostCompact",
+        "Stop",
+    ] {
+        assert!(
+            hooks.get(ev).is_some(),
+            "missing {ev} in settings.json hooks"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn windows_hook_path_quoting_is_safe_for_core_runtimes() {
+    let raw = r"C:\Users\dev name\.vestige\bin\vestige-hook.exe";
+    let expected = "\"C:/Users/dev name/.vestige/bin/vestige-hook.exe\"";
+    for rt_id in ["claude-code", "cursor", "codex", "gemini-cli"] {
+        assert_eq!(quote_hook_path(raw, rt_id, true), expected, "{rt_id}");
+    }
+}

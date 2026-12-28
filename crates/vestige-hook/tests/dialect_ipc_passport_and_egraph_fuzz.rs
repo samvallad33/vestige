@@ -185,20 +185,17 @@ fn all_24_ide_dialects_across_6_lifecycle_events_honor_wire_contracts() {
                     let ok = if *expect_deny {
                         let is_exit2_dialect = matches!(
                             *dialect,
-                            "windsurf"
-                                | "devin"
-                                | "devin-desktop"
-                                | "kiro"
-                                | "amazon-q"
-                                | "goose"
-                                | "crush"
+                            "windsurf" | "kiro" | "amazon-q" | "goose" | "crush"
                         );
                         if is_exit2_dialect {
                             code == Some(2) && stderr.contains("OP-001")
                         } else {
                             code == Some(0)
                                 && serde_json::from_str::<Value>(&stdout).is_ok_and(|v| {
-                                    v.get("decision").and_then(Value::as_str) == Some("deny")
+                                    matches!(
+                                        v.get("decision").and_then(Value::as_str),
+                                        Some("deny" | "block")
+                                    )
                                         || v.get("permission").and_then(Value::as_str)
                                             == Some("deny")
                                         || v.get("permissionDecision").and_then(Value::as_str)

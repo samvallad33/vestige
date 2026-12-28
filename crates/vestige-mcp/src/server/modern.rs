@@ -48,7 +48,7 @@ pub(super) fn validate_modern_meta(request: &JsonRpcRequest) -> Result<String, J
                 "modern requests must carry a string _meta['io.modelcontextprotocol/protocolVersion']",
             )
         })?;
-    if meta.get(META_CLIENT_CAPABILITIES_KEY).is_none() {
+    if request.method != "server/discover" && meta.get(META_CLIENT_CAPABILITIES_KEY).is_none() {
         return Err(JsonRpcError::invalid_params(
             "modern requests must carry _meta['io.modelcontextprotocol/clientCapabilities']",
         ));
