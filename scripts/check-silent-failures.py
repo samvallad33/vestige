@@ -35,6 +35,10 @@ PATTERNS = [
     ("unwrap_or_default()", re.compile(r"\.unwrap_or_default\(\)")),
     ("discarded-let-underscore", re.compile(r"\blet\s+_\s*=")),
     ("empty-catch", re.compile(r"catch\s*(?:\([^)]*\))?\s*\{\s*\}")),
+    ("is_ok_and()", re.compile(r"\.is_ok_and\(")),
+    ("PoisonError::into_inner", re.compile(r"PoisonError::into_inner")),
+    ("discarded-sync_all()", re.compile(r"\blet\s+_\s*=.*\.sync_all\(\)")),
+    ("serde_json-unwrap_or", re.compile(r"serde_json::to_[a-z_]+\([^)]*\)\.unwrap_or")),
 ]
 
 

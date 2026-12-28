@@ -87,7 +87,7 @@ fn encode_ps_utf16le_base64(cmd: &str) -> String {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, .. ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(64), failure_persistence: None, .. ProptestConfig::default() })]
 
     #[test]
     fn shell_ast_wrapper_monotonicity_never_flips_deny_to_allow(

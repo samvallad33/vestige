@@ -36,12 +36,17 @@ violations=0
 report=""
 
 for pat in "${PATTERNS[@]}"; do
-  if hits=$(git grep -Ini -F -e "$pat" -- "${EXCLUDES[@]}" 2>/dev/null); then
+  hits=$(git grep -Ini -F -e "$pat" -- "${EXCLUDES[@]}")
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
     if [ -n "$hits" ]; then
       violations=$((violations + 1))
       report+=$'\n'"  ✗ private-service marker found: \"$pat\""$'\n'
       report+="$(printf '%s\n' "$hits" | sed 's/^/      /')"$'\n'
     fi
+  elif [ "$rc" -ne 1 ]; then
+    echo "check-no-private-cloud: git grep failed with exit code $rc for pattern: $pat" >&2
+    exit 2
   fi
 done
 

@@ -257,7 +257,7 @@ pub fn format_host_response(
             if let Some(c) = ctx {
                 const CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS: usize = 9_500;
                 let capped = match c.char_indices().nth(CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS) {
-                    Some((byte_idx, _)) => &c[..byte_idx],
+                    Some((byte_idx, _)) => c.get(..byte_idx).unwrap_or(c),
                     None => c,
                 };
                 spec.insert("additionalContext".into(), json!(capped));

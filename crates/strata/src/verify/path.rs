@@ -117,3 +117,40 @@ fn embedded_receipt_key(frames: &[readonly::ScannedFrame]) -> Option<[u8; 32]> {
         .ok()
         .map(|receipt| receipt.verifying_key)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_receipt_key_returns_none_without_valid_receipt() {
+        assert_eq!(embedded_receipt_key(&[]), None);
+        let bad = readonly::ScannedFrame {
+            kind: crate::migrate::records::KIND_MIGRATION_RECEIPT,
+            payload: Vec::new(),
+        };
+        assert_eq!(embedded_receipt_key(&[bad]), None);
+    }
+
+    #[test]
+    fn verify_path_accepts_clean_live_store_and_rejects_bad_meta() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("store");
+        {
+            let mut store = crate::store::StrataStore::open(&dir).expect("open store");
+            store.seal_checkpoint().expect("seal checkpoint");
+        }
+        let clean = verify_path(&dir);
+        assert!(clean.ok, "clean live store must pass: {}", clean.json);
+        assert!(clean.failures.is_empty());
+
+        std::fs::write(dir.join("store.meta"), b"BADMAGIC").expect("corrupt store.meta");
+        let bad = verify_path(&dir);
+        assert!(!bad.ok, "corrupt store.meta must fail: {}", bad.json);
+        assert!(
+            bad.failures
+                .iter()
+                .any(|f| f.contains("store.meta magic is not STRSTME1"))
+        );
+    }
+}

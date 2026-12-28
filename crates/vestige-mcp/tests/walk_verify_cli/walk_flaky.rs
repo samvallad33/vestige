@@ -59,11 +59,19 @@ out=$(sh calc.sh 2 3); echo "2+3=$out"; test "$out" = 5"#,
         .args(["-0", pid_trimmed])
         .output()
         .expect("spawn kill");
-    let is_zombie =
+    let is_zombie = if cfg!(target_os = "macos") {
+        Command::new("ps")
+            .args(["-o", "stat=", "-p", pid_trimmed])
+            .output()
+            .is_ok_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
+            })
+    } else {
         std::fs::read_to_string(format!("/proc/{pid_trimmed}/status")).is_ok_and(|st| {
             st.lines()
                 .any(|l| l.starts_with("State:") && l.contains('Z'))
-        });
+        })
+    };
     assert!(
         !alive.status.success() || is_zombie,
         "the test's child {pid} is still running"

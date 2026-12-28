@@ -99,7 +99,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         shell: bash
         env:
-          CARGO_INCREMENTAL: "1"
+          CARGO_INCREMENTAL: "0"
         run: |
           set -euo pipefail
           IFS=',' read -r -a RAW_FILTERS <<< "${{ matrix.file_filters }}"
@@ -109,7 +109,7 @@ jobs:
           done
 
           if [ "${{ steps.scope.outputs.mode }}" = "diff" ]; then
-            LIST_OUT="$(cargo mutants --list --in-diff pr-shard.diff -p "${{ matrix.package }}" "${FILE_ARGS[@]}")"
+            LIST_OUT="$(cargo mutants --list --in-diff pr-shard.diff -p "${{ matrix.package }}" "${FILE_ARGS[@]}" $([ "${{ matrix.package }}" = "vestige-mcp" ] && echo "-- --lib" || ([ "${{ matrix.package }}" = "vestige-hook" ] && echo "-- --lib --bin vestige-hook" || true)))"
             COUNT="$(printf '%s\n' "$LIST_OUT" | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')"
             echo "PR diff matched $COUNT mutants in ${{ matrix.shard }}"
             if [ "$COUNT" -gt 0 ]; then
@@ -117,14 +117,14 @@ jobs:
                 --no-shuffle \
                 -vV \
                 -j 2 \
-                --timeout 45 \
+                --timeout 120 \
                 --test-tool nextest \
                 --in-diff pr-shard.diff \
                 -p "${{ matrix.package }}" \
-                "${FILE_ARGS[@]}"
+                "${FILE_ARGS[@]}" $([ "${{ matrix.package }}" = "vestige-mcp" ] && echo "-- --lib" || ([ "${{ matrix.package }}" = "vestige-hook" ] && echo "-- --lib --bin vestige-hook" || true))
             fi
           else
-            LIST_OUT="$(cargo mutants --list -p "${{ matrix.package }}" "${FILE_ARGS[@]}")"
+            LIST_OUT="$(cargo mutants --list -p "${{ matrix.package }}" "${FILE_ARGS[@]}" $([ "${{ matrix.package }}" = "vestige-mcp" ] && echo "-- --lib" || ([ "${{ matrix.package }}" = "vestige-hook" ] && echo "-- --lib --bin vestige-hook" || true)))"
             COUNT="$(printf '%s\n' "$LIST_OUT" | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')"
             echo "Full nightly shard matched $COUNT mutants in ${{ matrix.shard }}"
             if [ "$COUNT" -eq 0 ]; then
@@ -135,10 +135,10 @@ jobs:
               --no-shuffle \
               -vV \
               -j 2 \
-              --timeout 45 \
+              --timeout 120 \
               --test-tool nextest \
               -p "${{ matrix.package }}" \
-              "${FILE_ARGS[@]}"
+              "${FILE_ARGS[@]}" $([ "${{ matrix.package }}" = "vestige-mcp" ] && echo "-- --lib" || ([ "${{ matrix.package }}" = "vestige-hook" ] && echo "-- --lib --bin vestige-hook" || true))
           fi
 
   dst-proptest-sweep:

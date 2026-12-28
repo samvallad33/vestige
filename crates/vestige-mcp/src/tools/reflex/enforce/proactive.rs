@@ -257,7 +257,7 @@ pub(super) fn rsb_receipt_lines(
     let id_set: HashSet<&str> = memory_ids.iter().map(String::as_str).collect();
     let mut matching: Vec<Value> = storage
         .salience_receipts()
-        .unwrap_or_else(|_| Vec::new())
+        .unwrap_or_default()
         .into_iter()
         .filter(|r| {
             r.get("memory_id")

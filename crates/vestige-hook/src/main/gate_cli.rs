@@ -24,7 +24,7 @@ const CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS: usize = 9_500;
 
 fn truncate_chars(text: &str, max_chars: usize) -> &str {
     match text.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => &text[..byte_idx],
+        Some((byte_idx, _)) => text.get(..byte_idx).unwrap_or(text),
         None => text,
     }
 }

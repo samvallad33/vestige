@@ -270,7 +270,12 @@ pub(super) fn try_daemon_tool_call_once(
                         return;
                     }
                     Err(err)
-                        if matches!(err.raw_os_error(), Some(2 | 231))
+                        if (matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound
+                                | std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::ConnectionRefused
+                        ) || (cfg!(windows) && err.raw_os_error() == Some(231)))
                             && Instant::now() < deadline =>
                     {
                         let sleep_ms = (1 + attempt.saturating_mul(2)).min(25);

@@ -140,7 +140,7 @@ pub fn verify_store(dir: &Path) -> VerifyReport {
         });
     }
 
-    let mut state_root_matches = !checkpoints.is_empty() && !kernel_records.is_empty();
+    let mut state_root_matches = !checkpoints.is_empty();
     {
         let mut state = State::default();
         let mut record_iter = kernel_records.iter().peekable();

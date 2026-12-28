@@ -406,7 +406,7 @@ fn fsrs7_algo_v4_checkpoint_detects_short_stability_tamper_and_inverse_bisection
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, .. ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(96), failure_persistence: None, .. ProptestConfig::default() })]
 
     #[test]
     fn fsrs7_algo_v4_determinism_bounds_and_monotonic_decay(

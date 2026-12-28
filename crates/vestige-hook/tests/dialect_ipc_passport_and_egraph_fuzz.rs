@@ -536,7 +536,7 @@ fn concurrent_subagent_passport_revocation_is_strictly_linearizable() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, .. ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(96), failure_persistence: None, .. ProptestConfig::default() })]
 
     #[test]
     fn proptest_slotted_egraph_shell_equivalence_and_congruence(

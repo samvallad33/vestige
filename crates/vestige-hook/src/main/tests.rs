@@ -153,3 +153,40 @@ fn piped_and_herestring_scripts_into_shells_are_checked() {
         safe_pipe.reason
     );
 }
+
+#[test]
+fn effective_is_shell_and_empty_command_gate_rules() -> Result<(), Box<dyn Error>> {
+    let home = tempfile::tempdir()?;
+    let data = PathBuf::from("__nonexistent_test_data_dir__");
+    let eval = |tool: &str, cmd: Option<&str>, file_path: Option<&str>| {
+        evaluate_gate_with_home(
+            &EvalReq {
+                event: "PreToolUse".to_string(),
+                runtime: "claude".to_string(),
+                tool_name: tool.to_string(),
+                command: cmd.map(str::to_string),
+                file_path: file_path.map(str::to_string),
+                data_dir: Some(data.clone()),
+                ..EvalReq::default()
+            },
+            home.path(),
+        )
+    };
+
+    let unknown_blank = eval("custom_tool", Some("   "), None);
+    assert!(
+        unknown_blank.deny,
+        "unknown tool with blank command must fail closed"
+    );
+    assert_eq!(unknown_blank.rule_id.as_deref(), Some("OP-PARSE-FAIL"));
+
+    let unknown_no_cmd = eval("custom_tool", None, None);
+    assert!(!unknown_no_cmd.deny, "{}", unknown_no_cmd.reason);
+
+    let read_blank_cmd = eval("Read", Some("   "), Some("notes.txt"));
+    assert!(!read_blank_cmd.deny, "{}", read_blank_cmd.reason);
+
+    let vestige_blank_cmd = eval("remember", Some("   "), None);
+    assert!(!vestige_blank_cmd.deny, "{}", vestige_blank_cmd.reason);
+    Ok(())
+}

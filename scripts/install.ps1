@@ -101,6 +101,7 @@ try {
     }
 
     & (Join-Path $InstallDir "vestige-mcp.exe") --version
+    if ($LASTEXITCODE -ne 0) { throw "vestige-mcp.exe --version failed with exit code $LASTEXITCODE" }
     Write-Host "Installed Vestige in $InstallDir"
 
     if ($env:VESTIGE_SKIP_INIT -eq "1") {
@@ -108,6 +109,7 @@ try {
     } else {
         Write-Host "Wiring MCP clients, hooks, and Native Rust Gate..."
         & (Join-Path $InstallDir "vestige.exe") init --guard
+        if ($LASTEXITCODE -ne 0) { throw "vestige.exe init --guard failed with exit code $LASTEXITCODE" }
     }
 } finally {
     if (Test-Path $WorkDir) {

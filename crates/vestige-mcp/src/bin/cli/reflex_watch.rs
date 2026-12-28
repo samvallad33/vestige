@@ -1,4 +1,4 @@
-﻿//! Live terminal monitor showing both Vestige layers side by side:
+//! Live terminal monitor showing both Vestige layers side by side:
 //! - Layer 1: proactive `REFLEX INJECT` warnings from `<data_dir>/reflex/ledger.jsonl`
 //! - Layer 2: reactive `OPERATOR STOP` blocks from `.operator/receipts/<UTC-date>.jsonl`
 

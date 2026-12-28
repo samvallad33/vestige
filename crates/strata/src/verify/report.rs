@@ -239,3 +239,29 @@ pub(super) fn path_from(
         key_fingerprint: key.fingerprint,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gap_kind_display_matches_snake_case_names() {
+        assert_eq!(GapKind::OrphanEffect.to_string(), "orphan_effect");
+        assert_eq!(GapKind::ReadNoReceipt.to_string(), "read_no_receipt");
+        assert_eq!(GapKind::DutySeqGap.to_string(), "duty_seq_gap");
+    }
+
+    #[test]
+    fn verify_report_ok_is_false_when_only_failures_is_non_empty() {
+        let report = VerifyReport {
+            log_tail_ok: true,
+            checkpoint_chain_ok: true,
+            state_root_matches: true,
+            gate_verdicts_rederived: true,
+            gaps: Vec::new(),
+            duration_ms: 0,
+            failures: vec![VerifyFailure::KernelHeadAnchorMismatch],
+        };
+        assert!(!report.ok());
+    }
+}
