@@ -19,8 +19,8 @@ v3-engine = []
 bundled-sqlite = []
 codebase-git = []
 encryption = []
-connectors = ["dep:reqwest", "dep:aws-lc-rs"]
-cloud-sync = ["dep:reqwest", "reqwest/blocking", "dep:aws-lc-rs"]
+connectors = ["dep:reqwest"]
+cloud-sync = ["dep:reqwest", "reqwest/blocking"]
 
 [dependencies]
 # Serialization
@@ -43,7 +43,7 @@ thiserror.workspace = true
 directories = "6"
 
 # Async runtime (required for codebase module; `time` backs connector backoff)
-tokio = { version = "1.54", features = ["sync", "rt-multi-thread", "macros", "time"] }
+tokio = { version = "1.54", default-features = false, features = ["time"] }
 
 # Tracing for structured logging
 tracing = "0.1"
@@ -64,7 +64,6 @@ tempfile = "3"
 # rustls so connectors build with no system OpenSSL dependency. Behind the
 # `connectors` feature — the default local-first build does not link reqwest.
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "query"], optional = true }
-aws-lc-rs = { version = "1.19", features = ["prebuilt-nasm"], optional = true }
 
 # ============================================================================
 # OPTIONAL: Zero-knowledge client-side encryption for Vestige Cloud sync
@@ -79,6 +78,7 @@ tempfile = "3"
 # Integration tests under `tests/` sign receipts. The crate already depends
 # on ed25519-dalek 3; integration tests do not inherit normal dependencies.
 ed25519-dalek = "3"
+tokio = { version = "1.54", features = ["sync", "rt-multi-thread", "macros", "time"] }
 
 [lib]
 name = "vestige_core"

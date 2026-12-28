@@ -6,18 +6,21 @@ use std::fmt::Write as _;
 use sha2::{Digest, Sha256};
 
 use crate::rules::automaton::normalize_for_scan;
+use crate::rules::prose::{
+    parse_amount_token, parse_owner_backtick_prose_rule, parse_structured_tool_targets,
+};
 use crate::rules::{CompiledPredicate, CompiledRule, RuleSurface};
 
 #[derive(Clone, Copy)]
-struct RuleCtx<'a> {
-    memory_id: &'a str,
-    scope: &'a str,
-    explicit_owner: bool,
-    created_at_ms: i64,
+pub(super) struct RuleCtx<'a> {
+    pub(super) memory_id: &'a str,
+    pub(super) scope: &'a str,
+    pub(super) explicit_owner: bool,
+    pub(super) created_at_ms: i64,
 }
 
 impl RuleCtx<'_> {
-    fn rule(
+    pub(super) fn rule(
         self,
         surface: RuleSurface,
         summary: impl Into<String>,
@@ -51,21 +54,73 @@ impl RuleCtx<'_> {
     }
 }
 
-fn extract_explicit_rule_body(raw_line: &str) -> Option<&str> {
-    let stripped = raw_line
-        .trim()
-        .trim_start_matches(['-', '*', ' ', '\t'])
-        .trim();
+pub(super) fn strip_leading_markdown_prefix(mut s: &str) -> &str {
+    loop {
+        let before = s;
+        s = s.trim_start();
+        while let Some(rest) = s
+            .strip_prefix('-')
+            .or_else(|| s.strip_prefix('>'))
+            .or_else(|| s.strip_prefix('+'))
+        {
+            s = rest.trim_start();
+        }
+        // Strip single `*` bullet followed by whitespace (avoid eating `**` bold prefix before check).
+        if s.starts_with('*') && !s.starts_with("**") {
+            s = s.get(1..).unwrap_or("").trim_start();
+        }
+        // Strip ordered list markers like `1. ` or `2) `.
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && let Some(sep) = s.as_bytes().get(digits).copied()
+            && matches!(sep, b'.' | b')')
+            && s.as_bytes()
+                .get(digits + 1)
+                .is_some_and(u8::is_ascii_whitespace)
+        {
+            s = s.get(digits + 2..).unwrap_or("").trim_start();
+        }
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
+pub(super) fn extract_explicit_rule_body(raw_line: &str) -> Option<&str> {
+    let mut stripped = strip_leading_markdown_prefix(raw_line);
+    stripped = stripped
+        .strip_prefix("**")
+        .or_else(|| stripped.strip_prefix("__"))
+        .unwrap_or(stripped)
+        .trim_start();
     if stripped.len() < 5 {
         return None;
     }
-    let head = stripped.get(..5)?;
-    if head.eq_ignore_ascii_case("RULE:") {
-        let body = stripped.get(5..)?.trim();
-        (!body.is_empty()).then_some(body)
+    let after_rule = if stripped
+        .get(..5)
+        .is_some_and(|h| h.eq_ignore_ascii_case("RULE:"))
+    {
+        stripped.get(5..)?
+    } else if stripped
+        .get(..4)
+        .is_some_and(|h| h.eq_ignore_ascii_case("RULE"))
+    {
+        let after_word = stripped.get(4..)?.trim_start();
+        let after_bold = after_word
+            .strip_prefix("**")
+            .or_else(|| after_word.strip_prefix("__"))
+            .unwrap_or(after_word)
+            .trim_start();
+        after_bold.strip_prefix(':')?
     } else {
-        None
-    }
+        return None;
+    };
+    let body = after_rule
+        .trim_start()
+        .trim_start_matches(['*', '_'])
+        .trim();
+    (!body.is_empty()).then_some(body)
 }
 
 /// Returns `true` strictly when `prompt` declares at least one explicit `RULE:` line.
@@ -84,15 +139,19 @@ pub fn is_imperative_directive_prompt(prompt: &str) -> bool {
 }
 
 fn is_eligible_rule_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "owner-directive"
-            | "writing-style"
-            | "standing-rule"
-            | "hard-constraint"
-            | "pinned"
-            | "auto-reflex-directive"
-    )
+    super::is_authority_tag(tag)
+        || matches!(
+            tag.trim().to_ascii_lowercase().as_str(),
+            "writing-style" | "auto-reflex-directive"
+        )
+}
+
+fn has_forbid_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        t.trim()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("forbid:"))
+    })
 }
 
 pub fn compile_memory_to_rules(
@@ -105,11 +164,9 @@ pub fn compile_memory_to_rules(
 ) -> Vec<CompiledRule> {
     let is_rule_node = node_type.eq_ignore_ascii_case("rule");
     let has_owner_approval = tags.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "owner-directive" | "auto-reflex-directive" | "pinned"
-        )
+        super::is_authority_tag(t) || t.trim().eq_ignore_ascii_case("auto-reflex-directive")
     });
+    let has_forbid_directive_tag = has_forbid_tag(tags);
     let is_quarantined = !has_owner_approval
         && tags.iter().any(|t| {
             matches!(
@@ -117,43 +174,72 @@ pub fn compile_memory_to_rules(
                 "law-proposal" | "unverified" | "quarantined"
             )
         });
-    if is_quarantined || (!is_rule_node && !tags.iter().any(|t| is_eligible_rule_tag(t))) {
+    if is_quarantined {
         return Vec::new();
     }
 
     let ctx = RuleCtx {
         memory_id,
         scope,
-        explicit_owner: is_rule_node || tags.iter().any(|t| is_eligible_rule_tag(t)),
+        explicit_owner: is_rule_node
+            || has_forbid_directive_tag
+            || tags.iter().any(|t| is_eligible_rule_tag(t)),
         created_at_ms,
     };
 
     let norm_content = normalize_for_scan(content, false);
-    let global_surface = if tags.iter().any(|t| t == "public-copy-only") {
+    let global_surface = if tags
+        .iter()
+        .any(|t| t.trim().eq_ignore_ascii_case("public-copy-only"))
+    {
         RuleSurface::PublicCopy
     } else {
         RuleSurface::AllOutput
     };
     let mut out = Vec::new();
 
-    // Compile strictly from explicit `RULE:` lines; casual prose compiles to 0 rules.
+    // Explicit `RULE:` lines compile on any non-quarantined node type.
     for raw_line in norm_content.lines() {
-        if let Some(body) = extract_explicit_rule_body(raw_line)
-            && let Some(mut rules) = parse_structured_rule_line(ctx, body, global_surface)
+        if let Some(body) = extract_explicit_rule_body(raw_line) {
+            if let Some(mut rules) = parse_structured_rule_line(ctx, body, global_surface) {
+                out.append(&mut rules);
+            }
+            continue;
+        }
+        // Owner-approved plain imperative backtick lines compile even alongside explicit RULE: lines.
+        if has_owner_approval
+            && let Some(rule) = parse_owner_backtick_prose_rule(ctx, raw_line, global_surface)
         {
-            out.append(&mut rules);
+            out.push(rule);
         }
     }
 
-    // Explicit owner-approved backtick directive fallback: e.g.
-    // `Never use \`token\` in prose.` with `owner-directive` / `pinned` approval tags.
-    if out.is_empty() && has_owner_approval && !is_quarantined {
-        for raw_line in norm_content.lines() {
-            if let Some(rule) = parse_owner_backtick_prose_rule(ctx, raw_line, global_surface) {
-                out.push(rule);
-            }
+    // `forbid:<phrase>` tags compile into real enforced `ForbidLiteral` rules.
+    for tag in tags {
+        let trimmed = tag.trim();
+        if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("forbid:"))
+            && let Some(raw_phrase) = trimmed.get(7..).map(str::trim)
+            && !raw_phrase.is_empty()
+        {
+            out.push(ctx.rule(
+                global_surface,
+                format!("Never output `{raw_phrase}`"),
+                CompiledPredicate::ForbidLiteral {
+                    needle: raw_phrase.to_string(),
+                    case_sensitive: false,
+                    word_boundary: true,
+                    code_exempt: true,
+                },
+            ));
         }
     }
+
+    // Enforce anti-lockout invariants even when replaying legacy memories:
+    // never forbid recall/remember/causal_walk, and never forbid core tools without authority tag.
+    let owner_tag_present = tags.iter().any(|t| super::is_authority_tag(t));
+    out.retain(|r| rule_violates_lockout(r, owner_tag_present).is_ok());
 
     let (mut seen, mut deduped) = (Vec::with_capacity(out.len()), Vec::with_capacity(out.len()));
     for r in out {
@@ -165,7 +251,10 @@ pub fn compile_memory_to_rules(
     deduped
 }
 
-fn strip_trailing_surface(body: &str, default_surface: RuleSurface) -> (&str, RuleSurface) {
+pub(super) fn strip_trailing_surface(
+    body: &str,
+    default_surface: RuleSurface,
+) -> (&str, RuleSurface) {
     let trimmed = body.trim();
     let lower = trimmed.to_ascii_lowercase();
     for (tag, surf) in [
@@ -182,7 +271,7 @@ fn strip_trailing_surface(body: &str, default_surface: RuleSurface) -> (&str, Ru
     (trimmed, default_surface)
 }
 
-fn parse_structured_rule_line(
+pub(super) fn parse_structured_rule_line(
     ctx: RuleCtx<'_>,
     body: &str,
     default_surface: RuleSurface,
@@ -191,6 +280,9 @@ fn parse_structured_rule_line(
     let low = core.to_ascii_lowercase();
 
     if low.starts_with("forbid-punctuation ") {
+        if surface == RuleSurface::ToolOrder {
+            return None;
+        }
         let arg = core.get(19..).unwrap_or("").trim().to_ascii_lowercase();
         let (cp, name) = match arg.as_str() {
             "em-dash" | "em_dash" | "mdash" => ('\u{2014}', "em-dash"),
@@ -212,6 +304,9 @@ fn parse_structured_rule_line(
     }
 
     if low.starts_with("forbid-parentheses") {
+        if surface == RuleSurface::ToolOrder {
+            return None;
+        }
         return Some(vec![ctx.rule(
             surface,
             "Never use parenthetical asides in prose",
@@ -220,6 +315,9 @@ fn parse_structured_rule_line(
     }
 
     if low.starts_with("forbid-pronouns ") {
+        if surface == RuleSurface::ToolOrder {
+            return None;
+        }
         let pronouns: Vec<String> = core
             .get(16..)
             .unwrap_or("")
@@ -341,6 +439,9 @@ fn parse_structured_rule_line(
         ("forbid ", true, false, true),
     ] {
         if low.starts_with(kw) {
+            if surface == RuleSurface::ToolOrder {
+                return None;
+            }
             let needle = unquote_rest(core.get(kw.len()..).unwrap_or("").trim()).to_string();
             if !needle.is_empty() {
                 return Some(vec![ctx.rule(
@@ -360,12 +461,15 @@ fn parse_structured_rule_line(
     None
 }
 
-fn parse_structured_numeric(
+pub(super) fn parse_structured_numeric(
     ctx: RuleCtx<'_>,
     rest: &str,
     is_floor: bool,
     surface: RuleSurface,
 ) -> Option<CompiledRule> {
+    if surface == RuleSurface::ToolOrder {
+        return None;
+    }
     let toks: Vec<&str> = rest.split_whitespace().collect();
     let first_tok = *toks.first()?;
     let val = parse_amount_token(first_tok)?;
@@ -381,6 +485,9 @@ fn parse_structured_numeric(
             && let Some(nxt) = toks.get(i + 1)
         {
             unit = nxt.to_ascii_lowercase();
+            if !matches!(unit.as_str(), "usd" | "usd/yr" | "usd/mo") {
+                return None;
+            }
             i += 2;
         } else if t == "subject"
             && let Some(nxt) = toks.get(i + 1)
@@ -394,6 +501,9 @@ fn parse_structured_numeric(
         } else {
             i += 1;
         }
+    }
+    if !matches!(unit.as_str(), "usd" | "usd/yr" | "usd/mo") {
+        return None;
     }
     let (pred, cmp_word) = if is_floor {
         (
@@ -425,113 +535,59 @@ fn unquote_rest(s: &str) -> &str {
         .unwrap_or(t)
 }
 
-fn parse_owner_backtick_prose_rule(
-    ctx: RuleCtx<'_>,
-    raw_line: &str,
-    default_surface: RuleSurface,
-) -> Option<CompiledRule> {
-    let trimmed = raw_line
-        .trim()
-        .trim_start_matches(['-', '*', ' ', '\t'])
-        .trim();
-    if trimmed.len() < 12 {
-        return None;
-    }
-    let prefix = trimmed.get(..10)?;
-    if !prefix.eq_ignore_ascii_case("never use ") {
-        return None;
-    }
-    let after_prefix = trimmed.get(10..)?.trim_start();
-    let after_open = after_prefix.strip_prefix('`')?;
-    let close_idx = after_open.find('`')?;
-    let needle = after_open.get(..close_idx)?.trim();
-    if needle.chars().count() < 2 {
-        return None;
-    }
-    let rest = after_open.get(close_idx + 1..)?.trim().to_ascii_lowercase();
-    if !matches!(rest.as_str(), "" | "." | "in prose" | "in prose.") {
-        return None;
-    }
-    Some(ctx.rule(
-        default_surface,
-        format!("Never use `{needle}`"),
-        CompiledPredicate::ForbidLiteral {
-            needle: needle.to_string(),
-            case_sensitive: false,
-            word_boundary: true,
-            code_exempt: true,
-        },
-    ))
-}
-
-fn parse_amount_token(tok: &str) -> Option<f64> {
-    let trimmed = tok.trim().trim_start_matches('$');
-    let without_period = trimmed
-        .split('/')
-        .next()
-        .unwrap_or(trimmed)
-        .trim_end_matches('+');
-    let (num_part, mult) = if let Some(s) = without_period.strip_suffix(['k', 'K']) {
-        (s, 1_000.0)
-    } else if let Some(s) = without_period.strip_suffix(['m', 'M']) {
-        (s, 1_000_000.0)
+fn canonical_forbid_tool_key(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase().replace('-', "_");
+    let leaf = if let Some(rest) = low.strip_prefix("mcp__") {
+        rest.split_once("__").map_or(rest, |(_, l)| l)
+    } else if let Some(rest) = low.strip_prefix("vestige:") {
+        rest
+    } else if let Some(rest) = low.strip_prefix("vestige.") {
+        rest
     } else {
-        (without_period, 1.0)
+        low.as_str()
     };
-    num_part
-        .chars()
-        .filter(|&c| c != ',')
-        .collect::<String>()
-        .parse::<f64>()
-        .ok()
-        .map(|v| v * mult)
+    leaf.to_string()
 }
 
-fn push_unique_lower(vec: &mut Vec<String>, item: &str) {
-    let clean = item.trim().to_ascii_lowercase();
-    if !clean.is_empty() && !vec.contains(&clean) {
-        vec.push(clean);
-    }
-}
-
-fn parse_structured_tool_targets(rhs: &str) -> (Vec<String>, Vec<String>) {
-    let (mut gated_tools, mut gated_shell_verbs) = (Vec::new(), Vec::new());
-    for raw in rhs.replace(" and ", ",").split([',', ';']) {
-        let part = raw.trim().trim_matches(['"', '\'', '`']);
-        if part.is_empty() {
-            continue;
+pub(super) fn rule_violates_lockout(
+    rule: &CompiledRule,
+    has_owner_tag: bool,
+) -> Result<(), String> {
+    let CompiledPredicate::ForbidToolUse { tool_names, .. } = &rule.predicate else {
+        return Ok(());
+    };
+    for raw_tool in tool_names {
+        let key = canonical_forbid_tool_key(raw_tool);
+        if matches!(key.as_str(), "remember" | "recall" | "causal_walk") {
+            return Err(format!(
+                "FORBIDDEN_RULE_LOCKOUT: no rule may forbid core Vestige tool `{raw_tool}` (`remember`, `recall`, `causal_walk` must remain callable)."
+            ));
         }
-        if let Some(verb) = part.to_ascii_lowercase().strip_prefix("shell:") {
-            push_unique_lower(
-                &mut gated_shell_verbs,
-                verb.trim().trim_matches(['"', '\'', '`']),
-            );
-            continue;
-        }
-        for tok in part.split_whitespace() {
-            let t = tok
-                .trim_matches(['"', '\'', '`'])
-                .to_ascii_lowercase()
-                .replace('-', "_");
-            match t.as_str() {
-                "explore" | "exploration" | "search" => {
-                    for g in ["grep", "glob"] {
-                        push_unique_lower(&mut gated_tools, g);
-                    }
-                    for v in ["rg", "grep", "select-string", "findstr", "fd", "find"] {
-                        push_unique_lower(&mut gated_shell_verbs, v);
-                    }
-                }
-                "grep" | "grep_search" | "ripgrep" | "rg" => {
-                    push_unique_lower(&mut gated_tools, "grep");
-                    for v in ["rg", "grep", "select-string", "findstr"] {
-                        push_unique_lower(&mut gated_shell_verbs, v);
-                    }
-                }
-                "deploy" | "publish" => push_unique_lower(&mut gated_shell_verbs, &t),
-                _ => push_unique_lower(&mut gated_tools, &t),
-            }
+        if !has_owner_tag
+            && matches!(
+                key.as_str(),
+                "bash"
+                    | "powershell"
+                    | "pwsh"
+                    | "edit"
+                    | "write"
+                    | "read"
+                    | "grep"
+                    | "glob"
+                    | "agent"
+                    | "task"
+                    | "shell_command"
+                    | "execute_bash"
+                    | "run_commands"
+                    | "write_file"
+                    | "edit_file"
+                    | "read_file"
+            )
+        {
+            return Err(format!(
+                "OWNER_APPROVAL_REQUIRED: only owner-tagged rules may forbid core tool `{raw_tool}`."
+            ));
         }
     }
-    (gated_tools, gated_shell_verbs)
+    Ok(())
 }

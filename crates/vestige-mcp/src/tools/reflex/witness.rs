@@ -143,9 +143,18 @@ fn witness_item(inp: &Input, r: &WitnessRecord, envelope: &str) -> Value {
         "a tree that changed during the run, so it binds to no tree"
     };
     let short_sess = trim_chars(&r.session, 8);
+    let is_bound = r.bound_to(&r.tree);
+    let is_green = strata::proof::claims::status_of(r) == strata::proof::claims::Status::Green;
+    let mut tags = vec![session_tag(&r.session)];
+    if is_bound && is_green {
+        tags.push("reflex-witness".to_string());
+    }
+    if is_bound {
+        tags.push(format!("tree-{}", r.tree));
+    }
     json!({
         "node_type": "event",
-        "tags": ["reflex-witness", format!("tree-{}", r.tree), session_tag(&r.session)],
+        "tags": tags,
         "source": format!("reflex {VERSION}, {} {}", inp.event, inp.call),
         "content": format!(
             "TEST WITNESS, recorded by Reflex. When: {}. `{}` finished {}, exit code {}, at tree {} ({bound}). \
@@ -235,13 +244,71 @@ pub(super) async fn on_event(
     };
     let failed = event == "PostToolUseFailure";
     let (exit, error) = if failed {
-        (exit_code_in(&inp.error_raw), Some(inp.error_raw.as_str()))
+        let code = inp
+            .exit_code
+            .or_else(|| {
+                inp.tool_response
+                    .get("exit_code")
+                    .or_else(|| inp.tool_response.get("exitCode"))
+                    .and_then(Value::as_i64)
+            })
+            .or_else(|| exit_code_in(&inp.error_raw));
+        (code, Some(inp.error_raw.as_str()))
     } else {
+        let has_error_flag = inp.tool_response.get("isError") == Some(&Value::Bool(true))
+            || inp.tool_response.get("is_error") == Some(&Value::Bool(true))
+            || !inp.error.trim().is_empty()
+            || !inp.error_raw.trim().is_empty();
+        if has_error_flag {
+            return out;
+        }
+        if super::spiral::hides_failed_tests(&command, &format!("{}\n{}", inp.stdout, inp.stderr)) {
+            return out;
+        }
+        let explicit_exit = inp.exit_code.or_else(|| {
+            inp.tool_response
+                .get("exit_code")
+                .or_else(|| inp.tool_response.get("exitCode"))
+                .and_then(Value::as_i64)
+        });
+        let host_low = inp.host.trim().to_ascii_lowercase();
+        let implicit_ok_host = matches!(
+            host_low.as_str(),
+            "claude" | "claude-code" | "claude_code" | "antigravity" | "gemini" | "gemini-cli"
+        );
+        if inp.tool_response.is_null() || (explicit_exit.is_none() && implicit_ok_host) {
+            if pending.is_none()
+                || exit_code_in(&inp.stdout).is_some_and(|c| c != 0)
+                || exit_code_in(&inp.stderr).is_some_and(|c| c != 0)
+            {
+                return out;
+            }
+            let stdout_trimmed = inp.stdout.trim();
+            let has_failure_marker = stdout_trimmed.contains("FAILED")
+                || stdout_trimmed.contains("failures:")
+                || inp.stderr.contains("FAILED")
+                || inp.stderr.contains("error:");
+            let verified_pass_output =
+                count_tests(&cfg, &command, &root, pending.as_ref(), &inp.stdout)
+                    .is_some_and(|t| !t.ran_none())
+                    || stdout_trimmed.contains("test result: ok.");
+            if stdout_trimmed.is_empty() || has_failure_marker || !verified_pass_output {
+                return out;
+            }
+        } else if explicit_exit != Some(0) {
+            return out;
+        }
         (Some(0), None)
     };
     let (output_sha256, output_bytes) = output_digest(&inp.stdout, &inp.stderr, error);
     let printed = if failed {
-        inp.error_raw.split_once('\n').map_or("", |(_, rest)| rest)
+        if let Some((_, rest)) = inp.error_raw.split_once('\n') {
+            rest
+        } else if !inp.stdout.trim().is_empty() {
+            inp.stdout.as_str()
+        } else {
+            inp.stderr.as_str()
+        }
     } else {
         inp.stdout.as_str()
     };

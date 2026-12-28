@@ -260,3 +260,51 @@ fn trailing_kernel_event_past_head_checkpoint_fails_naming_seq() {
     // Sanity for the writer round-trip used above.
     let _ = write_store; // writer is exercised by materialize()
 }
+
+#[test]
+fn empty_kernel_log_requires_empty_root_genesis_at_seq_zero() {
+    let built = build_store(1, &[]);
+    let dir = materialize(&built);
+    let report = verify_store(&dir);
+    assert!(report.ok(), "empty-log genesis must verify: {report:?}");
+    assert!(report.state_root_matches);
+
+    let mut bad_files = built.files;
+    bad_files.checkpoints[0].log_seq = 1;
+    bad_files.kernel_head = strata::kernel::checkpoint::checkpoint_hash(&bad_files.checkpoints[0]);
+    let bad_dir = tempfile::tempdir().expect("tempdir");
+    write_store(bad_dir.path(), &bad_files).expect("write_store");
+
+    let bad_report = verify_store(bad_dir.path());
+    assert!(
+        !bad_report.state_root_matches,
+        "empty log with log_seq != 0 must fail: {bad_report:?}"
+    );
+    assert!(bad_report.failures.iter().any(|f| matches!(
+        f,
+        VerifyFailure::CheckpointChain { index: 0, log_seq: 1, what }
+            if *what == "empty log but genesis checkpoint is not the empty-state root"
+    )));
+}
+
+#[test]
+fn kernel_event_seq_mismatch_with_frame_seq_is_rejected() {
+    let mut built = build_store(1, &[(1, 3)]);
+    let record = &mut built.files.kernel_records[0];
+    let frame_seq = record.seq;
+    let mut event: strata::kernel::event::ReviewEvent =
+        borsh::from_slice(&record.payload).expect("ReviewEvent decodes");
+    event.event_seq = frame_seq + 100;
+    record.payload = borsh::to_vec(&event).expect("borsh infallible");
+    record.event_hash = *blake3::hash(&record.payload).as_bytes();
+
+    let dir = materialize(&built);
+    let report = verify_store(&dir);
+    assert!(!report.ok(), "mismatched event_seq must fail: {report:?}");
+    assert!(!report.state_root_matches);
+    assert!(report.failures.iter().any(|f| matches!(
+        f,
+        VerifyFailure::Malformed { file: "kernel.log", seq: Some(s), what }
+            if *s == frame_seq && what.contains("!= frame seq")
+    )));
+}

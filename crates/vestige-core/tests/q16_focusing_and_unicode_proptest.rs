@@ -351,7 +351,7 @@ fn focusing_blocks_zero_width_rejected_handle_reuse_double_carry_forward_and_exp
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 128, failure_persistence: None, .. ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(128), failure_persistence: None, .. ProptestConfig::default() })]
 
     #[test]
     fn q16_sqrt_log2_ochiai_pit_and_conductance_invariants(

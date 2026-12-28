@@ -4,7 +4,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use vestige_core::Storage;
@@ -17,6 +17,31 @@ use vestige_core::retrieval::{standing_policy_id, utterance_is_standing_policy};
 
 use crate::cognitive::CognitiveEngine;
 use crate::tools;
+
+#[path = "remember_unified/causal.rs"]
+mod causal;
+#[path = "remember_unified/completeness.rs"]
+mod completeness;
+#[path = "remember_unified/lineage_policy.rs"]
+mod lineage_policy;
+#[path = "remember_unified/normalize.rs"]
+mod normalize;
+use causal::{
+    CausalCompletenessCtx, effective_node_type, enforce_causal_completeness, explicit_repo_dir,
+    has_explicit_causal_link, is_git_worktree, is_machine_receipt, requires_causal_completeness,
+    split_path_candidates,
+};
+pub use completeness::*;
+use lineage_policy::{
+    extract_inline_file_spans, fence_base_dir, fence_projection_target, register_standing_policies,
+    resolve_head_commit_lineage,
+};
+use normalize::{
+    collect_context_only_lines, content_contains_rule_directive, embed_item_rationale,
+    enforce_supersession_and_closure_authority, extract_string_tags,
+    normalize_and_validate_node_types, normalize_file_anchor, normalize_raw_links_and_collect,
+    validate_remember_rule_syntax,
+};
 
 const ALLOWED_NODE_TYPES: &[&str] = &[
     "fact",
@@ -47,7 +72,7 @@ pub fn schema() -> Value {
         "type": "object",
         "properties": {
             "action": {"type":"string", "enum":["save"], "default":"save"},
-            "content": { "type": "string", "description": "Text of the memory or research finding to save." },
+            "content": { "type": "string", "description": "Text of the memory or research finding to save. Only the owner makes rules: a RULE: line you save is a proposal and is not enforced until the owner approves it. Put rejected values in backticks inside decision_why.rejected_alternatives so Vestige enforces them." },
             "source": { "type": "string", "description": "Origin witness: URL, doc/tool source, or directive handle." },
             "source_url": { "type": "string", "description": "Canonical URL or URI of the external research source." },
             "evidence": { "type": "string", "description": "Mandatory for research saves without decision_why: concrete observation, measurement, or quote." },
@@ -74,7 +99,7 @@ pub fn schema() -> Value {
                 },
                 "description": "Batch save of up to 20 memories (each validated individually)."
             },
-            "node_type": { "type": "string", "enum": ["fact", "pattern", "decision", "note", "preference"], "default": "note", "description": "Kind of knowledge record." },
+            "node_type": { "type": "string", "default": "note", "description": "Kind of knowledge record (e.g. fact, pattern, decision, note, preference, rule, lesson, correction, event, intention)." },
             "tags": { "type": "array", "items": { "type": "string" }, "description": "Exact tag handles for retrieval (e.g. ['pinned', 'auth'])." },
             "repo_path": { "type": "string", "description": "Git repository path to anchor codebase memory." },
             "files": { "type": "array", "items": { "type": "string" }, "description": "Source file anchors (e.g. ['src/auth.rs#verify_token'])." },
@@ -96,7 +121,9 @@ pub fn schema() -> Value {
             .and_then(Value::as_object_mut)
     {
         for (name, value) in properties {
-            target_props.insert(name.clone(), value.clone());
+            if !matches!(name.as_str(), "content" | "node_type") {
+                target_props.insert(name.clone(), value.clone());
+            }
         }
     }
     schema
@@ -146,6 +173,55 @@ where
             }
         }
     }
+}
+
+/// Tags every rule in an agent's save as a proposal: `RULE:` lines, `forbid:` tags and `rule`
+/// records, at the top level and in batch items. The owner approves one with
+/// `vestige approve-rule <id>`. Returns whether it tagged anything.
+fn mark_agent_rules_as_proposals(payload: &mut Map<String, Value>) -> bool {
+    fn text<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+        obj.get(key).and_then(Value::as_str)
+    }
+    fn node_type(obj: &Map<String, Value>) -> Option<&str> {
+        text(obj, "node_type").or_else(|| text(obj, "nodeType"))
+    }
+    fn proposes_rule(content: &str, node_type: &str, tags: &[String]) -> bool {
+        node_type.trim().eq_ignore_ascii_case("rule")
+            || content_contains_rule_directive(content)
+            || !vestige_hook::rules::compile_memory_to_rules(
+                "proposal", content, node_type, tags, "user", 0,
+            )
+            .is_empty()
+    }
+    let top_tags = extract_string_tags(Some(&Value::Object(payload.clone())));
+    let top_type = node_type(payload).unwrap_or("note").to_string();
+    let mut tagged = false;
+    if proposes_rule(text(payload, "content").unwrap_or(""), &top_type, &top_tags) {
+        ensure_json_tags(payload, [vestige_hook::rules::PROPOSAL_TAG]);
+        tagged = true;
+    }
+    for item in payload
+        .get_mut("items")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let mut tags = top_tags.clone();
+        for tag in extract_string_tags(Some(item)) {
+            push_unique(&mut tags, tag);
+        }
+        if let Some(obj) = item.as_object_mut()
+            && proposes_rule(
+                text(obj, "content").unwrap_or(""),
+                node_type(obj).unwrap_or(&top_type),
+                &tags,
+            )
+        {
+            ensure_json_tags(obj, [vestige_hook::rules::PROPOSAL_TAG]);
+            tagged = true;
+        }
+    }
+    tagged
 }
 
 fn ensure_json_link(
@@ -282,6 +358,26 @@ pub async fn execute_with_authority(
         }
     }
 
+    let is_preflight = raw_args
+        .get("previewTagSuggestions")
+        .or_else(|| raw_args.get("preview_tag_suggestions"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || raw_args
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("previewTagSuggestions")
+                        .or_else(|| item.get("preview_tag_suggestions"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                })
+            });
+    if is_preflight && raw_args.get("items").is_some() {
+        return Err("previewTagSuggestions is not supported with batch items".to_string());
+    }
+
     scan_value_for_concealed_unicode(&raw_args, "")?;
     normalize_and_validate_node_types(&mut raw_args)?;
 
@@ -291,6 +387,7 @@ pub async fn execute_with_authority(
 
     let mut supersedes_requires_decision_why = false;
     let mut supersedes_has_code_anchors = false;
+    let mut supersede_target_nodes = Vec::with_capacity(supersedes_ids.len());
     for old_id in &supersedes_ids {
         let old_node = storage
             .get_node(old_id)
@@ -312,6 +409,7 @@ pub async fn execute_with_authority(
             supersedes_has_code_anchors = true;
             supersedes_requires_decision_why = true;
         }
+        supersede_target_nodes.push(old_node);
     }
 
     if !is_control_plane
@@ -329,24 +427,52 @@ pub async fn execute_with_authority(
         parsed.repo_path.is_some() || parsed.files.as_ref().is_some_and(|f| !f.is_empty());
     let machine_receipt = is_machine_receipt(&raw_args, &parsed, is_control_plane);
 
-    // Reject reserved system/authority tags on public MCP remember writes so an
-    // untrusted agent cannot self-mint waivers, human-git authority, or operator receipts.
-    // `commit-receipt` / `commit-receipt-auto` are permitted ONLY on top-level `event`
-    // writes that passed `is_machine_receipt` (`git rev-parse --verify <sha>^{commit}`)
-    // so `vestige hook post-commit` works over daemon-attach IPC while `vestige-mcp` runs.
+    if !machine_receipt {
+        validate_remember_rule_syntax(&raw_args)?;
+    }
+
     // Reject reserved system/authority tags, attributes, and entities on public MCP
     // remember writes so an untrusted agent cannot self-mint waivers, human-git authority,
-    // or operator receipts (`smart_ingest::personal_metadata` folds attributes/entities -> tags).
-    crate::provenance::reject_reserved_provenance_claims_for_surface(
+    // pinned/owner rules, or operator receipts (`smart_ingest::personal_metadata` folds
+    // attributes/entities -> tags). `commit-receipt` / `commit-receipt-auto` are permitted
+    // ONLY on top-level `event` writes that passed `is_machine_receipt`.
+    crate::provenance::reject_reserved_provenance_claims_ext(
         &raw_args,
         machine_receipt,
         is_control_plane,
+        is_preflight,
     )?;
     let mut extra_tags = Vec::new();
     let mut extracted_file_anchors = Vec::new();
     let mut extracted_symbol_anchors: Vec<String> = Vec::new();
     let mut anchor_drafts: Vec<AnchorDraft> = Vec::new();
     let repo_dir_opt = fence_base_dir(&raw_args, &parsed);
+
+    if let Some(repo_dir) = repo_dir_opt
+        && Path::new(repo_dir).is_dir()
+        && is_git_worktree(repo_dir)
+    {
+        let mut cur = std::fs::canonicalize(repo_dir).unwrap_or_else(|_| PathBuf::from(repo_dir));
+        let mut git_root = cur.clone();
+        for _ in 0..32 {
+            if cur.join(".git").exists() {
+                git_root = cur;
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent.to_path_buf();
+        }
+        let mut norm_root = git_root.to_string_lossy().replace('\\', "/");
+        if let Some(rest) = norm_root.strip_prefix("//?/") {
+            norm_root = rest.to_string();
+        }
+        let clean_root = norm_root.trim_end_matches('/');
+        if !clean_root.is_empty() {
+            push_unique(&mut extra_tags, format!("git-root:{clean_root}"));
+        }
+    }
 
     if is_codebase && let Some(files) = &parsed.files {
         for f in files {
@@ -430,6 +556,10 @@ pub async fn execute_with_authority(
 
     let mut ingest_payload = raw_args.clone();
     if let Some(obj) = ingest_payload.as_object_mut() {
+        if is_preflight {
+            obj.remove("preview_tag_suggestions");
+            obj.insert("previewTagSuggestions".into(), json!(true));
+        }
         if parsed.allow_secrets {
             obj.insert("allowSecrets".into(), json!(true));
         }
@@ -523,11 +653,6 @@ pub async fn execute_with_authority(
     // OR bare un-explained research saves BEFORE writing to Strata.
     // Dry-run tag-suggestion preflight (`previewTagSuggestions: true`) writes zero bytes
     // and short-circuits before pre-commit clock advancement and post-ingest side effects.
-    let is_preflight = raw_args
-        .get("previewTagSuggestions")
-        .or_else(|| raw_args.get("preview_tag_suggestions"))
-        .and_then(Value::as_bool)
-        == Some(true);
     let needs_code_gate = if is_control_plane {
         parsed.repo_path.is_some()
             || raw_args.get("repoPath").is_some()
@@ -622,13 +747,47 @@ pub async fn execute_with_authority(
         || parsed
             .tags
             .as_ref()
-            .is_some_and(|ts| ts.iter().any(|t| t.eq_ignore_ascii_case("unverified")));
+            .is_some_and(|ts| ts.iter().any(|t| t.eq_ignore_ascii_case("unverified")))
+        || raw_args
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.to_ascii_uppercase().contains("UNVERIFIED:"))
+                        || item
+                            .get("tags")
+                            .and_then(Value::as_array)
+                            .is_some_and(|ts| {
+                                ts.iter()
+                                    .filter_map(Value::as_str)
+                                    .any(|t| t.eq_ignore_ascii_case("unverified"))
+                            })
+                })
+            });
     let is_subagent_quarantined = !effective_subagent.is_empty() || content_marks_unverified;
+    if !is_preflight {
+        enforce_supersession_and_closure_authority(
+            storage.as_ref(),
+            &raw_args,
+            &parsed,
+            &supersede_target_nodes,
+            &closes_ids,
+            validated_decision_why.is_some(),
+            is_subagent_quarantined,
+            is_control_plane,
+        )?;
+    }
     if !effective_subagent.is_empty()
         && let Some(obj) = ingest_payload.as_object_mut()
     {
         ensure_json_tags(obj, ["quarantined"]);
     }
+    let has_rule_proposal = !is_control_plane
+        && ingest_payload
+            .as_object_mut()
+            .is_some_and(mark_agent_rules_as_proposals);
 
     let explicit_files_for_intake = parsed.files.clone().unwrap_or_default();
     let mut explicit_files = explicit_files_for_intake.clone();
@@ -775,18 +934,35 @@ pub async fn execute_with_authority(
             {
                 crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), close_id);
                 explicitly_closed_ids.push(close_id.clone());
-            } else if storage.get_node(close_id).ok().flatten().is_some() {
-                crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), close_id);
-                explicitly_closed_ids.push(close_id.clone());
+            } else if close_id != primary_new_id
+                && matches!(storage.get_node(close_id), Ok(Some(_)))
+            {
+                let closed_ok = match crate::strata_memory::supersede_with_successor(
+                    storage.as_ref(),
+                    close_id,
+                    primary_new_id,
+                ) {
+                    Ok(true) => true,
+                    Ok(false) => storage.suppress_memory(close_id).is_ok(),
+                    Err(_) => false,
+                };
+                if closed_ok {
+                    crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), close_id);
+                    explicitly_closed_ids.push(close_id.clone());
+                }
             }
         }
     }
 
     let now_ms = Utc::now().timestamp_millis();
     let mut compiled_rule_ids: Vec<String> = Vec::new();
+    let mut enforced_rule_entries: Vec<Value> = Vec::new();
+    let mut context_only_lines: Vec<String> = Vec::new();
+    let mut proposal_ids: Vec<String> = Vec::new();
     let mut intake_reports = Vec::new();
     let mut all_conflict_holds: Vec<String> = Vec::new();
     let mut auto_superseded_links = Vec::new();
+    let mut bootstrapped_rules = false;
     for nid in &new_node_ids {
         if !effective_subagent.is_empty() {
             let staged_entry = if content_marks_unverified {
@@ -824,10 +1000,12 @@ pub async fn execute_with_authority(
                 };
                 let _ = storage.save_intention(&intent_rec);
             }
-            if !machine_receipt
-                && !is_subagent_quarantined
-                && prov_admitted
-                && let Ok(compiled) = vestige_hook::rules::upsert_memory_rules(
+            if !machine_receipt && !is_subagent_quarantined && prov_admitted {
+                if !bootstrapped_rules {
+                    crate::tools::reflex::ensure_compiled_rules_bootstrapped(storage.as_ref());
+                    bootstrapped_rules = true;
+                }
+                let compiled = vestige_hook::rules::upsert_memory_rules(
                     storage.data_dir(),
                     &node.id,
                     &node.content,
@@ -835,10 +1013,28 @@ pub async fn execute_with_authority(
                     &node.tags,
                     scope,
                     now_ms,
-                )
-            {
+                )?;
                 for rule in compiled {
-                    push_unique(&mut compiled_rule_ids, rule.rule_id);
+                    push_unique(&mut compiled_rule_ids, rule.rule_id.clone());
+                    enforced_rule_entries.push(json!({
+                        "rule_id": rule.rule_id,
+                        "source_memory_id": rule.source_memory_id,
+                        "summary": rule.summary,
+                        "where": format!("{:?}", rule.surface),
+                    }));
+                }
+                if vestige_hook::rules::is_unapproved_proposal(&node.tags) {
+                    push_unique(&mut proposal_ids, node.id.clone());
+                } else {
+                    collect_context_only_lines(
+                        &node.id,
+                        &node.content,
+                        &node.node_type,
+                        &node.tags,
+                        scope,
+                        now_ms,
+                        &mut context_only_lines,
+                    );
                 }
             }
             let report = crate::cognitive_kernel::compile_ingest_write(
@@ -865,6 +1061,12 @@ pub async fn execute_with_authority(
             }
             intake_reports.push(json!({ "nodeId": nid, "report": report }));
         }
+    }
+    if !new_node_ids.is_empty()
+        || !explicitly_superseded_ids.is_empty()
+        || !explicitly_closed_ids.is_empty()
+    {
+        crate::tools::reflex::sync_offline_lessons_snapshot(storage.as_ref());
     }
 
     let mut backfill_skipped = 0;
@@ -1008,6 +1210,69 @@ pub async fn execute_with_authority(
         if !compiled_rule_ids.is_empty() {
             obj.insert("compiled_rule_ids".to_string(), json!(compiled_rule_ids));
         }
+        let enforced_lessons: Vec<Value> =
+            validated_decision_why.as_ref().map_or_else(Vec::new, |dw| {
+                dw.rejected_tokens()
+                    .into_iter()
+                    .map(|(token, reason)| {
+                        json!({
+                            "token": token,
+                            "why_rejected": reason,
+                            "where": "PreToolUse/PostToolUse/Stop (OP-REJECTED-ALT)",
+                        })
+                    })
+                    .collect()
+            });
+        if let Some(ref dw) = validated_decision_why {
+            let enforced_toks: Vec<(String, String)> = dw.rejected_tokens();
+            for alt in &dw.rejected_alternatives {
+                let has_enforced = enforced_toks
+                    .iter()
+                    .any(|(_, why)| why == &alt.why_rejected)
+                    && alt.alternative.chars().any(|c| {
+                        c == '`' || c == '_' || c == '=' || c == '/' || c == ':' || c == '-'
+                    });
+                if enforced_toks.is_empty() || !has_enforced {
+                    push_unique(
+                        &mut context_only_lines,
+                        format!("{} (no enforceable code token)", alt.alternative),
+                    );
+                }
+            }
+        }
+        if !enforced_rule_entries.is_empty() || !enforced_lessons.is_empty() {
+            obj.insert("enforcement".to_string(), json!("enforced"));
+            if !enforced_rule_entries.is_empty() {
+                obj.insert("enforced_rules".to_string(), json!(enforced_rule_entries));
+            }
+            if !enforced_lessons.is_empty() {
+                obj.insert("enforced_lessons".to_string(), json!(enforced_lessons));
+            }
+            if !context_only_lines.is_empty() {
+                obj.insert("context_only".to_string(), json!(context_only_lines));
+            }
+        } else {
+            obj.insert("enforcement".to_string(), json!("record_only"));
+            obj.insert(
+                "enforcement_label".to_string(),
+                json!("stored in Strata for recall only; not enforced as a rule"),
+            );
+            if !context_only_lines.is_empty() {
+                obj.insert("context_only".to_string(), json!(context_only_lines));
+            }
+        }
+        if has_rule_proposal && !proposal_ids.is_empty() {
+            obj.insert(
+                "rule_proposals".to_string(),
+                json!({
+                    "status": "saved, not enforced: only the owner can approve a rule",
+                    "owner_runs": proposal_ids
+                        .iter()
+                        .map(|id| format!("vestige approve-rule {id}"))
+                        .collect::<Vec<_>>(),
+                }),
+            );
+        }
         if !standing_policies.is_empty() {
             obj.insert("standing_policies".to_string(), json!(standing_policies));
         }
@@ -1035,966 +1300,4 @@ pub async fn execute_with_authority(
         }
     }
     Ok(response)
-}
-
-fn embed_item_rationale(item: &mut Value, batch_fallback_src: &str) {
-    let item_content = item
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if let Ok(dw) = DecisionWhy::validate_required(item, &item_content)
-        && let Some(item_obj) = item.as_object_mut()
-    {
-        item_obj.insert(
-            "content".to_string(),
-            Value::String(dw.embed_into_content(&item_content)),
-        );
-        ensure_json_tags(item_obj, dw.index_tags());
-    } else if let Some((mut src_txt, ev_txt, imp_txt)) =
-        extract_research_why_fields(item, &item_content)
-        && let Some(item_obj) = item.as_object_mut()
-    {
-        if src_txt.is_empty() && !batch_fallback_src.is_empty() {
-            src_txt = batch_fallback_src.to_string();
-        }
-        if src_txt.is_empty() || ev_txt.is_empty() || imp_txt.is_empty() {
-            return;
-        }
-        if item_obj
-            .get("source")
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.trim().is_empty())
-        {
-            item_obj.insert("source".to_string(), Value::String(src_txt.clone()));
-        }
-        item_obj.insert(
-            "content".to_string(),
-            Value::String(embed_research_why(
-                &item_content,
-                &src_txt,
-                &ev_txt,
-                &imp_txt,
-            )),
-        );
-        ensure_json_tags(item_obj, [HAS_RESEARCH_WHY_TAG]);
-    }
-}
-
-fn normalize_file_anchor(raw: &str) -> String {
-    let trimmed = raw.trim().replace('\\', "/");
-    let without_dot = trimmed.strip_prefix("./").unwrap_or(&trimmed);
-    let before_sym = without_dot.split("::").next().unwrap_or(without_dot);
-    AnchorDraft::parse(before_sym).file_path.trim().to_string()
-}
-
-fn normalize_obj_node_type(obj: &mut Map<String, Value>, prefix: &str) -> Result<(), String> {
-    let nt = obj
-        .get("node_type")
-        .or_else(|| obj.get("nodeType"))
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
-    if let Some(nt) = nt {
-        if !ALLOWED_NODE_TYPES.contains(&nt.as_str()) {
-            return Err(format!(
-                "INVALID_NODE_TYPE: {prefix}unsupported node_type '{nt}'; allowed: {ALLOWED_NODE_TYPES:?}"
-            ));
-        }
-        obj.remove("nodeType");
-        obj.insert("node_type".to_string(), Value::String(nt));
-    }
-    Ok(())
-}
-
-fn normalize_and_validate_node_types(raw: &mut Value) -> Result<(), String> {
-    if let Some(obj) = raw.as_object_mut() {
-        normalize_obj_node_type(obj, "")?;
-        if let Some(items) = obj.get_mut("items").and_then(Value::as_array_mut) {
-            for (idx, item) in items.iter_mut().enumerate() {
-                if let Some(iobj) = item.as_object_mut() {
-                    normalize_obj_node_type(iobj, &format!("[item #{idx}] "))?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn normalize_raw_links_and_collect(
-    raw: &mut Value,
-    supersedes_ids: &mut Vec<String>,
-    closes_ids: &mut Vec<String>,
-) {
-    let Some(links_arr) = raw
-        .as_object_mut()
-        .and_then(|obj| obj.get_mut("links"))
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    for elem in links_arr {
-        if let Some(s) = elem.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            *elem = json!({ "kind": "derived_from", "to": s });
-        } else if let Some(kind) = elem.get("kind").and_then(Value::as_str)
-            && let Some(to) = elem.get("to").and_then(Value::as_str).map(str::trim)
-            && !to.is_empty()
-        {
-            if kind == "supersedes" {
-                push_unique(supersedes_ids, to.to_string());
-            } else if kind == "closes" {
-                push_unique(closes_ids, to.to_string());
-            }
-        }
-    }
-}
-
-fn has_item_force_flag(v: &Value) -> bool {
-    v.get("forceCreate").and_then(Value::as_bool) == Some(true)
-        || v.get("force_create").and_then(Value::as_bool) == Some(true)
-}
-
-fn has_force_create_flag(raw: &Value) -> bool {
-    has_item_force_flag(raw)
-        || raw
-            .get("batchMergePolicy")
-            .or_else(|| raw.get("batch_merge_policy"))
-            .and_then(Value::as_str)
-            == Some("force_create")
-        || raw
-            .get("items")
-            .and_then(Value::as_array)
-            .is_some_and(|items| items.iter().any(has_item_force_flag))
-}
-
-fn is_substantive_tag(tag: &str) -> bool {
-    tag.trim().chars().filter(|c| c.is_alphanumeric()).count() >= 2
-}
-
-fn is_substantive_research_clause(s: &str, min_alnum_chars: usize, min_alnum_words: usize) -> bool {
-    let trimmed = s.trim();
-    trimmed.chars().filter(|c| c.is_alphanumeric()).count() >= min_alnum_chars
-        && trimmed
-            .split_whitespace()
-            .filter(|w| w.chars().any(char::is_alphanumeric))
-            .count()
-            >= min_alnum_words
-}
-
-fn extract_research_why_fields(raw: &Value, content: &str) -> Option<(String, String, String)> {
-    let mut src = first_trimmed_str(raw, &["source_url", "sourceUrl", "source"])
-        .unwrap_or("")
-        .to_string();
-    let mut ev = first_trimmed_str(raw, &["evidence"])
-        .unwrap_or("")
-        .to_string();
-    let mut imp = first_trimmed_str(raw, &["implication"])
-        .unwrap_or("")
-        .to_string();
-    if let Some((_, after)) = content.split_once(RESEARCH_WHY_HEADER) {
-        for line in after.lines() {
-            let t = line.trim();
-            if src.is_empty()
-                && let Some(v) = t.strip_prefix("Source:")
-            {
-                src = v.trim().to_string();
-            } else if ev.is_empty()
-                && let Some(v) = t.strip_prefix("Evidence:")
-            {
-                ev = v.trim().to_string();
-            } else if imp.is_empty()
-                && let Some(v) = t.strip_prefix("Implication:")
-            {
-                imp = v.trim().to_string();
-            }
-        }
-    }
-    (!ev.is_empty() || !imp.is_empty()).then_some((src, ev, imp))
-}
-
-fn embed_research_why(
-    base_content: &str,
-    source: &str,
-    evidence: &str,
-    implication: &str,
-) -> String {
-    let stripped_storage: String;
-    let prefix = match base_content.split_once(RESEARCH_WHY_HEADER) {
-        Some((before_raw, after_hdr)) => {
-            let before = before_raw.trim_end();
-            let mut trailing = Vec::new();
-            let mut past_fields = false;
-            for line in after_hdr.lines() {
-                let t = line.trim();
-                if !past_fields
-                    && (t.is_empty()
-                        || t.starts_with("Source:")
-                        || t.starts_with("Evidence:")
-                        || t.starts_with("Implication:"))
-                {
-                    continue;
-                }
-                past_fields = true;
-                trailing.push(line);
-            }
-            if trailing.is_empty() {
-                before
-            } else if before.is_empty() {
-                stripped_storage = trailing.join("\n");
-                stripped_storage.trim_end()
-            } else {
-                stripped_storage = format!("{before}\n{}", trailing.join("\n"));
-                stripped_storage.trim_end()
-            }
-        }
-        None => base_content.trim_end(),
-    };
-    let clean = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let block = format!(
-        "{RESEARCH_WHY_HEADER}\nSource: {}\nEvidence: {}\nImplication: {}",
-        clean(source),
-        clean(evidence),
-        clean(implication)
-    );
-    if prefix.is_empty() {
-        block
-    } else {
-        format!("{prefix}\n\n{block}")
-    }
-}
-
-fn enforce_non_code_completeness(
-    raw: &Value,
-    parsed: &RememberArgs,
-    supersedes_requires_decision_why: bool,
-    supersedes_has_code_anchors: bool,
-    has_supersedes_or_closes: bool,
-    is_control_plane: bool,
-) -> Result<(), String> {
-    let mut violations: Vec<String> = Vec::new();
-    let top_nt = effective_node_type(raw);
-
-    if supersedes_has_code_anchors
-        && parsed.files.as_ref().is_none_or(Vec::is_empty)
-        && !is_control_plane
-    {
-        violations.push(
-            "MISSING_FILES_FOR_SUPERSEDED_CODE_MEMORY: superseding a file-anchored code memory requires `repo_path` and `files=[...]`."
-                .to_string(),
-        );
-    }
-
-    let validate_one = |label: &str,
-                        item_val: &Value,
-                        nt: &str,
-                        fallback_tags: Option<&[String]>,
-                        fallback_source: Option<&str>,
-                        violations: &mut Vec<String>| {
-        let content = item_val
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let must_have_dw =
-            !is_control_plane && (requires_dw_node_type(nt) || supersedes_requires_decision_why);
-        if must_have_dw && let Err(missing_why) = DecisionWhy::validate_required(item_val, content)
-        {
-            for code in missing_why {
-                violations.push(format!(
-                    "{label}{code}: pass complete `decision_why` (`root_cause`, `invariant`, `rejected_alternatives`, `verification`) with multi-word non-placeholder explanations."
-                ));
-            }
-        }
-        if is_control_plane {
-            return;
-        }
-        if !is_substantive_research_clause(content, 10, 3) {
-            violations.push(format!(
-                "{label}CONTENT_TOO_SHORT: `content` must be a substantive statement (>= 10 alphanumeric chars and >= 3 words), not a stub."
-            ));
-        }
-        let has_valid_tag = item_val
-            .get("tags")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_substantive_tag))
-            || fallback_tags.is_some_and(|ts| ts.iter().any(|t| is_substantive_tag(t)));
-        if !has_valid_tag {
-            violations.push(format!(
-                "{label}MISSING_TAGS: pass non-empty `tags: [\"...\"]` (at least 2 alphanumeric chars) for deterministic handle recall."
-            ));
-        }
-        if !must_have_dw && DecisionWhy::validate_required(item_val, content).is_err() {
-            let (src_txt, ev_txt, imp_txt) =
-                extract_research_why_fields(item_val, content).unwrap_or_default();
-            let eff_src = if src_txt.is_empty() {
-                fallback_source.unwrap_or("").trim().to_string()
-            } else {
-                src_txt
-            };
-            if eff_src.chars().filter(|c| !c.is_whitespace()).count() < 3
-                && !has_supersedes_or_closes
-                && !has_explicit_causal_link(item_val)
-            {
-                violations.push(format!(
-                    "{label}MISSING_RESEARCH_SOURCE: pass `source` or `source_url` (e.g. URL, document/tool handle, or `user-directive`) recording where this finding came from."
-                ));
-            }
-            if !is_substantive_research_clause(&ev_txt, 8, 2) {
-                violations.push(format!(
-                    "{label}MISSING_RESEARCH_EVIDENCE: pass `evidence` (>= 2 words, >= 8 alphanumeric chars) stating the concrete observation, measurement, or quote (or pass full `decision_why`)."
-                ));
-            }
-            if !is_substantive_research_clause(&imp_txt, 8, 2) {
-                violations.push(format!(
-                    "{label}MISSING_RESEARCH_IMPLICATION: pass `implication` (>= 2 words, >= 8 alphanumeric chars) explaining why this finding matters and what constraint or decision it informs (or pass full `decision_why`)."
-                ));
-            }
-        }
-    };
-
-    let top_fallback_source = parsed.source_url.as_deref().or(parsed.source.as_deref());
-    if let Some(items) = raw.get("items").and_then(Value::as_array) {
-        if items.is_empty() {
-            violations.push("EMPTY_BATCH_ITEMS: `items` array must not be empty.".to_string());
-        }
-        for (idx, item) in items.iter().enumerate() {
-            let item_nt = item
-                .get("node_type")
-                .or_else(|| item.get("nodeType"))
-                .and_then(Value::as_str)
-                .unwrap_or(top_nt);
-            validate_one(
-                &format!("[item #{idx}] "),
-                item,
-                item_nt,
-                parsed.tags.as_deref(),
-                top_fallback_source,
-                &mut violations,
-            );
-        }
-    } else {
-        validate_one(
-            "",
-            raw,
-            top_nt,
-            parsed.tags.as_deref(),
-            top_fallback_source,
-            &mut violations,
-        );
-    }
-
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "RESEARCH_COMPLETENESS_REJECTED ({} missing/invalid requirements — nothing was written to Strata; every save must carry provenance and structured explanation):\n- {}",
-            violations.len(),
-            violations.join("\n- ")
-        ))
-    }
-}
-
-fn is_hex_sha_prefix(s: &str) -> bool {
-    s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn is_machine_receipt(raw: &Value, parsed: &RememberArgs, is_control_plane: bool) -> bool {
-    if !is_control_plane || raw.get("items").is_some() || effective_node_type(raw) != "event" {
-        return false;
-    }
-    let source = raw.get("source").and_then(Value::as_str).unwrap_or("");
-    let has_commit_receipt_tag = parsed.tags.as_ref().is_some_and(|tags| {
-        tags.iter().any(|t| {
-            t == crate::commit_receipt::AUTO_TAG || t == crate::commit_receipt::RECEIPT_TAG
-        })
-    });
-    if !has_commit_receipt_tag && !source.starts_with("vestige hook post-commit") {
-        return false;
-    }
-    let Some(repo_dir) = fence_base_dir(raw, parsed).filter(|d| Path::new(d).is_dir()) else {
-        return false;
-    };
-    let sha_from_source = source
-        .strip_prefix("vestige hook post-commit")
-        .map(str::trim)
-        .filter(|s| is_hex_sha_prefix(s));
-    let sha_from_tag = parsed.tags.as_ref().and_then(|tags| {
-        tags.iter()
-            .filter_map(|t| t.strip_prefix("commit:"))
-            .find(|s| is_hex_sha_prefix(s))
-    });
-    let Some(sha) = sha_from_source.or(sha_from_tag) else {
-        return false;
-    };
-    let verified_commit = ProcessCommand::new("git")
-        .args([
-            "-C",
-            repo_dir,
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{sha}^{{commit}}"),
-        ])
-        .output()
-        .is_ok_and(|out| out.status.success());
-    if !verified_commit {
-        return false;
-    }
-    let content_str = raw.get("content").and_then(Value::as_str).unwrap_or("");
-    ProcessCommand::new("git")
-        .args(["-C", repo_dir, "show", "-s", "--format=%s", sha])
-        .output()
-        .ok()
-        .and_then(|out| {
-            out.status
-                .success()
-                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        })
-        .is_some_and(|subj| !subj.is_empty() && content_str.contains(&subj))
-}
-
-fn split_path_candidates(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
-            )
-    })
-    .filter(|s| !s.is_empty())
-}
-
-fn token_is_source_file(raw: &str) -> bool {
-    let cleaned = raw.trim_matches('.');
-    if cleaned.is_empty() || cleaned.contains("://") {
-        return false;
-    }
-    let candidate = cleaned
-        .rsplit_once(':')
-        .map_or(cleaned, |(left, _)| left)
-        .split('#')
-        .next()
-        .unwrap_or(cleaned);
-    has_code_ext(&candidate.to_ascii_lowercase())
-}
-
-fn content_mentions_source_file(content: &str) -> bool {
-    split_path_candidates(content).any(token_is_source_file)
-}
-
-fn effective_node_type(raw: &Value) -> &str {
-    raw.get("node_type")
-        .or_else(|| raw.get("nodeType"))
-        .and_then(Value::as_str)
-        .unwrap_or("note")
-}
-
-fn has_engineering_tag(tag: &str) -> bool {
-    tag.starts_with("file:")
-        || tag.starts_with("commit:")
-        || tag.starts_with("pr:")
-        || tag.starts_with("issue:")
-        || tag == "git-commit"
-}
-
-fn value_has_code_signal(v: &Value, check_repo_path_key: bool) -> bool {
-    (check_repo_path_key && v.get("repo_path").is_some())
-        || v.get("repoPath").is_some()
-        || v.get("files")
-            .and_then(Value::as_array)
-            .is_some_and(|f| !f.is_empty())
-        || v.get("tags")
-            .and_then(Value::as_array)
-            .is_some_and(|ts| ts.iter().filter_map(Value::as_str).any(has_engineering_tag))
-        || v.get("node_type")
-            .or_else(|| v.get("nodeType"))
-            .and_then(Value::as_str)
-            .is_some_and(|nt| {
-                matches!(
-                    nt.trim().to_ascii_lowercase().as_str(),
-                    "decision" | "pattern"
-                )
-            })
-        || v.get("content")
-            .and_then(Value::as_str)
-            .is_some_and(content_mentions_source_file)
-}
-
-fn requires_causal_completeness(raw: &Value, parsed: &RememberArgs) -> bool {
-    parsed.repo_path.is_some()
-        || raw.get("cwd").is_some()
-        || parsed.files.as_ref().is_some_and(|f| !f.is_empty())
-        || parsed
-            .tags
-            .as_ref()
-            .is_some_and(|tags| tags.iter().any(|t| has_engineering_tag(t)))
-        || value_has_code_signal(raw, false)
-        || raw
-            .get("items")
-            .and_then(Value::as_array)
-            .is_some_and(|items| items.iter().any(|item| value_has_code_signal(item, true)))
-}
-
-fn explicit_repo_dir<'a>(raw: &'a Value, parsed: &'a RememberArgs) -> Option<&'a str> {
-    parsed
-        .repo_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .or_else(|| first_trimmed_str(raw, &["repo_path", "repoPath"]))
-}
-
-fn is_git_worktree(dir: &str) -> bool {
-    Path::new(dir).join(".git").exists()
-        || ProcessCommand::new("git")
-            .args(["-C", dir, "rev-parse", "--is-inside-work-tree"])
-            .output()
-            .is_ok_and(|out| out.status.success())
-}
-
-struct CausalCompletenessCtx<'a> {
-    raw: &'a Value,
-    parsed: &'a RememberArgs,
-    repo_dir: Option<&'a str>,
-    extracted_file_anchors: &'a [String],
-    head_lineage: Option<&'a (String, Option<String>)>,
-    auto_linked_head_receipt: Option<&'a str>,
-    has_supersedes_or_closes: bool,
-    is_control_plane: bool,
-}
-
-fn file_exists_in_repo(repo_dir: &str, rel_path: &str) -> bool {
-    if has_unsafe_rel_components(rel_path) {
-        return false;
-    }
-    if safe_existing_repo_file(Path::new(repo_dir), rel_path).is_some() {
-        return true;
-    }
-    ProcessCommand::new("git")
-        .args([
-            "-C",
-            repo_dir,
-            "cat-file",
-            "-e",
-            &format!("HEAD:{rel_path}"),
-        ])
-        .output()
-        .is_ok_and(|out| out.status.success())
-}
-
-fn has_explicit_causal_link(raw: &Value) -> bool {
-    raw.get("links")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter().any(|item| {
-                item.get("kind").and_then(Value::as_str).is_some_and(|k| {
-                    matches!(
-                        k,
-                        "derived_from" | "evidence_of" | "closes" | "supersedes" | "reopened"
-                    )
-                }) && item
-                    .get("to")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| !t.trim().is_empty())
-            })
-        })
-}
-
-fn decision_why_detail(code: &str) -> &'static str {
-    match code {
-        "MISSING_DECISION_WHY_ROOT_CAUSE" => {
-            "pass `decision_why.root_cause` (multi-word explanation, >= 8 alphanumeric chars) naming the concrete failure, bug, or constraint."
-        }
-        "MISSING_DECISION_WHY_INVARIANT" => {
-            "pass `decision_why.invariant` (multi-word explanation, >= 8 alphanumeric chars) stating the non-negotiable condition future edits must preserve."
-        }
-        "MISSING_DECISION_WHY_REJECTED_ALTERNATIVES" => {
-            "pass `decision_why.rejected_alternatives` (`[{\"alternative\": \"`bad_fn`\", \"why_rejected\": \"concrete multi-word failure reason\"}]`) with a concrete code identifier and failure reason."
-        }
-        "MISSING_DECISION_WHY_VERIFICATION" => {
-            "pass `decision_why.verification` naming the exact test, command, or receipt proving the invariant holds."
-        }
-        _ => "complete all structured Decision-Why fields.",
-    }
-}
-
-fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), String> {
-    let mut violations: Vec<String> = Vec::new();
-
-    let valid_repo = match ctx.repo_dir {
-        Some(dir) if Path::new(dir).is_dir() && is_git_worktree(dir) => Some(dir),
-        Some(dir) if Path::new(dir).is_dir() => {
-            violations.push(format!(
-                "NOT_A_GIT_REPO: repo_path `{dir}` exists on disk but is not inside a git worktree."
-            ));
-            None
-        }
-        Some(dir) => {
-            violations.push(format!(
-                "INVALID_REPO_PATH: repo_path `{dir}` does not exist on disk — pass the real absolute git worktree root."
-            ));
-            None
-        }
-        None => {
-            violations.push(
-                "MISSING_REPO_PATH: pass `repo_path` pointing to the absolute git repository root."
-                    .to_string(),
-            );
-            None
-        }
-    };
-
-    let normalized_files: Vec<String> = ctx
-        .parsed
-        .files
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|f| normalize_file_anchor(f))
-        .filter(|f| !f.is_empty())
-        .collect();
-    if normalized_files.is_empty() {
-        violations.push(
-            "MISSING_FILES: pass non-empty `files: [\"path/to/file.ext\", ...]` listing every touched/relevant repo-relative file."
-                .to_string(),
-        );
-    } else {
-        let invalid_format: Vec<&str> = normalized_files
-            .iter()
-            .filter(|f| {
-                let is_abs = has_unsafe_rel_components(f)
-                    || Path::new(f).is_absolute()
-                    || f.as_bytes().get(1).copied() == Some(b':');
-                is_abs || !(f.contains('/') || token_is_source_file(f))
-            })
-            .map(String::as_str)
-            .collect();
-        if !invalid_format.is_empty() {
-            violations.push(format!(
-                "INVALID_FILES_FORMAT: `files` must contain repo-relative paths (not absolute paths or bare words): {invalid_format:?}."
-            ));
-        }
-        if let Some(repo) = valid_repo {
-            let unverified: Vec<&str> = normalized_files
-                .iter()
-                .filter(|f| !file_exists_in_repo(repo, f))
-                .map(String::as_str)
-                .collect();
-            if !unverified.is_empty() {
-                violations.push(format!(
-                    "UNVERIFIED_FILES: files not found under repo_path `{repo}` (or HEAD): {unverified:?}."
-                ));
-            }
-        }
-    }
-
-    let is_batch = ctx.raw.get("items").and_then(Value::as_array).is_some();
-    let top_content = ctx.raw.get("content").and_then(Value::as_str).unwrap_or("");
-    let check_spans_on_disk = |spans: &[(String, u32, u32)],
-                               label: &str,
-                               violations: &mut Vec<String>| {
-        if let Some(repo) = valid_repo {
-            let root = Path::new(repo);
-            for (rel_path, _start_line, end_line) in spans {
-                if let Some(full) = safe_existing_repo_file(root, rel_path)
-                    && let Ok(text) = std::fs::read_to_string(&full)
-                {
-                    let total_lines =
-                        u32::try_from(text.lines().count().max(1)).unwrap_or(u32::MAX);
-                    if *end_line > total_lines {
-                        violations.push(format!(
-                                "{label}OUT_OF_RANGE_LINE_ANCHOR: `{rel_path}:{end_line}` exceeds file length ({total_lines} lines)."
-                            ));
-                    }
-                }
-            }
-        }
-    };
-
-    if !is_batch {
-        if ctx.extracted_file_anchors.is_empty() {
-            violations.push(
-                "MISSING_LINE_ANCHORS: include exact `path/to/file.ext:line` (or `path/to/file.ext:start-end`) code frames inside `content` so causal_walk stack_frame & git blame resolve."
-                    .to_string(),
-            );
-        } else {
-            let top_spans = extract_inline_file_spans(top_content);
-            check_spans_on_disk(&top_spans, "", &mut violations);
-            let has_non_doc_file = normalized_files
-                .iter()
-                .any(|f| !f.to_ascii_lowercase().ends_with(".md"));
-            if has_non_doc_file
-                && ctx
-                    .extracted_file_anchors
-                    .iter()
-                    .all(|a| a.to_ascii_lowercase().ends_with(".md"))
-            {
-                violations.push(
-                    "DOC_ONLY_ANCHOR_REJECTED: `files` includes source/config files, so `content` must anchor at least one non-Markdown source/config `path:line`."
-                        .to_string(),
-                );
-            }
-            if !normalized_files.is_empty() {
-                let missing_from_files: Vec<&str> = ctx
-                    .extracted_file_anchors
-                    .iter()
-                    .filter(|anchor| !normalized_files.iter().any(|f| f == *anchor))
-                    .map(String::as_str)
-                    .collect();
-                if !missing_from_files.is_empty() {
-                    violations.push(format!(
-                        "MISSING_INLINE_FILES_IN_FILES_PARAM: content cites line frames in {missing_from_files:?} that are absent from `files=[...]` — list every cited file in `files`."
-                    ));
-                }
-            }
-        }
-    }
-
-    let caller_tags = ctx
-        .parsed
-        .tags
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .filter(|t| is_substantive_tag(t))
-        .count();
-    if !is_batch && caller_tags == 0 {
-        violations.push(
-            "MISSING_TAGS: pass non-empty `tags: [\"...\"]` (>= 2 alphanumeric chars) with exact handles for deterministic recall."
-                .to_string(),
-        );
-    }
-
-    if !has_explicit_causal_link(ctx.raw)
-        && !ctx.has_supersedes_or_closes
-        && ctx.auto_linked_head_receipt.is_none()
-    {
-        let head_hint = match ctx.head_lineage {
-            Some((sha, None)) => format!(
-                " (HEAD `{}` has no Strata commit receipt yet — run `vestige init --git-hooks`)",
-                short_sha(sha)
-            ),
-            _ => String::new(),
-        };
-        violations.push(format!(
-            "MISSING_CAUSAL_LINEAGE: pass explicit `links` / `supersedes` / `closes` OR ensure HEAD has an ingested Strata commit receipt{head_hint}."
-        ));
-    }
-
-    let check_dw =
-        |label: &str, val: &Value, content: &str, nt: &str, violations: &mut Vec<String>| {
-            if (!ctx.is_control_plane || requires_dw_node_type(nt))
-                && let Err(missing_why) = DecisionWhy::validate_required_ext(val, content, true)
-            {
-                for code in missing_why {
-                    violations.push(format!("{label}{code}: {}", decision_why_detail(code)));
-                }
-            }
-        };
-
-    let top_node_type = effective_node_type(ctx.raw);
-    if !is_batch {
-        check_dw("", ctx.raw, top_content, top_node_type, &mut violations);
-    } else if let Some(items) = ctx.raw.get("items").and_then(Value::as_array) {
-        if items.is_empty() {
-            violations.push("EMPTY_BATCH_ITEMS: `items` array must not be empty.".to_string());
-        }
-        for (idx, item) in items.iter().enumerate() {
-            let label = format!("[item #{idx}] ");
-            let item_nt = item
-                .get("node_type")
-                .or_else(|| item.get("nodeType"))
-                .and_then(Value::as_str)
-                .unwrap_or(top_node_type);
-            let item_content = item.get("content").and_then(Value::as_str).unwrap_or("");
-            let item_spans = extract_inline_file_spans(item_content);
-            if item_spans.is_empty() {
-                violations.push(format!(
-                    "{label}MISSING_LINE_ANCHORS: include exact `path/to/file.ext:line` code frames inside item `content`."
-                ));
-            } else {
-                check_spans_on_disk(&item_spans, &label, &mut violations);
-            }
-            let item_tags_ok = item
-                .get("tags")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_substantive_tag))
-                || caller_tags > 0;
-            if !item_tags_ok {
-                violations.push(format!(
-                    "{label}MISSING_TAGS: pass substantive `tags` (>= 2 alphanumeric chars) on each batch item."
-                ));
-            }
-            check_dw(&label, item, item_content, item_nt, &mut violations);
-        }
-    }
-
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "CAUSAL_COMPLETENESS_REJECTED ({} missing/invalid requirements — nothing was written to Strata; fix ALL items below and retry remember):\n- {}",
-            violations.len(),
-            violations.join("\n- ")
-        ))
-    }
-}
-
-fn extract_inline_file_spans(content: &str) -> Vec<(String, u32, u32)> {
-    let mut out: Vec<(String, u32, u32)> = Vec::new();
-    for raw in split_path_candidates(content) {
-        let cleaned = raw.trim_end_matches(['.', ':']);
-        let Some((path_raw, line_part)) = cleaned.rsplit_once(':') else {
-            continue;
-        };
-        let path_part = path_raw.strip_prefix("./").unwrap_or(path_raw);
-        let line_clean = line_part.trim_end_matches(['.', ':']);
-        let (start_opt, end_opt) = if let Some((a, b)) = line_clean.split_once('-') {
-            (a.parse::<u32>().ok(), b.parse::<u32>().ok())
-        } else {
-            let s = line_clean.parse::<u32>().ok();
-            (s, s)
-        };
-        let (Some(start_line), Some(end_line)) = (start_opt, end_opt) else {
-            continue;
-        };
-        if start_line == 0
-            || end_line < start_line
-            || path_part.is_empty()
-            || path_part.contains("://")
-            || has_unsafe_rel_components(path_part)
-            || !has_code_ext(&path_part.to_ascii_lowercase())
-        {
-            continue;
-        }
-        let span = (path_part.replace('\\', "/"), start_line, end_line);
-        if !out.contains(&span) {
-            out.push(span);
-            if out.len() >= 16 {
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn resolve_head_commit_lineage(
-    storage: &Storage,
-    repo_dir: &str,
-) -> Option<(String, Option<String>)> {
-    if !Path::new(repo_dir).exists() {
-        return None;
-    }
-    let output = ProcessCommand::new("git")
-        .args(["-C", repo_dir, "rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8(output.stdout)
-        .ok()?
-        .trim()
-        .to_ascii_lowercase();
-    if !is_hex_sha_prefix(&sha) {
-        return None;
-    }
-    let mut ids = storage.resolve_handle(&format!("commit:{sha}")).ids;
-    if ids.is_empty() {
-        ids = storage
-            .resolve_handle(&format!("commit:{}", short_sha(&sha)))
-            .ids;
-    }
-    let receipt_id = ids
-        .iter()
-        .find(|id| {
-            storage.get_node(id).ok().flatten().is_some_and(|n| {
-                n.tags.iter().any(|t| {
-                    t == crate::commit_receipt::RECEIPT_TAG || t == crate::commit_receipt::AUTO_TAG
-                })
-            })
-        })
-        .cloned()
-        .or_else(|| ids.into_iter().next());
-    Some((sha, receipt_id))
-}
-
-fn fence_base_dir<'a>(raw: &'a Value, parsed: &'a RememberArgs) -> Option<&'a str> {
-    first_trimmed_str(raw, &["cwd"]).or_else(|| explicit_repo_dir(raw, parsed))
-}
-
-fn fence_projection_target(raw: &Value, parsed: &RememberArgs) -> (String, Option<String>) {
-    if let Some(base) = fence_base_dir(raw, parsed) {
-        let name = if Path::new(base).join("AGENTS.md").is_file() {
-            "AGENTS.md"
-        } else {
-            "CLAUDE.md"
-        };
-        return (name.to_string(), Some(base.to_string()));
-    }
-    match std::env::current_dir() {
-        Ok(dir) => {
-            let name = if dir.join("CLAUDE.md").is_file() || !dir.join("AGENTS.md").is_file() {
-                "CLAUDE.md"
-            } else {
-                "AGENTS.md"
-            };
-            (name.to_string(), Some(dir.display().to_string()))
-        }
-        Err(_) => ("CLAUDE.md".to_string(), None),
-    }
-}
-
-fn policy_utterances(raw: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut push = |text: &str| {
-        if utterance_is_standing_policy(text) {
-            push_unique(&mut out, text.to_string());
-        }
-    };
-    if let Some(content) = raw.get("content").and_then(Value::as_str) {
-        push(content);
-    }
-    if let Some(items) = raw.get("items").and_then(Value::as_array) {
-        for item in items {
-            if let Some(content) = item.get("content").and_then(Value::as_str) {
-                push(content);
-            }
-        }
-    }
-    out
-}
-
-fn policy_description(text: &str) -> String {
-    const MAX_BYTES: usize = 8_192;
-    let mut desc: String = text.trim().chars().filter(|c| !c.is_control()).collect();
-    if desc.len() > MAX_BYTES {
-        desc.truncate(desc.floor_char_boundary(MAX_BYTES));
-    }
-    desc
-}
-
-fn register_standing_policies(storage: &Arc<Storage>, scope: &str, raw: &Value) -> Vec<Value> {
-    let mut registered = Vec::new();
-    for text in policy_utterances(raw) {
-        let description = policy_description(&text);
-        if description.is_empty() {
-            continue;
-        }
-        let id = standing_policy_id(&text);
-        let command = Command::Plan {
-            id: id.clone(),
-            description,
-            priority: Priority::High,
-            requirements: Vec::new(),
-            min_attention_interval_seconds: 7 * 24 * 60 * 60,
-            conflict_keys: Vec::new(),
-        };
-        match storage.apply_intention_graph(scope, command, Utc::now()) {
-            Ok(_) => registered.push(json!({"id": id, "lifecycle": "active"})),
-            Err(err) if err.contains("already exists") => {
-                registered.push(json!({"id": id, "lifecycle": "active"}));
-            }
-            Err(err) => registered.push(json!({"id": id, "error": err})),
-        }
-    }
-    registered
 }

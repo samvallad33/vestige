@@ -17,14 +17,12 @@ default-members = [
     "crates/vestige-hook",
     "crates/vestige-mcp",
     "crates/vestige-telemetry",
-    "crates/vestige-audio",
-    "crates/vestige-observatory",
     "crates/vestige-ast-audit",
     "crates/vestige-wiring-audit",
 ]
 
 [workspace.package]
-version = "7.2.3"
+version = "7.2.4"
 edition = "2024"
 rust-version = "1.100.1"
 license = "AGPL-3.0-only"

@@ -126,6 +126,8 @@ jobs:
         run: |
           cargo nextest run --locked --profile ci --workspace --all-targets --all-features
           python3 scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+          python3 -c 'import xml.etree.ElementTree as ET, sys; r = ET.parse("target/nextest/ci/junit.xml").getroot(); n = int(r.attrib.get("tests", 0)); sys.exit(0 if n > 0 else "executed_tests must be > 0")'
+
 
       - name: Build default unstripped release binaries & verify Strata-only symbol table
         env:
@@ -151,6 +153,9 @@ jobs:
 
       - name: Run pure-Rust Clean-Room Zero-Toolchain Install / Hook / MCP E2E
         run: node scripts/clean-room-install-e2e.mjs --bin-dir "$PWD/target/release"
+
+      - name: Run Fintech Checkout-Retry real-binary contract suite (no AI model)
+        run: python3 -u scripts/fintech_retry_contract.py --bin-dir "$PWD/target/release"
 
       - name: Run Node & Python client SDK contract tests (zero skips)
         run: |

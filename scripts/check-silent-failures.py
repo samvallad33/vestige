@@ -16,10 +16,15 @@ import sys
 CRITICAL_PREFIXES = (
     "crates/vestige-hook/src/",
     "crates/vestige-mcp/src/native_gate.rs",
+    "crates/vestige-mcp/src/native_gate/",
     "crates/vestige-mcp/src/native_hook.rs",
     "crates/vestige-mcp/src/native_init_proxy.rs",
+    "crates/vestige-mcp/src/native_init_proxy/",
     "crates/vestige-mcp/src/tools/reflex",
     "crates/vestige-mcp/src/cognitive_kernel.rs",
+    "crates/vestige-mcp/src/cognitive_kernel/",
+    "crates/vestige-mcp/src/server/",
+    "crates/vestige-mcp/src/attach/",
     "crates/strata/src/",
     "packages/vestige-mcp-npm/",
     "packages/vestige-client",
@@ -30,7 +35,23 @@ PATTERNS = [
     ("unwrap_or_default()", re.compile(r"\.unwrap_or_default\(\)")),
     ("discarded-let-underscore", re.compile(r"\blet\s+_\s*=")),
     ("empty-catch", re.compile(r"catch\s*(?:\([^)]*\))?\s*\{\s*\}")),
+    ("is_ok_and()", re.compile(r"\.is_ok_and\(")),
+    ("PoisonError::into_inner", re.compile(r"PoisonError::into_inner")),
+    ("discarded-sync_all()", re.compile(r"\blet\s+_\s*=.*\.sync_all\(\)")),
+    ("serde_json-unwrap_or", re.compile(r"serde_json::to_[a-z_]+\([^)]*\)\.unwrap_or")),
 ]
+
+
+def test_module_start(lines: list[str]) -> int | None:
+    """Line where the inline test module starts. A `#[cfg(test)]` on a `use`, a helper or a
+    `mod name;` declaration does not end the production code in a file."""
+    for idx, line in enumerate(lines):
+        if line.rstrip() != "#[cfg(test)]":
+            continue
+        rest = (l for l in lines[idx + 1 :] if l.strip() and not l.lstrip().startswith(("#[", "//")))
+        if re.match(r"(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{", next(rest, "")):
+            return idx + 1
+    return None
 
 
 def main() -> int:
@@ -59,12 +80,7 @@ def main() -> int:
             if current_file not in cfg_test_starts:
                 try:
                     with open(current_file, "r", encoding="utf-8", errors="replace") as fh:
-                        start_ln = None
-                        for idx, text_line in enumerate(fh, 1):
-                            if "#[cfg(test)]" in text_line:
-                                start_ln = idx
-                                break
-                        cfg_test_starts[current_file] = start_ln
+                        cfg_test_starts[current_file] = test_module_start(fh.read().splitlines())
                 except OSError:
                     cfg_test_starts[current_file] = None
             continue

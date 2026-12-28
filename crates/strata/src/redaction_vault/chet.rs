@@ -1,0 +1,288 @@
+//! Ephemeral-trapdoor chameleon commitments (`CHET`) and immutable Merkle vault trees.
+
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+
+use super::{ct_eq_32, fill_random_32, wipe_bytes_32};
+
+const VAULT_COMMIT_DOMAIN: &[u8] = b"vestige:chet:leaf-commit:v1";
+const VAULT_ADAPT_DOMAIN: &[u8] = b"vestige:chet:adapt-payload:v1";
+
+/// Authority keypair governing `CHET` leaf commitments and authorized tombstone adaptation.
+#[derive(Clone, Debug)]
+pub struct ChetKeypair {
+    sk_ch: [u8; 32],
+    /// Public verification key bound into every leaf commitment.
+    pub pk_ch: [u8; 32],
+}
+
+impl ChetKeypair {
+    /// Generates a fresh authority keypair from OS cryptographic randomness.
+    pub fn generate() -> Result<Self, &'static str> {
+        let sk_ch = fill_random_32()?;
+        let pk_hash = blake3::hash(&sk_ch);
+        Ok(Self {
+            sk_ch,
+            pk_ch: *pk_hash.as_bytes(),
+        })
+    }
+
+    /// Derives the keyholder tag used to authorize ephemeral trapdoor adaptation.
+    fn authority_proof(&self, commitment: &[u8; 32]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"vestige:chet:auth-proof:v1");
+        h.update(&self.sk_ch);
+        h.update(commitment);
+        *h.finalize().as_bytes()
+    }
+}
+
+impl Drop for ChetKeypair {
+    fn drop(&mut self) {
+        wipe_bytes_32(&mut self.sk_ch);
+    }
+}
+
+/// Immutable-commitment leaf holding either redactable user data (`ephemeral_trapdoor` present)
+/// or permanently frozen security records (`ephemeral_trapdoor` immediately zeroized).
+#[derive(Clone, Debug)]
+pub struct ChetLeaf {
+    /// Active payload bytes (original content or post-adaptation tombstone).
+    pub payload: Vec<u8>,
+    /// Immutable leaf digest anchored inside downstream Merkle trees.
+    pub commitment: [u8; 32],
+    /// Public verification key matching the leaf's ephemeral signing trapdoor.
+    pub etd_pub: [u8; 32],
+    /// Public Ed25519 signature attesting payload continuity under immutable `commitment`.
+    pub payload_sig: [u8; 64],
+    /// Ephemeral trapdoor seed, zeroized permanently upon redaction or security freeze.
+    ephemeral_trapdoor: Option<[u8; 32]>,
+    auth_digest: [u8; 32],
+    /// True once payload was replaced by a GDPR/secret tombstone.
+    pub redacted: bool,
+    /// True for immutable security records (Operator arrests, rule stops) with zeroized `etd`.
+    pub frozen_security_record: bool,
+}
+
+impl Drop for ChetLeaf {
+    fn drop(&mut self) {
+        if let Some(ref mut slot) = self.ephemeral_trapdoor {
+            wipe_bytes_32(slot);
+        }
+        self.ephemeral_trapdoor = None;
+    }
+}
+
+fn sign_leaf_state(
+    etd_sk: &SigningKey,
+    commitment: &[u8; 32],
+    payload: &[u8],
+    redacted: bool,
+    frozen_security_record: bool,
+) -> [u8; 64] {
+    let msg = verify_msg_for_state(commitment, payload, redacted, frozen_security_record);
+    etd_sk.sign(&msg).to_bytes()
+}
+
+fn verify_msg_for_state(
+    commitment: &[u8; 32],
+    payload: &[u8],
+    redacted: bool,
+    frozen_security_record: bool,
+) -> [u8; 65] {
+    let flags = u8::from(redacted) | (u8::from(frozen_security_record) << 1);
+    let payload_digest = blake3::hash(payload);
+    let domain_hash = blake3::hash(VAULT_ADAPT_DOMAIN);
+    let mut h = blake3::Hasher::new();
+    h.update(domain_hash.as_bytes());
+    h.update(commitment);
+    h.update(payload_digest.as_bytes());
+    h.update(&[flags]);
+    let digest = h.finalize();
+    let mut msg = [0_u8; 65];
+    for (dst, src) in msg.iter_mut().take(32).zip(digest.as_bytes().iter()) {
+        *dst = *src;
+    }
+    for (dst, src) in msg.iter_mut().skip(32).take(32).zip(commitment.iter()) {
+        *dst = *src;
+    }
+    if let Some(last) = msg.get_mut(64) {
+        *last = flags;
+    }
+    msg
+}
+
+fn leaf_commitment_hash(pk_ch: &[u8; 32], etd_pub: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(VAULT_COMMIT_DOMAIN);
+    h.update(pk_ch);
+    h.update(etd_pub);
+    *h.finalize().as_bytes()
+}
+
+impl ChetLeaf {
+    /// Creates a redactable leaf retaining its ephemeral trapdoor for future GDPR/secret adaptation.
+    pub fn new_redactable(kp: &ChetKeypair, payload: &[u8]) -> Result<Self, &'static str> {
+        let etd_seed = fill_random_32()?;
+        let etd_sk = SigningKey::from_bytes(&etd_seed);
+        let etd_pub = etd_sk.verifying_key().to_bytes();
+        let commitment = leaf_commitment_hash(&kp.pk_ch, &etd_pub);
+        let payload_sig = sign_leaf_state(&etd_sk, &commitment, payload, false, false);
+        let auth_digest = *blake3::hash(&kp.authority_proof(&commitment)).as_bytes();
+        Ok(Self {
+            payload: payload.to_vec(),
+            commitment,
+            etd_pub,
+            payload_sig,
+            ephemeral_trapdoor: Some(etd_seed),
+            auth_digest,
+            redacted: false,
+            frozen_security_record: false,
+        })
+    }
+
+    /// Creates a permanently frozen security leaf whose ephemeral trapdoor is zeroized immediately.
+    pub fn new_frozen_security(kp: &ChetKeypair, payload: &[u8]) -> Result<Self, &'static str> {
+        let mut etd_seed = fill_random_32()?;
+        let etd_sk = SigningKey::from_bytes(&etd_seed);
+        let etd_pub = etd_sk.verifying_key().to_bytes();
+        let commitment = leaf_commitment_hash(&kp.pk_ch, &etd_pub);
+        let payload_sig = sign_leaf_state(&etd_sk, &commitment, payload, false, true);
+        let auth_digest = *blake3::hash(&kp.authority_proof(&commitment)).as_bytes();
+        wipe_bytes_32(&mut etd_seed);
+        drop(etd_sk);
+        Ok(Self {
+            payload: payload.to_vec(),
+            commitment,
+            etd_pub,
+            payload_sig,
+            ephemeral_trapdoor: None,
+            auth_digest,
+            redacted: false,
+            frozen_security_record: true,
+        })
+    }
+
+    /// Verifies cryptographic signature continuity between immutable `commitment` and current `payload`.
+    pub fn verify(&self, pk_ch: &[u8; 32]) -> bool {
+        if leaf_commitment_hash(pk_ch, &self.etd_pub) != self.commitment {
+            return false;
+        }
+        let Ok(vk) = VerifyingKey::from_bytes(&self.etd_pub) else {
+            return false;
+        };
+        let msg = verify_msg_for_state(
+            &self.commitment,
+            &self.payload,
+            self.redacted,
+            self.frozen_security_record,
+        );
+        let sig = Signature::from_bytes(&self.payload_sig);
+        vk.verify_strict(&msg, &sig).is_ok()
+    }
+
+    /// Adapts a redactable leaf payload into `tombstone`, preserving `commitment` while destroying `etd`.
+    pub fn adapt_to_tombstone(
+        &mut self,
+        kp: &ChetKeypair,
+        tombstone: &[u8],
+    ) -> Result<[u8; 32], &'static str> {
+        if self.frozen_security_record {
+            return Err("frozen_security_leaf_immutable");
+        }
+        if self.redacted {
+            return Err("leaf_already_redacted");
+        }
+        let presented_auth = *blake3::hash(&kp.authority_proof(&self.commitment)).as_bytes();
+        if !ct_eq_32(&presented_auth, &self.auth_digest) {
+            return Err("invalid_chameleon_authority");
+        }
+        let mut etd_seed = match self.ephemeral_trapdoor.as_mut() {
+            Some(slot) => {
+                let copy = *slot;
+                wipe_bytes_32(slot);
+                copy
+            }
+            None => return Err("ephemeral_trapdoor_zeroized"),
+        };
+        self.ephemeral_trapdoor = None;
+        let etd_sk = SigningKey::from_bytes(&etd_seed);
+        if etd_sk.verifying_key().to_bytes() != self.etd_pub {
+            wipe_bytes_32(&mut etd_seed);
+            return Err("ephemeral_trapdoor_mismatch");
+        }
+        let new_sig = sign_leaf_state(&etd_sk, &self.commitment, tombstone, true, false);
+        wipe_bytes_32(&mut etd_seed);
+        drop(etd_sk);
+
+        self.payload = tombstone.to_vec();
+        self.payload_sig = new_sig;
+        self.redacted = true;
+        Ok(self.commitment)
+    }
+}
+
+/// Append-only BLAKE3 Merkle tree computed strictly over immutable `CHET` leaf commitments.
+#[derive(Clone, Debug, Default)]
+pub struct ChetMerkleTree {
+    /// Vault leaves stored in insertion order.
+    pub leaves: Vec<ChetLeaf>,
+}
+
+fn chet_merkle_split_pow2(hs: &[[u8; 32]]) -> (&[[u8; 32]], &[[u8; 32]]) {
+    let mut k = 1_usize;
+    while k.saturating_mul(2) < hs.len() {
+        k = k.saturating_mul(2);
+    }
+    let left = hs.get(..k).unwrap_or(hs);
+    let right = hs.get(k..).unwrap_or(&[]);
+    (left, right)
+}
+
+fn chet_merkle_fold(hs: &[[u8; 32]]) -> [u8; 32] {
+    match hs {
+        [] => *blake3::hash(b"vestige:chet:empty-merkle-root:v1").as_bytes(),
+        [single] => *single,
+        hs => {
+            let (left, right) = chet_merkle_split_pow2(hs);
+            let left_h = chet_merkle_fold(left);
+            let right_h = chet_merkle_fold(right);
+            let mut h = blake3::Hasher::new();
+            h.update(b"vestige:chet:merkle-inner:v1");
+            h.update(&left_h);
+            h.update(&right_h);
+            *h.finalize().as_bytes()
+        }
+    }
+}
+
+impl ChetMerkleTree {
+    /// Appends a leaf into the verifiable vault tree.
+    pub fn push(&mut self, leaf: ChetLeaf) {
+        self.leaves.push(leaf);
+    }
+
+    /// Computes RFC 6962 `split_pow2` BLAKE3 Merkle root over indexed leaf commitments without odd-node duplication.
+    pub fn root(&self) -> [u8; 32] {
+        if self.leaves.is_empty() {
+            return *blake3::hash(b"vestige:chet:empty-merkle-root:v1").as_bytes();
+        }
+        let leaves: Vec<[u8; 32]> = self
+            .leaves
+            .iter()
+            .enumerate()
+            .map(|(idx, leaf)| {
+                let mut h = blake3::Hasher::new();
+                h.update(b"vestige:chet:merkle-leaf:v1");
+                h.update(&u64::try_from(idx).unwrap_or(u64::MAX).to_le_bytes());
+                h.update(&leaf.commitment);
+                *h.finalize().as_bytes()
+            })
+            .collect();
+        chet_merkle_fold(&leaves)
+    }
+
+    /// Verifies both root match against `expected` and Ed25519 signature integrity on every leaf.
+    pub fn verify_root_and_leaves(&self, pk_ch: &[u8; 32], expected: &[u8; 32]) -> bool {
+        self.root() == *expected && self.leaves.iter().all(|leaf| leaf.verify(pk_ch))
+    }
+}

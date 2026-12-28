@@ -1,6 +1,7 @@
 # Install Vestige release binaries on Windows x64 without npm.
 # Usage: irm https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.ps1 | iex
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo = "samvallad33/vestige"
 $InstallDir = if ($env:VESTIGE_INSTALL_DIR) { $env:VESTIGE_INSTALL_DIR } else { Join-Path $env:USERPROFILE ".local\bin" }
@@ -40,6 +41,10 @@ try {
     Expand-Archive -Path $ArchivePath -DestinationPath $StageDir -Force
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
+    Get-ChildItem -Path $InstallDir -Filter "*.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
+    }
+
     $Binaries = @(
         "vestige-mcp.exe",
         "vestige.exe",
@@ -47,32 +52,65 @@ try {
         "vestige-restore.exe",
         "vestige-upgrade.exe"
     )
+    $SwapTag = [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
     foreach ($Bin in $Binaries) {
         $Src = Join-Path $StageDir $Bin
         if (-not (Test-Path $Src)) {
             throw "Release archive is missing $Bin"
         }
-        Copy-Item -Path $Src -Destination (Join-Path $InstallDir $Bin) -Force
+        $Dest = Join-Path $InstallDir $Bin
+        if (Test-Path $Dest) {
+            try {
+                Copy-Item -Path $Src -Destination $Dest -Force
+            } catch {
+                $OldPath = "$Dest.old.$SwapTag"
+                Move-Item -Path $Dest -Destination $OldPath -Force
+                Copy-Item -Path $Src -Destination $Dest -Force
+                Remove-Item -Path $OldPath -Force -ErrorAction SilentlyContinue
+            }
+        } else {
+            Copy-Item -Path $Src -Destination $Dest -Force
+        }
     }
 
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $PathParts = if ($UserPath) { $UserPath -split ';' | Where-Object { $_ -ne '' } } else { @() }
-    $AlreadyInPath = $false
+    $AlreadyInUserPath = $false
     foreach ($Part in $PathParts) {
         if ($Part.TrimEnd('\').Equals($InstallDir.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
-            $AlreadyInPath = $true
+            $AlreadyInUserPath = $true
             break
         }
     }
-    if (-not $AlreadyInPath) {
+    if (-not $AlreadyInUserPath) {
         $NewUserPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
         [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
-        $env:PATH = "$env:PATH;$InstallDir"
         Write-Host "Added $InstallDir to your User PATH."
     }
 
+    $SessionParts = if ($env:PATH) { $env:PATH -split ';' | Where-Object { $_ -ne '' } } else { @() }
+    $InSessionPath = $false
+    foreach ($Part in $SessionParts) {
+        if ($Part.TrimEnd('\').Equals($InstallDir.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+            $InSessionPath = $true
+            break
+        }
+    }
+    if (-not $InSessionPath) {
+        $env:PATH = "$InstallDir;$env:PATH"
+    }
+
     & (Join-Path $InstallDir "vestige-mcp.exe") --version
+    if ($LASTEXITCODE -ne 0) { throw "vestige-mcp.exe --version failed with exit code $LASTEXITCODE" }
     Write-Host "Installed Vestige in $InstallDir"
+
+    if ($env:VESTIGE_SKIP_INIT -eq "1") {
+        Write-Host "Skipped client setup (VESTIGE_SKIP_INIT=1). Run: vestige init --guard"
+    } else {
+        Write-Host "Wiring MCP clients, hooks, and Native Rust Gate..."
+        & (Join-Path $InstallDir "vestige.exe") init --guard
+        if ($LASTEXITCODE -ne 0) { throw "vestige.exe init --guard failed with exit code $LASTEXITCODE" }
+    }
 } finally {
     if (Test-Path $WorkDir) {
         Remove-Item -Path $WorkDir -Recurse -Force -ErrorAction SilentlyContinue

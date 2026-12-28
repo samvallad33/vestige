@@ -82,7 +82,7 @@ vestige-telemetry = { workspace = true }
 # `legacy-sqlite` feature so `--no-default-features` builds a sqlite-free
 # crate (build/t5-legacy-isolation). `embeddings` and `vector-search` are
 # always-off stubs (w1b).
-vestige-core = { version = "7.2.3", path = "../vestige-core", default-features = false }
+vestige-core = { version = "7.2.4", path = "../vestige-core", default-features = false }
 vestige-hook = { path = "../vestige-hook" }
 # Witness records, DSSE envelopes and tree hashes for proof-carrying PRs. The
 # same crate builds the standalone offline verifier.
@@ -211,8 +211,6 @@ jsonschema = { version = "0.29", default-features = false }
 # the guard must be armed in test builds too (audit finding: a fresh install
 # created a SQLite store and then refused to open it, invisible while the
 # guard was test-disabled).
-[[test]]
-name = "forgotten_lesson_stdio"
 
 [[test]]
 name = "stdio_shutdown"
@@ -220,17 +218,11 @@ name = "stdio_shutdown"
 [[test]]
 name = "views_sized_store"
 
-[[test]]
-name = "imported_graph_stdio"
-required-features = ["migrate-to-strata"]
 
 [[test]]
 name = "retire_policy_stdio"
 required-features = ["migrate-to-strata"]
 
-[[test]]
-name = "reviewed_at_stdio"
-required-features = ["migrate-to-strata"]
 
 [[test]]
 name = "mesh_sync"

@@ -1,0 +1,218 @@
+use super::{
+    BTreeSet, HashSet, PoisonError, ReflexPostVerdict, Storage, check_claim_against_memories,
+    collect_active_conflict_holds, kernel_registry, labile_memory_ids, pole_summary_for_stop,
+    verify_completion_claim, verify_post_generation,
+};
+
+/// Output Operator (`Stop` / `SubagentStop` Post-Generation Verification Gate).
+pub fn audit_stop_output<S: std::hash::BuildHasher>(
+    storage: &Storage,
+    draft_answer: &str,
+    held_ids: &HashSet<String, S>,
+    edited_files: &[String],
+    passed_gates: &[String],
+    last_prompt: &str,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let retired: BTreeSet<String> = match storage.superseded_node_ids() {
+        Ok(ids) => ids.into_iter().collect(),
+        Err(err) => {
+            reasons.push(format!(
+                "Output Operator warning [STORAGE-DEGRADED]: failed to load superseded_node_ids ({err}); overruling audit incomplete."
+            ));
+            BTreeSet::new()
+        }
+    };
+
+    for (held_id, partner_id) in collect_active_conflict_holds(storage, &retired) {
+        let (concern_a, scope_a) = pole_summary_for_stop(
+            storage,
+            &held_id,
+            "unverified challenger slot mutation",
+            "challenger scope",
+            false,
+        );
+        let (concern_b, scope_b) = pole_summary_for_stop(
+            storage,
+            &partner_id,
+            "existing authoritative slot invariant",
+            "authoritative scope",
+            true,
+        );
+        let stance =
+            vestige_core::focusing::untangle_conflict(&vestige_core::focusing::CornellTangle {
+                pole_a_handle: held_id.clone(),
+                protective_concern_a: concern_a,
+                scope_a,
+                pole_b_handle: partner_id.clone(),
+                protective_concern_b: concern_b,
+                scope_b,
+            });
+        reasons.push(format!(
+            "Output Operator blocked [FOCUSING-TANGLE]: active HoldConflict between {held_id} and {partner_id} remains untangled ({}; {}; {} [preserved: {}]). Resolve via remember(content='Resolved HoldConflict between {held_id} and {partner_id}: <reason>', closes=['{held_id}'], tags=['conflict-resolution']) before stopping.",
+            stance.synthesis_statement,
+            stance.disidentified_a,
+            stance.disidentified_b,
+            stance.preserved_handles.join(", ")
+        ));
+    }
+
+    if draft_answer.trim().is_empty() {
+        return reasons;
+    }
+
+    let mut overruled = retired;
+    overruled.extend(labile_memory_ids(storage));
+
+    let prompt_terms = crate::circuit_index::tokenize_query_terms(last_prompt);
+    let premises_covered = !held_ids.is_empty()
+        && !prompt_terms.is_empty()
+        && held_ids.iter().any(|id| {
+            storage.get_node(id).ok().flatten().is_some_and(|n| {
+                let low = n.content.to_ascii_lowercase();
+                prompt_terms.iter().any(|t| low.contains(t))
+            })
+        });
+
+    let contains_token_bounded = |haystack: &str, needle: &str| -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        let is_handle_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+        let h_bytes = haystack.as_bytes();
+        let n_len = needle.len();
+        for (idx, _) in haystack.match_indices(needle) {
+            let left_ok = idx == 0 || !h_bytes.get(idx - 1).copied().is_some_and(is_handle_byte);
+            let right_ok = !h_bytes
+                .get(idx + n_len)
+                .copied()
+                .is_some_and(is_handle_byte);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        false
+    };
+
+    let _ = premises_covered;
+    match verify_post_generation(draft_answer, false, &overruled) {
+        ReflexPostVerdict::Valid | ReflexPostVerdict::FalseAbstentionRejected => {}
+        ReflexPostVerdict::OverruledCitationRejected(id) => {
+            if contains_token_bounded(draft_answer, &id) {
+                reasons.push(format!(
+                    "Output Operator blocked: cited overruled/labile memory {id} as active truth."
+                ));
+            }
+        }
+    }
+
+    let low = draft_answer.to_ascii_lowercase();
+    let has_affirmative_pass_claim = |text: &str, phrase: &str| -> bool {
+        for (pos, _) in text.match_indices(phrase) {
+            let window_start = text.floor_char_boundary(pos.saturating_sub(36));
+            let prefix = text.get(window_start..pos).unwrap_or("");
+            let clause = prefix
+                .rsplit(['.', '!', '?', ';', '\n'])
+                .next()
+                .unwrap_or(prefix);
+            let negated = [
+                "not ", "n't ", "no ", "never ", "without ", "whether ", "if ", "check ",
+                "checked ", "verify ", "until ", "before ",
+            ]
+            .iter()
+            .any(|neg| clause.contains(neg));
+            if !negated {
+                return true;
+            }
+        }
+        false
+    };
+    let claims_verified_pass = [
+        "all tests pass",
+        "tests passed",
+        "cargo test passed",
+        "clippy clean",
+        "0 warnings",
+        "verified passing",
+    ]
+    .iter()
+    .any(|p| has_affirmative_pass_claim(&low, p));
+    if !edited_files.is_empty()
+        && claims_verified_pass
+        && passed_gates.is_empty()
+        && let Err(code) = verify_completion_claim("tests completed and fixed", None)
+    {
+        reasons.push(format!(
+            "Output Operator blocked ({code}): claimed passing tests after editing [{}] with zero passing witness gates this turn.",
+            edited_files.join(", ")
+        ));
+    }
+
+    let mut forbid_phrases = Vec::new();
+    for id in held_ids.iter().take(24) {
+        match storage.get_node(id) {
+            Ok(Some(node)) => {
+                for tag in &node.tags {
+                    if let Some(phrase) = tag.strip_prefix("forbid:")
+                        && !phrase.trim().is_empty()
+                    {
+                        forbid_phrases.push((node.id.clone(), phrase.trim().to_string()));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                reasons.push(format!(
+                    "Output Operator warning [STORAGE-DEGRADED]: failed to load forbid-rule memory {id} ({err})."
+                ));
+            }
+        }
+    }
+    if !forbid_phrases.is_empty() {
+        let verdict = check_claim_against_memories(draft_answer, &[], &forbid_phrases);
+        if verdict.verdict == vestige_hook::passport::GuardVerdictKind::Contradicted {
+            let prefix = verdict
+                .receipt_blake3
+                .get(..16)
+                .unwrap_or(&verdict.receipt_blake3);
+            reasons.push(format!(
+                "Output Operator blocked: output violated pinned forbid rule(s) [{}] (receipt {prefix}).",
+                verdict.cited_memories.join(", "),
+            ));
+        }
+    }
+
+    reasons
+}
+
+/// Prospective Memory Live Push Queue (bridging Autopilot timer -> Reflex hooks).
+pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
+    if due_items.is_empty() {
+        return;
+    }
+    let dir = storage.data_dir().to_path_buf();
+    let mut reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let k = reg.entry(dir).or_default();
+    for (id, summary) in due_items {
+        if k.announced_due.insert(id.clone()) {
+            k.due_intentions.push((id.clone(), summary.clone()));
+        }
+    }
+}
+
+/// Drain pending due intentions on the very next `UserPromptSubmit` or `PreToolUse` hook firing.
+pub fn drain_due_intention_lines(storage: &Storage) -> Vec<String> {
+    let mut reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(k) = reg.get_mut(storage.data_dir()) else {
+        return Vec::new();
+    };
+    std::mem::take(&mut k.due_intentions)
+        .into_iter()
+        .take(4)
+        .map(|(id, summary)| format!("Prospective Trigger due ({id}): {summary}"))
+        .collect()
+}

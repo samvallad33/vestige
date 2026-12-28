@@ -117,6 +117,7 @@ pub mod backfill;
 // test, stack frame, CI run, logged write, version range) walked through
 // exact mechanism edges to the change records behind a failure.
 pub mod causal_walk;
+pub(crate) mod lessons;
 
 // w3d: planted-cause self-calibration + decayed-lesson detection, both
 // built on the backfill surface above.

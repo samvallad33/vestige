@@ -1,0 +1,345 @@
+use super::*;
+
+/// Technical-handle term ids (`\u{1}h:…`) are linked only by backward RSB edges.
+pub(in crate::retrieval) fn is_technical_handle(vocab: &Vocab, id: u32) -> bool {
+    vocab
+        .names
+        .get(id as usize)
+        .is_some_and(|name| name.starts_with("\u{1}h:"))
+}
+
+/// Episode prefix before `_s{digits}` when sub-sessions belong to one contiguous batch, else empty string (never inspects benchmark labels).
+pub(in crate::retrieval) fn session_episode_key_scoped(
+    session_id: &str,
+    date: &str,
+    scope: &str,
+) -> String {
+    if let Some((prefix, suffix)) = session_id.rsplit_once("_s") {
+        if !prefix.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            return if scope.is_empty() {
+                format!("ep:{prefix}")
+            } else {
+                format!("ep:{scope}:{prefix}")
+            };
+        }
+    }
+    let trimmed = date.split("\u{1}scope:").next().unwrap_or(date).trim();
+    if !trimmed.is_empty() {
+        return if scope.is_empty() {
+            format!("dt:{trimmed}")
+        } else {
+            format!("dt:{scope}:{trimmed}")
+        };
+    }
+    String::new()
+}
+
+pub(in crate::retrieval) fn camel_case_parts(ident: &str) -> Vec<String> {
+    let chars: Vec<char> = ident.chars().collect();
+    let mut seen_lower = false;
+    let mut gated = false;
+    for &c in &chars {
+        if c.is_ascii_lowercase() {
+            seen_lower = true;
+        } else if seen_lower && c.is_ascii_uppercase() {
+            gated = true;
+            break;
+        }
+    }
+    if !gated {
+        return Vec::new();
+    }
+    let mut raw_parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let cur = chars[i];
+        let hump = (prev.is_ascii_lowercase() || prev.is_ascii_digit()) && cur.is_ascii_uppercase();
+        let acronym_tail = prev.is_ascii_uppercase()
+            && cur.is_ascii_uppercase()
+            && chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+        if hump || acronym_tail {
+            raw_parts.push(chars[start..i].iter().collect());
+            start = i;
+        }
+    }
+    raw_parts.push(chars[start..].iter().collect());
+    if raw_parts.len() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in raw_parts {
+        let lower = part.to_lowercase();
+        if lower.chars().count() < 3 || !is_content(&lower) || out.contains(&lower) {
+            continue;
+        }
+        out.push(lower);
+    }
+    out
+}
+
+pub(in crate::retrieval) fn surface_aux_tokens(word: &str) -> Vec<(String, f32)> {
+    let mut out = Vec::new();
+    if word.contains('_') || word.contains('-') {
+        let joined: String = word
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        if (4..=48).contains(&joined.len()) && joined.chars().any(|c| c.is_ascii_alphabetic()) {
+            out.push((joined, 1.0));
+        }
+    }
+    for piece in word.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if piece.is_empty() {
+            continue;
+        }
+        for part in camel_case_parts(piece) {
+            if !out.iter().any(|(p, _)| p == &part) {
+                out.push((part, 0.85));
+            }
+        }
+        // Alphanumeric versioned base split (`HTML5` -> `html`, `CSS3` -> `css`, `OAuth2` -> `oauth`).
+        let alpha_end = piece
+            .bytes()
+            .take_while(|b| b.is_ascii_alphabetic())
+            .count();
+        let digit_tail = piece.len().saturating_sub(alpha_end);
+        if alpha_end >= 3
+            && (1..=2).contains(&digit_tail)
+            && piece.as_bytes()[alpha_end..].iter().all(u8::is_ascii_digit)
+        {
+            let base = piece[..alpha_end].to_ascii_lowercase();
+            if is_content(&base) && !out.iter().any(|(p, _)| p == &base) {
+                out.push((base, 0.85));
+            }
+        }
+    }
+    out
+}
+
+pub(in crate::retrieval) const NICK_TAIL: usize = 3;
+
+pub(in crate::retrieval) struct SpeakerNickIndex {
+    pub(in crate::retrieval) prefix_of: DetHashMap<String, String>,
+    pub(in crate::retrieval) witnessed: DetHashMap<String, DetHashSet<String>>,
+    pub(in crate::retrieval) lower_attested: DetHashSet<String>,
+}
+
+pub(in crate::retrieval) fn common_speaker_tokens() -> &'static DetHashSet<String> {
+    static S: OnceLock<DetHashSet<String>> = OnceLock::new();
+    S.get_or_init(|| {
+        let mut s = DetHashSet::default();
+        for w in STOPWORDS
+            .iter()
+            .chain(STARTER_STOP)
+            .chain(MONTHS.iter())
+            .chain(WEEKDAYS.iter())
+        {
+            s.insert((*w).to_string());
+        }
+        for word in MONTHS.iter().chain(WEEKDAYS.iter()) {
+            for len in 2..word.len() {
+                s.insert(word[..len].to_string());
+            }
+        }
+        s
+    })
+}
+
+pub(in crate::retrieval) fn common_speaker_token(w: &str) -> bool {
+    common_speaker_tokens().contains(w)
+}
+
+pub(in crate::retrieval) fn inflectional_tail(nick: &str, full: &str) -> bool {
+    matches!(
+        full.strip_prefix(nick),
+        Some("s" | "es" | "ed" | "ing" | "er" | "ers" | "ly")
+    )
+}
+
+pub(in crate::retrieval) struct SurfaceTok {
+    pub(in crate::retrieval) lower: String,
+    pub(in crate::retrieval) title_case: bool,
+    pub(in crate::retrieval) sentence_initial: bool,
+}
+
+pub(in crate::retrieval) fn surface_tokens(text: &str) -> Vec<SurfaceTok> {
+    let mut out = Vec::new();
+    let mut sentence_initial = true;
+    let mut current = String::new();
+    let flush = |current: &mut String, sentence_initial: bool, out: &mut Vec<SurfaceTok>| {
+        if current.is_empty() {
+            return;
+        }
+        let piece = std::mem::take(current);
+        let owned = piece.clone();
+        let lower_piece = owned.to_lowercase();
+        let cleaned_lower = clean_contraction(&lower_piece);
+        let cleaned_raw = if cleaned_lower.len() == lower_piece.len() {
+            owned
+        } else {
+            let keep = cleaned_lower.chars().count();
+            owned.chars().take(keep).collect()
+        };
+        if cleaned_raw.is_empty() {
+            return;
+        }
+        let mut chars = cleaned_raw.chars();
+        let first_upper = chars.next().is_some_and(|c| c.is_ascii_uppercase());
+        let rest_lower = chars.all(|c| !c.is_ascii_uppercase());
+        let lower: String = cleaned_raw.chars().flat_map(|c| c.to_lowercase()).collect();
+        if lower.is_empty() {
+            return;
+        }
+        out.push(SurfaceTok {
+            lower,
+            title_case: first_upper && rest_lower,
+            sentence_initial,
+        });
+    };
+    for ch in text.chars() {
+        let keep = ch.is_alphanumeric() || ch == '\'' || ch == '’';
+        if keep {
+            current.push(ch);
+            continue;
+        }
+        let was_empty = current.is_empty();
+        flush(&mut current, sentence_initial, &mut out);
+        if matches!(ch, '.' | '?' | '!' | '\n') {
+            sentence_initial = true;
+        } else if !was_empty {
+            sentence_initial = false;
+        }
+    }
+    flush(&mut current, sentence_initial, &mut out);
+    out
+}
+
+impl SpeakerNickIndex {
+    pub(in crate::retrieval) fn build(sessions: &[Session]) -> Self {
+        let mut exact_roles: DetHashSet<String> = DetHashSet::default();
+        let mut targets: DetHashSet<String> = DetHashSet::default();
+        let mut lower_attested: DetHashSet<String> = DetHashSet::default();
+        let mut texts: Vec<&str> = Vec::new();
+        for s in sessions {
+            for t in &s.turns {
+                texts.push(t.content.as_str());
+                let role = t.role.trim();
+                if role.is_empty()
+                    || role.eq_ignore_ascii_case("user")
+                    || role.eq_ignore_ascii_case("assistant")
+                {
+                    continue;
+                }
+                for w in raw_tokens(role) {
+                    exact_roles.insert(w.clone());
+                    if w.len() >= 4
+                        && !STARTER_STOP.contains(&w.as_str())
+                        && !stopwords().contains(w.as_str())
+                    {
+                        targets.insert(w);
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Self {
+                prefix_of: DetHashMap::default(),
+                witnessed: DetHashMap::default(),
+                lower_attested,
+            };
+        }
+        for text in &texts {
+            for tok in surface_tokens(text) {
+                if !tok.title_case {
+                    lower_attested.insert(tok.lower);
+                }
+            }
+        }
+        let mut hits: DetHashMap<String, Vec<String>> = DetHashMap::default();
+        let mut ordered: Vec<&String> = targets.iter().collect();
+        ordered.sort();
+        for name in ordered {
+            for len in 2..=5 {
+                if name.len() < len + NICK_TAIL || !name.is_char_boundary(len) {
+                    continue;
+                }
+                let p = &name[..len];
+                if exact_roles.contains(p) || common_speaker_token(p) || inflectional_tail(p, name)
+                {
+                    continue;
+                }
+                hits.entry(p.to_string()).or_default().push(name.clone());
+            }
+        }
+        let mut prefix_of: DetHashMap<String, String> = DetHashMap::default();
+        for (p, mut names) in hits {
+            names.sort();
+            names.dedup();
+            if names.len() == 1
+                && let Some(full) = names.pop()
+            {
+                prefix_of.insert(p, full);
+            }
+        }
+        let mut witnessed: DetHashMap<String, DetHashSet<String>> = DetHashMap::default();
+        if !prefix_of.is_empty() {
+            for text in &texts {
+                for tok in surface_tokens(text) {
+                    if !tok.title_case {
+                        continue;
+                    }
+                    let Some(full) = prefix_of.get(&tok.lower) else {
+                        continue;
+                    };
+                    if tok.sentence_initial && lower_attested.contains(&tok.lower) {
+                        continue;
+                    }
+                    witnessed.entry(full.clone()).or_default().insert(tok.lower);
+                }
+            }
+        }
+        Self {
+            prefix_of,
+            witnessed,
+            lower_attested,
+        }
+    }
+
+    pub(in crate::retrieval) fn bind_token(
+        &self,
+        tok: &SurfaceTok,
+        sentence_initial: bool,
+    ) -> Option<&str> {
+        if !tok.title_case || common_speaker_token(&tok.lower) {
+            return None;
+        }
+        let full = self.prefix_of.get(&tok.lower)?;
+        if sentence_initial && self.lower_attested.contains(&tok.lower) {
+            return None;
+        }
+        let seen = self.witnessed.get(full);
+        let witnessed_this = seen.is_some_and(|s| s.contains(&tok.lower));
+        if !(3..=4).contains(&tok.lower.len()) && !witnessed_this {
+            return None;
+        }
+        if seen.is_some_and(|s| !s.is_empty() && !s.contains(&tok.lower)) {
+            return None;
+        }
+        Some(full.as_str())
+    }
+
+    pub(in crate::retrieval) fn bindings_in(&self, text: &str) -> DetHashMap<String, String> {
+        let mut out = DetHashMap::default();
+        if self.prefix_of.is_empty() {
+            return out;
+        }
+        for tok in surface_tokens(text) {
+            if let Some(full) = self.bind_token(&tok, tok.sentence_initial) {
+                out.insert(tok.lower, full.to_string());
+            }
+        }
+        out
+    }
+}

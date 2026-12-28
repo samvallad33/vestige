@@ -167,7 +167,12 @@ pub fn record(
                 .ok()
                 .and_then(|c| c.session.clone())
                 .unwrap_or_default();
-            (cs, String::new())
+            let fallback_agent = if call.is_some_and(|c| !c.is_empty()) {
+                "__unknown__".to_string()
+            } else {
+                String::new()
+            };
+            (cs, fallback_agent)
         });
     let ts = now_rfc3339_secs();
     let manifests: BTreeMap<String, BTreeSet<String>> = g

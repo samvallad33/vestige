@@ -168,6 +168,7 @@ pub(crate) fn uses_context_packet(args: &Value) -> bool {
             .is_some_and(|f| matches!(f, "capsule" | "full"))
 }
 
+#[allow(dead_code, reason = "retired session MCP view")]
 pub(crate) fn memory_prs(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
     if crate::strata_memory::is_strata_backend(storage.as_ref()) {
         return Ok(json!({
@@ -274,7 +275,7 @@ pub async fn execute(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let tags = crate::rules_hook::rule_tags(effective_cwd, args.repo_tag);
+            let mut tags = crate::rules_hook::rule_tags(effective_cwd, args.repo_tag);
             let mut resolved = Vec::with_capacity(tags.len());
             for tag in &tags {
                 let mut recall_args = json!({"handle": tag});
@@ -293,7 +294,31 @@ pub async fn execute(
                 .unwrap_or_default();
                 resolved.push((tag.clone(), crate::rules_hook::nodes_from_recall(&val)));
             }
-            let context = crate::rules_hook::render_context(
+            for extra in crate::rules_hook::EXTRA_AUTHORITY_TAGS {
+                if tags.iter().any(|t| t == extra) {
+                    continue;
+                }
+                let mut recall_args = json!({"handle": extra});
+                if let Some(sc) = start_scope
+                    && let Some(obj) = recall_args.as_object_mut()
+                {
+                    obj.insert("scope".to_string(), json!(sc));
+                }
+                let val = tools::recall::execute(
+                    storage,
+                    cognitive,
+                    &OutputConfig::default(),
+                    Some(recall_args),
+                )
+                .await
+                .unwrap_or_default();
+                let nodes = crate::rules_hook::nodes_from_recall(&val);
+                if !nodes.is_empty() {
+                    tags.push((*extra).to_string());
+                    resolved.push(((*extra).to_string(), nodes));
+                }
+            }
+            let context = crate::rules_hook::render_context_with_data_dir(
                 &resolved,
                 "startup",
                 crate::rules_hook::Limits {
@@ -302,6 +327,7 @@ pub async fn execute(
                         .unwrap_or(crate::rules_hook::DEFAULT_MAX_ITEMS),
                     max_bytes: crate::rules_hook::DEFAULT_MAX_BYTES,
                 },
+                Some(storage.data_dir()),
             );
             let mut out = json!({
                 "action": "start",

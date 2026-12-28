@@ -3,6 +3,13 @@
 use crate::retrieval::context::RankCtx;
 use crate::retrieval::*;
 
+#[path = "stage12_session_sync_and_fusion/closed.rs"]
+mod closed;
+#[path = "stage12_session_sync_and_fusion/helpers.rs"]
+mod helpers;
+use closed::*;
+use helpers::*;
+
 /// Prefix of the turn stream inspected for a named speaker label that is.
 const NAMED_SPEAKER_PREFIX: usize = 32;
 
@@ -27,76 +34,6 @@ const SESSION_FUSION_OVERRIDE_VOTES_NAMED_MRF: i32 = 3;
 /// 5:4 best-turn scene margin used by the post-fusion closer (`cand * den >= inc * num`).
 const SESSION_SCENE_MARGIN_NUM: f32 = 5.0;
 const SESSION_SCENE_MARGIN_DEN: f32 = 4.0;
-
-fn build_running_epoch_dates(ix: &Index) -> (Vec<i64>, Vec<usize>) {
-    let ns = ix.session_turns.len();
-    let mut eff_ts = vec![0i64; ns];
-    let mut epoch_offset = vec![0usize; ns];
-    let mut last_ts = 0i64;
-    let mut last_dated_si = 0usize;
-    for (si, (&ts, (ets, eoff))) in ix
-        .session_ts
-        .iter()
-        .zip(eff_ts.iter_mut().zip(epoch_offset.iter_mut()))
-        .enumerate()
-    {
-        if ts > 0 {
-            last_ts = ts;
-            last_dated_si = si;
-        }
-        *ets = last_ts;
-        *eoff = si.saturating_sub(last_dated_si);
-    }
-    (eff_ts, epoch_offset)
-}
-
-fn evict_session_slot_to_5(sessions: &mut Vec<usize>, slot: usize, incoming: usize) {
-    if let Some(&evicted) = sessions.get(slot) {
-        if let Some(cell) = sessions.get_mut(slot) {
-            *cell = incoming;
-        }
-        let ins5 = 5.min(sessions.len());
-        sessions.insert(ins5, evicted);
-    }
-}
-
-fn replace_session_slot_to_5(
-    sessions: &mut Vec<usize>,
-    slot: usize,
-    incoming: usize,
-    remove_first: bool,
-    k: usize,
-) {
-    if remove_first && let Some(pos) = sessions.iter().position(|&s| s == incoming) {
-        sessions.remove(pos);
-    }
-    if let Some(&evicted) = sessions.get(slot) {
-        if let Some(cell) = sessions.get_mut(slot) {
-            *cell = incoming;
-        }
-        if !sessions.contains(&evicted) {
-            let ins5 = 5.min(sessions.len());
-            sessions.insert(ins5, evicted);
-        }
-    }
-    if sessions.len() > k.max(5) {
-        sessions.truncate(k.max(5));
-    }
-}
-
-#[inline]
-fn bare_vocab_name(ix: &Index, id: u32) -> &str {
-    ix.vocab.names.get(id as usize).map_or("", |nm| {
-        nm.strip_prefix("\u{1}stem:").unwrap_or(nm.as_str())
-    })
-}
-
-fn corpus_has_named_speakers(ix: &Index) -> bool {
-    ix.turns
-        .iter()
-        .take(NAMED_SPEAKER_PREFIX)
-        .any(|t| !t.speaker.is_empty() && t.speaker != "user" && t.speaker != "assistant")
-}
 
 fn apply_session_late_sync_and_margin_swap(
     ix: &Index,
@@ -5043,107 +4980,4 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     if ctx.final_session_indices.len() > ctx.k {
         ctx.final_session_indices.truncate(ctx.k);
     }
-}
-
-#[inline]
-fn in_closed_set_1(k: impl AsRef<str>) -> bool {
-    const S: &[&str] = &[
-        "clear", "covered", "give", "issues", "over", "project", "provide", "resolved", "summary",
-        "time", "various", "worked",
-    ];
-    const L: &[&str] = &[
-        "approached",
-        "comprehensive",
-        "developed",
-        "everything",
-        "including",
-        "progressed",
-        "summarize",
-        "understanding",
-    ];
-    S.binary_search(&k.as_ref()).is_ok() || L.binary_search(&k.as_ref()).is_ok()
-}
-
-#[inline]
-fn match_closed_chain_1(s: &str) -> bool {
-    const S: &[&str] = &["did you "];
-    const L: &[&str] = &[
-        "have you ",
-        "remind me",
-        "last time",
-        "previous conversation",
-        "previous chat",
-        "you recommended",
-        "you suggested",
-        "you provided",
-        "you told me",
-        "you gave me",
-        "you mentioned",
-        "you shared",
-        "we talked about",
-        "we discussed",
-    ];
-    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
-}
-
-#[inline]
-fn match_closed_chain_2(s: &str) -> bool {
-    const L: &[&str] = &[
-        "i'm planning",
-        "i'm looking",
-        "i'm about to",
-        "i'm working on",
-        "i'm updating",
-        "i'm thinking about",
-        "i'm trying to decide",
-        "i\u{2019}m planning",
-        "i\u{2019}m looking",
-        "i\u{2019}m about to",
-        "i\u{2019}m working on",
-        "i\u{2019}m updating",
-        "i\u{2019}m thinking about",
-        "i\u{2019}m trying to decide",
-    ];
-    L.iter().any(|p| s.starts_with(p))
-}
-
-#[inline]
-fn match_closed_chain_3(s: &str) -> bool {
-    const S: &[&str] = &["suggest", "prefer", "i'd like"];
-    const L: &[&str] = &[
-        "recommend",
-        "i would like",
-        "i'm looking",
-        "i'm working",
-        "i'm planning",
-        "can you help me",
-    ];
-    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
-}
-
-#[inline]
-fn match_closed_chain_4(s: &str) -> bool {
-    const S: &[&str] = &["thanks", "got it", "awesome"];
-    const L: &[&str] = &[
-        "this plan looks",
-        "that looks ",
-        "that sounds ",
-        "thank you",
-        "great idea",
-    ];
-    S.iter().any(|p| s.starts_with(p)) || L.iter().any(|p| s.starts_with(p))
-}
-
-#[inline]
-fn match_closed_chain_5(s: &str) -> bool {
-    const S: &[&str] = &["suggest", "prefer", "i'd like"];
-    const L: &[&str] = &[
-        "recommend",
-        "i would like",
-        "i'm looking",
-        "i'm working",
-        "i'm planning",
-        "can you help me",
-    ];
-    S.iter().any(|p| s.contains(p)) || L.iter().any(|p| s.contains(p))
 }

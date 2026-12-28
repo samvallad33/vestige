@@ -1,10 +1,10 @@
 # Vestige
 
-Stateful control plane for Claude Code, Cursor, and MCP agents in Rust. Pre-execution authority, causal memory, and signed commit provenance that stop agents from breaking your repo or forgetting decisions.
+**`BLOCK -> WALK -> LOCK`** for Claude Code, Cursor, Codex, and Gemini CLI in pure Rust. Native `PreToolUse` / `Stop` hooks block destructive commands and uninspected edits, **RSB backward tracing** (`causal_walk`) walks straight from a failure to the original decision, and Strata locks verified commit provenance and rules into a local BLAKE3 ledger so nothing is lost across compaction.
 
 [![Rust](https://img.shields.io/badge/Rust-000000)](https://github.com/samvallad33/vestige)
 [![License: AGPL-3.0](https://img.shields.io/github/license/samvallad33/vestige)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/samvallad33/vestige)](https://github.com/samvallad33/vestige/releases/tag/v7.2.2)
+[![Release](https://img.shields.io/github/v/release/samvallad33/vestige)](https://github.com/samvallad33/vestige/releases/tag/v7.2.4)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/samvallad33/vestige/badge)](https://securityscorecards.dev/viewer/?uri=github.com/samvallad33/vestige)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18505/badge)](https://www.bestpractices.dev/projects/18505)
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/vestige)](https://artifacthub.io/packages/search?repo=vestige)
@@ -17,32 +17,32 @@ Stateful control plane for Claude Code, Cursor, and MCP agents in Rust. Pre-exec
 ## Install in one command
 
 ```bash
+# Windows PowerShell installer (all 5 binaries + vestige init --guard)
+irm https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.ps1 | iex
+
+# macOS / Linux shell installer (all 5 binaries + vestige init --guard)
+curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.sh | sh
+
 # macOS / Linux via Homebrew
 brew install samvallad33/tap/vestige
 
 # Cross-platform via uvx (PyPI binary wheels)
 uvx vestige-mcp
-
-# macOS / Linux shell installer (all 5 binaries)
-curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.sh | sh
-
-# Windows PowerShell installer (all 5 binaries)
-irm https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.ps1 | iex
 ```
 
-Each installer verifies SHA-256 checksums and installs `vestige-mcp`, `vestige`, `vestige-hook`, `vestige-restore`, and `vestige-upgrade` locally. Restart your editor once connected.
+Each installer verifies SHA-256 checksums, installs `vestige-mcp`, `vestige`, `vestige-hook`, `vestige-restore`, and `vestige-upgrade`, and runs `vestige init --guard` (registering hooks directly in `~/.claude/settings.json`, writing a compaction-proof `.claude/rules/vestige-live.md` inside git repos, and wiring Cursor, Codex CLI, and Gemini CLI with Windows-safe paths).
 
 <details>
 <summary>Scoop, Docker OCI, standalone binaries, manual MCP JSON, Nix, and GitHub Actions</summary>
 
 - Scoop on Windows via Main bucket: `scoop install vestige`
 - Mise / Aqua: `mise use -g aqua:samvallad33/vestige`
-- OCI container: `docker run -i --rm ghcr.io/samvallad33/vestige:7.2.2`
-- Prebuilt binaries for macOS, Linux, Windows, and Android: [GitHub Releases v7.2.2](https://github.com/samvallad33/vestige/releases/tag/v7.2.2)
+- OCI container: `docker run -i --rm ghcr.io/samvallad33/vestige:7.2.4`
+- Prebuilt binaries for macOS, Linux, Windows, and Android: [GitHub Releases v7.2.4](https://github.com/samvallad33/vestige/releases/tag/v7.2.4)
 - Nix: `nix run github:samvallad33/vestige`
 - Manual MCP config: `{"mcpServers":{"vestige":{"command":"uvx","args":["vestige-mcp"]}}}`
 - Proof-Carrying PR Action: `uses: samvallad33/proof-carrying-pr-action@v1`
-- Causal Gate and Shield PR Action: `uses: samvallad33/vestige@v7.2.2`
+- Causal Gate and Shield PR Action: `uses: samvallad33/vestige@v7.2.4`
 
 </details>
 

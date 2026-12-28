@@ -10,7 +10,6 @@ pub mod lockfile;
 mod log;
 mod mesh_head;
 mod replica;
-pub mod segment_lock;
 mod sync;
 
 pub use error::{HaltDetail, StrataError};
@@ -28,9 +27,6 @@ pub use log::{
 };
 pub use mesh_head::{MESH_HEAD_DOMAIN, SignedHead, head_message, sign_head, verify_head};
 pub use replica::{ReplicaLog, ReplicaStep, read_replica_frames};
-pub use segment_lock::{
-    SealLevel, SealReceipt, seal_segment, unseal_segment_owner, verify_segment_seal,
-};
 #[cfg(feature = "failpoints")]
 pub use sync::failpoints;
 

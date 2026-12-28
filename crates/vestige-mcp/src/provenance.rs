@@ -177,17 +177,31 @@ fn check_object_claims(
     obj: &serde_json::Map<String, Value>,
     allow_verified_commit_receipt: bool,
     is_control_plane: bool,
+    allow_pinned_preflight: bool,
 ) -> Result<(), String> {
     for field in ["tags", "attributes", "entities"] {
         if let Some(arr) = obj.get(field).and_then(Value::as_array) {
             for val in arr {
                 if let Some(claim) = val.as_str() {
-                    if is_control_plane && claim.trim().eq_ignore_ascii_case("owner-directive") {
+                    let low = claim.trim().to_ascii_lowercase();
+                    if is_control_plane
+                        && (matches!(
+                            low.as_str(),
+                            "owner-directive"
+                                | "owner"
+                                | "owner-rule"
+                                | "pinned"
+                                | "hard-constraint"
+                                | "standing-rule"
+                                | "verified"
+                        ) || low.starts_with("fix-"))
+                    {
                         continue;
                     }
-                    if is_control_plane
-                        && allow_verified_commit_receipt
-                        && claim.trim().eq_ignore_ascii_case("actor:human-git")
+                    if allow_pinned_preflight && field == "tags" && low == "pinned" {
+                        continue;
+                    }
+                    if is_control_plane && allow_verified_commit_receipt && low == "actor:human-git"
                     {
                         continue;
                     }
@@ -213,20 +227,41 @@ pub fn reject_reserved_provenance_claims(
 }
 
 /// Surface-aware variant of [`reject_reserved_provenance_claims`]: permits explicit
-/// `owner-directive` writes strictly when `is_control_plane` is true while still rejecting
-/// all other forged system actors, waivers, and receipts.
+/// control-plane authority tags strictly when `is_control_plane` is true while still rejecting
+/// all forged system actors, waivers, and receipts.
 pub fn reject_reserved_provenance_claims_for_surface(
     raw_args: &Value,
     allow_verified_commit_receipt: bool,
     is_control_plane: bool,
 ) -> Result<(), String> {
+    reject_reserved_provenance_claims_ext(
+        raw_args,
+        allow_verified_commit_receipt,
+        is_control_plane,
+        false,
+    )
+}
+
+/// Extended variant that allows read-only dry-run preflight (`previewTagSuggestions: true`,
+/// zero Strata writes) to preview a `pinned` tag without loosening write-path enforcement.
+pub fn reject_reserved_provenance_claims_ext(
+    raw_args: &Value,
+    allow_verified_commit_receipt: bool,
+    is_control_plane: bool,
+    allow_pinned_preflight: bool,
+) -> Result<(), String> {
     if let Some(obj) = raw_args.as_object() {
-        check_object_claims(obj, allow_verified_commit_receipt, is_control_plane)?;
+        check_object_claims(
+            obj,
+            allow_verified_commit_receipt,
+            is_control_plane,
+            allow_pinned_preflight,
+        )?;
     }
     if let Some(items) = raw_args.get("items").and_then(Value::as_array) {
         for item in items {
             if let Some(item_obj) = item.as_object() {
-                check_object_claims(item_obj, false, is_control_plane)?;
+                check_object_claims(item_obj, false, is_control_plane, false)?;
             }
         }
     }

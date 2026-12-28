@@ -9,7 +9,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::time::Instant;
 
 use chrono::Utc;
@@ -22,6 +22,10 @@ use vestige_hook::egraph_fence::{
 use vestige_hook::passport::{
     CapabilityContext, Caveat, SubagentPassport, derive_store_passport_secret, revoke_passport,
 };
+
+#[path = "support/isolation.rs"]
+mod isolation;
+use isolation::hook_command;
 
 const HOOK_BIN: &str = env!("CARGO_BIN_EXE_vestige-hook");
 
@@ -54,7 +58,7 @@ const ALL_24_DIALECTS: [&str; 24] = [
 
 fn run_hook_raw(home_dir: &Path, data_dir: &Path, args: &[&str], stdin_body: &str) -> Output {
     let op_home = home_dir.join(".operator");
-    let mut child = Command::new(HOOK_BIN)
+    let mut child = hook_command(HOOK_BIN, home_dir)
         .args(args)
         .env("HOME", home_dir)
         .env("USERPROFILE", home_dir)
@@ -181,20 +185,17 @@ fn all_24_ide_dialects_across_6_lifecycle_events_honor_wire_contracts() {
                     let ok = if *expect_deny {
                         let is_exit2_dialect = matches!(
                             *dialect,
-                            "windsurf"
-                                | "devin"
-                                | "devin-desktop"
-                                | "kiro"
-                                | "amazon-q"
-                                | "goose"
-                                | "crush"
+                            "windsurf" | "kiro" | "amazon-q" | "goose" | "crush"
                         );
                         if is_exit2_dialect {
                             code == Some(2) && stderr.contains("OP-001")
                         } else {
                             code == Some(0)
                                 && serde_json::from_str::<Value>(&stdout).is_ok_and(|v| {
-                                    v.get("decision").and_then(Value::as_str) == Some("deny")
+                                    matches!(
+                                        v.get("decision").and_then(Value::as_str),
+                                        Some("deny" | "block")
+                                    )
                                         || v.get("permission").and_then(Value::as_str)
                                             == Some("deny")
                                         || v.get("permissionDecision").and_then(Value::as_str)
@@ -281,17 +282,47 @@ fn full_payload_permit_sha256_rejects_every_field_swap_and_accepts_canonical_key
     let permits_dir = data_dir.join("permits");
     fs::create_dir_all(&permits_dir).expect("mkdir permits");
     let permit_path = permits_dir.join(format!("{digest}.json"));
-    fs::write(
-        &permit_path,
-        json!({
-            "action_digest": digest,
-            "expires": Utc::now().timestamp() + 300,
-            "single_use": true,
-            "by": "owner"
-        })
-        .to_string(),
-    )
-    .expect("write permit");
+    let expires = Utc::now().timestamp() + 300;
+    let mut permit = json!({
+        "action_digest": digest,
+        "expires": expires,
+        "single_use": true,
+        "by": "owner"
+    });
+    fs::write(&permit_path, permit.to_string()).expect("write permit");
+
+    // Unsigned, this permit is refused on the exact approved request and stays unspent.
+    let unsigned = run_hook_raw(
+        &home_dir,
+        &data_dir,
+        &[
+            "gate",
+            "--source",
+            "claude",
+            "--data-dir",
+            data_str,
+            "--no-receipt",
+        ],
+        &approved_req.to_string(),
+    );
+    assert_eq!(
+        unsigned.status.code(),
+        Some(2),
+        "an unsigned permit MUST NOT allow the call"
+    );
+    assert!(
+        permit_path.is_file(),
+        "a refused unsigned permit must not be consumed"
+    );
+
+    // Sign the same permit with the owner's key, which lives in the Operator home.
+    let key = [7_u8; 32];
+    fs::write(op_home.join(vestige_hook::permit::KEY_FILE), key).expect("write permit key");
+    permit.as_object_mut().expect("permit object").insert(
+        "sig".to_string(),
+        json!(vestige_hook::permit::sign(&key, &digest, expires)),
+    );
+    fs::write(&permit_path, permit.to_string()).expect("write signed permit");
 
     // 2. Every single tampered field variant MUST be rejected (exit 2) without consuming the permit!
     let tampered_variants = [
@@ -505,7 +536,7 @@ fn concurrent_subagent_passport_revocation_is_strictly_linearizable() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, .. ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(96), failure_persistence: None, .. ProptestConfig::default() })]
 
     #[test]
     fn proptest_slotted_egraph_shell_equivalence_and_congruence(

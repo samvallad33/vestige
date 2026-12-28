@@ -60,10 +60,10 @@ fn env_auth_token() -> Option<String> {
     }
     if token.len() < MIN_TOKEN_LENGTH {
         warn!(
-            "VESTIGE_AUTH_TOKEN is only {} chars (recommended >= {MIN_TOKEN_LENGTH}). \
-             Short tokens are vulnerable to brute-force attacks.",
+            "VESTIGE_AUTH_TOKEN is only {} chars (< {MIN_TOKEN_LENGTH}); rejecting weak token fail-closed.",
             token.len()
         );
+        return None;
     }
     Some(token)
 }

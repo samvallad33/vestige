@@ -685,7 +685,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
         "Stop after 3-tool remember(supersedes=[...]) must succeed with 0 deadlocks: code={stop2_code} out={stop2_out} err={stop2_err}"
     );
 
-    // 5. Verify `STOP_BLOCK_CAP <= 2` finite bound (never infinite loop across repeated Stop calls).
+    // 5. Verify Stop never gives up: every repeated Stop blocks while the debt is open.
     let cap_session = "sess-gate4-finite-stop-cap";
     let _ = dispatch_hook(
         &hook_bin,
@@ -713,7 +713,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
     );
 
     let mut total_blocks = 0usize;
-    for attempt in 1..=4 {
+    for attempt in 1..=10 {
         let (sc, so, se) = dispatch_hook(
             &hook_bin,
             "Stop",
@@ -725,21 +725,14 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
                 "last_assistant_message": "All tests pass and cargo test is green across the workspace."
             }),
         );
-        if is_hook_blocked(sc, &so) {
-            total_blocks += 1;
-            assert!(
-                attempt <= 2,
-                "STOP_BLOCK_CAP <= 2 violated on attempt #{attempt}: code={sc} out={so} err={se}"
-            );
-        } else if attempt >= 3 {
-            assert!(
-                !is_hook_blocked(sc, &so),
-                "attempt #{attempt} must not block after finite cap: code={sc} out={so} err={se}"
-            );
-        }
+        assert!(
+            is_hook_blocked(sc, &so),
+            "Stop must still block on attempt #{attempt}: code={sc} out={so} err={se}"
+        );
+        total_blocks += 1;
     }
-    assert!(
-        total_blocks <= 2,
-        "STOP_BLOCK_CAP must enforce <= 2 blocks, observed {total_blocks}"
+    assert_eq!(
+        total_blocks, 10,
+        "Stop must block all 10 attempts while the debt is open"
     );
 }

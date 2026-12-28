@@ -4,6 +4,13 @@
 
 use super::*;
 
+#[path = "pairing/classify.rs"]
+mod classify;
+#[path = "pairing/on_event.rs"]
+mod on_event;
+pub(in crate::tools::reflex) use classify::*;
+pub(in crate::tools::reflex) use on_event::*;
+
 pub(super) const MAX_FIXES: usize = 1000;
 const OPEN_KEEP: usize = 32;
 const EDITED_KEEP: usize = 20;
@@ -30,6 +37,7 @@ pub(super) struct OpenFailure {
     pub extra_nodes: Vec<String>,
     pub tool: String,
     pub words: String,
+    pub target: String,
     pub agent: String,
     pub edited: Vec<String>,
 }
@@ -44,24 +52,7 @@ pub(super) struct Failure {
 }
 
 pub(super) fn is_shell(tool: &str) -> bool {
-    let leaf = tool.rsplit("__").next().unwrap_or(tool);
-    matches!(
-        leaf.to_ascii_lowercase().as_str(),
-        "bash"
-            | "powershell"
-            | "shell"
-            | "local_shell"
-            | "exec"
-            | "exec_command"
-            | "execute"
-            | "execute_command"
-            | "run_shell_command"
-            | "run_command"
-            | "run_terminal_cmd"
-            | "terminal"
-            | "send_command_input"
-            | "container.exec"
-    )
+    vestige_hook::rules::is_shell_tool_name(tool)
 }
 
 fn segment(command: &str) -> Vec<String> {
@@ -117,14 +108,32 @@ pub(super) fn mask(line: &str) -> String {
                 "<path>".to_string()
             } else if w.len() >= 7 && w.chars().all(|c| c.is_ascii_hexdigit()) {
                 "<hex>".to_string()
-            } else {
+            } else if is_volatile_number(w) {
                 w.chars()
                     .map(|c| if c.is_ascii_digit() { '#' } else { c })
                     .collect()
+            } else {
+                w.to_string()
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Numbers that differ between two runs of one failure: timestamps, epoch
+/// values, long ids and durations. Ports, status codes and error numbers are
+/// what tell two failures apart, so they stay. Keeping a number can only cost a
+/// match; masking it can hand back another failure's fix.
+fn is_volatile_number(word: &str) -> bool {
+    if word.chars().filter(char::is_ascii_digit).count() >= 6 {
+        return true;
+    }
+    let bare = word.trim_end_matches([',', '.', ')', ']', ';', ':']);
+    ["ms", "s"].iter().any(|unit| {
+        bare.strip_suffix(unit).is_some_and(|number| {
+            !number.is_empty() && number.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+    })
 }
 
 pub(super) fn parse_exit_code_line(line: &str) -> Option<i64> {
@@ -134,105 +143,6 @@ pub(super) fn parse_exit_code_line(line: &str) -> Option<i64> {
         .trim_end_matches('.')
         .parse::<i64>()
         .ok()
-}
-
-pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) -> Option<Failure> {
-    const IGNORED_MARKERS: &[&str] = &[
-        "doesn't want to proceed",
-        "user rejected",
-        "request interrupted",
-        "permission denied by user",
-        "hook error",
-        "operator: stopped",
-        "blocked by hook",
-        "tool call denied by pre-tool hook",
-        "denied by pre-tool hook",
-    ];
-    const MISSING_MARKERS: &[&str] = &[
-        "no such file",
-        "does not exist",
-        "cannot find path",
-        "cannot find the path",
-        "itemnotfoundexception",
-        "pathnotfound",
-        "enoent",
-        "not found",
-        "could not find",
-        "not recognized",
-        "commandnotfoundexception",
-    ];
-    const READ_MISSING_MARKERS: &[&str] = &[
-        "does not exist",
-        "no such file",
-        "enoent",
-        "cannot find path",
-        "cannot find the path",
-        "not found",
-    ];
-    if interrupt || tool.is_empty() {
-        return None;
-    }
-    let lower = error.to_lowercase();
-    if IGNORED_MARKERS.iter().any(|m| lower.contains(m)) {
-        return None;
-    }
-    let mut exit = None;
-    let mut line = String::new();
-    for l in error.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if let Some(n) = parse_exit_code_line(l) {
-            exit = Some(n);
-            continue;
-        }
-        if l.contains("characters truncated]") {
-            continue;
-        }
-        line = trim_chars(l, 200);
-        break;
-    }
-    let words = words_of(tool, command);
-    if is_shell(tool) {
-        let seg = segment(command);
-        let prog = seg
-            .first()
-            .map_or_default(|w| program(w))
-            .to_ascii_lowercase();
-        let probe = match prog.as_str() {
-            "ls" | "dir" | "get-childitem" | "gci" | "test" | "[" | "test-path" | "stat"
-            | "which" | "where" | "where.exe" | "get-command" | "gcm" | "type" | "command"
-            | "file" | "readlink" | "realpath" | "grep" | "egrep" | "fgrep" | "rg" | "ag"
-            | "ack" | "select-string" | "findstr" | "pgrep" | "pidof" | "diff" | "cmp" => {
-                exit == Some(1) || MISSING_MARKERS.iter().any(|m| lower.contains(m))
-            }
-            "git" => {
-                let sub = seg.get(1).map_or("", String::as_str);
-                exit == Some(1)
-                    && (sub == "grep"
-                        || (sub == "diff"
-                            && (command.contains("--quiet") || command.contains("--exit-code"))))
-            }
-            _ => false,
-        };
-        if probe {
-            return None;
-        }
-    } else if matches!(
-        tool.to_ascii_lowercase().as_str(),
-        "read" | "read_file" | "read_files" | "view" | "view_file" | "list_dir" | "list_files"
-    ) && READ_MISSING_MARKERS.iter().any(|m| lower.contains(m))
-    {
-        return None;
-    }
-    if line.is_empty() {
-        line = exit.map_or_else(|| "failed".into(), |e| format!("exit {e}"));
-    }
-    let sig = sha256_prefix(&format!("{tool}\n{words}\n{}", mask(&line)), 16);
-    Some(Failure {
-        tool: tool.to_string(),
-        words,
-        exit,
-        line,
-        sig,
-    })
 }
 
 pub(super) fn redact(command: &str) -> String {
@@ -471,159 +381,6 @@ async fn stored_fix(ctx: &Ctx<'_>, sig: &str) -> Option<(String, String, String)
 pub(super) struct Paired {
     pub wrote: Vec<Value>,
     pub tell: Vec<String>,
-}
-
-pub(super) async fn on_event(
-    global: &Arc<std::sync::Mutex<Global>>,
-    ctx: &Ctx<'_>,
-    inp: &Input,
-) -> Paired {
-    let mut out = Paired::default();
-    if inp.session.is_empty() {
-        return out;
-    }
-    match inp.event.as_str() {
-        "PostToolUseFailure" => {
-            if super::enforce::is_vestige_tool_name(&inp.tool) {
-                return out;
-            }
-            let combined_err = if inp.stderr.trim().is_empty() {
-                inp.error.clone()
-            } else {
-                format!("{}\n{}", inp.error, inp.stderr)
-            };
-            let Some(f) = classify(&inp.tool, &inp.command, &combined_err, inp.interrupt) else {
-                return out;
-            };
-            let (known, last_write) = {
-                let Ok(mut g) = global.lock() else {
-                    return out;
-                };
-                (
-                    lookup(&g.p.fixes, &f.sig).cloned(),
-                    g.session(&inp.session).last_write.clone(),
-                )
-            };
-            let earlier = match known {
-                Some(fx) => Some((
-                    fx.failure,
-                    fx.fix,
-                    format!("Command that worked: `{}`", fx.command),
-                )),
-                None => stored_fix(ctx, &f.sig).await,
-            };
-            let reopen_of = earlier.as_ref().map(|(_, fix, _)| fix.clone());
-            if let Some((failure, fix, how)) = earlier {
-                out.tell.push(format!(
-                    "Reflex: this exact failure happened before (signature fail-{}). Failure {failure} was fixed, \
-                     recorded as {fix} through a closed_by edge. {} Try that first.",
-                    f.sig,
-                    how.trim_end_matches('.')
-                ));
-            }
-            match ingest(
-                ctx,
-                failure_item(inp, &f, last_write.as_deref(), reopen_of.as_deref()),
-            )
-            .await
-            {
-                Ok(node) => {
-                    out.wrote.push(
-                        json!({"kind": "failure", "memory": node, "signature": f.sig, "new": true}),
-                    );
-                    if let Ok(mut g) = global.lock() {
-                        let s = g.session(&inp.session);
-                        let mut extra_nodes = Vec::new();
-                        let mut prior_edited = Vec::new();
-                        s.open_failures.retain(|o| {
-                            if o.sig != f.sig {
-                                return true;
-                            }
-                            if !o.node.is_empty() && !extra_nodes.contains(&o.node) {
-                                extra_nodes.push(o.node.clone());
-                            }
-                            for ex in &o.extra_nodes {
-                                if !extra_nodes.contains(ex) {
-                                    extra_nodes.push(ex.clone());
-                                }
-                            }
-                            for ed in &o.edited {
-                                if !prior_edited.contains(ed) && prior_edited.len() < EDITED_KEEP {
-                                    prior_edited.push(ed.clone());
-                                }
-                            }
-                            false
-                        });
-                        cap_vec_tail(&mut extra_nodes, EXTRA_KEEP);
-                        s.open_failures.push(OpenFailure {
-                            sig: f.sig.clone(),
-                            node: node.clone(),
-                            extra_nodes,
-                            tool: f.tool.clone(),
-                            words: f.words.clone(),
-                            agent: inp.agent.clone(),
-                            edited: prior_edited,
-                        });
-                        cap_vec_tail(&mut s.open_failures, OPEN_KEEP);
-                    }
-                    spawn_lessons(global, ctx, inp.session.clone(), node);
-                }
-                Err(e) => tracing::warn!(error = %e, "reflex could not record a tool failure"),
-            }
-        }
-        "PostToolUse" => {
-            let edits = super::enforce::is_edit_tool(&inp.tool);
-            let matched_opens: Vec<OpenFailure> = {
-                let Ok(mut g) = global.lock() else {
-                    return out;
-                };
-                let s = g.session(&inp.session);
-                if edits && !inp.file.is_empty() {
-                    for o in s.open_failures.iter_mut().filter(|o| o.agent == inp.agent) {
-                        if !o.edited.contains(&inp.file) && o.edited.len() < EDITED_KEEP {
-                            o.edited.push(inp.file.clone());
-                        }
-                    }
-                }
-                let words = words_of(&inp.tool, &inp.command);
-                if words.is_empty() {
-                    Vec::new()
-                } else {
-                    let (closed, kept): (Vec<_>, Vec<_>) =
-                        s.open_failures.drain(..).partition(|o| {
-                            o.tool == inp.tool && o.agent == inp.agent && o.words == words
-                        });
-                    s.open_failures = kept;
-                    closed
-                }
-            };
-            for open in matched_opens {
-                match ingest(ctx, fix_item(inp, &open)).await {
-                    Ok(fix) => {
-                        out.wrote.push(json!({"kind": "fix", "memory": fix, "closes": open.node, "signature": open.sig, "new": true}));
-                        if let Ok(mut g) = global.lock() {
-                            upsert(
-                                &mut g.p.fixes,
-                                &open.sig,
-                                Fix {
-                                    failure: open.node.clone(),
-                                    fix,
-                                    command: redact(&inp.command),
-                                    files: open.edited,
-                                    ts: now_rfc3339_secs(),
-                                },
-                                MAX_FIXES,
-                            );
-                            g.dirty = true;
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "reflex could not record a fix"),
-                }
-            }
-        }
-        _ => {}
-    }
-    out
 }
 
 pub(super) fn faded_lessons(walk: &Value) -> Vec<(String, f64, String)> {

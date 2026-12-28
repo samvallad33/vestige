@@ -28,8 +28,7 @@ pub async fn ws_handler(
         let lower = origin.to_ascii_lowercase();
         let allowed = lower.starts_with("http://127.0.0.1:")
             || lower.starts_with("http://localhost:")
-            || lower.starts_with("http://[::1]:")
-            || lower == "http://[::1]";
+            || lower.starts_with("http://[::1]:");
         #[cfg(debug_assertions)]
         let allowed = allowed
             || lower == "http://localhost:5173"

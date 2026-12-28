@@ -232,7 +232,14 @@ pub fn format_host_response(
         "antigravity" => {
             if is_denied {
                 ok_json(json!({ "decision": "deny", "reason": gate_msg }))
-            } else if let Some(c) = ctx {
+            } else if let Some(c) = ctx
+                && !matches!(
+                    event,
+                    CanonicalEvent::PreToolUse
+                        | CanonicalEvent::PostToolUse
+                        | CanonicalEvent::PostToolUseFailure
+                )
+            {
                 ok_json(json!({
                     "injectSteps": [{ "systemMessage": { "systemMessage": c } }]
                 }))
@@ -248,7 +255,12 @@ pub fn format_host_response(
                 spec.insert("permissionDecisionReason".into(), json!(gate_msg));
             }
             if let Some(c) = ctx {
-                spec.insert("additionalContext".into(), json!(c));
+                const CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS: usize = 9_500;
+                let capped = match c.char_indices().nth(CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS) {
+                    Some((byte_idx, _)) => c.get(..byte_idx).unwrap_or(c),
+                    None => c,
+                };
+                spec.insert("additionalContext".into(), json!(capped));
             }
             if spec.len() <= 1 {
                 ok_json(json!({}))
@@ -266,7 +278,7 @@ pub fn dispatch_native_hook(
     write_receipt: bool,
 ) -> HookDispatchResult {
     let event = CanonicalEvent::parse(raw_event);
-    let trimmed_stdin = raw_stdin.trim();
+    let trimmed_stdin = raw_stdin.trim_start_matches('\u{FEFF}').trim();
     let parsed: Value = match serde_json::from_str::<Value>(trimmed_stdin) {
         Ok(v) if !trimmed_stdin.is_empty() && v.is_object() => v,
         _ => {
