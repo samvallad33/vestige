@@ -142,7 +142,7 @@ mod tests {
         }
         let clean = verify_path(&dir);
         assert!(clean.ok, "clean live store must pass: {}", clean.json);
-        assert!(clean.failures.is_empty());
+        assert_eq!(clean.failures, [] as [std::string::String; 0]);
 
         std::fs::write(dir.join("store.meta"), b"BADMAGIC").expect("corrupt store.meta");
         let bad = verify_path(&dir);

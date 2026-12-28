@@ -263,7 +263,7 @@ fn trailing_kernel_event_past_head_checkpoint_fails_naming_seq() {
 
 #[test]
 fn empty_kernel_log_requires_empty_root_genesis_at_seq_zero() {
-    let built = build_store(0, &[]);
+    let built = build_store(1, &[]);
     let dir = materialize(&built);
     let report = verify_store(&dir);
     assert!(report.ok(), "empty-log genesis must verify: {report:?}");

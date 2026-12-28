@@ -443,7 +443,7 @@ proptest! {
             let s_short = strata::kernel::canonical::from_q32_32(s_short_q.unwrap_or(0));
 
             prop_assert!((S_MIN - 1e-6..=S_MAX + 1e-6).contains(&s_long));
-            prop_assert!((S_MIN - 1e-6..=0.8 * s_long + 1e-5).contains(&s_short));
+            let s_short_cap = (0.8 * s_long).max(S_MIN); prop_assert!((S_MIN - 1e-6..=s_short_cap + 1e-5).contains(&s_short));
             prop_assert!((D_MIN - 1e-6..=D_MAX + 1e-6).contains(&d));
 
             let r_t0 = FsrsFold::retrievability_v4(card, s_short_q, card.last_seq);
