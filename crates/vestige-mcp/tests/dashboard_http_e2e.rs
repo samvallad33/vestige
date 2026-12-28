@@ -58,7 +58,6 @@ mod origin_and_reads;
 mod record_views;
 #[path = "dashboard_http_e2e/telemetry_views.rs"]
 mod telemetry_views;
-use leases_and_streams::*;
 
 const PORT: u16 = 47512;
 const HOST: &str = "127.0.0.1:47512";

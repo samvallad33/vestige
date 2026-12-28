@@ -1,5 +1,5 @@
 use super::{
-    BorshDeserialize, BorshSerialize, Duration, File, HEAD_SIG, HEAD_STATE, MAX_BATCH_FRAMES, Path,
+    BorshDeserialize, BorshSerialize, File, HEAD_SIG, HEAD_STATE, MAX_BATCH_FRAMES, Path,
     Signature, Signer, SigningKey, Site, StrataError, SyncPurpose, Write, format, fs, io, sync,
 };
 
