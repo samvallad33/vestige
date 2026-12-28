@@ -85,11 +85,11 @@ pub(super) fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) 
         .then(|| why_empty(storage, scope, &walk.starts));
     let empty_because = empty.as_ref().map(|(why, _)| {
         let mut text = match &walk.upstream_note {
-            Some(note) => +"{why}. {note}"),
+            Some(note) => format!("{why}. {note}"),
             None => why.clone(),
         };
         if let Some(note) = &walk.ancestry_note {
-            text = +"{text}. {note}");
+            text = format!("{text}. {note}");
         }
         text
     });
@@ -154,9 +154,7 @@ pub(super) fn build_ingest_hints(walk: &WalkOut, _scope: &str) -> Option<Vec<Val
         hints.push(json!({
             "code": "missing_file_anchor",
             "paths": unresolved_files,
-            "action": +
-                "Save memories with remember(..., files=[...]) (or run vestige ingest-git in CLI) so stack_frame/failing_test resolves to exact file: anchors."
-            ),
+            "action": "Save memories with remember(..., files=[...]) (or run vestige ingest-git in CLI) so stack_frame/failing_test resolves to exact file: anchors.",
         }));
     }
     if walk.not_followed.edges > 0 {
@@ -199,7 +197,7 @@ pub(super) fn why_empty(storage: &Arc<Storage>, scope: &str, starts: &[String]) 
             }
         }
     }
-    let mut why = +
+    let mut why = format!(
         "no recorded causal edge (closed_by, corrects, derived_from, evidence_of, touched) leads upstream from the start node{} in scope '{scope}'",
         if starts.len() == 1 { "" } else { "s" }
     );
@@ -218,7 +216,7 @@ pub(super) fn why_empty(storage: &Arc<Storage>, scope: &str, starts: &[String]) 
     if !non_causal.is_empty() {
         let kinds: Vec<String> = non_causal
             .iter()
-            .map(|(kind, count)| +"{count} {kind}"))
+            .map(|(kind, count)| format!("{count} {kind}"))
             .collect();
         let _ = write!(
             why,

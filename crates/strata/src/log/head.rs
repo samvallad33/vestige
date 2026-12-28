@@ -218,7 +218,7 @@ pub(super) fn publish_staged(dir: &Path, tmp_name: &str, live_name: &str) -> io:
                         && (err.kind() == io::ErrorKind::PermissionDenied
                             || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
                 {
-                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                     delay_ms = (delay_ms * 2).min(50);
                 }
                 Err(err) => return Err(err),
