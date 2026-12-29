@@ -47,7 +47,7 @@ pub fn build_focusing_inventory(
         });
 
     let edge_index = crate::strata_memory::all_raw_connections(storage)
-        .or_else(|| storage.get_all_connections().ok())
+        .or_else(|| storage.get_all_connections().ok()) // SILENT-OK: falls back to per-node connection lookup when bulk read is unavailable
         .map(build_edge_index);
 
     let mut fail_sig_counts: BTreeMap<String, u32> = BTreeMap::new();

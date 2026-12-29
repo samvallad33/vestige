@@ -183,10 +183,10 @@ pub(super) fn arm_hook_watchdog() {
     }
     if argv.get(1).map(String::as_str) == Some("dispatch") {
         if rt_lower.is_empty() {
-            rt_lower = argv.get(2).cloned().unwrap_or_default();
+            rt_lower = argv.get(2).cloned().unwrap_or_default(); // SILENT-OK: missing dispatch runtime arg falls back to empty string fail-closed
         }
         if event_lower.is_empty() {
-            event_lower = argv.get(3).cloned().unwrap_or_default();
+            event_lower = argv.get(3).cloned().unwrap_or_default(); // SILENT-OK: missing dispatch event arg falls back to empty string fail-closed
         }
     }
     let is_stop = event_lower.ends_with("stop");
@@ -327,9 +327,10 @@ fn write_reload_cooldown(data_dir: &Path, reply_sha: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let _ = fs::write(
+        // SILENT-OK: cooldown marker is best-effort throttling
         reload_cooldown_path(data_dir),
         format!("{GIT_SHA}:{reply_sha}:{now}\n"),
-    ); // SILENT-OK: cooldown marker is best-effort throttling
+    );
 }
 
 fn pid_is_vestige_mcp(pid: u32) -> Result<bool, String> {
@@ -458,7 +459,7 @@ pub(super) fn reload_stale_daemon(data_dir: &Path, reply_sha: &str) -> Result<bo
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
-                .is_ok_and(|s| s.success());
+                .is_ok_and(|s| s.success()); // SILENT-OK: kill -0 probe treats missing/exited pid as not alive
             if !alive {
                 break;
             }

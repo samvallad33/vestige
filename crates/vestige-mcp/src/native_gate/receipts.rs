@@ -286,11 +286,12 @@ pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) 
         }
         if fs::rename(&claimed_path, &expired_path).is_err() {
             let _ = fs::rename(
+                // SILENT-OK: expired claim cleanup fallback
                 &claimed_path,
                 permits.join(format!(
                     "{action_digest}.json.expired.{claim_pid}.{claim_nonce}"
                 )),
-            ); // SILENT-OK: expired claim cleanup fallback
+            );
         }
         return false;
     }
@@ -417,10 +418,9 @@ pub fn grant_single_use_permit(
         Some((expires, receipt_sig)),
     )?;
     let tmp_path = permit_path.with_extension("json.tmp");
-    fs::write(
-        &tmp_path,
-        serde_json::to_string_pretty(&body).unwrap_or_default(),
-    )?;
+    let permit_json = serde_json::to_string_pretty(&body)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    fs::write(&tmp_path, permit_json)?;
     if let Err(err) = fs::rename(&tmp_path, &permit_path) {
         let _ = fs::remove_file(&tmp_path); // SILENT-OK: temp cleanup before returning rename error
         return Err(err);

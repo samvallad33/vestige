@@ -175,7 +175,7 @@ impl IrohSession {
             .await
             .map_err(|_| MeshError::Transport("read timed out".into()))?
             .map_err(|err| MeshError::Transport(err.to_string()))?;
-        let _ = tokio::time::timeout(io_timeout, send.stopped()).await;
+        let _ = tokio::time::timeout(io_timeout, send.stopped()).await; // SILENT-OK: FIN is already queued and response is received; peer teardown can close early
         Ok(response)
     }
 

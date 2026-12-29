@@ -507,7 +507,7 @@ pub fn run_mcp_stdio_proxy(
         loop {
             match read_bounded_line(&mut reader, MAX_PROXY_LINE_BYTES) {
                 Ok(BoundedLine::Line(text)) => {
-                    let mut guard = out_relay.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut guard = out_relay.lock().unwrap_or_else(PoisonError::into_inner); // SILENT-OK: stdout mutex guards only serial line writes
                     if guard.write_all(text.as_bytes()).is_err() || guard.flush().is_err() {
                         break;
                     }
@@ -541,9 +541,9 @@ pub fn run_mcp_stdio_proxy(
                         "message": reason,
                     }
                 });
-                let mut guard = out_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-                let _ = writeln!(guard, "{resp}");
-                let _ = guard.flush();
+                let mut guard = out_mutex.lock().unwrap_or_else(PoisonError::into_inner); // SILENT-OK: stdout mutex guards only serial line writes
+                let _ = writeln!(guard, "{resp}"); // SILENT-OK: client stdout closed during error reply
+                let _ = guard.flush(); // SILENT-OK: client stdout closed during error reply
                 continue;
             }
             Ok(BoundedLine::Eof) | Err(_) => break,

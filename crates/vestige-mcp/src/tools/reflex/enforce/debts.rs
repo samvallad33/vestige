@@ -383,7 +383,7 @@ pub(super) fn debts(
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
                             .status()
-                            .is_ok_and(|st| st.success());
+                            .is_ok_and(|st| st.success()); // SILENT-OK: missing git HEAD skips created-then-deleted exemption
                         if has_head {
                             let in_head = std::process::Command::new("git")
                                 .args(["-C", root, "cat-file", "-e", &format!("HEAD:{path}")])
@@ -391,7 +391,7 @@ pub(super) fn debts(
                                 .stdout(std::process::Stdio::null())
                                 .stderr(std::process::Stdio::null())
                                 .status()
-                                .is_ok_and(|st| st.success());
+                                .is_ok_and(|st| st.success()); // SILENT-OK: absent HEAD file proves untracked create-then-delete
                             if !in_head {
                                 return false;
                             }

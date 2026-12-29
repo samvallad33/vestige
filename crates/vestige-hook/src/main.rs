@@ -380,7 +380,7 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                             .ok_or_else(|| std::io::Error::other("no parent"))
                             .and_then(fs::canonicalize)
                             .map(|p| {
-                                p.join(Path::new(&resolved_fp).file_name().unwrap_or_default())
+                                p.join(Path::new(&resolved_fp).file_name().unwrap_or_default()) // SILENT-OK: canonical parent fallback preserves original resolved_fp when filename is absent
                             })
                     })
                     .map_or_else(
@@ -2672,7 +2672,7 @@ fn main() {
         let (rt_lower, is_stop) = if argv.get(1).map(String::as_str) == Some("dispatch") {
             let ev = argv.get(3).map_or("", String::as_str);
             (
-                argv.get(2).cloned().unwrap_or_default(),
+                argv.get(2).cloned().unwrap_or_default(), // SILENT-OK: missing dispatch runtime arg falls back to empty string fail-closed
                 matches!(
                     ev,
                     "stop"
@@ -2686,7 +2686,7 @@ fn main() {
                 ),
             )
         } else if let Some(src_idx) = argv.iter().position(|a| a == "--source") {
-            (argv.get(src_idx + 1).cloned().unwrap_or_default(), false)
+            (argv.get(src_idx + 1).cloned().unwrap_or_default(), false) // SILENT-OK: missing --source value falls back to empty string fail-closed
         } else {
             (String::new(), false)
         };

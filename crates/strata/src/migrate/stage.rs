@@ -307,7 +307,7 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
         dir.sync_all()?;
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = path; // SILENT-OK: parent directory sync_all is Unix-only; Windows uses rename semantics
     Ok(())
 }
 

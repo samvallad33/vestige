@@ -91,6 +91,7 @@ pub(in crate::tools::reflex) fn compute_workspace_digests(
 
     let is_sha256 = fs::read_to_string(git_dir.join("config")).is_ok_and(|cfg| {
         // SILENT-OK: absent config defaults to SHA-1 object format
+        // SILENT-OK: absent config defaults to SHA-1 object format
         cfg.lines().any(|line| {
             let low = line.trim().to_ascii_lowercase();
             if let Some((k, v)) = low.split_once('=') {
@@ -160,13 +161,13 @@ pub(in crate::tools::reflex) fn compute_workspace_digests(
         let full = repo_root.join(&rel);
         let file_digest = match fs::metadata(&full) {
             Ok(meta) if meta.is_file() => {
-                let len_ok = u32::try_from(meta.len()).ok() == Some(index_size);
+                let len_ok = u32::try_from(meta.len()).ok() == Some(index_size); // SILENT-OK: oversized files force direct re-hash
                 let mtime_match = meta
                     .modified()
                     .ok() // SILENT-OK: missing mtime forces direct re-hash
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok()) // SILENT-OK: pre-epoch mtime forces direct re-hash
                     .is_some_and(|d| {
-                        u32::try_from(d.as_secs()).ok() == Some(mtime_sec)
+                        u32::try_from(d.as_secs()).ok() == Some(mtime_sec) // SILENT-OK: overflowing mtime forces direct re-hash
                             && d.subsec_nanos() == mtime_nsec
                     });
                 if len_ok && mtime_match {

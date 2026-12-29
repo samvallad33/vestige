@@ -218,7 +218,7 @@ pub(super) fn proactive_handle_lines(
                 let Ok(Some(node)) = storage.get_node(&id) else {
                     continue;
                 };
-                let _ = &held;
+                let _ = &held; // SILENT-OK: keeps held set referenced for future dedup filtering
                 if node.suppression_count > 0
                     || !node.is_currently_valid()
                     || !repo.matches(&node.tags)

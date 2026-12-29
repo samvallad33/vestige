@@ -179,7 +179,7 @@ pub fn try_load_last_good_snapshot(
     let expected_hex = String::from_utf8_lossy(&sig_bytes).trim().to_string();
     let actual = compute_last_good_mac(data_dir, &raw)?;
     let mac_ok = blake3::Hash::from_hex(expected_hex.as_str())
-        .is_ok_and(|given| given == blake3::Hash::from_bytes(actual));
+        .is_ok_and(|given| given == blake3::Hash::from_bytes(actual)); // SILENT-OK: malformed hex fails closed with mac_ok=false
     if !mac_ok {
         return Err(RuleStoreError::Sha256Mismatch {
             expected: "<redacted>".to_string(),

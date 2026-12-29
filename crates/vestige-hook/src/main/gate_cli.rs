@@ -205,11 +205,11 @@ pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, t
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             if !renamed {
-                let _ = fs::remove_file(&tmp);
+                let _ = fs::remove_file(&tmp); // SILENT-OK: best-effort temp cleanup after failed rename
             }
         }
         if lock_guard.is_some() {
-            let _ = fs::remove_file(&lock_path);
+            let _ = fs::remove_file(&lock_path); // SILENT-OK: best-effort lockfile cleanup on release
         }
     }
 }

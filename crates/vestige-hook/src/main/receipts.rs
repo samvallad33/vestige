@@ -235,11 +235,12 @@ pub(super) fn try_consume_permit_in_dir(
         }
         if fs::rename(&claimed_path, &expired_path).is_err() {
             let _ = fs::rename(
+                // SILENT-OK: expired claim cleanup fallback
                 &claimed_path,
                 permits.join(format!(
                     "{action_digest}.json.expired.{claim_pid}.{claim_nonce}"
                 )),
-            ); // SILENT-OK: expired claim cleanup fallback
+            );
         }
         return false;
     }
