@@ -54,57 +54,20 @@ pub(super) fn canonical_sha256_without_digest(val: &Value) -> String {
     sha256_hex(text.as_bytes())
 }
 
-pub(super) fn canonical_full_json_sha256(val: &Value) -> String {
-    let mut text = String::new();
-    write_canonical_json(val, &mut text, false);
-    sha256_hex(text.as_bytes())
-}
-
-pub(super) fn push_digest_field(hasher: &mut Sha256, field: &str) {
-    let len = u64::try_from(field.len()).unwrap_or(u64::MAX);
-    hasher.update(len.to_le_bytes());
-    hasher.update(field.as_bytes());
-}
-
 /// P0 Full-Payload Permit SHA-256 Binding:
 /// Binds `tool_name`, `cwd`, `command`, `file_path`, sorted `extra_paths`, `old_text`, `new_text`,
 /// AND canonical serialized `tool_input` SHA-256 into every single-use permit so payload-swap forgery fails 100%!
 pub(super) fn compute_action_digest(req: &EvalReq) -> String {
-    let cwd = req.cwd.as_deref().unwrap_or("").replace('\\', "/");
-    let cmd = req.command.as_deref().unwrap_or("");
-    let file = req.file_path.as_deref().unwrap_or("").replace('\\', "/");
-    let old_text = req.old_text.as_deref().unwrap_or("");
-    let new_text = req.new_text.as_deref().unwrap_or("");
-    let mut extras: Vec<String> = req
-        .extra_paths
-        .iter()
-        .map(|p| p.replace('\\', "/"))
-        .collect();
-    extras.sort();
-    let input_sha = canonical_full_json_sha256(&req.tool_input);
-
-    let mut hasher = Sha256::new();
-    hasher.update(b"vestige:permit-action-digest:v2\0");
-    push_digest_field(&mut hasher, &req.tool_name);
-    push_digest_field(&mut hasher, &cwd);
-    push_digest_field(&mut hasher, cmd);
-    push_digest_field(&mut hasher, &file);
-    let extra_count = u64::try_from(extras.len()).unwrap_or(u64::MAX);
-    hasher.update(extra_count.to_le_bytes());
-    for ex in &extras {
-        push_digest_field(&mut hasher, ex);
-    }
-    push_digest_field(&mut hasher, old_text);
-    push_digest_field(&mut hasher, new_text);
-    push_digest_field(&mut hasher, &input_sha);
-
-    hasher
-        .finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut out, b| {
-            let _ = write!(out, "{b:02x}");
-            out
-        })
+    permit::compute_action_digest_v2(
+        &req.tool_name,
+        req.cwd.as_deref(),
+        req.command.as_deref(),
+        req.file_path.as_deref(),
+        &req.extra_paths,
+        req.old_text.as_deref(),
+        req.new_text.as_deref(),
+        &req.tool_input,
+    )
 }
 
 pub(super) fn read_tail_window(
@@ -225,44 +188,86 @@ pub(super) fn try_consume_permit_in_dir(
     key_path: &Path,
     action_digest: &str,
 ) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CLAIM_NONCE: AtomicU64 = AtomicU64::new(1);
+
     if action_digest.is_empty() || !action_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let permit_path = permits.join(format!("{action_digest}.json"));
-    let Ok(raw) = fs::read_to_string(&permit_path) else {
+    let claim_pid = std::process::id();
+    let claim_nonce = CLAIM_NONCE.fetch_add(1, Ordering::Relaxed);
+    let claimed_path = permits.join(format!(
+        "{action_digest}.json.claim.{claim_pid}.{claim_nonce}"
+    ));
+    // Atomically claim the permit file before reading/verifying so concurrent callers cannot both consume it.
+    if fs::rename(&permit_path, &claimed_path).is_err() {
+        return false;
+    }
+    let restore = |claimed: &Path, orig: &Path| {
+        let _ = fs::rename(claimed, orig); // SILENT-OK: best-effort restore of unconsumed permit on refusal
+    };
+    let Ok(raw) = fs::read_to_string(&claimed_path) else {
+        restore(&claimed_path, &permit_path);
         return false;
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        restore(&claimed_path, &permit_path);
         return false;
     };
     let Some(recorded_ad) = val.get("action_digest").and_then(Value::as_str) else {
+        restore(&claimed_path, &permit_path);
         return false;
     };
     if recorded_ad != action_digest {
+        restore(&claimed_path, &permit_path);
         return false;
     }
     let Some(exp_ts) = parse_permit_expiry_epoch(&val) else {
+        restore(&claimed_path, &permit_path);
         return false;
     };
     let now = Utc::now().timestamp();
     if exp_ts <= now {
-        let _ = fs::rename(
-            &permit_path,
-            permits.join(format!("{action_digest}.json.expired")),
-        );
+        let expired_path = permits.join(format!("{action_digest}.json.expired"));
+        if expired_path.exists() {
+            let _ = fs::remove_file(&expired_path); // SILENT-OK: replace prior .expired marker on Windows
+        }
+        if fs::rename(&claimed_path, &expired_path).is_err() {
+            let _ = fs::rename(
+                &claimed_path,
+                permits.join(format!(
+                    "{action_digest}.json.expired.{claim_pid}.{claim_nonce}"
+                )),
+            ); // SILENT-OK: expired claim cleanup fallback
+        }
         return false;
     }
     if exp_ts.saturating_sub(now) > MAX_PERMIT_TTL_SECS {
+        restore(&claimed_path, &permit_path);
         return false;
     }
     if !permit::verify(key_path, action_digest, exp_ts, &val) {
+        restore(&claimed_path, &permit_path);
         return false;
     }
-    fs::rename(
-        &permit_path,
-        permits.join(format!("{action_digest}.json.used")),
-    )
-    .is_ok()
+    let used_path = permits.join(format!("{action_digest}.json.used"));
+    if used_path.exists() {
+        let _ = fs::remove_file(&used_path); // SILENT-OK: replace prior .used marker on Windows repeat approval
+    }
+    if fs::rename(&claimed_path, &used_path).is_err()
+        && fs::rename(
+            &claimed_path,
+            permits.join(format!(
+                "{action_digest}.json.used.{claim_pid}.{claim_nonce}"
+            )),
+        )
+        .is_err()
+    {
+        let _ = fs::remove_file(&claimed_path); // SILENT-OK: remove claimed file when finalizing .used fails
+        return false;
+    }
+    true
 }
 
 pub(super) fn try_consume_single_use_permit(
@@ -314,7 +319,11 @@ pub(super) fn append_receipt(
     );
     let lock_guard = acquire_receipt_lock(&lock_path)?;
     let today_last = read_last_receipt_digest(path);
-    let today_empty = fs::metadata(path).map_or(true, |m| m.len() == 0);
+    let today_empty = match fs::metadata(path) {
+        Ok(m) => m.len() == 0,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => return None,
+    };
     if today_last == GENESIS_PREV && !today_empty {
         return None;
     }
@@ -357,14 +366,14 @@ pub(super) fn append_receipt(
         provider_id: "vestige-hook-native".into(),
         latency_us: verdict.latency_us,
     };
-    receipt.digest = canonical_sha256_without_digest(
-        &serde_json::to_value(&receipt).unwrap_or_else(|_| json!({})),
-    );
+    let receipt_val = serde_json::to_value(&receipt).ok()?; // SILENT-OK: None fails closed without writing a corrupt chain line
+    receipt.digest = canonical_sha256_without_digest(&receipt_val);
+    let receipt_line = serde_json::to_string(&receipt).ok()?; // SILENT-OK: None fails closed without writing a corrupt chain line
     let write_res = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .and_then(|mut f| writeln!(f, "{}", serde_json::to_string(&receipt).unwrap_or_default()));
+        .and_then(|mut f| writeln!(f, "{receipt_line}"));
     drop(lock_guard);
     write_res.ok()?;
     Some(receipt)

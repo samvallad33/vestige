@@ -131,15 +131,23 @@ fn classify_node(
         return None;
     }
 
-    if direct_handle {
+    let is_authority_or_lesson = node.node_type == "rule"
+        || node.tags.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "owner-directive" | "pinned" | "operator-stop" | "lesson" | "correction"
+            )
+        });
+    if direct_handle || is_authority_or_lesson {
         let snippet = compact_trim(&node.content, MAX_SNIPPET_CHARS);
+        let kind = if direct_handle { "handle" } else { "lesson" };
         let summary = format!("Vestige Reflex: [{display_handle}] ({}) {snippet}", node.id);
         return Some((
             2,
             ProactiveInjection {
                 handle: display_handle.to_string(),
                 memory_id: node.id.clone(),
-                kind: "handle".to_string(),
+                kind: kind.to_string(),
                 invariant: String::new(),
                 rejected_alternatives: Vec::new(),
                 summary,
@@ -186,26 +194,31 @@ pub(super) fn proactive_handle_lines(
             continue;
         }
 
-        let file_cwd = target_repo_cwd(&raw, &inp.cwd);
-        let norm = normalize_repo_path(&raw, &file_cwd);
+        let raw_path = raw.strip_prefix("file:").unwrap_or(&raw);
+        let file_cwd = target_repo_cwd(raw_path, &inp.cwd);
+        let norm = normalize_repo_path(raw_path, &file_cwd);
         let repo = RepoScope::new(&file_cwd);
         let mut lookups = Vec::new();
-        if raw.starts_with("file:") || raw.starts_with("symbol:") {
+        if raw.starts_with("symbol:") || raw.starts_with("commit:") {
             push_unique(&mut lookups, &raw);
         } else if !norm.is_empty() {
             for anchor in anchor_paths(&norm) {
                 push_unique(&mut lookups, &format!("file:{anchor}"));
             }
+            if raw.starts_with("file:") {
+                push_unique(&mut lookups, &raw);
+            }
         }
         for lookup in lookups {
             let resolution = storage.resolve_handle(&lookup);
             for id in resolution.ids {
-                if retired.contains(&id) || held.contains(&id) || !seen_ids.insert(id.clone()) {
+                if retired.contains(&id) || !seen_ids.insert(id.clone()) {
                     continue;
                 }
                 let Ok(Some(node)) = storage.get_node(&id) else {
                     continue;
                 };
+                let _ = &held;
                 if node.suppression_count > 0
                     || !node.is_currently_valid()
                     || !repo.matches(&node.tags)

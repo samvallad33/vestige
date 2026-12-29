@@ -98,12 +98,34 @@ pub(super) fn is_exact_native_read_tool(tool: &str) -> bool {
     )
 }
 
+pub(super) fn is_nonmutating_status_or_research_tool(tool: &str) -> bool {
+    let raw = tool.trim().to_ascii_lowercase();
+    if raw.starts_with("mcp__") {
+        return false;
+    }
+    matches!(
+        raw.as_str(),
+        "search_web"
+            | "web_search"
+            | "websearch"
+            | "fetch_url"
+            | "webfetch"
+            | "google_web_search"
+            | "read_url_content"
+            | "update_focus"
+            | "command_status"
+    )
+}
+
 pub(super) fn is_fail_closed_exempt_read(req: &EvalReq) -> bool {
     let raw_tool = req.tool_name.trim();
     if raw_tool.is_empty() {
         return false;
     }
-    if is_exact_native_read_tool(raw_tool) || is_vestige_readonly_mcp_tool(raw_tool) {
+    if is_exact_native_read_tool(raw_tool)
+        || is_nonmutating_status_or_research_tool(raw_tool)
+        || is_vestige_readonly_mcp_tool(raw_tool)
+    {
         return true;
     }
     if raw_tool.to_ascii_lowercase().starts_with("mcp__") {
@@ -135,7 +157,14 @@ pub(super) fn is_shell_tool(tool: &str) -> bool {
 
 pub(super) fn is_read_tool(tool: &str) -> bool {
     let low = strip_mcp_prefix(tool).to_ascii_lowercase();
-    low.starts_with("browser_")
+    matches!(
+        low.as_str(),
+        "browser_snapshot"
+            | "browser_screenshot"
+            | "browser_get_url"
+            | "browser_console_logs"
+            | "browser_get_text"
+    )
         || matches!(
             low.as_str(),
             "read"

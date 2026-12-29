@@ -70,7 +70,11 @@ impl StrataLog {
                     if !holding_lock {
                         return Ok(OpenScanOutcome::NeedsLockedRecovery);
                     }
-                    let _ = fs::remove_file(path);
+                    if let Err(err) = fs::remove_file(path)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(err.into());
+                    }
                     active = Some(ActiveSetup::New {
                         no: *no,
                         prev: prev_hash_expected,
@@ -200,8 +204,11 @@ impl StrataLog {
                     ));
                     prev_hash_expected = format::hash_slice(&bytes);
                     frames_total += st.frame_count;
+                    let next_no = no.checked_add(1).ok_or_else(|| {
+                        StrataError::Corrupt("segment number u32 overflow during recovery".into())
+                    })?;
                     active = Some(ActiveSetup::New {
-                        no: no + 1,
+                        no: next_no,
                         prev: prev_hash_expected,
                     });
                 }
@@ -210,9 +217,7 @@ impl StrataLog {
                         return Ok(OpenScanOutcome::NeedsLockedRecovery);
                     }
                     let bad_seq = first_seq_here + st.frame_count;
-                    let unacked = watermark_known && bad_seq > last_acked_seq;
                     if !is_torn_final_write(bytes.get(offset..).unwrap_or(&[]), &st.last_frame_hash)
-                        && !unacked
                     {
                         return Err(halt_err(
                             last_acked_seq,

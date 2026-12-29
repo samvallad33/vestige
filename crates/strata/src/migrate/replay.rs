@@ -66,7 +66,7 @@ pub(super) fn migrate_snapshot_into(
                 params_id: PARAMS_ID.to_string(),
                 schema_version: snapshot.schema_version,
                 source_blake3: source_blake3.to_string(),
-                envelope_head: snapshot.envelope_head.clone().unwrap_or_default(),
+                envelope_head: snapshot.envelope_head.clone().unwrap_or_else(String::new),
             }),
         )?;
     }
@@ -191,7 +191,7 @@ pub(super) fn finish(
     }
     table_counts.sort();
 
-    let key_dir = strata_dir.parent().unwrap_or(strata_dir);
+    let key_dir = strata_dir;
     let signing = records::load_or_create_receipt_key(key_dir)?;
     let receipt = MigrationReceipt::seal(
         ReceiptBody {
@@ -199,7 +199,7 @@ pub(super) fn finish(
             source_blake3_before: source_blake3.to_string(),
             source_blake3_after: source_blake3.to_string(),
             schema_version: snapshot.schema_version,
-            envelope_head: snapshot.envelope_head.clone().unwrap_or_default(),
+            envelope_head: snapshot.envelope_head.clone().unwrap_or_else(String::new),
             counts: table_counts,
             dropped_vectors: snapshot.dropped_vectors,
             dropped_columns: vec![
@@ -231,7 +231,7 @@ pub(super) fn finish(
         fsrs_states: outcome.fsrs_states,
         skipped_dangling_edges: outcome.skipped_dangling_edges,
         skipped_dangling_cards: outcome.skipped_dangling_cards,
-        envelope_head: snapshot.envelope_head.unwrap_or_default(),
+        envelope_head: snapshot.envelope_head.unwrap_or_else(String::new),
         source_blake3: source_blake3.to_string(),
         receipt_digest: Some(
             blake3::Hash::from_bytes(receipt.checksum)
@@ -307,7 +307,8 @@ impl<'a> Writer<'a> {
 }
 
 fn verify_migrated(log: &StrataLog, anchor: [u8; 32]) -> Result<bool, MigrationError> {
-    let tail_ok = log.verify_tail().is_ok();
+    log.verify_log()
+        .map_err(|e| MigrationError::Strata(format!("log verification failed: {e}")))?;
     let snapshot = read_snapshot(log)?;
     let events = snapshot
         .reviews
@@ -318,7 +319,7 @@ fn verify_migrated(log: &StrataLog, anchor: [u8; 32]) -> Result<bool, MigrationE
             Ok((event.event_seq, blake3::hash(&bytes).into(), *event))
         })
         .collect::<Result<Vec<_>, MigrationError>>()?;
-    let replay_ok =
-        verify_with_head(&snapshot.checkpoints, Some(anchor), events.into_iter()).is_ok();
-    Ok(tail_ok && replay_ok)
+    verify_with_head(&snapshot.checkpoints, Some(anchor), events.into_iter())
+        .map_err(|e| MigrationError::Strata(format!("replay verification failed: {e}")))?;
+    Ok(true)
 }

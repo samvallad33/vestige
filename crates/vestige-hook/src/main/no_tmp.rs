@@ -50,10 +50,13 @@ fn is_temp_or_shm_path(raw: &str) -> bool {
     .any(|p| has_dir_prefix(&norm, p))
         || norm.contains(concat!("/appdata/local", "/temp/"))
         || norm.ends_with(concat!("/appdata/local", "/temp"))
+        || (norm.starts_with("/var/folders/") || norm.starts_with("/private/var/folders/"))
+            && norm.contains("/t/")
         || (norm.as_bytes().get(1) == Some(&b':')
-            && norm
-                .get(2..)
-                .is_some_and(|r| has_dir_prefix(r, concat!("/", "temp"))))
+            && norm.get(2..).is_some_and(|r| {
+                has_dir_prefix(r, concat!("/", "temp"))
+                    || has_dir_prefix(r, "/windows/temp")
+            }))
 }
 
 fn personal_dir_match(raw: &str, dirs: &[&str]) -> bool {
@@ -75,8 +78,18 @@ fn personal_dir_match(raw: &str, dirs: &[&str]) -> bool {
         .trim_end_matches('/')
         .to_string();
     let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    if let Some(base_idx) = segs.iter().position(|s| matches!(*s, "users" | "home"))
-        && let Some(dir_seg) = segs.get(base_idx + 2)
+    // Anchor root user directory to index 0 (Unix) or index 1 (Windows drive) so repo paths like /srv/users/a/documents don't false-block.
+    let base_idx = if segs.first().is_some_and(|s| matches!(*s, "users" | "home")) {
+        Some(0)
+    } else if segs.first().is_some_and(|s| s.len() == 2 && s.ends_with(':'))
+        && segs.get(1).is_some_and(|s| matches!(*s, "users" | "home"))
+    {
+        Some(1)
+    } else {
+        None
+    };
+    if let Some(idx) = base_idx
+        && let Some(dir_seg) = segs.get(idx + 2)
     {
         return dirs.contains(dir_seg);
     }
@@ -93,9 +106,12 @@ fn is_desktop_path(raw: &str) -> bool {
 
 fn is_script_path(path: &str) -> bool {
     let low = clean_tok(path).to_ascii_lowercase();
-    [".py", ".sh", ".ps1", ".js", ".ts", ".rb", ".pl"]
-        .iter()
-        .any(|ext| low.ends_with(ext))
+    [
+        ".py", ".pyw", ".sh", ".bash", ".zsh", ".ps1", ".js", ".mjs", ".cjs", ".ts", ".mts",
+        ".rb", ".pl", ".bat", ".cmd", ".vbs", ".php", ".so", ".dll", ".exe",
+    ]
+    .iter()
+    .any(|ext| low.ends_with(ext))
 }
 
 fn is_hidden_dotfile(path: &str) -> bool {
@@ -132,7 +148,10 @@ fn extract_redirect_targets(raw_seg: &str) -> Vec<String> {
                 i += 1;
                 continue;
             }
-            let mut j = i + 1 + usize::from(chars.get(i + 1) == Some(&'>'));
+            let mut j = i + 1;
+            if matches!(chars.get(j), Some('>' | '|')) {
+                j += 1;
+            }
             if chars.get(j) == Some(&'&')
                 && chars
                     .get(j + 1)
@@ -230,7 +249,25 @@ fn check_env_hijack_seg(seg: &ParsedSeg) -> Option<(&'static str, String)> {
             return None;
         }
         let val = raw_val.trim().trim_matches(['"', '\'']);
-        for part in val.split([':', ';']) {
+        let parts: Vec<&str> = if val.contains(';') {
+            val.split(';').collect()
+        } else {
+            let mut out = Vec::new();
+            let mut start = 0usize;
+            let bytes = val.as_bytes();
+            for (idx, &b) in bytes.iter().enumerate() {
+                let is_win_drive = idx == start + 1
+                    && bytes.get(start).is_some_and(u8::is_ascii_alphabetic)
+                    && matches!(bytes.get(idx + 1), Some(b'\\' | b'/'));
+                if b == b':' && !is_win_drive {
+                    out.push(val.get(start..idx).unwrap_or(""));
+                    start = idx + 1;
+                }
+            }
+            out.push(val.get(start..).unwrap_or(""));
+            out
+        };
+        for part in parts {
             if is_temp_or_shm_path(part) || is_desktop_path(part) {
                 return Some((
                     "OP-NO-TMP-HIJACK",
@@ -526,10 +563,12 @@ pub(crate) fn check_no_tmp_shell(segs: &[ParsedSeg]) -> Option<(&'static str, St
                     skip_next = false;
                     continue;
                 }
+                let is_posix_sh = matches!(exe.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh");
                 if matches!(
                     arg.as_str(),
-                    "-c" | "-lc" | "-e" | "--eval" | "-m" | "-Command"
-                ) {
+                    "-c" | "-lc" | "--eval" | "-m" | "-Command" | "-command"
+                ) || (!is_posix_sh && arg == "-e")
+                {
                     skip_next = true;
                     continue;
                 }

@@ -84,6 +84,7 @@ impl Inner {
     ) -> Result<MutexGuard<'a, Group>, io::Error> {
         let n = g.queued.len().min(MAX_BATCH_FRAMES);
         let batch: Vec<PendingFrame> = g.queued.drain(..n).collect();
+        let failed_tickets: Vec<u64> = batch.iter().map(|p| p.ticket).collect();
         let watermark_before = g.last_acked_seq;
         drop(g);
 
@@ -146,8 +147,9 @@ impl Inner {
                 let mut g = self.lock_group();
                 self.refuse_queued(&mut g, &refused, tail_seq);
                 if !discard_on_refusal.is_empty() {
-                    g.completed
-                        .retain(|(ticket, _)| !discard_on_refusal.contains(ticket));
+                    g.completed.retain(|(ticket, _)| {
+                        !(discard_on_refusal.contains(ticket) && failed_tickets.contains(ticket))
+                    });
                 }
                 Err(refused)
             }
@@ -210,7 +212,9 @@ pub(super) fn commit_batch(
 ) -> Result<Vec<(u64, SeqAck)>, io::Error> {
     let snapshot = WriterSnapshot::take(w);
     let mut written: Vec<WrittenFrame> = Vec::with_capacity(batch.len());
-    let _ = w.file.seek(SeekFrom::Start(w.offset));
+    if let Err(e) = w.file.seek(SeekFrom::Start(w.offset)) {
+        fail_stop_io(watermark_before, "seek", &e);
+    }
 
     // WRITING
     for pf in batch {
@@ -329,12 +333,12 @@ pub(super) fn commit_batch(
         }
         fail_stop_io(watermark_before, "watermark", &e);
     }
-    if let Err(e) = publish_staged(dir, &state_tmp, HEAD_STATE) {
-        let _ = fs::remove_file(dir.join(&sig_tmp));
-        fail_stop_io(watermark_before, "watermark", &e);
-    }
     if let Err(e) = publish_staged(dir, &sig_tmp, HEAD_SIG) {
-        fail_stop_io(new_watermark, "head-sig", &e);
+        let _ = fs::remove_file(dir.join(&state_tmp)); // SILENT-OK: best-effort tmp cleanup before fail-stop
+        fail_stop_io(watermark_before, "head-sig", &e);
+    }
+    if let Err(e) = publish_staged(dir, &state_tmp, HEAD_STATE) {
+        fail_stop_io(watermark_before, "watermark", &e);
     }
 
     Ok(written

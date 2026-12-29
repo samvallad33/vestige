@@ -43,6 +43,15 @@ fn watch_git_head() {
             } else {
                 Path::new("../..").join(common)
             };
+            if let Ok(head) = std::fs::read_to_string(&head_path)
+                && let Some(ref_rel) = head.trim().strip_prefix("ref: ").map(str::trim)
+                && !ref_rel.is_empty()
+            {
+                let common_ref = common_abs.join(ref_rel);
+                if common_ref != dir.join(ref_rel) && common_ref.exists() {
+                    println!("cargo:rerun-if-changed={}", common_ref.display());
+                }
+            }
             let common_packed = common_abs.join("packed-refs");
             if common_packed != packed && common_packed.exists() {
                 println!("cargo:rerun-if-changed={}", common_packed.display());
@@ -54,6 +63,9 @@ fn watch_git_head() {
 }
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/STACK:8388608");
+    }
     watch_git_head();
     let sha = git_stdout(&["-C", "../..", "rev-parse", "--short=8", "HEAD"])
         .unwrap_or_else(|| "unknown".to_string());

@@ -102,6 +102,7 @@ fn substitute_vars_depth(
         return EXPANSION_LIMIT_MARKER.to_string();
     }
     let mut out = String::new();
+    let max_len = tok.len().saturating_add(MAX_EXPANSION_GROWTH_BYTES);
     let chars: Vec<char> = tok.chars().collect();
     let mut i = 0_usize;
     while let Some(&ch) = chars.get(i) {
@@ -135,6 +136,9 @@ fn substitute_vars_depth(
                         next_slot,
                         depth + 1,
                     );
+                    if out.len().saturating_add(rep.len()) > max_len {
+                        return EXPANSION_LIMIT_MARKER.to_string();
+                    }
                     out.push_str(&rep);
                     i = j + 1;
                     continue;
@@ -167,19 +171,20 @@ fn substitute_vars_depth(
                         next_slot,
                         depth + 1,
                     );
+                    if out.len().saturating_add(rep.len()) > max_len {
+                        return EXPANSION_LIMIT_MARKER.to_string();
+                    }
                     out.push_str(&rep);
                     i = j;
                     continue;
                 }
             }
         }
+        if out.len().saturating_add(ch.len_utf8()) > max_len {
+            return EXPANSION_LIMIT_MARKER.to_string();
+        }
         out.push(ch);
         i += 1;
-    }
-    // Chains like `b=$a$a; c=$b$b` double per step. Bound the growth, not the literal size:
-    // a hook that runs out of time does not block anything.
-    if out.len() > tok.len().saturating_add(MAX_EXPANSION_GROWTH_BYTES) {
-        return EXPANSION_LIMIT_MARKER.to_string();
     }
     out
 }

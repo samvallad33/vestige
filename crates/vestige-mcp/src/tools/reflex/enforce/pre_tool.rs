@@ -90,6 +90,85 @@ pub(super) fn pre_tool_decision(
         || (pairing::is_shell(&inp.tool) && is_shell_command_mutating_write(&inp.command));
     if !inp.no_enforce
         && is_mutating_edit_or_write
+        && g.sessions
+            .get(&inp.session)
+            .is_some_and(|s| s.ledger.amnesia_guard)
+    {
+        d.deny_pre_tool(
+            "Vestige Amnesia Lock [OP-AMNESIA-LOCK]: context compacted this session. Call `recall` or `causal_walk` once to re-ground active constraints before editing files or running mutating shell commands.",
+        );
+        return;
+    }
+    if !inp.no_enforce && is_mutating_edit_or_write {
+        let now_sec = Utc::now().timestamp();
+        let cur_agent = inp.agent.trim();
+        let effective_agent = if cur_agent.is_empty() { "main" } else { cur_agent };
+        let held = held_ids(g, &inp.session, cur_agent);
+        let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: fail-safe keeps old incident nodes guarded
+        let mut candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+        if pairing::is_shell(&inp.tool) {
+            let (shell_targets, _) =
+                extract_shell_write_candidates_fast(&inp.command, &inp.cwd, &[], None, None);
+            for t in shell_targets {
+                if !candidate_paths.iter().any(|p| p == &t) {
+                    candidate_paths.push(t);
+                }
+            }
+        }
+        let mut lease_paths: Vec<String> = Vec::new();
+        for raw_p in candidate_paths {
+            let eff_cwd = target_repo_cwd(&raw_p, &inp.cwd);
+            let norm = normalize_repo_path(&raw_p, &eff_cwd);
+            if norm.is_empty() {
+                continue;
+            }
+            // OP-LEASE-COLLISION: block concurrent distinct agents (including main) writing the same canonical file.
+            if let Some((owner, exp)) = g
+                .sessions
+                .get(&inp.session)
+                .and_then(|s| s.ledger.active_file_leases.get(&norm))
+                && owner != effective_agent
+                && !owner.is_empty()
+                && *exp > now_sec
+            {
+                d.deny_pre_tool(format!(
+                    "Vestige Lease Collision [OP-LEASE-COLLISION]: `{norm}` is currently leased by agent `{owner}` until epoch {exp}. Wait or release lease before editing."
+                ));
+                return;
+            }
+            // OP-INCIDENT-LOCK: require recalling active incident/postmortem nodes anchored to this file.
+            for anchor in anchor_paths(&norm) {
+                for id in storage.resolve_handle(&format!("file:{anchor}")).ids {
+                    if retired.contains(&id) || held.contains(&id) {
+                        continue;
+                    }
+                    if let Ok(Some(node)) = storage.get_node(&id)
+                        && node.suppression_count == 0
+                        && node.is_currently_valid()
+                        && node
+                            .tags
+                            .iter()
+                            .any(|t| matches!(t.as_str(), "incident" | "postmortem"))
+                    {
+                        d.deny_pre_tool(format!(
+                            "Vestige Incident Lock [OP-INCIDENT-LOCK]: `{norm}` has active incident/postmortem `{id}`. Call `recall(handle=\"{id}\")` before editing."
+                        ));
+                        return;
+                    }
+                }
+            }
+            lease_paths.push(norm);
+        }
+        // Grant leases only after every target passes both collision and incident checks.
+        for norm in lease_paths {
+            g.session(&inp.session)
+                .ledger
+                .active_file_leases
+                .insert(norm, (effective_agent.to_string(), now_sec + 300));
+        }
+    }
+    if !inp.no_enforce
+        && is_mutating_edit_or_write
         && g.sessions.get(&inp.session).is_some_and(|s| {
             s.ledger.research_required_before_edit && s.ledger.researched.is_empty()
         })

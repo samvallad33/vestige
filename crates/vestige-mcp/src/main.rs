@@ -326,7 +326,9 @@ async fn serve() {
         );
     }
 
-    if std::env::var("VESTIGE_PREWARM").as_deref() != Ok("0") {
+    // Hook daemons serve sub-second Reflex RPCs and never query static lexicons on boot;
+    // lazy-load lexicons on first semantic recall instead of competing for the store mutex at startup.
+    if !config.daemon && std::env::var("VESTIGE_PREWARM").as_deref() != Ok("0") {
         let warm_storage = Arc::clone(&storage);
         tokio::task::spawn_blocking(move || {
             let _ = vestige_core::wordnet::senses("init");
@@ -417,7 +419,20 @@ async fn serve() {
 
     let result = if config.daemon {
         info!("Running Vestige MCP server in daemon mode...");
-        let _ = tokio::signal::ctrl_c().await;
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .map_err(|e| anyhow::anyhow!("register SIGTERM handler: {e}"))?;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
         Ok(())
     } else {
         info!("Starting MCP server on stdio...");

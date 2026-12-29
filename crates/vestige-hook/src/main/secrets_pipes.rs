@@ -121,21 +121,42 @@ pub(super) fn seg_is_stdin_code_interpreter(seg: &ParsedSeg) -> bool {
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "iex" | "invoke-expression" => {
             !seg.args.iter().any(|a| matches!(a.as_str(), "-c" | "-lc"))
         }
-        "python" | "python3" | "py" | "perl" | "ruby" | "node" => {
-            // `python3 -m json.tool` or `python3 -c "..."` reads stdin as DATA, NOT code!
-            // Only bare `python3` or `python3 -` executes piped network bytes as code.
+        "python" | "python3" | "py" | "perl" | "ruby" | "node" | "pwsh" | "powershell" => {
             let non_flag_or_dash: Vec<&str> = seg
                 .args
                 .iter()
                 .map(String::as_str)
                 .filter(|a| *a == "-" || !a.starts_with('-'))
                 .collect();
-            let has_code_or_mod_flag = seg
-                .args
-                .iter()
-                .any(|a| matches!(a.as_str(), "-m" | "-c" | "-e" | "--eval" | "-p" | "--print"));
-            !has_code_or_mod_flag
-                && (non_flag_or_dash.is_empty() || non_flag_or_dash.first().copied() == Some("-"))
+            let has_code_or_mod_flag = seg.args.iter().any(|a| {
+                let low = a.to_ascii_lowercase();
+                matches!(
+                    low.as_str(),
+                    "-m" | "-c" | "-e" | "--eval" | "-p" | "--print" | "-command" | "-com"
+                )
+            });
+            if has_code_or_mod_flag {
+                let is_module = seg.args.iter().any(|a| a == "-m");
+                if is_module {
+                    return false;
+                }
+                return seg.args.iter().any(|a| {
+                    let low = a.to_ascii_lowercase();
+                    [
+                        "sys.stdin",
+                        "stdin.read",
+                        "readfilesync(0",
+                        "exec(",
+                        "eval(",
+                        "compile(",
+                        "invoke-expression",
+                        "iex",
+                    ]
+                    .iter()
+                    .any(|needle| low.contains(needle))
+                });
+            }
+            non_flag_or_dash.is_empty() || non_flag_or_dash.first().copied() == Some("-")
         }
         _ => false,
     }

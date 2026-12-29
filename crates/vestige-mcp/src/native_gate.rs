@@ -106,6 +106,8 @@ pub struct GateReceipt {
     pub permit_expires: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permit_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_use: Option<bool>,
     pub action_digest: String,
     pub provider_id: String,
     pub latency_us: u64,

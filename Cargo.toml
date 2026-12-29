@@ -20,7 +20,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "7.2.4"
+version = "7.2.5"
 edition = "2024"
 rust-version = "1.100.1"
 license = "AGPL-3.0-only"
@@ -86,7 +86,7 @@ strip = "none"
 
 [profile.dev]
 opt-level = 0
-debug = "line-tables-only"
+debug = "none"
 incremental = true
 
 # Optimize only tiny hot crypto/hash/matcher crates in dev/test instead of all 686 crates.
@@ -115,7 +115,7 @@ opt-level = 0
 
 [profile.test]
 opt-level = 0
-debug = "line-tables-only"
+debug = "none"
 
 # Local benchmarking only: fast to build, fast to run. `release` stays the shipping profile.
 [profile.bench-fast]

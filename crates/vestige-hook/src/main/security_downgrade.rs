@@ -247,6 +247,8 @@ fn check_suppress_line(trimmed: &str) -> bool {
     let c = compact(trimmed);
     let pats = [
         concat!("#![allow(", "unsafe_code)]"),
+        concat!("#![allow(", "clippy::all)]"),
+        concat!("#![allow(", "warnings)]"),
         concat!("#[allow(", "unsafe_code)]"),
         concat!("#[allow(", "clippy::all)]"),
         concat!("#[allow(", "warnings)]"),

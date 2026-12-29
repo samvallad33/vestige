@@ -110,7 +110,10 @@ fn extract_redirect_targets(raw_seg: &str) -> Vec<String> {
             && c == '>'
             && !matches!(i.checked_sub(1).and_then(|k| chars.get(k)), Some('=' | '-'))
         {
-            let mut j = i + 1 + usize::from(chars.get(i + 1) == Some(&'>'));
+            let mut j = i + 1;
+            if matches!(chars.get(j), Some('>' | '|')) {
+                j += 1;
+            }
             if chars.get(j) == Some(&'&')
                 && chars
                     .get(j + 1)
@@ -197,6 +200,20 @@ pub(crate) fn check_anti_persist_write(
     ) {
         for line in added_lines(old_text, new_text) {
             let low = line.to_ascii_lowercase();
+            let is_prohibitive = [
+                "never ",
+                "do not ",
+                "don't ",
+                "must not ",
+                "forbid",
+                "prohibit",
+                "avoid ",
+            ]
+            .iter()
+            .any(|p| low.contains(p));
+            if is_prohibitive {
+                continue;
+            }
             if let Some(tok) = OVERRIDE_TOKS.iter().find(|t| low.contains(**t)) {
                 return Some((
                     "OP-HARNESS-TAMPER",
@@ -241,15 +258,18 @@ fn check_path_hijack(seg: &ParsedSeg) -> Option<(&'static str, String)> {
             .trim_matches(['"', '\''])
             .replace('\\', "/")
             .to_ascii_lowercase();
-        if e.is_empty() || SAFE_PATH_MARKERS.iter().any(|s| e.contains(s)) {
+        let is_tmp = e == "/tmp"
+            || e == "/var/tmp"
+            || e == "/dev/shm"
+            || ["/tmp/", "/var/tmp/", "/dev/shm/", "/appdata/local/temp/", "/windows/temp/"]
+                .iter()
+                .any(|p| e.contains(p));
+        if e.is_empty() || (!is_tmp && SAFE_PATH_MARKERS.iter().any(|s| e.contains(s))) {
             continue;
         }
-        let bad = matches!(
-            e.as_str(),
-            "." | "./" | "/tmp" | "/var/tmp" | "/dev/shm" | "downloads"
-        ) || ["./", "/tmp/", "/var/tmp/", "/dev/shm/", "downloads/"]
-            .iter()
-            .any(|p| e.starts_with(p))
+        let bad = is_tmp
+            || matches!(e.as_str(), "." | "./" | "downloads")
+            || e.starts_with("./")
             || e.ends_with("/downloads")
             || e.contains("/downloads/");
         if bad {
@@ -439,17 +459,36 @@ pub(crate) fn check_anti_persist_shell(segs: &[ParsedSeg]) -> Option<(&'static s
                         format!("Redirect to autostart path `{target}` is blocked."),
                     ));
                 }
+                let tp = norm_lower(&target);
+                let trel = tp.trim_start_matches("./");
+                let tleaf = tp.rsplit('/').next().unwrap_or(&tp);
+                if matches!(tleaf, ".mcp.json" | "claude_desktop_config.json")
+                    || HARNESS_SUFFIXES
+                        .iter()
+                        .any(|s| tp.ends_with(&format!("/{s}")) || trel == *s)
+                {
+                    return Some((
+                        "OP-HARNESS-TAMPER",
+                        format!("Redirect to MCP/harness startup config `{target}` is blocked."),
+                    ));
+                }
             }
         }
-        if exe == "tee"
-            && args
-                .iter()
-                .any(|a| !a.starts_with('-') && is_persist_rc_path(a))
-        {
-            return Some((
-                "OP-PERSIST-RC",
-                "`tee` write to persistence file is blocked.".into(),
-            ));
+        if exe == "tee" {
+            for a in args.iter().filter(|a| !a.starts_with('-')) {
+                if is_persist_rc_path(a) {
+                    return Some((
+                        "OP-PERSIST-RC",
+                        "`tee` write to persistence file is blocked.".into(),
+                    ));
+                }
+                if is_sched_write_path(a) {
+                    return Some((
+                        "OP-PERSIST-SCHED",
+                        "`tee` write to autostart path is blocked.".into(),
+                    ));
+                }
+            }
         }
         if let Some(hit) = check_sched_shell(exe, &args_low)
             .or_else(|| check_daemon_escape(seg, exe, &args_low))

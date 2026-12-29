@@ -233,6 +233,42 @@ pub(super) fn render_offline_rules_fallback(
     }
 }
 
+pub(super) fn attach_system_message_for_dialect(
+    rt_lower: &str,
+    canonical_ev: &str,
+    out_val: Option<Value>,
+    sys_msg: Option<&str>,
+) -> Option<Value> {
+    let Some(sm) = sys_msg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return out_val;
+    };
+    if matches!(rt_lower, "antigravity" | "agy") {
+        if matches!(
+            canonical_ev,
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PostInvocation" | "Stop"
+                | "SubagentStop"
+        ) {
+            return out_val;
+        }
+        return match out_val {
+            Some(Value::Object(mut map)) => {
+                if let Some(Value::Array(steps)) = map.get_mut("injectSteps") {
+                    steps.push(json!({ "systemMessage": { "systemMessage": sm } }));
+                    Some(Value::Object(map))
+                } else {
+                    Some(json!({
+                        "injectSteps": [{ "systemMessage": { "systemMessage": sm } }]
+                    }))
+                }
+            }
+            _ => Some(json!({
+                "injectSteps": [{ "systemMessage": { "systemMessage": sm } }]
+            })),
+        };
+    }
+    attach_system_message(out_val, sys_msg)
+}
+
 pub(super) fn attach_system_message(
     out_val: Option<Value>,
     sys_msg: Option<&str>,
@@ -263,6 +299,11 @@ pub(super) fn extract_prompt_text(parsed: &Value) -> &str {
             "text",
             "input",
             "/message/content",
+            "/preInvocation/prompt",
+            "/preInvocation/lastUserInput",
+            "/preInvocation/userPrompt",
+            "/preInvocation/user_prompt",
+            "/preInvocation/message/content",
         ],
     )
     .unwrap_or("")

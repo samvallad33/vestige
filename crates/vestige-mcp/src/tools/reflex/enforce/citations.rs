@@ -127,8 +127,13 @@ pub(super) enum Claim {
 }
 
 pub(super) fn claim_state(storage: &Arc<Storage>, id: &str) -> Claim {
-    let Some(node) = storage.get_node(id).ok().flatten() else {
-        return Claim::NotADecision;
+    let node = match storage.get_node(id) {
+        Ok(Some(n)) => n,
+        Ok(None) => return Claim::NotADecision,
+        Err(err) => {
+            tracing::warn!(id, error = %err, "claim_state: storage read error; failing closed as Unverified");
+            return Claim::Unverified;
+        }
     };
     if node.node_type != "decision" && !node.tags.iter().any(|t| t == "decision") {
         return Claim::NotADecision;

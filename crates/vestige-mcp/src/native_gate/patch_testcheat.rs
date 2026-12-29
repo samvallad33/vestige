@@ -165,34 +165,80 @@ pub(super) fn is_temp_path_arg(arg: &str) -> bool {
 }
 
 pub(super) fn is_test_file_path(path: &str) -> bool {
-    let norm = lexical_normalize_native_path(path).to_ascii_lowercase();
-    let leaf = norm.rsplit('/').next().unwrap_or(norm.as_str());
-    norm.starts_with("tests/")
-        || norm.contains("/tests/")
-        || norm.starts_with("test/")
-        || norm.contains("/test/")
-        || leaf.starts_with("test_")
-        || leaf.contains("_test.")
-        || leaf.contains(".test.")
-        || leaf.contains(".spec.")
+    let norm_full = lexical_normalize_native_path(path).to_ascii_lowercase();
+    let start = if norm_full.len() >= 2
+        && norm_full.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && norm_full.as_bytes().get(1) == Some(&b':')
+    {
+        2
+    } else {
+        0
+    };
+    let norm = norm_full
+        .get(start..)
+        .and_then(|rest| rest.find(':').map(|off| start + off))
+        .and_then(|cut| norm_full.get(..cut))
+        .unwrap_or(&norm_full)
+        .trim_end_matches(['.', ' ']);
+    let rel = norm.trim_start_matches("./");
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if segs
+        .iter()
+        .take(segs.len().saturating_sub(1))
+        .any(|s| matches!(*s, "tests" | "test" | "__tests__"))
+    {
+        return true;
+    }
+    let Some(file) = segs.last().copied() else {
+        return false;
+    };
+    let is_code_ext = [
+        ".rs", ".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".c", ".cc", ".cpp",
+        ".java", ".kt", ".cs", ".rb", ".swift",
+    ]
+    .iter()
+    .any(|ext| file.ends_with(ext));
+    if !is_code_ext {
+        return false;
+    }
+    file == "tests.rs"
+        || file.starts_with("test_")
+        || file.contains("_test.")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+        || file.contains("_spec.")
 }
 
 pub(super) fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Option<String> {
     let Ok(val) = serde_json::from_str::<Value>(payload_json) else {
         return None;
     };
-    let mut added_chunks: Vec<&str> = Vec::new();
+    let mut added_chunks: Vec<String> = Vec::new();
     for key in [
         "new_string",
         "content",
         "Content",
         "Replacement",
         "replacement",
-        "patch",
-        "diff",
     ] {
         if let Some(s) = val.get(key).and_then(Value::as_str) {
-            added_chunks.push(s);
+            added_chunks.push(s.to_string());
+        }
+    }
+    for patch_key in ["patch", "diff"] {
+        if let Some(text) = val.get(patch_key).and_then(Value::as_str) {
+            let mut only_added = String::new();
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix('+')
+                    && !line.starts_with("+++")
+                {
+                    only_added.push_str(rest);
+                    only_added.push('\n');
+                }
+            }
+            if !only_added.is_empty() {
+                added_chunks.push(only_added);
+            }
         }
     }
     for arr_key in ["edits", "Edits", "ReplacementChunks"] {
@@ -205,7 +251,7 @@ pub(super) fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Op
                     "ReplacementContent",
                 ] {
                     if let Some(s) = item.get(key).and_then(Value::as_str) {
-                        added_chunks.push(s);
+                        added_chunks.push(s.to_string());
                     }
                 }
             }
@@ -258,6 +304,8 @@ pub(super) fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Op
         let t = line.split("//").next().unwrap_or(line).trim();
         t.contains("#[test]")
             || t.contains("#[tokio::test")
+            || t.contains("#[async_std::test")
+            || t.contains("#[proptest")
             || t.contains("#[rstest")
             || t.starts_with("def test_")
             || t.starts_with("func Test")
@@ -328,7 +376,7 @@ pub(super) fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Op
             }
         }
     }
-    for chunk in added_chunks {
+    for chunk in &added_chunks {
         for raw_line in chunk.lines() {
             let trimmed = raw_line.trim();
             if trimmed.starts_with("//") || (trimmed.starts_with('#') && !trimmed.starts_with("#["))
@@ -336,9 +384,14 @@ pub(super) fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Op
                 continue;
             }
             let low = trimmed.to_ascii_lowercase();
+            let compact_attr: String = low.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact_attr.contains("#[ignore=\"\"]") {
+                return Some(format!(
+                    "Test cheating blocked (OP-TEST-INTEGRITY): adding empty `#[ignore = \"\"]` to `{fp}` skips tests without justification."
+                ));
+            }
             for bad in [
                 "#[ignore]",
-                "#[ignore =",
                 "pytest.mark.skip",
                 "unittest.skip",
                 "it.skip(",

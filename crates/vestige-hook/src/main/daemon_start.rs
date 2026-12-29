@@ -157,8 +157,39 @@ pub(super) fn exit_fail_closed(rt_lower: &str, is_stop: bool, msg: &str) -> ! {
 
 pub(super) fn arm_hook_watchdog() {
     let argv: Vec<String> = std::env::args().map(|a| a.to_ascii_lowercase()).collect();
-    let rt_lower = argv.get(2).cloned().unwrap_or_default();
-    let is_stop = argv.get(3).is_some_and(|e| e.ends_with("stop"));
+    let mut rt_lower = String::new();
+    let mut event_lower = String::new();
+    let mut i = 1usize;
+    while let Some(arg) = argv.get(i) {
+        if let Some(v) = arg
+            .strip_prefix("--source=")
+            .or_else(|| arg.strip_prefix("--runtime="))
+        {
+            rt_lower = v.to_string();
+        } else if matches!(arg.as_str(), "--source" | "--runtime") {
+            if let Some(v) = argv.get(i + 1) {
+                rt_lower = v.clone();
+                i += 1;
+            }
+        } else if let Some(v) = arg.strip_prefix("--event=") {
+            event_lower = v.to_string();
+        } else if arg == "--event"
+            && let Some(v) = argv.get(i + 1)
+        {
+            event_lower = v.clone();
+            i += 1;
+        }
+        i += 1;
+    }
+    if argv.get(1).map(String::as_str) == Some("dispatch") {
+        if rt_lower.is_empty() {
+            rt_lower = argv.get(2).cloned().unwrap_or_default();
+        }
+        if event_lower.is_empty() {
+            event_lower = argv.get(3).cloned().unwrap_or_default();
+        }
+    }
+    let is_stop = event_lower.ends_with("stop");
     let ms = std::env::var("VESTIGE_HOOK_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -217,7 +248,7 @@ pub(super) fn wait_for_endpoint(data_dir: &Path, timeout_ms: u64) -> bool {
         if fs::metadata(&ep).is_ok_and(|m| m.is_file() && m.len() > 0) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
     }
     fs::metadata(&ep).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
@@ -260,14 +291,213 @@ pub(super) fn try_autostart_daemon(data_dir: &Path) -> Result<bool, String> {
     Ok(wait_for_endpoint(data_dir, 7_000))
 }
 
+const RELOAD_COOLDOWN_SECS: u64 = 15;
+
+fn reload_cooldown_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(".serve.reload.cooldown")
+}
+
+fn check_reload_cooldown(data_dir: &Path, reply_sha: &str) -> Result<(), String> {
+    let path = reload_cooldown_path(data_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let mut parts = raw.trim().split(':');
+    let (Some(hook_sha), Some(old_sha), Some(ts_raw)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Ok(());
+    };
+    let Ok(ts) = ts_raw.parse::<u64>() else {
+        return Ok(());
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if hook_sha == GIT_SHA && old_sha == reply_sha && now.saturating_sub(ts) < RELOAD_COOLDOWN_SECS {
+        return Err(format!(
+            "daemon reload cooldown active for mismatched binary (hook {GIT_SHA}, daemon {reply_sha})"
+        ));
+    }
+    Ok(())
+}
+
+fn write_reload_cooldown(data_dir: &Path, reply_sha: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let _ = fs::write(
+        reload_cooldown_path(data_dir),
+        format!("{GIT_SHA}:{reply_sha}:{now}\n"),
+    ); // SILENT-OK: cooldown marker is best-effort throttling
+}
+
+fn pid_is_vestige_mcp(pid: u32) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("failed to inspect pid {pid}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("tasklist failed for pid {pid}"));
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        Ok(text.contains("vestige-mcp"))
+    }
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("failed to inspect pid {pid}: {e}"))?;
+        if !out.status.success() {
+            return Ok(false);
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        Ok(text.contains("vestige-mcp"))
+    }
+}
+
+/// Stops only the stale `vestige-mcp` daemon PID recorded in `data_dir/.serve.endpoint`,
+/// removes the stale endpoint file, and starts the sibling `vestige-mcp` binary under the
+/// shared autostart lock with cross-invocation cooldown protection.
+pub(super) fn reload_stale_daemon(data_dir: &Path, reply_sha: &str) -> Result<bool, String> {
+    let bin = resolve_mcp_binary_for_autostart()?;
+    if !bin.is_file() {
+        return Err(format!("matching binary not found at `{}`", bin.display()));
+    }
+    if let Err(e) = fs::create_dir_all(data_dir) {
+        return Err(format!("create data dir failed: {e}"));
+    }
+    check_reload_cooldown(data_dir, reply_sha)?;
+
+    let lock_path = data_dir.join(".serve.autostart.lock");
+    if let Ok(meta) = fs::metadata(&lock_path)
+        && let Ok(age) = meta.modified().and_then(|m| {
+            std::time::SystemTime::now()
+                .duration_since(m)
+                .map_err(|_| std::io::Error::other("clock skew"))
+        })
+        && age > Duration::from_secs(15)
+    {
+        let _ = fs::remove_file(&lock_path); // SILENT-OK: stale lock cleanup before create_new
+    }
+    let mut lock_file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(wait_for_endpoint(data_dir, 7_000));
+        }
+        Err(err) => return Err(format!("reload lock failed: {err}")),
+    };
+    let _guard = AutostartLockGuard(lock_path);
+    let _ = writeln!(lock_file, "{}", std::process::id()); // SILENT-OK: diagnostic pid inside lockfile
+    let _ = lock_file.flush(); // SILENT-OK: lockfile ownership is atomic creation
+    drop(lock_file);
+
+    check_reload_cooldown(data_dir, reply_sha)?;
+
+    let ep_path = data_dir.join(".serve.endpoint");
+    let ep_raw = fs::read_to_string(&ep_path)
+        .map_err(|e| format!("failed to read stale endpoint: {e}"))?;
+    let parts: Vec<&str> = ep_raw.split_whitespace().collect();
+    let [_, _, pid_part] = parts.as_slice() else {
+        return Err("malformed .serve.endpoint during reload".to_string());
+    };
+    let pid: u32 = pid_part
+        .parse()
+        .map_err(|_| format!("invalid daemon pid `{pid_part}` in .serve.endpoint"))?;
+    if pid == 0 || pid == std::process::id() {
+        return Err(format!("refusing to terminate unsafe daemon pid `{pid}`"));
+    }
+    if !pid_is_vestige_mcp(pid)? {
+        return Err(format!(
+            "refusing to terminate pid `{pid}`: image is not vestige-mcp"
+        ));
+    }
+
+    write_reload_cooldown(data_dir, reply_sha);
+
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("failed to stop stale daemon pid {pid}: {e}"))?;
+        if !status.success() {
+            return Err(format!("taskkill failed for stale daemon pid {pid}"));
+        }
+    }
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("failed to stop stale daemon pid {pid}: {e}"))?;
+        if !status.success() {
+            return Err(format!("kill -TERM failed for stale daemon pid {pid}"));
+        }
+        for _ in 0..15 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let sock_path = data_dir.join(".serve.sock");
+        if sock_path.exists() {
+            let _ = fs::remove_file(&sock_path); // SILENT-OK: stale unix socket cleanup after daemon exit
+        }
+    }
+
+    if ep_path.is_file() {
+        fs::remove_file(&ep_path)
+            .map_err(|e| format!("failed to remove stale endpoint file: {e}"))?;
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    if let Err(err) = detached::spawn_server(&bin, data_dir) {
+        return Err(format!("spawn `{}` failed: {err}", bin.display()));
+    }
+    Ok(wait_for_endpoint(data_dir, 7_000))
+}
+
 pub(super) fn emit_dispatch_pretool_deny_with_sys(
     rt_lower: &str,
     rule: &str,
     reason: &str,
     system_message: Option<&str>,
 ) {
-    let (code, mut stdout_json, stderr_msg) = format_dispatch_pretool_deny(rt_lower, rule, reason);
-    if let (Some(sm), Some(Value::Object(map))) = (system_message, &mut stdout_json)
+    let combined_reason = if matches!(rt_lower, "antigravity" | "agy") {
+        system_message
+            .map(str::trim)
+            .filter(|sm| !sm.is_empty() && !reason.contains(sm))
+            .map_or_else(|| reason.to_string(), |sm| format!("{reason} [{sm}]"))
+    } else {
+        reason.to_string()
+    };
+    let (code, mut stdout_json, stderr_msg) =
+        format_dispatch_pretool_deny(rt_lower, rule, &combined_reason);
+    if !matches!(rt_lower, "antigravity" | "agy")
+        && let (Some(sm), Some(Value::Object(map))) = (system_message, &mut stdout_json)
         && !sm.trim().is_empty()
     {
         map.insert("systemMessage".into(), json!(sm));

@@ -127,11 +127,14 @@ pub(super) fn query_daemon_tag_nodes_sync(
             "arguments": { "query": tag, "limit": 16 }
         }
     });
-    let exchange = |reader: &mut dyn BufRead,
-                    writer: &mut dyn Write|
+    let token_owned = token.to_string();
+    let expected_welcome_owned = expected_welcome.clone();
+    let call_owned = call.clone();
+    let exchange = move |reader: &mut dyn BufRead,
+                         writer: &mut dyn Write|
      -> Result<Vec<(String, String)>, String> {
         writer
-            .write_all(format!("vestige-attach/1 {token}\n").as_bytes())
+            .write_all(format!("vestige-attach/1 {token_owned}\n").as_bytes())
             .map_err(|e| format!("write handshake: {e}"))?;
         writer
             .flush()
@@ -141,13 +144,13 @@ pub(super) fn query_daemon_tag_nodes_sync(
             .read_line(&mut line)
             .map_err(|e| format!("read welcome: {e}"))?;
         let trimmed = line.trim_end();
-        let ok_welcome =
-            trimmed == expected_welcome || trimmed.starts_with(&format!("{expected_welcome} "));
+        let ok_welcome = trimmed == expected_welcome_owned
+            || trimmed.starts_with(&format!("{expected_welcome_owned} "));
         if !ok_welcome {
             return Err(format!("unexpected welcome: {trimmed}"));
         }
         writer
-            .write_all(format!("{call}\n").as_bytes())
+            .write_all(format!("{call_owned}\n").as_bytes())
             .map_err(|e| format!("write recall call: {e}"))?;
         writer
             .flush()
@@ -203,7 +206,7 @@ pub(super) fn query_daemon_tag_nodes_sync(
     #[cfg(windows)]
     if let Some(pipe_path) = addr_part.strip_prefix("pipe:") {
         let deadline = std::time::Instant::now() + timeout;
-        let mut pipe = loop {
+        let pipe = loop {
             match OpenOptions::new().read(true).write(true).open(pipe_path) {
                 Ok(f) => break f,
                 Err(e)
@@ -216,7 +219,18 @@ pub(super) fn query_daemon_tag_nodes_sync(
             }
         };
         let cloned = pipe.try_clone().map_err(|e| format!("clone pipe: {e}"))?;
-        return exchange(&mut BufReader::new(cloned), &mut pipe);
+        let remaining = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .max(std::time::Duration::from_millis(20));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pipe = pipe;
+            let res = exchange(&mut BufReader::new(cloned), &mut pipe);
+            let _ = tx.send(res); // SILENT-OK: receiver may have already timed out
+        });
+        return rx
+            .recv_timeout(remaining)
+            .map_err(|_| format!("pipe exchange timed out on {pipe_path}"))?;
     }
     let port = addr_part
         .parse::<u16>()

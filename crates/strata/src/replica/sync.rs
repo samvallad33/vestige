@@ -46,7 +46,7 @@ impl ReplicaLog {
             let last = index + 1 == locals.len();
             let unsealed = !matches!(stop_of(&local), TailStop::Trailer { .. });
             if last && unsealed && incoming.starts_with(&local) {
-                let _ = self.extend_budget(&incoming, u64::MAX)?;
+                self.extend_budget(&incoming, u64::MAX)?;
                 continue;
             }
             return Err(StrataError::Corrupt(
@@ -173,12 +173,13 @@ impl ReplicaLog {
             added += 1;
         }
         if let TailStop::Trailer { trailer, .. } = stop {
-            let sealed = list_segments_or_empty_if_missing(&self.dir)?
-                .last()
-                .is_some_and(|(_, path)| {
-                    fs::read(path)
-                        .is_ok_and(|bytes| matches!(stop_of(&bytes), TailStop::Trailer { .. }))
-                });
+            let sealed = match list_segments_or_empty_if_missing(&self.dir)?.last() {
+                Some((_, path)) => {
+                    let bytes = fs::read(path)?;
+                    matches!(stop_of(&bytes), TailStop::Trailer { .. })
+                }
+                None => false,
+            };
             if !sealed {
                 self.append_trailer_locked(&trailer)?;
             }

@@ -181,7 +181,9 @@ impl StrataLog {
             }
         };
         let trailer_at = files.offset;
-        let _ = files.file.seek(SeekFrom::Start(trailer_at));
+        if let Err(e) = files.file.seek(SeekFrom::Start(trailer_at)) {
+            fail_stop_io(wm, "seal-seek", &e);
+        }
         if let Err(e) = sync::guard_space(Site::Trailer).and_then(|()| files.file.write_all(&wire))
         {
             if is_storage_full(&e) {
@@ -233,9 +235,19 @@ impl StrataLog {
         let sealed_id = files.segment_id;
         let frame_count = files.frame_count;
 
+        let Some(next_no) = sealed_no.checked_add(1) else {
+            drop(files);
+            let mut g = self.inner.lock_group();
+            g.flushing = false;
+            self.inner.cv.notify_all();
+            return Err(StrataError::Corrupt(
+                "segment number u32 overflow during seal".into(),
+            ));
+        };
+
         let (path, header, file) = match create_segment(
             &self.inner.dir,
-            sealed_no + 1,
+            next_no,
             segment_hash,
             self.inner.seed.as_ref(),
         ) {
@@ -262,7 +274,7 @@ impl StrataLog {
         };
         files.file = file;
         files.path = path;
-        files.segment_no = sealed_no + 1;
+        files.segment_no = next_no;
         files.segment_id = header.segment_id;
         files.prev_segment_hash = segment_hash;
         files.offset = HEADER_WIRE_SIZE as u64;

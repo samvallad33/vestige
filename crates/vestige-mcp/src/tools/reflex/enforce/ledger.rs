@@ -177,6 +177,16 @@ pub(in crate::tools::reflex) struct TurnLedger {
     pub last_proactive_injections: Vec<super::proactive::ProactiveInjection>,
     #[serde(default)]
     pub touched_repo_roots: Vec<String>,
+    #[serde(default)]
+    pub amnesia_guard: bool,
+    #[serde(default)]
+    pub contract_drift_files: Vec<String>,
+    #[serde(default)]
+    pub last_green_code_hash: String,
+    #[serde(default)]
+    pub last_green_test_hash: String,
+    #[serde(default)]
+    pub active_file_leases: BTreeMap<String, (String, i64)>,
 }
 
 impl TurnLedger {
@@ -230,22 +240,25 @@ impl TurnLedger {
         }
     }
 
-    /// Whether a memory naming `path` in `repo` pays its debt: every repo the path is owed in
-    /// must be that one. With no repo recorded the cwd stands in, as it does for a stored
-    /// memory. A call that names no repo pays nothing.
-    pub(super) fn repo_pays(&self, path: &str, repo: Option<&str>, cwd: &str) -> bool {
+    /// Whether a memory naming `path` in `repo` pays its debt: removes matching repos from
+    /// `edited_roots` and returns true only once every repo the path was edited in is paid.
+    /// With no repo recorded the cwd stands in. A call that names no repo pays nothing.
+    pub(super) fn pay_edit_root(&mut self, path: &str, repo: Option<&str>, cwd: &str) -> bool {
         let Some(repo) = repo else {
             return false;
         };
         let tag = [format!("git-root:{repo}")];
-        match self
-            .edited_roots
-            .get(path)
-            .filter(|roots| !roots.is_empty())
+        if let Some(roots) = self.edited_roots.get_mut(path)
+            && !roots.is_empty()
         {
-            Some(roots) => roots.iter().all(|root| RepoScope::new(root).matches(&tag)),
-            None => RepoScope::new(cwd).matches(&tag),
+            roots.retain(|root| !RepoScope::new(root).matches(&tag));
+            if roots.is_empty() {
+                self.edited_roots.remove(path);
+                return true;
+            }
+            return false;
         }
+        RepoScope::new(cwd).matches(&tag)
     }
 
     pub(super) fn reset_spiral_state(&mut self) {

@@ -300,34 +300,27 @@ pub(super) fn is_protected_kernel_path(path: &str) -> bool {
     is_protected_kernel_path_with_context(path, false, None)
 }
 
+const ATTACH_TOKENS: &[&str] = &[
+    ".serve.owner_ingest",
+    ".serve.commit_receipt",
+    ".serve.control",
+    ".serve.hook",
+    ".serve.dashboard",
+    ".serve.endpoint",
+    ".serve.sock",
+];
+
 pub(super) fn is_protected_attach_token_path(path: &str) -> bool {
     let p =
         strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
     let leaf = p.rsplit('/').next().unwrap_or(&p);
-    matches!(
-        leaf,
-        ".serve.owner_ingest"
-            | ".serve.commit_receipt"
-            | ".serve.control"
-            | ".serve.hook"
-            | ".serve.dashboard"
-            | ".serve.endpoint"
-            | ".serve.sock"
-    )
+    ATTACH_TOKENS.contains(&leaf)
 }
 
 pub(super) fn check_protected_attach_token_shell(segs: &[ParsedSeg]) -> Option<String> {
-    const TOKENS: &[&str] = &[
-        ".serve.owner_ingest",
-        ".serve.commit_receipt",
-        ".serve.control",
-        ".serve.hook",
-        ".serve.dashboard",
-        ".serve.sock",
-    ];
     for seg in segs {
         let lower = seg.raw.to_ascii_lowercase();
-        for tok in TOKENS {
+        for tok in ATTACH_TOKENS {
             if lower.contains(tok) {
                 return Some(format!(
                     "Agent shell access to Vestige internal attach/auth token `{tok}` is blocked (OP-005)."

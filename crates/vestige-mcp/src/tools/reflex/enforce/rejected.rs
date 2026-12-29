@@ -396,6 +396,7 @@ pub(super) fn capture_effect_snapshots(
 
 /// Fast pure-Rust check via `gix` whether the worktree file bytes match the `HEAD` tree blob OID.
 /// Returns `Some(true)` on exact match; `None` on error or mismatch so callers can fall back to `git diff`.
+#[cfg(feature = "git-gix")]
 pub(super) fn gix_file_matches_head(base: &str, rel: &str, abs: &Path) -> Option<bool> {
     let repo = gix::open(base).ok()?; // SILENT-OK: falls back to git diff below
     let head_tree = repo.head_tree().ok()?; // SILENT-OK: falls back to git diff below
@@ -403,6 +404,11 @@ pub(super) fn gix_file_matches_head(base: &str, rel: &str, abs: &Path) -> Option
     let bytes = std::fs::read(abs).ok()?; // SILENT-OK: falls back to git diff below
     let oid = gix::objs::compute_hash(repo.object_hash(), gix::object::Kind::Blob, &bytes).ok()?; // SILENT-OK: falls back to git diff below
     (oid == entry.id().detach()).then_some(true)
+}
+
+#[cfg(not(feature = "git-gix"))]
+pub(super) fn gix_file_matches_head(_base: &str, _rel: &str, _abs: &Path) -> Option<bool> {
+    None
 }
 
 /// True when the file is exactly what git has checked out and this session has not committed:

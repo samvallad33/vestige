@@ -135,11 +135,16 @@ pub(super) fn split_shell_segments_with_ops_depth(
                         }
                         break;
                     }
+                    let is_combined_c = flag.starts_with('-')
+                        && !flag.starts_with("--")
+                        && flag.len() > 2
+                        && flag[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                        && flag[1..].contains('c');
                     if idx + 1 < toks.len()
-                        && matches!(
+                        && (matches!(
                             flag.as_str(),
                             "-c" | "/c" | "/k" | "/r" | "-command" | "-lc" | "-ic" | "-xc" | "-ec"
-                        )
+                        ) || is_combined_c)
                     {
                         let inner = if is_shell_var
                             || matches!(bin.as_str(), "sh" | "bash" | "zsh" | "dash")
@@ -271,6 +276,11 @@ pub(super) fn tokenize_shell_segment_for_dialect(seg: &str, is_ps: bool) -> Vec<
             && (!in_double || matches!(next_ch, '"' | '\\' | '$' | '`'))
         {
             cur.push(next_ch);
+            i += 2;
+            continue;
+        }
+        if !in_single && !in_double && c == '$' && chars.get(i + 1) == Some(&'"') {
+            in_double = true;
             i += 2;
             continue;
         }

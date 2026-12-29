@@ -82,16 +82,78 @@ pub fn preserve_corrupt_snapshot_copy(data_dir: &Path) -> Option<PathBuf> {
     Some(dest)
 }
 
-fn compute_last_good_mac(data_dir: &Path, json: &[u8]) -> [u8; 32] {
+fn load_or_create_offline_key(data_dir: &Path) -> Result<[u8; 32], String> {
     let key_path = data_dir.join("rules").join("offline.key");
-    if let Ok(key) = fs::read(&key_path)
-        && key.len() == 32
-    {
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&key);
-        return *blake3::keyed_hash(&arr, json).as_bytes();
+    if key_path.exists() {
+        let key = fs::read(&key_path)
+            .map_err(|e| format!("read {}: {e}", key_path.display()))?;
+        return key
+            .try_into()
+            .map_err(|_| format!("offline.key must be 32 bytes ({})", key_path.display()));
     }
-    *blake3::hash(json).as_bytes()
+    if let Some(parent) = key_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = blake3::Hasher::new();
+    h.update(b"vestige-offline-key-v1:");
+    for idx in 0_u64..8 {
+        let mut sh = RandomState::new().build_hasher();
+        sh.write_u64(idx ^ u64::from(std::process::id()));
+        h.update(&sh.finish().to_le_bytes());
+    }
+    let key = *h.finalize().as_bytes();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp_path = key_path.with_file_name(format!("offline.key.tmp.{}.{nanos}", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = opts.open(&tmp_path).and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(&key)?;
+        f.sync_all()
+    });
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path); // SILENT-OK: cleanup partial temp key file
+        return Err(format!("create offline key temp failed: {err}"));
+    }
+    if let Err(err) = fs::rename(&tmp_path, &key_path) {
+        let _ = fs::remove_file(&tmp_path); // SILENT-OK: cleanup temp key file on rename failure
+        return Err(format!("rename offline key {} failed: {err}", key_path.display()));
+    }
+    Ok(key)
+}
+
+fn keyed_last_good_mac(key: &[u8; 32], json: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(b"vestige:rules:last-good:v2\0");
+    h.update(json);
+    *h.finalize().as_bytes()
+}
+
+fn compute_last_good_mac(data_dir: &Path, json: &[u8]) -> Result<[u8; 32], RuleStoreError> {
+    let key_path = data_dir.join("rules").join("offline.key");
+    let key = fs::read(&key_path).map_err(|err| {
+        RuleStoreError::IoError(format!(
+            "cannot read offline.key for last_good MAC ({}): {err}",
+            key_path.display()
+        ))
+    })?;
+    let arr: [u8; 32] = key.try_into().map_err(|_| {
+        RuleStoreError::CorruptJson(format!(
+            "offline.key must be exactly 32 bytes ({})",
+            key_path.display()
+        ))
+    })?;
+    Ok(keyed_last_good_mac(&arr, json))
 }
 
 pub fn try_load_last_good_snapshot(
@@ -114,15 +176,13 @@ pub fn try_load_last_good_snapshot(
         RuleStoreError::IoError(format!("read {} failed: {err}", sig_path.display()))
     })?;
     let expected_hex = String::from_utf8_lossy(&sig_bytes).trim().to_string();
-    let actual = compute_last_good_mac(data_dir, &raw);
-    let actual_hex = actual.iter().fold(String::with_capacity(64), |mut s, b| {
-        let _ = write!(s, "{b:02x}"); // SILENT-OK: writing to a String cannot fail
-        s
-    });
-    if expected_hex != actual_hex {
+    let actual = compute_last_good_mac(data_dir, &raw)?;
+    let mac_ok = blake3::Hash::from_hex(expected_hex.as_str())
+        .is_ok_and(|given| given == blake3::Hash::from_bytes(actual));
+    if !mac_ok {
         return Err(RuleStoreError::Sha256Mismatch {
-            expected: expected_hex,
-            actual: actual_hex,
+            expected: "<redacted>".to_string(),
+            actual: "<mac-mismatch>".to_string(),
         });
     }
     let parsed: CompiledRuleSet = serde_json::from_slice(&raw)
@@ -217,7 +277,7 @@ fn now_epoch_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn canonical_rules_sha256(rules: &[CompiledRule]) -> String {
+pub(super) fn canonical_rules_sha256(rules: &[CompiledRule]) -> String {
     let digest = Sha256::digest(serde_json::to_vec(rules).unwrap_or_default());
     digest.iter().fold(String::with_capacity(64), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
@@ -430,15 +490,15 @@ fn save_snapshot_atomic_locked(data_dir: &Path, set: &mut CompiledRuleSet) -> Re
     }
 
     write_file_atomic(&path, &json, "rules snapshot")?;
-    // Write verified last-good backup + MAC ONLY after primary snapshot succeeds so failed saves never wipe it.
+    // Provision offline.key when absent so every saved last-good backup carries a keyed BLAKE3 MAC.
+    let key = load_or_create_offline_key(data_dir)?;
+    let mac = keyed_last_good_mac(&key, &json);
     write_file_atomic(&rules_backup_path(data_dir), &json, "rules backup")?;
-    let mac = compute_last_good_mac(data_dir, &json);
     let mac_hex = mac.iter().fold(String::with_capacity(64), |mut s, b| {
         let _ = write!(s, "{b:02x}"); // SILENT-OK: writing to a String cannot fail
         s
     });
     write_file_atomic(
-        // SILENT-OK: a missing backup signature only disables the backup copy
         &rules_backup_sig_path(data_dir),
         mac_hex.as_bytes(),
         "rules backup sig",

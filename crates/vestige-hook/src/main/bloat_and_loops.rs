@@ -28,7 +28,7 @@ const METERED_API_MARKERS: &[&str] = &[
     "sendgrid",
     "boto3",
     "elevenlabs",
-    "replicate",
+    "replicate.",
     "api.openai.com",
     "api.anthropic.com",
     "api.stripe.com",
@@ -307,6 +307,7 @@ fn is_unbounded_loop_header(code: &str, ext: &str) -> bool {
                 .collect();
             tokens.starts_with(&["while", "true", "do"])
         }
+        "go" => compact == "for{" || compact.starts_with("for{"),
         _ => compact.contains("while(true)") || compact.contains("for(;;)"),
     }
 }
@@ -435,6 +436,9 @@ fn parse_sleep_secs(args: &[String]) -> Option<f64> {
         if arg.starts_with('-') {
             continue;
         }
+        if matches!(arg.to_ascii_lowercase().as_str(), "infinity" | "inf") {
+            return Some(f64::INFINITY);
+        }
         let (num_str, mult) = match arg.chars().last() {
             Some('s') => (arg.get(..arg.len() - 1).unwrap_or(arg), 1.0),
             Some('m') => (arg.get(..arg.len() - 1).unwrap_or(arg), 60.0),
@@ -452,6 +456,12 @@ fn parse_sleep_secs(args: &[String]) -> Option<f64> {
 
 fn check_hang_cmd(seg: &ParsedSeg) -> Option<String> {
     let (exe, args) = unwrap_js_package_runner(seg);
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V"))
+    {
+        return None;
+    }
     let has_follow = args
         .iter()
         .any(|a| a == "--follow" || a.starts_with("--follow="))
@@ -478,16 +488,21 @@ fn check_hang_cmd(seg: &ParsedSeg) -> Option<String> {
             "Blocking foreground `cargo watch` blocked; wrap in `timeout` or background it.".into(),
         ),
         "npm" | "pnpm" | "yarn" | "bun"
-            if args.first().map(String::as_str) == Some("run")
-                && matches!(args.get(1).map(String::as_str), Some("dev" | "serve")) =>
+            if (args.first().map(String::as_str) == Some("run")
+                && matches!(args.get(1).map(String::as_str), Some("dev" | "serve")))
+                || matches!(args.first().map(String::as_str), Some("dev" | "serve")) =>
         {
-            Some(format!(
-                "Foreground dev server `{exe} run {}` blocked; background it or wrap in `timeout`.",
+            let sub = if args.first().map(String::as_str) == Some("run") {
                 args.get(1).map_or("dev", String::as_str)
+            } else {
+                args.first().map_or("dev", String::as_str)
+            };
+            Some(format!(
+                "Foreground dev server `{exe} {sub}` blocked; background it or wrap in `timeout`."
             ))
         }
-        "vite" if first_pos.is_none() => Some(
-            "Bare foreground `vite` dev server blocked; background it or wrap in `timeout`.".into(),
+        "vite" if !matches!(first_pos, Some("build" | "preview" | "optimize")) => Some(
+            "Foreground `vite` dev server blocked; background it or wrap in `timeout`.".into(),
         ),
         "next" if first_pos == Some("dev") => {
             Some("Foreground `next dev` server blocked; background it or wrap in `timeout`.".into())

@@ -105,7 +105,7 @@ impl LiveScratch {
             }
             if let Err(err) = builder.create(&dir) {
                 drop(lock);
-                let _ = std::fs::remove_file(&lock_path);
+                let _ = std::fs::remove_file(&lock_path); // SILENT-OK: best-effort lock cleanup before returning mkdir error
                 return Err(err.into());
             }
             return Ok(Self {
@@ -123,8 +123,8 @@ impl LiveScratch {
 impl Drop for LiveScratch {
     fn drop(&mut self) {
         drop(self.lock.take());
-        let _ = std::fs::remove_dir_all(&self.dir);
-        let _ = std::fs::remove_file(&self.lock_path);
+        let _ = std::fs::remove_dir_all(&self.dir); // SILENT-OK: Drop cannot return Result; stale dirs are swept later
+        let _ = std::fs::remove_file(&self.lock_path); // SILENT-OK: Drop cannot return Result; stale locks are swept later
     }
 }
 
@@ -150,8 +150,8 @@ fn sweep_stale_scratch(parent: &Path) {
         };
         if file.try_lock().is_ok() {
             drop(file);
-            let _ = std::fs::remove_dir_all(parent.join(stem));
-            let _ = std::fs::remove_file(&lock_path);
+            let _ = std::fs::remove_dir_all(parent.join(stem)); // SILENT-OK: best-effort GC of unlocked abandoned scratch dir
+            let _ = std::fs::remove_file(&lock_path); // SILENT-OK: best-effort GC of unlocked abandoned scratch lock
         }
     }
 }

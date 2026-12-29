@@ -279,16 +279,16 @@ fn dangerous_hook_env(tok: &str) -> Option<&'static str> {
     let v_low = v.to_ascii_lowercase();
     if matches!(
         (k.as_str(), v_low.as_str()),
-        ("husky", "0")
+        ("husky" | "lefthook", "0" | "false")
             | (
                 "husky_skip_hooks"
                     | "skip_hooks"
                     | "overcommit_disable"
                     | "pre_commit_allow_no_config"
                     | "git_config_nosystem",
-                "1"
+                "1" | "true"
             )
-            | ("git_config_global", "/dev/null")
+            | ("git_config_global" | "git_config_system", "/dev/null" | "nul" | "")
     ) {
         return Some("Git hook bypass environment override");
     }

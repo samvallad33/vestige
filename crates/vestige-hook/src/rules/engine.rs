@@ -55,7 +55,14 @@ fn engine_cache() -> &'static std::sync::Mutex<EngineCacheMap> {
 
 impl RuleEngine {
     pub fn try_cached(set: &CompiledRuleSet) -> Result<std::sync::Arc<Self>, RuleCompileError> {
-        let key = (set.sha256.clone(), set.rules.len());
+        let computed_sha = super::store::canonical_rules_sha256(&set.rules);
+        if !set.sha256.is_empty() && set.sha256 != computed_sha {
+            return Ok(std::sync::Arc::new(Self::new_with_error(
+                set,
+                "compiled rule set sha256 does not match rules".to_string(),
+            )));
+        }
+        let key = (computed_sha, set.rules.len());
         if !key.0.is_empty()
             && let Ok(guard) = engine_cache().lock()
             && let Some(found) = guard.get(&key)
@@ -292,7 +299,37 @@ impl RuleEngine {
         self.has_bound_conflict
     }
 
+    fn compile_error_violation(&self, surface: RuleSurface) -> Option<RuleViolation> {
+        self.compile_error.as_ref().map(|err| RuleViolation {
+            rule_id: "OP-RULES-CORRUPT".to_string(),
+            source_memory_id: "rules-engine".to_string(),
+            surface,
+            summary: "Compiled rules failed to build; blocking fail-closed.".to_string(),
+            matched_snippet: err.chars().take(180).collect(),
+            remediation: "Inspect and rebuild compiled_rules.json before retrying.".to_string(),
+        })
+    }
+
+    fn bound_conflict_violation(&self, surface: RuleSurface) -> Option<RuleViolation> {
+        self.has_bound_conflict.then(|| RuleViolation {
+            rule_id: "OP-RULES-CONFLICT".to_string(),
+            source_memory_id: "rules-engine".to_string(),
+            surface,
+            summary: "Compiled rules contain contradictory numeric bounds; blocking fail-closed."
+                .to_string(),
+            matched_snippet: "floor > ceiling on identical scope and subject".to_string(),
+            remediation: "Supersede or remove the conflicting numeric rule before retrying."
+                .to_string(),
+        })
+    }
+
     pub fn evaluate_stop_message(&self, message: &str) -> Vec<RuleViolation> {
+        if let Some(v) = self.compile_error_violation(RuleSurface::AllOutput) {
+            return vec![v];
+        }
+        if let Some(v) = self.bound_conflict_violation(RuleSurface::AllOutput) {
+            return vec![v];
+        }
         if !self.guard_satisfiable {
             return Vec::new();
         }
@@ -327,7 +364,16 @@ impl RuleEngine {
         command: Option<&str>,
         cwd: Option<&Path>,
     ) -> Vec<RuleViolation> {
-        if !self.guard_satisfiable || self.rules.is_empty() || is_vestige_control_tool(tool_name) {
+        if is_vestige_control_tool(tool_name) {
+            return Vec::new();
+        }
+        if let Some(v) = self.compile_error_violation(RuleSurface::ToolShell) {
+            return vec![v];
+        }
+        if let Some(v) = self.bound_conflict_violation(RuleSurface::ToolShell) {
+            return vec![v];
+        }
+        if !self.guard_satisfiable || self.rules.is_empty() {
             return Vec::new();
         }
         let mut violations = Vec::new();
@@ -428,9 +474,17 @@ impl RuleEngine {
         command: Option<&str>,
         completed_tools: &[String],
     ) -> Vec<RuleViolation> {
+        if is_vestige_control_tool(tool_name) {
+            return Vec::new();
+        }
+        if let Some(v) = self.compile_error_violation(RuleSurface::ToolShell) {
+            return vec![v];
+        }
+        if let Some(v) = self.bound_conflict_violation(RuleSurface::ToolShell) {
+            return vec![v];
+        }
         if !self.guard_satisfiable
             || self.tool_order_indices.is_empty()
-            || is_vestige_control_tool(tool_name)
             || is_cli_help_inspection(tool_name, command)
         {
             return Vec::new();

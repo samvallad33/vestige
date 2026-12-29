@@ -3,26 +3,26 @@ use super::{
     lexical_normalize_path, strip_shell_wrappers,
 };
 
-const CONFLATION_TABLE: &[(&str, &str)] = &[
-    ("reqeusts", "requests"),
-    ("urllib4", "urllib3"),
-    ("colourama", "colorama"),
-    ("beautifulsoup", "beautifulsoup4"),
-    ("openai-api", "openai"),
-    ("anthropic-sdk", "anthropic"),
-    ("huggingface-client", "huggingface-hub"),
-    ("fast-api", "fastapi"),
-    ("scikit", "scikit-learn"),
-    ("pil", "pillow"),
-    ("yaml", "pyyaml"),
-    ("cryptography-py", "cryptography"),
-    ("lodahs", "lodash"),
-    ("expres", "express"),
-    ("axois", "axios"),
-    ("crossenv", "cross-env"),
-    ("serde-json", "serde_json"),
-    ("tokio-rt", "tokio"),
-    ("clap-rs", "clap"),
+const CONFLATION_TABLE: &[(&str, &str, &str)] = &[
+    ("pypi", "reqeusts", "requests"),
+    ("pypi", "urllib4", "urllib3"),
+    ("pypi", "colourama", "colorama"),
+    ("pypi", "beautifulsoup", "beautifulsoup4"),
+    ("pypi", "openai-api", "openai"),
+    ("pypi", "anthropic-sdk", "anthropic"),
+    ("pypi", "huggingface-client", "huggingface-hub"),
+    ("pypi", "fast-api", "fastapi"),
+    ("pypi", "scikit", "scikit-learn"),
+    ("pypi", "pil", "pillow"),
+    ("pypi", "yaml", "pyyaml"),
+    ("pypi", "cryptography-py", "cryptography"),
+    ("npm", "lodahs", "lodash"),
+    ("npm", "expres", "express"),
+    ("npm", "axois", "axios"),
+    ("npm", "crossenv", "cross-env"),
+    ("cargo", "serde-json", "serde_json"),
+    ("cargo", "tokio-rt", "tokio"),
+    ("cargo", "clap-rs", "clap"),
 ];
 const ALLOWLIST_HOSTS: &[&str] = &[
     "localhost",
@@ -88,10 +88,35 @@ fn is_vs_char(c: char) -> bool {
     matches!(u32::from(c), 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
 }
 
+fn is_safe_osc8_hyperlink(chars: &[char], esc_idx: usize) -> Option<usize> {
+    if chars.get(esc_idx) != Some(&'\u{001B}') || chars.get(esc_idx + 1) != Some(&']') {
+        return None;
+    }
+    let start = esc_idx + 2;
+    let mut end = start;
+    let terminator_len = loop {
+        match chars.get(end).copied() {
+            Some('\u{0007}') => break 1,
+            Some('\u{001B}') if chars.get(end + 1) == Some(&'\\') => break 2,
+            Some(_) => end += 1,
+            None => return None,
+        }
+    };
+    let body: String = chars.get(start..end)?.iter().collect();
+    let rest = body.strip_prefix("8;")?;
+    let (_, uri) = rest.split_once(';')?;
+    let uri_low = uri.to_ascii_lowercase();
+    let safe = uri_low.is_empty()
+        || uri_low.starts_with("http://")
+        || uri_low.starts_with("https://")
+        || uri_low.starts_with("file://");
+    safe.then_some(end + terminator_len)
+}
+
 fn check_ascii_smuggle(line: &str) -> Option<String> {
     let chars: Vec<char> = line.chars().collect();
     let (mut i, mut decoded, mut bad_bidi) = (0usize, String::new(), None);
-    let mut open_fsi = 0usize;
+    let mut open_isolates = 0usize;
     while let Some(&c) = chars.get(i) {
         let code = u32::from(c);
         // Carve out strictly UTS #51 RGI subdivision flags (England/Scotland/Wales).
@@ -109,24 +134,28 @@ fn check_ascii_smuggle(line: &str) -> Option<String> {
                 end += 1;
             }
             let run_len = end - i;
-            if run_len >= 2 {
+            let on_ascii = i > 0 && chars.get(i - 1).is_some_and(char::is_ascii);
+            if run_len >= 2 || on_ascii {
                 return Some(format!(
                     "OP-ASCII-SMUGGLE: Variation Selector smuggling run ({run_len} selectors starting at U+{code:04X}) blocked."
                 ));
             }
             i = end;
             continue;
-        } else if code == 0x2068 {
-            // FSI with its closing PDI is how localization files isolate names. It cannot
-            // force a direction, so a balanced pair passes; a stray one does not.
-            open_fsi += 1;
-        } else if code == 0x2069 && open_fsi > 0 {
-            open_fsi -= 1;
-        } else if matches!(code, 0x202A..=0x202E | 0x2066..=0x2069) {
+        } else if matches!(code, 0x2066 | 0x2067 | 0x2068) {
+            // Balanced LRI/RLI/FSI..PDI pairs are valid Unicode bidi isolates for i18n text.
+            open_isolates += 1;
+        } else if code == 0x2069 && open_isolates > 0 {
+            open_isolates -= 1;
+        } else if matches!(code, 0x202A..=0x202E | 0x2069) {
             bad_bidi = Some(code);
         } else if code == 0x9B {
             return Some("OP-ASCII-SMUGGLE: raw 8-bit ANSI CSI (U+009B) blocked.".into());
         } else if code == 0x1B && chars.get(i + 1) == Some(&']') {
+            if let Some(next_i) = is_safe_osc8_hyperlink(&chars, i) {
+                i = next_i;
+                continue;
+            }
             return Some("OP-ASCII-SMUGGLE: raw ANSI OSC escape (ESC ]) blocked.".into());
         } else if code == 0x1B
             && chars.get(i + 1) == Some(&'[')
@@ -147,7 +176,7 @@ fn check_ascii_smuggle(line: &str) -> Option<String> {
             decoded.replace('\0', "\\0")
         ));
     }
-    if open_fsi > 0 {
+    if open_isolates > 0 {
         bad_bidi = bad_bidi.or(Some(0x2068));
     }
     bad_bidi.map(|code| format!("OP-ASCII-SMUGGLE: BiDi override/isolate U+{code:04X} blocked."))
@@ -162,10 +191,8 @@ fn is_ci_action_path(norm_low: &str) -> bool {
             || matches!(leaf, "action.yml" | "action.yaml"))
 }
 
-fn is_lower_hex_len(s: &str, len: usize) -> bool {
-    s.len() == len
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+fn is_hex_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn check_action_pin(line: &str) -> Option<String> {
@@ -187,17 +214,17 @@ fn check_action_pin(line: &str) -> Option<String> {
     if val.starts_with("docker://") {
         let ok = val
             .rsplit_once("@sha256:")
-            .is_some_and(|(_, d)| is_lower_hex_len(d, 64));
+            .is_some_and(|(_, d)| is_hex_len(d, 64));
         return (!ok).then(|| {
             format!("OP-ACTION-PIN: docker action `{val}` must be pinned to `@sha256:<64hex>`.")
         });
     }
     let ok = val
         .rsplit_once('@')
-        .is_some_and(|(_, sha)| is_lower_hex_len(sha, 40));
+        .is_some_and(|(_, sha)| is_hex_len(sha, 40));
     (!ok).then(|| {
         format!(
-            "OP-ACTION-PIN: workflow action `{val}` must be pinned to a 40-char lowercase hex commit SHA."
+            "OP-ACTION-PIN: workflow action `{val}` must be pinned to a 40-char hex commit SHA."
         )
     })
 }
@@ -222,7 +249,12 @@ fn check_lifecycle_hook(norm_low: &str, line: &str) -> Option<String> {
         }
     } else if leaf == "build.rs"
         && !trimmed.starts_with("//")
-        && let Some(p) = LIFECYCLE_PRIMS.iter().find(|p| line.contains(**p))
+        && !trimmed.starts_with("/*")
+        && !trimmed.starts_with('*')
+        && !trimmed.starts_with("println!(\"cargo:rerun-if-changed=")
+        && let Some(p) = LIFECYCLE_PRIMS
+            .iter()
+            .find(|p| trimmed.to_ascii_lowercase().contains(&p.to_ascii_lowercase()))
     {
         return Some(format!("OP-LIFECYCLE-HOOK: build.rs adds `{p}`."));
     }
@@ -297,8 +329,13 @@ fn check_slopsquat_seg(seg: &ParsedSeg) -> Option<String> {
         usize::from(exe == "uv" && seg.args.first().is_some_and(|a| a == "pip"))
     };
     let sub = seg.args.get(sub_idx)?.to_ascii_lowercase();
+    let ecosystem = match exe {
+        "cargo" => "cargo",
+        "npm" | "pnpm" | "yarn" | "bun" => "npm",
+        _ => "pypi",
+    };
     let is_install = match exe {
-        "cargo" | "pnpm" => sub == "add",
+        "cargo" | "pnpm" | "yarn" | "bun" => sub == "add",
         "npm" => matches!(sub.as_str(), "i" | "install"),
         "uv" => (sub_idx == 0 && sub == "add") || (sub_idx == 1 && sub == "install"),
         "pip" | "pip3" | "python" | "python3" | "py" => sub == "install",
@@ -340,7 +377,10 @@ fn check_slopsquat_seg(seg: &ParsedSeg) -> Option<String> {
         }
         if !is_exact_pin_spec(arg) {
             let name = strip_pkg_name(arg);
-            if let Some((_, canonical)) = CONFLATION_TABLE.iter().find(|(bad, _)| *bad == name) {
+            if let Some((_, _, canonical)) = CONFLATION_TABLE
+                .iter()
+                .find(|(eco, bad, _)| *eco == ecosystem && *bad == name)
+            {
                 return Some(format!(
                     "OP-SLOPSQUAT-GUARD: suspicious/conflated package `{arg}` (did you mean `{canonical}`?); pin an exact version or verify registry."
                 ));

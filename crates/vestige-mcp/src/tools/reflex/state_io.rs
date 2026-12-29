@@ -100,9 +100,15 @@ pub(crate) fn load_enveloped_state<T: serde::de::DeserializeOwned>(
             .map_err(|e| format!("decode payload {}: {e}", path.display()))?;
         return Ok(Some(parsed));
     }
-    serde_json::from_value(val)
-        .map(Some)
-        .map_err(|e| format!("decode legacy {}: {e}", path.display()))
+    if std::env::var_os("VESTIGE_ALLOW_LEGACY_STATE").is_some_and(|v| v == "1") {
+        return serde_json::from_value(val)
+            .map(Some)
+            .map_err(|e| format!("decode legacy {}: {e}", path.display()));
+    }
+    Err(format!(
+        "STATE_ENVELOPE_TAMPERED: unsigned legacy state file rejected at {} (set VESTIGE_ALLOW_LEGACY_STATE=1 to migrate)",
+        path.display()
+    ))
 }
 
 /// Verify integrity of persisted reflex state files under `<data_dir>/reflex/`.
@@ -146,7 +152,8 @@ pub(super) fn write_heartbeat_disk(dir: &Path, now: i64) {
 
 impl Global {
     pub(super) fn load(dir: PathBuf) -> Result<Global, String> {
-        let _lock = acquire_state_lock(&dir).ok();
+        let _lock = acquire_state_lock(&dir)
+            .map_err(|e| format!("state lock unavailable fail-closed: {e}"))?;
         let p: Persisted = load_or_default_reject_tamper(&dir.join("state.json"))?;
         let saved: HashMap<String, SavedSession> =
             load_or_default_reject_tamper(&dir.join("sessions.json"))?;

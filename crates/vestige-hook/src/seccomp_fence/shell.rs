@@ -30,10 +30,8 @@ pub(super) fn strip_option_flags(segment: &str) -> Option<String> {
 
 fn exe_basename_lower(raw: &str) -> String {
     let norm = raw.replace('\\', "/");
-    let leaf = norm.rsplit('/').next().unwrap_or(&norm);
-    leaf.strip_suffix(".exe")
-        .unwrap_or(leaf)
-        .to_ascii_lowercase()
+    let leaf = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
+    leaf.strip_suffix(".exe").unwrap_or(&leaf).to_string()
 }
 
 fn is_shell_interpreter_base(base: &str) -> bool {
@@ -102,6 +100,14 @@ pub(super) fn extract_shell_interpreter_script<'a>(
                 if !arg.starts_with('-') || arg == "-" {
                     break;
                 }
+                if cur_base == "env"
+                    && let Some(split_spec) = arg.strip_prefix("--split-string=")
+                {
+                    return Some(split_spec);
+                }
+                if cur_base == "env" && matches!(arg.as_str(), "-S" | "--split-string") {
+                    return argv.get(idx + 1).map(String::as_str);
+                }
                 if (cur_base == "env"
                     && matches!(arg.as_str(), "-C" | "-u" | "--chdir" | "--unset"))
                     || (cur_base == "nice" && arg == "-n")
@@ -157,8 +163,9 @@ pub(super) fn direct_exec_canonical_line(program: &str, argv: &[String]) -> Stri
     } else {
         program
     };
-    let head = if head_raw.starts_with("./") || head_raw.starts_with("../") {
-        head_raw.replace('\\', "/")
+    let head_norm = head_raw.replace('\\', "/");
+    let head = if head_norm.starts_with("./") || head_norm.starts_with("../") {
+        head_norm
     } else {
         exe_basename_lower(head_raw)
     };
@@ -175,8 +182,9 @@ pub(super) fn direct_exec_stripped_flags_line(program: &str, argv: &[String]) ->
     } else {
         program
     };
-    let head = if head_raw.starts_with("./") || head_raw.starts_with("../") {
-        head_raw.replace('\\', "/")
+    let head_norm = head_raw.replace('\\', "/");
+    let head = if head_norm.starts_with("./") || head_norm.starts_with("../") {
+        head_norm
     } else {
         exe_basename_lower(head_raw)
     };

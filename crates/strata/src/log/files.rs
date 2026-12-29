@@ -99,7 +99,7 @@ pub(super) fn load_or_create_key(
             .map_err(|_| StrataError::Corrupt(format!("{KEY_FILE} is not 32 bytes")))?;
         let sk = SigningKey::from_bytes(&seed);
         if holding_lock && !dir.join(WRITER_PUB).exists() {
-            let _ = ensure_writer_pub_on_disk(dir, &sk);
+            ensure_writer_pub_on_disk(dir, &sk)?;
         }
         return Ok(sk);
     }
@@ -113,6 +113,7 @@ pub(super) fn load_or_create_key(
         Some(s) => seed.copy_from_slice(s),
         None => fill_random(&mut seed)?,
     }
+    let tmp_path = dir.join(format!("{KEY_FILE}.tmp.{}", std::process::id()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -120,16 +121,25 @@ pub(super) fn load_or_create_key(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts.open(&path)?;
     let sk = SigningKey::from_bytes(&seed);
-    let written = sync::guard_space(Site::Key)
-        .and_then(|()| f.write_all(&seed))
-        .and_then(|()| sync::sync_file(&f, SyncPurpose::Metadata))
-        .and_then(|()| ensure_writer_pub_on_disk(dir, &sk));
-    if let Err(e) = written {
-        drop(f);
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(dir.join(WRITER_PUB));
+    let write_tmp = sync::guard_space(Site::Key)
+        .and_then(|()| opts.open(&tmp_path))
+        .and_then(|mut f| {
+            f.write_all(&seed)?;
+            sync::sync_file(&f, SyncPurpose::Metadata)
+        });
+    if let Err(e) = write_tmp {
+        let _ = fs::remove_file(&tmp_path); // SILENT-OK: best-effort rollback cleanup; original write error returned
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path); // SILENT-OK: best-effort rollback cleanup; original rename error returned
+        return Err(e.into());
+    }
+    let post = sync::sync_dir(dir).and_then(|()| ensure_writer_pub_on_disk(dir, &sk));
+    if let Err(e) = post {
+        let _ = fs::remove_file(&path); // SILENT-OK: best-effort rollback cleanup; original error returned
+        let _ = fs::remove_file(dir.join(WRITER_PUB)); // SILENT-OK: best-effort rollback cleanup; original error returned
         return Err(e.into());
     }
     Ok(sk)
@@ -146,7 +156,7 @@ pub(crate) fn segment_filename(no: u32, id: &[u8; 16]) -> String {
     use std::fmt::Write;
     let mut hex = String::with_capacity(32);
     for b in id {
-        let _ = write!(hex, "{b:02x}");
+        let _ = write!(hex, "{b:02x}"); // SILENT-OK: fmt::Write for String is infallible
     }
     format!("{no:08}-{hex}.seg")
 }
@@ -181,7 +191,7 @@ pub(crate) fn list_segments(dir: &Path) -> Result<Vec<(u32, PathBuf)>, StrataErr
     }
     out.sort_by_key(|(no, _)| *no);
     for (i, (no, _)) in out.iter().enumerate() {
-        if usize::try_from(*no).ok() != Some(i) {
+        if u32::try_from(i) != Ok(*no) {
             return Err(StrataError::Corrupt(format!(
                 "segment numbering not dense: expected {i:08}, found {no:08}"
             )));
@@ -234,7 +244,7 @@ pub(super) fn create_segment(
         .and_then(|()| sync::sync_dir(dir));
     if let Err(e) = written {
         drop(f);
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&path); // SILENT-OK: best-effort rollback cleanup; original write error returned
         return Err(e.into());
     }
     Ok((path, header, f))
@@ -248,6 +258,6 @@ pub(super) fn truncate_segment(path: &Path, len: u64) -> Result<(), StrataError>
 }
 
 pub(crate) fn parse_header(bytes: &[u8]) -> Option<SegmentHeader> {
-    let h: SegmentHeader = borsh::from_slice(bytes.get(..HEADER_WIRE_SIZE)?).ok()?;
+    let h: SegmentHeader = borsh::from_slice(bytes.get(..HEADER_WIRE_SIZE)?).ok()?; // SILENT-OK: callers fail closed on None
     (h.magic == SEGMENT_MAGIC && h.version == SEGMENT_VERSION).then_some(h)
 }

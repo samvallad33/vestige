@@ -103,7 +103,7 @@ pub async fn execute_with(
                     inp.stop_hook_active,
                     s.ledger.stop_blocks
                 )
-            } else if inp.event == "UserPromptSubmit" {
+            } else if matches!(inp.event.as_str(), "UserPromptSubmit" | "PreInvocation") {
                 let prompt_hash = sha256_prefix(&inp.prompt, 12);
                 let eff_turn = s.effective_turn_for_prompt(now, &prompt_hash);
                 format!(
@@ -119,6 +119,7 @@ pub async fn execute_with(
             let once_per_turn = matches!(
                 inp.event.as_str(),
                 "UserPromptSubmit"
+                    | "PreInvocation"
                     | "SessionStart"
                     | "SubagentStart"
                     | "PreCompact"
@@ -140,7 +141,7 @@ pub async fn execute_with(
                 (Some(dup), None)
             } else {
                 match inp.event.as_str() {
-                    "UserPromptSubmit" => {
+                    "UserPromptSubmit" | "PreInvocation" => {
                         let prompt_hash = sha256_prefix(&inp.prompt, 12);
                         s.start_turn_for_prompt(now, &prompt_hash);
                     }

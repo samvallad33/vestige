@@ -17,6 +17,8 @@ pub use succinct::{EliasFano, HeavyKeeperTopK, SuccinctBitVec};
 pub enum ProllyFrostError {
     /// Requested snapshot version does not exist in history.
     SnapshotNotFound(u64),
+    /// Content-addressed page referenced by a snapshot is missing from the page store.
+    MissingPage([u8; 32]),
     /// Signer threshold cannot be zero or exceed unique signers provided.
     InsufficientQuorum { required: usize, verified: usize },
     /// Duplicate signer index or verifying key rejected before threshold counting.

@@ -121,12 +121,13 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         .collect::<Vec<_>>()
         .join("\n");
     let low = no_inline_code.to_ascii_lowercase();
+    let low_with_code = prose_only.to_ascii_lowercase();
     let has_affirmative_pass_claim = |text: &str, phrase: &str| -> bool {
         for (pos, _) in text.match_indices(phrase) {
             let window_start = text.floor_char_boundary(pos.saturating_sub(36));
             let prefix = text.get(window_start..pos).unwrap_or("");
             let clause = prefix
-                .rsplit(['.', '!', '?', ';', '\n'])
+                .rsplit(['.', '!', '?', ';', '\n', ','])
                 .next()
                 .unwrap_or(prefix);
             let negated = [
@@ -144,13 +145,17 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     let claims_verified_pass = [
         "all tests pass",
         "tests passed",
+        "tests pass now",
+        "tests are green",
+        "suite is green",
+        "pytest succeeded",
         "cargo test passed",
         "clippy clean",
         "0 warnings",
         "verified passing",
     ]
     .iter()
-    .any(|p| has_affirmative_pass_claim(&low, p));
+    .any(|p| has_affirmative_pass_claim(&low, p) || has_affirmative_pass_claim(&low_with_code, p));
     if !edited_files.is_empty()
         && claims_verified_pass
         && passed_gates.is_empty()
@@ -163,7 +168,9 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     }
 
     let mut forbid_phrases = Vec::new();
-    for id in held_ids.iter().take(24) {
+    let mut sorted_held: Vec<&String> = held_ids.iter().collect();
+    sorted_held.sort_unstable();
+    for id in sorted_held {
         match storage.get_node(id) {
             Ok(Some(node)) => {
                 for tag in &node.tags {

@@ -74,7 +74,7 @@ fn receipt_matching(dir: &Path, source_blake3: &str) -> Option<records::Migratio
     }
     let key_path = dir.join(records::RECEIPT_KEY_FILE);
     let pinned_receipt_vk = if key_path.exists() {
-        let seed: [u8; 32] = std::fs::read(&key_path).ok()?.try_into().ok()?;
+        let seed: [u8; 32] = std::fs::read(&key_path).ok()?.try_into().ok()?; // SILENT-OK: None fails closed with DestinationNotEmpty
         Some(
             ed25519_dalek::SigningKey::from_bytes(&seed)
                 .verifying_key()
@@ -84,16 +84,16 @@ fn receipt_matching(dir: &Path, source_blake3: &str) -> Option<records::Migratio
         None
     };
     let mut segs: Vec<_> = std::fs::read_dir(dir)
-        .ok()?
+        .ok()? // SILENT-OK: None fails closed with DestinationNotEmpty
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "seg"))
         .collect();
     segs.sort();
     for path in segs {
-        let bytes = std::fs::read(&path).ok()?;
+        let bytes = std::fs::read(&path).ok()?; // SILENT-OK: None fails closed with DestinationNotEmpty
         let mut cursor = bytes.as_slice();
-        let header = strata::SegmentHeader::deserialize_reader(&mut cursor).ok()?;
+        let header = strata::SegmentHeader::deserialize_reader(&mut cursor).ok()?; // SILENT-OK: None fails closed with DestinationNotEmpty
         let mut expected_prev_frame = strata::header_hash(&header);
         while !cursor.is_empty() {
             if cursor.len() == strata::TRAILER_WIRE_SIZE
@@ -101,7 +101,7 @@ fn receipt_matching(dir: &Path, source_blake3: &str) -> Option<records::Migratio
             {
                 break;
             }
-            let frame = strata::Frame::deserialize_reader(&mut cursor).ok()?;
+            let frame = strata::Frame::deserialize_reader(&mut cursor).ok()?; // SILENT-OK: None fails closed with DestinationNotEmpty
             if frame.payload_blake3 != strata::payload_blake3(frame.kind, &frame.payload)
                 || frame.prev_frame_hash != expected_prev_frame
             {
@@ -145,12 +145,7 @@ pub(super) fn stage_import(
     loop {
         if destination_occupied(dest)? {
             if allow_idempotent && let Some(receipt) = receipt_matching(dest, source_blake3) {
-                return Ok(unwritten_report(
-                    &snapshot,
-                    source_blake3,
-                    Some(&receipt),
-                    started,
-                ));
+                return unwritten_report(&snapshot, source_blake3, Some(&receipt), started);
             }
             return Err(MigrationError::DestinationNotEmpty {
                 path: dest.display().to_string(),
@@ -179,7 +174,7 @@ pub(super) fn stage_import(
             hooks,
         );
         if res.is_err() {
-            let _ = std::fs::remove_dir_all(&staging);
+            let _ = std::fs::remove_dir_all(&staging); // SILENT-OK: best-effort staging cleanup before returning original error
         }
         drop(lock);
         return res;
@@ -216,6 +211,7 @@ fn run_staged_import(
     let log = open_log(staging, seed)?;
     let outcome = migrate_snapshot_into(&snapshot, &log, source_blake3)?;
 
+    #[cfg(test)]
     if std::env::var_os("STRATA_MIGRATE_SIGKILL_WINDOW").is_some() {
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -271,18 +267,88 @@ fn try_staging_lock(path: &Path) -> Result<Option<std::fs::File>, MigrationError
     }
 }
 
-fn publish(staging: &Path, dest: &Path) -> Result<(), MigrationError> {
-    if dest.exists() {
-        for entry in std::fs::read_dir(dest)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with('.') {
-                std::fs::rename(entry.path(), staging.join(&name))?;
+fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut delay_ms = 2u64;
+        for attempt in 0..24u8 {
+            match std::fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt < 23
+                        && (err.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+                {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    delay_ms = (delay_ms * 2).min(50);
+                }
+                Err(err) => return Err(err),
             }
         }
-        std::fs::remove_dir_all(dest)?;
     }
-    std::fs::rename(staging, dest)?;
+    std::fs::rename(src, dst)
+}
+
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = std::fs::File::open(parent)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        std::fs::copy(src, dst)?;
+        Ok(())
+    } else {
+        Ok(())
+    }
+}
+
+fn publish(staging: &Path, dest: &Path) -> Result<(), MigrationError> {
+    if dest.exists() {
+        let bak = dest.with_extension(format!("bak.{}", std::process::id()));
+        if bak.exists() {
+            std::fs::remove_dir_all(&bak)?;
+        }
+        rename_with_windows_retry(dest, &bak)?;
+        // Copy dotfiles from bak into staging so bak remains intact until dest swap succeeds.
+        let copy_res: std::io::Result<()> = (|| {
+            for entry in std::fs::read_dir(&bak)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    copy_path_recursive(&entry.path(), &staging.join(&name))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = copy_res {
+            let _ = rename_with_windows_retry(&bak, dest); // SILENT-OK: best-effort restore of original directory before returning copy error
+            return Err(err.into());
+        }
+        if let Err(err) = rename_with_windows_retry(staging, dest) {
+            let _ = rename_with_windows_retry(&bak, dest); // SILENT-OK: best-effort restore of original directory before returning rename error
+            return Err(err.into());
+        }
+        sync_parent_dir(dest)?;
+        let _ = std::fs::remove_dir_all(&bak); // SILENT-OK: published destination is already live
+        return Ok(());
+    }
+    rename_with_windows_retry(staging, dest)?;
+    sync_parent_dir(dest)?;
     Ok(())
 }
 
@@ -291,9 +357,10 @@ pub(super) fn unwritten_report(
     source_blake3: &str,
     receipt: Option<&records::MigrationReceipt>,
     started: Instant,
-) -> MigrationReport {
-    let dangling = dangling_rows(&snapshot.archive);
-    MigrationReport {
+) -> Result<MigrationReport, MigrationError> {
+    let dangling = dangling_rows(&snapshot.archive)?;
+    let fsrs_states = planned_fsrs_states(&snapshot.archive)?;
+    Ok(MigrationReport {
         nodes: table_rows(snapshot, "knowledge_nodes"),
         edges: table_rows(snapshot, "memory_connections") - dangling.edges,
         fsrs_events: table_rows(snapshot, "fsrs_cards") - dangling.cards,
@@ -301,10 +368,10 @@ pub(super) fn unwritten_report(
         skipped_tables: skipped_tables_for(snapshot),
         verify_passed: true,
         dropped_vectors: snapshot.dropped_vectors,
-        fsrs_states: planned_fsrs_states(&snapshot.archive),
+        fsrs_states,
         skipped_dangling_edges: dangling.edges,
         skipped_dangling_cards: dangling.cards,
-        envelope_head: snapshot.envelope_head.clone().unwrap_or_default(),
+        envelope_head: snapshot.envelope_head.clone().unwrap_or_else(String::new),
         source_blake3: receipt.map_or_else(
             || source_blake3.to_string(),
             |r| r.body.source_blake3_before.clone(),
@@ -313,7 +380,7 @@ pub(super) fn unwritten_report(
         receipt_verified: receipt.is_some_and(|r| r.verify_checksum() && r.verify_signature()),
         idempotent_reuse: receipt.is_some(),
         duration: started.elapsed(),
-    }
+    })
 }
 
 fn open_log(strata_dir: &Path, pinned_seed: Option<[u8; 32]>) -> Result<StrataLog, MigrationError> {
@@ -337,34 +404,33 @@ struct DanglingRows {
     cards: u64,
 }
 
-fn dangling_rows(archive: &PortableArchive) -> DanglingRows {
+fn dangling_rows(archive: &PortableArchive) -> Result<DanglingRows, MigrationError> {
     let mut out = DanglingRows::default();
-    let ids: HashSet<&str> =
-        source::table(archive, "knowledge_nodes").map_or_else(HashSet::new, |table| {
-            (0..table.rows.len())
-                .filter_map(|i| source::Row::new(table, i).text("id").ok())
-                .collect()
-        });
+    let mut ids: HashSet<&str> = HashSet::new();
+    if let Some(table) = source::table(archive, "knowledge_nodes") {
+        for i in 0..table.rows.len() {
+            ids.insert(source::Row::new(table, i).text("id")?);
+        }
+    }
     if let Some(table) = source::table(archive, "memory_connections") {
         for index in 0..table.rows.len() {
             let row = source::Row::new(table, index);
-            let live = |col: &str| row.text(col).is_ok_and(|id| ids.contains(id));
-            if !(live("source_id") && live("target_id")) {
+            let src_live = ids.contains(row.text("source_id")?);
+            let dst_live = ids.contains(row.text("target_id")?);
+            if !(src_live && dst_live) {
                 out.edges += 1;
             }
         }
     }
     if let Some(table) = source::table(archive, "fsrs_cards") {
         for index in 0..table.rows.len() {
-            if !source::Row::new(table, index)
-                .text("memory_id")
-                .is_ok_and(|id| ids.contains(id))
-            {
+            let mem_id = source::Row::new(table, index).text("memory_id")?;
+            if !ids.contains(mem_id) {
                 out.cards += 1;
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn table_rows(snapshot: &source::SourceSnapshot, table: &str) -> u64 {

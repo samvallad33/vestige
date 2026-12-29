@@ -553,7 +553,9 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
                 & !seed_mask)
                 .count_ones() as u64;
             if new_cov > 0 {
-                sink_g = sink_g.saturating_add((sink_g * new_cov) >> 2);
+                let bump = (((sink_g as u128).saturating_mul(new_cov as u128)) >> 2)
+                    .min(u64::MAX as u128) as u64;
+                sink_g = sink_g.saturating_add(bump);
             }
             if st.origin_sess != usize::MAX && tr.session != st.origin_sess {
                 sink_g = sink_g.saturating_add(sink_g >> 3);
@@ -890,10 +892,13 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
             && !q_is_neg
             && turn_is_negated(inp.ix, h0);
         let h0_wh_miss = has_wh_req && !turn_satisfies_wh_slot(h0);
+        let Some(h0_turn) = inp.ix.turns.get(h0) else {
+            return true;
+        };
         h0_sup
             || h0_neg
-            || inp.ix.turns[h0].is_pure_info_question
-            || inp.ix.turns[h0].is_backchannel
+            || h0_turn.is_pure_info_question
+            || h0_turn.is_backchannel
             || h0_cov == 0
             || !oov_query_words.is_empty()
             || (inp.q_group_cnt >= 2 && h0_cov < inp.q_group_cnt)

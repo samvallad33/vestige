@@ -62,7 +62,7 @@ impl GateRow {
             tool: clip(rec.get("tool"), 64),
             preview: clip(rec.get("action_preview"), 300),
             detail: clip(rec.get("detail").or_else(|| rec.get("why")), 300),
-            action: clip(rec.get("action_digest"), 24),
+            action: clip(rec.get("action_digest"), 64),
             call: clip(rec.get("call"), 80),
             gate_version: clip(rec.get("gate_version"), 32),
             via: clip(rec.get("via"), 32),

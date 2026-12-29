@@ -75,7 +75,10 @@ fn compute_waiver_mac_hex(
 ) -> Result<String, String> {
     let payload = serde_json::to_vec(&WaiverPayload { version, entries })
         .map_err(|e| format!("OP-WAIVER-CORRUPT: serialize waiver payload failed ({e})"))?;
-    let mac = blake3::keyed_hash(key, &payload);
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(b"vestige:waivers:v2\0");
+    h.update(&payload);
+    let mac = h.finalize();
     let mut out = String::with_capacity(64);
     for b in mac.as_bytes() {
         let _ = write!(out, "{b:02x}"); // SILENT-OK: writing to a String cannot fail
@@ -127,7 +130,7 @@ pub fn load_active_waivers(data_dir: &Path) -> Result<Vec<WaiverEntry>, String> 
             path.display()
         )
     })?;
-    if file.version != 1 {
+    if file.version != 2 {
         return Err(format!(
             "OP-WAIVER-CORRUPT: unsupported waivers version {}",
             file.version
@@ -145,6 +148,42 @@ pub fn load_active_waivers(data_dir: &Path) -> Result<Vec<WaiverEntry>, String> 
 
 static NONCE: AtomicU64 = AtomicU64::new(1);
 
+struct WaiverLockGuard(PathBuf);
+
+impl Drop for WaiverLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0); // SILENT-OK: best-effort lock cleanup on drop
+    }
+}
+
+fn acquire_waivers_lock(data_dir: &Path) -> Result<WaiverLockGuard, String> {
+    let dir = data_dir.join("reflex");
+    fs::create_dir_all(&dir).map_err(|e| format!("create reflex dir {}: {e}", dir.display()))?;
+    let lock_path = dir.join("waivers.lock");
+    for _ in 0..20 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(_) => return Ok(WaiverLockGuard(lock_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "acquire waivers lock {} failed: {err}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "timed out acquiring waivers lock {}",
+        lock_path.display()
+    ))
+}
+
 pub fn add_owner_waiver_with_key(
     data_dir: &Path,
     new_key: &[u8; 32],
@@ -155,6 +194,7 @@ pub fn add_owner_waiver_with_key(
     if clean_id.is_empty() {
         return Err("waiver id cannot be empty".to_string());
     }
+    let _lock = acquire_waivers_lock(data_dir)?;
     let key_path = offline_key_path(data_dir);
     let key: [u8; 32] = match fs::read(&key_path) {
         Ok(existing) if existing.len() == 32 => {
@@ -173,13 +213,21 @@ pub fn add_owner_waiver_with_key(
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("create rules dir {}: {e}", parent.display()))?;
             }
-            fs::write(&key_path, new_key)
-                .map_err(|e| format!("write `{}` failed: {e}", key_path.display()))?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
-                    .map_err(|e| format!("restrict {}: {e}", key_path.display()))?;
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let write_res = opts.open(&key_path).and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(new_key)?;
+                f.sync_all()
+            });
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(&key_path); // SILENT-OK: cleanup partial key file on error
+                return Err(format!("write `{}` failed: {e}", key_path.display()));
             }
             *new_key
         }
@@ -197,9 +245,9 @@ pub fn add_owner_waiver_with_key(
     entries.retain(|e| !e.id.trim().eq_ignore_ascii_case(clean_id));
     entries.push(entry.clone());
 
-    let mac_blake3 = compute_waiver_mac_hex(&key, 1, &entries)?;
+    let mac_blake3 = compute_waiver_mac_hex(&key, 2, &entries)?;
     let wf = WaiverFile {
-        version: 1,
+        version: 2,
         entries,
         mac_blake3,
     };
@@ -212,19 +260,18 @@ pub fn add_owner_waiver_with_key(
     let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
     let body = serde_json::to_string_pretty(&wf).map_err(|e| format!("serialize: {e}"))?;
     fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if fs::rename(&tmp, &path).is_err() {
-        let res = fs::write(&path, &body);
-        let _ = fs::remove_file(&tmp); // SILENT-OK: leftover temp file only; the write result is reported
-        res.map_err(|e| format!("write {}: {e}", path.display()))?;
-    }
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp); // SILENT-OK: leftover temp file only; the rename error is reported
+        format!("rename {} -> {}: {e}", tmp.display(), path.display())
+    })?;
     Ok(entry)
 }
 
 pub fn is_waived(waivers: &[WaiverEntry], candidates: &[&str]) -> bool {
     waivers.iter().any(|w| {
         let wid = w.id.trim();
-        wid.eq_ignore_ascii_case("all")
-            || candidates
+        !wid.is_empty()
+            && candidates
                 .iter()
                 .map(|c| c.trim())
                 .filter(|c| !c.is_empty())

@@ -509,7 +509,13 @@ pub async fn execute_with_authority(
         }
     }
     if let Some(content) = raw_args.get("content").and_then(Value::as_str) {
-        for (path, start_line, end_line) in extract_inline_file_spans(content) {
+        let declared: Vec<String> = parsed
+            .files
+            .iter()
+            .flatten()
+            .map(|f| normalize_file_anchor(f))
+            .collect();
+        for (path, start_line, end_line) in extract_inline_file_spans(content, &declared) {
             push_unique(&mut extra_tags, format!("file:{path}"));
             push_unique(&mut extracted_file_anchors, path.clone());
             push_unique_capped(
@@ -879,15 +885,23 @@ pub async fn execute_with_authority(
                 }
                 let mut anchor = capture_anchor(nid, root_path, draft);
                 if anchor.is_verifiable() {
-                    anchor.last_status = Some(AnchorStatus::Verified);
-                    anchor.last_verified_at = Some(anchor.captured_at);
+                    if !is_subagent_quarantined {
+                        anchor.last_status = Some(AnchorStatus::Verified);
+                        anchor.last_verified_at = Some(anchor.captured_at);
+                    }
                     captured_anchors.push(anchor);
                 }
             }
         }
         if !captured_anchors.is_empty() {
-            let _ = storage.record_code_anchors(&captured_anchors);
-            captured_any_anchors = true;
+            match storage.record_code_anchors(&captured_anchors) {
+                Ok(_) => {
+                    captured_any_anchors = true;
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "record_code_anchors failed");
+                }
+            }
         }
     }
 
@@ -910,7 +924,9 @@ pub async fn execute_with_authority(
                             a
                         })
                         .collect();
-                    let _ = storage.record_code_anchors(&migrated);
+                    if let Err(err) = storage.record_code_anchors(&migrated) {
+                        tracing::error!(old_id = %old_id, error = %err, "migrating code anchors failed");
+                    }
                 }
             }
             let retired_ok = match crate::strata_memory::supersede_with_successor(
@@ -919,11 +935,22 @@ pub async fn execute_with_authority(
                 primary_new_id,
             ) {
                 Ok(true) => true,
-                Ok(false) => storage.suppress_memory(old_id).is_ok(),
-                Err(_) => false,
+                Ok(false) => match storage.suppress_memory(old_id) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        tracing::error!(old_id = %old_id, error = %err, "suppress_memory fallback failed");
+                        false
+                    }
+                },
+                Err(err) => {
+                    tracing::error!(old_id = %old_id, error = %err, "supersede_with_successor failed");
+                    false
+                }
             };
             if retired_ok {
-                let _ = vestige_hook::rules::remove_memory_rules(storage.data_dir(), old_id);
+                if let Err(err) = vestige_hook::rules::remove_memory_rules(storage.data_dir(), old_id) {
+                    tracing::error!(old_id = %old_id, error = %err, "remove_memory_rules failed");
+                }
                 crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), old_id);
                 explicitly_superseded_ids.push(old_id.clone());
             }
@@ -1039,29 +1066,31 @@ pub async fn execute_with_authority(
                     );
                 }
             }
-            let report = crate::cognitive_kernel::compile_ingest_write(
-                storage.as_ref(),
-                &crate::cognitive_kernel::IntakeWriteRequest {
-                    node_id: nid,
-                    content: &node.content,
-                    node_type: &node.node_type,
-                    tags: &node.tags,
-                    scope,
-                    repo_path: repo_dir_opt,
-                    files: &explicit_files_for_intake,
-                },
-            );
-            for old_id in &report.auto_superseded_ids {
-                auto_superseded_links.push(json!({
-                    "kind": "supersedes",
-                    "source": nid,
-                    "target": old_id,
-                }));
+            if !is_subagent_quarantined && prov_admitted {
+                let report = crate::cognitive_kernel::compile_ingest_write(
+                    storage.as_ref(),
+                    &crate::cognitive_kernel::IntakeWriteRequest {
+                        node_id: nid,
+                        content: &node.content,
+                        node_type: &node.node_type,
+                        tags: &node.tags,
+                        scope,
+                        repo_path: repo_dir_opt,
+                        files: &explicit_files_for_intake,
+                    },
+                );
+                for old_id in &report.auto_superseded_ids {
+                    auto_superseded_links.push(json!({
+                        "kind": "supersedes",
+                        "source": nid,
+                        "target": old_id,
+                    }));
+                }
+                for hold in &report.conflict_holds {
+                    push_unique(&mut all_conflict_holds, hold.clone());
+                }
+                intake_reports.push(json!({ "nodeId": nid, "report": report }));
             }
-            for hold in &report.conflict_holds {
-                push_unique(&mut all_conflict_holds, hold.clone());
-            }
-            intake_reports.push(json!({ "nodeId": nid, "report": report }));
         }
     }
     if !new_node_ids.is_empty()
@@ -1073,28 +1102,30 @@ pub async fn execute_with_authority(
 
     let mut backfill_skipped = 0;
     let mut backfill_errors = Vec::new();
-    for nid in &new_node_ids {
-        let node = storage.get_node(nid).map_err(|e| e.to_string())?;
-        if !node
-            .as_ref()
-            .is_some_and(tools::backfill::salience_eligible)
-        {
-            backfill_skipped += 1;
-            continue;
-        }
-        if let Err(error) = tools::backfill::execute(
-            storage,
-            Some(json!({
-                "action": "run",
-                "trigger_id": nid,
-                "scope": scope,
-                "manual": true,
-                "scan_limit": 500,
-            })),
-        )
-        .await
-        {
-            backfill_errors.push(json!({"trigger_id": nid, "error": error}));
+    if !is_subagent_quarantined {
+        for nid in &new_node_ids {
+            let node = storage.get_node(nid).map_err(|e| e.to_string())?;
+            if !node
+                .as_ref()
+                .is_some_and(tools::backfill::salience_eligible)
+            {
+                backfill_skipped += 1;
+                continue;
+            }
+            if let Err(error) = tools::backfill::execute(
+                storage,
+                Some(json!({
+                    "action": "run",
+                    "trigger_id": nid,
+                    "scope": scope,
+                    "manual": true,
+                    "scan_limit": 500,
+                })),
+            )
+            .await
+            {
+                backfill_errors.push(json!({"trigger_id": nid, "error": error}));
+            }
         }
     }
     let backfill_receipts: Vec<_> = storage
@@ -1146,7 +1177,11 @@ pub async fn execute_with_authority(
         }
     }
 
-    let standing_policies = register_standing_policies(storage, scope, &raw_args);
+    let standing_policies = if is_subagent_quarantined {
+        Vec::new()
+    } else {
+        register_standing_policies(storage, scope, &raw_args)
+    };
     // Wave 14M (#774): Birth Certificate bound pre-commit via provenance gate.
     let cert = bound_proof.certificate;
     let birth_cert_json = json!({

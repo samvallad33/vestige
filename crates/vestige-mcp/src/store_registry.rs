@@ -65,6 +65,11 @@ fn comparison_key(raw: &str) -> String {
 }
 
 fn is_ephemeral_temp_path(path: &Path) -> bool {
+    if std::env::var_os("VESTIGE_NO_REGISTER_STORE")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
     let temp_key = comparison_key(&normalize_store_path(&std::env::temp_dir()).to_string_lossy());
     let norm_key = comparison_key(&normalize_store_path(path).to_string_lossy());
     if !temp_key.is_empty()
@@ -73,7 +78,8 @@ fn is_ephemeral_temp_path(path: &Path) -> bool {
     {
         return true;
     }
-    norm_key.contains("tmp") && (norm_key.contains("vestige-test") || norm_key.contains("bountry-"))
+    (norm_key.contains("tmp") && (norm_key.contains("vestige-test") || norm_key.contains("bounty-")))
+        || norm_key.contains("vestige-live-test")
 }
 
 pub fn derive_store_name(store_dir: &Path) -> String {
@@ -153,6 +159,18 @@ pub fn register_store_at(
     let derived_name = derive_store_name(&norm_dir);
     let now = Utc::now().to_rfc3339();
 
+    if let Some(parent) = registry_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_path = registry_path.with_extension("lock");
+    let lock_file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    fs4::FileExt::lock(&lock_file)?;
+
     // Only a missing registry starts an empty one: rewriting a broken one would drop the other stores.
     let mut reg = match fs::read_to_string(registry_path) {
         Ok(raw) => parse_registry_bytes(&raw)?,
@@ -188,8 +206,10 @@ pub fn register_store_at(
 
     let body = serde_json::to_string_pretty(&reg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    static REG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = REG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(
-        "{}.{}.tmp",
+        "{}.{}.{seq}.tmp",
         registry_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -198,12 +218,33 @@ pub fn register_store_at(
     );
     let tmp_path = registry_path.with_file_name(tmp_name);
     fs::write(&tmp_path, format!("{body}\n"))?;
-    if let Err(rename_err) = fs::rename(&tmp_path, registry_path) {
-        let _ = fs::remove_file(registry_path);
-        if fs::rename(&tmp_path, registry_path).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(rename_err);
+    let mut last_err = None;
+    let mut delay_ms = 5u64;
+    let mut renamed = false;
+    for attempt in 0..16u8 {
+        match fs::rename(&tmp_path, registry_path) {
+            Ok(()) => {
+                renamed = true;
+                break;
+            }
+            Err(err)
+                if attempt < 15
+                    && (err.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(50);
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
         }
+    }
+    if !renamed {
+        let _ = fs::remove_file(&tmp_path); // SILENT-OK: temp cleanup before returning rename error
+        return Err(last_err.unwrap_or_else(|| io::Error::other("rename stores.json failed")));
     }
     Ok(true)
 }

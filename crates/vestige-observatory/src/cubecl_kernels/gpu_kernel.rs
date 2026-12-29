@@ -45,7 +45,7 @@ pub mod gpu_cube_kernel {
                     let abs_dx = f32::abs(dx);
                     let abs_dz = f32::abs(dz);
                     let mut sign_z = 1.0f32;
-                    if dz < 0.0f32 {
+                    if dz < 0.0f32 || (dz == 0.0f32 && i < j) {
                         sign_z = -1.0f32;
                     }
 
@@ -137,24 +137,19 @@ pub fn execute_native_cubecl_bus_relaxation(
     }
     // Copies, so an unaligned readback buffer still decodes. The length was checked above.
     let out_floats: Vec<f32> = bytemuck::pod_collect_to_vec(&bytes);
-    let mut non_finite = 0usize;
+    if out_floats
+        .iter()
+        .take(n * 4)
+        .enumerate()
+        .any(|(idx, v)| idx % 4 != 3 && !v.is_finite())
+    {
+        return false;
+    }
     for (i, node) in nodes[..n].iter_mut().enumerate() {
         let b = i * 4;
-        let nx = out_floats[b];
-        let ny = out_floats[b + 1];
-        let nz = out_floats[b + 2];
-        if nx.is_finite() && ny.is_finite() && nz.is_finite() {
-            node.pos_stability[0] = nx;
-            node.pos_stability[1] = ny;
-            node.pos_stability[2] = nz;
-            if !node.is_live_birth() {
-                node.target_retention[0] = nx;
-                node.target_retention[1] = ny;
-                node.target_retention[2] = nz;
-            }
-        } else {
-            non_finite += 1;
-        }
+        node.pos_stability[0] = out_floats[b];
+        node.pos_stability[1] = out_floats[b + 1];
+        node.pos_stability[2] = out_floats[b + 2];
     }
-    non_finite == 0
+    true
 }

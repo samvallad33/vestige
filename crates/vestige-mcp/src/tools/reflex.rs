@@ -30,6 +30,7 @@ mod compaction;
 mod enforce;
 pub mod lease;
 pub mod pairing;
+mod receipt_hash;
 pub mod shell_ast;
 mod spiral;
 mod stale;
@@ -109,7 +110,7 @@ const STALE_MARK: &str = "stale\u{0}";
 
 fn event_budget(event: &str) -> usize {
     match event {
-        "UserPromptSubmit" | "SessionStart" | "SubagentStart" => 9_000,
+        "UserPromptSubmit" | "PreInvocation" | "SessionStart" | "SubagentStart" => 9_000,
         "PostToolUseFailure" => 1400,
         "Stop" | "SubagentStop" | "PreToolUse" | "PostToolUse" | "PostToolBatch"
         | "PostInvocation" => 600,

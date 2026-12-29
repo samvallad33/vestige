@@ -185,6 +185,7 @@ pub(super) fn refresh_offline_copies(storage: &Storage) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stamps = offline_copy_stamps(data_dir);
+    let head_marker = data_dir.join("rules").join(".offline_head");
     if let (Some(head), Some(last)) = (log_head, written.get(data_dir))
         && last.log_head == head
         && last.at.elapsed() < OFFLINE_COPY_MAX_AGE
@@ -193,9 +194,28 @@ pub(super) fn refresh_offline_copies(storage: &Storage) {
     {
         return;
     }
+    // Skip expensive full-store snapshot rebuild on cold daemon boot when log head is unchanged.
+    if let Some(head) = log_head
+        && stamps.iter().all(Option::is_some)
+        && std::fs::read_to_string(&head_marker)
+            .ok() // SILENT-OK: missing or unreadable marker forces a fresh snapshot write
+            .and_then(|s| s.trim().parse::<u64>().ok()) // SILENT-OK: invalid marker forces a fresh snapshot write
+            == Some(head)
+    {
+        written.insert(
+            data_dir.to_path_buf(),
+            OfflineCopies {
+                log_head: head,
+                files: stamps,
+                at: Instant::now(),
+            },
+        );
+        return;
+    }
     sync_offline_lessons_snapshot(storage);
     match log_head {
         Some(log_head) => {
+            let _ = std::fs::write(&head_marker, log_head.to_string()); // SILENT-OK: next boot rebuilds if marker write fails
             written.insert(
                 data_dir.to_path_buf(),
                 OfflineCopies {

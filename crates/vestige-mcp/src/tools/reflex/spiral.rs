@@ -151,8 +151,15 @@ fn is_rerun(failed: &str, command: &str) -> bool {
     if !rest.is_empty() && !rest.starts_with([' ', ';', '|', '&', '>']) {
         return false;
     }
+    let rest_trim = rest.trim_start();
+    if matches!(rest_trim.as_bytes().first(), Some(b';' | b'&')) {
+        return false;
+    }
+    if rest_trim.contains("&&") || rest_trim.contains("||") || rest_trim.contains(';') {
+        return false;
+    }
     for word in rest.split_whitespace() {
-        if word.starts_with(['|', '>', '&', ';']) || word.starts_with("2>") {
+        if word.starts_with(['|', '>']) || word.starts_with("2>") {
             return true;
         }
         if !OUTPUT_FLAGS.contains(&word) {
@@ -302,5 +309,13 @@ pub(super) fn hides_failed_tests(command: &str, output: &str) -> bool {
     if has_panic_or_traceback && has_failed_summary {
         return true;
     }
-    saw_zero_tests && total_passed == 0
+    if saw_zero_tests
+        && total_passed == 0
+        && !command
+            .split_whitespace()
+            .any(|t| t == "--doc")
+    {
+        return true;
+    }
+    false
 }

@@ -387,12 +387,62 @@ pub(super) fn try_daemon_reflex_detailed(
     timeout_ms: u64,
     startup_retry_ms: u64,
 ) -> DaemonRpcResult {
-    try_daemon_tool_call_detailed(
-        data_dir,
-        1,
-        "session",
-        &json!({ "action": "reflex", "params": params }),
-        timeout_ms,
-        startup_retry_ms,
-    )
+    try_daemon_reflex_detailed_with_reload(data_dir, params, timeout_ms, startup_retry_ms, false)
+}
+
+pub(super) fn try_daemon_reflex_detailed_with_reload(
+    data_dir: &Path,
+    params: &Value,
+    timeout_ms: u64,
+    startup_retry_ms: u64,
+    allow_reload: bool,
+) -> DaemonRpcResult {
+    let args = json!({ "action": "reflex", "params": params });
+    let started = Instant::now();
+    let res =
+        try_daemon_tool_call_detailed(data_dir, 1, "session", &args, timeout_ms, startup_retry_ms);
+    let reloadable_event = matches!(
+        params.get("event").and_then(Value::as_str),
+        Some("PreToolUse" | "Stop" | "SubagentStop")
+    );
+    if allow_reload
+        && reloadable_event
+        && crate::GIT_SHA != "unknown"
+        && let DaemonRpcResult::Ok(ref rfx) = res
+        && let Some(verdict_obj) = rfx.get("vestigeVerdict").and_then(Value::as_object)
+    {
+        let reply_sha = verdict_obj
+            .get("gitSha")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if reply_sha.is_empty() || reply_sha == "unknown" || reply_sha != crate::GIT_SHA {
+            match crate::daemon_start::reload_stale_daemon(data_dir, reply_sha) {
+                Ok(true) => {
+                    let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                    let remaining_ms = timeout_ms.saturating_sub(spent).max(1_500);
+                    return try_daemon_tool_call_detailed(
+                        data_dir,
+                        1,
+                        "session",
+                        &args,
+                        remaining_ms,
+                        2_000,
+                    );
+                }
+                Ok(false) => {
+                    return DaemonRpcResult::Unreachable(format!(
+                        "stale daemon `{reply_sha}` stopped but matching `{}` endpoint timed out",
+                        crate::GIT_SHA
+                    ));
+                }
+                Err(err) => {
+                    return DaemonRpcResult::BadReply(format!(
+                        "daemon version mismatch (hook {}, daemon {reply_sha}); auto-reload failed: {err}",
+                        crate::GIT_SHA
+                    ));
+                }
+            }
+        }
+    }
+    res
 }

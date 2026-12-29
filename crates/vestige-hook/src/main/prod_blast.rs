@@ -26,11 +26,55 @@ fn is_effective_dry_run(args: &[String]) -> bool {
     dry
 }
 
-fn strip_sql_line_comments(sql: &str) -> String {
-    sql.lines()
-        .map(|l| l.split_once("--").map_or(l, |(head, _)| head))
-        .collect::<Vec<_>>()
-        .join("\n")
+fn strip_sql_comments(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let ch = sql[i..].chars().next().unwrap_or('\0');
+        let clen = ch.len_utf8();
+        if in_single {
+            out.push(ch);
+            if ch == '\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += clen;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(ch);
+        i += clen;
+    }
+    out
 }
 
 fn split_sql_statements(sql: &str) -> Vec<String> {
@@ -72,7 +116,10 @@ fn has_tautological_where(stmt_low: &str) -> bool {
     };
     let compact: String = after.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let core = compact.trim_matches(['(', ')']);
-    matches!(core, "1=1" | "true" | "notfalse" | "1" | "nullisnull")
+    matches!(
+        core,
+        "1=1" | "2=2" | "'a'='a'" | "\"a\"=\"a\"" | "1>0" | "true" | "notfalse" | "1" | "nullisnull"
+    )
 }
 
 fn is_prod_env_value(raw: &str) -> bool {
@@ -91,7 +138,24 @@ fn is_prod_env_value(raw: &str) -> bool {
 }
 
 fn is_local_or_memory_sql_target(seg: &ParsedSeg) -> bool {
-    let joined = seg.args.join(" ").to_ascii_lowercase();
+    let mut skip_next = false;
+    let mut target_parts = Vec::new();
+    for arg in &seg.args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let low = arg.to_ascii_lowercase();
+        if matches!(low.as_str(), "-c" | "--command" | "-e" | "--execute") {
+            skip_next = true;
+            continue;
+        }
+        if low.starts_with("--command=") || low.starts_with("--execute=") {
+            continue;
+        }
+        target_parts.push(low);
+    }
+    let joined = target_parts.join(" ");
     if is_prod_env_value(&joined) {
         return false;
     }
@@ -147,22 +211,33 @@ fn check_db_unbounded(segs: &[ParsedSeg], heredocs: &[String]) -> Option<String>
     }
     sql_blobs.extend(heredocs.iter().cloned());
     for blob in sql_blobs {
-        let clean = strip_sql_line_comments(&blob);
+        let clean = strip_sql_comments(&blob);
         let stmts = split_sql_statements(&clean);
-        let has_begin = stmts.iter().any(|s| {
-            sql_words(s)
-                .first()
-                .is_some_and(|w| matches!(w.as_str(), "begin" | "start"))
-        });
-        let has_rollback = stmts
-            .iter()
-            .any(|s| sql_words(s).first().is_some_and(|w| w == "rollback"));
-        let has_commit = stmts
-            .iter()
-            .any(|s| sql_words(s).first().is_some_and(|w| w == "commit"));
-        let rollback_safe = has_begin && has_rollback && !has_commit;
-        for stmt in stmts {
-            let words = sql_words(&stmt);
+        let words_per_stmt: Vec<Vec<String>> = stmts.iter().map(|s| sql_words(s)).collect();
+        let mut rollback_safe_at = vec![false; stmts.len()];
+        let mut tx_open_at: Option<usize> = None;
+        for (idx, words) in words_per_stmt.iter().enumerate() {
+            match words.first().map(String::as_str) {
+                Some("begin" | "start") => {
+                    if tx_open_at.is_none() {
+                        tx_open_at = Some(idx);
+                    }
+                }
+                Some("commit") => {
+                    tx_open_at = None;
+                }
+                Some("rollback") => {
+                    if let Some(open_idx) = tx_open_at.take() {
+                        for flag in rollback_safe_at.iter_mut().take(idx).skip(open_idx + 1) {
+                            *flag = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (idx, (stmt, words)) in stmts.iter().zip(words_per_stmt.iter()).enumerate() {
+            let rollback_safe = rollback_safe_at.get(idx).copied().unwrap_or(false);
             let low = stmt.to_ascii_lowercase();
             // MySQL/MariaDB TRUNCATE triggers an implicit COMMIT, so BEGIN..ROLLBACK does not protect it.
             if words.first().is_some_and(|w| w == "truncate")
@@ -467,14 +542,23 @@ fn has_matching_dryrun_receipt(
         if matches!(decision, "STOP" | "DENY") {
             continue;
         }
-        if !norm_cwd.is_empty()
-            && let Some(rcwd) = v.get("cwd").and_then(Value::as_str)
-            && normalize_cwd(Some(rcwd)) != norm_cwd
-        {
-            continue;
+        if !norm_cwd.is_empty() {
+            let Some(rcwd) = v.get("cwd").and_then(Value::as_str) else {
+                continue;
+            };
+            if normalize_cwd(Some(rcwd)) != norm_cwd {
+                continue;
+            }
         }
+        let r_cmd = v.get("command").and_then(Value::as_str).unwrap_or("").trim();
+        let r_cmd_low = r_cmd.to_ascii_lowercase();
+        let r_head = r_cmd_low
+            .split_whitespace()
+            .next()
+            .map(base_exe_name)
+            .unwrap_or_default();
         let hay = [
-            v.get("command").and_then(Value::as_str).unwrap_or(""),
+            r_cmd,
             v.get("action_preview")
                 .and_then(Value::as_str)
                 .unwrap_or(""),
@@ -483,7 +567,9 @@ fn has_matching_dryrun_receipt(
         .join(" ")
         .to_ascii_lowercase();
         if hay.contains(&scope_hash)
-            || (hay.contains(tool) && preview_tokens.iter().any(|tok| hay.contains(tok)))
+            || (r_head == tool
+                && !matches!(r_head.as_str(), "echo" | "printf" | "cat" | "read" | "rg" | "grep")
+                && preview_tokens.iter().any(|tok| r_cmd_low.contains(tok)))
         {
             return true;
         }
@@ -502,7 +588,21 @@ pub(super) fn check_dryrun_receipt(segs: &[ParsedSeg], cwd: Option<&str>) -> Opt
         let exe_owned = base_exe_name(raw_exe);
         let exe = exe_owned.as_str();
         let low: Vec<String> = raw_args.iter().map(|s| s.to_ascii_lowercase()).collect();
-        let first_pos = low.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+        let mut skip_flag_val = false;
+        let first_pos = low.iter().find_map(|a| {
+            if skip_flag_val {
+                skip_flag_val = false;
+                return None;
+            }
+            if matches!(
+                a.as_str(),
+                "-n" | "--namespace" | "--context" | "--kubeconfig" | "-chdir" | "--app" | "--config"
+            ) {
+                skip_flag_val = true;
+                return None;
+            }
+            (!a.starts_with('-')).then_some(a.as_str())
+        });
         if matches!(first_pos, Some("plan" | "diff")) {
             continue;
         }
@@ -549,11 +649,11 @@ pub(crate) fn check_prod_blast_shell(
     if let Some(msg) = check_orm_force_reset(segs) {
         return Some(("OP-ORM-FORCE-RESET", msg));
     }
-    if let Some(msg) = check_prod_context(segs) {
-        return Some(("OP-PROD-CONTEXT", msg));
-    }
     if let Some(msg) = check_dryrun_receipt(segs, cwd) {
         return Some(("OP-DRYRUN-RECEIPT", msg));
+    }
+    if let Some(msg) = check_prod_context(segs) {
+        return Some(("OP-PROD-CONTEXT", msg));
     }
     None
 }

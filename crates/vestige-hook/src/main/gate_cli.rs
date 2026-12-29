@@ -179,9 +179,37 @@ pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, t
         && fs::create_dir_all(parent).is_ok()
         && let Ok(bytes) = serde_json::to_vec(&items)
     {
+        let lock_path = path.with_extension("lock");
+        let mut _lock = None;
+        for _ in 0..20 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(f) => {
+                    _lock = Some(f);
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
         let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
+        if fs::write(&tmp, bytes).is_ok() {
+            let mut renamed = false;
+            for _ in 0..6 {
+                if fs::rename(&tmp, &path).is_ok() {
+                    renamed = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !renamed {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        if _lock.is_some() {
+            let _ = fs::remove_file(&lock_path);
         }
     }
 }

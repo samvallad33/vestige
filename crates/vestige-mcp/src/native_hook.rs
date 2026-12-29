@@ -156,7 +156,10 @@ pub fn format_host_response(
     if event == CanonicalEvent::Stop && is_denied {
         let stop_msg = format!("Vestige mission ({rule}): {reason}");
         return match rt.as_str() {
-            "antigravity" | "gemini" | "gemini-cli" => {
+            "antigravity" | "agy" => {
+                ok_json(json!({ "decision": "continue", "reason": stop_msg }))
+            }
+            "gemini" | "gemini-cli" => {
                 ok_json(json!({ "decision": "deny", "reason": stop_msg }))
             }
             "cursor" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp" => {

@@ -13,7 +13,7 @@ pub(in crate::tools::reflex) fn observe(
     let mut lines = Vec::new();
     if matches!(
         inp.event.as_str(),
-        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolBatch"
+        "UserPromptSubmit" | "PreInvocation" | "PreToolUse" | "PostToolUse" | "PostToolBatch"
     ) {
         let (steer_lines, steer_halt) =
             super::super::lease::consume_steers_for_session(storage.data_dir(), &inp.session);
@@ -23,7 +23,7 @@ pub(in crate::tools::reflex) fn observe(
         }
     }
     match inp.event.as_str() {
-        "UserPromptSubmit" => {
+        "UserPromptSubmit" | "PreInvocation" => {
             if !inp.prompt.is_empty() {
                 let need_walk = prompt_requires_causal_walk(&inp.prompt);
                 let s = g.session(&inp.session);
@@ -124,6 +124,13 @@ pub(in crate::tools::reflex) fn observe(
                 ));
             }
         }
+        "PreCompact" | "PostCompact" => {
+            g.session(&inp.session).ledger.amnesia_guard = true;
+            lines.push(
+                "Vestige [OP-AMNESIA-LOCK]: context compacted; call `recall` or `causal_walk` once to re-ground active invariants before mutating files."
+                    .to_string(),
+            );
+        }
         "StopFailure" => note_stop_failure(g, inp),
         "SubagentStart" => {
             let (sub_lines, omit_warn) = subagent_lines(g, inp, storage.as_ref());
@@ -167,8 +174,9 @@ pub(super) fn observe_post_tool_use(
     probes: &ExternalProbes,
     lines: &mut Vec<String>,
 ) {
-    note_gate(g, inp, storage);
-    note_success(g, inp, probes);
+    if note_success(g, inp, probes) {
+        note_gate(g, inp, storage);
+    }
     note_store_receipts(g, inp, storage);
     if !inp.no_enforce && !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
         let s = g.session(&inp.session);
@@ -254,6 +262,7 @@ pub(super) fn observe_post_tool_use(
             s.ledger.research_required_before_edit = false;
         }
         if is_recall_or_walk(inp) && !mcp_has_error {
+            s.ledger.amnesia_guard = false;
             s.ledger.repeated_failure.investigated();
             s.ledger.spiral_stage = 0;
             s.ledger.spiral_sig.clear();
@@ -288,6 +297,9 @@ pub(super) fn observe_post_tool_use(
 }
 
 pub(super) fn clear_resolved_quarantine_on_post_tool(g: &mut Global, inp: &Input) {
+    if response_has_mcp_error(&inp.tool_response) {
+        return;
+    }
     let leaf = tool_leaf(&inp.tool);
     if leaf == "curate" {
         let act = v_str(&inp.tool_input, &["action"]).unwrap_or("");

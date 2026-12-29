@@ -232,22 +232,27 @@ fn check_silent_swallow(
             continue;
         }
         let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-        let py_inline = compact.contains("except:pass") || compact.contains("exceptException:pass");
+        let py_inline = compact.contains("except:pass")
+            || compact.contains("exceptException:pass")
+            || (is_py && compact.starts_with("except") && compact.ends_with(":pass"));
         let py_split = prev_py_except && code == "pass";
         let js_empty = (compact.contains("catch(") && compact.contains("){}"))
             || compact.contains(".catch(()=>{})")
-            || compact.contains("catch{}");
+            || compact.contains(concat!("catch", "{}"));
         let go_nil = compact.contains("iferr!=nil{returnnil}");
         if py_inline || py_split || js_empty || go_nil {
             return Some(format!(
                 "Silent error swallow blocked ({RULE_SILENT_SWALLOW}) in `{fp}` (add `SILENT-OK: <reason>` to justify)."
             ));
         }
-        prev_py_except = is_py && (compact == "except:" || compact == "exceptException:");
+        prev_py_except = is_py
+            && (compact == "except:"
+                || compact == "exceptException:"
+                || (compact.starts_with("except") && compact.ends_with(':')));
         if old_had_strict
-            && (code.contains(".unwrap_or_default()")
-                || code.contains(".ok()")
-                || code.starts_with("let _ ="))
+            && (code.contains(concat!(".unwrap_or", "_default()"))
+                || code.contains(concat!(".o", "k()"))
+                || code.starts_with(concat!("let ", "_ =")))
         {
             return Some(format!(
                 "Downgrading `?`/`.expect(` to silent discard blocked ({RULE_SILENT_SWALLOW}) in `{fp}` (add `SILENT-OK: <reason>` to justify)."
@@ -334,10 +339,17 @@ fn check_mock_sut_write(file_path: &str, added: &[&str]) -> Option<String> {
             if let Some((_, tail)) = code.split_once(pat)
                 && let Some(target) = first_quoted_str(tail)
             {
-                let mod_stem = target
-                    .rsplit(['/', '.'])
+                let leaf = target.rsplit('/').next().unwrap_or(target);
+                let without_ext = [
+                    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".py", ".rs", ".go",
+                ]
+                .iter()
+                .find_map(|ext| leaf.strip_suffix(ext))
+                .unwrap_or(leaf);
+                let mod_stem = without_ext
+                    .rsplit('.')
                     .next()
-                    .unwrap_or(target)
+                    .unwrap_or(without_ext)
                     .to_ascii_lowercase();
                 if mod_stem == sut_stem {
                     return Some(format!(

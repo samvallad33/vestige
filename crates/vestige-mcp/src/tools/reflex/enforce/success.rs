@@ -228,7 +228,7 @@ pub(super) fn explicit_exit_zero_or_unknown(resp: &Value) -> Option<bool> {
     raw.map(|c| c == 0)
 }
 
-pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
+pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) -> bool {
     let agent = inp.agent.clone();
     let s = g.session(&inp.session);
     let stopped_debt_agents = s.ledger.subagent_stopped_with_debt.clone();
@@ -324,6 +324,14 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                     256,
                 );
                 push_unique(&mut s.ledger.gates, inp.command.trim());
+                s.ledger.contract_drift_files.clear();
+                if let Some(root) = find_git_root_for(&inp.cwd)
+                    && let Some(digests) =
+                        super::super::receipt_hash::compute_workspace_digests(Path::new(&root))
+                {
+                    s.ledger.last_green_code_hash = digests.semantic_code_hash;
+                    s.ledger.last_green_test_hash = digests.test_tree_hash;
+                }
             }
         }
         let (shell_write_targets, _) = super::super::shell_ast::extract_write_targets(&inp.command);
@@ -371,6 +379,9 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                 s.ledger.turn_started_ms = Utc::now().timestamp_millis();
             }
             push_unique(&mut s.ledger.edited, &norm);
+            if is_contract_drift_edit(&norm, &inp.tool_input) {
+                push_unique(&mut s.ledger.contract_drift_files, &norm);
+            }
             if !is_doc_only_edit_path(&norm) {
                 s.ledger.gates.clear();
                 s.ledger.last_executed_tests = 0;
@@ -443,7 +454,7 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
             s.ledger.head_before_turn = sha;
         }
     }
-    if is_memory_write(inp) {
+    if is_memory_write(inp) && !mcp_has_error && receipt_present(&inp.tool_response) {
         let blob = format!("{}{}", inp.tool_response, inp.tool_input);
         s.ledger.pending.clear();
         settle_receipts(&mut s.ledger, &blob);
@@ -453,6 +464,25 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
         }
         let edited = s.ledger.edited.clone();
         let covered = extract_remember_covered_files(&inp.tool_input, &inp.cwd);
+        let has_supersedes = inp
+            .tool_input
+            .get("supersedes")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+            || inp
+                .tool_input
+                .get("links")
+                .and_then(Value::as_array)
+                .is_some_and(|a| {
+                    a.iter().any(|l| {
+                        l.get("kind").and_then(Value::as_str) == Some("supersedes")
+                    })
+                });
+        if has_supersedes {
+            s.ledger
+                .contract_drift_files
+                .retain(|p| !covered.iter().any(|(c, _)| path_matches_covered(p, c)));
+        }
         for (c, repo) in &covered {
             let mut hits: Vec<&String> = edited.iter().filter(|p| *p == c).collect();
             if hits.is_empty() {
@@ -466,12 +496,44 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                 }
             }
             for path in hits {
-                if s.ledger.repo_pays(path, repo.as_deref(), &inp.cwd) {
+                if s.ledger.pay_edit_root(path, repo.as_deref(), &inp.cwd) {
                     push_unique(&mut s.ledger.saved, path);
                 }
             }
         }
     }
+    is_passing_shell_verify
+}
+
+fn is_contract_drift_edit(norm: &str, tool_input: &Value) -> bool {
+    let low = norm.replace('\\', "/").to_ascii_lowercase();
+    if low.contains("/migrations/")
+        || low.starts_with("migrations/")
+        || low.ends_with(".sql")
+        || low.ends_with("schema.json")
+        || low.contains("openapi.")
+    {
+        return true;
+    }
+    if low.ends_with(".rs") {
+        for key in [
+            "new_string",
+            "ReplacementContent",
+            "content",
+            "Content",
+            "patch",
+            "diff",
+        ] {
+            if let Some(txt) = tool_input.get(key).and_then(Value::as_str)
+                && ["pub fn ", "pub async fn ", "pub struct ", "pub enum ", "pub trait "]
+                    .iter()
+                    .any(|kw| txt.contains(kw))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_doc_only_edit_path(path: &str) -> bool {

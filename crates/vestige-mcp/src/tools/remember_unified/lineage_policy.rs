@@ -5,14 +5,59 @@ use super::{
     utterance_is_standing_policy,
 };
 
-pub(super) fn extract_inline_file_spans(content: &str) -> Vec<(String, u32, u32)> {
+/// The `path:line` frames in `content`. A path listed in `declared` counts whatever its
+/// extension: the Stop gate asks for a receipt on every edited file, so each one needs a frame
+/// this accepts.
+pub(super) fn extract_inline_file_spans(
+    content: &str,
+    declared: &[String],
+) -> Vec<(String, u32, u32)> {
     let mut out: Vec<(String, u32, u32)> = Vec::new();
+    // Match declared paths directly first so filenames containing spaces or backslashes anchor cleanly.
+    for file in declared {
+        let norm_file = file.replace('\\', "/");
+        if norm_file.is_empty() || has_unsafe_rel_components(&norm_file) {
+            continue;
+        }
+        for variant in [file.as_str(), norm_file.as_str()] {
+            let needle = format!("{variant}:");
+            for (idx, _) in content.match_indices(&needle) {
+                let tail = content.get(idx + needle.len()..).unwrap_or("");
+                let digits: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '-')
+                    .collect();
+                let (start_opt, end_opt) = if let Some((a, b)) = digits.split_once('-') {
+                    (a.parse::<u32>().ok(), b.parse::<u32>().ok())
+                } else {
+                    let s = digits.parse::<u32>().ok();
+                    (s, s)
+                };
+                if let (Some(start_line), Some(end_line)) = (start_opt, end_opt)
+                    && start_line > 0
+                    && end_line >= start_line
+                {
+                    let span = (norm_file.clone(), start_line, end_line);
+                    if !out.contains(&span) {
+                        out.push(span);
+                        if out.len() >= 16 {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
     for raw in split_path_candidates(content) {
         let cleaned = raw.trim_end_matches(['.', ':']);
         let Some((path_raw, line_part)) = cleaned.rsplit_once(':') else {
             continue;
         };
-        let path_part = path_raw.strip_prefix("./").unwrap_or(path_raw);
+        let stripped = path_raw
+            .strip_prefix("file:")
+            .unwrap_or(path_raw)
+            .replace('\\', "/");
+        let path_part = stripped.strip_prefix("./").unwrap_or(&stripped).to_string();
         let line_clean = line_part.trim_end_matches(['.', ':']);
         let (start_opt, end_opt) = if let Some((a, b)) = line_clean.split_once('-') {
             (a.parse::<u32>().ok(), b.parse::<u32>().ok())
@@ -27,12 +72,15 @@ pub(super) fn extract_inline_file_spans(content: &str) -> Vec<(String, u32, u32)
             || end_line < start_line
             || path_part.is_empty()
             || path_part.contains("://")
-            || has_unsafe_rel_components(path_part)
-            || !has_code_ext(&path_part.to_ascii_lowercase())
+            || has_unsafe_rel_components(&path_part)
+            || !(has_code_ext(&path_part.to_ascii_lowercase())
+                || declared
+                    .iter()
+                    .any(|file| file.replace('\\', "/") == path_part))
         {
             continue;
         }
-        let span = (path_part.replace('\\', "/"), start_line, end_line);
+        let span = (path_part, start_line, end_line);
         if !out.contains(&span) {
             out.push(span);
             if out.len() >= 16 {

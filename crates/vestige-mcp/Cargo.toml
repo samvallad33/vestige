@@ -27,6 +27,7 @@ legacy-sqlite = []
 migrate-to-strata = ["strata/sqlite-reader", "dep:rusqlite"]
 v3-engine = []
 codebase-git = ["vestige-core/codebase-git"]
+git-gix = ["dep:gix"]
 connectors = ["vestige-core/connectors"]
 cloud-sync = ["vestige-core/cloud-sync"]
 exact-bpe = ["dep:bpe", "dep:bpe-openai"]
@@ -82,7 +83,7 @@ vestige-telemetry = { workspace = true }
 # `legacy-sqlite` feature so `--no-default-features` builds a sqlite-free
 # crate (build/t5-legacy-isolation). `embeddings` and `vector-search` are
 # always-off stubs (w1b).
-vestige-core = { version = "7.2.4", path = "../vestige-core", default-features = false }
+vestige-core = { version = "7.2.5", path = "../vestige-core", default-features = false }
 vestige-hook = { path = "../vestige-hook" }
 # Witness records, DSSE envelopes and tree hashes for proof-carrying PRs. The
 # same crate builds the standalone offline verifier.
@@ -141,7 +142,7 @@ brush-parser = { workspace = true }
 
 # Phase P3 Pure-Rust Git, OS-Sandboxed Ablation & Cryptographic Proofs
 dunce = { workspace = true }
-gix = { workspace = true }
+gix = { workspace = true, optional = true }
 process-wrap = { workspace = true }
 serde_json_canonicalizer = { workspace = true }
 base64 = { workspace = true }

@@ -217,15 +217,15 @@ pub(super) fn extract_extra_paths(input: &Value, primary: Option<&str>) -> Vec<S
 
 pub(super) fn parse_json_or_object(val: Value) -> Value {
     match val {
-        Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| {
-            if s.contains("*** ") || s.contains("diff --git ") || s.contains("+++ ") {
+        Value::String(s) => match serde_json::from_str::<Value>(&s) {
+            Ok(v @ Value::Object(_)) => v,
+            _ if s.contains("*** ") || s.contains("diff --git ") || s.contains("+++ ") => {
                 json!({ "patch": s })
-            } else {
-                json!({})
             }
-        }),
-        Value::Object(_) => val,
-        _ => json!({}),
+            _ => json!({ "__vestige_unreadable_input__": true }),
+        },
+        Value::Object(_) | Value::Null => val,
+        _ => json!({ "__vestige_unreadable_input__": true }),
     }
 }
 

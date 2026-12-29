@@ -1,1 +1,3 @@
 test_lock = true
+
+forbid_python = true

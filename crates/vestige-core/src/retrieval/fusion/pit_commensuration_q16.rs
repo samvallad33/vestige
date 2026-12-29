@@ -25,7 +25,8 @@ pub fn empirical_pit_surprisal_q16(raw_q16: &[u64]) -> Vec<u64> {
 
     // Sort ascending by raw score so highest score gets highest rank `r = n` (`tail = 1`).
     active.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let log_n_plus_1 = log2_u64_q16(n.saturating_add(1));
+    let n_plus_1_2x = n.saturating_add(1).saturating_mul(2);
+    let log_n_plus_1_2x = log2_u64_q16(n_plus_1_2x);
 
     let mut i = 0usize;
     while i < active.len() {
@@ -33,11 +34,11 @@ pub fn empirical_pit_surprisal_q16(raw_q16: &[u64]) -> Vec<u64> {
         while j < active.len() && active[j].0 == active[i].0 {
             j += 1;
         }
-        // Average 1-indexed rank across tie group `[i..j]` (`(i + 1 + j) / 2`).
-        let avg_rank = ((i + 1 + j) as u64) >> 1;
-        let tail_num = n.saturating_add(1).saturating_sub(avg_rank).max(1);
-        let surprisal = log_n_plus_1
-            .saturating_sub(log2_u64_q16(tail_num))
+        // Doubled 1-indexed tie sum keeps half-integer average ranks exact.
+        let avg_rank_2x = (i + 1 + j) as u64;
+        let tail_2x = n_plus_1_2x.saturating_sub(avg_rank_2x).max(1);
+        let surprisal = log_n_plus_1_2x
+            .saturating_sub(log2_u64_q16(tail_2x))
             .max(Q16_ONE >> 4);
         for &(_, doc_idx) in &active[i..j] {
             out[doc_idx] = surprisal;
@@ -53,21 +54,38 @@ pub fn channel_nqc_weight_q16(raw_q16: &[u64], top_k: usize) -> u64 {
     if active.len() < 2 {
         return if active.is_empty() { 0 } else { Q16_ONE };
     }
+    let n = active.len() as u128;
     let sum_all: u128 = active.iter().map(|&v| v as u128).sum();
-    let mean_all = (sum_all / (active.len() as u128)).max(1);
 
     active.sort_unstable_by(|a, b| b.cmp(a));
     let k = top_k.clamp(2, 32).min(active.len());
+    let k_u128 = k as u128;
     let top = &active[..k];
     let sum_k: u128 = top.iter().map(|&v| v as u128).sum();
-    let mean_k = sum_k / (k as u128);
+    let denom = k_u128.saturating_mul(sum_all).max(1);
 
-    // Variance scaled carefully to prevent overflow on 1M-scale raw Q16 scores.
+    // Compute relative deviation as one exact rational division so positive scaling cancels out.
     let mut var_acc: u128 = 0;
     for &v in top {
-        let diff = (v as u128).abs_diff(mean_k);
-        // Normalize `diff / mean_all` directly in Q16 before squaring -> exact dimensionless CV!
-        let rel_q16 = ((diff << 16) / mean_all).min((Q16_ONE as u128) * 64);
+        let scaled_diff = k_u128.saturating_mul(v as u128).abs_diff(sum_k);
+        let num_opt = scaled_diff
+            .checked_mul(n)
+            .and_then(|x| x.checked_mul(Q16_ONE as u128));
+        let rel_q16 = match num_opt {
+            Some(num) => (num / denom).min((Q16_ONE as u128) * 64),
+            None => {
+                let mut d_num = scaled_diff;
+                let mut d_den = denom;
+                while d_num > (u128::MAX >> 22) && d_den > 1 {
+                    d_num >>= 1;
+                    d_den >>= 1;
+                }
+                let num = d_num
+                    .saturating_mul(n)
+                    .saturating_mul(Q16_ONE as u128);
+                (num / d_den.max(1)).min((Q16_ONE as u128) * 64)
+            }
+        };
         var_acc = var_acc.saturating_add(rel_q16.saturating_mul(rel_q16));
     }
     let mean_var_q32 = (var_acc / (k as u128)).min(u64::MAX as u128) as u64;
@@ -98,7 +116,9 @@ pub fn fuse_channels_pit_nqc_q16(
         if nqc_w == 0 {
             continue;
         }
-        let eff_w = ((prior_w as u128).saturating_mul(nqc_w as u128) >> 16).max(1) as u64;
+        let eff_w =
+            ((prior_w as u128).saturating_mul(nqc_w as u128) >> 16).clamp(1, u64::MAX as u128)
+                as u64;
         let surp = empirical_pit_surprisal_q16(raw);
         let max_s = surp.iter().copied().max().unwrap_or(0);
         let max_r = raw.iter().copied().max().unwrap_or(0);

@@ -127,32 +127,35 @@ impl LiveBridge {
 
         // Bounded 64-slot intercept pool recycling so high-throughput tool streams never overflow MAX_NODES
         if self.intercept_pool_len >= INTERCEPT_POOL_CAP {
-            let oldest_uid = self.intercept_pool[self.intercept_pool_head];
-            let olo = (oldest_uid & 0xFFFF_FFFF) as u32;
-            let ohi = (oldest_uid >> 32) as u32;
-            if let Some(recycle_idx) = self.find_node_by_uid(olo, ohi)
-                && self.node_transient[recycle_idx]
-            {
-                self.remove_incident_edges(recycle_idx as u32);
-                let (seed_pos, _cx, phase) =
-                    deterministic_node_seed(glo, ghi, 1.5, 1.0, NODE_KIND_INTERCEPT);
-                let mut node = GpuStrataNode {
-                    pos_stability: [seed_pos[0], seed_pos[1], seed_pos[2], 1.5],
-                    target_retention: [seed_pos[0], seed_pos[1], seed_pos[2], 1.0],
-                    ids_flags: [
-                        glo,
-                        ghi,
-                        GpuStrataNode::pack_kind_flags(NODE_KIND_INTERCEPT, false, false),
-                        u32::from(runtime_id),
-                    ],
-                    visual_state: [0.55, 1.0, verdict_state, phase],
-                };
-                node.set_column(2);
-                self.nodes[recycle_idx] = node;
-                self.node_transient[recycle_idx] = true;
-                self.intercept_pool[self.intercept_pool_head] = gate_uid;
-                self.intercept_pool_head = (self.intercept_pool_head + 1) % INTERCEPT_POOL_CAP;
-                return Some(recycle_idx);
+            for offset in 0..INTERCEPT_POOL_CAP {
+                let slot = (self.intercept_pool_head + offset) % INTERCEPT_POOL_CAP;
+                let cand_uid = self.intercept_pool[slot];
+                let olo = (cand_uid & 0xFFFF_FFFF) as u32;
+                let ohi = (cand_uid >> 32) as u32;
+                if let Some(recycle_idx) = self.find_node_by_uid(olo, ohi)
+                    && self.node_transient[recycle_idx]
+                {
+                    self.remove_incident_edges(recycle_idx as u32);
+                    let (seed_pos, _cx, phase) =
+                        deterministic_node_seed(glo, ghi, 1.5, 1.0, NODE_KIND_INTERCEPT);
+                    let mut node = GpuStrataNode {
+                        pos_stability: [seed_pos[0], seed_pos[1], seed_pos[2], 1.5],
+                        target_retention: [seed_pos[0], seed_pos[1], seed_pos[2], 1.0],
+                        ids_flags: [
+                            glo,
+                            ghi,
+                            GpuStrataNode::pack_kind_flags(NODE_KIND_INTERCEPT, false, false),
+                            u32::from(runtime_id),
+                        ],
+                        visual_state: [0.55, 1.0, verdict_state, phase],
+                    };
+                    node.set_column(2);
+                    self.nodes[recycle_idx] = node;
+                    self.node_transient[recycle_idx] = true;
+                    self.intercept_pool[slot] = gate_uid;
+                    self.intercept_pool_head = (slot + 1) % INTERCEPT_POOL_CAP;
+                    return Some(recycle_idx);
+                }
             }
         }
 

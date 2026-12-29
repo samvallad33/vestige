@@ -158,8 +158,18 @@ pub(super) fn emit_dispatch_stop_block_with_sys(
     reason: &str,
     system_message: Option<&str>,
 ) {
-    let (code, mut stdout_json, stderr_msg) = format_dispatch_stop_block(rt_lower, reason);
-    if let (Some(sm), Some(Value::Object(map))) = (system_message, &mut stdout_json)
+    let combined_reason = if matches!(rt_lower, "antigravity" | "agy") {
+        system_message
+            .map(str::trim)
+            .filter(|sm| !sm.is_empty() && !reason.contains(sm))
+            .map_or_else(|| reason.to_string(), |sm| format!("{reason} [{sm}]"))
+    } else {
+        reason.to_string()
+    };
+    let (code, mut stdout_json, stderr_msg) =
+        format_dispatch_stop_block(rt_lower, &combined_reason);
+    if !matches!(rt_lower, "antigravity" | "agy")
+        && let (Some(sm), Some(Value::Object(map))) = (system_message, &mut stdout_json)
         && !sm.trim().is_empty()
     {
         map.insert("systemMessage".into(), json!(sm));

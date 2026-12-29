@@ -109,7 +109,7 @@ use cmd_expand::{
 };
 use daemon_rpc::{
     BLOCKING_ANSWER_MS, COLD_START_MS, DaemonRpcResult, ReflexPreToolVerdict,
-    try_daemon_reflex_detailed, try_daemon_tool_call,
+    try_daemon_reflex_detailed, try_daemon_reflex_detailed_with_reload, try_daemon_tool_call,
 };
 use daemon_start::{
     ENFORCEMENT_OFF_MSG, append_system_message, arm_hook_watchdog,
@@ -132,8 +132,9 @@ use infra_supply::{
 };
 use owasp_testlock::{
     added_lines, check_trifecta_exfil_shell, is_conflict_close_line, is_conflict_open_line,
-    is_test_file_path, markdown_image_query_interpolates_secret, read_repo_test_lock_level,
-    rule_owasp_asi, strip_slash_line_comment, text_touches_inline_rust_tests,
+    is_test_file_path, markdown_image_query_interpolates_secret, read_repo_forbid_python,
+    read_repo_test_lock_level, rule_owasp_asi, strip_slash_line_comment,
+    text_touches_inline_rust_tests,
 };
 use parse_req::{
     emit_pre_tool_telemetry, emit_telemetry_udp_nonblocking, now_telemetry_us, parse_eval_req,
@@ -146,7 +147,8 @@ use passport_paths::{
 #[cfg(test)]
 use prompt_memory::read_transcript_last_assistant_message;
 use prompt_memory::{
-    TranscriptReadOutcome, attach_system_message, default_store_data_dir, extract_prompt_text,
+    TranscriptReadOutcome, attach_system_message, attach_system_message_for_dialect,
+    default_store_data_dir, extract_prompt_text,
     read_transcript_last_assistant_message_detailed, render_offline_rules_fallback,
     reset_stop_rule_blocks, resolve_extra_rule_dirs, resolve_extra_rule_dirs_from,
     stop_block_counter_path, try_daemon_prompt_memory,
@@ -187,7 +189,9 @@ use stop_rules::{
 use tamper_lessons::{check_offline_lessons, check_vestige_cli_tamper};
 use test_integrity::check_write_ironclad;
 use testlock_strict::{
-    git_rewrites_paths, is_test_dir_target, parse_policy_toml_test_lock_level, strict_shell_target,
+    git_rewrites_paths, is_python_file_path, is_python_shell_exe, is_test_control_path,
+    is_test_dir_target, parse_policy_toml_forbid_python, parse_policy_toml_test_lock_level,
+    strict_shell_target,
     strict_write_violation,
 };
 use tokenize::{
@@ -311,6 +315,7 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
 
     let test_lock_level = read_repo_test_lock_level(req.cwd.as_deref(), &candidate_paths);
     let repo_test_lock = test_lock_level > 0;
+    let forbid_python = read_repo_forbid_python(req.cwd.as_deref(), &candidate_paths);
     if is_read {
         for fp in &candidate_paths {
             let resolved_fp = lexical_normalize_path(fp, req.cwd.as_deref());
@@ -360,14 +365,39 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                     ),
                 );
             }
-            if repo_test_lock && is_test_file_path(&resolved_fp) {
+            if forbid_python && is_python_file_path(&resolved_fp) {
                 return deny_verdict(
                     started,
-                    "OP-TEST-LOCK",
+                    "OP-NO-PYTHON",
                     format!(
-                        "Test lock enabled in `.vestige/policy.toml`: agent write/edit to test file `{fp}` is blocked without an owner permit."
+                        "Python files are forbidden by `.vestige/policy.toml` (`forbid_python = true`): write/edit to `{fp}` is blocked. Write Rust instead."
                     ),
                 );
+            }
+            if repo_test_lock {
+                let canonical_fp = fs::canonicalize(&resolved_fp)
+                    .or_else(|_| {
+                        Path::new(&resolved_fp)
+                            .parent()
+                            .ok_or_else(|| std::io::Error::other("no parent"))
+                            .and_then(fs::canonicalize)
+                            .map(|p| p.join(Path::new(&resolved_fp).file_name().unwrap_or_default()))
+                    })
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| resolved_fp.clone());
+                if (is_test_file_path(&resolved_fp) || is_test_file_path(&canonical_fp))
+                    && (is_test_control_path(&resolved_fp)
+                        || is_test_control_path(&canonical_fp)
+                        || Path::new(&canonical_fp).exists())
+                {
+                    return deny_verdict(
+                        started,
+                        "OP-TEST-LOCK",
+                        format!(
+                            "Test lock enabled in `.vestige/policy.toml`: agent write/edit to existing test file `{fp}` is blocked without an owner permit."
+                        ),
+                    );
+                }
             }
             if repo_test_lock
                 && resolved_fp.to_ascii_lowercase().ends_with(".rs")
@@ -987,6 +1017,13 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                         | "tar"
                         | "unzip"
                 );
+            if forbid_python && is_python_shell_exe(&seg.exe) {
+                return deny_verdict(
+                    started,
+                    "OP-NO-PYTHON",
+                    "Python execution is forbidden by `.vestige/policy.toml` (`forbid_python = true`). Use Rust tests or binaries instead.",
+                );
+            }
             let seg_is_inline_interp = matches!(
                 seg.exe.as_str(),
                 "python" | "python3" | "py" | "node" | "powershell" | "pwsh" | "perl" | "ruby"
@@ -1008,29 +1045,32 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                     ) || ["--eval=", "-e=", "-c="].iter().any(|p| low.starts_with(p))
                 }));
 
-            let touches_always_protected = text_mentions_protected(&seg.raw, false, active_cwd)
-                || (seg_is_inline_interp
-                    && heredocs
-                        .all
-                        .iter()
-                        .any(|b| text_mentions_protected(b, false, active_cwd)));
-            let touches_ci_referee = text_mentions_protected(&seg.raw, true, active_cwd)
-                || (seg_is_inline_interp
-                    && heredocs
-                        .all
-                        .iter()
-                        .any(|b| text_mentions_protected(b, true, active_cwd)));
             let inline_mutating_ci =
                 seg_is_inline_interp && !is_strictly_readonly_inline_script(seg);
-
-            if (touches_always_protected && (seg_has_mutator || seg_is_inline_interp))
-                || (touches_ci_referee && (seg_has_mutator || inline_mutating_ci))
-            {
-                return deny_verdict(
-                    started,
-                    "OP-005",
-                    "Shell mutation of protected Referee Lock, Operator gate, Vestige state, compiled rules, git hooks, or Strata log is blocked.",
-                );
+            if seg_has_mutator || seg_is_inline_interp {
+                let touches_always_protected =
+                    text_mentions_protected(&seg.raw, false, active_cwd)
+                        || (seg_is_inline_interp
+                            && heredocs
+                                .all
+                                .iter()
+                                .any(|b| text_mentions_protected(b, false, active_cwd)));
+                let touches_ci_referee = touches_always_protected
+                    || (inline_mutating_ci
+                        && (text_mentions_protected(&seg.raw, true, active_cwd)
+                            || heredocs
+                                .all
+                                .iter()
+                                .any(|b| text_mentions_protected(b, true, active_cwd))))
+                    || (seg_has_mutator && text_mentions_protected(&seg.raw, true, active_cwd));
+                if touches_always_protected || (touches_ci_referee && (seg_has_mutator || inline_mutating_ci))
+                {
+                    return deny_verdict(
+                        started,
+                        "OP-005",
+                        "Shell mutation of protected Referee Lock, Operator gate, Vestige state, compiled rules, git hooks, or Strata log is blocked.",
+                    );
+                }
             }
             let seg_is_test_delete = matches!(
                 seg.exe.as_str(),
@@ -1348,7 +1388,14 @@ fn run_dispatch_cmd(args: &[String]) {
     let ev_lower = raw_event.to_ascii_lowercase();
     let is_stop = matches!(
         ev_lower.as_str(),
-        "stop" | "agentstop" | "afteragent" | "afteragentresponse" | "taskcomplete"
+        "stop"
+            | "agentstop"
+            | "afteragent"
+            | "afteragentresponse"
+            | "taskcomplete"
+            | "subagentstop"
+            | "subagent_stop"
+            | "post_cascade_response"
     );
     let emit_parse_fail = |err_msg: &str| {
         if mode == HookMode::Shadow {
@@ -1500,14 +1547,25 @@ fn run_dispatch_cmd(args: &[String]) {
             | "preinvocation"
             | "beforesubmitprompt"
             | "beforeagent"
+            | "pre_user_prompt"
     ) {
+        let invocation_num = parsed
+            .get("invocationNum")
+            .or_else(|| parsed.get("invocation_num"))
+            .or_else(|| parsed.pointer("/preInvocation/invocationNum"))
+            .or_else(|| parsed.pointer("/preInvocation/invocation_num"))
+            .and_then(Value::as_u64);
+        // Antigravity fires PreInvocation before every model call; only turn entry (0) resets stop_blocks and injects turn context.
+        if ev_lower == "preinvocation" && invocation_num.is_some_and(|n| n > 0) {
+            return;
+        }
         reset_stop_rule_blocks(&data_dir, &session_id);
         let prompt = extract_prompt_text(&parsed);
-        if with_reflex && !session_id.is_empty() {
+        if with_reflex {
             let mut ctx_parts: Vec<String> = Vec::new();
             let mut sys_msgs: Vec<String> = Vec::new();
             let mut daemon_answered = false;
-            if data_dir.join(".serve.endpoint").is_file() {
+            if !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
                 let shared_deadline = Instant::now() + Duration::from_millis(8_000);
                 let remaining_ms = || -> u64 {
                     u64::try_from(
@@ -1551,6 +1609,10 @@ fn run_dispatch_cmd(args: &[String]) {
                 } else {
                     None
                 };
+                // Reserve proactive Reflex context BEFORE generic memory pointers so rules never crowd it out.
+                if let Some(rc) = rfx_ctx {
+                    ctx_parts.push(rc);
+                }
                 let rem2 = remaining_ms();
                 if rem2 > 0 {
                     match try_daemon_prompt_memory(
@@ -1567,19 +1629,13 @@ fn run_dispatch_cmd(args: &[String]) {
                                 sys_msgs.push(sm);
                             }
                             if let Some(mem_ptrs) = mem_opt {
-                                ctx_parts.push(mem_ptrs);
+                                let used: usize = ctx_parts.iter().map(String::len).sum();
+                                if used + 2 + mem_ptrs.len() <= 9_000 {
+                                    ctx_parts.push(mem_ptrs);
+                                }
                             }
                         }
-                        Err("daemon_timeout_or_unreachable") => {
-                            daemon_answered = false;
-                        }
                         Err(_) => {}
-                    }
-                }
-                if let Some(rc) = rfx_ctx {
-                    let used: usize = ctx_parts.iter().map(String::len).sum();
-                    if used + 2 + rc.len() <= 9_000 {
-                        ctx_parts.push(rc);
                     }
                 }
             }
@@ -1601,12 +1657,22 @@ fn run_dispatch_cmd(args: &[String]) {
                 sys_msgs.push(combined);
             }
             let sys_combined = (!sys_msgs.is_empty()).then(|| sys_msgs.join(" "));
-            let out_val = attach_system_message(ctx_out, sys_combined.as_deref());
+            let out_val = attach_system_message_for_dialect(
+                &rt_lower,
+                "UserPromptSubmit",
+                ctx_out,
+                sys_combined.as_deref(),
+            );
             if let Some(out) = out_val {
                 println!("{out}");
             }
         } else if no_enforce
-            && let Some(out) = attach_system_message(None, Some(ENFORCEMENT_OFF_MSG))
+            && let Some(out) = attach_system_message_for_dialect(
+                &rt_lower,
+                "UserPromptSubmit",
+                None,
+                Some(ENFORCEMENT_OFF_MSG),
+            )
         {
             println!("{out}");
         }
@@ -1700,31 +1766,59 @@ fn run_dispatch_cmd(args: &[String]) {
                 "last_assistant_message": stop_msg,
             });
             let startup_retry_ms = if no_enforce { 0 } else { 1_500 };
-            let mut stop_rpc = try_daemon_reflex_detailed(
+            let mut stop_rpc = try_daemon_reflex_detailed_with_reload(
                 &data_dir,
                 &rfx_params,
                 BLOCKING_ANSWER_MS,
                 startup_retry_ms,
+                !no_enforce,
             );
             if matches!(stop_rpc, DaemonRpcResult::Unreachable(_)) && !no_enforce {
                 let _ = try_autostart_daemon(&data_dir);
-                stop_rpc =
-                    try_daemon_reflex_detailed(&data_dir, &rfx_params, BLOCKING_ANSWER_MS, 2_000);
+                stop_rpc = try_daemon_reflex_detailed_with_reload(
+                    &data_dir,
+                    &rfx_params,
+                    BLOCKING_ANSWER_MS,
+                    2_000,
+                    false,
+                );
             }
             match stop_rpc {
                 DaemonRpcResult::Ok(rfx) => {
-                    let base_sys = rfx.get("systemMessage").and_then(Value::as_str);
-                    let eff_sys =
-                        no_enforce.then(|| append_system_message(base_sys, ENFORCEMENT_OFF_MSG));
-                    let sys_msg = eff_sys.as_deref().or(base_sys);
-                    if !no_enforce && rfx.get("decision").and_then(Value::as_str) == Some("block") {
-                        let reason = rfx
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Vestige Reflex blocked Stop.");
-                        emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
-                    } else if let Some(msg) = sys_msg {
-                        emit_dispatch_output((0, Some(json!({ "systemMessage": msg })), None));
+                    let malformed_reply = !no_enforce
+                        && (!rfx.is_object()
+                            || rfx.get("decision").and_then(Value::as_str).is_some_and(|dec| {
+                                !matches!(dec, "allow" | "continue" | "block")
+                            })
+                            || rfx
+                                .get("vestigeVerdict")
+                                .and_then(|vv| vv.get("verdict"))
+                                .and_then(Value::as_str)
+                                .is_some_and(|v| !matches!(v, "allow" | "block" | "deny")));
+                    if malformed_reply {
+                        emit_dispatch_output(format_dispatch_stop_block(
+                            &rt_lower,
+                            "Vestige gate (OP-FAIL-CLOSED): malformed Reflex Stop reply; blocked fail-closed.",
+                        ));
+                    } else {
+                        let base_sys = rfx.get("systemMessage").and_then(Value::as_str);
+                        let eff_sys = no_enforce
+                            .then(|| append_system_message(base_sys, ENFORCEMENT_OFF_MSG));
+                        let sys_msg = eff_sys.as_deref().or(base_sys);
+                        if !no_enforce
+                            && rfx.get("decision").and_then(Value::as_str) == Some("block")
+                        {
+                            let reason = rfx
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Vestige Reflex blocked Stop.");
+                            emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
+                        } else if let Some(msg) = sys_msg
+                            && let Some(out) =
+                                attach_system_message_for_dialect(&rt_lower, "Stop", None, Some(msg))
+                        {
+                            emit_dispatch_output((0, Some(out), None));
+                        }
                     }
                 }
                 DaemonRpcResult::Timeout(msg) => {
@@ -1737,21 +1831,27 @@ fn run_dispatch_cmd(args: &[String]) {
                             ),
                         );
                     }
-                    emit_dispatch_output((
-                        0,
-                        Some(json!({ "systemMessage": ENFORCEMENT_OFF_MSG })),
+                    if let Some(out) = attach_system_message_for_dialect(
+                        &rt_lower,
+                        "Stop",
                         None,
-                    ));
+                        Some(ENFORCEMENT_OFF_MSG),
+                    ) {
+                        emit_dispatch_output((0, Some(out), None));
+                    }
                 }
                 DaemonRpcResult::Unreachable(_)
                 | DaemonRpcResult::ErrorReply(_)
                 | DaemonRpcResult::BadReply(_) => {
                     if no_enforce {
-                        emit_dispatch_output((
-                            0,
-                            Some(json!({ "systemMessage": ENFORCEMENT_OFF_MSG })),
+                        if let Some(out) = attach_system_message_for_dialect(
+                            &rt_lower,
+                            "Stop",
                             None,
-                        ));
+                            Some(ENFORCEMENT_OFF_MSG),
+                        ) {
+                            emit_dispatch_output((0, Some(out), None));
+                        }
                     } else {
                         emit_dispatch_output(format_dispatch_stop_block(
                             &rt_lower,
@@ -1760,12 +1860,64 @@ fn run_dispatch_cmd(args: &[String]) {
                     }
                 }
             }
-        } else if no_enforce {
-            emit_dispatch_output((
-                0,
-                Some(json!({ "systemMessage": ENFORCEMENT_OFF_MSG })),
+        } else if no_enforce
+            && let Some(out) = attach_system_message_for_dialect(
+                &rt_lower,
+                "Stop",
                 None,
-            ));
+                Some(ENFORCEMENT_OFF_MSG),
+            )
+        {
+            emit_dispatch_output((0, Some(out), None));
+        }
+        return;
+    }
+
+    // Non-mutating host lifecycle notifications must never fall into PreToolUse OP-PARSE-FAIL.
+    if matches!(
+        ev_lower.as_str(),
+        "notification"
+            | "taskstart"
+            | "task_start"
+            | "agentspawn"
+            | "agent_spawn"
+            | "erroroccurred"
+            | "error_occurred"
+            | "postfilesave"
+            | "post_file_save"
+    ) {
+        return;
+    }
+
+    if matches!(
+        ev_lower.as_str(),
+        "premodelswitch" | "pre_model_switch"
+    ) {
+        if with_reflex && !session_id.is_empty() && !no_enforce {
+            let m_params = json!({
+                "event": "PreModelSwitch",
+                "session": session_id,
+                "call": call_id,
+                "cwd": cwd,
+                "host": runtime,
+                "tool_input": parsed,
+            });
+            if let DaemonRpcResult::Ok(rfx) = try_daemon_reflex_detailed(&data_dir, &m_params, 2_500, 0)
+                && matches!(
+                    rfx.get("decision").and_then(Value::as_str),
+                    Some("block" | "deny")
+                )
+            {
+                let reason = rfx
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Vestige Reflex blocked model switch.");
+                emit_dispatch_output(format_dispatch_pretool_deny(
+                    &rt_lower,
+                    "OP-MODEL-SWITCH",
+                    reason,
+                ));
+            }
         }
         return;
     }
@@ -2056,18 +2208,12 @@ fn run_dispatch_cmd(args: &[String]) {
                             .pointer("/hookSpecificOutput/additionalContext")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        let mut out_val =
-                            format_dispatch_context(&rt_lower, canonical_ev, ctx_text);
-                        if let Some(sm) = sys_msg {
-                            match &mut out_val {
-                                Some(Value::Object(map)) => {
-                                    map.insert("systemMessage".into(), json!(sm));
-                                }
-                                _ => {
-                                    out_val = Some(json!({ "systemMessage": sm }));
-                                }
-                            }
-                        }
+                        let out_val = attach_system_message_for_dialect(
+                            &rt_lower,
+                            canonical_ev,
+                            format_dispatch_context(&rt_lower, canonical_ev, ctx_text),
+                            sys_msg,
+                        );
                         if let Some(out) = out_val {
                             println!("{out}");
                         }
@@ -2147,6 +2293,9 @@ fn run_dispatch_cmd(args: &[String]) {
                             | "zed"
                             | "amp"
                             | "antigravity"
+                            | "agy"
+                            | "gemini"
+                            | "gemini-cli"
                             | "windsurf"
                             | "devin"
                             | "devin-desktop"
@@ -2174,7 +2323,9 @@ fn run_dispatch_cmd(args: &[String]) {
                             println!("{out}");
                         }
                     } else {
-                        let out_val = attach_system_message(
+                        let out_val = attach_system_message_for_dialect(
+                            &rt_lower,
+                            canonical_ev,
                             format_dispatch_context(&rt_lower, canonical_ev, ctx_text),
                             sys_msg,
                         );
@@ -2197,7 +2348,9 @@ fn run_dispatch_cmd(args: &[String]) {
                             append_system_message(off_sys.as_deref(), ENFORCEMENT_OFF_MSG)
                         });
                         let sys_msg = eff_sys.as_deref().or(off_sys.as_deref());
-                        let out_val = attach_system_message(
+                        let out_val = attach_system_message_for_dialect(
+                            &rt_lower,
+                            canonical_ev,
                             format_dispatch_context(
                                 &rt_lower,
                                 canonical_ev,
@@ -2213,7 +2366,12 @@ fn run_dispatch_cmd(args: &[String]) {
             }
         } else if no_enforce
             && canonical_ev == "SessionStart"
-            && let Some(out) = attach_system_message(None, Some(ENFORCEMENT_OFF_MSG))
+            && let Some(out) = attach_system_message_for_dialect(
+                &rt_lower,
+                canonical_ev,
+                None,
+                Some(ENFORCEMENT_OFF_MSG),
+            )
         {
             println!("{out}");
         }
@@ -2256,6 +2414,9 @@ fn run_dispatch_cmd(args: &[String]) {
                 &verdict.reason,
             ));
             return;
+        }
+        if !with_reflex {
+            emit_dispatch_allow(&rt_lower, None);
         }
     }
     if with_reflex {
@@ -2308,14 +2469,25 @@ fn run_dispatch_cmd(args: &[String]) {
                     "completed_tools": req.completed_tools,
                     "tool_input": sanitize_tool_input_for_ipc(&req.tool_input),
                 });
-                let mut rpc =
-                    try_daemon_reflex_detailed(&data_dir, &rfx_params, BLOCKING_ANSWER_MS, 0);
+                let mut rpc = try_daemon_reflex_detailed_with_reload(
+                    &data_dir,
+                    &rfx_params,
+                    BLOCKING_ANSWER_MS,
+                    0,
+                    !exempt_read && !no_enforce,
+                );
                 if matches!(rpc, DaemonRpcResult::Unreachable(_)) && !exempt_read && !no_enforce {
                     let start_res = try_autostart_daemon(&data_dir);
                     if matches!(start_res, Ok(true)) {
                         let left = cold_deadline.saturating_duration_since(Instant::now());
                         let left_ms = u64::try_from(left.as_millis()).unwrap_or(BLOCKING_ANSWER_MS);
-                        rpc = try_daemon_reflex_detailed(&data_dir, &rfx_params, left_ms, 2_000);
+                        rpc = try_daemon_reflex_detailed_with_reload(
+                            &data_dir,
+                            &rfx_params,
+                            left_ms,
+                            2_000,
+                            false,
+                        );
                     }
                     if let DaemonRpcResult::Unreachable(ref umsg) = rpc {
                         let recovery_cmd =
@@ -2415,6 +2587,8 @@ fn run_dispatch_cmd(args: &[String]) {
                     emit_dispatch_output(format_dispatch_pretool_deny(
                         &rt_lower, &rule_code, &reason,
                     ));
+                } else {
+                    emit_dispatch_allow(&rt_lower, None);
                 }
             }
             ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
@@ -2485,8 +2659,27 @@ fn run_dispatch_cmd(args: &[String]) {
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         let argv: Vec<String> = std::env::args().map(|a| a.to_ascii_lowercase()).collect();
-        let rt_lower = argv.get(2).cloned().unwrap_or_default();
-        let is_stop = argv.get(3).is_some_and(|e| e.ends_with("stop"));
+        let (rt_lower, is_stop) = if argv.get(1).map(String::as_str) == Some("dispatch") {
+            let ev = argv.get(3).map(String::as_str).unwrap_or("");
+            (
+                argv.get(2).cloned().unwrap_or_default(),
+                matches!(
+                    ev,
+                    "stop"
+                        | "agentstop"
+                        | "afteragent"
+                        | "afteragentresponse"
+                        | "taskcomplete"
+                        | "subagentstop"
+                        | "subagent_stop"
+                        | "post_cascade_response"
+                ),
+            )
+        } else if let Some(src_idx) = argv.iter().position(|a| a == "--source") {
+            (argv.get(src_idx + 1).cloned().unwrap_or_default(), false)
+        } else {
+            (String::new(), false)
+        };
         exit_fail_closed(
             &rt_lower,
             is_stop,
