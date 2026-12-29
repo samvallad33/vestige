@@ -293,6 +293,13 @@ fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::rename(src, dst)
 }
 
+#[cfg_attr(
+    not(unix),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "Unix implementation propagates directory sync_all I/O errors"
+    )
+)]
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
@@ -375,7 +382,7 @@ pub(super) fn unwritten_report(
         fsrs_states,
         skipped_dangling_edges: dangling.edges,
         skipped_dangling_cards: dangling.cards,
-        envelope_head: snapshot.envelope_head.clone().unwrap_or_else(String::new),
+        envelope_head: snapshot.envelope_head.clone().unwrap_or_default(),
         source_blake3: receipt.map_or_else(
             || source_blake3.to_string(),
             |r| r.body.source_blake3_before.clone(),

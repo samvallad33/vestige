@@ -155,8 +155,8 @@ impl IrohSession {
         addr: impl Into<iroh::EndpointAddr>,
         request: &[u8],
     ) -> Result<Vec<u8>, MeshError> {
-        let io_timeout = std::time::Duration::from_secs(30);
         const MAX_MESH_MSG: usize = 8 * 1024 * 1024;
+        let io_timeout = std::time::Duration::from_secs(30);
         let connection = tokio::time::timeout(io_timeout, self.endpoint.connect(addr, ALPN))
             .await
             .map_err(|_| MeshError::Transport("connect timed out".into()))?
@@ -188,8 +188,8 @@ impl IrohSession {
     where
         F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
     {
-        let io_timeout = std::time::Duration::from_secs(30);
         const MAX_MESH_MSG: usize = 8 * 1024 * 1024;
+        let io_timeout = std::time::Duration::from_secs(30);
         loop {
             let incoming = self
                 .endpoint
@@ -227,8 +227,8 @@ impl IrohSession {
     where
         F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
     {
-        let io_timeout = std::time::Duration::from_secs(30);
         const MAX_MESH_MSG: usize = 8 * 1024 * 1024;
+        let io_timeout = std::time::Duration::from_secs(30);
         let incoming = self
             .endpoint
             .accept()

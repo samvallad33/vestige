@@ -113,9 +113,8 @@ pub fn schema() -> Value {
             "scope": { "type": "string", "default": "user", "description": "Project or user namespace." }
         }
     });
-    if let Some(properties) = tools::smart_ingest::schema()
-        .get("properties")
-        .and_then(Value::as_object)
+    let smart_schema = tools::smart_ingest::schema();
+    if let Some(properties) = smart_schema.get("properties").and_then(Value::as_object)
         && let Some(target_props) = schema
             .pointer_mut("/properties")
             .and_then(Value::as_object_mut)
@@ -125,6 +124,19 @@ pub fn schema() -> Value {
                 && !target_props.contains_key(name)
             {
                 target_props.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    if let Some(item_properties) = smart_schema
+        .pointer("/properties/items/items/properties")
+        .and_then(Value::as_object)
+        && let Some(target_item_props) = schema
+            .pointer_mut("/properties/items/items/properties")
+            .and_then(Value::as_object_mut)
+    {
+        for (name, value) in item_properties {
+            if !target_item_props.contains_key(name) {
+                target_item_props.insert(name.clone(), value.clone());
             }
         }
     }

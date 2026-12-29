@@ -227,6 +227,13 @@ pub fn head_seq(storage: &Storage) -> Option<u64> {
     read_store(storage, |store| store.log().head().last_acked_seq)
 }
 
+/// Returns all recorded Strata edges including provenance edges pointing at retired targets.
+pub fn all_raw_connections(storage: &Storage) -> Option<Vec<VestigeEdge>> {
+    read_store(storage, |store| {
+        store.edges().iter().map(project_edge).collect()
+    })
+}
+
 fn live_memory(storage: &Storage) -> Option<Arc<StrataMemory>> {
     if !is_strata_backend(storage) {
         return None;

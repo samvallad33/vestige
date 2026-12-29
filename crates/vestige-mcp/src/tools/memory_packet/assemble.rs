@@ -261,7 +261,29 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             }
         }
         let mut scored: Vec<(usize, u64)> = lex_scores.into_iter().collect();
-        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.sort_by(|a, b| {
+            let matches_ent = |idx: usize| {
+                !entities.is_empty()
+                    && nodes
+                        .get(idx)
+                        .is_some_and(|n| n.tags.iter().any(|t| entities.contains(t)))
+            };
+            let ea = matches_ent(a.0);
+            let eb = matches_ent(b.0);
+            let ta = nodes.get(a.0).map(|n| n.created_at);
+            let tb = nodes.get(b.0).map(|n| n.created_at);
+            eb.cmp(&ea)
+                .then_with(|| {
+                    if ea && eb {
+                        tb.cmp(&ta)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| tb.cmp(&ta))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         scored.truncate(tr_pool);
         let denom = 65_536.0_f64;
         let ranked_turns: Vec<(String, f64)> = scored

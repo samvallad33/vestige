@@ -46,7 +46,9 @@ pub fn build_focusing_inventory(
             )
         });
 
-    let edge_index = storage.get_all_connections().ok().map(build_edge_index);
+    let edge_index = crate::strata_memory::all_raw_connections(storage)
+        .or_else(|| storage.get_all_connections().ok())
+        .map(build_edge_index);
 
     let mut fail_sig_counts: BTreeMap<String, u32> = BTreeMap::new();
     let mut latest_closed_fail_sig: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();

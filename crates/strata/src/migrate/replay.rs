@@ -66,7 +66,7 @@ pub(super) fn migrate_snapshot_into(
                 params_id: PARAMS_ID.to_string(),
                 schema_version: snapshot.schema_version,
                 source_blake3: source_blake3.to_string(),
-                envelope_head: snapshot.envelope_head.clone().unwrap_or_else(String::new),
+                envelope_head: snapshot.envelope_head.clone().unwrap_or_default(),
             }),
         )?;
     }
@@ -199,7 +199,7 @@ pub(super) fn finish(
             source_blake3_before: source_blake3.to_string(),
             source_blake3_after: source_blake3.to_string(),
             schema_version: snapshot.schema_version,
-            envelope_head: snapshot.envelope_head.clone().unwrap_or_else(String::new),
+            envelope_head: snapshot.envelope_head.clone().unwrap_or_default(),
             counts: table_counts,
             dropped_vectors: snapshot.dropped_vectors,
             dropped_columns: vec![
@@ -231,7 +231,7 @@ pub(super) fn finish(
         fsrs_states: outcome.fsrs_states,
         skipped_dangling_edges: outcome.skipped_dangling_edges,
         skipped_dangling_cards: outcome.skipped_dangling_cards,
-        envelope_head: snapshot.envelope_head.unwrap_or_else(String::new),
+        envelope_head: snapshot.envelope_head.unwrap_or_default(),
         source_blake3: source_blake3.to_string(),
         receipt_digest: Some(
             blake3::Hash::from_bytes(receipt.checksum)
