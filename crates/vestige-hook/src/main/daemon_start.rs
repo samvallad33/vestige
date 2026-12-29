@@ -326,11 +326,9 @@ fn write_reload_cooldown(data_dir: &Path, reply_sha: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let _ = fs::write(
-        // SILENT-OK: cooldown marker is best-effort throttling
-        reload_cooldown_path(data_dir),
-        format!("{GIT_SHA}:{reply_sha}:{now}\n"),
-    );
+    let path = reload_cooldown_path(data_dir);
+    let body = format!("{GIT_SHA}:{reply_sha}:{now}\n");
+    let _ = fs::write(path, body); // SILENT-OK: cooldown marker is best-effort throttling
 }
 
 fn pid_is_vestige_mcp(pid: u32) -> Result<bool, String> {

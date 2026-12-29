@@ -234,13 +234,10 @@ pub(super) fn try_consume_permit_in_dir(
             let _ = fs::remove_file(&expired_path); // SILENT-OK: replace prior .expired marker on Windows
         }
         if fs::rename(&claimed_path, &expired_path).is_err() {
-            let _ = fs::rename(
-                // SILENT-OK: expired claim cleanup fallback
-                &claimed_path,
-                permits.join(format!(
-                    "{action_digest}.json.expired.{claim_pid}.{claim_nonce}"
-                )),
-            );
+            let fallback = permits.join(format!(
+                "{action_digest}.json.expired.{claim_pid}.{claim_nonce}"
+            ));
+            let _ = fs::rename(&claimed_path, fallback); // SILENT-OK: expired claim cleanup fallback
         }
         return false;
     }

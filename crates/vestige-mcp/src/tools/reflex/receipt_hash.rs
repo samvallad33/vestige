@@ -89,9 +89,7 @@ pub(in crate::tools::reflex) fn compute_workspace_digests(
     }
     let entry_count = read_u32_be(&index_bytes, 8)? as usize;
 
-    let is_sha256 = fs::read_to_string(git_dir.join("config")).is_ok_and(|cfg| {
-        // SILENT-OK: absent config defaults to SHA-1 object format
-        // SILENT-OK: absent config defaults to SHA-1 object format
+    let is_sha256 = if let Ok(cfg) = fs::read_to_string(git_dir.join("config")) {
         cfg.lines().any(|line| {
             let low = line.trim().to_ascii_lowercase();
             if let Some((k, v)) = low.split_once('=') {
@@ -100,7 +98,9 @@ pub(in crate::tools::reflex) fn compute_workspace_digests(
                 false
             }
         })
-    });
+    } else {
+        false
+    };
     let oid_len = if is_sha256 { 32usize } else { 20usize };
 
     let mut raw_h = blake3::Hasher::new_derive_key("vestige:raw-tree:v1");
