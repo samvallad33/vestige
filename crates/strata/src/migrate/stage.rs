@@ -215,7 +215,7 @@ fn run_staged_import(
     let log = open_log(staging, seed)?;
     let outcome = migrate_snapshot_into(&snapshot, &log, source_blake3)?;
 
-    #[cfg(test)]
+    #[cfg(debug_assertions)]
     if std::env::var_os("STRATA_MIGRATE_SIGKILL_WINDOW").is_some() {
         std::thread::sleep(Duration::from_secs(60));
     }

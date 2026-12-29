@@ -457,13 +457,6 @@ pub(super) fn find_latest_stop_for_action(
     None
 }
 
-#[cfg(test)]
-pub(super) fn find_latest_stop_digest_for_action(
-    receipts_path: &Path,
-    action_digest: &str,
-) -> Option<String> {
-    find_latest_stop_for_action(receipts_path, action_digest).map(|(d, _)| d)
-}
 
 pub fn append_receipt_with_decision(
     path: &Path,

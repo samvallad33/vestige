@@ -309,7 +309,7 @@ impl Verdict {
         let last = self.lines().last().copied().unwrap_or_default();
         let id = last.rsplit(' ').next().unwrap_or_default().to_string();
         assert!(
-            id.len() == 24 && id.chars().all(|c| c.is_ascii_hexdigit()),
+            id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()),
             "no action id on the stop's last line: {}",
             self.stderr
         );
@@ -620,7 +620,7 @@ fn the_gate_stops_records_and_precedent_reads_back_the_same_receipt() {
         lines[1]
     );
     assert!(
-        lines[1].contains("precedent(rule=\"OP-004\")"),
+        lines[1].contains("recall(handle=\"op-receipt-"),
         "{}",
         lines[1]
     );
