@@ -163,7 +163,6 @@ impl StrataLog {
             Ok(None) => 0,
             Err(err) => {
                 self.latch_halt(&err);
-                eprintln!("strata: failed to read head.state in head(): {err}");
                 0
             }
         };

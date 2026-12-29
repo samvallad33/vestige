@@ -110,9 +110,13 @@ pub(super) fn pos_tag_byte(pos: &str) -> Option<u8> {
     }
 }
 
-pub(super) fn derivational_table() -> &'static DerivationalTable {
+fn derivational_table_slot() -> &'static OnceLock<DerivationalTable> {
     static T: OnceLock<DerivationalTable> = OnceLock::new();
-    T.get_or_init(|| {
+    &T
+}
+
+pub(super) fn derivational_table() -> &'static DerivationalTable {
+    derivational_table_slot().get_or_init(|| {
         let mut syn_lemmas: HashMap<(u8, u32), Vec<String>> = HashMap::new();
         let mut raw_edges: Vec<((u8, u32), (u8, u32))> = Vec::new();
         for (pos_byte, data) in [
@@ -196,9 +200,7 @@ pub(super) fn derivational_table() -> &'static DerivationalTable {
     })
 }
 
-/// Additive 4-POS WordNet 3.1 `+` derivational morphology relatives (`distribute` <-> `distribution`,
-/// `migrate` <-> `migration`, `authenticate` <-> `authentication`), leaving noun `table()` untouched.
-pub fn derivational_relatives(word: &str, max_out: usize) -> Vec<String> {
+fn derivational_lookup(tbl: &DerivationalTable, word: &str, max_out: usize) -> Vec<String> {
     const INFLECT: &[(&str, &str)] = &[
         ("ing", ""),
         ("ing", "e"),
@@ -208,14 +210,10 @@ pub fn derivational_relatives(word: &str, max_out: usize) -> Vec<String> {
         ("es", ""),
         ("s", ""),
     ];
-    if word.len() < 3 || max_out == 0 {
-        return Vec::new();
-    }
     let lower = word.to_ascii_lowercase();
     if !lower.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Vec::new();
     }
-    let tbl = derivational_table();
     let mut keys: Vec<String> = Vec::new();
     if tbl.links.contains_key(&lower) {
         keys.push(lower.clone());
@@ -244,6 +242,26 @@ pub fn derivational_relatives(word: &str, max_out: usize) -> Vec<String> {
         }
     }
     out
+}
+
+/// Additive 4-POS WordNet 3.1 `+` derivational morphology relatives (`distribute` <-> `distribution`,
+/// `migrate` <-> `migration`, `authenticate` <-> `authentication`), leaving noun `table()` untouched.
+pub fn derivational_relatives(word: &str, max_out: usize) -> Vec<String> {
+    if word.len() < 3 || max_out == 0 {
+        return Vec::new();
+    }
+    derivational_lookup(derivational_table(), word, max_out)
+}
+
+/// Non-blocking variant of [`derivational_relatives`]: returns `None` if the 4-POS table is still cold.
+#[must_use]
+pub fn derivational_relatives_if_ready(word: &str, max_out: usize) -> Option<Vec<String>> {
+    if word.len() < 3 || max_out == 0 {
+        return Some(Vec::new());
+    }
+    derivational_table_slot()
+        .get()
+        .map(|tbl| derivational_lookup(tbl, word, max_out))
 }
 
 /// Official WordNet 3.1 `data.noun` synset offsets for computing / programming taxonomy:

@@ -118,8 +118,7 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Re
             break;
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            if !too_long {
-                let take = &available[..=pos];
+            if !too_long && let Some(take) = available.get(..=pos) {
                 if buf.len().saturating_add(take.len()) > max_bytes {
                     too_long = true;
                 } else {

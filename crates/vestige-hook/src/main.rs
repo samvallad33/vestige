@@ -383,8 +383,10 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                                 p.join(Path::new(&resolved_fp).file_name().unwrap_or_default())
                             })
                     })
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| resolved_fp.clone());
+                    .map_or_else(
+                        |_| resolved_fp.clone(),
+                        |p| p.to_string_lossy().replace('\\', "/"),
+                    );
                 if (is_test_file_path(&resolved_fp) || is_test_file_path(&canonical_fp))
                     && (is_test_control_path(&resolved_fp)
                         || is_test_control_path(&canonical_fp)
@@ -1622,28 +1624,25 @@ fn run_dispatch_cmd(args: &[String]) {
                     ctx_parts.push(rc);
                 }
                 let rem2 = remaining_ms();
-                if rem2 > 0 {
-                    match try_daemon_prompt_memory(
+                if rem2 > 0
+                    && let Ok((mem_opt, mem_sys)) = try_daemon_prompt_memory(
                         &data_dir,
                         &session_id,
                         &cwd,
                         runtime,
                         prompt,
                         rem2,
-                    ) {
-                        Ok((mem_opt, mem_sys)) => {
-                            daemon_answered = true;
-                            if let Some(sm) = mem_sys {
-                                sys_msgs.push(sm);
-                            }
-                            if let Some(mem_ptrs) = mem_opt {
-                                let used: usize = ctx_parts.iter().map(String::len).sum();
-                                if used + 2 + mem_ptrs.len() <= 9_000 {
-                                    ctx_parts.push(mem_ptrs);
-                                }
-                            }
+                    )
+                {
+                    daemon_answered = true;
+                    if let Some(sm) = mem_sys {
+                        sys_msgs.push(sm);
+                    }
+                    if let Some(mem_ptrs) = mem_opt {
+                        let used: usize = ctx_parts.iter().map(String::len).sum();
+                        if used + 2 + mem_ptrs.len() <= 9_000 {
+                            ctx_parts.push(mem_ptrs);
                         }
-                        Err(_) => {}
                     }
                 }
             }
@@ -2594,12 +2593,12 @@ fn run_dispatch_cmd(args: &[String]) {
                     gate_latency_us,
                     stop_receipt.as_ref(),
                 );
-                if !no_enforce {
+                if no_enforce {
+                    emit_dispatch_allow(&rt_lower, None);
+                } else {
                     emit_dispatch_output(format_dispatch_pretool_deny(
                         &rt_lower, &rule_code, &reason,
                     ));
-                } else {
-                    emit_dispatch_allow(&rt_lower, None);
                 }
             }
             ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
@@ -2671,7 +2670,7 @@ fn main() {
     std::panic::set_hook(Box::new(|info| {
         let argv: Vec<String> = std::env::args().map(|a| a.to_ascii_lowercase()).collect();
         let (rt_lower, is_stop) = if argv.get(1).map(String::as_str) == Some("dispatch") {
-            let ev = argv.get(3).map(String::as_str).unwrap_or("");
+            let ev = argv.get(3).map_or("", String::as_str);
             (
                 argv.get(2).cloned().unwrap_or_default(),
                 matches!(

@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "explicit hash suffix distinguishes digest kinds at call sites"
+)]
 pub(in crate::tools::reflex) struct WorkspaceTreeDigests {
     pub raw_tree_hash: String,
     pub semantic_code_hash: String,
@@ -14,10 +18,11 @@ pub(in crate::tools::reflex) struct WorkspaceTreeDigests {
 
 fn is_doc_only_path(rel_low: &str) -> bool {
     let leaf = rel_low.rsplit('/').next().unwrap_or(rel_low);
-    rel_low.ends_with(".md")
-        || rel_low.ends_with(".txt")
-        || rel_low.ends_with(".rst")
-        || rel_low.starts_with("docs/")
+    Path::new(rel_low).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("txt")
+            || ext.eq_ignore_ascii_case("rst")
+    }) || rel_low.starts_with("docs/")
         || leaf.starts_with("changelog")
         || leaf.starts_with("license")
         || leaf.starts_with("readme")
@@ -79,23 +84,22 @@ pub(in crate::tools::reflex) fn compute_workspace_digests(
         return None;
     }
     let version = read_u32_be(&index_bytes, 4)?;
-    if !matches!(version, 2 | 3 | 4) {
+    if !matches!(version, 2..=4) {
         return None;
     }
     let entry_count = read_u32_be(&index_bytes, 8)? as usize;
 
-    let is_sha256 = fs::read_to_string(git_dir.join("config"))
-        .ok() // SILENT-OK: absent config defaults to SHA-1 object format
-        .is_some_and(|cfg| {
-            cfg.lines().any(|line| {
-                let low = line.trim().to_ascii_lowercase();
-                if let Some((k, v)) = low.split_once('=') {
-                    k.trim() == "objectformat" && v.trim() == "sha256"
-                } else {
-                    false
-                }
-            })
-        });
+    let is_sha256 = fs::read_to_string(git_dir.join("config")).is_ok_and(|cfg| {
+        // SILENT-OK: absent config defaults to SHA-1 object format
+        cfg.lines().any(|line| {
+            let low = line.trim().to_ascii_lowercase();
+            if let Some((k, v)) = low.split_once('=') {
+                k.trim() == "objectformat" && v.trim() == "sha256"
+            } else {
+                false
+            }
+        })
+    });
     let oid_len = if is_sha256 { 32usize } else { 20usize };
 
     let mut raw_h = blake3::Hasher::new_derive_key("vestige:raw-tree:v1");

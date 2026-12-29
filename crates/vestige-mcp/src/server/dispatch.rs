@@ -83,8 +83,24 @@ impl McpServer {
             }
         }
 
+        let is_session_view = |target_view: &str| {
+            request.arguments.as_ref().is_some_and(|a| {
+                a.get("action").is_none_or(|v| v.is_null() || v == "status")
+                    && a.get("view").and_then(Value::as_str) == Some(target_view)
+            })
+        };
+
         let result = match request.name.as_str() {
-            "session" if self.is_hook_scoped() => {
+            "session" if self.is_control_plane() && is_session_view("tools") => {
+                return self.build_tool_guide(request.arguments.as_ref());
+            }
+            "session" if self.is_control_plane() && is_session_view("memory_prs") => {
+                tools::session_unified::memory_prs(
+                    &self.storage,
+                    request.arguments.as_ref().unwrap_or(&Value::Null),
+                )
+            }
+            "session" if self.is_control_plane() || self.is_hook_scoped() => {
                 tools::session_unified::execute(&self.storage, &self.cognitive, request.arguments).await
             }
             "session" => Err(
@@ -106,6 +122,9 @@ impl McpServer {
                     self.is_control_plane() || self.is_owner_ingest(),
                 )
                 .await
+            }
+            "curate" if self.is_control_plane() => {
+                tools::curate_unified::execute(&self.storage, &self.cognitive, request.arguments).await
             }
             "curate" => Err("tool 'curate' is retired: use 'remember' with supersedes=[...] or closes=[...] instead.".to_string()),
             "recall" => {
@@ -131,6 +150,9 @@ impl McpServer {
             "backfill" => tools::backfill::execute(&self.storage, request.arguments).await,
             "selftest" => tools::selftest::execute(&self.storage, request.arguments).await,
             "forgotten_lesson" => tools::forgotten_lesson::execute(&self.storage, request.arguments).await,
+            "precedent" if self.is_control_plane() => {
+                tools::precedent::execute(&self.storage, request.arguments).await
+            }
             "precedent" => Err("tool 'precedent' is retired: use 'recall' (op-receipt-<digest>) or 'causal_walk' instead.".to_string()),
             "ingest" => {
                 warn!("Tool 'ingest' is deprecated in v1.7. Use 'smart_ingest' instead.");

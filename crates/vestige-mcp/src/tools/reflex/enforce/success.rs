@@ -508,13 +508,18 @@ fn is_contract_drift_edit(norm: &str, tool_input: &Value) -> bool {
     let low = norm.replace('\\', "/").to_ascii_lowercase();
     if low.contains("/migrations/")
         || low.starts_with("migrations/")
-        || low.ends_with(".sql")
+        || Path::new(&low)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
         || low.ends_with("schema.json")
         || low.contains("openapi.")
     {
         return true;
     }
-    if low.ends_with(".rs") {
+    if Path::new(&low)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+    {
         for key in [
             "new_string",
             "ReplacementContent",

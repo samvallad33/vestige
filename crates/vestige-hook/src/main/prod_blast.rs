@@ -54,7 +54,7 @@ fn strip_sql_comments(sql: &str) -> String {
             continue;
         }
         if ch == '-' && bytes.get(i + 1) == Some(&b'-') {
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|&c| c != b'\n') {
                 i += 1;
             }
             continue;
@@ -62,7 +62,7 @@ fn strip_sql_comments(sql: &str) -> String {
         if ch == '/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             while i < bytes.len() {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
                     i += 2;
                     break;
                 }
@@ -567,8 +567,7 @@ fn has_matching_dryrun_receipt(
         let r_head = r_cmd_low
             .split_whitespace()
             .next()
-            .map(base_exe_name)
-            .unwrap_or_default();
+            .map_or_default(base_exe_name);
         let hay = [
             r_cmd,
             v.get("action_preview")

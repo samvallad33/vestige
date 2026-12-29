@@ -289,11 +289,12 @@ pub(super) fn is_test_file_path(raw: &str) -> bool {
 pub(super) fn strip_slash_line_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         // Rust raw string literal: r"..." or r#"..."# (not preceded by ident char).
         if (b == b'r' || b == b'b')
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            && i.checked_sub(1)
+                .and_then(|p| bytes.get(p))
+                .is_none_or(|&p| !p.is_ascii_alphanumeric() && p != b'_')
         {
             let r_pos = if b == b'b' && bytes.get(i + 1) == Some(&b'r') {
                 Some(i + 1)
@@ -312,8 +313,8 @@ pub(super) fn strip_slash_line_comment(line: &str) -> &str {
                 if bytes.get(j) == Some(&b'"') {
                     j += 1;
                     let mut closed = false;
-                    while j < bytes.len() {
-                        if bytes[j] == b'"'
+                    while let Some(&cj) = bytes.get(j) {
+                        if cj == b'"'
                             && bytes
                                 .get(j + 1..j + 1 + hashes)
                                 .is_some_and(|s| s.iter().all(|&c| c == b'#'))
@@ -333,12 +334,12 @@ pub(super) fn strip_slash_line_comment(line: &str) -> &str {
         }
         if b == b'"' {
             i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
+            while let Some(&ci) = bytes.get(i) {
+                if ci == b'\\' {
                     i += 2;
                     continue;
                 }
-                if bytes[i] == b'"' {
+                if ci == b'"' {
                     i += 1;
                     break;
                 }
@@ -349,7 +350,7 @@ pub(super) fn strip_slash_line_comment(line: &str) -> &str {
         if b == b'\'' {
             if bytes.get(i + 1) == Some(&b'\\') {
                 let mut j = i + 3;
-                while j < bytes.len() && bytes[j] != b'\'' && j <= i + 12 {
+                while j <= i + 12 && bytes.get(j).is_some_and(|&c| c != b'\'') {
                     j += 1;
                 }
                 if bytes.get(j) == Some(&b'\'') {
@@ -377,24 +378,21 @@ pub(super) fn strip_slash_line_comment(line: &str) -> &str {
             let after_ident = bytes.get(k).copied();
             let looks_like_lifetime = k > i + 1
                 && after_ident != Some(b'\'')
-                && (after_ident.is_none()
-                    || after_ident.is_some_and(|c| {
-                        c.is_ascii_whitespace()
-                            || matches!(c, b'>' | b',' | b')' | b'+' | b';' | b'=')
-                    })
-                    || (after_ident == Some(b':') && bytes.get(k + 1) != Some(&b'/')));
+                && (after_ident.is_none_or(|c| {
+                    c.is_ascii_whitespace() || matches!(c, b'>' | b',' | b')' | b'+' | b';' | b'=')
+                }) || (after_ident == Some(b':') && bytes.get(k + 1) != Some(&b'/')));
             if looks_like_lifetime {
                 i += 1;
                 continue;
             }
             let mut j = i + 1;
             let mut found_close = None;
-            while j < bytes.len() {
-                if bytes[j] == b'\\' {
+            while let Some(&cj) = bytes.get(j) {
+                if cj == b'\\' {
                     j += 2;
                     continue;
                 }
-                if bytes[j] == b'\'' {
+                if cj == b'\'' {
                     found_close = Some(j);
                     break;
                 }

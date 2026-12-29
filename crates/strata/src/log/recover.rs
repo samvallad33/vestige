@@ -217,7 +217,9 @@ impl StrataLog {
                         return Ok(OpenScanOutcome::NeedsLockedRecovery);
                     }
                     let bad_seq = first_seq_here + st.frame_count;
+                    let unacked = watermark_known && bad_seq > last_acked_seq;
                     if !is_torn_final_write(bytes.get(offset..).unwrap_or(&[]), &st.last_frame_hash)
+                        && !unacked
                     {
                         return Err(halt_err(
                             last_acked_seq,

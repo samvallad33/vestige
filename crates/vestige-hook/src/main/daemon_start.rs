@@ -168,7 +168,7 @@ pub(super) fn arm_hook_watchdog() {
             rt_lower = v.to_string();
         } else if matches!(arg.as_str(), "--source" | "--runtime") {
             if let Some(v) = argv.get(i + 1) {
-                rt_lower = v.clone();
+                rt_lower.clone_from(v);
                 i += 1;
             }
         } else if let Some(v) = arg.strip_prefix("--event=") {
@@ -176,7 +176,7 @@ pub(super) fn arm_hook_watchdog() {
         } else if arg == "--event"
             && let Some(v) = argv.get(i + 1)
         {
-            event_lower = v.clone();
+            event_lower.clone_from(v);
             i += 1;
         }
         i += 1;

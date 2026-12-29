@@ -72,7 +72,11 @@ fn receipt_matching(dir: &Path, source_blake3: &str) -> Option<records::Migratio
     if !dir.is_dir() {
         return None;
     }
-    let key_path = dir.join(records::RECEIPT_KEY_FILE);
+    let key_path = dir
+        .parent()
+        .map(|p| p.join(records::RECEIPT_KEY_FILE))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| dir.join(records::RECEIPT_KEY_FILE));
     let pinned_receipt_vk = if key_path.exists() {
         let seed: [u8; 32] = std::fs::read(&key_path).ok()?.try_into().ok()?; // SILENT-OK: None fails closed with DestinationNotEmpty
         Some(

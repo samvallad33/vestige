@@ -6,6 +6,9 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -216,12 +219,8 @@ pub fn add_owner_waiver_with_key(
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
+            opts.mode(0o600);
             let write_res = opts.open(&key_path).and_then(|mut f| {
-                use std::io::Write;
                 f.write_all(new_key)?;
                 f.sync_all()
             });

@@ -145,6 +145,8 @@ fn parse_registry_bytes(raw: &str) -> io::Result<StoreRegistryFile> {
     Ok(StoreRegistryFile { version: 1, stores })
 }
 
+static REG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub fn register_store_at(
     store_dir: &Path,
     registry_path: &Path,
@@ -207,7 +209,6 @@ pub fn register_store_at(
 
     let body = serde_json::to_string_pretty(&reg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    static REG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = REG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(
         "{}.{}.{seq}.tmp",

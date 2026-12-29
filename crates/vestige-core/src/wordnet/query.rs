@@ -112,9 +112,19 @@ pub fn synsets_with_gloss(word: &str) -> &'static [u32] {
         .map_or(&[], Vec::as_slice)
 }
 
-pub(super) fn table() -> &'static Tables {
+fn noun_table_slot() -> &'static OnceLock<Tables> {
     static T: OnceLock<Tables> = OnceLock::new();
-    T.get_or_init(|| parse(DATA_NOUN))
+    &T
+}
+
+/// Returns `true` once the noun WordNet 3.1 table has finished initializing.
+#[must_use]
+pub fn is_noun_table_ready() -> bool {
+    noun_table_slot().get().is_some()
+}
+
+pub(super) fn table() -> &'static Tables {
+    noun_table_slot().get_or_init(|| parse(DATA_NOUN))
 }
 
 pub(super) const NOUN_DETACH: &[(&str, &str)] = &[

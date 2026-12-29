@@ -142,7 +142,7 @@ fn check_ascii_smuggle(line: &str) -> Option<String> {
             }
             i = end;
             continue;
-        } else if matches!(code, 0x2066 | 0x2067 | 0x2068) {
+        } else if matches!(code, 0x2066..=0x2068) {
             // Balanced LRI/RLI/FSI..PDI pairs are valid Unicode bidi isolates for i18n text.
             open_isolates += 1;
         } else if code == 0x2069 && open_isolates > 0 {

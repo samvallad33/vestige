@@ -60,7 +60,10 @@ fn push_digest_field(hasher: &mut Sha256, field: &str) {
 
 /// Shared v2 domain-separated 64-char SHA-256 action digest used by both `vestige-hook`
 /// and `vestige-mcp` so granted single-use permits match across crates.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "canonical v2 permit digest binds every action field"
+)]
 pub fn compute_action_digest_v2(
     tool_name: &str,
     cwd: Option<&str>,

@@ -172,7 +172,11 @@ pub(super) fn is_python_file_path(raw: &str) -> bool {
     let trimmed = norm.trim().trim_end_matches(['.', ' ']);
     let candidate = crate::owasp_testlock::strip_windows_ads(trimmed).trim_end_matches(['.', ' ']);
     let leaf = candidate.rsplit('/').next().unwrap_or(candidate);
-    leaf.ends_with(".py") || leaf.ends_with(".pyw") || leaf.ends_with(".pyi")
+    std::path::Path::new(leaf).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("py")
+            || ext.eq_ignore_ascii_case("pyw")
+            || ext.eq_ignore_ascii_case("pyi")
+    })
 }
 
 pub(super) fn is_python_shell_exe(exe: &str) -> bool {

@@ -128,8 +128,8 @@ pub(super) fn query_daemon_tag_nodes_sync(
         }
     });
     let token_owned = token.to_string();
-    let expected_welcome_owned = expected_welcome.clone();
-    let call_owned = call.clone();
+    let expected_welcome_owned = expected_welcome;
+    let call_owned = call;
     let exchange = move |reader: &mut dyn BufRead,
                          writer: &mut dyn Write|
           -> Result<Vec<(String, String)>, String> {

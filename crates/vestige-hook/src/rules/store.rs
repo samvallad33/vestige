@@ -2,8 +2,13 @@
 //! multi-store rule merging, and shell outbound-copy flag extraction (`gh`, `git commit`).
 
 use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -93,8 +98,6 @@ fn load_or_create_offline_key(data_dir: &Path) -> Result<[u8; 32], String> {
     if let Some(parent) = key_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
     let mut h = blake3::Hasher::new();
     h.update(b"vestige-offline-key-v1:");
     for idx in 0_u64..8 {
@@ -111,12 +114,8 @@ fn load_or_create_offline_key(data_dir: &Path) -> Result<[u8; 32], String> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
     let write_res = opts.open(&tmp_path).and_then(|mut f| {
-        use std::io::Write;
         f.write_all(&key)?;
         f.sync_all()
     });

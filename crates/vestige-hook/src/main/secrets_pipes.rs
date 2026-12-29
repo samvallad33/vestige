@@ -251,14 +251,13 @@ fn extract_host_from_arg(raw: &str) -> Option<&str> {
             .filter(|head| head.eq_ignore_ascii_case(p))
             .and_then(|_| trimmed.get(p.len()..))
     });
-    let authority = match after_scheme {
-        Some(rest) => rest.split(['/', '?', '#']).next().unwrap_or(rest),
-        None => {
-            if trimmed.contains('/') || trimmed.contains('=') {
-                return None;
-            }
-            trimmed
+    let authority = if let Some(rest) = after_scheme {
+        rest.split(['/', '?', '#']).next().unwrap_or(rest)
+    } else {
+        if trimmed.contains('/') || trimmed.contains('=') {
+            return None;
         }
+        trimmed
     };
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     if let Some(bracket_rest) = host_port.strip_prefix('[') {

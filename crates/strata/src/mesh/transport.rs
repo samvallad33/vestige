@@ -217,9 +217,7 @@ impl IrohSession {
                 .await
                 .map_err(|_| MeshError::Transport("write timed out".into()))?
                 .map_err(|err| MeshError::Transport(err.to_string()))?;
-            tokio::time::timeout(io_timeout, finish_send(&mut send))
-                .await
-                .map_err(|_| MeshError::Transport("finish_send timed out".into()))??;
+            finish_send(&mut send).await?;
             return Ok(());
         }
     }
@@ -253,9 +251,7 @@ impl IrohSession {
             .await
             .map_err(|_| MeshError::Transport("write timed out".into()))?
             .map_err(|err| MeshError::Transport(err.to_string()))?;
-        tokio::time::timeout(io_timeout, finish_send(&mut send))
-            .await
-            .map_err(|_| MeshError::Transport("finish_send timed out".into()))??;
+        finish_send(&mut send).await?;
         Ok(())
     }
 
@@ -274,8 +270,8 @@ async fn finish_send(send: &mut iroh::endpoint::SendStream) -> Result<(), MeshEr
         .map_err(|err| MeshError::Transport(err.to_string()))?;
     // Match `roundtrip`: once all response bytes are queued and FIN is sent,
     // an immediate peer teardown after reading EOF can surface a connection-close
-    // error from `stopped()` even though delivery succeeded.
-    let _ = send.stopped().await;
+    // error or hang on `stopped()` even though delivery succeeded.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), send.stopped()).await; // SILENT-OK: FIN is already queued; peer teardown can close before stopped() resolves
     Ok(())
 }
 

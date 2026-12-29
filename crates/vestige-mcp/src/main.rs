@@ -421,12 +421,19 @@ async fn serve() {
         info!("Running Vestige MCP server in daemon mode...");
         #[cfg(unix)]
         {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .map_err(|e| anyhow::anyhow!("register SIGTERM handler: {e}"))?;
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm.recv() => {}
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to register SIGTERM handler ({e}); awaiting Ctrl-C only");
+                    if let Err(ctrl_err) = tokio::signal::ctrl_c().await {
+                        warn!("Ctrl-C handler failed: {ctrl_err}");
+                    }
+                }
             }
         }
         #[cfg(not(unix))]

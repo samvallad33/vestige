@@ -365,29 +365,36 @@ pub(super) fn debts(
                     .get(*path)
                     .and_then(|rs| rs.first())
                     .map_or(cwd_root.as_str(), String::as_str);
-                // Reverted cleanly to HEAD or created-then-deleted before commit -> no unsaved edit.
-                if came_from_git(&ledger_snap, root, path) {
-                    return false;
-                }
-                let on_disk = Path::new(root).join(path).exists();
-                if !on_disk && Path::new(root).join(".git").exists() {
-                    let has_head = std::process::Command::new("git")
-                        .args(["-C", root, "rev-parse", "--verify", "HEAD"])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .is_ok_and(|st| st.success());
-                    if has_head {
-                        let in_head = std::process::Command::new("git")
-                            .args(["-C", root, "cat-file", "-e", &format!("HEAD:{path}")])
+                // Only exempt reverted/deleted files that were actually observed on disk
+                // (never drop simulated/synthetic PostToolUse edits lacking a snapshot).
+                let tracked_on_disk = ledger_snap
+                    .effect_snapshots
+                    .values()
+                    .any(|s| s.rel_path == *path);
+                if tracked_on_disk {
+                    if came_from_git(&ledger_snap, root, path) {
+                        return false;
+                    }
+                    let on_disk = Path::new(root).join(path).exists();
+                    if !on_disk && Path::new(root).join(".git").exists() {
+                        let has_head = std::process::Command::new("git")
+                            .args(["-C", root, "rev-parse", "--verify", "HEAD"])
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
                             .status()
                             .is_ok_and(|st| st.success());
-                        if !in_head {
-                            return false;
+                        if has_head {
+                            let in_head = std::process::Command::new("git")
+                                .args(["-C", root, "cat-file", "-e", &format!("HEAD:{path}")])
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status()
+                                .is_ok_and(|st| st.success());
+                            if !in_head {
+                                return false;
+                            }
                         }
                     }
                 }

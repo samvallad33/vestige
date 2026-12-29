@@ -241,7 +241,9 @@ pub(super) fn tokenize_query_with_derivations(prompt: &str) -> HashSet<String> {
         if raw.len() >= 4 {
             let low = raw.to_ascii_lowercase();
             if !is_prefilter_stopword(&low) {
-                for rel in vestige_core::wordnet::derivational_relatives(&low, 4) {
+                for rel in vestige_core::wordnet::derivational_relatives_if_ready(&low, 4)
+                    .unwrap_or_default()
+                {
                     let s = stem(&rel);
                     if s.len() >= 3 && !is_prefilter_stopword(&s) {
                         extras.push(s);

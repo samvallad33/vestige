@@ -191,7 +191,7 @@ pub(super) fn finish(
     }
     table_counts.sort();
 
-    let key_dir = strata_dir;
+    let key_dir = strata_dir.parent().unwrap_or(strata_dir);
     let signing = records::load_or_create_receipt_key(key_dir)?;
     let receipt = MigrationReceipt::seal(
         ReceiptBody {

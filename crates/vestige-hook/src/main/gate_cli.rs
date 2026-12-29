@@ -180,7 +180,7 @@ pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, t
         && let Ok(bytes) = serde_json::to_vec(&items)
     {
         let lock_path = path.with_extension("lock");
-        let mut _lock = None;
+        let mut lock_guard = None;
         for _ in 0..20 {
             match fs::OpenOptions::new()
                 .write(true)
@@ -188,7 +188,7 @@ pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, t
                 .open(&lock_path)
             {
                 Ok(f) => {
-                    _lock = Some(f);
+                    lock_guard = Some(f);
                     break;
                 }
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
@@ -208,7 +208,7 @@ pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, t
                 let _ = fs::remove_file(&tmp);
             }
         }
-        if _lock.is_some() {
+        if lock_guard.is_some() {
             let _ = fs::remove_file(&lock_path);
         }
     }
