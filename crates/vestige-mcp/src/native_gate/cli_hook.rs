@@ -200,11 +200,19 @@ pub(super) fn query_daemon_tag_nodes_sync(
         return exchange(&mut BufReader::new(cloned), &mut writer);
     }
     if let Some(pipe_path) = addr_part.strip_prefix("pipe:") {
-        let mut pipe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe_path)
-            .map_err(|e| format!("open pipe {pipe_path}: {e}"))?;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut pipe = loop {
+            match OpenOptions::new().read(true).write(true).open(pipe_path) {
+                Ok(f) => break f,
+                Err(e)
+                    if matches!(e.raw_os_error(), Some(2 | 231))
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => return Err(format!("open pipe {pipe_path}: {e}")),
+            }
+        };
         let cloned = pipe.try_clone().map_err(|e| format!("clone pipe: {e}"))?;
         return exchange(&mut BufReader::new(cloned), &mut pipe);
     }

@@ -63,11 +63,18 @@ pub async fn execute_with_authority(
     }
     match action {
         "prove" => {
-            return super::super::receipt::execute(
-                storage,
-                strip_hook_injected_walk_defaults(args),
-            )
-            .await;
+            let filtered = strip_hook_injected_walk_defaults(args).map(|mut val| {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "action" | "commit" | "repoPath" | "repo_path" | "out"
+                        )
+                    });
+                }
+                val
+            });
+            return super::super::receipt::execute(storage, filtered).await;
         }
         "fence" => return super::super::causal_frontier::execute_fence(storage, args).await,
         "why_not" => return super::super::causal_frontier::execute_why_not(storage, args).await,

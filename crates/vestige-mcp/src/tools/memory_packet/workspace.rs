@@ -380,6 +380,7 @@ pub(super) fn fast_bridges(
     by_tag: &HashMap<String, Vec<usize>>,
     seed_indexes: &[usize],
     limit: usize,
+    node_allowed: impl Fn(&KnowledgeNode) -> bool,
 ) -> Vec<lexical::TagBridge> {
     if limit == 0 || seed_indexes.is_empty() {
         return Vec::new();
@@ -405,7 +406,10 @@ pub(super) fn fast_bridges(
     for &tag in &start {
         if let Some(list) = by_tag.get(tag) {
             for &idx in list {
-                if !seed_set.contains(&idx) && direct_seen.insert(idx) {
+                if !seed_set.contains(&idx)
+                    && direct_seen.insert(idx)
+                    && nodes.get(idx).is_some_and(&node_allowed)
+                {
                     direct.push((idx, tag));
                     if direct.len() >= 64 {
                         break;
@@ -429,9 +433,9 @@ pub(super) fn fast_bridges(
                     if far == middle
                         || seed_set.contains(&far)
                         || !found_seen.insert(far)
-                        || nodes
-                            .get(far)
-                            .is_some_and(|n| n.tags.iter().any(|t| start.contains(t.as_str())))
+                        || !nodes.get(far).is_some_and(|n| {
+                            node_allowed(n) && !n.tags.iter().any(|t| start.contains(t.as_str()))
+                        })
                     {
                         continue;
                     }

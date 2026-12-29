@@ -17,10 +17,9 @@ impl LiveBridge {
         if bytes.len() != TELEMETRY_FRAME_BYTES {
             return false;
         }
-        let Some(frame) = TelemetryFrame::from_bytes(bytes) else {
+        let Some(frame) = TelemetryFrame::read_unaligned(bytes) else {
             return false;
         };
-        let frame = *frame;
         self.frame_ring[self.ring_head] = frame;
         self.ring_head = (self.ring_head + 1) % RING_FRAMES;
         if self.ring_count < RING_FRAMES {

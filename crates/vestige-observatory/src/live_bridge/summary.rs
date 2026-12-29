@@ -29,7 +29,7 @@ pub struct DecodedFrameSummary {
 /// Decode a 256-byte wire `TelemetryFrame` into a structured inspection summary without lossy UTF-8 binary corruption.
 #[must_use]
 pub fn decode_frame_summary(bytes: &[u8]) -> Option<DecodedFrameSummary> {
-    let frame = TelemetryFrame::from_bytes(bytes)?;
+    let frame = TelemetryFrame::read_unaligned(bytes)?;
     let kind = frame.kind();
     let seq = frame.header.seq;
     let timestamp_us = frame.header.timestamp_us;

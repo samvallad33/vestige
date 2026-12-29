@@ -74,6 +74,8 @@ mod stop_rules;
 mod tamper_lessons;
 #[path = "main/test_integrity.rs"]
 mod test_integrity;
+#[path = "main/testlock_strict.rs"]
+mod testlock_strict;
 #[path = "main/tokenize.rs"]
 mod tokenize;
 #[path = "main/tool_paths.rs"]
@@ -114,7 +116,7 @@ use infra_supply::{
 };
 use owasp_testlock::{
     added_lines, check_trifecta_exfil_shell, is_conflict_close_line, is_conflict_open_line,
-    is_test_file_path, markdown_image_query_interpolates_secret, read_repo_test_lock_enabled,
+    is_test_file_path, markdown_image_query_interpolates_secret, read_repo_test_lock_level,
     rule_owasp_asi, strip_slash_line_comment, text_touches_inline_rust_tests,
 };
 use parse_req::{
@@ -168,6 +170,10 @@ use stop_rules::{
 };
 use tamper_lessons::{check_offline_lessons, check_vestige_cli_tamper};
 use test_integrity::check_write_ironclad;
+use testlock_strict::{
+    git_rewrites_paths, is_test_dir_target, parse_policy_toml_test_lock_level, strict_shell_target,
+    strict_write_violation,
+};
 use tokenize::{
     base_exe_name, has_drive_prefix, is_dangerous_git_config_kv, is_env_assignment_tok,
     is_powershell_tool, is_protected_git_branch, parse_shell_commands,
@@ -287,7 +293,8 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
         }
     }
 
-    let repo_test_lock = read_repo_test_lock_enabled(req.cwd.as_deref(), &candidate_paths);
+    let test_lock_level = read_repo_test_lock_level(req.cwd.as_deref(), &candidate_paths);
+    let repo_test_lock = test_lock_level > 0;
     if is_read {
         for fp in &candidate_paths {
             let resolved_fp = lexical_normalize_path(fp, req.cwd.as_deref());
@@ -364,6 +371,24 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                         "Test lock enabled in `.vestige/policy.toml`: agent edit touching `#[cfg(test)]`/`#[test]` block in `{fp}` is blocked without an owner permit."
                     ),
                 );
+            }
+        }
+        if test_lock_level >= 2 {
+            for fp in &candidate_paths {
+                if let Some(why) = strict_write_violation(
+                    fp,
+                    req.cwd.as_deref(),
+                    req.old_text.as_deref(),
+                    req.new_text.as_deref(),
+                ) {
+                    return deny_verdict(
+                        started,
+                        "OP-TEST-LOCK",
+                        format!(
+                            "Test lock level 2: `{fp}` is blocked without an owner permit because {why}."
+                        ),
+                    );
+                }
             }
         }
         let secret_scan_text = req
@@ -491,7 +516,11 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
         // Unwrap variable-renamed & ANSI-C escaped e-graph segments (`export X=git; $X ...`, `$'\x2e\x65\x6e\x76'`)
         // directly from token lists so quoted regex/argument tokens containing `|` or `;` are NEVER re-split!
         for canon_toks in vestige_hook::egraph_fence::split_for_exec_token_lists(&effective_shell) {
-            if canon_toks.iter().any(|t| t == "__depth_limit_exceeded__") {
+            // `contains`: the marker can be glued to other text, as in `/bin/${...}`.
+            if canon_toks
+                .iter()
+                .any(|t| t.contains("__depth_limit_exceeded__"))
+            {
                 return deny_verdict(
                     started,
                     "OP-002",
@@ -807,7 +836,23 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
             };
             let active_cwd = seg_cwd_override.as_deref().or(effective_cwd.as_deref());
 
-            let seg_has_mutator = has_unquoted_file_redirect_target(&seg.raw)
+            let git_rewrites = seg.exe == "git" && git_rewrites_paths(&seg.args, active_cwd);
+            let seg_removes = git_rewrites
+                || matches!(
+                    seg.exe.as_str(),
+                    "rm" | "del"
+                        | "erase"
+                        | "remove-item"
+                        | "ri"
+                        | "rmdir"
+                        | "rd"
+                        | "mv"
+                        | "move"
+                        | "move-item"
+                        | "mi"
+                );
+            let seg_has_mutator = git_rewrites
+                || has_unquoted_file_redirect_target(&seg.raw)
                 || (seg.exe == "sed"
                     && seg
                         .args
@@ -950,7 +995,12 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                         })
                         .any(|sub| {
                             let cleaned = sub.trim_matches(['>', '<']);
-                            !cleaned.is_empty() && is_test_file_path(cleaned)
+                            !cleaned.is_empty()
+                                && (is_test_file_path(cleaned)
+                                    || (seg_removes && is_test_dir_target(cleaned))
+                                    || (git_rewrites && matches!(cleaned, "." | ":/"))
+                                    || (test_lock_level >= 2
+                                        && strict_shell_target(cleaned, active_cwd)))
                         })
                     })
                 };

@@ -174,6 +174,7 @@ impl StrataStore {
     /// Verify, seal, and atomically back up the store into `dest`.
     pub fn backup_to(&self, dest: impl AsRef<Path>) -> Result<(), StoreError> {
         let dest = dest.as_ref();
+        let _guard = self.log.acquire_exclusive()?;
         self.log.verify_log()?;
         self.log.seal()?;
         let dest_is_new = match std::fs::metadata(dest) {

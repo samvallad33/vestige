@@ -49,6 +49,20 @@ fn parse_noncanonical_ipv4(host: &str) -> Option<Ipv4Addr> {
     }
 }
 
+/// IPv4 addresses that a translator or tunnel would reach through this IPv6 address:
+/// NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`) and `::a.b.c.d`.
+fn embedded_ipv4(v6: std::net::Ipv6Addr) -> [Option<Ipv4Addr>; 2] {
+    let o = v6.octets();
+    let tail = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    match v6.segments() {
+        [0x0064, 0xff9b, 0, 0, 0, 0, _, _] | [0, 0, 0, 0, 0, 0, _, _] => [Some(tail), None],
+        // RFC 6052 /48 embedding skips the reserved octet 8.
+        [0x0064, 0xff9b, 1, ..] => [Some(tail), Some(Ipv4Addr::new(o[6], o[7], o[9], o[10]))],
+        [0x2002, ..] => [Some(Ipv4Addr::new(o[2], o[3], o[4], o[5])), None],
+        _ => [None, None],
+    }
+}
+
 pub(super) fn is_blocked_endpoint(addr: &str, port: u16) -> bool {
     let trimmed = addr.trim().trim_end_matches('.').to_ascii_lowercase();
     // Allow AF_UNIX domain sockets (`port == 0` with empty or filesystem socket path).
@@ -69,7 +83,8 @@ pub(super) fn is_blocked_endpoint(addr: &str, port: u16) -> bool {
     {
         return true;
     }
-    if let Ok(ip) = IpAddr::from_str(unbracketed) {
+    let ip_candidate = unbracketed.split('%').next().unwrap_or(unbracketed);
+    if let Ok(ip) = IpAddr::from_str(ip_candidate) {
         return match ip {
             IpAddr::V4(v4) => is_imds_ipv4(v4),
             IpAddr::V6(v6) => {
@@ -80,6 +95,7 @@ pub(super) fn is_blocked_endpoint(addr: &str, port: u16) -> bool {
                 let segs = v6.segments();
                 segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
                     || segs == [0xfe80, 0, 0, 0, 0, 0, 0xa9fe, 0xa9fe]
+                    || embedded_ipv4(v6).into_iter().flatten().any(is_imds_ipv4)
             }
         };
     }

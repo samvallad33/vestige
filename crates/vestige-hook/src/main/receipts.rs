@@ -315,7 +315,10 @@ pub(super) fn append_receipt(
     let lock_guard = acquire_receipt_lock(&lock_path)?;
     let today_last = read_last_receipt_digest(path);
     let today_empty = fs::metadata(path).map_or(true, |m| m.len() == 0);
-    let prev = if today_last != GENESIS_PREV || !today_empty {
+    if today_last == GENESIS_PREV && !today_empty {
+        return None;
+    }
+    let prev = if today_last != GENESIS_PREV {
         today_last
     } else {
         path.parent()

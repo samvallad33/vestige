@@ -135,7 +135,8 @@ pub fn execute_native_cubecl_bus_relaxation(
     if bytes.len() != std::mem::size_of_val(slice) {
         return false;
     }
-    let out_floats: &[f32] = bytemuck::cast_slice(&bytes);
+    // Copies, so an unaligned readback buffer still decodes. The length was checked above.
+    let out_floats: Vec<f32> = bytemuck::pod_collect_to_vec(&bytes);
     let mut non_finite = 0usize;
     for (i, node) in nodes[..n].iter_mut().enumerate() {
         let b = i * 4;

@@ -25,4 +25,4 @@ pub use protocol::{
 pub use scheduler::{
     Demand, IndexHint, MissingRange, ScheduleDecision, index_lies, schedule, segment_contains,
 };
-pub use transport::{IrohSession, MemoryPipe, MeshTransport, RelaySetting, peer_addr};
+pub use transport::{IrohSession, MemoryPipe, MeshTransport, RelaySetting, peer_addr, peer_id};

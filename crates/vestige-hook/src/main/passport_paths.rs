@@ -45,8 +45,11 @@ pub(super) fn load_persisted_passport_for_agent(
     }
     match passports.get(agent_id) {
         Some(entry) => {
-            let p = serde_json::from_value(entry.clone())
+            let p: vestige_hook::passport::SubagentPassport = serde_json::from_value(entry.clone())
                 .map_err(|err| format!("corrupt passport `{agent_id}`: {err}"))?;
+            if !parent_session.is_empty() && p.parent_session_id != parent_session {
+                return Ok(None);
+            }
             Ok(Some(p))
         }
         None => Ok(None),

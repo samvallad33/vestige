@@ -1,6 +1,7 @@
 use super::{
     HashMap, ParsedSeg, Path, PathBuf, contains_high_confidence_secret,
     extract_embedded_shell_fragments, fs, lexical_normalize_path,
+    parse_policy_toml_test_lock_level,
 };
 
 pub(super) fn seg_has_unquoted_command_sub(raw_seg: &str) -> bool {
@@ -117,22 +118,7 @@ pub(super) fn is_conflict_close_line(line: &str) -> bool {
     line.starts_with(">>>>>>> ") || line.trim_end() == ">>>>>>>"
 }
 
-pub(super) fn parse_policy_toml_test_lock(raw: &str) -> bool {
-    for line in raw.lines() {
-        let no_comment = line.split('#').next().unwrap_or(line).trim();
-        if no_comment.is_empty() || no_comment.starts_with('[') {
-            continue;
-        }
-        if let Some((k, v)) = no_comment.split_once('=')
-            && k.trim() == "test_lock"
-        {
-            return v.trim() == "true";
-        }
-    }
-    false
-}
-
-pub(super) fn find_repo_test_lock_from_dir(start: &Path) -> Option<bool> {
+pub(super) fn find_repo_test_lock_from_dir(start: &Path) -> Option<u8> {
     let mut cur = Some(start);
     for _ in 0..16 {
         let Some(dir) = cur else {
@@ -145,19 +131,19 @@ pub(super) fn find_repo_test_lock_from_dir(start: &Path) -> Option<bool> {
                     "vestige-hook: unreadable {}; failing test_lock closed",
                     policy_path.display()
                 );
-                return Some(true);
+                return Some(2);
             };
-            return Some(parse_policy_toml_test_lock(&raw));
+            return Some(parse_policy_toml_test_lock_level(&raw));
         }
         if dir.join(".git").exists() {
-            return Some(false);
+            return Some(0);
         }
         cur = dir.parent();
     }
     None
 }
 
-pub(super) fn read_repo_test_lock_enabled(cwd: Option<&str>, paths: &[&str]) -> bool {
+pub(super) fn read_repo_test_lock_level(cwd: Option<&str>, paths: &[&str]) -> u8 {
     if let Some(c) = cwd.map(str::trim).filter(|s| !s.is_empty())
         && let Some(found) = find_repo_test_lock_from_dir(Path::new(c))
     {
@@ -178,7 +164,7 @@ pub(super) fn read_repo_test_lock_enabled(cwd: Option<&str>, paths: &[&str]) -> 
             return found;
         }
     }
-    false
+    0
 }
 
 pub(super) fn is_test_file_path(raw: &str) -> bool {

@@ -265,9 +265,9 @@ fn spawn_telemetry_udp_listener(state: AppState) {
                     match res {
                         Ok((n, _)) => {
                             if let Some(slice) = buf.get(..n)
-                                && let Some(frame) = vestige_telemetry::TelemetryFrame::from_bytes(slice)
+                                && let Some(frame) = vestige_telemetry::TelemetryFrame::read_unaligned(slice)
                             {
-                                state.emit_telemetry(*frame);
+                                state.emit_telemetry(frame);
                             }
                         }
                         Err(_) => break,
@@ -298,9 +298,9 @@ pub async fn bind_test_udp_listener(state: AppState) -> SocketAddr {
                     match res {
                         Ok((n, _)) => {
                             if let Some(slice) = buf.get(..n)
-                                && let Some(frame) = vestige_telemetry::TelemetryFrame::from_bytes(slice)
+                                && let Some(frame) = vestige_telemetry::TelemetryFrame::read_unaligned(slice)
                             {
-                                state.emit_telemetry(*frame);
+                                state.emit_telemetry(frame);
                             }
                         }
                         Err(_) => break,

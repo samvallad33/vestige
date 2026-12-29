@@ -3,6 +3,12 @@ use std::collections::{HashMap, HashSet};
 use super::SlotId;
 use super::quoting::{is_positional_ident, is_valid_ident};
 
+/// Each `${a:-...}` level costs two steps, so this allows seven nested defaults.
+const MAX_EXPANSION_DEPTH: usize = 16;
+const MAX_EXPANSION_GROWTH_BYTES: usize = 64 * 1024;
+/// The gate denies any command whose expanded tokens contain this.
+const EXPANSION_LIMIT_MARKER: &str = "__depth_limit_exceeded__";
+
 fn parse_brace_expansion(inner: &str) -> Option<(&str, Option<(&str, &str)>)> {
     for op in [":-", ":=", "-", "="] {
         if let Some(pos) = inner.find(op) {
@@ -26,10 +32,21 @@ fn resolve_var_ref(
     bound_slots: &mut HashMap<String, SlotId>,
     local_vars: &HashSet<String>,
     next_slot: &mut usize,
+    depth: usize,
 ) -> String {
+    if depth >= MAX_EXPANSION_DEPTH {
+        return EXPANSION_LIMIT_MARKER.to_string();
+    }
     if let Some((op, raw_def)) = default_spec {
         let def_clean = raw_def.trim_matches(['"', '\'']);
-        let def_resolved = substitute_vars(def_clean, bindings, bound_slots, local_vars, next_slot);
+        let def_resolved = substitute_vars_depth(
+            def_clean,
+            bindings,
+            bound_slots,
+            local_vars,
+            next_slot,
+            depth + 1,
+        );
         match bindings.get(name).cloned() {
             Some(val) if !val.is_empty() || matches!(op, "-" | "=") => return val,
             _ if bound_slots.contains_key(name) || local_vars.contains(name) => {
@@ -70,28 +87,43 @@ pub(super) fn substitute_vars(
     local_vars: &HashSet<String>,
     next_slot: &mut usize,
 ) -> String {
+    substitute_vars_depth(tok, bindings, bound_slots, local_vars, next_slot, 0)
+}
+
+fn substitute_vars_depth(
+    tok: &str,
+    bindings: &mut HashMap<String, String>,
+    bound_slots: &mut HashMap<String, SlotId>,
+    local_vars: &HashSet<String>,
+    next_slot: &mut usize,
+    depth: usize,
+) -> String {
+    if depth >= MAX_EXPANSION_DEPTH {
+        return EXPANSION_LIMIT_MARKER.to_string();
+    }
     let mut out = String::new();
     let chars: Vec<char> = tok.chars().collect();
     let mut i = 0_usize;
     while let Some(&ch) = chars.get(i) {
         if ch == '$' {
             if chars.get(i + 1) == Some(&'{') {
-                let mut depth = 1_usize;
+                // Named apart from the recursion `depth`: shadowing it disables the limit.
+                let mut open_braces = 1_usize;
                 let mut j = i + 2;
                 let mut inner = String::new();
                 while let Some(&c) = chars.get(j) {
                     if c == '{' {
-                        depth += 1;
+                        open_braces += 1;
                     } else if c == '}' {
-                        depth -= 1;
-                        if depth == 0 {
+                        open_braces -= 1;
+                        if open_braces == 0 {
                             break;
                         }
                     }
                     inner.push(c);
                     j += 1;
                 }
-                if depth == 0
+                if open_braces == 0
                     && let Some((name, def_spec)) = parse_brace_expansion(&inner)
                 {
                     let rep = resolve_var_ref(
@@ -101,6 +133,7 @@ pub(super) fn substitute_vars(
                         bound_slots,
                         local_vars,
                         next_slot,
+                        depth + 1,
                     );
                     out.push_str(&rep);
                     i = j + 1;
@@ -125,8 +158,15 @@ pub(super) fn substitute_vars(
                     }
                 }
                 if is_valid_ident(&name) || is_positional_ident(&name) {
-                    let rep =
-                        resolve_var_ref(&name, None, bindings, bound_slots, local_vars, next_slot);
+                    let rep = resolve_var_ref(
+                        &name,
+                        None,
+                        bindings,
+                        bound_slots,
+                        local_vars,
+                        next_slot,
+                        depth + 1,
+                    );
                     out.push_str(&rep);
                     i = j;
                     continue;
@@ -135,6 +175,11 @@ pub(super) fn substitute_vars(
         }
         out.push(ch);
         i += 1;
+    }
+    // Chains like `b=$a$a; c=$b$b` double per step. Bound the growth, not the literal size:
+    // a hook that runs out of time does not block anything.
+    if out.len() > tok.len().saturating_add(MAX_EXPANSION_GROWTH_BYTES) {
+        return EXPANSION_LIMIT_MARKER.to_string();
     }
     out
 }

@@ -177,6 +177,46 @@ impl IrohSession {
         Ok(response)
     }
 
+    /// Accept one bidi stream from an allowlisted peer, hand bytes to `respond`, and write the answer.
+    pub async fn accept_one_from<F>(
+        &self,
+        allowed: &std::collections::BTreeSet<iroh::EndpointId>,
+        respond: F,
+    ) -> Result<(), MeshError>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+    {
+        loop {
+            let incoming = self
+                .endpoint
+                .accept()
+                .await
+                .ok_or_else(|| MeshError::Transport("endpoint closed".into()))?;
+            // A stranger's failed handshake must not stop the listener.
+            let Ok(connection) = incoming.await else {
+                continue; // SILENT-OK: nothing was authenticated, so there is no peer to report to
+            };
+            if !allowed.contains(&connection.remote_id()) {
+                connection.close(1u32.into(), b"unauthorized peer");
+                continue;
+            }
+            let (mut send, mut recv) = connection
+                .accept_bi()
+                .await
+                .map_err(|err| MeshError::Transport(err.to_string()))?;
+            let request = recv
+                .read_to_end(32 * 1024 * 1024)
+                .await
+                .map_err(|err| MeshError::Transport(err.to_string()))?;
+            let response = respond(&request).map_err(MeshError::Transport)?;
+            send.write_all(&response)
+                .await
+                .map_err(|err| MeshError::Transport(err.to_string()))?;
+            finish_send(&mut send).await?;
+            return Ok(());
+        }
+    }
+
     /// Accept one bidi stream, hand the bytes to `respond`, and write the answer.
     pub async fn accept_one<F>(&self, respond: F) -> Result<(), MeshError>
     where
@@ -227,6 +267,13 @@ async fn finish_send(send: &mut iroh::endpoint::SendStream) -> Result<(), MeshEr
 }
 
 const ALPN: &[u8] = b"vestige-mesh/1";
+
+/// Identity of a paired peer, for allowlisting. A peer that dials in needs no stored address.
+pub fn peer_id(endpoint_id: &str) -> Result<iroh::EndpointId, MeshError> {
+    endpoint_id
+        .parse()
+        .map_err(|_| MeshError::Transport("endpoint id is not an iroh key".into()))
+}
 
 /// Direct address for a paired peer. No relay URL is added.
 pub fn peer_addr(endpoint_id: &str, addresses: &[String]) -> Result<iroh::EndpointAddr, MeshError> {

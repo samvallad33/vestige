@@ -177,7 +177,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             .enumerate()
             .filter_map(|(rank, item)| {
                 let node = nodes.get(*pos_by_id.get(item.id.as_str())?)?;
-                is_valid_now(node).then(|| RerankCandidate {
+                node_visible(node).then(|| RerankCandidate {
                     id: item.id.clone(),
                     text: node.content.clone(),
                     session_id: None,
@@ -501,15 +501,21 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         .iter()
         .filter_map(|node| pos_by_id.get(&node.id).copied())
         .collect();
-    let bridges: Vec<Value> =
-        fast_bridges(nodes, snapshot.nodes_by_entity.as_ref(), &seed_indexes, 4)
-            .iter()
-            .filter_map(|b| {
-                nodes.get(b.index).filter(|n| node_visible(n)).map(
-                    |n| json!({ "id": n.id, "content": n.content, "tags": n.tags, "path": b.path }),
-                )
-            })
-            .collect();
+    let bridges: Vec<Value> = fast_bridges(
+        nodes,
+        snapshot.nodes_by_entity.as_ref(),
+        &seed_indexes,
+        4,
+        node_visible,
+    )
+    .iter()
+    .filter_map(|b| {
+        nodes
+            .get(b.index)
+            .filter(|n| node_visible(n))
+            .map(|n| json!({ "id": n.id, "content": n.content, "tags": n.tags, "path": b.path }))
+    })
+    .collect();
     let mut top_receipt_idx: Vec<usize> = Vec::with_capacity(selected.len().saturating_mul(2));
     for node in &selected {
         if let Some(list) = snapshot.receipts_by_memory.get(&node.id) {

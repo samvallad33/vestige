@@ -121,7 +121,9 @@ pub fn schema() -> Value {
             .and_then(Value::as_object_mut)
     {
         for (name, value) in properties {
-            if !matches!(name.as_str(), "content" | "node_type") {
+            if !matches!(name.as_str(), "content" | "node_type" | "allowSecrets")
+                && !target_props.contains_key(name)
+            {
                 target_props.insert(name.clone(), value.clone());
             }
         }
