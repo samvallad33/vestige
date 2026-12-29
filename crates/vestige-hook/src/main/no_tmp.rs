@@ -440,8 +440,26 @@ fn in_own_temp_workspace(resolved: &str, cwd: Option<&str>) -> bool {
         return false;
     };
     // Resolved the same way as the target, so both use one spelling of the path.
-    let root = lexical_normalize_path(cwd, Some(cwd)).to_ascii_lowercase();
-    let target = resolved.to_ascii_lowercase();
+    let norm_darwin_tmp = |p: &str| {
+        let low = p.to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("/private/var/folders/") {
+            format!("/var/folders/{rest}")
+        } else {
+            low
+        }
+    };
+    let root = norm_darwin_tmp(&lexical_normalize_path(cwd, Some(cwd)));
+    let target = norm_darwin_tmp(resolved);
+    if (root.starts_with("/var/folders/") || target.starts_with("/var/folders/"))
+        && let Some(t_idx) = root.find("/t/")
+    {
+        let start = t_idx + "/t/".len();
+        if let Some(rest) = root.get(start..).filter(|r| !r.is_empty())
+            && let Some(own) = root.get(..start + rest.find('/').unwrap_or(rest.len()))
+        {
+            return has_dir_prefix(&target, own);
+        }
+    }
     [
         "/appdata/local/temp/",
         "/var/tmp/",
