@@ -106,7 +106,21 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         }
     }
 
-    let low = draft_answer.to_ascii_lowercase();
+    let prose_only = vestige_hook::rules::automaton::extract_prose_segments(draft_answer, false);
+    // Spans are paired per line. A line with a stray backtick is read whole, so one backtick
+    // cannot hide a claim from this check.
+    let no_inline_code = prose_only
+        .lines()
+        .map(|line| {
+            if line.matches('`').count() % 2 == 0 {
+                line.split('`').step_by(2).collect::<String>()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let low = no_inline_code.to_ascii_lowercase();
     let has_affirmative_pass_claim = |text: &str, phrase: &str| -> bool {
         for (pos, _) in text.match_indices(phrase) {
             let window_start = text.floor_char_boundary(pos.saturating_sub(36));
@@ -143,7 +157,7 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         && let Err(code) = verify_completion_claim("tests completed and fixed", None)
     {
         reasons.push(format!(
-            "Output Operator blocked ({code}): claimed passing tests after editing [{}] with zero passing witness gates this turn.",
+            "Output Operator blocked ([OP-STALE-GREEN] / {code}): claimed passing tests after editing [{}] with zero post-edit passing witness gates this turn.",
             edited_files.join(", ")
         ));
     }

@@ -103,7 +103,7 @@ blake3.workspace = true
 # MCP Server Dependencies
 # ============================================================================
 # Async runtime (surgical features — never pull tokio/full bloat)
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true }
 
 # High-speed allocator, hasher, and double-array AC scanner (Nov 2026 frontier)
 mimalloc.workspace = true

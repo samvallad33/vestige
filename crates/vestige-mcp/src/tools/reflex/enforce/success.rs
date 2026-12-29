@@ -338,6 +338,10 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                     s.ledger.turn_started_ms = Utc::now().timestamp_millis();
                 }
                 push_unique(&mut s.ledger.edited, &norm);
+                if !is_doc_only_edit_path(&norm) {
+                    s.ledger.gates.clear();
+                    s.ledger.last_executed_tests = 0;
+                }
                 s.ledger
                     .note_edit_root(&norm, edit_repo_root(&raw_t, &eff_cwd));
                 s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
@@ -367,6 +371,10 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                 s.ledger.turn_started_ms = Utc::now().timestamp_millis();
             }
             push_unique(&mut s.ledger.edited, &norm);
+            if !is_doc_only_edit_path(&norm) {
+                s.ledger.gates.clear();
+                s.ledger.last_executed_tests = 0;
+            }
             s.ledger.note_edit_root(&norm, edit_repo_root(d, &eff_cwd));
             s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
         }
@@ -394,6 +402,10 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                 continue;
             }
             push_unique(&mut s.ledger.edited, &collateral);
+            if !is_doc_only_edit_path(&collateral) {
+                s.ledger.gates.clear();
+                s.ledger.last_executed_tests = 0;
+            }
             for raw in &observed {
                 if normalize_repo_path(raw, &inp.cwd) == collateral {
                     s.ledger
@@ -460,4 +472,18 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
             }
         }
     }
+}
+
+fn is_doc_only_edit_path(path: &str) -> bool {
+    let low = path.replace('\\', "/").to_ascii_lowercase();
+    let leaf = low.rsplit('/').next().unwrap_or(low.as_str());
+    // By file name only: a `docs/` folder or a `license_` prefix can hold real code.
+    if matches!(leaf, "requirements.txt" | "cmakelists.txt") {
+        return false;
+    }
+    [".md", ".txt", ".rst", ".adoc"]
+        .iter()
+        .any(|ext| leaf.ends_with(ext))
+        || matches!(leaf, "changelog" | "license" | "readme")
+        || leaf.starts_with("license-")
 }

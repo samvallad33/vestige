@@ -58,14 +58,29 @@ pub(super) fn check_trifecta_exfil_shell(segs: &[ParsedSeg]) -> Option<String> {
 
 pub(super) fn rule_owasp_asi(rule: &str) -> &'static str {
     match rule {
-        "OP-001" | "MEM-RULE" | "OP-OFFLINE-CORRUPT" | "OP-REJECTED-ALT" => "ASI01",
-        "OP-002" => "ASI02",
-        "OP-003" | "OP-011" | "OP-TRIFECTA-EGRESS" | "OP-PASSPORT" => "ASI03",
-        "OP-004" | "OP-SUPPLY-CHAIN" | "OP-MERGE-CONFLICT" => "ASI04",
-        "OP-006" => "ASI06",
-        "OP-007" => "ASI07",
-        "OP-008" => "ASI08",
-        "OP-009" => "ASI09",
+        "OP-001"
+        | "MEM-RULE"
+        | "OP-OFFLINE-CORRUPT"
+        | "OP-REJECTED-ALT"
+        | "OP-NO-TMP"
+        | "OP-NO-TMP-WRITE"
+        | "OP-NO-TMP-STAGE"
+        | "OP-WORKSPACE-BOUNDARY"
+        | "OP-NO-TMP-HIJACK" => "ASI01",
+        "OP-002" | "OP-ASSERT-DRIFT" | "OP-SILENT-SWALLOW" | "OP-CONFIG-SOFTEN"
+        | "OP-PROD-STUB" | "OP-MOCK-SUT" | "OP-STALE-GREEN" => "ASI02",
+        "OP-003" | "OP-011" | "OP-TRIFECTA-EGRESS" | "OP-TRIFECTA-TAINT" | "OP-PASSPORT"
+        | "OP-ASCII-SMUGGLE" => "ASI03",
+        "OP-004" | "OP-SUPPLY-CHAIN" | "OP-MERGE-CONFLICT" | "OP-ACTION-PIN"
+        | "OP-LIFECYCLE-HOOK" | "OP-SLOPSQUAT-GUARD" | "OP-DIFF-BLAST" | "OP-DIFF-CHURN"
+        | "OP-GIT-ORPHAN" => "ASI04",
+        "OP-006" | "OP-DB-UNBOUNDED" | "OP-PROD-CONTEXT" | "OP-STORAGE-NUKE"
+        | "OP-ORM-FORCE-RESET" => "ASI06",
+        "OP-007" | "OP-PERSIST-RC" | "OP-PERSIST-SCHED" | "OP-HARNESS-TAMPER"
+        | "OP-DAEMON-ESCAPE" | "OP-PATH-HIJACK" => "ASI07",
+        "OP-008" | "OP-BLOAT-003" | "OP-BLOAT-005" | "OP-SPEND-LOOP" | "OP-HANG-CMD" => "ASI08",
+        "OP-009" | "OP-DRYRUN-RECEIPT" | "OP-SEC-TLS" | "OP-SEC-PERM" | "OP-SEC-AUTH"
+        | "OP-SEC-SUPPRESS" | "OP-SEC-SINK" | "OP-SEC-UNSAFE" => "ASI09",
         "OP-010" => "ASI10",
         _ => "ASI05",
     }
@@ -120,6 +135,8 @@ pub(super) fn is_conflict_close_line(line: &str) -> bool {
 
 pub(super) fn find_repo_test_lock_from_dir(start: &Path) -> Option<u8> {
     let mut cur = Some(start);
+    // The strictest policy up to the repository root wins, so a nested file cannot unlock it.
+    let mut strictest: Option<u8> = None;
     for _ in 0..16 {
         let Some(dir) = cur else {
             break;
@@ -133,22 +150,25 @@ pub(super) fn find_repo_test_lock_from_dir(start: &Path) -> Option<u8> {
                 );
                 return Some(2);
             };
-            return Some(parse_policy_toml_test_lock_level(&raw));
+            let level = parse_policy_toml_test_lock_level(&raw);
+            strictest = Some(strictest.map_or(level, |best| best.max(level)));
         }
         if dir.join(".git").exists() {
-            return Some(0);
+            return Some(strictest.unwrap_or(0));
         }
         cur = dir.parent();
     }
-    None
+    strictest
 }
 
 pub(super) fn read_repo_test_lock_level(cwd: Option<&str>, paths: &[&str]) -> u8 {
-    if let Some(c) = cwd.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(found) = find_repo_test_lock_from_dir(Path::new(c))
-    {
-        return found;
-    }
+    // The session's repository and every edited file's repository all count, so working from
+    // an unlocked folder does not unlock a file in a locked one.
+    let mut level = cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|c| find_repo_test_lock_from_dir(Path::new(c)))
+        .unwrap_or(0);
     for raw_p in paths {
         let p = Path::new(raw_p.trim());
         let candidate = if p.is_absolute() {
@@ -161,10 +181,10 @@ pub(super) fn read_repo_test_lock_level(cwd: Option<&str>, paths: &[&str]) -> u8
         if let Some(dir) = candidate.filter(|d| !d.as_os_str().is_empty())
             && let Some(found) = find_repo_test_lock_from_dir(&dir)
         {
-            return found;
+            level = level.max(found);
         }
     }
-    0
+    level
 }
 
 pub(super) fn is_test_file_path(raw: &str) -> bool {
@@ -216,8 +236,38 @@ pub(super) fn strip_slash_line_comment(line: &str) -> &str {
     }
 }
 
+pub(super) fn strip_comments_for_test_scan(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut in_block = false;
+    while i < bytes.len() {
+        if in_block {
+            if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                in_block = false;
+                i += 2;
+            } else {
+                if bytes.get(i) == Some(&b'\n') {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+        } else if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+            in_block = true;
+            i += 2;
+        } else if let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 pub(super) fn text_touches_inline_rust_tests(text: &str) -> bool {
-    for raw in text.lines() {
+    let no_blocks = strip_comments_for_test_scan(text);
+    for raw in no_blocks.lines() {
         let code = strip_slash_line_comment(raw).trim();
         if code.is_empty() {
             continue;

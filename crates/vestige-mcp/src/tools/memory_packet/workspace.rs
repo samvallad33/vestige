@@ -407,8 +407,8 @@ pub(super) fn fast_bridges(
         if let Some(list) = by_tag.get(tag) {
             for &idx in list {
                 if !seed_set.contains(&idx)
-                    && direct_seen.insert(idx)
                     && nodes.get(idx).is_some_and(&node_allowed)
+                    && direct_seen.insert(idx)
                 {
                     direct.push((idx, tag));
                     if direct.len() >= 64 {
@@ -421,7 +421,7 @@ pub(super) fn fast_bridges(
     let mut found: Vec<lexical::TagBridge> = Vec::new();
     let mut found_seen: HashSet<usize> = HashSet::new();
     for (middle, shared) in direct {
-        let Some(mid_node) = nodes.get(middle) else {
+        let Some(mid_node) = nodes.get(middle).filter(|n| node_allowed(n)) else {
             continue;
         };
         for onward in &mid_node.tags {
@@ -430,12 +430,14 @@ pub(super) fn fast_bridges(
             }
             if let Some(fars) = by_tag.get(onward.as_str()) {
                 for &far in fars {
-                    if far == middle
-                        || seed_set.contains(&far)
+                    if far == middle || seed_set.contains(&far) {
+                        continue;
+                    }
+                    let Some(far_node) = nodes.get(far).filter(|n| node_allowed(n)) else {
+                        continue;
+                    };
+                    if far_node.tags.iter().any(|t| start.contains(t.as_str()))
                         || !found_seen.insert(far)
-                        || !nodes.get(far).is_some_and(|n| {
-                            node_allowed(n) && !n.tags.iter().any(|t| start.contains(t.as_str()))
-                        })
                     {
                         continue;
                     }

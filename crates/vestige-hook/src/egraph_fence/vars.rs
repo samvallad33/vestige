@@ -243,3 +243,29 @@ pub(super) fn record_assignment(
         bindings.insert(lhs.to_string(), resolved);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_brace_expansion_hits_depth_limit() {
+        let mut expr = "leaf".to_string();
+        for i in 0..20 {
+            let name = if i % 2 == 0 { "A" } else { "B" };
+            expr = format!("${{{name}:-{expr}}}");
+        }
+        let mut bindings = HashMap::new();
+        let mut bound_slots = HashMap::new();
+        let local_vars = HashSet::new();
+        let mut next_slot = 0;
+        let out = substitute_vars(
+            &expr,
+            &mut bindings,
+            &mut bound_slots,
+            &local_vars,
+            &mut next_slot,
+        );
+        assert_eq!(out, "__depth_limit_exceeded__");
+    }
+}

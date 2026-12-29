@@ -187,16 +187,7 @@ pub fn is_word_boundary(text: &str, start: usize, end: usize) -> bool {
 fn is_prose_fence_lang(lang: &str) -> bool {
     matches!(
         lang.trim().to_ascii_lowercase().as_str(),
-        "" | "text"
-            | "txt"
-            | "md"
-            | "markdown"
-            | "email"
-            | "draft"
-            | "pr"
-            | "issue"
-            | "prose"
-            | "copy"
+        "text" | "txt" | "md" | "markdown" | "email" | "draft" | "pr" | "issue" | "prose" | "copy"
     )
 }
 
@@ -255,7 +246,7 @@ fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
     let marker = u8::try_from(first).ok()?;
     let count = trimmed.bytes().take_while(|&b| b == marker).count();
     let rest = (count >= 3).then(|| trimmed.get(count..))??.trim();
-    (!(first == '`' && rest.contains("```"))).then_some((first, count, rest))
+    (!(first == '`' && rest.contains('`'))).then_some((first, count, rest))
 }
 
 fn is_fence_close(trimmed: &str, fc: char, min_len: usize) -> bool {
@@ -569,6 +560,13 @@ mod parenthetical_tests {
                 "License info (commercial and OEM licenses available for enterprises)."
             )
             .is_some()
+        );
+        assert_eq!(
+            find_parenthetical_prose(&super::extract_prose_segments(
+                "Run this:\n```\nfoo (very good) --bar\n```\nDone.",
+                true,
+            )),
+            None
         );
     }
 }

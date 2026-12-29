@@ -112,7 +112,8 @@ pub(super) fn contains_high_confidence_secret(payload: &str) -> Option<&'static 
         }
     }
 
-    None
+    // Google, Stripe, GitHub app, npm and Supabase keys, plus passwords inside web addresses.
+    super::git_discipline::contains_extended_secret(payload)
 }
 
 pub(super) fn seg_is_stdin_code_interpreter(seg: &ParsedSeg) -> bool {

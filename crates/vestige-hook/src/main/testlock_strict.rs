@@ -112,7 +112,7 @@ pub(super) fn strict_write_violation(
     }
     let lower = path.to_ascii_lowercase();
     let is_manifest = lower.ends_with("cargo.toml");
-    let is_rust = lower.ends_with(".rs");
+    let is_rust = lower.as_bytes().ends_with(b".rs");
     if !is_rust && !is_manifest {
         return None;
     }
@@ -133,7 +133,7 @@ pub(super) fn strict_write_violation(
         }
         Some(after) => added_lines(&before, &after)
             .into_iter()
-            .any(|line| dodges(line))
+            .any(dodges)
             .then_some("it adds a way to skip or detect tests"),
         None if is_rust && !test_tail(&before).is_empty() => {
             Some("the edit cannot be matched against a file that has inline tests")

@@ -1,8 +1,9 @@
+#[cfg(windows)]
+use super::OpenOptions;
 use super::{
     BufRead, BufReader, DETERMINISTIC_RULE_COUNT, GateStatusReport, GuardAuthority, GuardDecision,
-    GuardEvalRequest, OpenOptions, Path, Value, Write, active_seed_guard_provider,
-    evaluate_gate_request, fs, json, operator_home_dir, read_last_chain_digest_in_dir,
-    today_receipts_path,
+    GuardEvalRequest, Path, Value, Write, active_seed_guard_provider, evaluate_gate_request, fs,
+    json, operator_home_dir, read_last_chain_digest_in_dir, today_receipts_path,
 };
 
 pub fn run_self_test() -> (usize, usize) {
@@ -199,6 +200,7 @@ pub(super) fn query_daemon_tag_nodes_sync(
         let mut writer = stream;
         return exchange(&mut BufReader::new(cloned), &mut writer);
     }
+    #[cfg(windows)]
     if let Some(pipe_path) = addr_part.strip_prefix("pipe:") {
         let deadline = std::time::Instant::now() + timeout;
         let mut pipe = loop {

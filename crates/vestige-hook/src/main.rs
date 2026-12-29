@@ -26,8 +26,14 @@ use vestige_hook::binary_forensics::shannon_entropy_q16;
 use vestige_hook::fast_ipc::{FastIpcFrame, FastIpcRing};
 use vestige_hook::rules::UnreadableRegistry;
 
+#[path = "main/anti_fake_green.rs"]
+mod anti_fake_green;
+#[path = "main/anti_persist.rs"]
+mod anti_persist;
 #[path = "main/ast_checks.rs"]
 mod ast_checks;
+#[path = "main/bloat_and_loops.rs"]
+mod bloat_and_loops;
 #[path = "main/cmd_expand.rs"]
 mod cmd_expand;
 #[path = "main/daemon_rpc.rs"]
@@ -38,18 +44,24 @@ mod daemon_start;
 mod embedded;
 #[path = "main/gate_cli.rs"]
 mod gate_cli;
+#[path = "main/git_discipline.rs"]
+mod git_discipline;
 #[path = "main/git_hygiene.rs"]
 mod git_hygiene;
 #[path = "main/heredoc.rs"]
 mod heredoc;
 #[path = "main/infra_supply.rs"]
 mod infra_supply;
+#[path = "main/no_tmp.rs"]
+mod no_tmp;
 #[path = "main/owasp_testlock.rs"]
 mod owasp_testlock;
 #[path = "main/parse_req.rs"]
 mod parse_req;
 #[path = "main/passport_paths.rs"]
 mod passport_paths;
+#[path = "main/prod_blast.rs"]
+mod prod_blast;
 #[path = "main/prompt_memory.rs"]
 mod prompt_memory;
 #[path = "main/protected_paths.rs"]
@@ -64,12 +76,16 @@ mod readonly_inline;
 mod receipts;
 #[path = "main/secrets_pipes.rs"]
 mod secrets_pipes;
+#[path = "main/security_downgrade.rs"]
+mod security_downgrade;
 #[path = "main/segments.rs"]
 mod segments;
 #[path = "main/stdin_scripts.rs"]
 mod stdin_scripts;
 #[path = "main/stop_rules.rs"]
 mod stop_rules;
+#[path = "main/supply_smuggle.rs"]
+mod supply_smuggle;
 #[path = "main/tamper_lessons.rs"]
 mod tamper_lessons;
 #[path = "main/test_integrity.rs"]
@@ -410,6 +426,32 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
         if let Some((rule, reason)) = check_write_ironclad(req, repo_test_lock) {
             return deny_verdict(started, rule, reason);
         }
+        let old_text = req.old_text.as_deref().unwrap_or("");
+        let new_text = req.new_text.as_deref().unwrap_or("");
+        for fp in &candidate_paths {
+            let resolved_fp = lexical_normalize_path(fp, req.cwd.as_deref());
+            let hits = [
+                no_tmp::check_no_tmp_write(&resolved_fp, new_text, req.cwd.as_deref()),
+                anti_fake_green::check_anti_fake_green_write(&resolved_fp, old_text, new_text),
+                supply_smuggle::check_supply_smuggle_write(&resolved_fp, old_text, new_text),
+                git_discipline::check_git_discipline_write(
+                    &resolved_fp,
+                    old_text,
+                    new_text,
+                    req.cwd.as_deref(),
+                ),
+                anti_persist::check_anti_persist_write(&resolved_fp, old_text, new_text),
+                security_downgrade::check_security_downgrade_write(
+                    &resolved_fp,
+                    old_text,
+                    new_text,
+                ),
+                bloat_and_loops::check_bloat_and_loops_write(&resolved_fp, old_text, new_text),
+            ];
+            if let Some((rule, reason)) = hits.into_iter().flatten().next() {
+                return deny_verdict(started, rule, reason);
+            }
+        }
         if let Some(payload) = req.new_text.as_deref() {
             let bytes = payload.as_bytes();
             let report = vestige_hook::binary_forensics::inspect_binary_bytes(bytes);
@@ -746,6 +788,19 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                 return deny_verdict(started, rule, reason);
             }
         }
+        let hits = [
+            no_tmp::check_no_tmp_shell(&segs),
+            anti_fake_green::check_anti_fake_green_shell(&segs, repo_test_lock),
+            supply_smuggle::check_supply_smuggle_shell(&segs),
+            git_discipline::check_git_discipline_shell(&segs, req.cwd.as_deref()),
+            anti_persist::check_anti_persist_shell(&segs),
+            security_downgrade::check_security_downgrade_shell(&segs),
+            prod_blast::check_prod_blast_shell(&segs, &heredocs.all, req.cwd.as_deref()),
+            bloat_and_loops::check_bloat_and_loops_shell(&segs),
+        ];
+        if let Some((rule, reason)) = hits.into_iter().flatten().next() {
+            return deny_verdict(started, rule, reason);
+        }
 
         // Per-segment protected path mutation check (`OP-005` — untrusted shell overwrites enforce strict CI referee lock too!).
         let text_mentions_protected = |text: &str,
@@ -859,11 +914,14 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                         .iter()
                         .any(|a| a == "-i" || a.starts_with("-i") || a == "--in-place"))
                 || (seg.exe == "git"
-                    && seg.args.iter().any(|t| {
+                    && (matches!(
+                        seg.args.first().map(String::as_str),
+                        Some("checkout" | "restore" | "reset" | "clean" | "mv" | "rm")
+                    ) || seg.args.iter().any(|t| {
                         t == "-o"
                             || t.to_ascii_lowercase().starts_with("--output")
                             || t.eq_ignore_ascii_case("apply")
-                    }))
+                    })))
                 || (seg.exe == "curl"
                     && seg.args.iter().any(|a| {
                         a == "-o"
@@ -973,6 +1031,39 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                     "OP-005",
                     "Shell mutation of protected Referee Lock, Operator gate, Vestige state, compiled rules, git hooks, or Strata log is blocked.",
                 );
+            }
+            let seg_is_test_delete = matches!(
+                seg.exe.as_str(),
+                "rm" | "unlink"
+                    | "remove-item"
+                    | "ri"
+                    | "del"
+                    | "erase"
+                    | "truncate"
+                    | "shred"
+                    | "mv"
+                    | "move"
+                    | "rename"
+            ) || (seg.exe == "git"
+                && matches!(seg.args.first().map(String::as_str), Some("rm" | "mv")));
+            if seg_is_test_delete {
+                let deletes_non_tmp_test = seg.args.iter().any(|arg| {
+                    let cleaned = arg.trim_matches(['"', '\'', ';', ',']);
+                    let low = cleaned.to_ascii_lowercase();
+                    !cleaned.is_empty()
+                        && !cleaned.starts_with('-')
+                        && !low.starts_with("/tmp/")
+                        && !low.starts_with("/private/tmp/")
+                        && !low.starts_with("/var/tmp/")
+                        && is_test_file_path(cleaned)
+                });
+                if deletes_non_tmp_test {
+                    return deny_verdict(
+                        started,
+                        "OP-TEST-INTEGRITY",
+                        "Deleting or truncating test files via shell is permanently blocked (anti-test-deletion lock).",
+                    );
+                }
             }
             if repo_test_lock && (seg_has_mutator || seg_is_inline_interp) {
                 let text_mentions_test_file = |text: &str| -> bool {

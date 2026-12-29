@@ -260,6 +260,12 @@ pub(super) fn check_write_test_integrity(
             ));
         }
         let code = strip_slash_line_comment(line);
+        if code.replace(' ', "").contains("#[cfg(any())]") {
+            return Some((
+                "OP-TEST-INTEGRITY",
+                format!("Adding `#[cfg(any())]` to disable tests is blocked in `{fp}`."),
+            ));
+        }
         if line_has_bare_ignore_attr(code) {
             return Some((
                 "OP-TEST-INTEGRITY",
@@ -347,15 +353,64 @@ pub(super) fn check_write_test_integrity(
 /// 1. Paired `<<<<<<<` AND `>>>>>>>` line-start Git merge conflict markers (`FP-37` — never Sphinx `=======`!).
 /// 2. Secret-interpolating Markdown image URLs (`Gate 9` — shields.io `?style=flat` and GitHub `?raw=true` pass!).
 /// 3. `OP-NO-EXEMPTION` inline exemption tags and write-time `OP-TEST-INTEGRITY` guards.
+fn read_existing_disk_text(req: &EvalReq) -> Option<String> {
+    let raw_fp = req.file_path.as_deref()?.trim();
+    if raw_fp.is_empty() {
+        return None;
+    }
+    let p = Path::new(raw_fp);
+    let resolved = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(cwd) = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Path::new(cwd).join(p)
+    } else {
+        p.to_path_buf()
+    };
+    let meta = match std::fs::metadata(&resolved) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            eprintln!(
+                "vestige-hook: metadata check failed for {}: {e}",
+                resolved.display()
+            );
+            return None;
+        }
+    };
+    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    match std::fs::read_to_string(&resolved) {
+        Ok(content) => Some(content),
+        Err(e) => {
+            eprintln!(
+                "vestige-hook: failed reading existing file {}: {e}",
+                resolved.display()
+            );
+            None
+        }
+    }
+}
+
 pub(super) fn check_write_ironclad(
     req: &EvalReq,
     test_lock: bool,
 ) -> Option<(&'static str, String)> {
     let new_text = req.new_text.as_deref().unwrap_or("");
-    if new_text.is_empty() {
+    let raw_old = req.old_text.as_deref().unwrap_or("");
+    let disk_old = if raw_old.is_empty() {
+        read_existing_disk_text(req)
+    } else {
+        None
+    };
+    let old_text = if raw_old.is_empty() {
+        disk_old.as_deref().unwrap_or("")
+    } else {
+        raw_old
+    };
+    if new_text.is_empty() && old_text.is_empty() {
         return None;
     }
-    let old_text = req.old_text.as_deref().unwrap_or("");
     let old_already_had_paired_conflict =
         old_text.lines().any(is_conflict_open_line) && old_text.lines().any(is_conflict_close_line);
 

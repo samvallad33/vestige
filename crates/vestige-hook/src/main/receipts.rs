@@ -318,11 +318,11 @@ pub(super) fn append_receipt(
     if today_last == GENESIS_PREV && !today_empty {
         return None;
     }
-    let prev = if today_last != GENESIS_PREV {
-        today_last
-    } else {
+    let prev = if today_last == GENESIS_PREV {
         path.parent()
             .map_or_else(|| GENESIS_PREV.to_string(), read_last_chain_digest_in_dir)
+    } else {
+        today_last
     };
     let decision = decision_override.map_or_else(
         || if verdict.deny { "STOP" } else { "PASS" }.to_string(),
